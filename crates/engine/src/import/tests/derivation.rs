@@ -78,7 +78,7 @@ fn held_derivation(engine: &Engine) -> (Sender<()>, std::thread::JoinHandle<bool
 
 /// Whether some session's details are still to be computed.
 fn details_pending(home: &ClaudeHome) -> bool {
-    home.read(|reader| reader.missing(&[]))
+    home.read(|reader| reader.missing(&[], None))
         .iter()
         .any(|item| item.kind == MissingKind::SessionDetails)
 }

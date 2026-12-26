@@ -1,7 +1,9 @@
 //! Coalesced cues from committed index changes, and what completion reads
 //! from the archive.
+use crate::cancellation::{Cancellation, CancellationWake};
 use polylogue_model::LockExt;
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 /// What the commits since a subscriber last looked changed, by the kinds of
 /// record its readers tell apart. It says which parts to read again, never
@@ -177,6 +179,83 @@ impl CommitSubscription {
     /// The caller sets its stop flag before waking a sleeping publisher.
     pub fn wake_handle(&self) -> mpsc::SyncSender<()> {
         self.wake.clone()
+    }
+}
+
+/// What ended a [`CommitWait`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Woken {
+    /// The wait's cancellation came.
+    Stopped,
+    /// Commits changed these parts since the last wait.
+    Committed(CommittedParts),
+    TimedOut,
+}
+
+/// Waits for commits, for a cancellation or for a time, whichever is first.
+pub struct CommitWait {
+    commits: CommitSubscription,
+    stop: Cancellation,
+    /// Commits that came while only the cancellation was waited for.
+    kept: std::cell::Cell<Option<CommittedParts>>,
+    _wake: CancellationWake,
+}
+
+impl CommitWait {
+    pub fn new(commits: CommitSubscription, stop: &Cancellation) -> Self {
+        let wake = commits.wake_handle();
+        let _wake: CancellationWake = stop.on_cancel(move || {
+            // A full queue already wakes the waiter; a closed one has none.
+            wake.try_send(()).ok();
+        });
+        Self {
+            commits,
+            stop: stop.clone(),
+            kept: std::cell::Cell::new(None),
+            _wake,
+        }
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.stop.is_cancelled()
+    }
+
+    /// Waits, at most until `until` when it is given.
+    pub fn wait(&self, until: Option<Instant>) -> Woken {
+        if self.stopped() {
+            return Woken::Stopped;
+        }
+        if let Some(parts) = self.kept.take() {
+            return Woken::Committed(parts);
+        }
+        let woken = match until {
+            Some(until) => self
+                .commits
+                .recv_timeout(until.saturating_duration_since(Instant::now()))
+                .ok(),
+            None => self.commits.recv().ok(),
+        };
+        match woken {
+            _ if self.stopped() => Woken::Stopped,
+            Some(parts) => Woken::Committed(parts),
+            None => Woken::TimedOut,
+        }
+    }
+
+    /// Whether the cancellation comes within `wait`. A commit does not end
+    /// this wait; the next [`Self::wait`] reports it.
+    pub fn stopped_within(&self, wait: Duration) -> bool {
+        let until = Instant::now() + wait;
+        let mut kept = self.kept.take();
+        let stopped = loop {
+            match self.wait(Some(until)) {
+                Woken::Stopped => break true,
+                Woken::TimedOut => break false,
+                Woken::Committed(parts) => kept.get_or_insert_default().merge(parts),
+            }
+        };
+        self.kept.set(kept);
+        stopped
     }
 }
 

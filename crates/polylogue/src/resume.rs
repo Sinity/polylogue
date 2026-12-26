@@ -219,7 +219,7 @@ pub(crate) fn resumable(
     let from = cursor
         .as_ref()
         .map_or(VisitFrom::First, |cursor| VisitFrom::After(&cursor.after));
-    reader.visit_selection::<Failure>(&selected, from, None, |row| {
+    reader.visit_selection::<Failure>(&selected, from, |row| {
         let Some(ReadTarget::Session(id)) = row.target else {
             return Err(Failure::bad_request(
                 "unfinished must select sessions to resume",
@@ -242,11 +242,7 @@ pub(crate) fn resumable(
             let mut matching = Vec::new();
             for member in family {
                 if member == id
-                    || reader.selection_contains(
-                        &selected,
-                        &Reference::Session(member.clone()),
-                        None,
-                    )?
+                    || reader.selection_contains(&selected, &Reference::Session(member.clone()))?
                 {
                     matching.push(session_fields(reader, &member, &options.clock)?);
                 }

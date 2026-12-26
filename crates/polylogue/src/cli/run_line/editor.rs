@@ -1,11 +1,12 @@
 //! The terminal owns the file. Only explicitly changed bodies go back to
 //! the daemon, with the exact revisions the operator saw.
 use super::*;
-use crate::protocol::ProductCode as _;
+use crate::protocol::{ProductCode as _, steps::EditStep};
 use polylogue_model::{
     Reference,
     annotation::AnnotationFact,
     markdown::{Block, BlockBody, parse_note_blocks, print_block},
+    read::ReadBudget,
     user::StaleBase,
 };
 use std::fs;
@@ -140,8 +141,8 @@ fn open(editor: &str, path: &std::path::Path, before: &str) -> Result<String, St
     fs::read_to_string(path).map_err(|e| e.to_string())
 }
 
-fn exchange(daemon: &crate::client::Address, req: &RunnableRequest) -> Result<LineAnswer, String> {
-    let answer = call(daemon, req).map_err(|e| e.message)?;
+fn exchange(daemon: &crate::client::Address, req: &Request<Rows>) -> Result<LineAnswer, String> {
+    let answer = call(daemon, &sent(req)).map_err(|e| e.message)?;
     decoded(&answer).map_err(|e| e.message)
 }
 fn outcome(line: &LineAnswer) -> Result<&StepOutcome, String> {
@@ -155,7 +156,7 @@ fn outcome(line: &LineAnswer) -> Result<&StepOutcome, String> {
         .ok_or_else(|| "missing step reply".into())
 }
 
-pub(super) fn run(req: RunnableRequest, client: &crate::config::Client) -> Result<(), String> {
+pub(super) fn run(req: Request<Rows>, client: &crate::config::Client) -> Result<(), String> {
     let editor = client
         .editor
         .as_deref()
@@ -164,18 +165,23 @@ pub(super) fn run(req: RunnableRequest, client: &crate::config::Client) -> Resul
 }
 
 fn edit(
-    mut req: RunnableRequest,
+    mut req: Request<Rows>,
     client: &crate::config::Client,
     mut edit_file: impl FnMut(&std::path::Path, &str) -> Result<String, String>,
 ) -> Result<(), String> {
     let daemon = crate::client::Address::of(&client.paths, &client.archive);
-    let is_page = req.arguments["selection"]
-        .as_str()
+    let is_page = req
+        .arguments
+        .selection
+        .as_deref()
         .is_some_and(|s| matches!(Reference::parse(s), Ok(Reference::Page(_))));
     let mut read = req.clone();
     read.request_id = polylogue_store::user_writes::new_request_id();
-    read.arguments["steps"] = json!([{"verb":"read","budget":null}]);
-    read.arguments.as_object_mut().unwrap().remove("all");
+    read.arguments.steps = vec![Step::Read(Box::new(ReadStep {
+        budget: ReadBudget::Unlimited,
+        ..ReadStep::default()
+    }))];
+    read.arguments.all = false;
     let line = exchange(&daemon, &read)?;
     let StepOutcome::Done {
         reply: StepAnswer::Read(page),
@@ -188,12 +194,7 @@ fn edit(
         return Err("incomplete working copy; select a narrower set of notes".into());
     }
     let mut notes = if is_page { Vec::new() } else { checkout(page)? };
-    if notes.len() > 1
-        && req.arguments["all"] != true
-        && req.arguments["references"]
-            .as_array()
-            .is_none_or(Vec::is_empty)
-    {
+    if notes.len() > 1 && !req.arguments.all && req.arguments.references.is_empty() {
         return Err("edit of several query rows needs --all".into());
     }
     let mut before = if is_page {
@@ -220,7 +221,10 @@ fn edit(
                     before = edited;
                     continue;
                 }
-                req.arguments["steps"][0]["text"] = json!(edited);
+                req.arguments.steps = vec![Step::Edit(EditStep {
+                    text: Some(edited.clone()),
+                    ..EditStep::default()
+                })];
             } else {
                 changed = match changes(&notes, &edited) {
                     Ok(changes) => changes,
@@ -233,10 +237,13 @@ fn edit(
                 if changed.is_empty() {
                     return Ok(());
                 }
-                req.arguments.as_object_mut().unwrap().remove("selection");
-                let (refs, texts): (Vec<_>, Vec<_>) = changed.iter().cloned().unzip();
-                req.arguments["references"] = json!(refs);
-                req.arguments["steps"][0]["replacements"] = json!(texts);
+                let (refs, texts) = changed.iter().cloned().unzip();
+                req.arguments.selection = None;
+                req.arguments.references = refs;
+                req.arguments.steps = vec![Step::Edit(EditStep {
+                    replacements: texts,
+                    ..EditStep::default()
+                })];
             }
             let reply = exchange(&daemon, &req)?;
             print!(
@@ -286,7 +293,11 @@ fn edit(
                             };
                             let mut current = read.clone();
                             current.request_id = polylogue_store::user_writes::new_request_id();
-                            current.arguments = json!({"selection":format!("annotation:{}",old.root),"steps":read.arguments["steps"]});
+                            current.arguments = Rows {
+                                selection: Some(format!("annotation:{}", old.root)),
+                                steps: read.arguments.steps.clone(),
+                                ..Rows::default()
+                            };
                             let line = exchange(&daemon, &current)?;
                             let StepOutcome::Done {
                                 reply: StepAnswer::Read(page),

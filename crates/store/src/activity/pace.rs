@@ -5,8 +5,9 @@
 //! The rate is measured over the last [`RATE_OVER`]. A time left needs
 //! [`ESTIMATE_AFTER`] of history and progress in each third of it, so that
 //! neither a burst nor a stall is extrapolated: it runs from the rest at the
-//! fastest third's rate to the rest at the slowest, and is one figure when
-//! those rates are within a fifth of the whole span's rate.
+//! fastest third's rate to the rest at the slowest, is one figure when those
+//! rates are within a fifth of each other, and is not given when the fastest
+//! is more than twice the slowest.
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -17,7 +18,9 @@ pub const RATE_OVER: Duration = Duration::from_secs(5 * 60);
 pub const ESTIMATE_AFTER: Duration = Duration::from_secs(60);
 /// How far apart rates may be, as a share of the slower, for one figure
 /// rather than a range.
-pub(super) const STEADY_WITHIN: f64 = 0.2;
+const STEADY_WITHIN: f64 = 0.2;
+/// The fastest rate over the slowest above which a range says too little.
+const TOLD_WITHIN: f64 = 2.;
 
 /// Work done at an instant and, for work drained from a queue counted in
 /// another unit, how long that queue was.
@@ -145,6 +148,9 @@ impl Rate {
             (None, Some(rate)) => [rate, rate],
             (None, None) => return None,
         };
+        if fastest > slowest * TOLD_WITHIN {
+            return None;
+        }
         let at = |rate: f64| (left / rate).ceil() as u64;
         Some(if fastest <= slowest * (1. + STEADY_WITHIN) {
             let rate = long_run.map_or(self.per_second, |_| (fastest + slowest) / 2.);

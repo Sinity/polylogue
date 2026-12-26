@@ -21,6 +21,9 @@ mod active_path;
 pub(crate) mod ask;
 pub(crate) mod counts;
 pub(crate) mod duplicates;
+mod event_order;
+#[cfg(any(test, feature = "fixture"))]
+pub(crate) mod figures;
 mod lineage;
 pub(crate) mod lines;
 pub(crate) mod links;
@@ -28,13 +31,15 @@ mod live;
 pub(crate) mod ordered;
 pub(crate) mod owners;
 pub(crate) mod parallel;
-mod repository;
 pub(crate) mod session;
 pub(crate) mod span;
 mod title;
+mod tokens;
 mod tool_calls;
+pub(crate) mod triage;
 pub(crate) mod unread_fill;
 pub(crate) mod values;
+pub(crate) mod work;
 
 pub(crate) use active_path::{is_marker as is_path_marker, read_elsewhere as path_read_elsewhere};
 pub(crate) use ordered::Key;
@@ -123,7 +128,8 @@ const ALL: &[Summary] = &[
         kind: Kind::Ordered,
     },
     session::SUMMARY,
-    repository::SUMMARY,
+    triage::SUMMARY,
+    tokens::SUMMARY,
 ];
 
 /// The stamp in `summary_state` that says whether the session summary
@@ -173,7 +179,9 @@ pub(crate) struct Output {
     pub links: Option<links::CallLinks>,
     pub live: live::LiveSummaryOutput,
     pub session: Option<Box<session::SessionSummaryFacts>>,
-    pub repository: Option<(Option<String>, Option<String>)>,
+    pub work: Option<work::Found>,
+    pub triage: Option<triage::Facts>,
+    pub tokens: Option<tokens::Rows>,
 }
 
 pub(crate) type Versions = BTreeMap<&'static str, String>;
@@ -315,12 +323,11 @@ pub(crate) fn publish_transcript(
     mut from: Key,
     check_duplicates: bool,
     check_path: bool,
-    left: &lines::Left,
     projected: &mut lines::ProjectedEntries,
 ) -> Result<Key> {
     let duplicates = if check_duplicates || from.is_start() {
-        let marks = duplicates::compute(tx, pk)?;
-        duplicates::apply(tx, &marks)?;
+        let (marks, moved) = mark_repeats(tx, pk)?;
+        from = moved.into_iter().fold(from, Ord::min);
         marks
     } else {
         Vec::new()
@@ -345,11 +352,6 @@ pub(crate) fn publish_transcript(
              WHERE t.result_message_id = ?1 AND t.session_pk = ?2
              ORDER BY m.session_order, m.id LIMIT 1",
         )?;
-        let mut event = tx.prepare_cached(
-            "SELECT session_order, id
-             FROM event WHERE after_message_id = ?1 AND session_pk = ?2
-             ORDER BY session_order, id LIMIT 1",
-        )?;
         let marked = duplicates
             .iter()
             .map(|(pk, _)| (*pk, true))
@@ -365,14 +367,6 @@ pub(crate) fn publish_transcript(
                 if repeat && let (Some(order), Some(id)) = (parent_order, parent) {
                     from = from.min(Key::message(&order, &id));
                 }
-                // A hidden or revealed anchor changes where its events go.
-                if repeat
-                    && let Some((order, id)) = event
-                        .query_row(params![id, pk], |r| <(Vec<u8>, String)>::try_from(r))
-                        .optional()?
-                {
-                    from = from.min(Key::event(&order, &id));
-                }
                 // A call's fold reads whether its result is on the active path.
                 if let Some((order, id)) = call
                     .query_row(params![id, pk], |r| <(Vec<u8>, String)>::try_from(r))
@@ -383,16 +377,29 @@ pub(crate) fn publish_transcript(
             }
         }
     }
-    lines::publish(tx, pk, &from, left, projected)?;
+    lines::publish(tx, pk, &from, projected)?;
     Ok(from.min(fold_from))
 }
 
 /// Computes the marks a session's transcript and folds read
 /// (`duplicate_of`, `on_active_path`) from its composed rows alone.
 fn publish_marks(tx: &Connection, pk: i64) -> Result<()> {
-    duplicates::apply(tx, &duplicates::compute(tx, pk)?)?;
+    mark_repeats(tx, pk)?;
     active_path::publish(tx, pk)?;
     Ok(())
+}
+
+/// Marks the session's repeated messages, and places the events that name
+/// a message now hidden or shown. Returns the marks that changed and the
+/// old and new keys of the events that moved.
+fn mark_repeats(tx: &Connection, pk: i64) -> Result<(Vec<duplicates::Change>, Vec<Key>)> {
+    let marks = duplicates::compute(tx, pk)?;
+    duplicates::apply(tx, &marks)?;
+    let mut moved = Vec::new();
+    for (message, _) in &marks {
+        event_order::place_following(tx, *message, &mut moved)?;
+    }
+    Ok((marks, moved))
 }
 
 /// Marks every session pending from the start for the convergence tests.
@@ -436,6 +443,16 @@ pub(crate) struct Pass<'a> {
     work_kib: u64,
 }
 
+/// Whether the session `pk` was never computed under one of the stamps `?1`,
+/// as SQL; a pending session that was has only new lines to take in.
+pub(crate) fn behind(pk: &str) -> String {
+    format!(
+        "EXISTS(SELECT 1 FROM json_each(?1) v WHERE NOT EXISTS(
+             SELECT 1 FROM main.summary_state d
+             WHERE d.session_pk = {pk} AND d.name = v.key AND d.version = v.value))"
+    )
+}
+
 /// Marks every session not computed under every current stamp pending when
 /// the owner's summary versions have moved, in the transaction that records
 /// the new versions.
@@ -460,9 +477,7 @@ pub(crate) fn mark_moved_versions(index: &mut Connection, current: &Versions) ->
         // A session is behind when one of its stamps is not the current
         // one; a session already computed under every current stamp stays
         // as it is.
-        let behind = "EXISTS(SELECT 1 FROM json_each(?1) v WHERE NOT EXISTS(
-             SELECT 1 FROM summary_state d
-             WHERE d.session_pk = s.pk AND d.name = v.key AND d.version = v.value))";
+        let behind = behind("s.pk");
         let stamps = serde_json::to_string(current)?;
         let queued = tx.execute(
             &format!(
@@ -1003,7 +1018,6 @@ impl Fold {
             end_states,
         }
         .resume(pk, &from, resume_at)?;
-        crate::writer::folded(run.read);
         drop(doing);
         let from_start = if run.after.is_start() { run.read } else { 0 };
         let mut output = run.output;
@@ -1309,6 +1323,10 @@ fn apply_in(tx: &Connection, write: &Write, versions: &Versions) -> Result<Appli
             if let Some(found) = &session.output.links {
                 links::apply(tx, session.pk, &folded.after, found)?;
             }
+            if let Some(found) = &session.output.work {
+                work::apply_spans(tx, session.pk, &folded.after, None, found)?;
+                work::apply_places(tx, session.pk, found)?;
+            }
             ordered::keep(tx, session.pk, &folded.after, &folded.kept)?;
         }
         for &i in &session.computed {
@@ -1401,6 +1419,13 @@ fn keep_before_recent(tx: &Connection, session: &SessionWrite) -> Result<()> {
         return Ok(());
     }
     ordered::keep(tx, session.pk, &folded.after, &folded.kept[..count])?;
+    if let Some(found) = &session.output.work {
+        // Almost every row can change where work happened, so the spans up to
+        // the state the next fold resumes from are written now. That fold
+        // replaces them from the first response its state leaves open.
+        let resumes = &folded.kept[count - 1].after;
+        work::apply_spans(tx, session.pk, &folded.after, Some(resumes), found)?;
+    }
     tx.prepare_cached(
         "UPDATE summary_pending SET from_order = max(from_order, ?2) WHERE session_pk = ?1",
     )?
@@ -1436,8 +1461,11 @@ fn apply_output(tx: &Connection, pk: i64, output: &Output) -> Result<()> {
     if let Some(facts) = &output.session {
         session::apply(tx, pk, facts)?;
     }
-    if let Some((repo, root)) = &output.repository {
-        repository::apply(tx, pk, repo, root)?;
+    if let Some(facts) = &output.triage {
+        triage::apply(tx, pk, facts)?;
+    }
+    if let Some(rows) = &output.tokens {
+        tokens::apply(tx, pk, rows)?;
     }
     Ok(())
 }

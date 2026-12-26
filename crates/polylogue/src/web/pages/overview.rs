@@ -127,7 +127,13 @@ pub fn home(
         body.push_str(&card(
             "Documents",
             figures.documents,
-            &format!("{} stored files", figures.inputs),
+            &status_part::<polylogue_store::read::FileCounts>(status, "files").map_or_else(
+                || "stored files not counted".to_owned(),
+                |files| {
+                    let stored: u64 = files.counts.iter().map(|count| count.count).sum();
+                    format!("{stored} stored files")
+                },
+            ),
         ));
         body.push_str(&match status_part::<RunningSessions>(status, "running") {
             Some(RunningSessions::Measured {

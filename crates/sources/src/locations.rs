@@ -150,9 +150,12 @@ pub enum SessionIn {
     PrefixedDirectory(usize, &'static str),
     /// The file name up to its first `.`, when the file is at this position.
     FileStem(usize),
+    /// The same, up to this separator if it is there
+    /// (`<session>-agent-<agent>.json`).
+    FileStemBefore(usize, &'static str),
 }
 
-const fn at(pattern: &'static str, kind: SideKind) -> Location {
+pub(crate) const fn at(pattern: &'static str, kind: SideKind) -> Location {
     Location {
         pattern,
         kind,
@@ -169,7 +172,7 @@ const fn instruction(name: &'static str) -> Location {
 }
 
 impl Location {
-    const fn session_directory(self, origin: &'static str, position: usize) -> Self {
+    pub(crate) const fn session_directory(self, origin: &'static str, position: usize) -> Self {
         Self {
             session: Some((origin, SessionIn::Directory(position))),
             ..self
@@ -193,6 +196,10 @@ impl Location {
             }
             SessionIn::FileStem(n) if n + 1 == relative.len() => {
                 relative[n].split('.').next().unwrap_or_default()
+            }
+            SessionIn::FileStemBefore(n, separator) if n + 1 == relative.len() => {
+                let stem = relative[n].split('.').next().unwrap_or_default();
+                stem.split(separator).next().unwrap_or_default()
             }
             _ => return None,
         };
@@ -234,18 +241,21 @@ pub fn unrecognized_pattern(relative: &Path) -> String {
     }
 }
 
+fn names(path: &Path) -> Vec<&str> {
+    path.components()
+        .filter_map(|part| match part {
+            Component::Normal(name) => name.to_str(),
+            _ => None,
+        })
+        .collect()
+}
+
 /// A file found at one of [`TOOLS`]' locations, from its full path. The
 /// home is where the path's start ends in the tool's default home (or one
 /// of its profiles); otherwise prefer a literal repository instruction
 /// before inferring a relocated home from the longest matching path.
 pub fn tool_side_file(path: &Path) -> Option<SideFile> {
-    let names: Vec<&str> = path
-        .components()
-        .filter_map(|part| match part {
-            Component::Normal(name) => name.to_str(),
-            _ => None,
-        })
-        .collect();
+    let names = names(path);
     let mut best: Option<((u8, isize), &Tool, &Location, usize)> = None;
     for start in 0..names.len() {
         let relative: PathBuf = names[start..].iter().collect();
@@ -278,25 +288,21 @@ pub fn tool_side_file(path: &Path) -> Option<SideFile> {
     })
 }
 
-/// A file of the `claude-code-side` origin, its kind and session named by
-/// the reader's own rule for where it lies ([`crate::claude_code::side`]).
+/// A file of the `claude-code-side` origin, wherever its tree was copied.
 pub(crate) fn claude_code_side_file(path: &Path) -> Option<SideFile> {
-    use crate::claude_code::side::SideFileKind;
-    let (kind, session) = match SideFileKind::from_path(path)? {
-        SideFileKind::Todos { session, .. } => (SideKind::TodoList, Some(session)),
-        SideFileKind::Task { session } => (SideKind::Task, Some(session)),
-        SideFileKind::Meta { session, .. } => (SideKind::AgentMetadata, session),
-        SideFileKind::JobState | SideFileKind::JobTimeline => (SideKind::BackgroundJob, None),
-        SideFileKind::FileSnapshot { session, .. } => (SideKind::FileHistory, Some(session)),
-        SideFileKind::ToolResult { session, .. } => (SideKind::ToolOutput, Some(session)),
-        SideFileKind::Plan => (SideKind::Plan, None),
-        SideFileKind::Memory => (SideKind::Memory, None),
-    };
-    Some(SideFile {
-        tool: crate::claude_code::ORIGIN,
-        kind,
-        session: session
-            .and_then(|native| crate::document::session_id(crate::claude_code::ORIGIN, &native)),
+    let names = names(path);
+    (0..names.len()).find_map(|start| {
+        let below = &names[start..];
+        let relative: PathBuf = below.iter().collect();
+        let matched = Matched::of(&relative);
+        let location = crate::claude_code::side::SIDE_FILES
+            .iter()
+            .find(|location| matched.location(location.pattern))?;
+        Some(SideFile {
+            tool: crate::claude_code::ORIGIN,
+            kind: location.kind,
+            session: location.session_of(below),
+        })
     })
 }
 

@@ -170,35 +170,3 @@ fn the_writer_finds_statements_by_chain_session_and_stated_id() {
         );
     }
 }
-
-/// A session's repository is looked up by its directories: the stored
-/// statements of those directories are found through `repository_path`
-/// before they are ranked, in the summary and in the repositories facet.
-#[test]
-fn repository_lookups_seek_the_directories_above_a_path() {
-    let summary = plan(&format!(
-        "SELECT remote FROM ({}) ORDER BY length(path) DESC LIMIT 1",
-        crate::repo_lookup::shown("pl_directories_above('/a/b/c')")
-    ));
-    assert!(
-        summary
-            .iter()
-            .any(|step| step.contains("USING INDEX repository_path (path=?)")),
-        "{summary:#?}"
-    );
-    assert!(
-        !summary.iter().any(|step| step.starts_with("SCAN r")),
-        "{summary:#?}"
-    );
-    let facet = plan(&crate::measure::facets::repositories());
-    assert!(
-        facet
-            .iter()
-            .any(|step| step.contains("USING INDEX repository_path (path=?)")),
-        "{facet:#?}"
-    );
-    assert!(
-        !facet.iter().any(|step| step.starts_with("SCAN r")),
-        "{facet:#?}"
-    );
-}

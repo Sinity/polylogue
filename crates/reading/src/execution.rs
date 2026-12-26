@@ -19,7 +19,7 @@ pub struct InvocationResult<T> {
 pub fn record<T>(
     writer: &WriterSender,
     parent: Option<std::sync::Arc<polylogue_store::writer::ParentLifetime>>,
-    object: Option<QueryObject>,
+    objects: Vec<QueryObject>,
     run: QueryRun,
     binding_hash: BlobHash,
     completed_at: impl FnOnce() -> Timestamp,
@@ -27,7 +27,7 @@ pub fn record<T>(
 ) -> Result<T, Error> {
     writer
         .archive()
-        .begin_query_run(object, run.clone(), parent)?;
+        .begin_query_run(objects, run.clone(), parent)?;
     finish(writer, &run, binding_hash, completed_at, execute()).map(|completed| completed.value)
 }
 

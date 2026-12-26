@@ -125,10 +125,13 @@ fn stored_ai_studio_chunks_survive_source_deletion_and_index_rebuild() {
     fs::write(&path, &bytes).unwrap();
     {
         let (mut e, _lock) = engine(&w, 8);
-        let captured = StagedImport::stream(&e.archive, fs::File::open(&path).unwrap()).unwrap();
+        let captured = e
+            .archive
+            .prepare_bytes(fs::File::open(&path).unwrap())
+            .unwrap();
         let origin = polylogue_sources::origin::by_name("ai-studio").unwrap();
         // Stop once the import is stored. The first parse must use stored bytes.
-        e.import_pending(&path, origin, captured, None, &mut ImportReport::default())
+        e.import_pending(&path, origin, captured, &mut ImportReport::default())
             .unwrap()
             .unwrap();
     }

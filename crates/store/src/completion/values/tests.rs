@@ -96,8 +96,14 @@ fn values_count_sessions_and_current_tags() {
         ("codex:b", "sinex", "/home/op/sinex/crates"),
         ("codex:c", "polylogue", "/home/op/polylogue"),
     ] {
+        fixture
+            .directories
+            .push(polylogue_model::DirectoryStatement::inside(
+                cwd,
+                None,
+                polylogue_model::RepositoryIdentity::of_remote(repo),
+            ));
         let placed = Session {
-            repo: Some(repo.into()),
             cwd: vec![cwd.into()],
             ..session(id)
         };

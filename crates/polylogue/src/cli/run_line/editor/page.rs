@@ -17,7 +17,7 @@ fn slot(block: &Block) -> Option<&str> {
 
 pub(super) fn reopen(
     daemon: &crate::client::Address,
-    read: &RunnableRequest,
+    read: &Request<Rows>,
     original: &mut WorkingCopy,
     edited: &str,
     refused: Option<&[StaleBase]>,

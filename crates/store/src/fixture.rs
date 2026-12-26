@@ -3,11 +3,14 @@
 //! temporary archive: tests hand it parsed records and read back what the
 //! writer and the derive step made of them.
 
+pub mod arrivals;
 pub mod authored;
+pub mod changes;
 pub mod notices;
 pub mod old_deliveries;
 pub mod options;
 pub mod query_archives;
+
 pub mod writer;
 
 use crate::Result;
@@ -34,6 +37,12 @@ pub fn steps<C: Borrow<Connection>, T>(mut conn: C, work: impl FnOnce(&mut C) ->
     let conn: &Connection = conn.borrow();
     conn.progress_handler(0, None::<fn() -> bool>).unwrap();
     (value, steps.load(Ordering::Relaxed))
+}
+
+/// Every session whose summaries are current has the figures that computing
+/// them from its rows gives.
+pub fn assert_figures(paths: &crate::paths::HomePaths) {
+    crate::summary::figures::Checked::default().check(&paths.index_db());
 }
 
 /// The parser version the writer fixtures parse `claude-code` chains under,
@@ -69,8 +78,7 @@ pub fn older_parse(archive: &Archive, origin: &str) -> Result<(u64, u64)> {
          WHERE input_pk IN (SELECT pk FROM input_key WHERE origin = ?1)",
         [origin],
     )?;
-    let counter = crate::archive::bump_counter(&tx)?;
-    crate::meta_set(&tx, "parsing_position", counter)?;
+    crate::archive::bump_counter(&tx)?;
     tx.commit()?;
     Ok(size)
 }

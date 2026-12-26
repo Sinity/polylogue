@@ -876,6 +876,7 @@ name_columns!(
     polylogue_model::DeliveryOutcome,
     polylogue_model::authored::RunsHere,
     polylogue_model::query_objects::QueryEdgeKind,
+    polylogue_model::query_objects::Unreadable,
     polylogue_model::batch::IdKind,
     polylogue_model::FinishState,
     polylogue_model::FieldGroup,

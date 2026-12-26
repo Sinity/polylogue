@@ -148,13 +148,8 @@ enum Message {
     Inspect {
         receipt: Receipt,
     },
-    FileReceipt {
-        result: FileResult,
-        id: String,
-    },
     File {
         result: FileResult,
-        id: String,
         length: Option<u64>,
     },
     Spooled {
@@ -169,13 +164,12 @@ enum Message {
 fn receive(
     host: &BrowserHost,
     result: FileResult,
-    id: &str,
     length: Option<u64>,
     input: &mut impl Read,
     out: &mut impl Write,
 ) -> Result<Answer<Value>, crate::daemon::Failure> {
     use sha2::{Digest, Sha256};
-    let mut file = super::captures::Receiving::begin(host, result, id)?;
+    let mut file = super::captures::Receiving::begin(host, result)?;
     let mut chain = [0u8; 32];
     loop {
         write_frame(
@@ -251,8 +245,7 @@ fn answer(
             })),
         Message::Capture { capture } => super::captures::store(host, capture.as_bytes()),
         Message::Inspect { receipt } => super::captures::inspect(host, &receipt),
-        Message::FileReceipt { result, id } => super::captures::file_receipt(host, &result, &id),
-        Message::File { result, id, length } => receive(host, result, &id, length, input, out),
+        Message::File { result, length } => receive(host, result, length, input, out),
         Message::Spooled { provider, ids } => {
             let spooled: Vec<_> = ids
                 .iter()

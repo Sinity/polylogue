@@ -95,15 +95,15 @@ fn rows(w: &ClaudeHome, table: &str) -> Vec<String> {
 }
 
 const PARSE_TABLES: [&str; 5] = [
-    "repository",
+    "directory_statement",
     "import_member",
     "import_change",
     "import_asset_metadata",
     "import_asset_sidecar",
 ];
 
-/// The `parse` group holds what parsing derives beside sessions: repository
-/// lookups and the import tables an export's members and sidecars fill.
+/// The `parse` group holds what parsing derives beside sessions: statements
+/// about directories and the import tables an export's members and sidecars fill.
 /// After a rule change the index starts empty and the loop fills it again
 /// (every chain parsed again, every import observation scanned again) to
 /// the rows it had.

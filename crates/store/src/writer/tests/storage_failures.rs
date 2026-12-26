@@ -8,12 +8,11 @@ mod vfs;
 use crate::fixture::writer::{WriterArchive, message_in, sid};
 use polylogue_model::{Block, Role, Session, SessionKind};
 
-/// Sessions whose statements a second input restates with other text: the
-/// fill's end marks the restatements apart.
+/// Sessions whose statements a second input restates with other text.
 const SESSIONS: usize = 4;
 const MESSAGES: usize = 1_000;
 
-/// An archive whose index is still filling, with statements to mark apart.
+/// An archive whose index is still filling.
 fn filling(root: &std::path::Path) -> WriterArchive {
     filled(WriterArchive::at(root))
 }
@@ -95,16 +94,15 @@ fn assert_no_os_cause(line: &str) {
 }
 
 #[test]
-fn a_page_limit_fails_the_apart_update_at_the_limit() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = filling(&dir.path().join("archive"));
+fn a_page_limit_fails_the_composition_at_the_limit() {
+    let mut fixture = filled(WriterArchive::preparing());
     crate::writer::HOLD_INDEX_SIZE.store(true, std::sync::atomic::Ordering::Relaxed);
-    fixture.restart();
+    fixture.restart_preparing();
 
     let failure = end_fill(&fixture);
-    assert_eq!(failure.subject, "index start: apart update");
+    assert_eq!(failure.subject, "index start: composition");
     assert_eq!(failure.code, polylogue_model::Code::Store);
-    let line = diagnosis("index start: apart update");
+    let line = diagnosis("index start: composition");
     assert!(line.contains(": SQLITE_FULL (13); "), "{line}");
     assert_no_os_cause(&line);
     assert!(line.contains("; main index.db: "), "{line}");

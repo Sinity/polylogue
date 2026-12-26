@@ -1,7 +1,10 @@
 //! Each conversation's captures, appended to one log file and synced. A
 //! lock file beside the log serializes writers.
-use polylogue_model::capture_log::{FILE_MAGIC, FileResult, HEADER_LEN, Header, MAGIC, Receipt};
+use polylogue_model::capture_log::{
+    FILE_MAGIC, FileResult, HEADER_LEN, Header, MAGIC, Receipt, Slot,
+};
 use polylogue_sources::browser_capture::{check_spool_entry, observation_prefix, read_frame};
+use polylogue_sources::browser_file;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -330,6 +333,8 @@ fn invalid(problem: impl ToString) -> Failure {
     })
 }
 
+/// The files a stored capture names, each with the result the spool holds
+/// for it: a body, or the provider's refusal while no body is held.
 pub(super) fn inspect(
     host: &super::BrowserHost,
     receipt: &Receipt,
@@ -341,9 +346,37 @@ pub(super) fn inspect(
             Failure::io(error)
         }
     })?;
-    let files = polylogue_sources::browser_capture::files(&bytes)
+    let mut listed = polylogue_sources::browser_capture::files(&bytes)
         .map_err(|problem| Failure::refusal(Reason::CaptureUnreadable { problem }))?;
-    Ok(Answer::ok(files))
+    let log = host.spool.join(&receipt.input);
+    let dir = log.parent().unwrap_or(&host.spool);
+    let stream = browser_file::stream_prefix(&receipt.input);
+    let mut names = Vec::new();
+    for entry in fs::read_dir(dir).map_err(Failure::io)? {
+        let name = entry.map_err(Failure::io)?.file_name();
+        names.extend(name.into_string().ok().filter(|n| n.starts_with(&stream)));
+    }
+    let scope = listed["scope"].as_str().map(str::to_owned);
+    for file in listed["files"].as_array_mut().into_iter().flatten() {
+        let Ok(slot) = serde_json::from_value::<Slot>(file["slot"].clone()) else {
+            continue;
+        };
+        let prefix = browser_file::prefix(receipt, &slot);
+        for name in names.iter().filter(|name| name.starts_with(&prefix)) {
+            let result = held(&dir.join(name))?.result;
+            if result.receipt != *receipt || result.slot != slot || result.scope != scope {
+                continue;
+            }
+            file["result"] = json!({"refusal": result.refusal});
+            if result.refusal.is_none() {
+                break;
+            }
+        }
+    }
+    File::open(dir)
+        .and_then(|dir| dir.sync_all())
+        .map_err(Failure::io)?;
+    Ok(Answer::ok(listed))
 }
 
 /// Staging is a sibling of the watched spool. Only a complete, synced file
@@ -357,13 +390,13 @@ pub(super) struct Receiving {
     pub(super) offset: u64,
 }
 
+/// One name for each outcome at a slot, so that storing it again finds it
+/// and a body retrieved after a refusal does not collide with the refusal.
 fn destination(
     host: &super::BrowserHost,
     result: &FileResult,
-    id: &str,
 ) -> Result<std::path::PathBuf, Failure> {
     let receipt = &result.receipt;
-    let id = uuid::Uuid::parse_str(id).map_err(invalid)?;
     if receipt.input != super::capture_log_path(&receipt.provider, &receipt.conversation)
         || blake3::Hash::from_hex(&receipt.digest).is_err()
         || receipt.start >= receipt.end
@@ -375,11 +408,15 @@ fn destination(
     {
         return Err(invalid("invalid file receipt"));
     }
-    let prefix = polylogue_sources::browser_file::prefix(receipt, &result.slot);
+    let prefix = browser_file::prefix(receipt, &result.slot);
+    let outcome = result.refusal.as_ref().map_or_else(
+        || "body".to_owned(),
+        |reason| blake3::hash(reason.as_bytes()).to_string(),
+    );
     let path = host
         .spool
         .join(&receipt.input)
-        .with_file_name(format!("{prefix}{id}.pfile"));
+        .with_file_name(format!("{prefix}{outcome}.pfile"));
     check_spool_entry(path.parent().unwrap_or(&host.spool)).map_err(Failure::io)?;
     check_spool_entry(&path).map_err(Failure::io)?;
     Ok(path)
@@ -398,42 +435,18 @@ fn acknowledged(path: &Path, body: &Header, new: bool) -> Result<Answer<Value>, 
     ))
 }
 
-fn prior(path: &Path, result: &FileResult) -> Result<Option<Header>, Failure> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(Failure::io(e)),
-    };
-    let checked = polylogue_sources::browser_file::verify(&file).map_err(Failure::io)?;
-    if checked.result != *result {
-        return Err(invalid(
-            "file result ID already used for different evidence",
-        ));
-    }
+/// A stored file result, verified whole and synced before it is reported.
+fn held(path: &Path) -> Result<browser_file::Verified, Failure> {
+    check_spool_entry(path).map_err(Failure::io)?;
+    let file = File::open(path).map_err(Failure::io)?;
+    let held = browser_file::verify(&file).map_err(Failure::io)?;
     file.sync_all().map_err(Failure::io)?;
-    Ok(Some(checked.body))
-}
-
-/// A lost reply must not require a second fetch from an expiring provider URL.
-pub(super) fn file_receipt(
-    host: &super::BrowserHost,
-    result: &FileResult,
-    id: &str,
-) -> Result<Answer<Value>, Failure> {
-    let path = destination(host, result, id)?;
-    match prior(&path, result)? {
-        Some(body) => acknowledged(&path, &body, false),
-        None => Ok(Answer::ok(Value::Null)),
-    }
+    Ok(held)
 }
 
 impl Receiving {
-    pub(super) fn begin(
-        host: &super::BrowserHost,
-        result: FileResult,
-        id: &str,
-    ) -> Result<Self, Failure> {
-        let path = destination(host, &result, id)?;
+    pub(super) fn begin(host: &super::BrowserHost, result: FileResult) -> Result<Self, Failure> {
+        let path = destination(host, &result)?;
         let stage = host
             .spool
             .parent()
@@ -485,8 +498,9 @@ impl Receiving {
         let new = match fs::hard_link(self.temporary.path(), &self.path) {
             Ok(()) => true,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                if prior(&self.path, &self.result)?.as_ref() != Some(&body) {
-                    return Err(invalid("file result ID already used for different bytes"));
+                let held = held(&self.path)?;
+                if held.result != self.result || held.body != body {
+                    return Err(invalid("another result is stored for this file"));
                 }
                 false
             }

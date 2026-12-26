@@ -4,12 +4,12 @@ use polylogue_model::read::View;
 
 fn replace(daemon: &test_daemon::TestDaemon, source: String) {
     let status = test_daemon::Call::new("status", serde_json::json!({})).answer(&daemon.daemon);
-    let before = status.value().unwrap()["store"]["revisions"]
+    let before = status.value().unwrap()["store"]["stored_bytes"]
         .as_u64()
         .unwrap();
     std::fs::write(daemon.home.join(".claude/projects/-p/s1.jsonl"), source).unwrap();
     daemon.wait_for(|status| {
-        status["store"]["revisions"].as_u64().unwrap() > before
+        status["store"]["stored_bytes"].as_u64().unwrap() > before
             && status["store"]["search_pending"] == 0
     });
 }
@@ -25,6 +25,11 @@ fn stale_cursor_failures_suggest_rerun() {
         (
             "removed row",
             "messages where words >= 5 | sort by id",
+            View::Transcript,
+        ),
+        (
+            "rewritten session in a row",
+            "messages | sort by id",
             View::Transcript,
         ),
         ("changed links", "session:claude-code:s1", View::Tree),
@@ -52,7 +57,7 @@ fn stale_cursor_failures_suggest_rerun() {
         let page = crate::test_answers::read(response);
         let cursor = page.document.footer.next.expect(case).request;
         match case {
-            "rewritten session" => replace(
+            "rewritten session" | "rewritten session in a row" => replace(
                 &daemon,
                 user("u1", "the question was rewritten after its first page"),
             ),

@@ -10,17 +10,6 @@ pub(super) enum RecordOrder {
     Known(i64),
 }
 
-/// `WITH record_ranks AS (...)`: each message of the session whose key is
-/// parameter 1 (`pk`), with its place in the session's own reading order
-/// (`record_order`).
-macro_rules! record_ranks {
-    () => {
-        "WITH record_ranks AS (SELECT pk,row_number() OVER (ORDER BY session_order,id)-1 AS record_order
-        FROM message WHERE session_pk=?1 AND duplicate_of IS NULL) "
-    };
-}
-pub(super) use record_ranks;
-
 pub(super) fn checked(value: i64) -> Result<u64> {
     u64::try_from(value).map_err(|error| {
         StoreError::stored(0, format!("negative message snapshot ordinal: {error}"))

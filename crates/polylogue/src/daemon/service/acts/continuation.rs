@@ -1,13 +1,12 @@
 //! Continuing a session's work in a new hosted session (`resume --in`).
 use super::control::interrupt_turn;
-use super::record::{accepted_act, confirmed_or_degraded, unconfirmed};
+use super::record::{accepted_act, act_report, started};
 use super::running::refuse_wake;
-use super::start::{NewSession, first_turn_of, start_session};
+use super::start::{NewSession, start_session};
 use crate::daemon::service::{Daemon, Failure, error};
 use crate::hosting::SendFailure;
-use crate::protocol::acts::ContinueReply;
+use crate::protocol::acts::ActReport;
 use command_surface::Answer;
-use polylogue_model::live::channel::Channel;
 use polylogue_model::{DeliveryEvent, Reason, SessionId};
 use polylogue_reading::operation::Invocation;
 
@@ -85,12 +84,11 @@ pub(crate) fn briefing(
         Default::default(),
     )?;
     drop(reader);
-    let mut text = format!("Hand-off from {}", c.source);
-    if let Some(at) = &at {
-        text.push_str(&format!(", continuing from {at}"));
-    }
-    text.push_str(":\n");
-    text.push_str(&prepared.text);
+    let text = format!(
+        "{}\n{}",
+        polylogue_model::delivery::hand_off_header(c.source, at.as_ref()),
+        prepared.text
+    );
     let mut refs = vec![format!("session:{}", c.source)];
     refs.extend(at.as_ref().map(polylogue_model::Reference::to_string));
     refs.extend(prepared.refs.iter().cloned());
@@ -112,7 +110,7 @@ pub(crate) fn resume_in(
     d: &Daemon,
     invocation: &Invocation,
     c: &Continuation<'_>,
-) -> Result<Answer<ContinueReply>, Failure> {
+) -> Result<Answer<ActReport>, Failure> {
     let _act: crate::live_acts::ActLock<'_> = d.acts.act_lock(c.request_id);
     // A repeat does not read the source again: its brief may have grown, or
     // its directory gone, since.
@@ -128,7 +126,7 @@ pub(crate) fn resume_in(
                 .get(1)
                 .filter(|r| r.starts_with("message:"))
                 .cloned();
-            (first_turn_of(&act, true)?, at, true)
+            (act_report(d, &act, true)?, at, true)
         }
         None => {
             refuse_wake(invocation)?;
@@ -183,19 +181,10 @@ pub(crate) fn resume_in(
                 .unwrap_or_else(Failure::answer),
         )
     };
-    let missing = unconfirmed(&first);
-    Ok(confirmed_or_degraded(
-        ContinueReply {
-            session: first.session,
-            delivery: c.request_id.to_owned(),
-            channel: Channel::Protocol,
-            outcome: first.outcome,
-            note: first.note,
-            briefed_from: c.source.clone(),
-            at,
-            stop_source,
-            undo: "none: the new session runs on its own; interrupt it to stop it".into(),
-        },
-        missing,
-    ))
+    Ok(started(ActReport {
+        briefed_from: Some(c.source.clone()),
+        at,
+        stop_source: stop_source.map(Box::new),
+        ..first
+    }))
 }

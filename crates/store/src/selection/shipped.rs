@@ -1,6 +1,6 @@
 //! Prepared built-in definitions, shared by readers with the same origin catalog.
 use super::*;
-use polylogue_query::{Bindings, Definitions, plan::CheckedQuery};
+use polylogue_query::{Bindings, Definitions};
 use std::sync::{Arc, Mutex};
 
 static SHIPPED: Mutex<BTreeMap<Vec<String>, Arc<Definitions>>> = Mutex::new(BTreeMap::new());
@@ -19,10 +19,11 @@ pub fn shipped_bindings(origins: &[String]) -> Result<Arc<Definitions>, StoreErr
     let mut definitions = Definitions::new();
     for shipped in polylogue_model::saved_queries::SHIPPED_QUERIES {
         let plan = polylogue_query::plan::prepare(shipped.text, &bindings)?;
-        let nodes = CheckedQuery::check(plan.query_object()?)?.saved_queries()?;
-        let definition = nodes[&plan.query_id().to_string()].clone();
+        let mut stored = Bindings::default();
+        stored.add_stored(&plan.query_objects()?)?;
+        let definition = stored.saved[&plan.query_id().to_string()].clone();
         definitions.insert(shipped.name.into(), definition);
-        definitions.extend(nodes);
+        definitions.extend(stored.saved);
     }
     let definitions = Arc::new(definitions);
     cache.insert(origins.to_vec(), Arc::clone(&definitions));

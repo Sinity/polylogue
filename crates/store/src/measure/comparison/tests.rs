@@ -119,9 +119,9 @@ fn pending_populations_do_not_serve_stale_values_and_single_reads_compute() {
 
 #[test]
 fn cost_comparison_keeps_integer_nano_usd_and_unknown_totals() {
-    // 250 nano-USD an input token; an odd count gives a cost above 2^54
-    // that is not a multiple of four, which a 64-bit float cannot hold.
-    const TOKENS: u64 = 72_057_594_037_929;
+    // 250 nano-USD an input token. The other price gives an odd cost above
+    // 2^53, which a 64-bit float cannot hold.
+    const TOKENS: u64 = 36_028_797_018_965;
     let dir = tempfile::tempdir().unwrap();
     let prices =
         serde_json::from_value(serde_json::json!({"synthetic": {"input":0.001,"output":0}}))
@@ -166,7 +166,6 @@ fn cost_comparison_keeps_integer_nano_usd_and_unknown_totals() {
             .clone()
     };
     let known = i64::try_from(TOKENS * 250).unwrap();
-    assert!(known > 1 << 54 && known % 4 != 0);
     assert_eq!(cost("claude-code:known"), known);
     assert_eq!(cost("claude-code:zero"), 0);
     assert!(cost("chatgpt:unknown").is_null());

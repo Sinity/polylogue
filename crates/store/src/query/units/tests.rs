@@ -45,10 +45,8 @@ fn templates_name_only_known_aliases() {
         for t in [s.key, s.time, s.session_pk]
             .into_iter()
             .chain(s.identity.iter().copied())
-            .chain(s.since)
-            .chain(s.until)
         {
-            let x = a.expand(t).replace("{v}", "0");
+            let x = a.expand(t);
             assert!(!x.contains('{'), "{unit:?}: {t}");
         }
         assert!(!s.from(&a).contains('{'), "{unit:?} from");

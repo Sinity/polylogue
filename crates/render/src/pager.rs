@@ -60,6 +60,8 @@ struct Placed {
     tokens_before: u64,
     // A resumed item can be trimmed again if signing takes more space.
     resumed: Option<Slice>,
+    // Pushed by `push_entry`.
+    transcript: bool,
 }
 
 /// The uncut source of one candidate. Only the part within a page of the
@@ -270,6 +272,8 @@ pub struct PageBuilder {
     framing: ReadFraming,
     budget: PageBudget,
     backwards: bool,
+    /// Whether the item in hand is a transcript entry's. A joint reading
+    /// holds both transcript entries and records.
     transcript: bool,
     origin: Option<ItemPlace>,
     start: Option<ItemPlace>,
@@ -364,12 +368,13 @@ impl PageBuilder {
             return Err(PageError::InvalidPosition);
         }
         self.previous_input = Some((selection, ordinal));
+        self.transcript = false;
         self.push(selection, ordinal, item, None, true)
     }
 
     /// Index costs can rule out a whole later entry without opening its body.
-    /// The caller keeps its indexed key as the exclusive endpoint.
-    pub fn accepts_entry(&mut self, cost: u64) -> bool {
+    /// The next page starts at the entry refused here.
+    pub fn accepts_entry(&mut self, selection: SelectionLocator, cost: u64) -> bool {
         if self.placed.is_empty() {
             return true;
         }
@@ -381,6 +386,9 @@ impl PageBuilder {
             self.ended_by = Some(self.token_end());
         } else if self.bytes >= self.budget.bytes.get() {
             self.ended_by = Some(self.byte_end());
+        }
+        if self.ended_by.is_some() {
+            self.more = Some(ItemPlace::start(selection));
         }
         self.ended_by.is_none()
     }
@@ -566,6 +574,7 @@ impl PageBuilder {
             },
             tokens_before: prior,
             resumed,
+            transcript: self.transcript,
         });
         Ok(PagerPush::Accepted)
     }
@@ -582,13 +591,14 @@ impl PageBuilder {
     }
 
     /// Rows and authored slots differ only in how they seal a placement.
+    /// `origin` is the place the page's own cursor names.
     pub fn finish_records(
         self,
         base: ReadFooter,
+        origin: Option<ItemPlace>,
         mut call: impl FnMut(&ItemPlace, ReadDirection) -> Result<ReadyCall, PageError>,
     ) -> Result<ReadPage, PageError> {
         let backwards = self.backwards;
-        let origin = self.origin;
         self.finish_with(|interval| {
             let (previous, next) = if backwards {
                 (interval.more, origin)
@@ -706,6 +716,7 @@ impl PageBuilder {
             }
             self.ended_by = Some(self.byte_end());
             self.more = Some(last.lower);
+            self.transcript = last.transcript;
             if self.transcript || self.placed.is_empty() {
                 if let Some(slice) = last.resumed {
                     self.pending = Some(slice);
@@ -753,20 +764,19 @@ impl PageBuilder {
             (near, far)
         };
         let mut completed = Vec::new();
-        if self.transcript {
-            let upper = if self.backwards { self.origin } else { more };
-            for place in self
-                .placed
-                .iter()
-                .map(|p| p.lower)
-                .chain(extra.as_ref().map(|p| p.0))
+        let upper = if self.backwards { self.origin } else { more };
+        for place in self
+            .placed
+            .iter()
+            .filter(|p| p.transcript)
+            .map(|p| p.lower)
+            .chain(extra.as_ref().filter(|_| self.transcript).map(|p| p.0))
+        {
+            if place.selection.record.kind != ReadRecordKind::Presentation
+                && upper.is_none_or(|p| p.selection != place.selection)
+                && completed.last() != Some(&place.selection)
             {
-                if place.selection.record.kind != ReadRecordKind::Presentation
-                    && upper.is_none_or(|p| p.selection != place.selection)
-                    && completed.last() != Some(&place.selection)
-                {
-                    completed.push(place.selection);
-                }
+                completed.push(place.selection);
             }
         }
         let interval = Interval {
@@ -787,9 +797,8 @@ impl PageBuilder {
         }
         if self.backwards {
             items.reverse();
-            if !self.transcript
-                && let Some(first) = first
-            {
+            // A page numbers its rows from its first.
+            if let Some(first) = first {
                 for item in &mut items {
                     if let ItemKind::Fragment { position, .. }
                     | ItemKind::TextPiece { position, .. } = &mut item.kind

@@ -1,13 +1,18 @@
 {
   "sessions": [],
-  "repo_lookups": [
+  "directories": [
     {
       "path": "/work/project",
-      "remote": "https://example.invalid/repo.git",
-      "root_commits": [
-        "abc",
-        "def"
-      ]
+      "at": "2026-10-27T00:00:00Z",
+      "was": {
+        "checkout": {
+          "remote": "https://example.invalid/repo.git",
+          "root_commits": [
+            "abc",
+            "def"
+          ]
+        }
+      }
     }
   ],
   "counts": {

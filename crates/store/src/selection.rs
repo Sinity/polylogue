@@ -1,10 +1,11 @@
 //! Prepared queries and streaming rows bound to one Reader and access scope.
 pub use crate::query::{Param, Program, RowKind};
 use crate::{ReadScopeToken, Reader, SqlValue, StoreError};
+use polylogue_model::query_objects::ResolvedDefinition;
 use polylogue_model::{DocumentId, MessageId, Reference, RevisionReference, SessionId};
 use polylogue_model::{query_objects::FixedReadPopulation, read::ReadTarget};
 use polylogue_query::catalog::{reference_unit, target_unit};
-pub use polylogue_query::plan::{Plan, ResolvedDefinition};
+pub use polylogue_query::plan::Plan;
 use polylogue_query::{
     Options, QueryError, Shape,
     ast::{ConditionKind, Unit},
@@ -19,16 +20,17 @@ use serde_json::Value;
 mod execution;
 pub use execution::bind_execution;
 mod prepare;
-pub(crate) use prepare::{ProvisionalQueries, prepare_query_plan_on, saved_result_id};
+pub(crate) use prepare::{ProvisionalQueries, prepare_query_plan_on, saved_result_id, stored_plan};
 mod shipped;
 pub use shipped::shipped_bindings;
 
 mod keyed;
 use std::{collections::BTreeMap, ops::ControlFlow, sync::Arc};
 
-/// Fields a session reading can project together when its deadline is lifted,
-/// in the order it attempts them individually under a step allowance.
-pub const SESSION_RESPONSE_FIELDS: &[&str] = &["model", "cost", "subagent_cost", "cost_complete"];
+/// The session fields that depend on its responses.
+#[cfg(test)]
+pub(crate) const SESSION_RESPONSE_FIELDS: &[&str] =
+    &["model", "cost", "subagent_cost", "cost_complete"];
 
 /// One field of a session's row: its value as a listing shows it (null when
 /// unknown) and the unit its column kind gives it (dollars, milliseconds).
@@ -72,8 +74,10 @@ pub struct PreparedSelection<'read> {
     execution_options: polylogue_model::query_objects::QueryExecutionOptions,
 }
 impl PreparedSelection<'_> {
-    pub fn query_object(&self) -> Result<polylogue_model::query_objects::QueryObject, StoreError> {
-        Ok(self.plan.query_object()?)
+    pub fn query_objects(
+        &self,
+    ) -> Result<Vec<polylogue_model::query_objects::QueryObject>, StoreError> {
+        Ok(self.plan.query_objects()?)
     }
     pub fn plan(&self) -> &Plan {
         &self.plan
@@ -89,7 +93,7 @@ impl PreparedSelection<'_> {
         &mut self,
         reader: &Reader<'_>,
         near: Option<&NearFn<'_>>,
-    ) -> Result<Option<Arc<crate::vectors::Similarity>>, StoreError> {
+    ) -> Result<(), StoreError> {
         self.program.ranking(reader, near)
     }
 
@@ -359,28 +363,12 @@ impl Reader<'_> {
         let (query_id, saved_definition) = match (references.is_empty(), accepted) {
             (false, _) => (FixedReadPopulation::identity(references)?, None),
             (true, Some(accepted)) => {
-                let ast = &accepted.bound_ast;
-                let root = match &ast.source {
-                    polylogue_query::ast::Source::Saved {
-                        name,
-                        condition: None,
-                        ..
-                    } if ast.attach.is_empty() && ast.transforms.is_empty() => Some(name.as_str()),
-                    _ => None,
-                };
-                let definition = root
-                    .and_then(|root| {
-                        accepted
-                            .definitions
-                            .iter()
-                            .find(|definition| definition.query_id.to_string() == root)
-                    })
-                    .map(|definition| ResolvedDefinition {
-                        name: definition.name.clone(),
-                        revision: definition.revision.clone(),
-                        root: definition.root.clone(),
-                        query_id: definition.query_id,
-                    });
+                let asked = polylogue_query::parse(&accepted.original_text).ok();
+                let definition = asked
+                    .as_ref()
+                    .and_then(polylogue_query::plan::whole_saved_name)
+                    .and_then(|name| accepted.definitions.iter().find(|d| d.name == name))
+                    .cloned();
                 (accepted.context.query, definition)
             }
             (true, None) => {
@@ -395,6 +383,23 @@ impl Reader<'_> {
             }
         };
         self.fixed_selection(references, query_id, saved_definition, &options.clock)
+    }
+
+    /// The query the run `binding` ran, as it asked it, with the columns
+    /// `options` names. Only a run accepted under this build's declarations
+    /// continues.
+    pub fn rerun(
+        &self,
+        binding: &polylogue_model::query_objects::RerunBinding,
+        options: &Options,
+    ) -> Result<Plan, StoreError> {
+        polylogue_query::plan::check_declarations(binding)?;
+        let conn = self.conn()?;
+        let id = binding.context.query;
+        let plan = stored_plan(conn, conn, None, id)?.ok_or_else(|| QueryError::StaleCursor {
+            reason: format!("query:{id} of this run is not stored; run the query again"),
+        })?;
+        self.with_columns(plan.asked_by(binding), options)
     }
 
     /// Compose an already accepted population using the current reader.
@@ -561,28 +566,10 @@ impl Reader<'_> {
             Err(error) => return Err(error),
         };
         let mut row = None;
-        if fields == SESSION_RESPONSE_FIELDS {
-            // Use the same reference population as individual fields,
-            // including sessions that only have recorded events.
-            let keys = self.query_keys(prepared.program())?;
-            if let Some(&pk) = keys.first() {
-                row = self
-                    .query(
-                        &crate::query::fields::session_responses(),
-                        &[SqlValue::Int(pk)],
-                    )?
-                    .pop();
-                if let Some(row) = &mut row {
-                    crate::query::execute::present(prepared.program(), row)?;
-                }
-            }
-            prepared.scope.check()?;
-        } else {
-            self.visit_query_values(prepared.program(), None, |value| {
-                row = Some(value);
-                Ok::<_, StoreError>(ControlFlow::Break(()))
-            })?;
-        }
+        self.visit_query_values(prepared.program(), |value| {
+            row = Some(value);
+            Ok::<_, StoreError>(ControlFlow::Break(()))
+        })?;
         let Some(row) = row else {
             return Ok(Vec::new());
         };
@@ -617,13 +604,12 @@ impl Reader<'_> {
         &self,
         selection: &PreparedSelection<'_>,
         from: crate::read::VisitFrom<&OrderPosition>,
-        near: Option<&NearFn<'_>>,
         mut visit: impl FnMut(SelectionRow) -> Result<ControlFlow<()>, E>,
     ) -> Result<(), E>
     where
         E: From<StoreError>,
     {
-        self.with_selection(selection, near, |_| {
+        self.with_selection(selection, |_| {
             use crate::read::VisitFrom;
             let (after, reverse) = match from {
                 VisitFrom::First => (None, false),
@@ -735,11 +721,10 @@ impl Reader<'_> {
     pub fn visit_occurrences<E: From<StoreError>>(
         &self,
         selection: &PreparedSelection<'_>,
-        near: Option<&NearFn<'_>>,
         capture: bool,
         mut visit: impl FnMut(usize, SelectionRow) -> Result<ControlFlow<()>, E>,
     ) -> Result<(), E> {
-        self.with_selection(selection, near, |_| {
+        self.with_selection(selection, |_| {
             let mut ordinal = 0;
             self.visit_selection_scoped_in_direction(
                 selection,
@@ -814,7 +799,17 @@ impl Reader<'_> {
             })
         };
         if !matches!(cells, Cells::Capture) || !program.needs_enrichment() {
-            return self.visit_page(program, after, None, reverse, -1, |row| emit(row, None));
+            // A reading starts at the hit its session's listing shows.
+            let hits = matches!(cells, Cells::Read) && program.unit == Unit::Sessions;
+            return self.visit_page(program, after, None, reverse, -1, |mut row| {
+                let hit = if hits {
+                    crate::query::execute::snippets(self, program, std::slice::from_mut(&mut row))?
+                        .remove(&0)
+                } else {
+                    None
+                };
+                emit(row, hit)
+            });
         }
         let mut batch = Vec::new();
         let mut flush = |rows: &mut Vec<Value>| {
@@ -847,7 +842,6 @@ impl Reader<'_> {
     pub fn visit_selection_matches<E>(
         &self,
         selection: &PreparedSelection<'_>,
-        near: Option<&NearFn<'_>>,
         visit: impl FnMut(Value) -> Result<ControlFlow<()>, E>,
     ) -> Result<Option<Program>, E>
     where
@@ -862,12 +856,13 @@ impl Reader<'_> {
         else {
             return Ok(None);
         };
-        let program = self
+        let mut program = self
             .with_clock(&options.clock, || {
                 self.lower_bound_plan(&selection.plan, Some(&bound), options)
             })
             .map_err(E::from)?;
-        self.visit_query_values(&program, near, visit)?;
+        program.similarity.clone_from(&selection.program.similarity);
+        self.visit_query_values(&program, visit)?;
         selection.scope.check().map_err(E::from)?;
         Ok(Some(program))
     }
@@ -877,14 +872,13 @@ impl Reader<'_> {
     pub fn with_selection<T, E>(
         &self,
         selection: &PreparedSelection<'_>,
-        near: Option<&NearFn<'_>>,
         run: impl FnOnce(&Program) -> Result<T, E>,
     ) -> Result<T, E>
     where
         E: From<StoreError>,
     {
         selection.check_owner(self).map_err(E::from)?;
-        self.with_query_context(&selection.program, near, || {
+        self.with_query_context(&selection.program, || {
             let result = run(&selection.program);
             selection.scope.check().map_err(E::from)?;
             result
@@ -924,12 +918,11 @@ impl Reader<'_> {
         &self,
         selection: &PreparedSelection<'_>,
         reference: &Reference,
-        near: Option<&NearFn<'_>>,
     ) -> Result<bool, StoreError> {
         if selection.visiting.get() {
             return self.selection_contains_scoped(selection, reference);
         }
-        self.with_selection(selection, near, |_| {
+        self.with_selection(selection, |_| {
             let _visit = VisitGuard {
                 previous: selection.visiting.replace(true),
                 cell: &selection.visiting,

@@ -346,8 +346,12 @@ impl ArchiveLock {
         fs::create_dir_all(archive.paths.segments_dir())?;
         let mut changed = false;
         for file in schema::ARCHIVE_FILES {
-            step("opening and checking an archive file");
             let recorded = json.formats.get(file.schema);
+            step(if recorded != 0 && recorded < file.format() {
+                "converting an archive file to this version's format"
+            } else {
+                "opening and checking an archive file"
+            });
             // A file archive.json records was lost; making it again empty
             // would hide the loss.
             if recorded != 0 && !file.schema.path(&archive.paths).try_exists()? {

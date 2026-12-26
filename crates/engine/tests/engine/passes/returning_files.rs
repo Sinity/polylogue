@@ -233,12 +233,9 @@ fn a_growing_capture_log_appends_to_one_chain() {
     );
 }
 
-/// A parse declares one field shapes per record kind and path (docs/archive.md,
-/// the wire-shape tables). A capture log whose early range holds a capture
-/// read from the page's turns and whose later range holds one read from the
-/// provider's own conversation is read to its end: the two session
-/// declarations have kinds of their own. When they shared one, the writer
-/// refused the later range and the chain stayed short of its end.
+/// A capture log whose early range holds a capture read from the page's turns
+/// and whose later range holds one read from the provider's own conversation
+/// is read to its end, each with its own record kinds.
 #[test]
 fn capture_log_with_mixed_captures_is_read_to_its_end() {
     let w = ClaudeHome::new();

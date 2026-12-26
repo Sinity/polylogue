@@ -3,30 +3,11 @@ use super::*;
 use crate::completion::CommittedParts as Changed;
 use polylogue_model::query_objects::{QueryObject, QueryRun, QueryRunOutcome};
 
-/// A closed batch, each query checked when it was prepared. Only immutable
-/// bodies and the selection guard cross writers.
+/// The queries of one authored request. Only immutable bodies and the
+/// selection guard cross writers.
 pub(super) struct PreparedObjects {
-    selected: saved::Selection,
-    queries: crate::selection::ProvisionalQueries,
-}
-impl PreparedObjects {
-    pub(super) fn validate(
-        published: &rusqlite::Transaction<'_>,
-        selected: &saved::Selection,
-        queries: crate::selection::ProvisionalQueries,
-    ) -> Result<Option<Self>> {
-        if queries.objects().next().is_none() {
-            return Ok(None);
-        }
-        for object in queries.objects() {
-            // A later authored refusal may leave this batch on its own.
-            crate::query_objects::validate_result_bindings(published, object)?;
-        }
-        Ok(Some(Self {
-            selected: selected.clone(),
-            queries,
-        }))
-    }
+    pub(super) selected: saved::Selection,
+    pub(super) objects: Vec<QueryObject>,
 }
 
 /// Space reserved before a read, consumed by its completed execution record.
@@ -37,7 +18,7 @@ pub struct HistorySlot {
 }
 
 pub(super) struct History {
-    pub(super) object: Option<QueryObject>,
+    pub(super) objects: Vec<QueryObject>,
     pub(super) run: QueryRun,
     pub(super) outcome: QueryRunOutcome,
 }
@@ -46,7 +27,7 @@ impl HistorySlot {
     /// Commit one whole execution record before returning a successful read.
     pub fn record(
         self,
-        object: Option<QueryObject>,
+        objects: Vec<QueryObject>,
         run: QueryRun,
         outcome: QueryRunOutcome,
     ) -> Result<()> {
@@ -54,7 +35,7 @@ impl HistorySlot {
             let (reply, wait) = sync_channel(1);
             self.slot.push(UserMsg::History(
                 Box::new(History {
-                    object,
+                    objects,
                     run,
                     outcome,
                 }),
@@ -81,17 +62,18 @@ impl ArchiveSender {
         })
     }
 
-    /// Stores the question before a response exposes its reference.
-    pub fn query_object(
+    /// Stores a question, after the saved ones it names, before a response
+    /// exposes its reference.
+    pub fn query_objects(
         &self,
-        object: QueryObject,
+        objects: Vec<QueryObject>,
         parent: Option<Arc<ParentLifetime>>,
     ) -> Result<()> {
         crate::read::limit::ReadLimit::during_stage("query question acknowledgement", || {
             let (reply, wait) = sync_channel(1);
             self.send_user(
                 super::Queue::Queries,
-                UserMsg::QueryObject(Box::new(object), parent, reply),
+                UserMsg::QueryObjects(objects, parent, reply),
             )?;
             wait.recv()
                 .map_err(|std::sync::mpsc::RecvError| self.0.gone())?
@@ -101,7 +83,7 @@ impl ArchiveSender {
     /// Commits the execution's question, when supplied, with the beginning.
     pub fn begin_query_run(
         &self,
-        object: Option<QueryObject>,
+        objects: Vec<QueryObject>,
         run: QueryRun,
         parent: Option<Arc<ParentLifetime>>,
     ) -> Result<()> {
@@ -109,7 +91,7 @@ impl ArchiveSender {
             let (reply, wait) = sync_channel(1);
             self.send_user(
                 super::Queue::Queries,
-                UserMsg::QueryRun(object.map(Box::new), Box::new(run), parent, reply),
+                UserMsg::QueryRun(objects, Box::new(run), parent, reply),
             )?;
             wait.recv()
                 .map_err(|std::sync::mpsc::RecvError| self.0.gone())?
@@ -128,44 +110,36 @@ impl ArchiveSender {
 }
 
 impl WriterThread {
-    pub(super) fn write_prepared_objects(
-        &mut self,
-        prepared: PreparedObjects,
-    ) -> Result<Vec<QueryObject>> {
+    pub(super) fn write_prepared_objects(&mut self, prepared: PreparedObjects) -> Result<()> {
         prepared.selected.check(&self.shared.location)?;
         let tx = self.begin()?;
         let number = self.bump(&tx)?;
         let before = tx.total_changes();
-        let mut selected_statements = Vec::new();
-        for object in prepared.queries.objects() {
+        for object in &prepared.objects {
             crate::fault::check("write.definition", "")?;
-            if let Some(selected) = crate::query_objects::apply_object(&tx, object, number)? {
-                selected_statements.push(selected);
-            }
+            crate::query_objects::apply_objects(&tx, std::slice::from_ref(object), number)?;
         }
         if tx.total_changes() == before {
             tx.rollback()?;
         } else {
             self.commit_selected(tx, number, Changed::QUERY_RECORDS, &prepared.selected)?;
         }
-        Ok(selected_statements)
+        Ok(())
     }
 
     /// A run and any question or outcome supplied with it are one commit.
     pub(super) fn write_query_run(
         &mut self,
-        object: Option<&QueryObject>,
+        objects: &[QueryObject],
         run: &QueryRun,
         outcome: Option<&QueryRunOutcome>,
     ) -> Result<()> {
-        if let Some(object) = object {
-            if run.query_id != Some(object.id) {
-                return Err(StoreError::Invalid(
-                    "query run names another question".into(),
-                ));
-            }
-            crate::query_objects::check_object(object.clone())?;
-            crate::query_objects::validate_result_bindings(&self.conn, object)?;
+        if let Some(asked) = objects.last()
+            && run.query_id != Some(asked.id)
+        {
+            return Err(StoreError::Invalid(
+                "query run names another question".into(),
+            ));
         }
         if let Some(outcome) = outcome {
             crate::query_objects::validate_run_outcome(outcome)?;
@@ -181,9 +155,7 @@ impl WriterThread {
         let tx = self.begin()?;
         let commit_number = self.bump(&tx)?;
         let before = tx.total_changes();
-        if let Some(object) = object {
-            crate::query_objects::apply_object(&tx, object, commit_number)?;
-        }
+        crate::query_objects::apply_objects(&tx, objects, commit_number)?;
         crate::query_objects::apply_run(&tx, run, commit_number)?;
         if let Some(outcome) = outcome {
             crate::query_objects::apply_run_outcome(&tx, outcome)?;
@@ -196,13 +168,11 @@ impl WriterThread {
         Ok(())
     }
 
-    pub(super) fn write_query_object(&mut self, object: &QueryObject) -> Result<()> {
-        crate::query_objects::check_object(object.clone())?;
-        crate::query_objects::validate_result_bindings(&self.conn, object)?;
+    pub(super) fn write_query_objects(&mut self, objects: &[QueryObject]) -> Result<()> {
         let tx = self.begin()?;
         let commit_number = self.bump(&tx)?;
         let before = tx.total_changes();
-        crate::query_objects::apply_object(&tx, object, commit_number)?;
+        crate::query_objects::apply_objects(&tx, objects, commit_number)?;
         if tx.total_changes() != before {
             self.commit(tx, commit_number, Changed::QUERY_RECORDS)?;
         } else {

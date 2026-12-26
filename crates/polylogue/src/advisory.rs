@@ -155,7 +155,7 @@ fn matches_file(
                 Reference::Repo(repo)
                     if !token.is_absolute()
                         && normalize(token).as_ref() == Some(&target)
-                        && reader.repo_under(&cwd.to_string_lossy(), repo)? =>
+                        && reader.repository_named(&cwd.to_string_lossy(), repo)? =>
                 {
                     return Ok(true);
                 }

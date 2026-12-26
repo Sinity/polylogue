@@ -75,12 +75,11 @@ fn message_ordinal_seek_uses_stored_physical_order() {
         .select_messages(&SessionId::parse("codex:ordinal").unwrap(), false)
         .unwrap();
     for (ordinal, id) in ["codex:z", "codex:a", "codex:m"].into_iter().enumerate() {
-        let expected = selected
+        let located = selected
             .locate(&MessageId::parse(id).unwrap())
             .unwrap()
             .unwrap();
-        let located = selected.locate_ordinal(ordinal as u64).unwrap().unwrap();
-        assert_eq!(located, expected);
+        assert_eq!(located.message, ordinal);
         assert_eq!(
             reader
                 .message_order(&MessageId::parse(id).unwrap())
@@ -88,8 +87,6 @@ fn message_ordinal_seek_uses_stored_physical_order() {
             Some(ordinal as u64)
         );
     }
-    assert_eq!(selected.locate_ordinal(3).unwrap(), None);
-    assert_eq!(selected.locate_ordinal(u64::MAX).unwrap(), None);
     assert!(
         reader
             .messages(&SessionId::parse("codex:ordinal").unwrap(), false)

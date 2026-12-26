@@ -209,7 +209,7 @@ fn stale_alias_keeps_old_revision_and_the_input() {
 }
 
 #[test]
-fn equal_decoded_read_keeps_its_body_without_a_revision() {
+fn an_equal_compressed_copy_stores_no_byte_and_no_revision() {
     let w = ClaudeHome::new();
     let dir = w.home.join(".codex/sessions");
     std::fs::create_dir_all(&dir).unwrap();
@@ -243,13 +243,18 @@ fn equal_decoded_read_keeps_its_body_without_a_revision() {
     .unwrap();
     let pass = e.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
-    let mut body = Vec::new();
-    e.blobs
-        .read_plain(&hash, whole.len() as u64, || Ok(()))
+    // The chain holds the copy's bytes already, so it is the copy's original.
+    assert!(matches!(
+        e.blobs.extent(&hash),
+        Err(polylogue_store::StoreError::NotFound(_))
+    ));
+    let (head, chain) = e
+        .archive
+        .open_latest_chain("codex:rollout:body-native@test-machine")
         .unwrap()
-        .read_to_end(&mut body)
         .unwrap();
-    assert_eq!(body, whole);
+    let stored = chain.read_range(&e.blobs, 0, head.length).unwrap();
+    assert_eq!(stored, whole);
     assert_eq!(
         w.count("SELECT count(*) AS n FROM inputs.revision WHERE input='codex:rollout:body-native@test-machine'"),
         2

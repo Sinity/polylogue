@@ -53,12 +53,9 @@ fn read(d: &Daemon, target: &str, hide: bool) -> ReadPage {
     .map(str::to_owned)
     .collect::<Vec<_>>();
     let parsed = crate::cli::line::parse(&words, false).unwrap();
-    assert_eq!(
-        parsed.selection,
-        Some(crate::cli::line::SelectionWord::Text(target.to_owned()))
-    );
+    assert_eq!(parsed.request.arguments.selection.as_deref(), Some(target));
     let steps = parsed
-        .steps
+        .written
         .into_iter()
         .map(|step| step.step)
         .collect::<Vec<_>>();
@@ -221,7 +218,7 @@ fn historical_call(
     ];
     let parsed = crate::cli::line::parse(&words, false).unwrap();
     let steps = parsed
-        .steps
+        .written
         .into_iter()
         .map(|step| step.step)
         .collect::<Vec<_>>();

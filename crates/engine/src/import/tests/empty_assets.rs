@@ -1,8 +1,7 @@
 use super::*;
 use polylogue_model::{BlobHash, MessageId};
-use polylogue_store::Batch;
 use polylogue_store::assets::{AssetMatch, AttachmentState};
-use polylogue_store::source_read::{RawRange, ReadRoute};
+use polylogue_store::{Batch, Change};
 use polylogue_testkit::ClaudeHome;
 use std::io::{Read, Seek, SeekFrom, Write};
 
@@ -58,17 +57,6 @@ fn import(engine: &mut Engine, path: &Path) {
     let report = engine.import(&[path.to_path_buf()]).unwrap();
     assert!(report.refused.is_empty(), "{report:?}");
     assert!(report.work.errors.is_empty(), "{report:?}");
-}
-
-fn observed(reader: &polylogue_store::Reader<'_>, member: &str) -> polylogue_store::ImportMember {
-    let rows = reader.query(
-        "SELECT details_json FROM inputs.observation WHERE json_extract(details_json,'$.import.member')=?1",
-        &[polylogue_store::SqlValue::Text(member.into())],
-    ).unwrap();
-    assert_eq!(rows.len(), 1);
-    let details: serde_json::Value =
-        serde_json::from_str(rows[0]["details_json"].as_str().unwrap()).unwrap();
-    serde_json::from_value(details["import"].clone()).unwrap()
 }
 
 fn available(engine: &Engine) -> AssetMatch {
@@ -181,19 +169,6 @@ fn unavailable(engine: &Engine) {
     assert!(resolution.matches.is_empty());
 }
 
-fn no_empty_input(engine: &Engine) {
-    let reader = engine.reads.reader().unwrap();
-    let rows = reader
-        .query(
-            "SELECT member FROM import_member WHERE input=?1 AND body_hash IS NOT NULL",
-            &[polylogue_store::SqlValue::Text(
-                BlobHash::of(b"").to_string(),
-            )],
-        )
-        .unwrap();
-    assert!(rows.is_empty());
-}
-
 #[test]
 fn unrelated_empty_blob_does_not_supply_a_missing_import_member() {
     let home = ClaudeHome::new();
@@ -202,81 +177,6 @@ fn unrelated_empty_blob_does_not_supply_a_missing_import_member() {
     import(&mut engine, &provider);
     unrelated_empty_blob(&engine);
     unavailable(&engine);
-}
-
-#[test]
-fn mismatched_source_reads_cannot_borrow_an_empty_body() {
-    for invalid in ["absent", "machine", "path", "range", "hash"] {
-        let home = ClaudeHome::new();
-        let provider = package(&home, false, false);
-        let (mut engine, _lock) = engine(&home, 1024);
-        import(&mut engine, &provider);
-        unrelated_empty_blob(&engine);
-        let namespace = observed(&engine.reads.reader().unwrap(), "conversations.json").import_id;
-        let path = home.dir.path().join(MEMBER);
-        std::fs::write(&path, b"").unwrap();
-        let prepared = engine
-            .archive
-            .prepare_bytes(std::fs::File::open(&path).unwrap())
-            .unwrap();
-        let mut observation = engine.config.observation(&path, None);
-        observation.import = Some(polylogue_store::ImportMember {
-            not_expanded: None,
-            version: 1,
-            import_id: namespace,
-            member: MEMBER.into(),
-            authorship: None,
-            format: Some("export-file".into()),
-        });
-        let mut source_read = crate::source_read::SourceReadContext::of(
-            &engine.config,
-            &path,
-            "export-file",
-            ReadRoute::ExplicitImport,
-        )
-        .finish(RawRange { start: 0, end: 0 }, prepared.hash());
-        match invalid {
-            "machine" => source_read.source.machine = "another-machine".into(),
-            "path" => source_read.source.path_bytes = b"/synthetic/another-empty".to_vec(),
-            "range" => source_read.range = RawRange { start: 1, end: 1 },
-            "hash" => source_read.hash = BlobHash::of(b"different"),
-            _ => {}
-        }
-        let result = engine.writer.store_bytes(
-            prepared,
-            Batch {
-                input: InputKey {
-                    id: BlobHash::of(b"").to_string(),
-                    format: "export-file".into(),
-                    route: polylogue_model::Route::Export,
-                },
-                change: Change::First,
-                observation: Some(observation),
-                continues: false,
-                new_blob: None,
-                blobs: vec![],
-                length: 0,
-                parse: vec![],
-                capture_read: (invalid != "absent").then_some(source_read),
-                release: Default::default(),
-            },
-        );
-        if invalid != "absent" {
-            assert!(
-                result.is_err(),
-                "mismatched {invalid} source read was accepted"
-            );
-        } else {
-            // Without a read, the reader cannot attribute an empty blob.
-            result.unwrap();
-            engine
-                .writer
-                .followed(engine.writer.archive().committed_position(), None)
-                .unwrap();
-        }
-        unavailable(&engine);
-        no_empty_input(&engine);
-    }
 }
 
 #[test]
@@ -304,12 +204,8 @@ fn saved_empty_selection_refuses_a_real_nonempty_source_rewrite() {
                 },
                 change: Change::Rewritten,
                 observation: Some(engine.config.observation(&path, None)),
-                continues: false,
-                new_blob: None,
-                blobs: vec![],
                 length: b"replacement bytes".len() as u64,
                 parse: vec![],
-                capture_read: None,
                 release: Default::default(),
             },
         )

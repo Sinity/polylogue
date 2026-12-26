@@ -287,7 +287,48 @@ pub(crate) fn refill(conn: &Connection) -> Result<u64> {
         [],
     )?;
     crate::alternates::project(conn)?;
-    Ok(waiting as u64 + super::prose::queue::refill(conn)?)
+    let waiting = waiting as u64 + super::prose::queue::refill(conn)?;
+    mark_refill(conn)?;
+    Ok(waiting)
+}
+
+/// Meta: the last text and prose owner queued when the index was filled or
+/// its search group was. What is queued later comes from new lines.
+const REFILL: &str = "search_refill";
+
+pub(crate) fn mark_refill(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO main.meta(key, value) SELECT ?1, json_array(
+             (SELECT max(text_id) FROM main.output_pending),
+             (SELECT max(owner) FROM main.prose_pending))",
+        [REFILL],
+    )?;
+    Ok(())
+}
+
+/// Whether a text queued by the last refill still waits.
+pub(crate) fn refilling(conn: &Connection) -> Result<bool> {
+    conn.scalar(
+        "SELECT EXISTS (SELECT 1 FROM main.meta m WHERE m.key = ?1 AND (
+             EXISTS (SELECT 1 FROM main.output_pending WHERE text_id <= m.value ->> 0)
+             OR EXISTS (SELECT 1 FROM main.prose_pending WHERE owner <= m.value ->> 1)))",
+        [REFILL],
+    )
+}
+
+/// Whether a waiting text is the first of its session, which no search
+/// finds until it is taken in. For a queue of bounded length.
+pub(crate) fn new_session_waits(conn: &Connection) -> Result<bool> {
+    conn.scalar(
+        "SELECT EXISTS (SELECT 1 FROM main.prose_pending p
+             JOIN main.block b ON b.pk = p.owner / 2
+             JOIN main.message m ON m.pk = b.message_pk
+             WHERE p.owner % 2 = 0 AND NOT EXISTS (
+                 SELECT 1 FROM main.message o JOIN main.block e ON e.message_pk = o.pk
+                 WHERE o.session_pk = m.session_pk AND o.session_order < m.session_order
+                   AND e.text_id IS NOT NULL))",
+        [],
+    )
 }
 
 /// The caller holds the directory exclusively, before the writer pins it.

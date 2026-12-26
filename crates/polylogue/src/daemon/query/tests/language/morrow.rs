@@ -484,3 +484,21 @@ fn shared_prefix_text_mode_selects_prefixes_while_a_word_stays_exact() {
         assert_eq!(actual, expected, "{text}");
     }
 }
+
+/// `FACTS.md`, reference links: the prompt that names another session.
+#[test]
+fn reference_links_say_how_each_was_found() {
+    let w = Morrow::build(MorrowSet::Main);
+    let pool = w.reads();
+    let r = pool.reader().unwrap();
+    let found = q(&r, "session_links where kind:reference");
+    let [link] = rows(&found) else {
+        panic!("one reference link: {found}");
+    };
+    assert_eq!(
+        (s(&link["parent"]), s(&link["child"])),
+        ("#4".into(), "#2".into())
+    );
+    assert_eq!(link["reason"], "mention");
+    assert_eq!(link["evidence"], "a session named in the message's text");
+}

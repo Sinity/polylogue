@@ -10,12 +10,12 @@
 //! zero is the simplest case, so shrinking a failure gives a smaller
 //! activity.
 
-use super::schedule::{Interruption, Schedule, ScheduleStep, is_export, is_rollout};
 use polylogue_testkit::File;
 use polylogue_testkit::activity::{
     Activity, ActivityPart, Body, Change, ChangeHow, Copy, HarnessEntry, ResponseRecord,
     ToolResult, Transcript,
 };
+use polylogue_testkit::schedule::{Interruption, Schedule, ScheduleStep, is_export, is_rollout};
 use proptest::prelude::*;
 use serde_json::json;
 
@@ -71,25 +71,25 @@ pub fn delivered_files() -> impl Strategy<Value = (Vec<File>, Schedule)> {
             let mut files = activity.claude_code_files();
             files.extend(rollouts(&mut Choices::new(choices)));
             if conversations > 0 {
-                files.push(super::schedule::chatgpt_export(
+                files.push(polylogue_testkit::schedule::chatgpt_export(
                     "conversations.json",
                     conversations,
                 ));
                 if newer {
-                    files.push(super::schedule::newer_chatgpt_export(
+                    files.push(polylogue_testkit::schedule::newer_chatgpt_export(
                         "conversations-later.json",
                         conversations,
                     ));
                 }
                 if claude_ai {
-                    files.push(super::schedule::claude_ai_export(
+                    files.push(polylogue_testkit::schedule::claude_ai_export(
                         "claude-conversations.json",
                         conversations.min(4),
                     ));
                 }
             }
             if conversations % 2 == 1 {
-                files.push(super::schedule::gemini_document("document"));
+                files.push(polylogue_testkit::schedule::gemini_document("document"));
             }
             let schedule = schedule(&files);
             (Just(files), schedule)
@@ -234,12 +234,15 @@ pub fn schedule(files: &[File]) -> impl Strategy<Value = Schedule> + use<> {
     let lens: Vec<usize> = files.iter().map(|f| f.bytes.len()).collect();
     let watched: Vec<bool> = files.iter().map(|f| !is_export(f)).collect();
     let rollout: Vec<bool> = files.iter().map(is_rollout).collect();
-    let document: Vec<bool> = files.iter().map(super::schedule::is_document).collect();
+    let document: Vec<bool> = files
+        .iter()
+        .map(polylogue_testkit::schedule::is_document)
+        .collect();
     let cuts = files
         .iter()
         .map(|file| {
             // A document is written whole: part of one is not its bytes.
-            if is_export(file) || super::schedule::is_document(file) {
+            if is_export(file) || polylogue_testkit::schedule::is_document(file) {
                 return Just(Vec::new()).boxed();
             }
             // The bytes that continue a character: a cut there splits it.
@@ -258,7 +261,7 @@ pub fn schedule(files: &[File]) -> impl Strategy<Value = Schedule> + use<> {
     let exports = watched.iter().filter(|watched| !**watched).count();
     (
         cuts,
-        prop_oneof![Just(super::schedule::WHOLE_FILES), 128u64..2048],
+        prop_oneof![Just(polylogue_testkit::schedule::WHOLE_FILES), 128u64..2048],
         prop::collection::vec((any::<prop::sample::Index>(), any::<bool>()), exports),
         // Writes to a tool database, where the files include a rollout.
         prop::collection::vec(

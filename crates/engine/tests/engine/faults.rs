@@ -8,6 +8,7 @@ use polylogue_store::fault::{self, Action};
 use polylogue_testkit::{Morrow, MorrowSet, session};
 use std::fs;
 
+mod chain_cases;
 mod older_chains;
 mod reparse;
 mod repeated_chains;

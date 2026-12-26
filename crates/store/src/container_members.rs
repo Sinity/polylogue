@@ -2,12 +2,8 @@
 //! lengths fit, the kind and format are named, and no container holds itself.
 //! Records a membership, with every container it is nested in, in
 //! `inputs.container` and `inputs.container_member`.
-use crate::{Batch, InContainer, Result, StoreError};
+use crate::{InContainer, Result, StoreError};
 use rusqlite::{Connection, params};
-pub(crate) fn container_of(batch: &Batch) -> Option<&InContainer> {
-    batch.observation.as_ref()?.container.as_ref()
-}
-
 /// The membership's shape, through every container it is nested in.
 pub(crate) fn check_shape(container: &InContainer) -> Result<InContainer> {
     let mut level = Some(container);

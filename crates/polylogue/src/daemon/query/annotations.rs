@@ -134,7 +134,7 @@ fn visit(
     (|| -> Result<(), crate::daemon::Failure> {
         let options = super::execution_options(reader, &ask, 0)?;
         let prepared = reader.prepare_query_selection(&text, &options)?;
-        reader.visit_query_values(prepared.program(), None, |value| {
+        reader.visit_query_values(prepared.program(), |value| {
             row(&value);
             Ok::<_, crate::daemon::Failure>(std::ops::ControlFlow::Continue(()))
         })

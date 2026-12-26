@@ -6,7 +6,7 @@ export const FIREFOX_GECKO_ID = "polylogue-browser-capture@sinity.dev";
 export const runtimeFiles = Object.freeze([
   "manifest.json",
   "src/actions/chatgpt.js", "src/background.js",
-  "src/background/base64.js", "src/background/capture.js",
+  "src/background/capture.js",
   "src/background/chat_actions.js",
   "src/background/import_job.js", "src/background/import_checkpoint.js",
   "src/background/host.js", "src/background/main.js", "src/background/notes.js",
@@ -14,7 +14,7 @@ export const runtimeFiles = Object.freeze([
   "src/background/tabs.js",
   "src/content/chatgpt.js", "src/content/claude.js", "src/content/gemini.js",
   "src/content/grok.js", "src/content/page.js", "src/content/panel.js",
-  "src/providers.js", "src/capture_state.js", "src/popup.html", "src/popup.js", "src/wording.js",
+  "src/bytes.js", "src/providers.js", "src/capture_state.js", "src/popup.html", "src/popup.js", "src/wording.js",
 ]);
 
 export function browserVersion(raw) {

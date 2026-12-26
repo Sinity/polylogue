@@ -2,7 +2,6 @@
 //! What it shows), over a real daemon's status with the fill's facts set
 //! by hand.
 use super::*;
-use crate::protocol::status::time_left::{KindLeft, TimeLeft, WorkKind};
 use polylogue_store::index::file::IndexStart;
 
 /// A caught-up daemon's status, owned, to set a fill's facts on.
@@ -16,17 +15,14 @@ fn status_of(daemon: &crate::test_daemon::TestDaemon) -> Answer {
     }
 }
 
-fn parsing(kind: WorkKind, pending: u64, left: Option<[u64; 2]>) -> KindLeft {
-    KindLeft {
-        kind,
-        pending,
-        unit: String::new(),
-        estimated: true,
-        at_least: false,
-        per_second: None,
-        rate_seconds: None,
-        left_seconds: left,
-        words: String::new(),
+/// The work `name` with `left` of it to do, in the time given.
+fn row(name: &str, left: u64, time: Option<[u64; 2]>, missing: Vec<Missing>) -> Stage {
+    Stage {
+        name: name.to_owned(),
+        total: Some(left),
+        left_seconds: time,
+        missing,
+        ..Stage::default()
     }
 }
 
@@ -37,19 +33,25 @@ fn rebuilding(mut status: Answer, messages: u64, pending: u64) -> Answer {
     let store = status.store.as_mut().unwrap();
     store.index_start = Some(IndexStart::TablesChanged);
     store.messages = messages;
-    status.missing = vec![
-        Missing::files(MissingKind::FilesNotRead, "claude-code", 25_818),
-        Missing::files(MissingKind::FilesNotRead, "hook-spool", 5_589),
+    let files = |kind, count| vec![Missing::counted(kind, count, false)];
+    status.work = vec![
+        Stage {
+            estimated: true,
+            ..row(
+                stages::PARSING,
+                pending,
+                Some([6_424, 9_259]),
+                files(MissingKind::IndexBuilding, 25_818),
+            )
+        },
+        row(
+            stages::PARSING_HOOKS,
+            5_589,
+            Some([6_641, 15_438]),
+            files(MissingKind::FilesNotRead, 5_589),
+        ),
+        row(stages::SEARCH, 72_385, None, Vec::new()),
     ];
-    status.time_left = Some(TimeLeft {
-        kinds: vec![
-            parsing(WorkKind::Parsing, pending, Some([6_424, 9_259])),
-            parsing(WorkKind::ParsingHooks, 5_589, Some([6_641, 15_438])),
-            parsing(WorkKind::Search, 72_385, None),
-        ],
-        left_seconds: None,
-        words: String::new(),
-    });
     status
 }
 
@@ -126,7 +128,10 @@ fn status_clone(status: &Answer) -> Answer {
 fn before_an_estimate_the_rebuild_counts_files_or_messages() {
     let daemon = crate::test_daemon::start("synthetic source");
     let mut status = rebuilding(status_of(&daemon), 2, 0);
-    status.time_left = None;
+    for row in &mut status.work {
+        row.total = None;
+        row.left_seconds = None;
+    }
     let read = status
         .files
         .as_ref()
@@ -137,7 +142,7 @@ fn before_an_estimate_the_rebuild_counts_files_or_messages() {
         of(&status, [], 0).words,
         "rebuilding the index: 1 of 31,408 files parsed · not enough yet to say how long"
     );
-    status.files.as_mut().unwrap().from_previous_run = true;
+    status.files.as_mut().unwrap().counting = true;
     assert_eq!(
         of(&status, [], 0).words,
         "rebuilding the index: 2 messages so far · not enough yet to say how long"
@@ -168,10 +173,10 @@ fn a_problem_that_needs_the_machine_changed_leads_a_rebuild() {
     );
     status.store.as_mut().unwrap().index_start = None;
     assert_eq!(of(&status, [note.clone(), denied.clone()], 0).words, note);
-    // A status caught up has no fill running, whatever an older snapshot
-    // of the index still records.
+    // With nothing left to do no fill is running, whatever an older
+    // snapshot of the index still records.
     status.store.as_mut().unwrap().index_start = Some(IndexStart::TablesChanged);
-    status.caught_up = true;
+    status.work = Vec::new();
     assert_eq!(of(&status, [note.clone(), denied], 0).words, note);
 }
 
@@ -188,7 +193,7 @@ fn stalled_capture_leads_the_headline() {
         });
     });
     let status = status_of(&daemon);
-    assert!(!status.caught_up && !status.caught_up_recently);
+    assert!(!status.caught_up);
     assert_eq!(status.headline.state, HeadlineState::Problem);
     assert!(
         status.headline.words.starts_with("capture stalled since ")

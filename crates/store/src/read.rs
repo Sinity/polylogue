@@ -32,14 +32,13 @@ mod object;
 pub use object::{ObjectRead, ObjectRecord};
 pub(crate) mod completeness;
 mod pending_chains;
-pub use completeness::{COUNT_BOUND, FileCount, FileCounts, FileState, MissingNow, ParserContract};
+pub use completeness::{COUNT_BOUND, FileCount, FileCounts, FileState, ParserContract};
 mod captured;
 mod cursor_index_instance;
 pub use cursor_index_instance::{authenticate as authenticate_cursor, open_cursor};
 mod chain_state;
 mod hook_fields;
 mod import_counts;
-mod input_totals;
 mod known_inputs;
 mod working_directories;
 pub use import_counts::{ImportCounts, ImportRecordOutcomes, ImportedInput};
@@ -51,12 +50,11 @@ pub use revisions::RevisionPoint;
 mod tool_outcomes;
 mod tool_pairs;
 pub use captured::CapturedSession;
-pub use pending_chains::{ChainCounts, FailedChain, OrderKey, Page, PendingChain};
+pub(crate) use pending_chains::reads_path;
+pub use pending_chains::{FailedChain, PendingChain};
 pub(crate) use tool_pairs::tool_result_reference;
-mod order;
-mod record_seek;
-pub use record_seek::PhysicalRecordCounts;
 mod notices;
+mod order;
 mod rows;
 pub(crate) mod session_counts;
 mod snapshot_cache;
@@ -311,21 +309,6 @@ row! {
     }
 }
 
-row! {
-    /// An input's latest revision, and whether its bytes came in through an
-    /// import.
-    struct LatestRevisionOf {
-        length: u64,
-        produced: String,
-        chain: i64,
-        number: i64,
-    }
-    statements {
-        const OF_INPUT = "SELECT length, kind AS produced, chain, number FROM inputs.revision
-            WHERE input = ?1 ORDER BY number DESC LIMIT 1";
-    }
-}
-
 /// Read-only connections to one archive, reused across requests.
 /// `max_readers` connections serve every read; one more is kept for the
 /// [`ConnectionClass::Interactive`] checkouts, so status, completion and brief answers
@@ -339,7 +322,6 @@ pub struct ReadPool {
     cache_kib: i64,
     counts: Mutex<crate::query::execute::CountCache>,
     side_files: snapshot_cache::SnapshotCache<(i64, Vec<SideFiles>)>,
-    input_totals: snapshot_cache::SnapshotCache<input_totals::InputTotalsAt>,
     session_counts: snapshot_cache::SnapshotCache<session_counts::Count>,
     /// Wakes waiting checkouts when the access scope changes.
     _scope_wake: Arc<scope::ResetWake>,
@@ -471,45 +453,11 @@ pub struct KnownInput {
     pub committed_at: u64,
 }
 
-/// The archive's latest revision of an input, without its index state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ArchivedChain {
-    /// The observed head, including appends and returns to a prior chain.
-    pub revision: i64,
-    pub chain: i64,
-    pub imported: bool,
-    pub stored: u64,
-}
-
-impl ArchivedChain {
-    pub(crate) fn latest(conn: &Connection, id: &str) -> Result<Option<Self>> {
-        let Some(LatestRevisionOf {
-            length,
-            produced,
-            chain,
-            number,
-        }) = conn.maybe(&LatestRevisionOf::OF_INPUT, [id])?
-        else {
-            return Ok(None);
-        };
-        let imported = crate::input_rows::RevisionKind::from_name(&produced)
-            .ok_or_else(|| StoreError::stored(1, format!("unknown revision source: {produced}")))?
-            == crate::input_rows::RevisionKind::Imported;
-        Ok(Some(ArchivedChain {
-            revision: number,
-            chain,
-            imported,
-            stored: length,
-        }))
-    }
-}
-
-/// An input's latest chain: how much of it is stored, whether its bytes
-/// came in through `polylogue import`, and its state in the index.
+/// An input's latest chain: how much of it is stored and its state in the
+/// index.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LatestChain {
     pub chain: i64,
-    pub imported: bool,
     pub stored: u64,
     pub state: polylogue_model::chain::ChainState,
 }
@@ -587,15 +535,11 @@ pub struct Status {
     pub unapplied_markers: u64,
     pub documents: u64,
     pub tool_calls: u64,
-    pub inputs: u64,
-    pub revisions: u64,
-    /// Bytes of input content stored, decoded: what the inputs hold, not
-    /// what the segment log takes on disk.
+    /// Bytes the stored files hold, decoded, each at every version of its
+    /// content that is kept.
     pub stored_bytes: u64,
-    /// Input chains by how they are shown (`model::chain::ChainStatusName`:
-    /// `parsing`, `repeated`, `no_parser`, `done`, `waiting`, `refused`,
-    /// `failed`). Empty in totals read before the chains were counted.
-    pub parse_states: BTreeMap<String, u64>,
+    /// Bytes the stored content takes on disk, compressed and each part once.
+    pub disk_bytes: u64,
     /// The 20 most frequent unread fields.
     pub unused: Vec<(String, u64)>,
     /// The number of distinct unread fields.
@@ -711,7 +655,6 @@ impl ReadPool {
             cache_kib,
             counts: Mutex::default(),
             side_files: Default::default(),
-            input_totals: Default::default(),
             session_counts: Default::default(),
             _scope_wake: scope_wake,
             index_files,
@@ -1928,28 +1871,14 @@ impl Reader<'_> {
         })
     }
 
-    /// Totals for `status`, with every chain shown as the model judges it
-    /// against the origins' parser versions in `contracts`.
-    pub fn status(&self, contracts: &[ParserContract]) -> Result<Status> {
+    /// Totals for `status`.
+    pub fn status(&self) -> Result<Status> {
         limit::ReadLimit::set_stage("status counts");
-        let parse_states = self.chain_counts_at_position(contracts)?.by_status();
-        self.totals(parse_states)
-    }
-
-    /// [`Self::status`] without counting the chains by state, which after a
-    /// start reads every stored file's rows.
-    pub fn status_before_counting(&self) -> Result<Status> {
-        limit::ReadLimit::set_stage("status counts");
-        self.totals(BTreeMap::new())
-    }
-
-    fn totals(&self, parse_states: BTreeMap<String, u64>) -> Result<Status> {
         let c = self.conn()?;
         let count = |sql: &str| -> Result<u64> { c.scalar::<u64>(sql, []) };
         let (messages, tool_calls, transcripts) = self.visible_activity_counts()?;
         let (sessions, sessions_physical) = self.session_counts(transcripts)?;
         let capture = self.read_capture_counts()?;
-        let inputs = self.input_totals()?;
         let (search_pending, search_pending_is_minimum) = search_pending(c, SEARCH_PENDING_BOUND)?;
         Ok(Status {
             // Sessions (as the `sessions` unit lists them) and documents are
@@ -1965,10 +1894,10 @@ impl Reader<'_> {
             ))?,
             documents: count("SELECT count(*) FROM main.document")?,
             tool_calls,
-            inputs: inputs.inputs,
-            revisions: inputs.revisions,
-            stored_bytes: inputs.stored_bytes,
-            parse_states,
+            stored_bytes: count("SELECT coalesce(sum(stored), 0) FROM main.chain_total")?,
+            disk_bytes: count(
+                "SELECT coalesce(sum(committed_length), 0) FROM inputs.segment_file",
+            )?,
             unused: capture.top,
             unused_fields: capture.fields,
             capture_faults: capture.faults,
@@ -2079,7 +2008,7 @@ impl Reader<'_> {
         let Some(chain) = chain else {
             return Ok(self
                 .latest_stored_chain(input)?
-                .map(|latest| (latest.chain, latest.stored)));
+                .map(|latest| (latest.chain, latest.length)));
         };
         let length = crate::source::chain_length(self.conn()?, input, chain)?;
         Ok(length.map(|length| (chain, length)))
@@ -2225,25 +2154,18 @@ impl Reader<'_> {
     }
 
     /// The latest committed chain, for callers comparing source bytes.
-    pub fn latest_stored_chain(&self, id: &str) -> Result<Option<ArchivedChain>> {
-        ArchivedChain::latest(self.conn()?, id)
+    pub fn latest_stored_chain(&self, id: &str) -> Result<Option<RevisionPoint>> {
+        RevisionPoint::latest(self.conn()?, id)
     }
 
     /// The input's latest chain and its state in this index.
     pub fn latest_chain(&self, id: &str) -> Result<Option<LatestChain>> {
-        let Some(ArchivedChain {
-            chain,
-            imported,
-            stored,
-            ..
-        }) = self.latest_stored_chain(id)?
-        else {
+        let Some(RevisionPoint { chain, length, .. }) = self.latest_stored_chain(id)? else {
             return Ok(None);
         };
         Ok(Some(LatestChain {
             chain,
-            imported,
-            stored,
+            stored: length,
             state: self.chain_state(id, chain)?,
         }))
     }
@@ -2292,11 +2214,9 @@ pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
     check.row::<MessageStart>();
     check.row::<MessageRow>();
     check.row::<NamedCount>();
-    check.row::<LatestRevisionOf>();
     parents::declared_rows(check);
     trace::declared_rows(check);
     revisions::declared_rows(check);
-    record_seek::declared_rows(check);
     tool_outcomes::declared_rows(check);
     captured::declared_rows(check);
     hook_fields::declared_rows(check);

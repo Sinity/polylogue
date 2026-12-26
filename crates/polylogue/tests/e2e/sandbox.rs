@@ -190,7 +190,12 @@ fn daemon_under_a_marker_parent() {
 
     let status = crate::cli::wait_status(&env, |s| s["store"]["messages"].as_u64() > Some(0));
     assert_eq!(status["archive"], root.join("archive").to_str().unwrap());
-    assert_eq!(status["store"]["inputs"], 1, "{status}");
+    assert_eq!(
+        status["files"]["counts"].as_array().unwrap().len(),
+        1,
+        "{status}"
+    );
+    assert_eq!(status["files"]["counts"][0]["count"], 1, "{status}");
     assert_eq!(status["store"]["sessions"], 1, "{status}");
     assert_eq!(status["store"]["messages"], 1, "{status}");
     let rows = crate::cli::query_rows(&env, &["--json", "sessions"]);
@@ -274,7 +279,7 @@ fn cargo_xtask_run_serves_its_scratch_archive_and_stops_with_its_daemon() {
     assert_eq!(status["pid"], daemon);
     assert_eq!(status["archive"], printed["archive"]);
     assert_eq!(status["caught_up"], true, "{status}");
-    assert_eq!(status["store"]["inputs"], 0, "{status}");
+    assert_eq!(status["store"]["stored_bytes"], 0, "{status}");
 
     // SAFETY: kill takes scalar arguments.
     #[allow(unsafe_code)]

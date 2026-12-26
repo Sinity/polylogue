@@ -45,47 +45,6 @@ fn writer_measurement_counts_deferred_writes_at_the_outer_commit() {
 }
 
 #[test]
-fn writer_measurement_ignores_already_applied_export_deliveries() {
-    use polylogue_model::batch::{ExportDelivery, ExportDeliverySource};
-
-    let w = test_archive();
-    let mut export = reading("export");
-    export.input.route = Route::Export;
-    export.input.id = blake3::hash(&SOURCE_RECORD).to_string();
-    let mut item = export.parse.remove(0);
-    let mut header = ParsePart::new(Output::default(), Default::default(), 0..0, false);
-    header.parse_version = item.parse_version.clone();
-    header.reset = true;
-    header
-        .seal_export(
-            0,
-            ExportDeliverySource::ContainerHeader,
-            ExportDelivery::seed(),
-        )
-        .unwrap();
-    (item.start, item.parsed_upto, item.at_end, item.reset) = (0, 0, false, false);
-    item.seal_export(
-        1,
-        ExportDeliverySource::Item { start: 0, end: 100 },
-        header.delivery.as_ref().unwrap().prefix_hash,
-    )
-    .unwrap();
-    export.parse = vec![header, item];
-    let export = w.commit_source(export, &SOURCE_RECORD).unwrap();
-    assert_eq!(w.writer.flush_rows().unwrap().messages, 0);
-    w.writer.send(export.clone()).unwrap();
-    let first = w.writer.flush_rows().unwrap();
-    assert!(first.errors.is_empty(), "{first:?}");
-    assert_eq!((first.batches, first.messages), (1, 1));
-
-    w.writer.send(export).unwrap();
-    let second = w.writer.flush_rows().unwrap();
-    assert!(second.errors.is_empty(), "{second:?}");
-    assert_eq!((second.batches, second.messages), (0, 0));
-    assert_eq!(texts(&w, "export"), ["hello"]);
-}
-
-#[test]
 fn construction_work_across_inputs() {
     for inputs in [1, 4, 16, 64] {
         measure(false, inputs, false, false);
@@ -146,18 +105,28 @@ fn measure(private: bool, inputs: u64, shared: bool, distinct: bool) {
         let mut bytes = part.clone();
         bytes.parse.clear();
         let file = w.archive.prepare_bytes(SOURCE_RECORD.as_slice()).unwrap();
-        originals.push(crate::staging::PreparedBatch::new(bytes, vec![file]));
+        originals.push(crate::fixture::changes::PreparedBatch::new(
+            bytes,
+            vec![file],
+        ));
         part.change = Change::Reparse { chain: 1 };
         part.observation = None;
         parts.push(part);
     }
-    for stored in w.writer.archive().commit_group(originals).unwrap().outcome {
+    for stored in w
+        .writer
+        .archive()
+        .commit_batches(originals)
+        .unwrap()
+        .outcome
+    {
         assert_eq!(stored.unwrap().chain, 1);
     }
     let building = private.then(|| w.writer.start_replacement().unwrap());
     let writer = building.as_ref().unwrap_or(&w.writer);
     assert!(writer.flush_rows().unwrap().errors.is_empty());
-    let before = record();
+    let before = facts();
+    let batches = counted::BATCHES.get();
     for (i, batch) in parts.into_iter().enumerate() {
         commit_unit(writer, batch).unwrap();
         // Exercise successful commit boundaries even on a fast host.
@@ -168,12 +137,12 @@ fn measure(private: bool, inputs: u64, shared: bool, distinct: bool) {
     let report = writer.flush_rows().unwrap();
     assert!(report.errors.is_empty(), "{report:?}");
     if private {
-        assert_eq!(record().messages, before.messages, "a batch composed");
+        assert_eq!(facts().messages, before.messages, "a batch composed");
         writer.index_filled();
         assert!(writer.flush_rows().unwrap().errors.is_empty());
     }
-    let after = record();
-    let batches = after.batches - before.batches;
+    let after = facts();
+    let batches = counted::BATCHES.get() - batches;
     let evaluated = after.messages - before.messages;
     let shown = if shared { WIDTH } else { inputs * WIDTH };
     // Each message is decided once per commit that changes it: with
@@ -259,7 +228,11 @@ fn replacing_only_the_working_directory_keeps_the_transcript_and_search() {
     step.output.sessions[0].cwd = vec![path.into()];
     let mut replacement = Replacement::new().unwrap();
     replacement.push(step).unwrap();
-    let before = record();
+    let before = (
+        facts().messages,
+        counted::WHOLE_SESSIONS.get(),
+        crate::summary::rows_summarized(),
+    );
     w.writer
         .replace_chain(
             header.input.clone(),
@@ -269,13 +242,12 @@ fn replacing_only_the_working_directory_keeps_the_transcript_and_search() {
         )
         .unwrap();
     assert!(w.writer.flush().unwrap().errors.is_empty());
-    let after = record();
-    assert_eq!(after.composed_messages, before.composed_messages);
-    assert_eq!(
-        after.sessions_composed_whole,
-        before.sessions_composed_whole
+    let after = (
+        facts().messages,
+        counted::WHOLE_SESSIONS.get(),
+        crate::summary::rows_summarized(),
     );
-    assert_eq!(after.fold_rows, before.fold_rows);
+    assert_eq!(after, before);
     let r = pool.reader().unwrap();
     let headers = r
         .query(

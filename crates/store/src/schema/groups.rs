@@ -19,19 +19,22 @@ use std::collections::{BTreeMap, BTreeSet};
 // `schema::tests::evolution::every_recorded_schema_snapshot_opens_with_this_build`
 // refuses an SQL change under the same rule.
 /// `schema.rs`: a change starts the index empty.
-pub const BASE_VERSION: u32 = 1;
+pub const BASE_VERSION: u32 = 2;
 /// `writer/parses.rs`, `content.rs`, `writer/compose.rs`, `writer/session_rows.rs`:
 /// the layout of parse rows and content groups, and how session rows are
 /// composed, including active paths, duplicates and transcript layout.
 /// A change to a single parser moves its origin's version instead.
-pub const PARSE_ROWS_VERSION: u32 = 16;
+pub const PARSE_ROWS_VERSION: u32 = 17;
 /// `summary.rs`: the summary tables; each independently invalidated session
 /// summary keeps its own version there, the ordered summaries one together.
-pub const SUMMARY_TABLES_VERSION: u32 = 5;
+pub const SUMMARY_TABLES_VERSION: u32 = 6;
+/// `places.rs`: how statements about directories compose over time.
+pub const PLACES_VERSION: u32 = 1;
 /// `summary/live.rs`: what live events make of running sessions.
 pub const LIVE_VERSION: u32 = 1;
-/// `writer/capture.rs`: what catch-up takes from inputs.db rows and paths.
-pub const CAPTURE_FACTS_VERSION: u32 = 3;
+/// `writer/capture.rs`, `stored_chains.rs`: what catch-up takes from
+/// inputs.db rows and paths, including which paths an origin reads.
+pub const CAPTURE_FACTS_VERSION: u32 = 4;
 /// `search/files.rs`, `text_rows`: search membership and the full-text files.
 pub const SEARCH_VERSION: u32 = 4;
 
@@ -56,7 +59,7 @@ pub const GROUPS: &[Group] = &[
         sql: concat!(
             include_str!("index/parse.sql"),
             "\n",
-            include_str!("index/field_shape.sql"),
+            include_str!("index/unexpected_field.sql"),
             "\n",
             include_str!("index/session.sql"),
             "\n",
@@ -72,6 +75,12 @@ pub const GROUPS: &[Group] = &[
         depends_on: &["parse"],
     },
     Group {
+        name: "places",
+        sql: include_str!("index/places.sql"),
+        rule: PLACES_VERSION,
+        depends_on: &["parse"],
+    },
+    Group {
         name: "live",
         sql: include_str!("index/live.sql"),
         rule: LIVE_VERSION,
@@ -81,7 +90,7 @@ pub const GROUPS: &[Group] = &[
         name: "capture_facts",
         sql: include_str!("index/capture_facts.sql"),
         rule: CAPTURE_FACTS_VERSION,
-        depends_on: &["base"],
+        depends_on: &["parse"],
     },
     Group {
         name: "search",
@@ -109,6 +118,16 @@ pub fn identity(group: &Group) -> GroupIdentity {
 const GROUP_VERSIONS: &str = "group_versions";
 /// Groups recreated empty whose rows the writer still has to recompute.
 pub const RECOMPUTE_QUEUE: &str = "recompute_queue";
+
+/// Whether `group` still has to be recomputed, in `conn`'s snapshot.
+pub(crate) fn recompute_queued(conn: &Connection, group: &str) -> Result<bool> {
+    use crate::helpers::ConnExt as _;
+    conn.scalar(
+        "SELECT EXISTS (SELECT 1 FROM main.meta, json_each(main.meta.value) queued
+             WHERE main.meta.key = ?1 AND queued.value = ?2)",
+        [RECOMPUTE_QUEUE, group],
+    )
+}
 
 /// Creates every group in an empty index file, its index instance and its
 /// full-text files, writes `group_versions`, and attaches the full-text
@@ -204,7 +223,7 @@ pub fn check_groups(conn: &Connection) -> Result<GroupCheck> {
             recompute.insert(group.name);
         }
     }
-    // Every group but `base` and `capture_facts` depends on `parse`, so
+    // Every group but `base` depends on `parse`, so
     // recreating it leaves only rows computed again from inputs.db, while
     // dropping its tables frees every page of most of the index, one by one
     // (minutes at a few GB). An empty index file costs nothing and fills

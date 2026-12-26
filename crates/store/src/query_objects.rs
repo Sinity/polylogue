@@ -1,78 +1,12 @@
 //! Stored queries (query objects), their runs and run outcomes.
 
-use crate::ConnExt as _;
 use crate::row::{Rows as _, row};
 use crate::{Reader, Result, StoreError};
 use polylogue_model::query_objects::{
-    ExecutionBinding, QueryEdge, QueryObject, QueryRun, QueryRunOutcome, RunBinding,
+    ExecutionBinding, QueryEdge, QueryObject, QueryRun, QueryRunOutcome, RunBinding, Unreadable,
 };
-use polylogue_query::plan::CheckedQuery;
 use query_language::identity::QueryId;
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::BTreeMap;
-use std::sync::Arc;
-
-/// Checks an object the writer is about to keep, or keeps already.
-pub(crate) fn check_object(object: QueryObject) -> Result<Arc<CheckedQuery>> {
-    CheckedQuery::check(object).map_err(|error| StoreError::internal(error.to_string()))
-}
-
-/// Saved result schemas must agree with the column metadata readers bind.
-pub(crate) fn validate_result_bindings(conn: &Connection, object: &QueryObject) -> Result<()> {
-    let outputs = object.source_outputs.iter().chain(
-        object
-            .definitions
-            .iter()
-            .flat_map(|definition| &definition.source_outputs),
-    );
-    let result_outputs: Vec<_> = outputs
-        .filter(|output| {
-            matches!(
-                output.source,
-                query_language::catalog::OutputSource::Result { .. }
-            )
-        })
-        .collect();
-    if result_outputs.is_empty() {
-        return Ok(());
-    }
-    // Only the saved results these outputs name are read.
-    let ids: Vec<&str> = result_outputs
-        .iter()
-        .filter_map(|output| match &output.source {
-            query_language::catalog::OutputSource::Result { reference, .. } => {
-                Some(reference.strip_prefix("result:").unwrap_or(reference))
-            }
-            _ => None,
-        })
-        .collect();
-    let saved_results = crate::selection::saved_results_named(conn, ids)?;
-    let bindings = polylogue_query::Bindings {
-        saved_results,
-        ..Default::default()
-    };
-    let catalog = bindings.catalog();
-    for output in result_outputs {
-        let query_language::catalog::OutputSource::Result { reference, .. } = &output.source else {
-            unreachable!()
-        };
-        let Some(bound) = catalog
-            .source_outputs
-            .iter()
-            .find(|candidate| candidate.source == output.source)
-        else {
-            return Err(StoreError::NotFound(format!(
-                "stored result schema {reference}"
-            )));
-        };
-        if bound.schema != output.schema {
-            return Err(crate::StoreError::internal(format!(
-                "saved result schema {reference} differs from its bound column metadata"
-            )));
-        }
-    }
-    Ok(())
-}
 
 pub(crate) fn validate_run(run: &QueryRun) -> Result<()> {
     if run.machine.trim().is_empty() {
@@ -135,115 +69,55 @@ fn validate_execution(run: &QueryRun, execution: &ExecutionBinding) -> Result<()
     Ok(())
 }
 
-pub(crate) fn equivalent(left: &QueryObject, right: &QueryObject) -> bool {
-    // Spans and display aliases may differ. The typed closure and the
-    // declarations of saved results it reads are evidence beyond the
-    // top-level normal form. The declarations of the built-in sources are
-    // the catalog of the build that first stored the question: a later build
-    // that adds a field or rewords its help asks the same question.
-    left.id == right.id
-        && left.normal_form == right.normal_form
-        && left.parameters == right.parameters
-        && stored_outputs(&left.source_outputs) == stored_outputs(&right.source_outputs)
-        && left.edges == right.edges
-        && left.dependencies == right.dependencies
-        && left.definitions.len() == right.definitions.len()
-        && left
-            .definitions
-            .iter()
-            .zip(&right.definitions)
-            .all(|(a, b)| {
-                a.query_id == b.query_id
-                    && a.normal_form == b.normal_form
-                    && a.parameters == b.parameters
-                    && stored_outputs(&a.source_outputs) == stored_outputs(&b.source_outputs)
-            })
-}
-
-/// Whether both records carry the same source declarations, the build's
-/// catalog included.
-fn same_catalog(left: &QueryObject, right: &QueryObject) -> bool {
-    left.source_outputs == right.source_outputs
-        && left
-            .definitions
-            .iter()
-            .zip(&right.definitions)
-            .all(|(a, b)| a.source_outputs == b.source_outputs)
-}
-
-/// The source declarations a stored saved result fixes, rather than the
-/// build's catalog.
-fn stored_outputs(
-    outputs: &[polylogue_model::query_objects::SourceOutput],
-) -> Vec<&polylogue_model::query_objects::SourceOutput> {
-    outputs
-        .iter()
-        .filter(|output| {
-            matches!(
-                output.source,
-                query_language::catalog::OutputSource::Result { .. }
-            )
-        })
-        .collect()
-}
-
-/// The outcome stored for a run.
-fn stored_run_outcome(
-    conn: &Connection,
-    id: &polylogue_model::RunId,
-) -> Result<Option<QueryRunOutcome>> {
-    let body: Option<Vec<u8>> = conn.scalar_optional(
-        "SELECT outcome_record FROM queries.query_run WHERE id=?1 AND outcome_record IS NOT NULL",
-        [id.as_str()],
-    )?;
-    body.map(|body| crate::encoding::unpack_json(&body))
-        .transpose()
-}
-
 fn pack(value: &impl serde::Serialize) -> Result<Vec<u8>> {
     Ok(crate::encoding::pack_bytes(&serde_json::to_vec(value)?)?)
 }
 
-/// Stores a checked query and its dependencies in the caller's queries.db
-/// transaction.
-/// Return a different selected body so the authored writer can check its own view.
-pub(crate) fn apply_object(
+/// Stores queries in the caller's queries.db transaction, each after those it
+/// names. A query already stored is the same query: its identity covers what
+/// it means. Only one that could not be read gets its text now.
+pub(crate) fn apply_objects(
     conn: &Connection,
-    object: &QueryObject,
+    objects: &[QueryObject],
     commit_number: i64,
-) -> Result<Option<QueryObject>> {
+) -> Result<()> {
     if commit_number <= 0 {
         return Err(StoreError::internal(
             "query commit position must be positive",
         ));
     }
-    let id = object.id.to_string();
-    if let Some(bytes) = conn
-        .scalar_optional::<Vec<u8>>("SELECT definition FROM queries.query WHERE hash=?1", [&id])?
-    {
-        let existing: QueryObject = crate::encoding::unpack_json(&bytes)?;
-        if existing == *object {
-            return Ok(None);
+    for object in objects {
+        let identity = query_language::identity::query_id_from_normal_form(
+            &object.normal_form,
+            &object.parameters,
+        );
+        if identity.map_err(StoreError::internal)? != object.id {
+            return Err(StoreError::internal(
+                "a query's identity differs from its normal form",
+            ));
         }
-        if !equivalent(&existing, object) {
-            return Err(StoreError::Conflict(format!("query:{id}")));
-        }
-        if !same_catalog(&existing, object) {
-            // The stored record keeps the catalog of the build that first
-            // asked; this build runs the question with its own.
-            return Ok(None);
-        }
-        let existing = check_object(existing)?;
-        validate_result_bindings(conn, existing.object())?;
-        return Ok(Some(existing.object().clone()));
+        store_object(conn, object, commit_number)?;
     }
+    Ok(())
+}
+
+/// [`apply_objects`] of one query whose identity was checked.
+pub(crate) fn store_object(
+    conn: &Connection,
+    object: &QueryObject,
+    commit_number: i64,
+) -> Result<()> {
+    let id = object.id.to_string();
     conn.execute(
-        "INSERT INTO queries.query(hash,normal_form,definition,commit_number) VALUES (?1,?2,?3,?4)",
+        "INSERT INTO queries.query(hash,normal_form,commit_number,text,parameters) VALUES (?1,?2,?3,?4,?5)
+         ON CONFLICT(hash) DO UPDATE SET text=excluded.text,parameters=excluded.parameters,unreadable=NULL
+         WHERE text IS NULL",
         params![
             id,
             serde_json::to_string(&object.normal_form)?,
-            pack(object)?,
             commit_number,
+            object.text,
+            serde_json::to_string(&object.parameters)?,
         ],
     )?;
     for edge in &object.edges {
@@ -253,13 +127,12 @@ pub(crate) fn apply_object(
             }
             QueryEdge::Result { result } => format!("result:{result}"),
         };
-        let kind = edge.kind().as_str();
         conn.execute(
             "INSERT OR IGNORE INTO queries.query_dependency(query,depends_on,kind,detail) VALUES (?1,?2,?3,?4)",
-            params![id, depends_on, kind, pack(edge)?],
+            params![id, depends_on, edge.kind().as_str(), pack(edge)?],
         )?;
     }
-    Ok(None)
+    Ok(())
 }
 
 struct StoredExecution {
@@ -388,38 +261,117 @@ fn prefix(prefix: &str) -> Result<String> {
     Ok(prefix.to_owned())
 }
 
+row! {
+    pub(crate) struct RunRow {
+        binding_hash: String,
+        run_hash: String,
+        begin_record: Option<Vec<u8>>,
+        outcome_record: Option<Vec<u8>>,
+        unreadable: Option<Unreadable>,
+    }
+    statements {
+        const OF = "SELECT binding_hash,run_hash,begin_record,outcome_record,unreadable
+            FROM queries.query_run WHERE id=?1";
+    }
+}
+
+impl RunRow {
+    fn begun(&self, id: &polylogue_model::RunId) -> Result<Option<QueryRun>> {
+        if let Some(why) = self.unreadable {
+            return Err(cannot_read(format!("run:{id}"), why));
+        }
+        self.begin_record
+            .as_deref()
+            .map(crate::encoding::unpack_json)
+            .transpose()
+    }
+
+    /// The outcome, which belongs to the beginning stored with it: the hashes
+    /// it names are those of this row.
+    fn ended(&self) -> Result<Option<QueryRunOutcome>> {
+        let Some(record) = &self.outcome_record else {
+            return Ok(None);
+        };
+        let outcome: QueryRunOutcome = crate::encoding::unpack_json(record)?;
+        validate_run_outcome(&outcome)?;
+        if outcome.binding_hash.to_string() != self.binding_hash
+            || outcome.run_hash.to_string() != self.run_hash
+        {
+            return Err(StoreError::stored_data(
+                "stored run completion belongs to another execution",
+            ));
+        }
+        Ok(Some(outcome))
+    }
+}
+
+fn cannot_read(reference: String, why: Unreadable) -> StoreError {
+    StoreError::ReferenceUnavailable {
+        reference,
+        reason: format!("it cannot be read again: {why}"),
+    }
+}
+
 pub(crate) fn lookup_run(
     conn: &Connection,
     id: &polylogue_model::RunId,
 ) -> Result<Option<QueryRun>> {
-    let body: Option<Vec<u8>> = conn.scalar_optional(
-        "SELECT begin_record FROM queries.query_run WHERE id=?1 AND begin_record IS NOT NULL",
-        [id.as_str()],
-    )?;
-    body.map(|body| crate::encoding::unpack_json(&body))
-        .transpose()
+    match conn.maybe(&RunRow::OF, [id.as_str()])? {
+        Some(row) => row.begun(id),
+        None => Ok(None),
+    }
 }
 
-/// The stored query object whose hash starts with `key`, for readers and for
-/// a write that names a saved query. The caller keeps its scope guard.
-pub(crate) fn query_object_on(conn: &Connection, key: &str) -> Result<Option<QueryObject>> {
-    let key = prefix(key)?;
-    let mut found = BTreeMap::<String, QueryObject>::new();
-    let mut statement = conn.prepare(
-        "SELECT hash,definition FROM queries.query WHERE hash LIKE ?1 || '%' ORDER BY hash LIMIT 2",
-    )?;
-    let bodies = statement.query_map([&key], |row| <(String, Vec<u8>)>::try_from(row))?;
-    for body in bodies {
-        let (stored, body) = body?;
-        found.insert(stored, crate::encoding::unpack_json(&body)?);
+row! {
+    struct QueryRow {
+        hash: String,
+        text: Option<String>,
+        normal_form: String,
+        parameters: Option<String>,
+        unreadable: Option<Unreadable>,
     }
+    statements {
+        const BY_PREFIX = "SELECT hash,text,normal_form,parameters,unreadable
+            FROM queries.query WHERE hash LIKE ?1 || '%' ORDER BY hash LIMIT 2";
+    }
+}
+
+/// The stored query whose hash starts with `key`, for readers and for a write
+/// that names a saved query. The caller keeps its scope guard.
+pub(crate) fn query_object_on(conn: &Connection, key: &str) -> Result<Option<QueryObject>> {
+    let mut found = conn.all(&QueryRow::BY_PREFIX, [prefix(key)?])?;
     if found.len() > 1 {
-        return Err(crate::StoreError::Ambiguous {
+        return Err(StoreError::Ambiguous {
             reference: format!("query:{key}"),
-            candidates: found.keys().map(|id| format!("query:{id}")).collect(),
+            candidates: found
+                .iter()
+                .map(|row| format!("query:{}", row.hash))
+                .collect(),
         });
     }
-    Ok(found.into_values().next())
+    let Some(row) = found.pop() else {
+        return Ok(None);
+    };
+    if let Some(why) = row.unreadable {
+        return Err(cannot_read(format!("query:{}", row.hash), why));
+    }
+    let (Some(text), Some(parameters)) = (row.text, row.parameters) else {
+        return Err(StoreError::stored_data("a stored query has no text"));
+    };
+    let mut edges = conn.prepare_cached(
+        "SELECT detail FROM queries.query_dependency WHERE query=?1 ORDER BY kind,depends_on",
+    )?;
+    let edges = edges
+        .query_map([&row.hash], |row| row.get::<_, Vec<u8>>(0))?
+        .map(|detail| crate::encoding::unpack_json(&detail?))
+        .collect::<Result<_>>()?;
+    Ok(Some(QueryObject {
+        id: polylogue_query::plan::query_id_from_reference(&format!("query:{}", row.hash))?,
+        text,
+        normal_form: crate::encoding::read_json(row.normal_form.as_bytes())?,
+        parameters: serde_json::from_str(&parameters)?,
+        edges,
+    }))
 }
 
 impl Reader<'_> {
@@ -433,39 +385,31 @@ impl Reader<'_> {
         use polylogue_model::query_objects::{FixedReadPopulation, QueryExecutionOptions};
         use serde::Deserialize;
 
-        // Project the begin record. A query's syntax is shared across runs,
-        // but each accepted population belongs to just one execution.
+        // A query's text is shared across runs, but each accepted population
+        // belongs to just one execution.
         #[derive(Deserialize)]
-        struct Begin<'a> {
+        struct Begin {
             query_id: Option<QueryId>,
-            #[serde(borrow)]
-            binding: Binding<'a>,
+            binding: Binding,
         }
         #[derive(Deserialize)]
-        struct Binding<'a> {
+        struct Binding {
             population: Option<FixedReadPopulation>,
-            #[serde(borrow)]
-            execution: Option<Execution<'a>>,
+            execution: Option<Execution>,
         }
         #[derive(Deserialize)]
-        struct Execution<'a> {
+        struct Execution {
             query_options: QueryExecutionOptions,
-            #[serde(borrow)]
-            replay: Replay<'a>,
-        }
-        #[derive(Deserialize)]
-        struct Replay<'a> {
-            #[serde(borrow)]
-            bound_ast: &'a serde_json::value::RawValue,
         }
 
         // Check the cutoff in the covering index before fetching a body.
         // Object reads address the stored request or run, not its contents.
         let mut runs = self.conn()?.prepare(
-            "SELECT recent.started_at, r.begin_record
+            "SELECT recent.started_at, r.begin_record, q.text, q.parameters
              FROM queries.query_run recent INDEXED BY query_run_query
              CROSS JOIN queries.query_run r ON r.id=recent.id
-             WHERE recent.started_at >= ?1 AND r.query_reference IS NULL
+             LEFT JOIN queries.query q ON q.hash=recent.query
+             WHERE recent.started_at >= ?1 AND r.query_reference IS NULL AND r.unreadable IS NULL
              ORDER BY recent.query DESC, recent.started_at DESC",
         )?;
         let mut rows = runs.query([since])?;
@@ -475,7 +419,7 @@ impl Reader<'_> {
             let at = row.get(0)?;
             let packed = row.get_ref(1)?.as_blob().map_err(StoreError::stored_data)?;
             let bytes = crate::encoding::unpack_bytes(packed)?;
-            let begin: Begin<'_> = serde_json::from_slice(&bytes)?;
+            let begin: Begin = serde_json::from_slice(&bytes)?;
             let references = match (
                 begin.query_id,
                 begin.binding.population,
@@ -490,10 +434,23 @@ impl Reader<'_> {
                             continue;
                         }
                         previous = Some(query_id);
-                        let query = crate::encoding::read_json(
-                            execution.replay.bound_ast.get().as_bytes(),
-                        )?;
-                        polylogue_query::plan::named_references(query)
+                        // A question without a readable text names nothing.
+                        let (Some(text), Some(parameters)) = (
+                            row.get::<_, Option<String>>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                        ) else {
+                            continue;
+                        };
+                        let bindings = polylogue_query::Bindings {
+                            asked: polylogue_query::asked::declared_in(&serde_json::from_str(
+                                &parameters,
+                            )?)?,
+                            ..Default::default()
+                        };
+                        match polylogue_query::parse::with_catalog(&text, &bindings.catalog()) {
+                            Ok(query) => polylogue_query::plan::named_references(query),
+                            Err(_) => continue,
+                        }
                     }
                 }
                 _ => return Err(StoreError::stored_data("invalid query run binding")),
@@ -547,9 +504,19 @@ impl Reader<'_> {
         &self,
         id: &polylogue_model::RunId,
     ) -> Result<Option<QueryRunOutcome>> {
-        let found = stored_run_outcome(self.conn()?, id)?;
+        let row = self.conn()?.maybe(&RunRow::OF, [id.as_str()])?;
         self.check()?;
-        Ok(found)
+        row.map_or(Ok(None), |row| row.ended())
+    }
+
+    /// Both records of a run.
+    pub(crate) fn recorded_run(
+        &self,
+        id: &polylogue_model::RunId,
+    ) -> Result<(Option<QueryRun>, Option<QueryRunOutcome>)> {
+        let row = self.conn()?.maybe(&RunRow::OF, [id.as_str()])?;
+        self.check()?;
+        row.map_or(Ok((None, None)), |row| Ok((row.begun(id)?, row.ended()?)))
     }
 }
 

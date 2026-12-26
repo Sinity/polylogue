@@ -79,7 +79,7 @@ Footer = More(ReadyCall)?
 
 The compaction summary is a message (`written_by: harness`, `prompt_kind: compaction_summary`) and the boundary is an event linked to it ([sessions.md](sessions.md#compaction-boundaries)).
 
-- At the boundary the transcript shows one `compacted` indicator from the boundary event (`⟲ compacted (182.0k → 14.5k tokens) · auto`), then the summary message headed `[harness] compaction summary`, collapsed to its first line and shown whole with `--show harness:full`. Unknown token counts show `⟲ compacted (tokens not recorded)`; a boundary whose summary is not stored shows `summary not recorded`.
+- At the boundary the transcript shows one `compacted` indicator from the boundary event (`⟲ compacted (182.0k → 14.5k tokens) · auto · removed messages not recorded`), then the summary message headed `[harness] compaction summary`, collapsed to its first line and shown whole with `--show harness:full`. Unknown token counts show `⟲ compacted (tokens not recorded)`; a boundary whose summary is not stored shows `summary not recorded`.
 - Other events are one dim line at their position: `⟲ 3 tool results removed from context (−40.0k tokens)` (microcompaction), `⏸ rate limited until 14:10`, `↺ away summary`, `model → <name>`.
 - `injected_context` messages are one dim line of their first 80 characters, whole with `--show harness:full`; a matched delivery shows its reference.
 - An event follows its named message when that message is shown in the transcript. Otherwise a timed event goes before the first message with a later clock, or after the messages if there is none. Events with neither a displayed message nor a time go at the end under "events with unknown position".

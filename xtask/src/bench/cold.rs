@@ -343,15 +343,17 @@ impl StopAt {
     }
 }
 
-/// Whether status lists missing work of any of `kinds` (its `missing`
-/// list: what a reply would lack, by kind, origin and count).
+/// Whether status lists anything of `kinds` that replies lack until its work
+/// in hand ends.
 fn missing_any(status: &Value, kinds: &[&str]) -> bool {
-    // Status leaves `missing` out when nothing is missing.
-    status["missing"].as_array().is_some_and(|missing| {
-        missing
-            .iter()
-            .any(|m| m["kind"].as_str().is_some_and(|k| kinds.contains(&k)))
-    })
+    rows(status)
+        .flat_map(|row| row["missing"].as_array().into_iter().flatten())
+        .any(|m| m["kind"].as_str().is_some_and(|k| kinds.contains(&k)))
+}
+
+/// Status's work in hand, which it leaves out when there is none.
+fn rows(status: &Value) -> impl Iterator<Item = &Value> {
+    status["work"].as_array().into_iter().flatten()
 }
 
 /// Missing work that means some stored or discovered file is not read.
@@ -518,8 +520,8 @@ pub fn milestones(observations: &[Observation], imports_done: Option<f64>) -> Mi
     found
 }
 
-/// How status's time-left estimate (`time_left.left_seconds`, soonest and
-/// latest) compared with the time actually left until convergence: at 10%,
+/// How status's time-left estimate (the longest `left_seconds` of the work
+/// replies wait for, soonest and latest) compared with the time actually left until convergence: at 10%,
 /// 50% and 90% of the run, the estimate shown by the last poll at or before
 /// that point, whether the actual time left fell inside it, and the actual
 /// over the estimate's midpoint; the share of polls that gave no number,
@@ -530,14 +532,25 @@ pub fn time_left_check(observations: &[Observation], converged: Option<f64>) -> 
     let Some(end) = converged else {
         return Value::Null;
     };
-    let polls: Vec<(&Observation, &Value)> = observations
+    let polls: Vec<(&Observation, Vec<&Value>)> = observations
         .iter()
         .filter(|o| o.seconds <= end)
-        .filter_map(|o| Some((o, o.status.as_ref()?.get("time_left")?)))
+        .filter_map(|o| {
+            let waited = rows(o.status.as_ref()?).filter(|row| row["missing"].is_array());
+            Some((o, waited.collect::<Vec<_>>())).filter(|(_, waited)| !waited.is_empty())
+        })
         .collect();
-    let range = |left: &Value| -> Option<(f64, f64)> {
-        let pair = left["left_seconds"].as_array()?;
-        Some((pair.first()?.as_f64()?, pair.get(1)?.as_f64()?))
+    // The work runs at once: the longest, unless some has no number.
+    let range = |waited: &[&Value]| {
+        waited
+            .iter()
+            .try_fold((0.0_f64, 0.0_f64), |(soonest, latest), row| {
+                let left = &row["left_seconds"];
+                Some((
+                    soonest.max(left[0].as_f64()?),
+                    latest.max(left[1].as_f64()?),
+                ))
+            })
     };
     let written = |o: &Observation| {
         o.status
@@ -560,11 +573,10 @@ pub fn time_left_check(observations: &[Observation], converged: Option<f64>) -> 
         };
         let (soonest, latest) = range(left).expect("found with a range");
         let actual = end - poll.seconds;
-        let messages = left["kinds"].as_array().and_then(|kinds| {
-            kinds.iter().find(|k| k["unit"] == "messages").map(|k| {
-                json!({"pending": k["pending"], "estimated": k["estimated"],
-                       "written_until_converged": written_at_end.zip(written(poll)).map(|(e, p)| e - p)})
-            })
+        let messages = left.iter().find(|row| row["unit"] == "messages").map(|row| {
+            let pending = row["total"].as_u64().zip(row["done"].as_u64());
+            json!({"pending": pending.map(|(total, done)| total - done), "estimated": row["estimated"],
+                   "written_until_converged": written_at_end.zip(written(poll)).map(|(e, p)| e - p)})
         });
         at.insert(
             name.into(),
@@ -1825,23 +1837,13 @@ pub fn run(
     counter_figures(&mut figures, &last_status);
     let writer = unit::writer_record(&last_process);
     for (name, value) in &writer {
-        if name.starts_with("time.") {
-            figures.time(format!("writer.{name}_seconds"), Some(*value));
-        } else {
-            figures.work(format!("writer.{name}"), Some(*value));
-        }
+        figures.work(format!("writer.{name}"), Some(*value));
     }
     if let Some(messages) = writer.get("messages").filter(|m| **m > 0.0) {
         for (name, per) in [
             ("statements", "statements_per_message"),
             ("vm_steps", "vm_steps_per_message"),
             ("pages_written", "pages_written_per_message"),
-            ("rows", "rows_per_message"),
-            (
-                "content_groups_decoded_on_the_writer",
-                "writer_decodes_per_message",
-            ),
-            ("on_the_summary_thread", "summary_decodes_per_message"),
         ] {
             figures.work(
                 format!("writer.{per}"),

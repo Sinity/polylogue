@@ -1,5 +1,11 @@
 use super::*;
 
+/// The plan of what is stored for `plan`, and of the saved results it reads.
+fn stored_again(plan: &polylogue_query::plan::Plan) -> polylogue_query::plan::Plan {
+    let results = plan.bindings().saved_results.clone();
+    polylogue_query::plan::rerun(&plan.query_objects().unwrap(), results).unwrap()
+}
+
 #[test]
 fn output_schema_uses_shared_bucket_names_types_and_closed_values() {
     let options = opts();
@@ -71,12 +77,7 @@ fn matches_declarations_follow_the_producer_columns() {
     ] {
         let options = named(&[("matching", definition)]);
         let plan = polylogue_query::plan::prepare(text, &options).unwrap();
-        let object = plan.query_object().unwrap();
-        let bytes = serde_json::to_vec(&object).unwrap();
-        assert!(!String::from_utf8_lossy(&bytes).contains("match_patterns"));
-        assert!(!String::from_utf8_lossy(&bytes).contains("match_outputs"));
-        let restored = serde_json::from_slice(&bytes).unwrap();
-        let replay = polylogue_query::plan::rerun(&restored).unwrap();
+        let replay = stored_again(&plan);
         assert_eq!(replay.query_id(), plan.query_id());
         assert_eq!(
             lower(&replay, &opts()).unwrap().columns,
@@ -137,7 +138,7 @@ fn matches_declarations_follow_the_producer_columns() {
 }
 
 #[test]
-fn saved_scope_keeps_fields_and_refuses_forgery() {
+fn saved_scope_keeps_fields() {
     let mut definitions = named(&[
         ("failing", "tool_calls where outcome:error"),
         ("grouped", "tool_calls | group by action | count"),
@@ -149,18 +150,7 @@ fn saved_scope_keeps_fields_and_refuses_forgery() {
         &definitions,
     )
     .unwrap();
-    let object = plan.query_object().unwrap();
-    assert!(
-        object.source_outputs[0]
-            .schema
-            .fields
-            .iter()
-            .any(|field| field.name == "session.repo")
-    );
-    let encoded = serde_json::to_vec(&object).unwrap();
-    assert!(!String::from_utf8_lossy(&encoded).contains("relation_scope"));
-    let restored = serde_json::from_slice(&encoded).unwrap();
-    let replay = polylogue_query::plan::rerun(&restored).unwrap();
+    let replay = stored_again(&plan);
     let source = &replay.bound_query().query().source;
     assert!(
         replay
@@ -172,15 +162,6 @@ fn saved_scope_keeps_fields_and_refuses_forgery() {
             .any(|field| field.name == "session.repo")
     );
     assert_eq!(replay.query_id(), plan.query_id());
-    let mut forged = restored.clone();
-    forged.source_outputs[0]
-        .schema
-        .fields
-        .push(query_language::catalog::Field {
-            name: "invented".into(),
-            ..Default::default()
-        });
-    assert!(polylogue_query::plan::rerun(&forged).is_err());
     let expected = lower(&replay, &opts()).unwrap();
     let changed = polylogue_query::plan::prepare(
         "sessions where repo:other",
@@ -209,19 +190,10 @@ fn saved_scope_keeps_fields_and_refuses_forgery() {
     let scoped =
         polylogue_query::plan::prepare("query:scoped | where session.repo:morrow", &definitions)
             .unwrap();
-    let scoped_object = scoped.query_object().unwrap();
-    assert_eq!(
-        scoped_object.source_outputs[0].schema.unit.as_deref(),
-        Some("tool_calls")
-    );
-    assert!(
-        !scoped_object.source_outputs[0]
-            .schema
-            .fields
-            .iter()
-            .any(|field| field.name == "codex")
-    );
-    polylogue_query::plan::rerun(&scoped_object).unwrap();
+    let schema = definitions.output_schema("query:scoped").unwrap();
+    assert_eq!(schema.unit.as_deref(), Some("tool_calls"));
+    assert!(!schema.fields.iter().any(|field| field.name == "codex"));
+    assert_eq!(stored_again(&scoped).query_id(), scoped.query_id());
     definitions.saved_results.insert(
         "artifact".into(),
         SavedResultSource {
@@ -385,9 +357,7 @@ fn replay_recovers_kept_declarations_and_lowers_matching() {
         for field in ["body", "payload"] {
             let text = format!("{source} | where {field}:needle");
             let plan = polylogue_query::plan::prepare(&text, &definitions).unwrap();
-            let encoded = serde_json::to_vec(&plan.query_object().unwrap()).unwrap();
-            let object = serde_json::from_slice(&encoded).unwrap();
-            let replay = polylogue_query::plan::rerun(&object).unwrap();
+            let replay = stored_again(&plan);
             assert_eq!(
                 replay.bindings().saved_results,
                 definitions.saved_results,

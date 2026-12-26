@@ -1,7 +1,7 @@
 //! The acts on live sessions: `send`, `answer` and `interrupt`. A web-chat
-//! session's turns go through [`acts::web_chat`]. Each recipient's act is
-//! its own request: the step's own ID alone, `<step>-<n>` when the step has
-//! several.
+//! session's turns go through [`acts::web_chat`]. A message to harness
+//! sessions is one request under the step's own ID. Each other act is one
+//! request per session: the step's ID alone, `<step>-<n>` for several.
 use super::{RowRule, Selection, StepDone, Verb, sessions};
 use crate::daemon::Failure;
 use crate::daemon::handler::Call;
@@ -13,7 +13,7 @@ use crate::protocol::line::StepAnswer;
 use crate::protocol::steps::{AnswerStep, InterruptStep, SendStep};
 use crate::protocol::verbs::LineVerb as _;
 use command_surface::{Answer as Answered, Envelope, Outcome};
-use polylogue_model::live::channel::{Channel, SessionAct, channel};
+use polylogue_model::live::channel::{Channel, RefusalReason, SessionAct, channel};
 use polylogue_model::{Reason, Reference, SessionId};
 
 #[cfg(test)]
@@ -30,66 +30,21 @@ impl Verb for Send {
     fn would(step: &SendStep, selection: &Selection, call: &Call<'_>) -> Result<String, Failure> {
         let targets = recipients(selection)?;
         let several = targets.len() > 1;
+        let targets = without_sender(targets, call);
+        if let [target] = targets.as_slice()
+            && !several
+            && matches!(&call.invocation.authorship.author,
+                polylogue_model::Author::Agent(Some(me)) if me.to_string() == *target)
+        {
+            return Ok(format!(
+                "would send {:?} to {target}: refused: the sender is never its own recipient",
+                step.text
+            ));
+        }
         targets
             .iter()
             .map(|target| {
-                let d = call.daemon;
-                let now = d.config.requests.now().unix_ms();
-                if let Some(before) = step.hosted_before {
-                    let session = session_id(target)?;
-                    let reach = acts::session_state(d, &session, now)?;
-                    let delivery = match acts::check_hosted_send(d, &session, reach.as_ref(), before) {
-                        Ok(()) => "hosted (immediate submission required)".to_owned(),
-                        Err(reason) => format!("refused: {reason}"),
-                    };
-                    return Ok(format!("would send {:?} to {target}: {delivery}", step.text));
-                }
-                let session = if let Some(name) = target.strip_prefix("role:") {
-                    acts::role(d, call.invocation, name)?;
-                    match acts::role_instance(d, name, now)? {
-                        acts::RoleInstance::Running(session) => session,
-                        acts::RoleInstance::Starting(session) => {
-                            return Ok(format!(
-                                "would send {:?} to {target}: refused: {}",
-                                step.text,
-                                acts::instance_starting(name, &session).error.message
-                            ));
-                        }
-                        acts::RoleInstance::None => {
-                            let delivery = if let Err(why) = acts::may_wake(call.invocation) {
-                                format!("refused: unsupported: {why}")
-                            } else if acts::role_cwd(d, name)?.is_some() {
-                                "hosted".to_owned()
-                            } else {
-                                format!(
-                                    "refused: no_live_instance: the role {name} has no running session and none ran before"
-                                )
-                            };
-                            return Ok(format!(
-                                "would send {:?} to {target}: {delivery}",
-                                step.text
-                            ));
-                        }
-                    }
-                } else {
-                    session_id(target)?
-                };
-                if acts::web_chat::conversation(&session).is_some() {
-                    let result = match acts::web_chat::preview_send(call, &session, &step.text, &step.attach) {
-                        Ok(()) => "the browser extension, held for the operator's answer".to_owned(),
-                        Err(error) => format!("refused: {}: {}", error.code(), error.message),
-                    };
-                    return Ok(format!("would send {:?} to {target}: {result}", step.text));
-                }
-                let delivery =
-                    would_reach(call, &session, SessionAct::Send { live: several }, several, |_, way| {
-                        Ok(match (way, acts::may_wake(call.invocation)) {
-                            (Channel::Inbox | Channel::Resume, Err(why)) => {
-                                format!("refused: unsupported: {why}")
-                            }
-                            _ => channel_words(way, &session).to_owned(),
-                        })
-                    })?;
+                let delivery = would_send(step, target, several, call)?;
                 Ok(format!(
                     "would send {:?} to {target}: {delivery}",
                     step.text
@@ -118,36 +73,27 @@ fn channel_words(way: Channel, session: &SessionId) -> &'static str {
 
 /// What a dry run says a live act on `session` would meet: `describe` words
 /// the channel it would take; a refusal and a missing session read the same
-/// for every act. With `only_running`, a session not running is skipped.
+/// for every act.
 fn would_reach(
     call: &Call<'_>,
     session: &SessionId,
     act: SessionAct,
-    only_running: bool,
     describe: impl FnOnce(&polylogue_model::live::LiveFacts, Channel) -> Result<String, Failure>,
 ) -> Result<String, Failure> {
     let d = call.daemon;
     let now = d.config.requests.now().unix_ms();
-    Ok(match acts::session_state(d, session, now)? {
-        Some(reach) => {
-            let probe = reach.probe(&d.acts, session);
-            if only_running
-                && !polylogue_model::live::channel::runs(reach.state, &probe)
-                && !reach.subagent
-            {
-                format!("skipped: {}", reach.state.as_str())
-            } else {
-                match channel(act, reach.state, &probe) {
-                    Ok(way) => describe(&reach.facts, way)?,
-                    Err(reason) => {
-                        format!("refused: {}: {}", reason.reason.as_str(), reason.detail)
-                    }
-                }
-            }
+    let reach = acts::session_state(d, session, now)?;
+    match channel(act, reach.state, &reach.probe(&d.acts, session)) {
+        Ok(way) => describe(&reach.facts, way),
+        Err(refusal) if refusal.reason == RefusalReason::SessionMissing => {
+            Ok("refused: session missing".to_owned())
         }
-        None if only_running => "skipped: ended".to_owned(),
-        None => "refused: session missing".to_owned(),
-    })
+        Err(reason) => Ok(format!(
+            "refused: {}: {}",
+            reason.reason.as_str(),
+            reason.detail
+        )),
+    }
 }
 
 /// A session reference as an act takes it.
@@ -160,11 +106,44 @@ fn session_id(text: &str) -> Result<SessionId, Failure> {
     })
 }
 
-/// `send TEXT` to each target: one session or role alone is sent to
+/// Whom a send goes to of its `targets`. The sender is never its own
+/// recipient: among several it is left out; alone, the act refuses it.
+fn without_sender(mut targets: Vec<String>, call: &Call<'_>) -> Vec<String> {
+    if targets.len() > 1
+        && let polylogue_model::Author::Agent(Some(me)) = &call.invocation.authorship.author
+    {
+        let me = me.to_string();
+        targets.retain(|target| *target != me);
+    }
+    targets
+}
+
+/// Whether a target's message is a turn for the browser extension.
+fn web_chat(target: &str, step: &SendStep) -> Option<SessionId> {
+    SessionId::parse(target)
+        .ok()
+        .filter(|session| acts::web_chat::conversation(session).is_some())
+        .filter(|_| step.hosted_before.is_none())
+}
+
+/// Why one of several recipients is listed as skipped instead of reached:
+/// it was not running, or is missing, since resuming spends.
+fn skipped(reason: &NotSentReason) -> Option<SkipReason> {
+    match reason {
+        NotSentReason::SessionNotLive { state } => {
+            Some(SkipReason::SessionNotRunning { state: *state })
+        }
+        NotSentReason::SessionMissing => Some(SkipReason::SessionMissing),
+        _ => None,
+    }
+}
+
+/// `send TEXT` to the targets: one session or role alone is sent to
 /// whatever its state; of several, the running ones are, and the others are
-/// skipped with the line that sends to each alone, since resuming spends.
-/// Each target's act decides and records its own skip, so a repeat of the
-/// step repeats what each target got, whatever their states are now.
+/// skipped with the line that sends to each alone. The harness sessions
+/// share one message; a web chat's turn is an act of its own. A skip is
+/// recorded with the message, so a repeat of the step repeats what each
+/// target got, whatever their states are now.
 pub(crate) fn send(
     step: &SendStep,
     targets: &[String],
@@ -175,111 +154,139 @@ pub(crate) fn send(
     // rest are sent to as a group (ended ones skipped), never as one named
     // alone, which would resume it.
     let several = running_only || targets.len() > 1;
-    // The sender is never its own recipient: among several it is left out;
-    // alone, its act refuses it.
-    let me = match &call.invocation.authorship.author {
-        polylogue_model::Author::Agent(Some(session)) => Some(session.to_string()),
-        _ => None,
-    };
-    let targets: Vec<String> = if targets.len() > 1 {
-        targets
-            .iter()
-            .filter(|target| Some(*target) != me.as_ref())
-            .cloned()
-            .collect()
-    } else {
-        targets.to_vec()
-    };
-    let targets = targets.as_slice();
+    let targets = without_sender(targets.to_vec(), call);
+    let (chats, sessions): (Vec<_>, Vec<_>) = targets
+        .into_iter()
+        .partition(|target| web_chat(target, step).is_some());
+    if !sessions.is_empty() && !step.attach.is_empty() {
+        return Err(crate::protocol::not_built(
+            "send --attach to a harness session",
+            "session-control.md#send",
+        )
+        .into());
+    }
     let mut report = SendReport {
         reached: Vec::new(),
         skipped: Vec::new(),
     };
+    let mut missing = Vec::new();
     let mut envelope = Envelope::default();
     let mut outcome = Outcome::Empty(());
-    for (n, target) in targets.iter().enumerate() {
-        let request_id = recipient_request(call, n, targets.len());
+    if !sessions.is_empty() {
+        let answer = acts::send_message(
+            call.daemon,
+            call.invocation,
+            call.request_id,
+            &sessions,
+            &acts::Message {
+                text: &step.text,
+                about: step.about.as_deref(),
+                live: several,
+                hosted_before: step.hosted_before,
+            },
+        )?;
+        let mut sent = super::gather(answer, &mut outcome, &mut envelope)?;
+        sent.deliveries.retain(|delivery| {
+            use crate::protocol::acts::ActOutcome;
+            if matches!(delivery.outcome, ActOutcome::NotSent | ActOutcome::Unknown) {
+                missing.push(format!("message to {}", delivery.session));
+            }
+            let Some(reason) = delivery
+                .reason
+                .as_ref()
+                .filter(|_| several)
+                .and_then(skipped)
+            else {
+                return true;
+            };
+            report.skipped.push(SkippedSession {
+                session: delivery.session.to_string(),
+                reason,
+                line: format!(
+                    "polylogue {} send {}",
+                    delivery.session,
+                    polylogue_render::shell_quote(&step.text)
+                ),
+            });
+            false
+        });
+        if !sent.deliveries.is_empty() {
+            report.reached.push(SendTarget::Session(sent));
+        }
+    }
+    let of = sessions.len() + chats.len();
+    for (n, target) in chats.iter().enumerate() {
+        let request_id = recipient_request(call, sessions.len() + n, of);
         let one = &Call {
             request_id: &request_id,
             ..*call
         };
-        let web_chat = SessionId::parse(target)
-            .ok()
-            .filter(|session| acts::web_chat::conversation(session).is_some());
-        let reached = if let Some(session) = web_chat.filter(|_| step.hosted_before.is_none()) {
-            acts::web_chat::send(one, &session, &step.text, &step.attach)?.map(SendTarget::WebChat)
-        } else {
-            if !step.attach.is_empty() {
-                return Err(crate::protocol::not_built(
-                    "send --attach to a harness session",
-                    "session-control.md#send",
-                )
-                .into());
-            }
-            acts::send(
-                one.daemon,
-                one.invocation,
-                one.request_id,
-                target,
-                &step.text,
-                several,
-                step.about.clone(),
-                step.hosted_before,
-            )?
-            .map(SendTarget::Session)
-        };
-        let reached = super::gather(reached, &mut outcome, &mut envelope)?;
-        // Of several, a session that was not running, or missing, is listed
-        // as skipped with the line that sends to it alone.
-        if several
-            && let SendTarget::Session(sent) = &reached
-            && let [only] = sent.deliveries.as_slice()
-            && let Some(reason) = match &only.reason {
-                Some(NotSentReason::SessionNotLive { state }) => {
-                    Some(SkipReason::SessionNotRunning { state: *state })
-                }
-                Some(NotSentReason::SessionMissing) => Some(SkipReason::SessionMissing),
-                _ => None,
-            }
-        {
-            report.skipped.push(SkippedSession {
-                session: target.clone(),
-                reason,
-                line: format!(
-                    "polylogue {} send {}",
-                    target,
-                    polylogue_render::shell_quote(&step.text)
-                ),
-            });
-            continue;
-        }
-        report.reached.push(reached);
+        let chat = acts::web_chat::send(one, &session_id(target)?, &step.text, &step.attach)?;
+        let chat = super::gather(chat, &mut outcome, &mut envelope)?;
+        report.reached.push(SendTarget::WebChat(chat));
     }
-    use crate::protocol::acts::ActOutcome;
-    let unconfirmed = report
-        .reached
-        .iter()
-        .filter_map(|reached| match reached {
-            SendTarget::Session(sent) => Some(&sent.deliveries),
-            SendTarget::WebChat(_) => None,
-        })
-        .flatten()
-        .filter(|delivery| matches!(delivery.outcome, ActOutcome::NotSent | ActOutcome::Unknown));
-    let mut missing: Vec<_> = unconfirmed
-        .map(|delivery| format!("message to {}", delivery.session))
-        .collect();
-    missing.extend(
-        report
-            .skipped
-            .iter()
-            .map(|skipped| format!("message to {}", skipped.session)),
-    );
     if !missing.is_empty() {
         super::merge_outcome(&mut outcome, Outcome::Degraded { value: (), missing });
     }
     Ok(Answered {
         outcome: outcome.map(|()| report),
         envelope,
+    })
+}
+
+/// What `send` would do with one of its targets.
+fn would_send(
+    step: &SendStep,
+    target: &str,
+    several: bool,
+    call: &Call<'_>,
+) -> Result<String, Failure> {
+    let d = call.daemon;
+    let session = if let Some(name) = target.strip_prefix("role:") {
+        acts::role(d, call.invocation, name)?;
+        match acts::role_instance(d, name, d.config.requests.now().unix_ms())? {
+            acts::RoleInstance::Running(session) => session,
+            acts::RoleInstance::Starting(session) => {
+                return Ok(format!(
+                    "refused: {}",
+                    acts::instance_starting(name, &session).error.message
+                ));
+            }
+            acts::RoleInstance::None => {
+                return Ok(if let Err(why) = acts::may_wake(call.invocation) {
+                    format!("refused: unsupported: {why}")
+                } else if acts::role_cwd(d, name)?.is_some() {
+                    "hosted".to_owned()
+                } else {
+                    format!(
+                        "refused: no_live_instance: the role {name} has no running session and none ran before"
+                    )
+                });
+            }
+        }
+    } else {
+        session_id(target)?
+    };
+    if web_chat(target, step).is_some() {
+        return Ok(
+            match acts::web_chat::preview_send(call, &session, &step.text, &step.attach) {
+                Ok(()) => "the browser extension, held for the operator's answer".to_owned(),
+                Err(error) => format!("refused: {}: {}", error.code(), error.message),
+            },
+        );
+    }
+    let (_, chosen) =
+        acts::send_channel(d, call.invocation, &session, several, step.hosted_before)?;
+    Ok(match chosen {
+        Ok(_) if step.hosted_before.is_some() => {
+            "hosted (immediate submission required)".to_owned()
+        }
+        Ok(way) => channel_words(way, &session).to_owned(),
+        Err(NotSentReason::SessionNotLive { state }) if several => {
+            format!("skipped: {}", state.as_str())
+        }
+        Err(NotSentReason::SessionMissing) if several => "skipped: session missing".to_owned(),
+        Err(reason) => format!("refused: {reason}"),
     })
 }
 
@@ -324,11 +331,11 @@ impl Verb for Answer {
                 step.reason.clone(),
                 step.standing,
             )?
-            .map(ActReply::Answered))
+            .map(|report| ActReply::Session(Box::new(report))))
         })
     }
     fn would(step: &AnswerStep, selection: &Selection, call: &Call<'_>) -> Result<String, Failure> {
-        approves(step)?;
+        let approve = approves(step)?;
         sessions("answer", selection)?
             .iter()
             .map(|session| {
@@ -342,16 +349,31 @@ impl Verb for Answer {
                         step.value
                     ));
                 }
-                let result = would_reach(call, session, SessionAct::Answer, false, |facts, way| {
-                    let waiting = if way==Channel::Protocol {
-                        call.daemon.acts.host_request(session).map_err(Failure::io)?.is_some()
-                    }else{facts.pending_request.is_some()};
-                    Ok(match way {
-                        Channel::Hook if !step.standing => "refused: the harness already shows its own prompt for this request; answer it in the terminal or use --standing",
-                        _ if waiting => "waiting on a permission",
-                        _ => "not waiting on a permission",
+                let result = would_reach(call, session, SessionAct::Answer, |facts, way| {
+                    let acts = &call.daemon.acts;
+                    let shown = match way {
+                        Channel::Protocol => acts.host_request(session).map_err(Failure::io)?,
+                        _ => None,
+                    };
+                    let waiting = match way {
+                        Channel::Protocol => shown.is_some(),
+                        _ => facts.pending_request.is_some(),
+                    };
+                    if way == Channel::Hook && !step.standing {
+                        return Ok("refused: the harness already shows its own prompt for this request; answer it in the terminal or use --standing".to_owned());
                     }
-                    .to_owned())
+                    if !waiting {
+                        return Ok("not waiting on a permission".to_owned());
+                    }
+                    let allowed = if approve {
+                        acts::check_allow(call.daemon, call.invocation, session, shown.as_ref())
+                    } else {
+                        Ok(())
+                    };
+                    Ok(match allowed {
+                        Ok(()) => "waiting on a permission".to_owned(),
+                        Err(refusal) => format!("refused: {}", refusal.error.message),
+                    })
                 })?;
                 Ok(format!("would answer {} for {session}: {result}", step.value))
             })
@@ -379,7 +401,7 @@ impl Verb for Interrupt {
         each_session(Self::Step::NAME, selection, call, |session, call| {
             Ok(
                 acts::interrupt(call.daemon, call.invocation, call.request_id, &session)?
-                    .map(ActReply::Interrupted),
+                    .map(|report| ActReply::Session(Box::new(report))),
             )
         })
     }
@@ -387,7 +409,7 @@ impl Verb for Interrupt {
         sessions("interrupt", selection)?
             .iter()
             .map(|session| {
-                let result = would_reach(call, session, SessionAct::Interrupt, false, |_, way| {
+                let result = would_reach(call, session, SessionAct::Interrupt, |_, way| {
                     Ok(channel_words(way, session).to_owned())
                 })?;
                 Ok(format!("would interrupt {session}: {result}"))

@@ -45,7 +45,7 @@ fn facets_count_selected_and_global_sessions_and_weigh_them() {
     .unwrap();
     let page = Page::default();
     let (mut values, summary) = reader
-        .with_query_context(&measured, None, || {
+        .with_query_context(&measured, || {
             reader.with_measure(
                 &measured,
                 Grain::Sessions,

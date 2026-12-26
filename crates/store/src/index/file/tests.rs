@@ -111,21 +111,11 @@ fn generation_selection_recovers_at_both_sides_of_the_rename() {
 }
 
 #[test]
-fn selecting_a_fresh_index_keeps_file_counts_and_walks_from_run_state() {
-    use crate::read::{FileCount, FileCounts, FileState};
+fn selecting_a_fresh_index_keeps_the_walks_of_run_state() {
     use polylogue_model::capture::{Accessibility, FileWalk, RootFileCounts};
 
     let dir = tempfile::tempdir().unwrap();
     let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
-    let stored = FileCounts {
-        counts: vec![FileCount {
-            origin: "claude-code".into(),
-            state: FileState::ALL[0],
-            count: 3,
-            bytes: 900,
-        }],
-        from_previous_run: false,
-    };
     let walk = FileWalk {
         version: 1,
         machine: "synthetic".into(),
@@ -137,20 +127,11 @@ fn selecting_a_fresh_index_keeps_file_counts_and_walks_from_run_state() {
             unavailable_paths: Vec::new(),
         }],
     };
-    crate::run_state::record_counts(&archive.paths.run_state(), &stored).unwrap();
     crate::run_state::record_walk(&archive.paths.run_state(), &walk).unwrap();
-    let expected = FileCounts {
-        counts: vec![FileCount {
-            bytes: 0,
-            ..stored.counts[0].clone()
-        }],
-        from_previous_run: true,
-    };
 
     let pool = crate::ReadPool::open(&archive).unwrap();
     let serving = pool.reader().unwrap();
     let original = serving.index_identity().unwrap();
-    assert_eq!(serving.stored_file_counts().unwrap(), expected);
     assert_eq!(archive.source_walks().unwrap(), std::slice::from_ref(&walk));
 
     let replacement = archive.prepare_replacement().unwrap();
@@ -168,7 +149,6 @@ fn selecting_a_fresh_index_keeps_file_counts_and_walks_from_run_state() {
 
     let selected = pool.reader().unwrap();
     assert_ne!(selected.index_identity().unwrap(), original);
-    assert_eq!(selected.stored_file_counts().unwrap(), expected);
     assert_eq!(archive.source_walks().unwrap(), [walk]);
     for reader in [&serving, &selected] {
         assert_eq!(

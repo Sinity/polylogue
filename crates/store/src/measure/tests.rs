@@ -1291,7 +1291,7 @@ fn measured_order_seeks_the_requested_ordinal_and_releases_failed_scopes() {
         .prepare_query_selection("sessions | sort by id desc | measure time", &opts)
         .unwrap();
     let attempt = |abort: bool| {
-        reader.with_selection(&prepared, None, |program| {
+        reader.with_selection(&prepared, |program| {
             reader.with_measure(
                 program,
                 Grain::Sessions,

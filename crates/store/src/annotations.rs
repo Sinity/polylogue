@@ -42,6 +42,8 @@ pub(crate) mod seen;
 pub(crate) mod settings;
 pub(crate) mod standing_at;
 mod write;
+pub(crate) use current_revisions::head_ids;
+pub(crate) use read::one_head;
 pub use write::check_statement;
 pub(crate) use write::{WriteContext, revise_preparing, write_parts_preparing, write_preparing};
 
@@ -741,29 +743,18 @@ pub(crate) fn revisions_error(error: CurrentRevisionsError<StoreError>) -> Store
     }
 }
 
-/// The current revisions of an annotation or alternate root, sorted. More than
-/// one is a conflict; none means every revision is withdrawn.
+/// The current revisions of an annotation or alternate root, as references.
+#[cfg(test)]
 pub(crate) fn heads(conn: &Connection, root: &Reference) -> Result<Vec<Reference>> {
     let (entity, root) = match root {
-        Reference::Annotation(RevisionReference {
-            root,
-            revision: None,
-        }) => (Entity::Annotation, root),
-        Reference::Alternate {
-            revision:
-                RevisionReference {
-                    root,
-                    revision: None,
-                },
-            part: None,
-        } => (Entity::Alternate, root),
-        _ => {
-            return Err(StoreError::internal(
-                "heads require an annotation or alternate root",
-            ));
-        }
+        Reference::Annotation(root) => (Entity::Annotation, &root.root),
+        Reference::Alternate { revision, .. } => (Entity::Alternate, &revision.root),
+        other => panic!("{other} has no revisions"),
     };
-    current_revisions::stored_heads(conn, entity, root)
+    Ok(head_ids(conn, entity, root)?
+        .iter()
+        .map(|id| entity.reference(root, Some(id)))
+        .collect())
 }
 
 #[cfg(test)]

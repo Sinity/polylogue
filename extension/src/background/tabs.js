@@ -2,8 +2,10 @@
 // conversation, a list page or a file, and finding or opening a tab to
 // work in for provider imports.
 
-import { decode } from "./base64.js";
+import "../bytes.js";
 import "../providers.js";
+
+const { decode } = globalThis.polylogueBytes;
 
 export const PROVIDERS = globalThis.polylogueProviders;
 

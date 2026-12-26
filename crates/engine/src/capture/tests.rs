@@ -43,7 +43,6 @@ fn engine_of(
 
 #[test]
 fn a_watched_side_recording_can_be_read_by_importing_its_exact_revision() {
-    use polylogue_store::source_read::SourceSelector;
     use std::{fs, io::Write as _};
 
     let home = polylogue_testkit::ClaudeHome::new();
@@ -61,11 +60,6 @@ fn a_watched_side_recording_can_be_read_by_importing_its_exact_revision() {
     fs::write(&path, bytes).unwrap();
 
     let side = polylogue_sources::origin::TOOL_CONTEXT;
-    let selector = |origin: &str, path: &Path| SourceSelector {
-        origin: origin.into(),
-        machine: "test-machine".into(),
-        path_bytes: path.as_os_str().as_encoded_bytes().to_vec(),
-    };
     let original = {
         let (mut engine, _lock) = engine_of(&home);
         // Supply the predecessor's discovery verdict to the ordinary capture
@@ -85,7 +79,7 @@ fn a_watched_side_recording_can_be_read_by_importing_its_exact_revision() {
         };
         let captured = file.run(&engine.worker_context(), engine.pool.shared());
         captured.result.unwrap();
-        home.read(|r| r.last_source_observation(selector(side, &path)))
+        home.read(|r| r.last_source_observation(side, "test-machine", &path))
             .unwrap()
     };
     let known = || {
@@ -109,7 +103,7 @@ fn a_watched_side_recording_can_be_read_by_importing_its_exact_revision() {
         assert_eq!(known(), before);
         assert!(home.read(|r| r.session(&session)).is_none());
         assert!(
-            home.read(|r| r.last_source_observation(selector("gemini-cli", &path)))
+            home.read(|r| r.last_source_observation("gemini-cli", "test-machine", &path))
                 .is_none()
         );
 
@@ -145,7 +139,7 @@ fn a_watched_side_recording_can_be_read_by_importing_its_exact_revision() {
         std::slice::from_ref(&copy)
     );
 
-    let imported = home.read(|r| r.last_source_observation(selector("gemini-cli", &copy)));
+    let imported = home.read(|r| r.last_source_observation("gemini-cli", "test-machine", &copy));
     assert_eq!(imported.as_ref().unwrap().0, digest.to_string());
     let repeated = engine.import(std::slice::from_ref(&copy)).unwrap();
     assert_eq!(
@@ -170,7 +164,7 @@ fn a_watched_side_recording_can_be_read_by_importing_its_exact_revision() {
         "{conflict:?}"
     );
     assert_eq!(
-        home.read(|r| r.last_source_observation(selector("gemini-cli", &copy))),
+        home.read(|r| r.last_source_observation("gemini-cli", "test-machine", &copy)),
         imported
     );
 
@@ -198,7 +192,7 @@ fn a_watched_side_recording_can_be_read_by_importing_its_exact_revision() {
     assert_eq!(after.chain, Some(chain));
     assert_eq!(after.stored, length + suffix.len() as u64);
     assert_eq!(
-        home.read(|r| r.last_source_observation(selector(side, &path))),
+        home.read(|r| r.last_source_observation(side, "test-machine", &path)),
         Some(original.clone())
     );
     assert_eq!(
@@ -517,4 +511,152 @@ fn a_long_prefix_changed_with_an_append_is_stored_as_a_rewrite() {
     let known = &engine.capture.locations[&path];
     assert_ne!(known.chain, chain, "a rewrite starts a new chain");
     assert_eq!(known.stored, std::fs::metadata(&path).unwrap().len());
+}
+
+/// A location's bytes are its first when it was never seen, or when it was
+/// last seen gone; other bytes found in their place are a rewrite.
+#[test]
+fn a_file_made_anew_after_it_was_gone_is_a_first_revision() {
+    let home = polylogue_testkit::ClaudeHome::new();
+    let path = home.file("one.jsonl");
+    let (mut engine, _lock) = engine_of(&home);
+    for (text, goes) in [("one", false), ("another", true), ("a third", false)] {
+        std::fs::remove_file(&path).ok();
+        let user = polylogue_testkit::claude_user("u1", "one", text);
+        home.append("one.jsonl", &user);
+        engine.capture.walk();
+        assert!(engine.run_until_idle().unwrap().errors.is_empty());
+        if goes {
+            std::fs::remove_file(&path).unwrap();
+            engine.capture.walk();
+            assert!(engine.run_until_idle().unwrap().errors.is_empty());
+        }
+    }
+    let kinds = |table: &str, order: &str| {
+        let sql = format!("SELECT kind FROM inputs.{table} ORDER BY {order}");
+        let reader = engine.reads.reader().unwrap();
+        let rows = reader.query(&sql, &[]).unwrap();
+        rows.iter()
+            .map(|row| row["kind"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(kinds("revision", "number"), ["first", "rewritten", "first"]);
+    assert_eq!(
+        kinds("observation", "commit_number, id"),
+        ["first", "rewritten", "deleted", "first"]
+    );
+}
+
+/// Another capture can store a newer revision between a look and its commit.
+/// The look is refused without a failure, and the file is looked at again.
+#[test]
+fn a_look_overtaken_by_a_newer_revision_is_made_again_without_a_failure() {
+    let looks: [fn(RevisionPoint) -> Op; 3] = [
+        |over| Op::Seen { over, point: over },
+        |over| Op::Prefix { over, length: 1 },
+        |over| Op::Gone { over },
+    ];
+    for look in looks {
+        let home = polylogue_testkit::ClaudeHome::new();
+        let path = home.file("one.jsonl");
+        home.append(
+            "one.jsonl",
+            &polylogue_testkit::claude_user("u1", "one", "older"),
+        );
+        let (mut engine, _lock) = engine_of(&home);
+        assert!(engine.run_until_idle().unwrap().errors.is_empty());
+        let input = engine.capture.location_id(&path);
+        let older = engine.archive.latest_revision(&input).unwrap().unwrap();
+        home.append(
+            "one.jsonl",
+            &polylogue_testkit::claude_user("u2", "one", "newer"),
+        );
+        assert!(engine.run_until_idle().unwrap().errors.is_empty());
+        let facts = FileFacts::of(&std::fs::metadata(&path).unwrap());
+        let observations = "SELECT count(*) AS n FROM inputs.observation";
+        let recorded = home.count(observations);
+
+        engine.capture.sighted(&path, look(older), None).unwrap();
+        let mut report = Report::default();
+        while !engine.capture.sightings.is_empty() {
+            engine.capture.take_results(&mut report);
+            std::thread::yield_now();
+        }
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert!(failing(&engine).is_empty());
+        let (_, again) = engine.capture.again.as_ref().unwrap();
+        assert!(again.contains(&path), "the file is looked at again");
+        assert_eq!(engine.capture.locations[&path].facts, Some(facts));
+        assert_eq!(home.count(observations), recorded);
+
+        // Read again from the archive, the file is there and holds both.
+        engine.capture.reload();
+        assert!(engine.run_until_idle().unwrap().errors.is_empty());
+        assert_eq!(engine.capture.locations[&path].facts, Some(facts));
+        assert_eq!(home.texts("one"), ["older", "newer"]);
+        assert_eq!(home.count(observations), recorded);
+    }
+}
+
+/// A capture whose commit stands but whose answer is lost with the process:
+/// the next start finds the bytes stored and adds nothing.
+#[cfg(feature = "faults")]
+#[test]
+fn an_append_stored_before_a_crash_adds_nothing_after_the_restart() {
+    use polylogue_store::fault::{self, Action};
+    let home = polylogue_testkit::ClaudeHome::new();
+    let path = home.file("one.jsonl");
+    home.append(
+        "one.jsonl",
+        &polylogue_testkit::claude_user("u1", "one", "older"),
+    );
+    let input = {
+        let (mut engine, _lock) = engine_of(&home);
+        assert!(engine.run_until_idle().unwrap().errors.is_empty());
+        home.append(
+            "one.jsonl",
+            &polylogue_testkit::claude_user("u2", "one", "newer"),
+        );
+        let found = FoundFile {
+            path: path.clone(),
+            origin: polylogue_sources::origin::by_name("claude-code").unwrap(),
+        };
+        let facts = FileFacts::of(&std::fs::metadata(&path).unwrap());
+        let work = engine
+            .capture
+            .compare_file(&found, facts, true, false, &mut Report::default())
+            .unwrap()
+            .expect("the append is seen");
+        // The engine ends at the lost answer, before the loop hears of it.
+        fault::arm("capture.after_commit", "", Action::Fail, 0, 1);
+        let captured = work.run(&engine.worker_context(), engine.pool.shared());
+        fault::clear();
+        assert!(captured.result.is_err());
+        engine.capture.location_id(&path)
+    };
+    let count = |table: &str| home.count(&format!("SELECT count(*) AS n FROM inputs.{table}"));
+    let stored = || ["chain", "revision", "extent", "observation"].map(count);
+    let before = stored();
+    assert_eq!(before[..3], [1, 2, 2]);
+
+    let (mut engine, _lock) = engine_of(&home);
+    // Its facts are compared, and its bytes when those are not known.
+    for known in [true, false] {
+        if !known {
+            let mut phases = crate::run::Phases::unseen();
+            engine.capture.load(&mut phases).unwrap();
+            let location = engine.capture.locations.get_mut(&path).unwrap();
+            location.facts = None;
+        }
+        let pass = engine.run_until_idle().unwrap();
+        assert!(pass.errors.is_empty(), "{pass:?}");
+        assert_eq!(stored()[..3], before[..3]);
+        assert_eq!(home.texts("one"), ["older", "newer"]);
+    }
+    let head = engine.archive.latest_revision(&input).unwrap().unwrap();
+    let whole = std::fs::read(&path).unwrap();
+    assert_eq!(
+        home.read(|r| r.stored_range(&input, head.chain, 0, head.length, &engine.blobs)),
+        whole
+    );
 }

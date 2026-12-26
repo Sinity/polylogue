@@ -192,17 +192,7 @@ pub(crate) fn capture(
     }
     Ok(ids)
 }
-pub(crate) fn apply(
-    conn: &Connection,
-    effect: &AuthoredEffect,
-    counter: i64,
-    historical: bool,
-) -> Result<()> {
-    if !historical {
-        for checkpoint in &effect.notice_checkpoints {
-            store_checkpoint(conn, checkpoint, counter)?;
-        }
-    }
+pub(crate) fn restore(conn: &Connection, effect: &AuthoredEffect, counter: i64) -> Result<()> {
     for event in &effect.notice_events {
         insert_event(conn, event, counter)?;
     }

@@ -2,6 +2,7 @@
 //! alone resolve relative paths; coverage facts survive with the captured bytes.
 //! A referenced file that exists but cannot be read is tried again a few
 //! times by later scans, only while its path still names the same file.
+use crate::retry::{RETRY_AFTER, Retries};
 use crate::*;
 use polylogue_model::{Failure, Json};
 use polylogue_sources::origin::LocalReferences;
@@ -16,75 +17,20 @@ use std::time::Instant;
 pub(crate) const ATTEMPTS: u32 = 4;
 
 /// Referenced files that existed and could not be read when their line
-/// was captured. Like every retry ([`crate::retry`]) they are held in
-/// memory: after a restart the manifest's `unreadable` record, with its
-/// reason, is the answer, and a later file at the path is never taken for
-/// the one the line named.
-#[derive(Clone, Default)]
-pub(crate) struct Waiting(Arc<Mutex<WaitingFiles>>);
-
-#[derive(Default)]
-struct WaitingFiles {
-    pending: Vec<Pending>,
-    /// Given up since capture last took them, for its report.
-    given_up: Vec<Failure>,
-}
+/// was captured. After a restart the manifest's `unreadable` record, with
+/// its reason, is the answer, and a later file at the path is never taken
+/// for the one the line named.
+pub(crate) type Waiting = Arc<Mutex<Retries<Reference>>>;
 
 /// One line's reference to a file that could not be read.
-struct Pending {
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Reference {
     path: PathBuf,
-    transcript: String,
-    /// The line's manifest record, as it was first written.
-    record: Json,
     /// The file the line named: its device and inode then.
     identity: (u64, u64),
-    attempts: u32,
-    at: Instant,
-    failure: Failure,
-}
-
-impl Waiting {
-    /// What is waiting to be read again, for `status`.
-    pub(crate) fn failures(&self) -> Vec<Failure> {
-        let waiting = self.0.lock().expect("waiting references");
-        waiting.pending.iter().map(|p| p.failure.clone()).collect()
-    }
-
-    /// The references given up since the last call.
-    pub(crate) fn take_given_up(&self) -> Vec<Failure> {
-        std::mem::take(&mut self.0.lock().expect("waiting references").given_up)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.0.lock().unwrap().pending.len()
-    }
-
-    /// Makes every waiting reference due now.
-    #[cfg(test)]
-    pub(crate) fn due_now(&self) {
-        let now = Instant::now();
-        for pending in &mut self.0.lock().unwrap().pending {
-            pending.at = now;
-        }
-    }
-
-    fn wait(&self, pending: Pending) {
-        self.0
-            .lock()
-            .expect("waiting references")
-            .pending
-            .push(pending);
-    }
-
-    fn take_due(&self, now: Instant) -> Vec<Pending> {
-        let mut waiting = self.0.lock().expect("waiting references");
-        let (due, later) = std::mem::take(&mut waiting.pending)
-            .into_iter()
-            .partition(|p| p.at <= now);
-        waiting.pending = later;
-        due
-    }
+    transcript: String,
+    /// The line's manifest record, as it was first written.
+    record: String,
 }
 
 /// The device and inode of the file at `path`, following a link as the
@@ -282,18 +228,31 @@ impl<'a> Collector<'a> {
         }
     }
 
+    /// Stores a file named by its bytes and seen at `path`.
     fn store(
         &self,
         prepared: polylogue_store::staging::PreparedBytes,
-        batch: polylogue_store::Batch,
+        origin: &str,
+        path: &Path,
+        facts: Option<FileFacts>,
     ) -> Result<polylogue_store::staging::StoredInput, EngineError> {
-        let item = polylogue_store::staging::PreparedBatch::new(batch, vec![prepared]);
+        use polylogue_store::staging::{Op, Store};
+        let input = InputKey {
+            id: prepared.hash().to_string(),
+            format: origin.into(),
+            route: polylogue_model::Route::Copy,
+        };
+        let op = Op::Replace {
+            over: None,
+            first: true,
+            body: prepared.into(),
+        };
+        let seen = self.capture.config.observation(path, facts);
         Ok(self
             .writer
-            .commit_group(vec![item])?
-            .outcome
-            .pop()
-            .ok_or_else(|| EngineError::internal("local file commit returned no input"))??)
+            .commit_group(vec![Store::new(input, op, Some(seen))])?
+            .one()?
+            .outcome)
     }
 
     /// Reads the records of `source`, which starts at byte `start` of
@@ -388,23 +347,27 @@ impl<'a> Collector<'a> {
         let Some(identity) = identity(path) else {
             return;
         };
-        self.capture.waiting.wait(Pending {
-            path: path.to_path_buf(),
-            transcript: transcript.to_owned(),
-            record: record.clone(),
-            identity,
-            attempts: 0,
-            at: Instant::now() + crate::retry::RETRY_AFTER,
-            failure: Failure::stated(
-                path.display(),
-                polylogue_model::Cause::Environment,
-                polylogue_model::Code::Io,
-                format!(
-                    "a local file {transcript} names could not be read ({}); it is read again",
-                    record["reason"].as_str().unwrap_or_default()
-                ),
+        let failure = Failure::stated(
+            path.display(),
+            polylogue_model::Cause::Environment,
+            polylogue_model::Code::Io,
+            format!(
+                "a local file {transcript} names could not be read ({}); it is read again",
+                record["reason"].as_str().unwrap_or_default()
             ),
-        });
+        );
+        let reference = Reference {
+            path: path.to_path_buf(),
+            identity,
+            transcript: transcript.to_owned(),
+            record: record.to_string(),
+        };
+        let at = Instant::now() + RETRY_AFTER;
+        self.waiting().failed(reference, failure, Some(at));
+    }
+
+    fn waiting(&self) -> std::sync::MutexGuard<'_, Retries<Reference>> {
+        self.capture.waiting.lock().expect("waiting references")
     }
 
     /// Reads again the waiting references whose time has come. The file
@@ -413,65 +376,41 @@ impl<'a> Collector<'a> {
     /// file at the path is never attributed to the line. Each outcome is a
     /// new manifest record for the line, beside the first.
     fn read_waiting_again(&mut self) -> Result<(), EngineError> {
-        let due = self.capture.waiting.take_due(Instant::now());
-        if due.is_empty() {
-            return Ok(());
-        }
+        let due = self.waiting().due(Instant::now());
         let mut outcomes: BTreeMap<String, Vec<Json>> = BTreeMap::new();
-        for mut pending in due {
-            let mut record = pending.record.clone();
-            record["attempt"] = (pending.attempts + 1).into();
-            match identity(&pending.path) {
-                None if !pending.path.exists() => {
+        for reference in due {
+            let path = &reference.path;
+            let times = self.waiting().times(&reference);
+            let mut record: Json =
+                serde_json::from_str(&reference.record).expect("a record written as JSON");
+            record["attempt"] = times.into();
+            let replaced = |record: &mut Json| {
+                record["status"] = "replaced".into();
+                record["reason"] = "the path now holds another file".into();
+            };
+            match identity(path) {
+                None if !path.exists() => {
                     record["status"] = "missing".into();
                     record["reason"] = "the unreadable file is gone".into();
                 }
-                Some(now) if now != pending.identity => {
-                    record["status"] = "replaced".into();
-                    record["reason"] = "the path now holds another file".into();
-                }
-                _ => {
-                    let mut counts = ReferenceCounts::default();
-                    match self.capture_local_file(&pending.path, &mut counts) {
-                        Ok(Some(hash)) if identity(&pending.path) == Some(pending.identity) => {
-                            record["status"] = "collected".into();
-                            record["input"] = hash.into();
-                        }
-                        Ok(_) => {
-                            record["status"] = "replaced".into();
-                            record["reason"] = "the path now holds another file".into();
-                        }
-                        Err(error) => {
-                            pending.attempts += 1;
-                            if pending.attempts < ATTEMPTS {
-                                pending.at = Instant::now()
-                                    + crate::retry::RETRY_AFTER * 4u32.pow(pending.attempts);
-                                self.capture.waiting.wait(pending);
-                            } else {
-                                let given_up = Failure::stated(
-                                    pending.path.display(),
-                                    polylogue_model::Cause::Environment,
-                                    polylogue_model::Code::Io,
-                                    format!(
-                                        "a local file {} names could not be read after {ATTEMPTS} attempts: {}",
-                                        pending.transcript,
-                                        unreadable_reason(&error)
-                                    ),
-                                );
-                                self.capture
-                                    .waiting
-                                    .0
-                                    .lock()
-                                    .expect("waiting references")
-                                    .given_up
-                                    .push(given_up);
-                            }
-                            continue;
-                        }
+                Some(now) if now != reference.identity => replaced(&mut record),
+                _ => match self.capture_local_file(path, &mut ReferenceCounts::default()) {
+                    Ok(Some(hash)) if identity(path) == Some(reference.identity) => {
+                        record["status"] = "collected".into();
+                        record["input"] = hash.into();
                     }
-                }
+                    Ok(_) => replaced(&mut record),
+                    Err(error) => {
+                        self.failed_again(reference, times, &error);
+                        continue;
+                    }
+                },
             }
-            outcomes.entry(pending.transcript).or_default().push(record);
+            self.waiting().ended(&reference);
+            outcomes
+                .entry(reference.transcript)
+                .or_default()
+                .push(record);
         }
         for (transcript, records) in outcomes {
             let mut manifest = tempfile::tempfile_in(self.archive.staging_dir())?;
@@ -484,6 +423,27 @@ impl<'a> Collector<'a> {
         Ok(())
     }
 
+    /// A reference read again without success waits four times as long as
+    /// before, until its attempts are used up.
+    fn failed_again(&self, reference: Reference, times: u32, error: &EngineError) {
+        let failure = Failure::stated(
+            reference.path.display(),
+            polylogue_model::Cause::Environment,
+            polylogue_model::Code::Io,
+            format!(
+                "a local file {} names could not be read in {times} further attempts: {}",
+                reference.transcript,
+                unreadable_reason(error)
+            ),
+        );
+        if times < ATTEMPTS {
+            let at = Instant::now() + RETRY_AFTER * 4u32.pow(times);
+            self.waiting().failed(reference, failure, Some(at));
+        } else {
+            self.waiting().gave_up(&reference, &failure);
+        }
+    }
+
     fn store_reference_manifest(
         &mut self,
         mut manifest: std::fs::File,
@@ -491,20 +451,12 @@ impl<'a> Collector<'a> {
     ) -> Result<(), EngineError> {
         manifest.rewind()?;
         let prepared = self.archive.prepare_bytes(&mut manifest)?;
-        let mut batch = crate::capture::batch(
-            InputKey {
-                id: prepared.hash().to_string(),
-                format: polylogue_sources::origin::TOOL_CONTEXT.into(),
-                route: polylogue_model::Route::Copy,
-            },
-            Change::First,
-            prepared.len(),
-        );
-        batch.observation = Some(self.capture.config.observation(
+        self.store(
+            prepared,
+            polylogue_sources::origin::TOOL_CONTEXT,
             Path::new(&format!("codex-local-references/{transcript}.jsonl")),
             None,
-        ));
-        self.store(prepared, batch)?;
+        )?;
         Ok(())
     }
 
@@ -515,12 +467,6 @@ impl<'a> Collector<'a> {
     ) -> Result<Option<String>, EngineError> {
         let origin =
             polylogue_sources::origin::by_name("codex-local-file").expect("declared origin");
-        let context = crate::source_read::SourceReadContext::of(
-            &self.capture.config,
-            path,
-            origin.name,
-            polylogue_store::source_read::ReadRoute::NativeCapture,
-        );
         // A FIFO can block during open, before metadata can reject it. Check
         // the opened descriptor so replacing the path cannot bypass the check.
         let mut file = match std::fs::OpenOptions::new()
@@ -554,26 +500,9 @@ impl<'a> Collector<'a> {
             .into());
         }
         counts.read += prepared.len();
-        let mut batch = crate::capture::batch(
-            InputKey {
-                id: prepared.hash().to_string(),
-                format: origin.name.into(),
-                route: polylogue_model::Route::Copy,
-            },
-            Change::First,
-            prepared.len(),
-        );
-        batch.observation = Some(self.capture.config.observation(path, Some(facts)));
-        batch.capture_read = Some(context.finish(
-            polylogue_store::source_read::RawRange {
-                start: 0,
-                end: prepared.len(),
-            },
-            prepared.hash(),
-        ));
         // The receiving transaction checks the content identity and
         // records the observed path even when it already has the bytes.
-        let stored = self.store(prepared, batch)?;
+        let stored = self.store(prepared, origin.name, path, Some(facts))?;
         if !stored.already_stored {
             counts.stored += stored.length;
         }

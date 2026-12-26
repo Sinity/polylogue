@@ -107,7 +107,6 @@ fn missing_and_orphan_results_never_pair_by_recency_or_cross_session_ids() {
         None
     );
     assert!(matches!(pair.duration_ms, ValueState::Unknown { .. }));
-    assert!(!pair.running);
     assert!(reader.message_tool_pair(&orphan.id, 0).unwrap().is_none());
     assert!(
         reader

@@ -102,13 +102,8 @@ fn a_backend_tool_call_is_a_known_kind() {
     let input = lines(&[json!({"type": "backend_tool_call", "kind": {"web_search": {}}})]);
     let step = run(&grok(), &mut ParserState::default(), &input, 0).unwrap();
     assert_eq!(step.output.events.len(), 1);
-    let shape = step
-        .counts
-        .wire_shapes
-        .values()
-        .find(|shape| shape.path == "/type")
-        .unwrap();
-    assert_eq!(shape.unknown_kind_count, 0);
+    let kind = |field: &polylogue_model::UnexpectedField| field.path == "/type";
+    assert!(!step.counts.unexpected_fields.iter().any(kind));
 }
 
 #[test]

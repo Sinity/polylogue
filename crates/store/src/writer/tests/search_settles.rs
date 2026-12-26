@@ -245,7 +245,6 @@ fn stand_in_queue(w: &TestArchive) -> (Arc<WriterQueue>, Receiver<IndexWriterMes
         files: Weak::new(),
         commits: Arc::default(),
         published: Arc::default(),
-        dispatch: Default::default(),
     });
     (queue, requests)
 }
@@ -693,7 +692,7 @@ impl GatedParse {
         });
         let accepted = w
             .writer
-            .enqueue_parse(parse, vec![], Waits::Nobody, base)
+            .enqueue_parse(parse.parsed(base), vec![], Waits::Nobody)
             .unwrap();
         Self {
             entered,
@@ -924,7 +923,7 @@ fn a_search_wait_commits_an_open_batch_holding_its_settle_while_catch_up_runs() 
     let w = seeded_archive("waiting", "orca");
     let first = catch_up(&w, "cu-1");
     let next = catch_up(&w, "cu-2");
-    let before = record();
+    let before = counted::BATCHES.get();
     fault::arm("search.before_apply", "finish", Action::Hold, 0, 1);
     let release = fault::ReleaseOnDrop;
     fault::arm("search.wait_settle", "", Action::Record, 0, 1);
@@ -950,14 +949,7 @@ fn a_search_wait_commits_an_open_batch_holding_its_settle_while_catch_up_runs() 
         .recv_timeout(Duration::from_secs(5))
         .unwrap()
         .unwrap();
-    let after = record();
-    let reader = record::Ended::Reader as usize;
-    assert_eq!(
-        after.batches_ended[reader] - before.batches_ended[reader],
-        1
-    );
-    let standalone = record::Wrote::SearchSettles as usize;
-    assert_eq!(after.commits_by[standalone], before.commits_by[standalone]);
+    assert_eq!(counted::BATCHES.get() - before, 1);
     let next = next.resume();
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
     assert!(matches!(

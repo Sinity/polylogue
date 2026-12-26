@@ -4,48 +4,70 @@
 //! is stored and read in one place.
 
 use crate::Result;
+use crate::cell::Cell;
 use crate::row::Columns;
 use polylogue_model::{Session, SessionId, SessionKind, Title, TitleSource};
-use rusqlite::{Connection, Row, params};
+use rusqlite::{Connection, Row, params_from_iter};
 
-/// The session facts a header and a full session record share.
-pub(crate) const HEADER_COLUMNS: &str = "kind, title, title_source, cwd_json, branch, record_repo, harness_version, started_time, mode, git_commit, model_provider";
+/// The session facts a header and a full session record share, of a row of
+/// `session`.
+pub(crate) const HEADER_COLUMNS: &str = "kind, title, title_source, cwd_json, branch, harness_version, started_time, mode, git_commit, model_provider";
 
-/// Writes `s`'s facts into the row `pk`; `cwd` is the last directory.
-pub(crate) fn write(conn: &Connection, pk: i64, s: &Session) -> Result<()> {
+/// The columns that hold a session's facts, in the order of [`cells`].
+pub(crate) const COLUMNS: [&str; 15] = [
+    "kind",
+    "title",
+    "title_source",
+    "cwd_json",
+    "cwd",
+    "branch",
+    "harness_version",
+    "started_at",
+    "mode",
+    "git_commit",
+    "model_provider",
+    "instructions",
+    "started_time",
+    "started_until",
+    "started_precision",
+];
+
+/// `s`'s facts as its row stores them; `cwd` is the last directory.
+pub(crate) fn cells(s: &Session) -> Result<[Cell; COLUMNS.len()]> {
     let started = crate::encoding::TimeColumns::of(s.started, s.time_accuracy());
-    conn.prepare_cached(
-        "UPDATE session SET kind = ?2, title = ?3, title_source = ?4, cwd_json = ?5, cwd = ?6,
-             branch = ?7, record_repo = ?8, harness_version = ?9, started_at = ?10, mode = ?11, git_commit = ?12, model_provider = ?13, instructions = ?14, started_time = ?15,
-             started_until = ?16, started_precision = ?17
-         WHERE pk = ?1",
-    )?
-    .execute(params![
-        pk,
-        s.kind.as_str(),
-        s.title.as_ref().map(|t| t.text.as_str()),
-        s.title.as_ref().map(|t| t.source.as_str()),
-        serde_json::to_string(&s.cwd)?,
-        s.cwd.last(),
-        s.git_branch,
-        s.repo,
-        s.tool_version,
-        started.at,
-        s.mode,
-        s.git_commit,
-        s.model_provider,
-        s.instructions,
-        crate::encoding::time_bytes(s.started,s.time_accuracy())?,
-        started.until,
-        started.precision_name(),
-    ])?;
+    Ok([
+        s.kind.as_str().into(),
+        s.title.as_ref().map(|t| t.text.as_str()).into(),
+        s.title.as_ref().map(|t| t.source.as_str()).into(),
+        serde_json::to_string(&s.cwd)?.into(),
+        s.cwd.last().cloned().into(),
+        s.git_branch.clone().into(),
+        s.tool_version.clone().into(),
+        started.at.into(),
+        s.mode.clone().into(),
+        s.git_commit.clone().into(),
+        s.model_provider.clone().into(),
+        s.instructions.clone().into(),
+        crate::encoding::time_bytes(s.started, s.time_accuracy())?.into(),
+        started.until.into(),
+        started.precision_name().into(),
+    ])
+}
+
+/// Writes `s`'s facts into the row `pk`.
+pub(crate) fn write(conn: &Connection, pk: i64, s: &Session) -> Result<()> {
+    conn.prepare_cached(&format!(
+        "UPDATE session SET {} = ? WHERE pk = ?",
+        COLUMNS.join(" = ?, ")
+    ))?
+    .execute(params_from_iter(cells(s)?.into_iter().chain([pk.into()])))?;
     Ok(())
 }
 
 /// The full session record adds the archived instructions after [`HEADER_COLUMNS`].
 pub(crate) fn read(id: SessionId, r: &Row<'_>) -> rusqlite::Result<Session> {
     let mut s = read_header(id, r)?;
-    s.instructions = r.get(11)?;
+    s.instructions = r.get(10)?;
     Ok(s)
 }
 
@@ -73,16 +95,15 @@ pub(crate) fn read_header(id: SessionId, r: &Row<'_>) -> rusqlite::Result<Sessio
         .transpose()?
         .unwrap_or_default();
     s.git_branch = r.get(4)?;
-    s.repo = r.get(5)?;
-    s.tool_version = r.get(6)?;
-    let (at, accuracy) = crate::encoding::read_time(r, 7)?;
+    s.tool_version = r.get(5)?;
+    let (at, accuracy) = crate::encoding::read_time(r, 6)?;
     s.started = at;
     s.started_quality = accuracy.quality;
     s.started_precision = accuracy.precision;
     s.started_until = accuracy.until;
-    s.mode = r.get(8)?;
-    s.git_commit = r.get(9)?;
-    s.model_provider = r.get(10)?;
+    s.mode = r.get(7)?;
+    s.git_commit = r.get(8)?;
+    s.model_provider = r.get(9)?;
     Ok(s)
 }
 

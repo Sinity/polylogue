@@ -307,13 +307,13 @@ impl Reader<'_> {
 /// to the receiving observation, even when no new revision was accepted.
 pub(crate) fn take_in_members(tx: &Connection, after: u64, through: u64) -> Result<()> {
     let mut query = tx.prepare_cached(
-        "SELECT o.id,o.input,i.origin,o.details_json,o.machine,o.path_bytes,r.number,r.chain,r.length
+        "SELECT o.id,o.input,i.origin,o.details_json,r.number,r.chain,r.length
          FROM inputs.observation o JOIN inputs.input i ON i.id=o.input
          LEFT JOIN inputs.revision r ON r.input=o.input AND r.number=o.revision
            AND coalesce(o.chain,r.chain)=r.chain AND coalesce(o.length,r.length)=r.length
            AND r.commit_number>0 AND r.commit_number<=o.commit_number
          WHERE o.commit_number>?1 AND o.commit_number<=?2
-           AND o.details_json IS NOT NULL AND json_type(o.details_json,'$.import') IS NOT NULL"
+           AND o.details_json IS NOT NULL AND json_type(o.details_json,'$.import') IS NOT NULL",
     )?;
     let mut rows = query.query(params![after, through])?;
     while let Some(row) = rows.next()? {
@@ -332,19 +332,11 @@ pub(crate) fn take_in_members(tx: &Connection, after: u64, through: u64) -> Resu
         let Some((source_id, sidecar)) = member_projection(format, &membership) else {
             continue;
         };
-        let revision: Option<i64> = row.get(6)?;
-        let chain: Option<i64> = row.get(7)?;
-        let length: Option<u64> = row.get(8)?;
+        let revision: Option<i64> = row.get(4)?;
+        let chain: Option<i64> = row.get(5)?;
+        let length: Option<u64> = row.get(6)?;
         let body = if let (Some(chain), Some(length)) = (chain, length) {
-            received::ReceivedRevision {
-                input: &input,
-                chain,
-                length,
-                format,
-                machine: &row.get::<_, String>(4)?,
-                path: &row.get::<_, Vec<u8>>(5)?,
-            }
-            .body(tx, details.get("capture_read"))?
+            received::body(tx, &input, chain, length)?
         } else {
             None
         };

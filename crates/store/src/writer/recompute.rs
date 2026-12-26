@@ -93,6 +93,7 @@ impl IndexWriterThread {
         let cursor: Option<String> = crate::meta_get(&tx, CURSOR_KEY)?;
         let (finished, progress) = match group.as_str() {
             "summary" => (true, mark_every_session(&tx, None)?),
+            "places" => (true, crate::places::compose_all(&tx)?),
             "live" => (true, replay_live(&tx)?),
             "capture_facts" => {
                 self.consult(&tx, &tx, ArchiveSchema::Inputs)?;
@@ -138,7 +139,7 @@ pub(crate) fn recompose_inputs(tx: &Connection, counter: i64, input_pks: &[i64])
     for pk in input_pks {
         super::statements::Scope::Input(*pk).affect(tx, &changes, &mut touched)?;
     }
-    if crate::summary::unread_fill::composes(tx)? {
+    if !crate::summary::unread_fill::storing(tx)? {
         session_rows::compose(
             &session_rows::Context {
                 tx,

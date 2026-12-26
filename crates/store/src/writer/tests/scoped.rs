@@ -81,7 +81,7 @@ fn a_current_token_from_another_archive_cannot_authorize_an_action() {
 fn a_full_user_queue_returns_the_entire_submission() {
     let archive = test_archive();
     let sender = archive.writer.sender();
-    let pause = sender.pause_user_dispatch_for_test("hold-full-queue", DispatchStage::Owned);
+    let pause = crate::fault::pause("write.user_owned", "hold-full-queue");
     let held = sender.clone();
     let holding = std::thread::spawn(move || held.archive().user(setting("hold-full-queue")));
     pause.wait().unwrap();

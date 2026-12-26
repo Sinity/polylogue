@@ -82,10 +82,11 @@ struct Reply {
 
 /// A repeated message's shown message and why that one is shown.
 type Mark = (String, &'static str);
+/// A message, and its new mark (`None`: shown).
+pub(super) type Change = (i64, Option<Mark>);
 
-/// The session's messages whose repeat mark changes, each with the message
-/// it now repeats and why (`None`: shown).
-pub(super) fn compute(conn: &Connection, session_pk: i64) -> Result<Vec<(i64, Option<Mark>)>> {
+/// The session's messages whose repeat mark changes, each with its new one.
+pub(super) fn compute(conn: &Connection, session_pk: i64) -> Result<Vec<Change>> {
     let marked: HashMap<i64, (String, Option<String>)> = conn
         .prepare_cached(
             "SELECT pk, duplicate_of, duplicate_reason FROM message INDEXED BY message_marked WHERE session_pk = ?1 AND duplicate_of IS NOT NULL",
@@ -93,7 +94,7 @@ pub(super) fn compute(conn: &Connection, session_pk: i64) -> Result<Vec<(i64, Op
         .query_map([session_pk], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
         .collect::<rusqlite::Result<_>>()?;
     let wanted = repeated(conn, session_pk)?;
-    let mut changed: Vec<(i64, Option<Mark>)> = marked
+    let mut changed: Vec<Change> = marked
         .keys()
         .filter(|pk| !wanted.contains_key(pk))
         .map(|pk| (*pk, None))
@@ -112,7 +113,7 @@ pub(super) fn compute(conn: &Connection, session_pk: i64) -> Result<Vec<(i64, Op
     Ok(changed)
 }
 
-pub(super) fn apply(tx: &Connection, marks: &[(i64, Option<Mark>)]) -> Result<()> {
+pub(super) fn apply(tx: &Connection, marks: &[Change]) -> Result<()> {
     let mut mark = tx.prepare_cached(
         "UPDATE message SET duplicate_of = ?2, duplicate_reason = ?3 WHERE pk = ?1",
     )?;

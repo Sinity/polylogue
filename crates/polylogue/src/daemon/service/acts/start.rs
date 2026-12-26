@@ -1,13 +1,12 @@
 //! New hosted sessions and their first turns.
 use super::recipients::{annotation_reference, role, role_of, role_reference, role_text};
 use super::record::{
-    Waiting, accepted_act, act_state, author, confirmed_or_degraded, conflict, hosted_facts,
-    record_outcome, repeat_note, unconfirmed,
+    accepted_act, act_record, act_report, author, conflict, hosted_facts, record_outcome, started,
 };
 use super::running::refuse_wake;
 use crate::daemon::service::{Daemon, Failure};
 use crate::hosting::SendFailure;
-use crate::protocol::acts::{ActOutcome, StartedSession};
+use crate::protocol::acts::ActReport;
 use command_surface::Answer;
 use polylogue_model::authored::DeliveryRecord;
 use polylogue_model::live::channel::Channel;
@@ -26,16 +25,6 @@ pub(super) struct NewSession<'a> {
     /// What the first turn refers to: the role revision, the hand-off's
     /// source, the message.
     pub(super) refs: Vec<String>,
-}
-
-/// What came of a first turn: the session it started and the outcome its
-/// delivery records.
-pub(crate) struct FirstTurn {
-    pub session: SessionId,
-    pub outcome: ActOutcome,
-    pub note: Option<String>,
-    /// The role whose instance it started, from the turn's references.
-    pub role: Option<String>,
 }
 
 /// A hosted session created and waiting for its first turn.
@@ -58,7 +47,7 @@ pub(super) fn start_session(
     d: &Daemon,
     invocation: &Invocation,
     new: NewSession<'_>,
-) -> Result<Result<FirstTurn, Failure>, Failure> {
+) -> Result<Result<ActReport, Failure>, Failure> {
     use polylogue_model::live::channel::host_protocol;
     let protocol = match host_protocol(new.harness) {
         Ok(protocol) => protocol,
@@ -113,8 +102,7 @@ pub(super) fn start_session(
             (Created::Stdio(created), session)
         }
     };
-    let first = format!("delivery:{}\n{}", new.request_id, new.text);
-    let role = role_of(&new.refs);
+    let first = polylogue_model::delivery::first_turn(new.request_id, &new.text);
     let accepted = author(
         d,
         invocation,
@@ -177,44 +165,11 @@ pub(super) fn start_session(
     );
     record_outcome(d, invocation, new.request_id, facts)?;
     match submitted {
-        Ok(()) => Ok(Ok(FirstTurn {
-            session,
-            outcome: ActOutcome::Delivered,
-            note: None,
-            role,
-        })),
+        Ok(()) => act_report(d, &act_record(d, new.request_id)?, false).map(Ok),
         Err(SendFailure::NotSent(message) | SendFailure::Unknown(message)) => {
             Err(Failure::io(format!("{}: {message}", protocol.as_str())))
         }
     }
-}
-
-/// What an accepted first turn says came of it. `repeated` marks the reply
-/// as the repeat of an earlier request.
-pub(super) fn first_turn_of(record: &DeliveryRecord, repeated: bool) -> Result<FirstTurn, Failure> {
-    let session = record
-        .prepared
-        .recipient_id
-        .as_deref()
-        .filter(|_| record.prepared.event == DeliveryEvent::FirstTurn)
-        .and_then(|id| SessionId::parse(id).ok())
-        .ok_or_else(|| Failure::internal("the first turn names no session"))?;
-    let state = act_state(record, Waiting::Nowhere)?;
-    let note = state
-        .reason
-        .as_ref()
-        .map(ToString::to_string)
-        .or(state.note);
-    Ok(FirstTurn {
-        session,
-        outcome: state.outcome,
-        note: if repeated {
-            repeat_note(record.at, note)
-        } else {
-            note
-        },
-        role: role_of(&record.prepared.refs),
-    })
 }
 
 /// Whether an accepted first turn is the start a repeated request asks
@@ -237,7 +192,7 @@ pub(super) fn same_start_asked(
         .map(|session| session.origin().as_str().to_owned());
     let same_text = match role_name {
         Some(_) => record.text.ends_with(&format!("\n\n{text}")),
-        None => record.text == format!("delivery:{request_id}\n{text}"),
+        None => record.text == polylogue_model::delivery::first_turn(request_id, text),
     };
     record.cwd.as_deref() == Some(cwd.to_string_lossy().as_ref())
         && role_of(&record.refs).as_deref() == role_name
@@ -257,7 +212,7 @@ pub(super) fn start(
     role_name: Option<&str>,
     cwd: &std::path::Path,
     text: &str,
-) -> Result<Answer<StartedSession>, Failure> {
+) -> Result<Answer<ActReport>, Failure> {
     let _act: crate::live_acts::ActLock<'_> = d.acts.act_lock(request_id);
     // A request ID already accepted repeats its first turn and starts
     // nothing, before the role is read again: it may have been edited since,
@@ -267,7 +222,7 @@ pub(super) fn start(
         if !same_start_asked(&act, request_id, harness, role_name, cwd, text) {
             return Err(conflict(request_id));
         }
-        return Ok(started_reply(first_turn_of(&act, true)?, request_id));
+        return Ok(started(act_report(d, &act, true)?));
     }
     refuse_wake(invocation)?;
     let role = role_name
@@ -303,27 +258,8 @@ pub(super) fn start(
         text,
         refs,
     };
-    let first = match start_session(d, invocation, new)? {
-        Ok(first) => first,
-        Err(refused) => return Ok(refused.answer()),
-    };
-    Ok(started_reply(first, request_id))
-}
-
-/// The reply to `start`: the session and what its first turn's delivery
-/// records.
-pub(super) fn started_reply(first: FirstTurn, request_id: &str) -> Answer<StartedSession> {
-    let missing = unconfirmed(&first);
-    confirmed_or_degraded(
-        StartedSession {
-            session: first.session,
-            delivery: request_id.to_owned(),
-            channel: Channel::Protocol,
-            outcome: first.outcome,
-            note: first.note,
-            role: first.role,
-            undo: "none: interrupt it, or let it finish".into(),
-        },
-        missing,
-    )
+    Ok(match start_session(d, invocation, new)? {
+        Ok(first) => started(first),
+        Err(refused) => refused.answer(),
+    })
 }

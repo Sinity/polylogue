@@ -10,7 +10,7 @@ use polylogue_store::Reader;
 
 /// One shown entry: its part, its place in the part's session, and itself.
 #[derive(Debug, Clone)]
-pub(super) struct PageEntry {
+pub(crate) struct PageEntry {
     pub part: usize,
     pub seq: usize,
     pub entry: IndexEntry,
@@ -30,7 +30,7 @@ struct Span {
     before: u64,
 }
 
-pub(super) struct ShownEntries<'r, 'c> {
+pub(crate) struct ShownEntries<'r, 'c> {
     reader: &'r Reader<'r>,
     composed: &'c ComposedSession,
     profile: ShowProfile,

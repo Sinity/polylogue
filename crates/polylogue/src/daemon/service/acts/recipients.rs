@@ -1,9 +1,9 @@
 //! Whom an address names when it is sent: a session, a role's running
 //! instance, or every session a query selects then.
-use super::record::conflict;
-use super::running::{Running, running};
+use super::record::now;
+use super::running::running;
 use crate::daemon::service::{Daemon, Failure};
-use polylogue_model::user::UserWrite;
+use polylogue_model::live::channel::Running;
 use polylogue_model::{DeliveryOutcome, SessionId};
 use polylogue_reading::operation::Invocation;
 
@@ -106,7 +106,7 @@ pub(crate) fn role_instance(d: &Daemon, name: &str, now: i64) -> Result<RoleInst
         // index caught up, never ran.
         let state = reader.live_state(&started.session, now)?;
         if !matches!(
-            running(d, &reader, &id, state.as_ref()),
+            running(d, &reader, &id, state.as_ref()).running,
             Running::Stopped | Running::Absent
         ) {
             return Ok(if instructed {
@@ -138,8 +138,6 @@ pub(crate) fn role_cwd(d: &Daemon, name: &str) -> Result<Option<std::path::PathB
         .map(std::path::PathBuf::from))
 }
 
-/// Who an address names now: a session reference, `@[role:NAME]` (its
-/// newest running instance), or `@[QUERY]`.
 /// An address without its bracketed-send markup.
 pub(super) fn address(target: &str) -> &str {
     target
@@ -149,17 +147,27 @@ pub(super) fn address(target: &str) -> &str {
         .unwrap_or(target.trim())
 }
 
+/// Whom a message goes to now: the sessions named, or whom one address
+/// names, which is a session, a member's alias, `@[role:NAME]` (its newest
+/// running instance) or `@[QUERY]`. `exact` takes only named sessions.
 pub(super) fn recipients(
     d: &Daemon,
     invocation: &Invocation,
-    target: &str,
-    now: i64,
+    targets: &[String],
     exact: bool,
 ) -> Result<Recipients, Failure> {
-    if exact {
-        let session = SessionId::parse(target).map_err(Failure::bad_value)?;
-        return Ok(Recipients::Sessions(vec![session]));
-    }
+    let target = match targets {
+        [target] if !exact => target,
+        named => {
+            return Ok(Recipients::Sessions(
+                named
+                    .iter()
+                    .map(|session| SessionId::parse(session).map_err(Failure::bad_value))
+                    .collect::<Result<_, _>>()?,
+            ));
+        }
+    };
+    let now = now(d);
     let address = address(target);
     if let Some(alias) = address.strip_prefix('@') {
         let session = d
@@ -203,37 +211,6 @@ pub(super) fn role_of(refs: &[String]) -> Option<String> {
     refs.iter()
         .find_map(|r| r.strip_prefix("role:"))
         .map(str::to_owned)
-}
-
-/// The sessions a request's message was addressed to when it was accepted:
-/// the message annotation's subjects. A retry sends to these, never to what
-/// the address would resolve to now.
-pub(super) fn recorded_recipients(
-    d: &Daemon,
-    invocation: &Invocation,
-    request_id: &str,
-) -> Result<Option<Vec<SessionId>>, Failure> {
-    let message = format!("{request_id}-message");
-    let Some(receipt) = d.writer().archive().committed_for(&message)? else {
-        return Ok(None);
-    };
-    let UserWrite::Assert { annotations } = receipt.request.write else {
-        return Err(conflict(&message));
-    };
-    if receipt.request.authorship != invocation.authorship {
-        return Err(conflict(&message));
-    }
-    Ok(Some(
-        annotations
-            .into_iter()
-            .flat_map(|annotation| annotation.links)
-            .filter(|link| link.role == polylogue_model::annotation::LinkRole::About)
-            .filter_map(|link| match link.reference {
-                polylogue_model::Reference::Session(session) => Some(session),
-                _ => None,
-            })
-            .collect(),
-    ))
 }
 
 /// The first turn of a role's instance: the role's instructions, then the

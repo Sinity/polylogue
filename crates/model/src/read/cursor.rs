@@ -80,8 +80,7 @@ pub enum PagePosition {
     Opening { place: ItemPlace },
     /// A place in the depth-first walk of a links tree.
     Links { place: LinksPlace },
-    /// A place in a row reading (documents, events, authored records and
-    /// query rows). `start_row` holds the order values of the row the place
+    /// A place in the rows of a selection. `start_row` holds the order values of the row the place
     /// is in, so the selection resumes by key; `place.selection.row` is 0.
     Record {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -91,6 +90,10 @@ pub enum PagePosition {
         /// cursors omit it; saved-history cursors without it must restart.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         history_seed: Option<BlobHash>,
+        /// Where the page starts within the row, when the row is read as a
+        /// session reading; `place` then only repeats its number.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        within: Option<Box<PagePosition>>,
     },
 }
 
@@ -284,6 +287,9 @@ pub struct ReadRecordLocator {
 )]
 #[serde(deny_unknown_fields)]
 pub struct SelectionLocator {
+    /// Counts the page's rows from its first, and the parts a session is
+    /// composed of count as rows. It changes with the page: what names an
+    /// item across pages is `record`, the item ordinal and its digest.
     pub row: u64,
     pub record: ReadRecordLocator,
 }
@@ -300,6 +306,32 @@ pub struct ItemPlace {
     pub character: u64,
     /// Digest of that complete encoded item, including its original Source.
     pub item_hash: BlobHash,
+}
+
+impl ItemPlace {
+    /// The start of a record, before any of its items is laid out.
+    pub fn start(selection: SelectionLocator) -> Self {
+        Self {
+            selection,
+            item: 0,
+            character: 0,
+            item_hash: BlobHash([0; 32]),
+        }
+    }
+}
+
+impl PagePosition {
+    /// The place inside a transcript entry or opening line, when the page
+    /// before cut it. A page numbers its rows from its first.
+    pub fn inside(&self) -> Option<ItemPlace> {
+        let mut place = match self {
+            Self::Opening { place } | Self::Record { place, .. } => *place,
+            Self::Entry { inside, .. } => (*inside)?,
+            Self::Links { .. } => return None,
+        };
+        place.selection.row = 0;
+        Some(place)
+    }
 }
 
 /// Fragments cite the reading that produced them.

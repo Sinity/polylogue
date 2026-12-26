@@ -2,6 +2,7 @@
 //! saved queries with parameters.
 
 use super::*;
+use polylogue_store::fixture::writer::{message_in, prompt_in, shell_block};
 
 fn count(v: &Value) -> u64 {
     v["count"].as_u64().unwrap()
@@ -203,4 +204,122 @@ fn saved_queries_take_their_parameters_as_values() {
         error(&w, "query:literal(HOME=chrono)").code(),
         "invalid_query"
     );
+}
+
+/// The rows a line gives, which a kept result of it gives too.
+fn live_and_kept(w: &WriterArchive, id: &str, text: &str) -> Vec<Value> {
+    let live = q(w, text)["rows"].clone();
+    let kept = {
+        let pool = w.reads().unwrap();
+        super::super::save_rows(&pool.reader().unwrap(), ask(text)).unwrap()
+    };
+    w.keep_result(id, text, &kept.to_string());
+    assert_eq!(q(w, &format!("result:{id}"))["rows"], live, "{text}, kept");
+    live.as_array().unwrap().clone()
+}
+
+/// A row found by one side alone has a snippet of that side's words, and one
+/// that holds no word looked for says so with null, live and kept alike.
+#[test]
+fn combined_words_give_each_row_its_snippet() {
+    let mut w = WriterArchive::new();
+    let text = |id, role, at, words: &str| {
+        let session = if id < "claude-code:w" { "talk" } else { "work" };
+        let block = Block::Text { text: words.into() };
+        message_in(&format!("claude-code:{session}"), id, role, at, vec![block])
+    };
+    let mut call = text("claude-code:w2", Role::Assistant, 2_000, "");
+    call.blocks = vec![shell_block("call-1", "cargo test")];
+    let prompt = text("claude-code:w1", Role::User, 1_000, "please fix the parser");
+    w.write("work", vec![prompt, call]);
+    let asked = text("claude-code:t1", Role::User, 1_000, "why chrono?");
+    let answer = "chrono has the parser we need";
+    let answered = text("claude-code:t2", Role::Assistant, 2_000, answer);
+    w.write("talk", vec![asked, answered]);
+
+    let (t1, t2, w1, w2) = (
+        json!(["claude-code:t1", "why chrono", [[4, 10]]]),
+        |marks: Value| json!(["claude-code:t2", answer, marks]),
+        json!(["claude-code:w1", "please fix the parser", [[15, 21]]]),
+        json!(["claude-code:w2", null, null]),
+    );
+    for (n, (line, expected)) in [
+        (
+            "messages where parser | union (messages where chrono) | sort by id",
+            vec![t1, t2(json!([[0, 6], [15, 21]])), w1.clone()],
+        ),
+        (
+            "messages where parser | except (messages where chrono)",
+            vec![w1.clone()],
+        ),
+        // Only the left query's words are looked for.
+        (
+            "messages where parser | except (messages where please) | sort by id",
+            vec![t2(json!([[15, 21]]))],
+        ),
+        (
+            "messages where parser | union (messages where role:assistant) | sort by id",
+            vec![t2(json!([[15, 21]])), w1, w2],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rows = live_and_kept(&w, &format!("kept-{n}"), line);
+        let shown: Vec<Value> = rows
+            .iter()
+            .map(|row| {
+                let snippet = row.get("snippet").expect("a snippet or null");
+                if !snippet.is_null() {
+                    assert_eq!(snippet["message"], row["id"], "{line}");
+                }
+                json!([row["id"], snippet["text"], snippet["marks"]])
+            })
+            .collect();
+        assert_eq!(shown, expected, "{line}");
+    }
+}
+
+/// `kid` is in the archive, `gone` is only named by its link. A condition
+/// takes the ID of a session in the archive: no row meets one on another ID,
+/// and every row meets its NOT.
+#[test]
+fn a_link_names_its_child_whether_or_not_it_is_in_the_archive() {
+    let mut w = WriterArchive::new();
+    for child in ["claude-code:kid", "claude-code:gone"] {
+        w.links
+            .push(link(LinkKind::Spawn, "claude-code:top", child));
+    }
+    for name in ["top", "kid"] {
+        let id = format!("claude-code:{name}");
+        w.write(name, vec![prompt_in(&id, &format!("{id}-p"), 1_000)]);
+    }
+    for (n, (line, children)) in [
+        ("session_links", vec!["gone", "kid"]),
+        ("session_links where child:claude-code:kid", vec!["kid"]),
+        (
+            "session_links where NOT child:claude-code:kid",
+            vec!["gone"],
+        ),
+        ("session_links where child:claude-code:gone", vec![]),
+        (
+            "session_links where NOT child:claude-code:gone",
+            vec!["gone", "kid"],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rows = live_and_kept(&w, &format!("kept-{n}"), line);
+        let found: Vec<_> = rows
+            .iter()
+            .map(|row| (&row["child"], &row["reason"]))
+            .collect();
+        let children: Vec<Value> = children
+            .iter()
+            .map(|child| json!(format!("claude-code:{child}")))
+            .collect();
+        let expected: Vec<_> = children.iter().map(|child| (child, &Value::Null)).collect();
+        assert_eq!(found, expected, "{line}");
+    }
 }

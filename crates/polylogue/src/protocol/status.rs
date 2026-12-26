@@ -1,6 +1,5 @@
 //! Status answer types shared by discovery, transports and rendering.
 mod sources;
-pub mod time_left;
 
 pub use sources::{DriveRevisions, SourceCoverage, SourceWalks};
 
@@ -93,14 +92,21 @@ pub struct Headline {
     /// are no figures yet, or `up to date`.
     pub words: String,
     /// What needs attention, the first being `words` when the state is a
-    /// problem: the reply's degraded reasons and notes less the unfinished
-    /// work, which `missing` and `work` report with their progress.
+    /// problem: the reply's degraded reasons and notes. Work still to do is
+    /// no problem and is in `work`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub problems: Vec<String>,
     /// `status --line`: the headline's words, the running and waiting
     /// counts, and each measured subscription window by tool
     /// (`up to date · 2 running · 1 waiting 7m · claude-code 5h 61% 7d 20%`).
     pub line: String,
+}
+
+impl Answer {
+    /// What replies lack until the work in hand ends.
+    pub(crate) fn missing(&self) -> impl Iterator<Item = &polylogue_model::missing::Missing> {
+        self.work.iter().flat_map(|row| &row.missing)
+    }
 }
 
 impl Headline {
@@ -152,26 +158,12 @@ pub struct Answer {
     /// pending. A caller waiting for the daemon reads this and no other
     /// field.
     pub caught_up: bool,
-    /// Caught up but for commits made since a snapshot read moments ago.
-    /// Live sessions commit continuously, so the headline counts this as
-    /// up to date; `caught_up` does not.
-    #[serde(skip)]
-    pub(crate) caught_up_recently: bool,
     /// Evidence about the sources themselves, separate from stored archive totals.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sources: Option<SourceCoverage>,
-    /// The work the daemon has not finished, each item with its count and
-    /// time left; empty when caught up.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub missing: Vec<polylogue_model::missing::Missing>,
-    /// How long the pending work will take, computed by status: per kind
-    /// of work in the unit it is paid in, with a range from the spread of
-    /// the recent rate, and overall (the longest kind, since they run at
-    /// once). Absent when nothing is pending.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub time_left: Option<time_left::TimeLeft>,
-    /// The long work running now and what ended in the last minute: name,
-    /// unit, done of total, rate, time left, and the stages inside it.
+    /// The work in hand and what ended in the last minute: name, unit, done
+    /// of total, rate, time left, what replies lack until it ends, and the
+    /// stages inside it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub work: Vec<polylogue_store::activity::Stage>,
     /// Every stored file's state by origin, from the latest count.
@@ -607,62 +599,25 @@ pub struct Store {
     pub figures: polylogue_store::Status,
     /// How the index writer's write-ahead log fared since the daemon started.
     #[serde(default)]
-    pub index_log: IndexLog,
+    pub index_log: polylogue_store::writer::IndexLog,
 }
 
 /// The daemon process's work and resources since it started: seconds per
-/// pipeline stage, CPU time per kind of thread, its memory, and what
-/// appends cost the index writer by the size of the session
-/// appended to.
+/// pipeline stage, CPU time per kind of thread, its memory, and the index
+/// writer's work.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Counters {
     #[serde(flatten)]
     pub process: polylogue_store::timing::ProcessCounters,
-    pub append_cost: polylogue_store::writer::AppendCost,
+    /// The index writer's work.
+    pub writer: polylogue_store::writer::WriterFacts,
 }
 
 impl Counters {
     pub fn now() -> Self {
         Self {
             process: polylogue_store::timing::ProcessCounters::now(),
-            append_cost: polylogue_store::writer::append_cost(),
-        }
-    }
-}
-
-/// The index writer's write-ahead log since the daemon started
-/// (docs/architecture.md, index commits): what readers kept from being
-/// copied into the index and truncated, what that cost, and the units the
-/// writer refused and the batches they rolled back.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct IndexLog {
-    /// Copies of the log a reader on an earlier state of it stopped short.
-    pub copies_stopped_short: u64,
-    /// Wholly copied logs a reader kept from being truncated.
-    pub truncations_refused: u64,
-    /// The largest log a committed batch left, in bytes.
-    pub largest_log_bytes: u64,
-    /// Units of parsed rows the writer refused.
-    #[serde(default)]
-    pub units_refused: u64,
-    /// Open batches a unit's failure rolled back; catch-up reads their
-    /// other units again.
-    #[serde(default)]
-    pub batches_lost: u64,
-    /// Seconds the writer held its work back until the log, past its limit,
-    /// was truncated.
-    pub held_seconds: f64,
-}
-
-impl IndexLog {
-    fn of(record: &polylogue_store::writer::WriterRecord) -> Self {
-        Self {
-            copies_stopped_short: record.copies_stopped_short,
-            truncations_refused: record.truncations_refused,
-            largest_log_bytes: record.largest_log_bytes,
-            units_refused: record.units_refused,
-            batches_lost: record.batches_lost,
-            held_seconds: record.log_held.as_secs_f64(),
+            writer: polylogue_store::writer::facts(),
         }
     }
 }
@@ -687,7 +642,7 @@ impl Store {
         }
         Self {
             figures,
-            index_log: IndexLog::of(&polylogue_store::writer::record()),
+            index_log: polylogue_store::writer::facts().log,
         }
     }
 }

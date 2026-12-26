@@ -13,7 +13,7 @@ static WAITING: Collector = Collector {
             .map_err(|error| error.to_string())
     }),
     sync: |paths, _stop| {
-        let mut socket = UnixStream::connect(paths.spool).unwrap();
+        let mut socket = UnixStream::connect(&paths.spool).unwrap();
         assert!(paths.state.join("advanced").is_file());
         let mut reply = [0];
         socket.read_exact(&mut reply).unwrap();
@@ -21,60 +21,103 @@ static WAITING: Collector = Collector {
     },
 };
 
+/// The runs of `background` that ended, once one has.
+fn ended(background: &mut Background) -> Vec<Ended> {
+    loop {
+        let ended = background.ended();
+        if !ended.is_empty() {
+            return ended;
+        }
+        std::thread::yield_now();
+    }
+}
+
 #[test]
 fn a_waiting_collector_runs_off_the_loop_thread_and_does_not_start_twice() {
     let temp = tempfile::tempdir().unwrap();
     let socket = temp.path().join("collector.sock");
     let listener = UnixListener::bind(&socket).unwrap();
-    listener.set_nonblocking(true).unwrap();
     let home = polylogue_testkit::ClaudeHome::new();
     let (engine, _lock) = crate::import::tests::engine(&home, 64 << 10);
-    let mut collectors = Collectors::default();
-    let paths = CollectorPaths {
-        home: temp.path(),
-        state: temp.path(),
-        spool: &socket,
+    let mut background = Background::default();
+    let start = |background: &mut Background| {
+        let paths = CollectorPaths {
+            home: temp.path().to_path_buf(),
+            state: temp.path().to_path_buf(),
+            spool: socket.clone(),
+        };
+        let archive = engine.capture.collector_archive();
+        background
+            .start("waiting", None, move |stop| {
+                WAITING.run("waiting", &paths, &archive, stop)
+            })
+            .unwrap();
     };
-    assert!(
-        collectors
-            .run(
-                "waiting",
-                &WAITING,
-                &paths,
-                engine.capture.collector_archive()
-            )
-            .is_empty()
-    );
+    start(&mut background);
     // A blocking accept waits for the worker while the calling thread is free.
-    listener.set_nonblocking(false).unwrap();
     let (mut request, _) = listener.accept().unwrap();
-    assert!(
-        collectors
-            .run(
-                "waiting",
-                &WAITING,
-                &paths,
-                engine.capture.collector_archive()
-            )
-            .is_empty()
-    );
-    assert_eq!(collectors.tasks.len(), 1);
+    start(&mut background);
+    assert!(background.ended().is_empty());
     listener.set_nonblocking(true).unwrap();
     assert_eq!(
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
     request.write_all(&[1]).unwrap();
-    let task = collectors.tasks.remove("waiting").unwrap();
-    let errors = task.join().unwrap();
-    assert_eq!(errors.len(), 1);
-    assert!(errors[0].to_string().contains("finished request"));
+    let ended = ended(&mut background);
+    assert_eq!(ended.len(), 1);
+    let (step, failures) = &ended[0];
+    assert_eq!(step, "waiting");
+    assert_eq!(failures.len(), 1);
+    assert!(failures[0].to_string().contains("finished request"));
+}
+
+/// A failure shows when its run ends, not at the next run, and a run still
+/// going neither ends it nor counts as working.
+#[test]
+fn a_failure_shows_when_its_run_ends_and_lasts_until_a_later_run_works() {
+    let home = polylogue_testkit::ClaudeHome::new();
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 64 << 10);
+    let capture = &mut engine.capture;
+    let (wake, woken) = crossbeam_channel::unbounded();
+    capture.wake = Some(wake);
+    let mut report = crate::Report::default();
+    let failing = |capture: &crate::capture::Capture| {
+        let failures = capture.retries.failures();
+        failures.map(ToString::to_string).collect::<Vec<_>>()
+    };
+    let provider = "provider collector";
+    let failure = Failure::stated(provider, Cause::Environment, Code::Io, "no answer");
+    let shown = [failure.to_string()];
+    capture.start(provider, move |_| vec![failure], &mut report);
+    woken.recv().unwrap();
+    capture.take_results(&mut report);
+    assert_eq!(failing(capture), shown);
+    assert_eq!(report.errors.len(), 1);
+
+    let (answer, wait) = channel::<()>();
+    let work = move |_: &AtomicBool| {
+        wait.recv().unwrap();
+        Vec::new()
+    };
+    capture.start(provider, work, &mut report);
+    capture.take_results(&mut report);
+    assert_eq!(failing(capture), shown, "the second run has not ended");
+    answer.send(()).unwrap();
+    woken.recv().unwrap();
+    capture.take_results(&mut report);
+    assert!(failing(capture).is_empty());
+
+    capture.start(provider, |_| panic!("a synthetic bug"), &mut report);
+    woken.recv().unwrap();
+    capture.take_results(&mut report);
+    assert!(failing(capture)[0].contains("a synthetic bug"));
 }
 
 static STOPPING: Collector = Collector {
     advance: None,
     sync: |paths, stop| {
-        let mut socket = UnixStream::connect(paths.spool).unwrap();
+        let mut socket = UnixStream::connect(&paths.spool).unwrap();
         while !stop.load(Ordering::Relaxed) {
             std::thread::park_timeout(std::time::Duration::from_millis(5));
         }
@@ -90,23 +133,20 @@ fn dropping_collectors_signals_stop_before_joining_the_workers() {
     let listener = UnixListener::bind(&socket).unwrap();
     let home = polylogue_testkit::ClaudeHome::new();
     let (engine, _lock) = crate::import::tests::engine(&home, 64 << 10);
-    let mut collectors = Collectors::default();
-    assert!(
-        collectors
-            .run(
-                "stopping",
-                &STOPPING,
-                &CollectorPaths {
-                    home: temp.path(),
-                    state: temp.path(),
-                    spool: &socket,
-                },
-                engine.capture.collector_archive(),
-            )
-            .is_empty()
-    );
+    let mut background = Background::default();
+    let paths = CollectorPaths {
+        home: temp.path().to_path_buf(),
+        state: temp.path().to_path_buf(),
+        spool: socket.clone(),
+    };
+    let archive = engine.capture.collector_archive();
+    background
+        .start("stopping", None, move |stop| {
+            STOPPING.run("stopping", &paths, &archive, stop)
+        })
+        .unwrap();
     let (mut request, _) = listener.accept().unwrap();
-    drop(collectors);
+    drop(background);
     let mut stopped = [0];
     request.read_exact(&mut stopped).unwrap();
     assert_eq!(stopped, [1]);
@@ -136,9 +176,9 @@ fn collector_acceptance_requires_the_complete_archived_body() {
     let spool = engine.config.state_dir().join("drive/ai-studio");
     std::fs::create_dir_all(&spool).unwrap();
     let paths = CollectorPaths {
-        home: &home.home,
-        state: home.dir.path(),
-        spool: &spool,
+        home: home.home.clone(),
+        state: home.dir.path().to_path_buf(),
+        spool: spool.clone(),
     };
     let path = spool.join("1AbC.json");
     let small = br#"{"runSettings":{},"chunkedPrompt":{"chunks":[]}}"#;
@@ -228,9 +268,9 @@ fn collector_acceptance_waits_for_the_commit_to_be_synced() {
     let spool = engine.config.state_dir().join("drive/ai-studio");
     std::fs::create_dir_all(&spool).unwrap();
     let paths = CollectorPaths {
-        home: &home.home,
-        state: home.dir.path(),
-        spool: &spool,
+        home: home.home.clone(),
+        state: home.dir.path().to_path_buf(),
+        spool: spool.clone(),
     };
     let complete =
         br#"{"runSettings":{},"chunkedPrompt":{"chunks":[{"role":"user","text":"synced bytes"}]}}"#;

@@ -1,5 +1,5 @@
 use super::*;
-use crate::authored_records::{apply, restore};
+use crate::authored_records::restore;
 use polylogue_model::{Author, Timestamp, notice::Event, user::UserWrite};
 use shared_signals::{AttemptResult, Calendar, DeliveryReceipt, Evaluator};
 
@@ -28,6 +28,13 @@ fn checkpoint_value() -> Checkpoint {
 }
 fn cache() -> Connection {
     crate::authored_records::test_db::archive()
+}
+fn apply(
+    tx: &rusqlite::Transaction<'_>,
+    p: &polylogue_model::authored::PreparedRequest,
+    seq: i64,
+) -> Result<()> {
+    crate::user_writes::tests::apply(tx, &p.request, seq).map(drop)
 }
 fn request(id: &str, commit: Commit) -> UserRequest {
     UserRequest {

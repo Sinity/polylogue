@@ -1,8 +1,10 @@
 //! The archive writer's commits: positions, read-back after a position, the
 //! request ID rule, and user writes beside the index writer.
 use super::*;
+use crate::fixture::changes::PreparedBatch;
+use crate::read::RevisionPoint;
 use crate::source::ArchiveSchema;
-use crate::staging::PreparedBatch;
+use crate::staging::{Op, Store};
 use crate::{InputKey, Observation};
 
 fn source_observation(input: &str, bytes: &[u8]) -> Batch {
@@ -24,14 +26,19 @@ fn source_observation(input: &str, bytes: &[u8]) -> Batch {
             container: None,
             database: None,
         }),
-        continues: false,
-        new_blob: None,
-        blobs: Vec::new(),
         length: bytes.len() as u64,
         parse: Vec::new(),
-        capture_read: None,
         release: Default::default(),
     }
+}
+
+/// What the archive holds where `stored` says, each blob checked by its hash.
+fn stored(archive: &Archive, stored: &StoredInput) -> Vec<u8> {
+    archive
+        .stored_chain(&stored.input, stored.chain, stored.length)
+        .unwrap()
+        .read_range(&archive.blobs().unwrap(), 0, stored.length)
+        .unwrap()
 }
 
 /// Captures `bytes` as the whole of a new file `input`.
@@ -64,38 +71,23 @@ fn a_mixed_capture_group_keeps_each_inputs_own_earlier_chain() {
         PreparedBatch::new(batch, vec![file])
     })
     .collect();
-    let committed = w.writer.store_group(group).unwrap();
-    let chains: Vec<_> = committed
+    let committed: Vec<_> = w
+        .writer
+        .store_group(group)
+        .unwrap()
         .into_iter()
-        .map(|entry| entry.unwrap().stored.chain)
+        .map(|entry| entry.unwrap().stored)
         .collect();
+    let chains: Vec<_> = committed.iter().map(|entry| entry.chain).collect();
     assert_eq!(chains, [1, 2, 1, 2]);
-    let conn = inputs(&w.archive);
-    let agreements = conn
-        .prepare(
-            "SELECT input, agrees_with_chain, agrees_through FROM inputs.chain
-         WHERE number = 2 OR input LIKE 'new-%' ORDER BY input",
-        )
-        .unwrap()
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<i64>>(1)?,
-                row.get::<_, u64>(2)?,
-            ))
-        })
-        .unwrap()
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .unwrap();
-    assert_eq!(
-        agreements,
-        [
-            ("left".to_owned(), Some(1), 5),
-            ("new-a".to_owned(), None, 0),
-            ("new-b".to_owned(), None, 0),
-            ("right".to_owned(), Some(1), 6),
-        ]
-    );
+    for (entry, bytes) in committed.iter().zip([
+        b"unseen a".as_slice(),
+        b"right again",
+        b"unseen b",
+        b"left again",
+    ]) {
+        assert_eq!(stored(&w.archive, entry), bytes);
+    }
 }
 
 #[test]
@@ -198,7 +190,7 @@ fn a_repeated_request_id_answers_the_first_commit_and_writes_nothing() {
 fn accepted_deliveries_are_pending_until_their_commit() {
     let archive = crate::fixture::writer::WriterArchive::new();
     let sender = archive.writer.archive().clone();
-    let pause = sender.pause_user_dispatch_for_test("delivery-one", DispatchStage::Owned);
+    let pause = crate::fault::pause("write.user_owned", "delivery-one");
     let delivery = UserRequest {
         id: "delivery-one".into(),
         write: UserWrite::Deliver(polylogue_model::user::Delivery {
@@ -354,12 +346,8 @@ fn step(
             container: None,
             database: None,
         }),
-        continues: false,
-        new_blob: None,
-        blobs: Vec::new(),
         length,
         parse: Vec::new(),
-        capture_read: None,
         release: Default::default(),
     };
     writer
@@ -588,103 +576,71 @@ fn a_rewrite_to_an_earlier_chains_bytes_continues_that_chain() {
     assert_ne!(prefix.chain, first.chain);
 }
 
+/// Growth, rewrites that begin like an earlier chain and a return to one
+/// leave the bytes of every chain as they were captured.
 #[test]
-fn captured_agreement_matches_chain_bytes_after_growth_and_a_return() {
-    use crate::archive::writer::agreement::{Agreement, recorded};
-
+fn every_chain_reads_back_as_captured_after_growth_and_a_return() {
     let w = crate::fixture::writer::WriterArchive::new();
-    let archive = &w.archive;
-    let input = "file";
-    let capture = |change, bytes: &[u8], length| {
+    let capture = |change, bytes: &[u8], length: usize| {
+        let (archive, path) = (&w.archive, "/home/op/a");
         step(
             archive,
             &w.writer,
-            input,
-            "/home/op/a",
+            "file",
+            path,
             change,
             bytes,
-            length,
+            length as u64,
         )
-        .chain
     };
-    let first: &[u8] = b"header|alpha|xyz";
-    let prefix: &[u8] = b"header|";
-    let grown: &[u8] = b"header|alpha|abc";
-    let longer_match: &[u8] = b"header|alpha|xy-new";
-    let tied: &[u8] = b"header|alpha|z";
-    let first_chain = capture(crate::Change::First, first, first.len() as u64);
-    let grown_chain = capture(crate::Change::Rewritten, prefix, prefix.len() as u64);
-    assert_ne!(grown_chain, first_chain);
-    assert_eq!(
-        capture(
-            crate::Change::Appended {
-                from: prefix.len() as u64
-            },
-            &grown[prefix.len()..],
-            grown.len() as u64,
-        ),
-        grown_chain
-    );
-    let conn = inputs(archive);
-    assert_eq!(
-        recorded(&conn, input).unwrap().0[&grown_chain],
-        Agreement {
-            begins_like: Some(first_chain),
-            agrees_to: prefix.len() as u64
-        },
-    );
+    let rewrite = |bytes: &[u8]| capture(crate::Change::Rewritten, bytes, bytes.len());
+    let first = b"header|alpha|xyz";
+    let mut kept = vec![(
+        capture(crate::Change::First, first, first.len()),
+        &first[..],
+    )];
+    let start = rewrite(b"header|");
+    let grown = capture(crate::Change::Appended { from: 7 }, b"alpha|abc", 16);
+    assert_eq!(grown.chain, start.chain);
+    kept.push((grown, b"header|alpha|abc"));
+    // As long as the first chain, and equal to it but for the last byte.
+    for bytes in [&b"header|alpha|xy-"[..], b"header|alpha|xy-new"] {
+        kept.push((rewrite(bytes), bytes));
+    }
+    let chains: std::collections::BTreeSet<_> = kept.iter().map(|(at, _)| at.chain).collect();
+    assert_eq!(chains.len(), kept.len());
+    let back = rewrite(first);
+    assert_eq!((back.chain, back.bytes_written), (kept[0].0.chain, 0));
+    for (at, bytes) in &kept {
+        assert_eq!(stored(&w.archive, at), *bytes);
+    }
+}
 
-    let blobs = archive.blobs().unwrap();
-    let read = |chain, expected: &[u8]| {
-        let length = expected.len() as u64;
-        let actual = archive
-            .stored_chain(input, chain, length)
-            .unwrap()
-            .read_range(&blobs, 0, length)
+/// An earlier chain whose bytes cannot be read is not taken for equal: the
+/// file's own bytes start a chain.
+#[test]
+fn a_rewrite_never_returns_to_a_chain_that_cannot_be_read() {
+    let w = crate::fixture::writer::WriterArchive::new();
+    let first = capture(&w.archive, &w.writer, "file", b"the same bytes");
+    let mut other = source_observation("file", b"something else");
+    other.change = Change::Rewritten;
+    let body = w.archive.prepare_bytes(&b"something else"[..]).unwrap();
+    w.writer.store_bytes(body, other).unwrap();
+    // The chain now names a blob the archive never stored.
+    let conn =
+        crate::archive::open_write(&w.archive.paths.inputs_db(), crate::archive::cache::SETUP)
             .unwrap();
-        assert_eq!(actual, expected);
-        actual
-    };
-    let check = |chain, bytes: &[u8], earlier: &[(i64, Vec<u8>)]| {
-        let actual = read(chain, bytes);
-        let (prefix, parent) = earlier
-            .iter()
-            .map(|(parent, stored)| {
-                let prefix = actual
-                    .iter()
-                    .zip(stored)
-                    .take_while(|(a, b)| a == b)
-                    .count() as u64;
-                (prefix, *parent)
-            })
-            .max()
-            .unwrap();
-        assert_eq!(
-            recorded(&conn, input).unwrap().0[&chain],
-            Agreement {
-                begins_like: Some(parent),
-                agrees_to: prefix
-            },
-        );
-        actual
-    };
-
-    let mut earlier = vec![
-        (first_chain, read(first_chain, first)),
-        (grown_chain, read(grown_chain, grown)),
-    ];
-    let third_chain = capture(
-        crate::Change::Rewritten,
-        longer_match,
-        longer_match.len() as u64,
+    let changed = conn.execute_batch(
+        "PRAGMA foreign_keys=OFF; DROP TRIGGER IF EXISTS extent_is_kept;
+         UPDATE extent SET blob = zeroblob(32) WHERE chain = 1;",
     );
-    earlier.push((third_chain, check(third_chain, longer_match, &earlier)));
-    assert_eq!(
-        capture(crate::Change::Rewritten, first, first.len() as u64),
-        first_chain
-    );
-    let fourth_chain = capture(crate::Change::Rewritten, tied, tied.len() as u64);
-    check(fourth_chain, tied, &earlier);
+    changed.unwrap();
+    let mut again = source_observation("file", b"the same bytes");
+    again.change = Change::Rewritten;
+    let body = w.archive.prepare_bytes(&b"the same bytes"[..]).unwrap();
+    let back = w.writer.store_bytes(body, again).unwrap();
+    assert_ne!(back.chain, first.chain);
+    assert_eq!(stored(&w.archive, &back), b"the same bytes");
 }
 
 /// The observation's length is the length of the revision when it was
@@ -709,14 +665,10 @@ fn an_observation_keeps_the_length_its_step_stored() {
             format: "test-bytes".into(),
             route: polylogue_model::Route::Live,
         },
-        change: crate::Change::Appended { from: 11 },
+        change: crate::Change::Continued,
         observation: None,
-        continues: true,
-        new_blob: None,
-        blobs: Vec::new(),
         length: 23,
         parse: Vec::new(),
-        capture_read: None,
         release: Default::default(),
     };
     writer
@@ -906,18 +858,17 @@ fn independent_units_rollback_in_order_and_keep_synced_bodies() {
     let w = crate::fixture::writer::WriterArchive::new();
     let make = |input: &str, body: &[u8]| prepared_source(&w.archive, input, body);
     let before = w.writer.archive_position().inputs;
-    let result = w
-        .writer
-        .archive()
-        .commit_groups(vec![
-            vec![make("first", b"a")],
-            vec![
-                make("refused", b"shared"),
-                make("first", b"orphan").expect_missing(),
-            ],
-            vec![make("last", b"shared")],
-        ])
-        .unwrap();
+    let archive = w.writer.archive();
+    let units = [
+        vec![make("first", b"a")],
+        vec![
+            make("refused", b"shared"),
+            make("first", b"orphan").expect_missing(),
+        ],
+        vec![make("last", b"shared")],
+    ]
+    .map(|unit| archive.steps(unit).unwrap());
+    let result = archive.commit_groups(units.into()).unwrap();
     assert_eq!(result.position.inputs, before + 1);
     let [first, refused, conflict, last] = result.outcome.try_into().unwrap();
     assert_eq!(first.unwrap().bytes_written, 1);
@@ -970,7 +921,7 @@ fn a_stale_same_length_head_leaves_only_a_catalog_commit() {
             append.clone(),
             vec![w.archive.prepare_bytes(&b"def"[..]).unwrap()],
         )
-        .with_expected_head(old.revision.unwrap(), old.chain, old.length)
+        .with_expected_head(old.revision, old.chain, old.length)
     };
     let mut replacement = source_observation("source", b"xyz");
     replacement.change = Change::Rewritten;
@@ -979,7 +930,7 @@ fn a_stale_same_length_head_leaves_only_a_catalog_commit() {
         .unwrap();
     let before = w.writer.archive_position().inputs;
     for _ in 0..2 {
-        let result = w.writer.archive().commit_group(vec![stale()]).unwrap();
+        let result = w.writer.archive().commit_batches(vec![stale()]).unwrap();
         assert!(matches!(
             result.outcome[0],
             Err(StoreError::SourceChanged(_))
@@ -1015,6 +966,195 @@ fn a_stale_same_length_head_leaves_only_a_catalog_commit() {
         .unwrap();
 }
 
+/// Every stored fact of `file`, in a fixed order. A refused step's bytes can
+/// stay in the segment and its catalog, which no input names.
+fn facts(archive: &Archive) -> Vec<String> {
+    let db = inputs(archive);
+    let mut facts = Vec::new();
+    for table in ["input", "chain", "revision", "extent", "observation"] {
+        let mut rows = db
+            .prepare(&format!("SELECT * FROM inputs.{table} "))
+            .unwrap();
+        let columns = rows.column_count();
+        let mut rows = rows.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            let values: Vec<rusqlite::types::Value> =
+                (0..columns).map(|n| row.get(n).unwrap()).collect();
+            facts.push(format!("{table} {values:?}"));
+        }
+    }
+    facts.sort();
+    facts
+}
+
+/// Appends `bytes` after `to`, as a new sighting or as a later range of the
+/// read that stored the newest revision.
+fn append(
+    w: &crate::fixture::writer::WriterArchive,
+    to: RevisionPoint,
+    bytes: &[u8],
+    seen: bool,
+) -> Result<StoredInput> {
+    let batch = source_observation("file", bytes);
+    let body = w.archive.prepare_bytes(bytes).unwrap().into();
+    let seen = batch.observation.filter(|_| seen);
+    let step = Store::new(batch.input, Op::Append { to, body }, seen);
+    w.writer
+        .archive()
+        .commit_group(vec![step])?
+        .one()
+        .map(|one| one.outcome)
+}
+
+/// The file `abcdef`, stored in two steps, and the revisions they made.
+fn grown() -> (crate::fixture::writer::WriterArchive, [RevisionPoint; 2]) {
+    let w = crate::fixture::writer::WriterArchive::new();
+    capture(&w.archive, &w.writer, "file", b"abc");
+    let older = w.head("file").unwrap();
+    append(&w, older, b"def", true).unwrap();
+    let newest = w.head("file").unwrap();
+    assert_eq!((older.length, newest.length), (3, 6));
+    (w, [older, newest])
+}
+
+/// What the archive holds at `point`, each blob checked by its hash.
+fn held(archive: &Archive, point: RevisionPoint) -> Vec<u8> {
+    let chain = archive.stored_chain("file", point.chain, point.length);
+    let blobs = archive.blobs().unwrap();
+    chain.unwrap().read_range(&blobs, 0, point.length).unwrap()
+}
+
+#[test]
+fn an_append_against_an_older_head_changes_no_stored_fact() {
+    let (w, [older, newest]) = grown();
+    let before = facts(&w.archive);
+    // The bytes already stored there, other bytes, and more than is stored.
+    for bytes in [&b"def"[..], b"xyz", b"defghi"] {
+        for seen in [true, false] {
+            let refused = append(&w, older, bytes, seen);
+            assert!(
+                matches!(refused, Err(StoreError::SourceChanged(_))),
+                "{refused:?}"
+            );
+            assert_eq!(facts(&w.archive), before);
+        }
+    }
+    assert_eq!(held(&w.archive, older), b"abc");
+    assert_eq!(held(&w.archive, newest), b"abcdef");
+    // The same bytes placed after the newest revision are stored.
+    append(&w, newest, b"ghi", true).unwrap();
+    assert_eq!(held(&w.archive, w.head("file").unwrap()), b"abcdefghi");
+}
+
+/// A look made before a newer revision was stored says nothing of it: written
+/// after it, it would give the location older facts or mark it gone.
+#[test]
+fn a_look_made_before_a_newer_revision_is_not_recorded_after_it() {
+    let looks: [fn(RevisionPoint) -> Op; 3] = [
+        |over| Op::Seen { over, point: over },
+        |over| Op::Prefix { over, length: 2 },
+        |over| Op::Gone { over },
+    ];
+    for look in looks {
+        let (w, [older, newest]) = grown();
+        let known = || {
+            let reads = crate::ReadPool::open(&w.archive).unwrap();
+            let reader = reads.reader().unwrap();
+            let at = reader.known_watched_input_at("test-machine", b"/home/op/file");
+            at.unwrap().unwrap()
+        };
+        let facts_at = |size, mtime_ns| crate::FileFacts {
+            device: 1,
+            inode: 2,
+            size,
+            mtime_ns,
+            ctime_ns: mtime_ns,
+        };
+        let record = |op, facts| {
+            let batch = source_observation("file", b"");
+            let mut seen = batch.observation.unwrap();
+            seen.facts = facts;
+            let step = Store::new(batch.input, op, Some(seen));
+            w.writer.archive().commit_group(vec![step]).unwrap().one()
+        };
+        let now = Some(facts_at(6, 20));
+        let seen = Op::Seen {
+            over: newest,
+            point: newest,
+        };
+        record(seen, now).unwrap();
+        let before = facts(&w.archive);
+        assert_eq!(known().facts, now);
+
+        let refused = record(look(older), None);
+        assert!(
+            matches!(refused, Err(StoreError::SourceChanged(_))),
+            "{refused:?}"
+        );
+        assert_eq!(facts(&w.archive), before);
+        assert_eq!((known().facts, known().stored), (now, 6));
+        // The same look at the newest revision is recorded.
+        record(look(newest), Some(facts_at(6, 30))).unwrap();
+        assert_ne!(facts(&w.archive), before);
+    }
+}
+
+#[test]
+fn a_return_to_an_earlier_revision_is_recorded_under_the_newest() {
+    let (w, [older, newest]) = grown();
+    let batch = source_observation("file", b"");
+    let back = Op::Seen {
+        over: newest,
+        point: older,
+    };
+    let step = Store::new(batch.input, back, batch.observation);
+    let committed = w.writer.archive().commit_group(vec![step]).unwrap();
+    let stored = committed.one().unwrap().outcome;
+    assert_eq!((stored.revision, stored.length), (older.number, 3));
+    assert_eq!(w.head("file"), Some(newest));
+}
+
+/// The newest revision can only name another length than its chain holds in a
+/// damaged archive. Bytes placed by it would leave a gap in the chain or lie
+/// over stored bytes, so none are stored, equal ones neither.
+#[test]
+fn bytes_that_do_not_begin_at_the_end_of_the_stored_chain_are_refused() {
+    let cases: [(&str, i64, &[u8]); 4] = [
+        ("a gap", 9, b"jkl"),
+        ("an overlap with the same bytes", 3, b"def"),
+        ("an overlap with other bytes", 3, b"xyz"),
+        ("an overlap inside a stored extent", 4, b"ef"),
+    ];
+    for (name, length, bytes) in cases {
+        let (w, [older, newest]) = grown();
+        let db =
+            crate::archive::open_write(&w.archive.paths.inputs_db(), crate::archive::cache::SETUP)
+                .unwrap();
+        let damaged = db.execute(
+            "INSERT INTO revision(input, number, kind, chain, length, commit_number)
+             VALUES ('file', ?1, 'appended', ?2, ?3, 1)",
+            rusqlite::params![newest.number + 1, newest.chain, length],
+        );
+        assert_eq!(damaged.unwrap(), 1);
+        let head = w.head("file").unwrap();
+        assert_eq!(head.length, length as u64, "{name}");
+        let before = facts(&w.archive);
+        for seen in [true, false] {
+            let refused = append(&w, head, bytes, seen);
+            assert!(
+                matches!(refused, Err(StoreError::Internal(_))),
+                "{name}: {refused:?}"
+            );
+            assert_eq!(facts(&w.archive), before, "{name}");
+        }
+        // Without the damage, the bytes read back as captured.
+        db.execute("DELETE FROM revision WHERE number > ?1", [newest.number])
+            .unwrap();
+        assert_eq!(held(&w.archive, older), b"abc", "{name}");
+        assert_eq!(held(&w.archive, newest), b"abcdef", "{name}");
+    }
+}
+
 #[test]
 fn native_sightings_name_their_encoding_even_when_lengths_repeat() {
     let w = crate::fixture::writer::WriterArchive::new();
@@ -1047,7 +1187,7 @@ fn native_sightings_name_their_encoding_even_when_lengths_repeat() {
         });
         w.writer
             .archive()
-            .commit_group(vec![PreparedBatch::new(batch, files)])
+            .commit_batches(vec![PreparedBatch::new(batch, files)])
             .unwrap()
             .outcome
             .pop()
@@ -1085,10 +1225,10 @@ fn chunked_rewrites_compare_repeated_chunks_and_reuse_the_original_chain() {
     let write = |body: &[u8], change| {
         let mut batch = source_observation("document", body);
         batch.change = change;
-        let item = w.archive.prepare_chunked(body).unwrap().place(batch);
+        let item = PreparedBatch::of(batch, w.archive.prepare_chunked(body).unwrap());
         w.writer
             .archive()
-            .commit_group(vec![item])
+            .commit_batches(vec![item])
             .unwrap()
             .outcome
             .pop()
@@ -1099,18 +1239,12 @@ fn chunked_rewrites_compare_repeated_chunks_and_reuse_the_original_chain() {
     bytes[different] = b'b';
     let changed = write(&bytes, Change::Rewritten);
     assert_ne!(first.chain, changed.chain);
-    assert_eq!(
-        rows(
-            &w.archive,
-            "SELECT agrees_through FROM inputs.chain WHERE number=2"
-        ),
-        different as i64
-    );
+    assert_eq!(stored(&w.archive, &changed), bytes);
     bytes[different] = b'a';
     let restored = write(&bytes, Change::Rewritten);
     assert_eq!(
         (restored.revision, restored.chain, restored.bytes_written),
-        (Some(3), first.chain, 0)
+        (3, first.chain, 0)
     );
 }
 

@@ -11,22 +11,21 @@ use super::*;
 /// Statements resolved together.
 const RANGE: i64 = if cfg!(test) { 3 } else { 2_048 };
 
-/// The ranges of the statement table `table` after the key `after`.
+/// The ranges of keys of the statement table `table`.
 pub(in crate::writer) fn ranges(
     conn: &Connection,
     table: &str,
-    after: i64,
 ) -> Result<impl Iterator<Item = (i64, i64)> + use<>> {
     let last: i64 = conn.scalar(&format!("SELECT coalesce(max(pk),0) FROM {table}"), [])?;
-    Ok((after..last)
+    Ok((0..last)
         .step_by(RANGE as usize)
         .map(move |after| (after + 1, last.min(after + RANGE))))
 }
 
 /// What a range of statements gives, resolved and ready to write.
 pub(in crate::writer) struct Resolved<T> {
-    /// The last key of the range.
-    pub last: i64,
+    /// The length of the range, in keys.
+    pub statements: i64,
     rows: Vec<T>,
 }
 
@@ -35,7 +34,7 @@ pub(in crate::writer) fn resolve_messages(
     range: (i64, i64),
 ) -> Result<Resolved<ResolvedMessage>> {
     Ok(Resolved {
-        last: range.1,
+        statements: range.1 - range.0 + 1,
         rows: Reducer::new(conn, false).resolve_range(range)?,
     })
 }
@@ -46,7 +45,7 @@ pub(in crate::writer) fn resolve_events(
     range: (i64, i64),
 ) -> Result<Resolved<ResolvedEvent>> {
     Ok(Resolved {
-        last: range.1,
+        statements: range.1 - range.0 + 1,
         rows: Reducer::new(conn, false).resolve_event_range(range)?,
     })
 }
@@ -97,14 +96,15 @@ impl<'a, 'c> FillStep<'a, 'c> {
 
     /// Composes what the step's rows reach: messages they displaced, the
     /// calls they make or answer and the events that follow them.
-    pub(in crate::writer) fn finish(mut self) -> Result<super::super::record::MessageWork> {
+    pub(in crate::writer) fn finish(mut self) -> Result<u64> {
         let work = &mut self.0;
         let displaced = std::mem::take(&mut work.displaced);
         work.compose_messages(displaced)?;
         work.pair_calls(BTreeSet::new())?;
         work.compose_events(BTreeSet::new())?;
         parses::remove_released_texts(work.context.tx, &work.released_texts)?;
-        Ok(self.0.counts)
+        super::super::facts::messages_composed(work.composed);
+        Ok(work.written)
     }
 
     /// Composes every link and document and settles every session, once

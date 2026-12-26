@@ -1,16 +1,15 @@
 //! Answers to permission requests, and interrupts.
 use super::record::{
-    Waiting, accepted_act, act_record, act_state, author, hosted_facts, now, record_outcome,
-    refused, repeat_note, waiting_now,
+    accepted_act, act_record, act_report, author, hosted_facts, now, record_outcome, refused,
 };
 use super::running::session_state;
 use crate::daemon::service::{Daemon, Failure, error};
 use crate::hosting::SendFailure;
-use crate::protocol::acts::{ActOutcome, AnswerReply, InterruptReply, NotSentReason};
+use crate::protocol::acts::{ActOutcome, ActReport, NotSentReason};
 use command_surface::Answer;
-use polylogue_model::authored::{DeliveryFacts, DeliveryRecord};
+use polylogue_model::authored::DeliveryFacts;
 use polylogue_model::delivery::Control;
-use polylogue_model::live::channel::{Channel, SessionAct, channel};
+use polylogue_model::live::channel::{Channel, RefusalReason, SessionAct, channel};
 use polylogue_model::user::{Delivery, UserWrite};
 use polylogue_model::{DeliveryEvent, DeliverySender, Reason, SessionId};
 use polylogue_reading::operation::Invocation;
@@ -35,6 +34,23 @@ pub(super) fn may_allow(
             && starter == Some(author))
 }
 
+/// Refuses to allow `session`'s request, `shown` when a hosted connection
+/// holds it, unless the caller may ([`may_allow`]).
+pub(crate) fn check_allow(
+    d: &Daemon,
+    invocation: &Invocation,
+    session: &SessionId,
+    shown: Option<&crate::live_acts::ShownRequest>,
+) -> Result<(), Failure> {
+    let starter = shown.and_then(|question| d.acts.host_starter(session, question));
+    if may_allow(&invocation.authorship.author, starter.as_ref()) {
+        return Ok(());
+    }
+    Err(Failure::refusal(Reason::AllowNeedsOperator {
+        session: session.to_string(),
+    }))
+}
+
 /// An answer to a session's pending permission request, or, with
 /// `standing`, to the same tool and input whenever it asks next. Accepted
 /// before it reaches the harness; a repeat of the request ID repeats the
@@ -48,24 +64,25 @@ pub(crate) fn answer(
     approve: bool,
     text: Option<String>,
     standing: bool,
-) -> Result<Answer<AnswerReply>, Failure> {
+) -> Result<Answer<ActReport>, Failure> {
     let _act: crate::live_acts::ActLock<'_> = d.acts.act_lock(request_id);
     if let Some(record) = accepted_act(d, invocation, request_id, DeliveryEvent::Control)? {
-        return answer_reply(&record, waiting_now(d, &record), true);
+        return Ok(answer_reply(act_report(d, &record, true)?));
     }
     let now = now(d);
-    let Some(reach) = session_state(d, session, now)? else {
-        return Ok(error(
-            polylogue_model::Code::NotFound,
-            format!("no session {session}"),
-        ));
-    };
+    let reach = session_state(d, session, now)?;
     let chosen = match channel(
         SessionAct::Answer,
         reach.state,
         &reach.probe(&d.acts, session),
     ) {
         Ok(chosen) => chosen,
+        Err(refusal) if refusal.reason == RefusalReason::SessionMissing => {
+            return Ok(error(
+                polylogue_model::Code::NotFound,
+                format!("no session {session}"),
+            ));
+        }
         // Nothing is recorded: no answer was accepted. The reason is the
         // one a send or an interrupt records for the same channel refusal.
         Err(refusal) => {
@@ -100,13 +117,8 @@ pub(crate) fn answer(
             None,
         )
     };
-    let starter = shown
-        .as_ref()
-        .and_then(|question| d.acts.host_starter(session, question));
-    if approve && !may_allow(&invocation.authorship.author, starter.as_ref()) {
-        return Err(Failure::refusal(Reason::AllowNeedsOperator {
-            session: session.to_string(),
-        }));
+    if approve {
+        check_allow(d, invocation, session, shown.as_ref())?;
     }
     if !standing && chosen == Channel::Hook {
         return Ok(error(
@@ -143,9 +155,9 @@ pub(crate) fn answer(
     )?;
     let accepted = act_record(d, request_id)?;
     if written.repeat || accepted.deciding_event().is_some() {
-        return answer_reply(&accepted, waiting_now(d, &accepted), written.repeat);
+        return Ok(answer_reply(act_report(d, &accepted, written.repeat)?));
     }
-    let waiting = if chosen == Channel::Protocol {
+    if chosen == Channel::Protocol {
         let result = match &shown {
             Some(shown) => d.acts.host_answer(session, shown, approve, text.as_deref()),
             None => Err(SendFailure::NotSent(
@@ -166,66 +178,21 @@ pub(crate) fn answer(
             ),
         };
         record_outcome(d, invocation, request_id, facts)?;
-        Waiting::Nowhere
-    } else {
-        Waiting::Mailbox
-    };
-    answer_reply(&act_record(d, request_id)?, waiting, false)
+    }
+    let record = act_record(d, request_id)?;
+    Ok(answer_reply(act_report(d, &record, false)?))
 }
 
-pub(super) const STANDING_NOTE: &str =
-    "applies when the session next asks for the same tool and input";
-
-pub(super) fn already_answered<T>(reference: &str, answer: &str) -> Answer<T> {
-    error(
-        polylogue_model::Code::Conflict,
-        format!("already_answered: {reference} was answered by delivery:{answer}"),
-    )
-}
-
-/// The reply to an answer, from its record: what came of it, or a conflict
-/// naming the earlier answer that won. `repeated` marks the reply as the
-/// repeat of an accepted request.
-pub(super) fn answer_reply(
-    record: &DeliveryRecord,
-    waiting: Waiting,
-    repeated: bool,
-) -> Result<Answer<AnswerReply>, Failure> {
-    let Some(Control::Answer { request, .. }) = &record.prepared.control else {
-        return Err(Failure::internal(format!(
-            "{} records no answer",
-            record.id
-        )));
-    };
-    let state = act_state(record, waiting)?;
-    if let Some(NotSentReason::AlreadyAnswered { delivery }) = &state.reason {
-        return Ok(already_answered(request, delivery));
+/// The reply to an answer: what came of it, or a conflict naming the earlier
+/// answer that won.
+pub(super) fn answer_reply(report: ActReport) -> Answer<ActReport> {
+    match (&report.reason, &report.request) {
+        (Some(NotSentReason::AlreadyAnswered { delivery }), Some(request)) => error(
+            polylogue_model::Code::Conflict,
+            format!("already_answered: {request} was answered by delivery:{delivery}"),
+        ),
+        _ => Answer::ok(report),
     }
-    let mut note = state
-        .reason
-        .as_ref()
-        .map(ToString::to_string)
-        .or(state.note);
-    // An answer recorded before channels were typed, whose text names none.
-    if state.channel.is_none() {
-        note = Some(match note {
-            Some(note) => format!("its channel is not recorded; {note}"),
-            None => "its channel is not recorded".into(),
-        });
-    }
-    Ok(Answer::ok(AnswerReply {
-        delivery: record.id.clone(),
-        request: request.clone(),
-        channel: state.channel,
-        outcome: state.outcome,
-        cancellation: state.cancellation,
-        note: if repeated {
-            repeat_note(record.at, note)
-        } else {
-            note
-        },
-        undo: "none: an answer cannot be taken back".into(),
-    }))
 }
 
 /// Stops a session's turn, recorded as a `control` delivery with its
@@ -236,7 +203,7 @@ pub(crate) fn interrupt(
     invocation: &Invocation,
     request_id: &str,
     session: &SessionId,
-) -> Result<Answer<InterruptReply>, Failure> {
+) -> Result<Answer<ActReport>, Failure> {
     interrupt_turn(d, invocation, request_id, session, None)
 }
 
@@ -246,24 +213,25 @@ pub(super) fn interrupt_turn(
     request_id: &str,
     session: &SessionId,
     source: Option<Result<String, SendFailure>>,
-) -> Result<Answer<InterruptReply>, Failure> {
+) -> Result<Answer<ActReport>, Failure> {
     let _act: crate::live_acts::ActLock<'_> = d.acts.act_lock(request_id);
     if let Some(record) = accepted_act(d, invocation, request_id, DeliveryEvent::Control)? {
-        return interrupt_reply(session, &record, true);
+        return Ok(interrupt_reply(act_report(d, &record, true)?));
     }
     let now = now(d);
-    let Some(reach) = session_state(d, session, now)? else {
-        return Ok(error(
-            polylogue_model::Code::NotFound,
-            format!("no session {session}"),
-        ));
-    };
+    let reach = session_state(d, session, now)?;
     let chosen = channel(
         SessionAct::Interrupt,
         reach.state,
         &reach.probe(&d.acts, session),
     )
     .map_err(|refusal| refused(&refusal, reach.state));
+    if matches!(chosen, Err(NotSentReason::SessionMissing)) {
+        return Ok(error(
+            polylogue_model::Code::NotFound,
+            format!("no session {session}"),
+        ));
+    }
     author(
         d,
         invocation,
@@ -294,44 +262,25 @@ pub(super) fn interrupt_turn(
         Err(reason) => DeliveryFacts::not_sent(reason, None),
     };
     record_outcome(d, invocation, request_id, facts)?;
-    interrupt_reply(session, &act_record(d, request_id)?, false)
+    let record = act_record(d, request_id)?;
+    Ok(interrupt_reply(act_report(d, &record, false)?))
 }
 
-/// The reply to an interrupt, from its record: refused with the reason it
-/// was not sent, or what came of it.
-pub(super) fn interrupt_reply(
-    session: &SessionId,
-    record: &DeliveryRecord,
-    repeated: bool,
-) -> Result<Answer<InterruptReply>, Failure> {
-    let state = act_state(record, Waiting::Nowhere)?;
-    if state.outcome == ActOutcome::NotSent {
-        let why = match (state.reason, &state.note) {
-            (Some(reason), _) => {
-                return Ok(Failure::refusal(Reason::ActNotSent {
-                    delivery: record.id.clone(),
-                    reason,
-                })
-                .answer());
-            }
-            (None, Some(note)) => note.clone(),
-            (None, None) => "why it was not sent is not recorded".into(),
-        };
-        return Ok(error(
-            polylogue_model::Code::Refused,
-            format!("not_sent: {why}"),
-        ));
+/// The reply to an interrupt: refused with the reason it was not sent, or
+/// what came of it.
+pub(super) fn interrupt_reply(report: ActReport) -> Answer<ActReport> {
+    if report.outcome != ActOutcome::NotSent {
+        return Answer::ok(report);
     }
-    Ok(Answer::ok(InterruptReply {
-        session: session.clone(),
-        delivery: record.id.clone(),
-        channel: Channel::Protocol,
-        outcome: state.outcome,
-        note: if repeated {
-            repeat_note(record.at, state.note)
-        } else {
-            state.note
-        },
-        undo: "none: an interrupted turn is not resumed".into(),
-    }))
+    match report.reason {
+        Some(reason) => Failure::refusal(Reason::ActNotSent {
+            delivery: report.delivery,
+            reason,
+        })
+        .answer(),
+        None => error(
+            polylogue_model::Code::Refused,
+            format!("not_sent: {}", report.note.unwrap_or_default()),
+        ),
+    }
 }

@@ -91,6 +91,25 @@ describe("a chat action queued with `polylogue start --in chatgpt`", () => {
     expect(globalThis.__polylogueChatAttachments).toBeUndefined();
   });
 
+  it("adds the page scripts to a draft's tab that has none before it composes", async () => {
+    const { actions, chrome, ran, reports } = setup({ submit: false, prepare: () => ({
+      ok: true, outcome: "drafted", provider_evidence: { attachment_count: 1 },
+    }) });
+    const { connect } = chrome.tabs;
+    const { executeScript } = chrome.scripting;
+    let added = false;
+    chrome.tabs.connect = (id) => connect(added ? id : -1);
+    chrome.scripting.executeScript = async (details) => {
+      if (!details.files) return executeScript(details);
+      expect(ran).not.toContain("chatActionInPage");
+      added = true;
+      return [];
+    };
+    await actions.step();
+    expect(added).toBe(true);
+    expect(reports.at(-1).outcome).toBe("drafted");
+  });
+
   it("keeps provider warnings reversible up to the completed composer", async () => {
     const { actions, reports, ran } = setup({ prepare: () => ({ ok: false, detail: "provider soft warning" }) });
     await actions.step();

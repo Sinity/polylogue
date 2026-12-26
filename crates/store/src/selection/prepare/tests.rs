@@ -34,7 +34,7 @@ fn accepting_preparation_uses_original_rows() {
     let mut fixture = WriterArchive::new();
     fixture.write_session(
         polylogue_model::Session {
-            repo: Some("unnamed".into()),
+            cwd: vec!["/checkouts/unnamed".into()],
             ..polylogue_model::Session::new(
                 polylogue_model::SessionId::parse("test:latest").unwrap(),
                 polylogue_model::SessionKind::Main,
@@ -63,13 +63,13 @@ fn accepting_preparation_uses_original_rows() {
     )
     .unwrap();
 
-    crate::query_objects::apply_object(&archive, &object, 1).unwrap();
+    crate::query_objects::tests::apply_object(&archive, &object, 1).unwrap();
     let unnamed =
         polylogue_query::plan::prepare("sessions where repo:unnamed", &Bindings::default())
             .unwrap()
             .query_object()
             .unwrap();
-    crate::query_objects::apply_object(&archive, &unnamed, 1).unwrap();
+    crate::query_objects::tests::apply_object(&archive, &unnamed, 1).unwrap();
     drop(archive);
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
@@ -91,7 +91,7 @@ fn accepting_preparation_uses_original_rows() {
     let by_hash =
         prepare_query_plan_on(original, &tx, &format!("query:{}", unnamed.id), &[], None).unwrap();
     assert_eq!(by_hash.definitions()[0].query_id, unnamed.id);
-    let restored = polylogue_query::plan::rerun(&unnamed).unwrap();
+    let restored = polylogue_query::plan::rerun(&[unnamed], Default::default()).unwrap();
     // Source spans now address their own text or are absent for a stored
     // object. Both routes must recover the exact stored syntax and rows.
     for plan in [&by_hash, &restored] {
@@ -155,7 +155,7 @@ fn accepting_preparation_uses_original_rows() {
     let mut provisional = ProvisionalQueries::default();
     provisional.record(&new_plan).unwrap();
     assert_eq!(
-        provisional.object(new_plan.query_id()).unwrap().object().id,
+        provisional.object(new_plan.query_id()).unwrap().id,
         new_plan.query_id()
     );
     assert!(provisional.object(QueryId([0; 32])).is_none());
@@ -172,7 +172,7 @@ fn accepting_preparation_uses_original_rows() {
     let prepared =
         prepare_query_plan_on(original, &tx, "query:new", &[], Some(&provisional)).unwrap();
     assert_eq!(prepared.definitions()[0].query_id, new_plan.query_id());
-    assert_eq!(provisional.objects().count(), 1);
+    assert_eq!(provisional.into_objects().len(), 1);
     assert_eq!(
         prepare_query_plan_on(original, &tx, "query:new", &[], None)
             .unwrap_err()
@@ -197,7 +197,7 @@ fn hash_prefix_resolves() {
         crate::source::ArchiveSchema::Queries,
     )
     .unwrap();
-    crate::query_objects::apply_object(&archive, &object, 1).unwrap();
+    crate::query_objects::tests::apply_object(&archive, &object, 1).unwrap();
     drop(archive);
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
@@ -242,8 +242,8 @@ fn numeric_saved_revision_binds_the_original_recorded_question_and_body() {
         .unwrap()
         .query_object()
         .unwrap();
-    crate::query_objects::apply_object(&conn, &first, 1).unwrap();
-    crate::query_objects::apply_object(&conn, &later, 2).unwrap();
+    crate::query_objects::tests::apply_object(&conn, &first, 1).unwrap();
+    crate::query_objects::tests::apply_object(&conn, &later, 2).unwrap();
     let first_fact = definition("first", "focus", "sessions where repo:first", first.id);
     let mut later_fact = definition("later", "focus", "sessions where repo:later", later.id);
     later_fact.root = "first".into();
@@ -276,21 +276,15 @@ fn numeric_saved_revision_binds_the_original_recorded_question_and_body() {
         assert_eq!(definition.revision, id);
         assert_eq!(definition.root, "first");
         assert_eq!(definition.hash, hash);
-        let SavedQueryBody::Available {
-            object: Some(body), ..
-        } = &definition.body
-        else {
+        let SavedQueryBody::Available { syntax, .. } = &definition.body else {
             panic!("original stored body")
         };
-        assert_eq!(body.object().id, hash);
-        assert_eq!(
-            body.object().normal_form,
-            if id == "first" {
-                first.normal_form.clone()
-            } else {
-                later.normal_form.clone()
-            }
-        );
+        let stored = if id == "first" {
+            &first.text
+        } else {
+            &later.text
+        };
+        assert_eq!(syntax, stored);
         let plan = reader
             .prepare_query_plan(&text, &super::super::tests::options())
             .unwrap();

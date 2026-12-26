@@ -1,5 +1,5 @@
 //! Local artifact comparison and explicit CLI output; inference runs in the daemon.
-use crate::commands::Command;
+use crate::commands::LocalCall;
 use crate::daemon::schema::Inference;
 use polylogue_sources::schema;
 use std::{
@@ -24,13 +24,10 @@ fn read_artifact(name: &str, path: &str) -> Result<Inference, String> {
 }
 
 pub fn diff(
-    _: &Command,
-    values: &command_surface::ParsedCommand,
     arguments: crate::cli::local::arguments::SchemaDiff,
-    output: crate::config::OutputConfig,
-    json: bool,
-) -> ExitCode {
-    run(values, json, output, || {
+    call: &LocalCall<'_>,
+) -> Result<ExitCode, ExitCode> {
+    Ok(run(call.parsed, call.parsed.json, call.output, || {
         let before = read_artifact("before", &arguments.before)?;
         let after = read_artifact("after", &arguments.after)?;
         let mut origins = serde_json::Map::new();
@@ -68,7 +65,7 @@ pub fn diff(
         }
         let report = serde_json::json!({"origins": origins, "before": before.selection, "after": after.selection, "comparable": reasons.is_empty(), "reasons": reasons});
         serde_json::to_value(report).map_err(|e| e.to_string())
-    })
+    }))
 }
 
 pub fn output(

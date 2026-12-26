@@ -1,4 +1,5 @@
 use super::*;
+use polylogue_model::ReadPosition;
 use serde_json::{Value, json};
 
 fn wire(lines: &[Value]) -> Vec<u8> {
@@ -40,15 +41,12 @@ fn every_stopped_prefix_keeps_the_previous_position_and_retry_delivers_every_lin
         let mut output = Vec::new();
         // A reply that ends before its answer: the daemon went away (exit 6).
         assert_eq!(
-            receive(&wire(&lines[..prefix])[..], &mut output, Some("g:1:1:1:1")).unwrap(),
+            receive(&wire(&lines[..prefix])[..], &mut output).unwrap(),
             6
         );
         assert!(completed(&output).is_empty(), "prefix {prefix}");
         let mut retry = Vec::new();
-        assert_eq!(
-            receive(&wire(&lines)[..], &mut retry, Some("g:1:1:1:1")).unwrap(),
-            0
-        );
+        assert_eq!(receive(&wire(&lines)[..], &mut retry).unwrap(), 0);
         assert_eq!(completed(&retry)[0]["position"], "g:2:2:2:2");
         assert_eq!(
             retry
@@ -62,7 +60,7 @@ fn every_stopped_prefix_keeps_the_previous_position_and_retry_delivers_every_lin
     for cutoff in 0..encoded.len() {
         let mut output = Vec::new();
         assert_eq!(
-            receive(&encoded[..cutoff], &mut output, Some("g:1:1:1:1")).unwrap(),
+            receive(&encoded[..cutoff], &mut output).unwrap(),
             6,
             "cutoff {cutoff}"
         );
@@ -96,19 +94,14 @@ impl Write for Stops {
 fn stopped_output_never_forwards_a_complete_new_checkpoint() {
     let input = wire(&example());
     let mut full = Vec::new();
-    assert_eq!(
-        receive(&input[..], &mut full, Some("g:1:1:1:1")).unwrap(),
-        0
-    );
+    assert_eq!(receive(&input[..], &mut full).unwrap(), 0);
     for cutoff in 0..full.len() {
         let mut output = Stops {
             bytes: Vec::new(),
             left: cutoff,
         };
         assert_eq!(
-            receive(&input[..], &mut output, Some("g:1:1:1:1"))
-                .unwrap_err()
-                .kind(),
+            receive(&input[..], &mut output).unwrap_err().kind(),
             io::ErrorKind::BrokenPipe,
             "cutoff {cutoff}"
         );
@@ -117,71 +110,13 @@ fn stopped_output_never_forwards_a_complete_new_checkpoint() {
 }
 
 #[test]
-fn a_change_requires_its_typed_payload_and_the_record_label() {
+fn a_change_requires_its_typed_payload() {
     let source = example();
-    let previous = Some("g:1:1:1:1");
     let mut bad_counter = source.clone();
     bad_counter[1]["change"]["seq"] = json!("2");
     let mut output = Vec::new();
-    assert!(receive(&wire(&bad_counter)[..], &mut output, previous).is_err());
+    assert!(receive(&wire(&bad_counter)[..], &mut output).is_err());
     assert!(completed(&output).is_empty());
-
-    let mut wrong_label = wire(&source[..1]);
-    crate::protocol::stream::event(&mut wrong_label, "complete", &source[1]).unwrap();
-    output.clear();
-    let error = receive(&wrong_label[..], &mut output, previous).unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-    assert_eq!(
-        error.to_string(),
-        "the stream event does not match its payload"
-    );
-    assert!(completed(&output).is_empty());
-}
-
-#[test]
-fn inconsistent_completion_or_premature_event_advancement_refuses_before_the_new_checkpoint() {
-    let mut output = Vec::new();
-    assert_eq!(
-        receive(&wire(&example())[..], &mut output, Some("g:1:1:1:1")).unwrap(),
-        0
-    );
-    assert_eq!(completed(&output)[0]["position"], "g:2:2:2:2");
-    for (field, message) in [
-        (
-            "count",
-            "the change feed completion does not describe its delivered batch",
-        ),
-        (
-            "generation",
-            "the change feed completion does not describe its delivered batch",
-        ),
-        (
-            "replacement",
-            "the change feed completion does not describe its delivered batch",
-        ),
-        (
-            "row-position",
-            "an event advanced the completed change position",
-        ),
-        ("no-header", "the change feed omitted its header"),
-    ] {
-        let mut lines = example();
-        match field {
-            "count" => lines.last_mut().unwrap()["count"] = json!(3),
-            "generation" => lines.last_mut().unwrap()["position"] = json!("other:2:2:2:2"),
-            "replacement" => lines.last_mut().unwrap()["replacement"] = json!(true),
-            "row-position" => lines[1]["position"] = json!("g:2:2:2:2"),
-            "no-header" => {
-                lines.remove(0);
-            }
-            _ => unreachable!(),
-        }
-        let mut output = Vec::new();
-        let error = receive(&wire(&lines)[..], &mut output, Some("g:1:1:1:1")).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{field}");
-        assert_eq!(error.to_string(), message, "{field}");
-        assert!(completed(&output).is_empty(), "{field}");
-    }
 }
 
 #[test]
@@ -251,9 +186,9 @@ fn a_receiver_stages_the_replacement_references_until_complete_after_a_rebuild()
     }
     // What `receive` forwards, as JSON lines; None when the batch is not
     // complete.
-    fn delivered(wire: &[u8], since: Option<&str>) -> Option<Vec<Value>> {
+    fn delivered(wire: &[u8]) -> Option<Vec<Value>> {
         let mut bytes = Vec::new();
-        if receive(wire, &mut bytes, since).ok()? != 0 {
+        if receive(wire, &mut bytes).ok()? != 0 {
             return None;
         }
         Some(
@@ -286,7 +221,7 @@ fn a_receiver_stages_the_replacement_references_until_complete_after_a_rebuild()
     }
     let (mut engine, lock) = home.engine(64 << 20);
     assert!(engine.run_until_idle().unwrap().errors.is_empty());
-    let first = delivered(&prepared(&home, None), None).unwrap();
+    let first = delivered(&prepared(&home, None)).unwrap();
     assert_eq!(first[0]["replacement"], true);
     assert_eq!(sessions(&first), ["claude-code:a", "claude-code:b"]);
     let checkpoint = first.last().unwrap()["position"]
@@ -306,11 +241,11 @@ fn a_receiver_stages_the_replacement_references_until_complete_after_a_rebuild()
         .map(|(i, _)| i + 1)
         .collect();
     for prefix in positions.iter().take(positions.len() - 1) {
-        assert!(delivered(&output[..*prefix], Some(&checkpoint)).is_none());
+        assert!(delivered(&output[..*prefix]).is_none());
     }
     // The index was replaced since the checkpoint: the batch is a full
     // listing of the current sessions, and holds no removals.
-    let current = delivered(&output, Some(&checkpoint)).unwrap();
+    let current = delivered(&output).unwrap();
     assert_eq!(current[0]["replacement"], true);
     assert_eq!(sessions(&current), ["claude-code:a", "claude-code:b"]);
     assert!(
@@ -334,7 +269,7 @@ fn a_prepared_feed_survives_daemon_close_without_holding_its_reader() {
     crate::protocol::stream::event(&mut wire, "answer", &answer).unwrap();
     drop(daemon);
     let mut output = Vec::new();
-    assert_eq!(receive(&wire[..], &mut output, None).unwrap(), 0);
+    assert_eq!(receive(&wire[..], &mut output).unwrap(), 0);
     assert_eq!(completed(&output).len(), 1);
 }
 
@@ -352,16 +287,13 @@ fn failed_final_flush_is_an_unknown_delivery_outcome_and_can_replay_from_the_pri
     }
     let input = wire(&example());
     let mut output = FlushFails(Vec::new());
-    let error = receive(&input[..], &mut output, Some("g:1:1:1:1")).unwrap_err();
+    let error = receive(&input[..], &mut output).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::Other);
     assert_eq!(error.to_string(), "synthetic flush failure");
     // Bytes may have escaped. Failure does not prove the receiver rejected
     // them; replay sends the same IDs and the previous completed position.
     let mut replay = Vec::new();
-    assert_eq!(
-        receive(&input[..], &mut replay, Some("g:1:1:1:1")).unwrap(),
-        0
-    );
+    assert_eq!(receive(&input[..], &mut replay).unwrap(), 0);
     assert_eq!(replay, output.0);
 }
 
@@ -428,5 +360,5 @@ fn a_change_feed_deadline_uses_timeout_exit_code() {
             .answer::<serde_json::Value>(),
     )
     .unwrap();
-    assert_eq!(receive(&wire[..], &mut output, None).unwrap(), 7);
+    assert_eq!(receive(&wire[..], &mut output).unwrap(), 7);
 }

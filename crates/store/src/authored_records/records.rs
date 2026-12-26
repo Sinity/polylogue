@@ -106,6 +106,12 @@ pub(crate) fn delivery_from(conn: &Connection, id: &str) -> Result<DeliveryRecor
         ..delivery(conn, id)?
     })
 }
+pub(crate) fn known_delivery(conn: &Connection, id: &str) -> Result<Option<DeliveryRecord>> {
+    let known = conn
+        .prepare_cached("SELECT 1 FROM authored.delivery WHERE id=?1")?
+        .exists([id])?;
+    known.then(|| delivery_from(conn, id)).transpose()
+}
 /// One delivery as it was prepared, without its events.
 fn delivery(conn: &Connection, id: &str) -> Result<DeliveryRecord> {
     let row = conn.one(&DeliveryRow::OF_ID, [id])?;
@@ -317,18 +323,11 @@ pub(crate) fn insert_delivery_event(
     conn.execute("INSERT INTO authored.delivery_event(delivery,outcome,at,detail,request,commit_number,channel,reason,chat) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![delivery,facts.outcome.as_str(),event.at.unix_ms(),facts.detail,event.request,counter,facts.channel.map(|c| c.as_str()),facts.reason.as_ref().map(serde_json::to_string).transpose()?,facts.chat.as_ref().map(serde_json::to_string).transpose()?])?;
     Ok(())
 }
-fn append_delivery(
-    conn: &Connection,
-    change: &DeliveryChange,
-    counter: i64,
-    historical: bool,
-) -> Result<()> {
+fn append_delivery(conn: &Connection, change: &DeliveryChange, counter: i64) -> Result<()> {
     let id = &change.delivery.id;
     let known = delivery_events(conn, id, None)?;
-    if historical {
-        let steps = change.delivery.events.iter().chain(&change.added_events);
-        crate::chat_turns::refuse_foreign_steps(conn, id, &known, steps)?;
-    }
+    let steps = change.delivery.events.iter().chain(&change.added_events);
+    crate::chat_turns::refuse_foreign_steps(conn, id, &known, steps)?;
     append_new(
         &known,
         &change.delivery.events,
@@ -337,12 +336,7 @@ fn append_delivery(
         |event| insert_delivery_event(conn, id, event, counter),
     )
 }
-fn insert_import_job(
-    conn: &Connection,
-    value: &ImportJob,
-    counter: i64,
-    historical: bool,
-) -> Result<()> {
+fn insert_import_job(conn: &Connection, value: &ImportJob, counter: i64) -> Result<()> {
     if let Some(old) = crate::import_jobs::header(conn, &value.id)? {
         if old.provider != value.provider
             || old.since != value.since
@@ -352,10 +346,10 @@ fn insert_import_job(
         }
         return Ok(());
     }
-    let mut value = value.clone();
-    if historical {
-        value.execution = RunsHere::Historical;
-    }
+    let value = ImportJob {
+        execution: RunsHere::Historical,
+        ..value.clone()
+    };
     crate::import_jobs::insert(conn, &value, counter)
 }
 fn append_import_job_events(
@@ -376,23 +370,20 @@ fn append_import_job_events(
     )
 }
 
-pub(super) fn apply(
-    conn: &Connection,
-    effect: &AuthoredEffect,
-    counter: i64,
-    historical: bool,
-) -> Result<()> {
+/// Inserts the rows of a request accepted elsewhere. They are history here:
+/// their actions never run and their checkpoints are not this host's.
+pub(super) fn restore(conn: &Connection, effect: &AuthoredEffect, counter: i64) -> Result<()> {
     crate::annotations::apply_revisions(conn, &effect.annotations, &effect.alternates, counter)?;
     for value in &effect.saved_rows {
         insert_saved_result(conn, value, counter)?;
     }
     for value in &effect.deliveries {
-        insert_delivery(conn, &value.delivery, counter, historical)?;
-        append_delivery(conn, value, counter, historical)?;
+        insert_delivery(conn, &value.delivery, counter, true)?;
+        append_delivery(conn, value, counter)?;
     }
-    crate::notices::apply(conn, effect, counter, historical)?;
+    crate::notices::restore(conn, effect, counter)?;
     for value in &effect.import_jobs {
-        insert_import_job(conn, &value.job, counter, historical)?;
+        insert_import_job(conn, &value.job, counter)?;
         append_import_job_events(conn, value, counter)?;
     }
     Ok(())

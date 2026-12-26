@@ -713,6 +713,10 @@ fn serve_owned(
     let root = &startup.config.archive;
     let mut engine = startup.engine.clone();
     engine.captures = run.captures;
+    // One stage from here until the daemon serves.
+    let mut steps = owner
+        .progress
+        .steps(super::lifecycle::LifecycleStage::Opening);
     // Offline preparation owns the archive lock and the ordinary engine loop.
     // Never start application workers or accept requests on the copy: even a
     // queued resume can advance authored history before a client connects.
@@ -720,9 +724,6 @@ fn serve_owned(
         && run.lifetime == polylogue_engine::Lifetime::UntilIdle
         && run.prepared_index.is_none()
     {
-        let mut steps = owner
-            .progress
-            .steps(super::lifecycle::LifecycleStage::Opening);
         let (archive, _) = owner
             .archive
             .open(None, |what| steps.next(what))
@@ -754,16 +755,13 @@ fn serve_owned(
         Arc::clone(&startup.config),
         engine,
         &run,
-        &owner.progress,
+        &mut steps,
         &mut owner.archive,
         owner.previous.take(),
         startup.client.programs.clone(),
     )
     .map_err(ServeFailure::Start)?;
     let idle = runtime.idle();
-    let mut steps = owner
-        .progress
-        .steps(super::lifecycle::LifecycleStage::Opening);
     steps.next("binding the socket");
     let server = Server::start(Arc::clone(&runtime.daemon)).map_err(ServeFailure::Start)?;
     let socket = runtime.daemon.address().socket;

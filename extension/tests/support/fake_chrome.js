@@ -96,7 +96,6 @@ function hostPort(operations, calls) {
     let result;
     if (operation) result = await operation(args, message);
     else if (name === "spooled") result = { json: { spooled: message.ids.map(() => false) } };
-    else if (name === "file_receipt") result = { answer: { outcome: "ok", value: null } };
     else if (name === "file") result = { json: {} };
     else result = { status: 404, json: { error: "not_found" } };
     if (result === "drop") { host.disconnect(); return; }

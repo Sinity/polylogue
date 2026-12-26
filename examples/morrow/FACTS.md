@@ -241,7 +241,14 @@ agent IDs establish copied history; they supply no continuation or resume
 marker and create no provider link. L4 has no spawning-call marker either;
 its file location alone establishes no spawn.
 
-The briefing delivered to #4 refers to #2.
+Reference links:
+
+| Parent | Child | Kind | Reason | Evidence |
+|---|---|---|---|---|
+| #4 | #2 | reference | mention | #4's typed prompt of 14:42 names #2 in full |
+
+The briefing delivered to #4 refers to #2. #4's transcript does not hold the
+delivered text, so it states no `briefing` link.
 
 Things the examples rely on:
 

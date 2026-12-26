@@ -23,6 +23,7 @@ pub mod blobs;
 pub(crate) mod bytes;
 pub(crate) mod calendar;
 pub mod cancellation;
+mod cell;
 mod change_summary;
 pub(crate) mod chat_turns;
 mod commit_positions;
@@ -70,7 +71,7 @@ pub mod read;
 pub mod reference;
 mod resident;
 pub use resident::{Prepared, ResidentOrder, ResidentSummary, ResidentView};
-mod repo_lookup;
+mod places;
 pub mod requests;
 pub(crate) mod row;
 pub mod schema;
@@ -82,14 +83,15 @@ mod session_row;
 pub(crate) mod session_sql;
 pub mod sessions_by_directory;
 pub mod source;
-pub mod source_read;
 pub(crate) mod sql_functions;
 pub(crate) mod sql_views;
 pub mod staging;
 pub mod storage_failure;
+mod stored_chains;
 mod text_rows;
 pub mod timing;
 pub mod tool_databases;
+pub mod unexpected_fields;
 mod unit;
 pub(crate) mod user_state;
 pub mod write_failure;
@@ -99,23 +101,24 @@ mod snapshot_lock;
 pub mod user_writes;
 pub mod vectors;
 pub mod verify;
-pub mod wire_shapes;
 pub mod writer;
 
 pub use archive::{Archive, ArchiveLock};
-pub use blobs::{Change, Chunk, FileFacts, NewBlob};
+pub use blobs::FileFacts;
 pub use context::{
     DeliveryRow, Neighbour, OpenItems, Passage, Prompt, SessionSummary, StartedSession,
 };
+#[cfg(any(test, feature = "fixture"))]
+pub use fixture::changes::{Batch, Change};
 pub use read::{
-    CaptureFault, CaptureFaultCategory, CapturedSession, ChainCounts, ConnectionClass,
-    ImportedInput, KnownInput, LatestChain, OrderKey, Page, ParserContract, PendingChain, ReadPool,
-    Reader, SqlValue, Status, scope::ReadScopeToken,
+    CaptureFault, CaptureFaultCategory, CapturedSession, ConnectionClass, ImportedInput,
+    KnownInput, LatestChain, ParserContract, PendingChain, ReadPool, Reader, SqlValue, Status,
+    scope::ReadScopeToken,
 };
 pub use sessions_by_directory::{NearbySession, OpenBead, ScopeSession, ScopedLiveSession};
 pub use writer::{
-    ArchiveWriteWork, Batch, ContainerDirectory, DatabaseLog, ImportMember, InContainer, InFlight,
-    InputKey, Observation, ParsePart, WriteReport, Writer, WriterSender,
+    ArchiveWriteWork, ContainerDirectory, DatabaseLog, ImportMember, InContainer, InFlight,
+    InputKey, Observation, ParsePart, Parsed, WriteReport, Writer, WriterSender,
 };
 
 #[derive(Debug, thiserror::Error)]

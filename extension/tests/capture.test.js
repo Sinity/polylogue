@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { IDBFactory } from "fake-indexeddb";
-import { chatTurnDigest, replySettled } from "../src/background/capture.js";
+import { replySettled } from "../src/background/capture.js";
 import { start } from "../src/background/main.js";
 import { fakeChrome, json, until } from "./support/fake_chrome.js";
 import "../src/wording.js";
@@ -12,12 +12,22 @@ const CONVERSATION = {
 };
 const HELLO_PROOF = [["m1", "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"]];
 
-/** A host that stores captures by their bytes, as the real one does. */
+/** A host that stores captures by their bytes and file results by capture
+ * and slot, as the real one does. */
 function storingHost(files = []) {
   const stored = [];
+  const results = new Map();
+  const place = (receipt, slot) => `${receipt.observation_id} ${slot.field}`;
   const operations = {
     inspect: ({ receipt }) => ({ json: { conversation: { provider: receipt.provider, id: receipt.conversation },
-      files: files.map((file, i) => ({ ...file, slot: { field: `/files/${i}` } })) } }),
+      files: files.map((file, i) => {
+        const slot = { field: `/files/${i}` };
+        return { ...file, slot, result: results.get(place(receipt, slot)) };
+      }) } }),
+    file: ({ result }) => {
+      results.set(place(result.receipt, result.slot), { refusal: result.refusal });
+      return { json: {} };
+    },
     "capture": (body) => {
       const text = new TextDecoder().decode(body);
       const known = stored.includes(text);
@@ -559,7 +569,7 @@ it("confirms a submitted turn only from a stored provider snapshot", async () =>
   await chrome.storage.local.set({ instance: "profile" });
   const extension = start(chrome, { indexedDB: new IDBFactory() });
   const capture = async (turn, text) => extension.capturer.capture(1, "chatgpt", { force: true,
-    confirm: { ...confirmation, turn, textDigest: await chatTurnDigest(text) } });
+    confirm: { ...confirmation, turn, textDigest: await globalThis.polylogueBytes.turnDigest(text) } });
   expect(await capture("m1", "hello")).toMatchObject({ outcome: "stored", confirmedTurn: "m1", reported: true });
   expect(await capture("other", "hello")).toMatchObject({ confirmedTurn: null });
   expect(await capture("m1", "different")).toMatchObject({ confirmedTurn: null });
@@ -695,15 +705,8 @@ describe("the background worker's own messages", () => {
 
 it("recovers a synced file ACK after restart without fetching an expired URL again", async () => {
   const host = storingHost([{ id: "f", message: "m1" }]);
-  let durable;
-  host.operations.file = (message) => {
-    durable = message;
-    return "drop";
-  };
-  host.operations.file_receipt = ({ id, result }) => ({
-    json: id === durable.id && result.receipt.digest === durable.result.receipt.digest
-      ? { digest: "cd".repeat(32), length: durable.bytes.length } : null,
-  });
+  const { file } = host.operations;
+  host.operations.file = (message) => { file(message); return "drop"; };
   const page = chatgptPage({ fileBytes: "body" });
   const chrome = fakeChrome({ operations: host.operations, pages: { 1: page.answer }, tabs: [{ id: 1, url: "https://chatgpt.com/c/c1" }] });
   const indexedDB = new IDBFactory();
@@ -717,6 +720,63 @@ it("recovers a synced file ACK after restart without fetching an expired URL aga
   expect(host.stored).toHaveLength(1);
   expect(page.asked.filter((request) => request.type === "file")).toHaveLength(1);
   expect(await second.outbox.pending("chatgpt", "c1")).toHaveLength(0);
+});
+
+it.each(["this", "an earlier"])("asks only for the files the host holds no result for after a restart of %s extension", async (version) => {
+  const files = ["body", "refused", "refusal not stored", "never asked"].map((id) => ({ id, message: "m1" }));
+  const host = storingHost(files);
+  const { file } = host.operations;
+  let running = true;
+  host.operations.file = (message) => (running && message.result.slot.field === "/files/2" ? "drop" : file(message));
+  const page = chatgptPage();
+  const answer = (request) => (request.type !== "file" ? page.answer(request)
+    : (page.asked.push(request), request.file.id === "body" || !running ? { status: 200, body: new Blob(["body"]) } : { status: 404, error: "gone" }));
+  const chrome = fakeChrome({ operations: host.operations, pages: { 1: answer }, tabs: [{ id: 1, url: "https://chatgpt.com/c/c1" }] });
+  const indexedDB = new IDBFactory();
+  const asked = () => page.asked.splice(0).filter((request) => request.type === "file").map((request) => request.file.id);
+  const first = start(chrome, { indexedDB });
+  const { receipt } = await first.captureTab(1, "changed");
+  await first.capturer.downloads();
+  expect(asked()).toEqual(["body", "refused", "refusal not stored"]);
+  if (version === "an earlier") {
+    // It kept each file's progress, and the refusal it had not delivered.
+    await first.outbox.update(receipt.observation_id, (item) => Object.assign(item, { failed: true,
+      files: files.map((entry, i) => ({ file: entry, id: `random-${i}`, done: i < 2, ...(i === 2 && { refusal: "gone" }) })) }));
+  }
+  running = false;
+  const second = start(chrome, { indexedDB });
+  await second.tick();
+  await second.capturer.downloads();
+  expect(asked()).toEqual(["refusal not stored", "never asked"]);
+  const sent = chrome.calls.filter((call) => call.type === "file").map((call) => call.result.slot.field);
+  expect(sent).toEqual(["/files/0", "/files/1", "/files/2", "/files/2", "/files/3"]);
+  expect(await second.outbox.unfinished()).toEqual([]);
+});
+
+it("asks again only for refused files when an import finds a finished capture's files missing", async () => {
+  const host = storingHost([{ id: "body", message: "m1" }, { id: "refused", message: "m1" }]);
+  const page = chatgptPage();
+  let available = false;
+  const asked = [];
+  const answer = async (request) => {
+    if (request.type === "file") {
+      asked.push(request.file.id);
+      return request.file.id === "body" || available
+        ? { status: 200, info: { scope: "account" }, body: new Blob(["body"]) } : { status: 404, error: "expired" };
+    }
+    const reply = await page.answer(request);
+    return { ...reply, info: { ...reply.info, scope: "account" } };
+  };
+  const { inspect } = host.operations;
+  host.operations.inspect = (message) => { const { json: listed } = inspect(message); return { json: { ...listed, scope: "account" } }; };
+  host.operations["internal conversations"] = () => ({ json: { conversations: [{ id: "c1", messages: 1, files_missing: true }] } });
+  const chrome = fakeChrome({ operations: host.operations, pages: { 1: answer }, tabs: [{ id: 1, url: "https://chatgpt.com/c/c1" }] });
+  const { capturer } = start(chrome, { indexedDB: new IDBFactory() });
+  const capture = async () => (await capturer.capture(1, "chatgpt", { id: "c1", reason: "import_job" })).files;
+  expect(await capture()).toEqual({ stored: true, failed: true });
+  available = true;
+  expect(await capture()).toEqual({ stored: true, failed: false });
+  expect(asked).toEqual(["body", "refused", "refused"]);
 });
 
 it("keeps an accepted result when a later item loses its connection", async () => {

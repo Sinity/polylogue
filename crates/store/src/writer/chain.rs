@@ -28,10 +28,6 @@ struct PartFacts {
     parse_version: Option<String>,
     several_versions: bool,
     failed: bool,
-    /// Some part is not an export's delivery.
-    local_parts: bool,
-    /// The first part starts the chain's parse again (not a delivery).
-    starts_again: bool,
     rows: usize,
     /// Whether the last part read to the end of its bytes.
     at_end: bool,
@@ -46,13 +42,13 @@ struct Target {
     input: InputKey,
     chain: i64,
     length: u64,
-    reply: std::sync::mpsc::SyncSender<Result<u64>>,
+    reply: std::sync::mpsc::SyncSender<Result<()>>,
 }
 
 impl Replacement {
     /// A replacement staged in the system's temporary directory, for
     /// tests.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fixture"))]
     pub(crate) fn new() -> Result<Self> {
         Self::staged(tempfile::NamedTempFile::new()?)
     }
@@ -81,7 +77,7 @@ impl Replacement {
         input: InputKey,
         chain: i64,
         length: u64,
-    ) -> Result<(Self, std::sync::mpsc::Receiver<Result<u64>>)> {
+    ) -> Result<(Self, std::sync::mpsc::Receiver<Result<()>>)> {
         let (reply, wait) = std::sync::mpsc::sync_channel(1);
         // Staged beside the archive, on its disk: the system's temporary
         // directory may be memory, and a staged chain can be gigabytes.
@@ -149,13 +145,7 @@ impl Replacement {
             ));
         }
         let first = self.facts.parts == 0;
-        if step.delivery.is_none() {
-            step.reset = first;
-        } else if step.reset != first {
-            return Err(StoreError::invalid(
-                "an export replacement must reset exactly on its first callback",
-            ));
-        }
+        step.reset = first;
         let writer = self.target.as_ref().map(|target| &target.writer);
         // Replacement callbacks publish from disk. Only the packed value
         // survives, so skip the queue's in-memory block measurements.
@@ -190,10 +180,6 @@ impl Replacement {
             .parse_version
             .get_or_insert_with(|| step.parse_version.clone());
         facts.failed = step.failure.is_some();
-        if facts.parts == 0 {
-            facts.starts_again = step.reset && step.delivery.is_none();
-        }
-        facts.local_parts |= step.delivery.is_none();
         facts.rows = facts.rows.saturating_add(super::part_weight(&step));
         facts.at_end = step.at_end;
         facts.input_events.add(input_events);
@@ -348,7 +334,7 @@ impl IndexWriterThread {
         chain: i64,
         length: u64,
         mut replacement: Replacement,
-    ) -> Result<u64> {
+    ) -> Result<()> {
         let exists: bool = self.archive_reads.exists(
             "SELECT EXISTS(SELECT 1 FROM inputs.revision WHERE input=?1 AND chain=?2 AND length>=?3)",
             params![input.id, chain, length as i64],
@@ -374,19 +360,18 @@ impl IndexWriterThread {
         // past it is a record still being written), or the parser could
         // not go on.
         let complete = facts.at_end || facts.failed;
-        if facts.local_parts && !complete {
+        if facts.parts != 0 && !complete {
             return Err(StoreError::Invalid(
-                "a chain replacement with non-export steps must read its stored bytes to their end"
-                    .into(),
+                "a chain replacement must read its stored bytes to their end".into(),
             ));
         }
         let refused_or_failed = facts.failed;
         if refused_or_failed {
-            let written = self.replace_index(input, chain, length, replacement)?;
+            self.replace_index(input, chain, length, replacement)?;
             if let Some(batch) = &mut self.batch {
                 batch.cancellable = false;
             }
-            Ok(written)
+            Ok(())
         } else {
             self.until_stopped(|inner| inner.replace_index(input, chain, length, replacement))?
                 .ok_or(StoreError::Stopped)
@@ -399,7 +384,7 @@ impl IndexWriterThread {
         chain: i64,
         length: u64,
         mut replacement: Replacement,
-    ) -> Result<u64> {
+    ) -> Result<()> {
         let mut compared = replacement.compared.take();
         if let Some(checkpoint) = &replacement.checkpoint {
             checkpoint.check_state(&self.index)?;
@@ -418,34 +403,20 @@ impl IndexWriterThread {
         if let Some(sidecar) = &replacement.sidecar {
             return self.commit_parse_rows(
                 &[input.id.as_str()],
-                Some(&input.id),
                 super::Settling::default(),
                 |_, _| Ok(()),
                 |tx, _, _, _| sidecar.apply(tx, &input.id, chain, length, &replacement.path),
             );
         }
-        // Only export deliveries can already have been applied. A byte
-        // replacement is read once, in the transaction that consumes it.
-        if !replacement.facts.local_parts
-            && replacement.read_parts(|step| self.export_applied(&input.id, chain, length, step))?
-        {
-            if let Some(checkpoint) = &replacement.checkpoint {
-                checkpoint.check_source(&self.archive_reads)?;
-            }
-            return Ok(0);
-        }
         // A replacement reads its chain whole: its sessions wait for nothing.
         // Its parts stream from a file, so only what needs no part is
         // checked before the unit writes.
-        let starts_again = replacement.facts.starts_again;
         let checkpoint = replacement.checkpoint.as_ref();
         let preflight = |tx: &Connection, archive: &Connection| {
             if let Some(checkpoint) = checkpoint {
                 checkpoint.check_source(archive)?;
             }
-            if starts_again
-                && crate::parse_state::state_of_input(tx, &input.id, chain)?.seen_to() > length
-            {
+            if crate::parse_state::state_of_input(tx, &input.id, chain)?.seen_to() > length {
                 return Err(StoreError::SourceChanged(
                     "a longer reading of this chain committed before its replacement",
                 ));
@@ -454,7 +425,6 @@ impl IndexWriterThread {
         };
         self.commit_parse_rows(
             &[input.id.as_str()],
-            Some(&input.id),
             super::Settling::default(),
             preflight,
             |tx, archive, changes, touched| {
@@ -462,27 +432,13 @@ impl IndexWriterThread {
                     checkpoint.check_source(archive)?;
                 }
                 changes.observed(super::activity_time(tx, archive, &input.id)?);
-                let batch = Batch {
+                let batch = ParsedChain {
                     input: input.clone(),
-                    change: Change::Reparse { chain },
+                    chain,
                     length,
-                    observation: None,
-                    continues: false,
-                    new_blob: None,
-                    blobs: Vec::new(),
-                    parse: Vec::new(),
-                    capture_read: None,
-                    release: Default::default(),
                 };
                 let mut committed = None;
                 replacement.read_parts(|step| {
-                    let mode = if step.delivery.is_some() {
-                        rows::AppendMode::Step
-                    } else if step.reset {
-                        rows::AppendMode::ReplacementStart
-                    } else {
-                        rows::AppendMode::ReplacementPart
-                    };
                     let source_commit = crate::source::parse_commit(
                         archive,
                         &input.id,
@@ -498,7 +454,7 @@ impl IndexWriterThread {
                             chain,
                             source_commit: &source_commit,
                             inputs: archive,
-                            mode,
+                            replacement: true,
                             changes,
                             compared: compared.take(),
                         },
@@ -507,7 +463,7 @@ impl IndexWriterThread {
                     committed = Some(source_commit);
                     Ok(true)
                 })?;
-                Ok(())
+                crate::fault::check("reparse.commit", &input.id)
             },
         )
     }

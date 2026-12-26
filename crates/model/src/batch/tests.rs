@@ -68,31 +68,55 @@ fn order_key_sorts_by_input_then_offset() {
 }
 
 #[test]
-fn wire_shapes_survive_scratch_serialization_and_count_merge() {
-    let key = serde_json::to_string(&("record.kind", "/a.b/[]/~1")).unwrap();
-    let mut counts = RecordCounts::default();
-    counts.wire_shapes.insert(
-        key.clone(),
-        WireShape {
-            record_kind: "record.kind".into(),
-            path: "/a.b/[]/~1".into(),
-            types: BTreeMap::from([("string".into(), 2)]),
-            expected: vec!["string".into()],
-            dynamic_map: true,
-            known_kinds: vec!["message".into()],
-            unknown_kind_count: 0,
-            unused_count: 0,
-            table: None,
-            unknown_table_count: 0,
-        },
-    );
+fn fields_survive_scratch_serialization_and_add_up() {
+    let field = |json_type, last_end| UnexpectedField {
+        record_kind: "record.kind".into(),
+        table: None,
+        path: "/a.b/[]/~1".into(),
+        json_type,
+        count: 2,
+        unused: 1,
+        unknown_kinds: 0,
+        unknown_table: false,
+        expected: vec![JsonType::Null],
+        dynamic_map: true,
+        known_kinds: vec!["message".into()],
+        last_end,
+    };
+    let held = |held| HeldFields {
+        record_kind: "record.kind".into(),
+        table: None,
+        declaration: r#"[["",[]],["/a",["null"]],["/b",[]]]"#.into(),
+        held: vec![held],
+    };
+    let mut counts = RecordCounts {
+        unexpected_fields: vec![field(JsonType::String, Some(9))],
+        held_fields: vec![held(0b001)],
+        ..RecordCounts::default()
+    };
     let decoded: RecordCounts =
         serde_json::from_slice(&serde_json::to_vec(&counts).unwrap()).unwrap();
     assert_eq!(decoded, counts);
-    counts.merge(&decoded);
-    assert_eq!(counts.wire_shapes[&key].types["string"], 4);
-    assert_eq!(counts.wire_shapes[&key].record_kind, "record.kind");
-    assert_eq!(counts.wire_shapes[&key].path, "/a.b/[]/~1");
+    counts.merge(&RecordCounts {
+        unexpected_fields: vec![
+            field(JsonType::String, Some(4)),
+            field(JsonType::Number, None),
+        ],
+        held_fields: vec![held(0b100)],
+        ..RecordCounts::default()
+    });
+    assert_eq!(
+        counts.unexpected_fields,
+        [
+            field(JsonType::Number, None),
+            UnexpectedField {
+                count: 4,
+                unused: 2,
+                ..field(JsonType::String, Some(9))
+            },
+        ]
+    );
+    assert_eq!(counts.held_fields, [held(0b101)]);
 }
 
 /// Kinds serialize as their stored names; a row written before scoped IDs

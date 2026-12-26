@@ -303,14 +303,14 @@ impl Reader<'_> {
         else {
             return Ok(None);
         };
-        let Some(newest) = super::ArchivedChain::latest(conn, &stored.input)? else {
+        let Some(newest) = super::RevisionPoint::latest(conn, &stored.input)? else {
             return Ok(None);
         };
-        if newest.stored == 0 {
+        if newest.length == 0 {
             return Ok(Some(Vec::new()));
         }
         let blobs = self.blob_reader()?;
-        self.stored_range(&stored.input, newest.chain, 0, newest.stored, &blobs)
+        self.stored_range(&stored.input, newest.chain, 0, newest.length, &blobs)
             .map(Some)
     }
 
@@ -453,11 +453,8 @@ impl Reader<'_> {
             emit_at: call.source.reference.clone(),
             call,
             result,
-            running: false,
             duration_ms,
             error_line,
-            child: None,
-            edit: None,
             output_file: None,
         };
         pair.validate()

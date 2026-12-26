@@ -1,0 +1,37 @@
+{
+  "sessions": [
+    {
+      "id": "codex:019a0000-0000-7000-8000-000000000021",
+      "kind": "main",
+      "messages": [
+        {
+          "id": null,
+          "role": "user",
+          "at": "2026-03-01T10:00:02.000Z",
+          "parent": null,
+          "text": "Why does the build fail?"
+        }
+      ]
+    }
+  ],
+  "directories": [
+    {
+      "path": "/work/morrow/code",
+      "at": "2026-03-01T10:00:00Z",
+      "was": {
+        "inside": {
+          "remote": "git@example.invalid:op/morrow.git"
+        }
+      }
+    }
+  ],
+  "counts": {
+    "records": 2,
+    "used": {
+      "response_item/message": 1,
+      "session_meta": 1
+    },
+    "skipped": {},
+    "unreadable": {}
+  }
+}

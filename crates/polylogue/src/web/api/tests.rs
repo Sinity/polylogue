@@ -332,18 +332,16 @@ fn a_cancelled_http_parent_without_a_header_cannot_submit_a_pure_write() {
 
 #[test]
 fn writer_dispatch_refuses_queued_expiry_but_finishes_an_already_owned_write() {
-    use polylogue_store::writer::DispatchStage;
     use std::time::{Duration, Instant};
-    for phase in [DispatchStage::BeforeParentCheck, DispatchStage::Owned] {
+    for phase in ["write.user_queued", "write.user_owned"] {
         let daemon = crate::test_daemon::start("HTTP writer pause");
         let web = web(&daemon);
-        let id = if phase == DispatchStage::Owned {
+        let id = if phase == "write.user_owned" {
             "owned-before-expiry"
         } else {
             "queued-before-expiry"
         };
-        let writer = &daemon.daemon.writer();
-        let pause = writer.pause_user_dispatch_for_test(id, phase);
+        let pause = polylogue_store::fault::pause(phase, id);
         let parent = Instant::now() + Duration::from_secs(2);
         let request = command_surface::Request {
             operation: "set".into(),
@@ -379,7 +377,7 @@ fn writer_dispatch_refuses_queued_expiry_but_finishes_an_already_owned_write() {
             .unwrap()
             .user_request(id)
             .unwrap();
-        if phase == DispatchStage::Owned {
+        if phase == "write.user_owned" {
             assert_eq!(
                 status,
                 StatusCode::OK,

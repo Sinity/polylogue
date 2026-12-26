@@ -21,7 +21,7 @@ fn all(reader: &Reader<'_>, selection: &str, options: &str) -> (Vec<Value>, Summ
         Some("SELECT pk AS _pk FROM session WHERE kind='main' AND has_transcript=1".into());
     let page = Page::default();
     reader
-        .with_query_context(&program, None, || {
+        .with_query_context(&program, || {
             reader.with_measure(
                 &program,
                 Grain::Sessions,
@@ -198,9 +198,8 @@ fn withdrawn_and_revised_tags_change_counts_without_derivation() {
     );
 }
 
-/// Two inputs state which repository one directory is, one by its remote
-/// and one by its root commit: a session under it counts once, under the
-/// statement that stands (docs/measures.md).
+/// Two inputs state one directory's remote in different forms, one with its
+/// root commit too: a session under it counts once.
 #[test]
 fn a_directory_two_lookups_state_counts_its_session_under_one_repository() {
     let mut f = WriterArchive::new();
@@ -217,19 +216,19 @@ fn a_directory_two_lookups_state_counts_its_session_under_one_repository() {
     };
     let mut under = session("claude-code:a", SessionKind::Main);
     under.offer_cwd("/r/project/x/sub");
-    f.repo_lookups.push(polylogue_model::RepoLookup {
-        path: "/r/project/x".into(),
-        remote: Some("https://example.com/x".into()),
-        root_commits: vec![],
-    });
+    f.directories.push(crate::fixture::writer::checkout(
+        "/r/project/x",
+        Some("https://example.com/x"),
+        &[],
+    ));
     f.write_session(under, text("claude-code:a"));
     let mut elsewhere = session("claude-code:b", SessionKind::Main);
     elsewhere.offer_cwd("/r/other");
-    f.repo_lookups.push(polylogue_model::RepoLookup {
-        path: "/r/project/x".into(),
-        remote: None,
-        root_commits: vec!["abc".into()],
-    });
+    f.directories.push(crate::fixture::writer::checkout(
+        "/r/project/x",
+        Some("git@example.com:x.git"),
+        &["abc"],
+    ));
     f.write_session(elsewhere, text("claude-code:b"));
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
@@ -247,7 +246,7 @@ fn a_directory_two_lookups_state_counts_its_session_under_one_repository() {
         counted,
         [
             (None, &serde_json::json!(0)),
-            (Some("https://example.com/x"), &serde_json::json!(1))
+            (Some("example.com/x"), &serde_json::json!(1))
         ]
     );
 }

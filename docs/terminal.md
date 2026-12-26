@@ -40,7 +40,7 @@ It opens only when standard input and a display output are terminals and no mach
 
 ### Keys
 
-The picker and the web use the same letter for the same act wherever both offer it, except marking (`Tab` in the picker, `x` on the web) and rejecting a judged annotation (`Ctrl-x` in the picker, `r` on the web's review card), whose picker letters are taken by the prompt's reading and mark keys. Movement and copying take their letters from the common [`web-shell`](https://github.com/Sinity/polylogue-sinex-common/blob/master/crates/web-shell/README.md)'s key table; the picker's own table adds its reading, printing, mode, preview and judgment keys and drives both dispatch and the footer. Polylogue's web bindings are in [web.md](web.md#keys). The picker uses Ctrl forms for letters that would otherwise type into its prompt.
+The picker and the web use the same letter for the same act wherever both offer it, except rejecting a judged annotation (`Ctrl-x` in the picker, `r` on the web's review card), because the picker's `Ctrl-r` reads. Movement and copying take their letters from the common [`web-shell`](https://github.com/Sinity/polylogue-sinex-common/blob/master/crates/web-shell/README.md)'s key table; the picker's own table adds its reading, printing, mode, preview and judgment keys and drives both dispatch and the footer. Polylogue's web bindings are in [web.md](web.md#keys). The picker uses Ctrl forms for letters that would otherwise type into its prompt.
 
 | Act | Key |
 |---|---|

@@ -133,10 +133,7 @@ fn declared_export_signatures_reach_scanners_unshaped() {
         );
         if !complete {
             assert_eq!(w.count("SELECT sum(unreadable) AS n FROM parse_state"), 1);
-            assert_eq!(
-                w.count("SELECT count(*) AS n FROM parse_state WHERE parser_state IS NOT NULL"),
-                0
-            );
+            assert_eq!(w.count("SELECT count(*) AS n FROM parser_checkpoint"), 0);
         }
     }
 }

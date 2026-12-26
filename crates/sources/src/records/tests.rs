@@ -1,7 +1,43 @@
 use super::*;
 use crate::fields::ExpectedType as T;
 use crate::fields::Rule;
+use polylogue_model::{HeldFields, JsonType, UnexpectedField};
 use serde_json::json;
+use std::collections::BTreeSet;
+
+/// The fields at `path` of `kind`'s records, in the order of their types.
+pub(crate) fn unexpected<'a>(
+    counts: &'a RecordCounts,
+    (kind, table, path): (&str, Option<&str>, &str),
+) -> Vec<&'a UnexpectedField> {
+    counts
+        .unexpected_fields
+        .iter()
+        .filter(|field| {
+            field.record_kind == kind && field.table.as_deref() == table && field.path == path
+        })
+        .collect()
+}
+
+/// The declared paths the records of `fields` held, in declared order.
+pub(crate) fn held_paths(fields: &HeldFields) -> Vec<String> {
+    let declared: Vec<(String, Vec<JsonType>)> = serde_json::from_str(&fields.declaration).unwrap();
+    let held = |at: usize| fields.held[at / 8] & (1 << (at % 8)) != 0;
+    let declared = declared.into_iter().enumerate();
+    declared
+        .filter(|(at, _)| held(*at))
+        .map(|(_, (path, _))| path)
+        .collect()
+}
+
+/// The declared paths `kind`'s records held, over every declaration.
+fn held(counts: &RecordCounts, kind: &str) -> BTreeSet<String> {
+    let fields = counts.held_fields.iter();
+    fields
+        .filter(|fields| fields.record_kind == kind)
+        .flat_map(held_paths)
+        .collect()
+}
 
 static KNOWN: Fields = Fields::new("known", &[("known", Rule::Read(T::String))]);
 static EMPTY: Fields = Fields::new("empty", &[]);
@@ -96,26 +132,22 @@ fn public_shape_kind_uses_declarations_not_wire_type_fields() {
         &FIELDS,
     );
     let got = records.finish().unwrap();
-    let shape = &got.wire_shapes[&serde_json::to_string(&("unlisted_item", "/type")).unwrap()];
     assert_eq!(
-        *shape,
-        polylogue_model::WireShape {
+        got.unexpected_fields,
+        [UnexpectedField {
             record_kind: "unlisted_item".into(),
+            table: None,
             path: "/type".into(),
-            types: [("string".to_owned(), 1)].into(),
-            expected: vec!["null".into(), "string".into()],
+            json_type: JsonType::String,
+            count: 1,
+            unused: 0,
+            unknown_kinds: 1,
+            unknown_table: false,
+            expected: vec![JsonType::Null, JsonType::String],
             dynamic_map: false,
             known_kinds: vec!["message".into()],
-            unknown_kind_count: 1,
-            unused_count: 0,
-            table: None,
-            unknown_table_count: 0,
-        }
-    );
-    assert!(
-        !serde_json::to_string(&got.wire_shapes)
-            .unwrap()
-            .contains("distinctive-private-kind")
+            last_end: None,
+        }]
     );
 }
 
@@ -133,7 +165,7 @@ fn a_repeated_key_counts_its_earlier_value_as_unread() {
 }
 
 #[test]
-fn heterogeneous_records_share_shapes_but_keep_their_own_unread_paths() {
+fn heterogeneous_records_share_fields_but_keep_their_own_unread_paths() {
     static DECLARED: Fields = Fields::new(
         "other",
         &[
@@ -172,24 +204,15 @@ fn heterogeneous_records_share_shapes_but_keep_their_own_unread_paths() {
     let expected = records.finish().unwrap();
     assert_eq!(expected.unread_fields["one.extra[]"], 2);
     assert_eq!(expected.unread_fields["two.extra"], 1);
-    let value = &expected.wire_shapes[r#"["example:other","/value"]"#];
-    assert_eq!(
-        value.types,
-        [
-            ("null".into(), 1),
-            ("string".into(), 1),
-            ("array".into(), 1)
-        ]
-        .into()
-    );
-    assert_eq!(
-        expected.wire_shapes[r#"["example:other","/type"]"#].unknown_kind_count,
-        3
-    );
-    assert_eq!(
-        expected.wire_shapes[r#"["example:known","/value"]"#].types["number"],
-        1
-    );
+    let [value] = unexpected(&expected, ("example:other", None, "/value"))[..] else {
+        panic!("{:?}", expected.unexpected_fields)
+    };
+    assert_eq!((value.json_type, value.count), (JsonType::Array, 1));
+    let [kind] = unexpected(&expected, ("example:other", None, "/type"))[..] else {
+        panic!("{:?}", expected.unexpected_fields)
+    };
+    assert_eq!(kind.unknown_kinds, 3);
+    assert!(held(&expected, "example:known").contains("/value"));
     let mut reverse = Records::default();
     reverse.set_wire_origin(Some("example"));
     for (kind, value) in rows.iter().rev() {
@@ -227,16 +250,16 @@ fn shared_public_kinds_use_the_declaration_of_each_occurrence() {
     );
     records.fields("first", &json!({"mode":"b","value":3}), &FIRST);
     let counts = records.finish().unwrap();
-    let shapes = counts.wire_shapes;
-    assert_eq!(
-        shapes[r#"["shared","/value"]"#].expected,
-        ["null", "string"]
-    );
-    assert_eq!(shapes[r#"["shared","/mode"]"#].known_kinds, ["a"]);
-    assert_eq!(shapes[r#"["shared","/mode"]"#].unknown_kind_count, 1);
-    assert!(shapes[r#"["shared","/map"]"#].dynamic_map);
-    assert_eq!(shapes[r#"["shared","/map/*"]"#].unused_count, 1);
-    assert_eq!(shapes[r#"["shared","/map/y"]"#].unused_count, 1);
+    // The first mode is known to its own declaration, the last is not.
+    let [mode] = unexpected(&counts, ("shared", None, "/mode"))[..] else {
+        panic!("{:?}", counts.unexpected_fields)
+    };
+    assert_eq!(mode.known_kinds, ["a"]);
+    assert_eq!((mode.count, mode.unknown_kinds), (3, 1));
+    assert_eq!(unexpected(&counts, ("shared", None, "/map/*"))[0].unused, 1);
+    assert_eq!(unexpected(&counts, ("shared", None, "/map/y"))[0].unused, 1);
+    assert!(unexpected(&counts, ("shared", None, "/value")).is_empty());
+    assert!(held(&counts, "shared").contains("/value"));
     assert_eq!(counts.unread_fields["first.map.x"], 1);
     assert_eq!(counts.unread_fields["second.map.y"], 1);
 }
@@ -262,13 +285,11 @@ fn table_and_origin_belong_to_each_observation() {
         ("row", "u", 1),
         ("row", "t", 1),
     ] {
-        let shape =
-            |path: &str| &counts.wire_shapes[&serde_json::to_string(&(kind, table, path)).unwrap()];
-        assert_eq!(shape("").table.as_deref(), Some(table));
-        assert_eq!(shape("").record_kind, kind);
-        assert_eq!(shape("").unknown_table_count, count);
-        assert_eq!(shape("/x").unknown_table_count, 0);
-        assert_eq!(shape("/x").unused_count, count);
+        let at = |path: &str| unexpected(&counts, (kind, Some(table), path))[0];
+        assert!(at("").unknown_table);
+        assert_eq!(at("").count, count);
+        assert!(!at("/x").unknown_table);
+        assert_eq!(at("/x").unused, count);
     }
 }
 
@@ -317,9 +338,11 @@ fn fallback_uses_only_events_and_declarations_from_the_current_record() {
             ("item.type".into(), 1),
         ])
     );
-    let shapes = step.counts.wire_shapes;
     for kind in ["event", "event_payload", "unread"] {
-        assert_eq!(shapes[&format!(r#"["{kind}",""]"#)].types["object"], 1);
+        assert!(held(&step.counts, kind).contains(""), "{kind}");
     }
-    assert_eq!(shapes[r#"["known","/known"]"#].types["number"], 2);
+    let known = unexpected(&step.counts, ("known", None, "/known"));
+    assert_eq!((known[0].json_type, known[0].count), (JsonType::Number, 2));
+    // Each of the five lines is as long as the next, and the last held it.
+    assert_eq!(known[0].last_end, Some(5 * line.len() as u64 - 1));
 }

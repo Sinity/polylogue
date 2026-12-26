@@ -204,10 +204,11 @@ fn listings_and_read_pages_name_an_unparsed_file() {
                 path == "/",
                 "{path}: {details}"
             );
-            assert!(
-                details.contains("<li>1 file is stored but not parsed yet; it is being parsed now, newest first</li>"),
-                "{path}: {details}"
-            );
+            // Work still to do makes a listing partial, and is no status
+            // problem: the overview says it at the sessions it lists.
+            let waiting = "<li>1 file is stored but not parsed yet; it is being parsed now, newest first</li>";
+            assert_eq!(details.contains(waiting), path != "/", "{path}: {details}");
+            assert!(body.contains(waiting), "{path}: {body}");
         }
     });
     drop(release);

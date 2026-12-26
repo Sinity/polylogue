@@ -3,7 +3,7 @@ use crate::encoding::PreparedEvent;
 use crate::writer::session_rows::MeasuredBlocks;
 use polylogue_model::{
     Alias, BackgroundUpdate, CopyObservation, DocumentId, FinishState, IdKind, MessageAttributes,
-    MessageId, RepoLookup, Route,
+    MessageId, Route,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -33,7 +33,7 @@ pub(crate) struct PreparedRows {
     pub aliases: Vec<Alias>,
     pub copies: Vec<CopyObservation>,
     pub background: Vec<BackgroundUpdate>,
-    pub repo_lookups: Vec<RepoLookup>,
+    pub directories: Vec<polylogue_model::DirectoryStatement>,
     pub attachment_faults: BTreeMap<String, u64>,
     // Already compressed. The spool writes each frame once, outside JSON.
     #[serde(skip)]
@@ -144,7 +144,6 @@ impl ParsePart {
         mut available: impl FnMut(BlobHash) -> Result<Option<u64>>,
         mut remaining: usize,
     ) -> Result<PreparedPart> {
-        self.validate_export()?;
         self.counts.check()?;
         let Self { control, output } = self;
         if control.failure.is_some() && (output != Output::default() || control.resume.is_some()) {
@@ -323,7 +322,7 @@ impl ParsePart {
                 copies: output.copies,
                 aliases: output.aliases,
                 background: output.background,
-                repo_lookups: output.repo_lookups,
+                directories: output.directories,
                 texts,
                 content: content.finish()?,
                 attachment_faults,

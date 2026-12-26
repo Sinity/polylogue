@@ -52,7 +52,7 @@ fn write(w: &TestArchive, mut batch: Batch) {
     // Statements that each hold some of a message's blocks are kept apart
     // from its block rows; each text is held by exactly those that list it.
     assert_eq!(
-        super::reparse::text_storage(w),
+        crate::fixture::arrivals::text_storage(w),
         serde_json::json!([{"texts": 0, "wrong_owner_counts": 0}])
     );
 }
@@ -216,11 +216,11 @@ fn partial_statements_of_one_version_give_the_same_rows_in_either_order() {
             let part = selected(&message, ordinals);
             write(&w, projected_batch(input, part.0, part.1));
         }
-        super::recompute::settled(&w);
+        crate::fixture::arrivals::settled(&w);
         w
     };
     assert_eq!(
-        super::arrival_orders::differences(&stored([first, second]), &stored([second, first])),
+        crate::fixture::arrivals::differences(&stored([first, second]), &stored([second, first])),
         ""
     );
 }
@@ -391,19 +391,16 @@ fn complete_repeated_readings_do_not_reload_historical_message_bodies() {
     replay.change = Change::Reparse {
         chain: w.head("native").unwrap().chain,
     };
-    let before = record();
+    let work = || {
+        (
+            facts().messages,
+            counted::HEADERS_DECODED.get(),
+            counted::VALUES_READ.get(),
+        )
+    };
+    let before = work();
     w.store_reading(replay, None).unwrap();
-    let after = record();
-    assert_eq!(after.messages, before.messages);
-    assert_eq!(after.writer_decodes, before.writer_decodes);
-    assert_eq!(
-        after.message_reads.header_decodes,
-        before.message_reads.header_decodes
-    );
-    assert_eq!(
-        after.message_reads.full_values,
-        before.message_reads.full_values
-    );
+    assert_eq!(work(), before);
     assert_eq!(current(&w, &message.id).0, message);
 }
 
@@ -826,7 +823,7 @@ fn a_losing_sparse_version_still_refuses_late_overlap_and_rolls_back_its_unit() 
             [serde_json::json!({"id":"a"}), serde_json::json!({"id":"b"}), serde_json::json!({"id":"main"})]
         );
         assert_eq!(
-            super::reparse::text_storage(&w),
+            crate::fixture::arrivals::text_storage(&w),
             serde_json::json!([{"texts":0,"wrong_owner_counts":0}])
         );
     }
@@ -881,12 +878,11 @@ fn sparse_publication(suppliers: usize, width: usize, distinct: bool) {
         }
         let last = w.commit_source(read, &SOURCE_RECORD).unwrap();
         assert!(w.writer.flush().unwrap().errors.is_empty());
-        let before = record();
+        let before = counted::VALUES_READ.get();
         w.store_reading(last, None).unwrap();
         assert!(w.writer.flush_rows().unwrap().errors.is_empty());
-        let after = record();
         let versions = if distinct { suppliers } else { 1 };
-        let values = after.message_reads.full_values - before.message_reads.full_values;
+        let values = counted::VALUES_READ.get() - before;
         // At most one transient body per version plus the preferred.
         assert!(
             values <= versions as u64 + 1,
@@ -906,7 +902,7 @@ fn sparse_publication(suppliers: usize, width: usize, distinct: bool) {
     });
     assert_eq!(current(&w, &id), expected);
     assert_eq!(
-        super::reparse::text_storage(&w),
+        crate::fixture::arrivals::text_storage(&w),
         serde_json::json!([{"texts":0,"wrong_owner_counts":0}])
     );
 }

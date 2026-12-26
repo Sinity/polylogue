@@ -22,6 +22,8 @@ pub(crate) struct Retry {
     /// itself makes it worth trying (a file that cannot be read as it is).
     pub at: Option<Instant>,
     pub failure: Failure,
+    /// How many times it has failed.
+    pub times: u32,
 }
 
 /// The failing things of one kind, by what they are about.
@@ -41,7 +43,8 @@ impl<K: Ord + Clone> Retries<K> {
     /// `about` failed and is tried again at `at`: logged when it was not
     /// failing already.
     pub(crate) fn failed(&mut self, about: K, failure: Failure, at: Option<Instant>) {
-        if !self.failing.contains_key(&about) {
+        let times = self.times(&about) + 1;
+        if times == 1 {
             polylogue_store::log!(
                 warning,
                 "{failure} ({}, {})",
@@ -49,7 +52,23 @@ impl<K: Ord + Clone> Retries<K> {
                 failure.code.as_str()
             );
         }
-        self.failing.insert(about, Retry { at, failure });
+        self.failing.insert(about, Retry { at, failure, times });
+    }
+
+    /// How many times `about` has failed since it last did not.
+    pub(crate) fn times(&self, about: &K) -> u32 {
+        self.failing.get(about).map_or(0, |retry| retry.times)
+    }
+
+    /// `about` failed for the last time: logged with why, and not kept.
+    pub(crate) fn gave_up(&mut self, about: &K, failure: &Failure) {
+        self.failing.remove(about);
+        polylogue_store::log!(
+            warning,
+            "{failure} ({}, {})",
+            failure.cause,
+            failure.code.as_str()
+        );
     }
 
     /// `about` succeeded, needs nothing any more, or is gone.
@@ -70,6 +89,14 @@ impl<K: Ord + Clone> Retries<K> {
             .get(about)
             .and_then(|retry| retry.at)
             .is_some_and(|at| at > now)
+    }
+
+    /// Makes everything that waits due.
+    #[cfg(test)]
+    pub(crate) fn due_now(&mut self) {
+        for retry in self.failing.values_mut() {
+            retry.at = Some(Instant::now());
+        }
     }
 
     #[cfg(test)]

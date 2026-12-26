@@ -291,6 +291,9 @@ struct TrackedStep {
 }
 
 impl StageTracker {
+    pub(super) fn progress(&self) -> &Progress {
+        &self.progress
+    }
     /// Ends the step in progress and starts `what`.
     pub(crate) fn next(&mut self, what: &'static str) {
         self.finish();

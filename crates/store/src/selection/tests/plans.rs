@@ -590,7 +590,7 @@ fn pending_outcome_matches_open_live_call() {
         .prepare_query_selection("tool_calls where message:test:open", &options)
         .unwrap();
     reader
-        .visit_selection::<StoreError>(&selected, crate::read::VisitFrom::First, None, |row| {
+        .visit_selection::<StoreError>(&selected, crate::read::VisitFrom::First, |row| {
             assert_eq!(row.values["outcome"], "pending");
             Ok(ControlFlow::Continue(()))
         })

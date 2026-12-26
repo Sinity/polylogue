@@ -53,22 +53,27 @@ fn here_matches_main_and_linked_worktree_paths() {
 }
 
 #[test]
-fn here_uses_recorded_repository_roots_for_the_worktree_paths() {
+fn here_names_the_repositories_recorded_at_the_worktree_paths() {
     let temp = tempfile::tempdir().unwrap();
     let main = temp.path().canonicalize().unwrap().join("main");
     std::fs::create_dir_all(main.join(".git")).unwrap();
     let mut archive = polylogue_store::fixture::writer::WriterArchive::new();
-    archive.repo_lookups.push(polylogue_model::RepoLookup {
-        path: main.to_str().unwrap().into(),
-        remote: None,
-        root_commits: vec!["b".repeat(40), "a".repeat(40)],
-    });
+    archive
+        .directories
+        .push(polylogue_store::fixture::writer::checkout(
+            main.to_str().unwrap(),
+            None,
+            &[&"b".repeat(40), &"a".repeat(40)],
+        ));
     archive.write("reader", vec![]);
     let pool = polylogue_store::ReadPool::open(&archive.archive).unwrap();
     let reader = pool.reader().unwrap();
     let scoped = scope(&main, &reader).unwrap();
     assert_eq!(scoped.paths, vec![main.to_str().unwrap()]);
-    assert_eq!(scoped.repo_roots, vec!["a".repeat(40)]);
+    assert_eq!(
+        scoped.repositories,
+        vec![format!("root:{}", "a".repeat(40))]
+    );
 }
 
 #[test]

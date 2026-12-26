@@ -1,8 +1,7 @@
 //! Waiting inside a request for the archive to change: `read --follow`, a
 //! listing's `--wait`, an import job's `--wait` and `status --wait`.
 use super::{Daemon, Failure, accepting};
-use polylogue_store::cancellation::CancellationWake;
-use polylogue_store::completion::CommitSubscription;
+use polylogue_store::completion::{CommitSubscription, CommitWait};
 use polylogue_store::read::limit::ReadLimit;
 use std::time::{Duration, Instant};
 
@@ -24,9 +23,8 @@ pub(super) fn until(wait: Duration, limit: Option<&ReadLimit>) -> Instant {
 /// cancelled request (its client gone, or the daemon stopping) stops
 /// waiting at once.
 pub(super) struct Commits {
-    subscription: CommitSubscription,
+    wait: CommitWait,
     limit: Option<ReadLimit>,
-    _wake: Option<CancellationWake>,
 }
 
 impl Commits {
@@ -37,17 +35,13 @@ impl Commits {
 
     pub(super) fn of(subscription: CommitSubscription) -> Self {
         let limit = ReadLimit::current();
-        let _wake: Option<CancellationWake> = limit.as_ref().map(|limit| {
-            let wake = subscription.wake_handle();
-            limit.cancellation.on_cancel(move || {
-                // A full queue already wakes the waiter. Disconnected means the wait ended.
-                wake.try_send(()).ok();
-            })
-        });
+        let cancelled = limit
+            .as_ref()
+            .map(|limit| limit.cancellation.clone())
+            .unwrap_or_default();
         Self {
-            subscription,
+            wait: CommitWait::new(subscription, &cancelled),
             limit,
-            _wake,
         }
     }
 
@@ -75,17 +69,14 @@ impl Commits {
     /// past the request's deadline), naming `stage` as what the request is
     /// doing.
     pub(super) fn next(&self, until: Option<Instant>, stage: &'static str) {
-        let left = until.map(|until| until.saturating_duration_since(Instant::now()));
-        let left = match (left, self.remaining()) {
-            (Some(left), Some(remaining)) => Some(left.min(remaining)),
-            (left, remaining) => left.or(remaining),
+        let deadline = self.remaining().map(|left| Instant::now() + left);
+        let until = match (until, deadline) {
+            (Some(until), Some(deadline)) => Some(until.min(deadline)),
+            (until, deadline) => until.or(deadline),
         };
         ReadLimit::set_stage(stage);
         // All wake reasons lead back to the caller's deadline, stop and
         // commit checks. No individual commit is delivered through this API.
-        match left {
-            Some(left) => self.subscription.recv_timeout(left).ok(),
-            None => self.subscription.recv().ok(),
-        };
+        self.wait.wait(until);
     }
 }

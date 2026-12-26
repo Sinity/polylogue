@@ -65,7 +65,6 @@ fn kinds_from(
         .visit_selection::<StoreError>(
             selection,
             from.map_or(crate::read::VisitFrom::First, crate::read::VisitFrom::At),
-            None,
             |row| {
                 out.push(row.values["kind"].as_str().unwrap().to_owned());
                 Ok(ControlFlow::Continue(()))
@@ -78,7 +77,7 @@ fn kinds_from(
 fn positions(reader: &Reader<'_>, selection: &PreparedSelection<'_>) -> Vec<OrderPosition> {
     let mut out = vec![];
     reader
-        .visit_selection::<StoreError>(selection, crate::read::VisitFrom::First, None, |row| {
+        .visit_selection::<StoreError>(selection, crate::read::VisitFrom::First, |row| {
             out.push(row.position);
             Ok(ControlFlow::Continue(()))
         })
@@ -180,7 +179,6 @@ fn reverse_selection_mirrors_nulls_ties_and_selection_stages() {
                 .visit_selection::<StoreError>(
                     &selection,
                     crate::read::VisitFrom::Before(key),
-                    None,
                     |row| {
                         reverse.push(row.values["kind"].as_str().unwrap().to_owned());
                         Ok(ControlFlow::Continue(()))
@@ -237,7 +235,6 @@ fn reverse_callback_stops_before_poisoned_earlier_body() {
             .visit_selection::<StoreError>(
                 &selection,
                 crate::read::VisitFrom::Before(&start),
-                None,
                 |row| {
                     found.push(row.values["kind"].clone());
                     Ok(ControlFlow::Break(()))
@@ -250,7 +247,6 @@ fn reverse_callback_stops_before_poisoned_earlier_body() {
                 .visit_selection::<StoreError>(
                     &selection,
                     crate::read::VisitFrom::Before(&start),
-                    None,
                     |_| Ok(ControlFlow::Continue(()))
                 )
                 .is_err()
@@ -287,7 +283,7 @@ fn last_selection_visit_reverses_the_complete_forward_order() {
         assert_eq!(forward, expected, "{query}");
         let mut reverse = Vec::new();
         reader
-            .visit_selection::<StoreError>(&selection, crate::read::VisitFrom::Last, None, |row| {
+            .visit_selection::<StoreError>(&selection, crate::read::VisitFrom::Last, |row| {
                 reverse.push(row.values["kind"].as_str().unwrap().to_owned());
                 Ok(ControlFlow::Continue(()))
             })

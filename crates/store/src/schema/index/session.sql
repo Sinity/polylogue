@@ -2,7 +2,7 @@
 -- from the parses present (writer/compose.rs, writer/session_rows.rs).
 
 -- One session as readers see it. The columns after `harness_version` up to
--- `error_count` and `prompt_title`, `repo`, `repo_root`, `last_active_*`, `logical_active_*` are
+-- `error_count` and `prompt_title`, `last_active_*`, `logical_active_*` are
 -- written by session summaries; the `live_*` columns by the live group.
 CREATE TABLE session (
   pk                INTEGER PRIMARY KEY AUTOINCREMENT, -- never reused: threads keep a session's state in memory under it
@@ -26,10 +26,7 @@ CREATE TABLE session (
   logical_active_until INTEGER,              -- its own last_active on any other session (lineage.rs)
   logical_active_precision TEXT,
   cwd               TEXT,
-  repo              TEXT,
   mode              TEXT,
-  record_repo       TEXT,
-  repo_root         TEXT,
   branch            TEXT,
   git_commit        TEXT,
   model_provider    TEXT,
@@ -63,9 +60,7 @@ CREATE TABLE session (
 CREATE INDEX session_started ON session(started_at);
 CREATE INDEX session_commit_number ON session(commit_number);
 CREATE INDEX session_cwd ON session(cwd);
-CREATE INDEX session_repo ON session(repo) WHERE repo IS NOT NULL;
 CREATE INDEX session_live ON session(live_last_at) WHERE live_last_at IS NOT NULL;
-CREATE INDEX session_repo_root ON session(repo_root) WHERE repo_root IS NOT NULL;
 CREATE INDEX session_live_commit_number ON session(live_commit_number) WHERE live_commit_number IS NOT NULL;
 CREATE INDEX session_summary_commit_number ON session(summary_commit_number) WHERE summary_commit_number IS NOT NULL;
 CREATE INDEX session_last_active ON session(last_active_at, id);
@@ -169,7 +164,7 @@ CREATE TABLE message_parse (
   chain             INTEGER NOT NULL,
   message_id        TEXT NOT NULL,
   session_id        TEXT NOT NULL,
-  source_start      INTEGER NOT NULL,
+  source_start      INTEGER NOT NULL CHECK (source_start >= 0),
   source_length     INTEGER NOT NULL CHECK (source_length >= 0),
   position          INTEGER NOT NULL,
   record_position   INTEGER NOT NULL,
@@ -191,9 +186,8 @@ CREATE TABLE message_parse (
   -- How the statement stands apart from its message's shown row: 2 when
   -- that row is in a session other than the one the statement's session is
   -- shown as, or there is none; 1 when it states other content than the
-  -- selected statement; NULL otherwise. Kept equal to the view
-  -- `statement_apart` by its triggers once the index has filled; a fill
-  -- from empty leaves it NULL and sets it in one pass at its end.
+  -- selected statement; NULL otherwise. Composition writes it with
+  -- message_pk, and what changes it always composes the message again.
   apart             INTEGER CHECK (apart IN (1, 2)),
   -- By message ID first: IDs start with their session's, so a chain's
   -- entries lie together, and every statement of an ID is found by it.
@@ -217,7 +211,7 @@ CREATE TABLE message (
   id                TEXT NOT NULL,
   session_pk        INTEGER NOT NULL REFERENCES session(pk),
   statement_pk      INTEGER NOT NULL,
-  session_order     BLOB NOT NULL,           -- order time, input ID, position, as sortable bytes
+  session_order     BLOB NOT NULL,           -- `session_order::message_order`
   role              TEXT NOT NULL,
   written_by        TEXT NOT NULL,
   prompt_kind       TEXT,
@@ -259,6 +253,10 @@ CREATE INDEX message_parent ON message(session_pk, parent_id) WHERE duplicate_of
 CREATE INDEX message_time ON message(at, session_order, id);
 CREATE INDEX message_period ON message(at_until - at) WHERE at_until IS NOT NULL;
 CREATE INDEX message_copy ON message(copy_of, session_pk) WHERE copy_of IS NOT NULL;
+-- What was said to an agent, few messages of a session: where its orders
+-- (query/orders.rs) begin and end.
+CREATE INDEX message_told ON message(session_pk, session_order)
+  WHERE role='user' AND written_by IN ('human','model') AND duplicate_of IS NULL;
 CREATE INDEX message_marked ON message(session_pk) WHERE on_active_path IS NOT NULL OR duplicate_of IS NOT NULL;
 
 -- The selected prose containing a marker, ordered by its source coordinates.
@@ -310,7 +308,7 @@ CREATE TABLE block (
 CREATE UNIQUE INDEX block_message ON block(message_pk, position);
 CREATE INDEX block_text ON block(text_id, role) WHERE text_id IS NOT NULL;
 CREATE INDEX block_call ON block(session_pk, call_id) WHERE call_id IS NOT NULL;
-CREATE INDEX block_sparse_source_position ON block(message_pk, source_position)
+CREATE UNIQUE INDEX block_sparse_source_position ON block(message_pk, source_position)
   WHERE source_position IS NOT NULL AND source_position IS NOT CAST(position AS TEXT);
 
 -- One tool call paired with its result inside its session.
@@ -326,6 +324,7 @@ CREATE TABLE tool_call (
   at                INTEGER,
   tool              TEXT,                    -- NULL when the source does not name the tool
   action            TEXT,
+  directory         TEXT,                    -- the working directory the call itself gives
   command           TEXT,
   command_norm      TEXT,                    -- written by session summaries
   path              TEXT,
@@ -380,7 +379,7 @@ CREATE TABLE event_parse (
   session_id        TEXT,
   route             TEXT NOT NULL,
   position          INTEGER NOT NULL,
-  source_start      INTEGER,
+  source_start      INTEGER CHECK (source_start >= 0),
   source_length     INTEGER CHECK (source_length >= 0),
   after_message_id  TEXT,
   kind              TEXT NOT NULL,
@@ -414,13 +413,14 @@ CREATE TABLE event (
   at                INTEGER,
   at_until          INTEGER,
   at_precision      TEXT,
-  session_order     BLOB,
+  session_order     BLOB,                    -- `session_order::event_order`; NULL without a session
   CHECK ((at IS NULL) = (at_precision IS NULL)),
   CHECK (at_until IS NULL OR at_until > at)
 ) STRICT;
 -- An event's row is found by the ID it is shown as through event_key
 -- (row_keys.rs).
 CREATE INDEX event_session_order ON event(session_pk, session_order) WHERE session_pk IS NOT NULL;
+CREATE INDEX event_compaction ON event(session_pk) WHERE kind = 'compaction';
 CREATE INDEX event_path_marker ON event(session_pk) WHERE kind IN ('active_leaf', 'active_path_empty', 'active_path_unknown');
 CREATE INDEX event_session ON event(session_pk, position);
 CREATE INDEX event_after_id ON event(after_message_id) WHERE after_message_id IS NOT NULL;
@@ -491,71 +491,6 @@ SELECT a.alias, a.session_id AS claimant,
             THEN a.alias ELSE a.session_id END AS session_id
 FROM session_alias a WHERE a.session_id <> a.alias;
 
--- What `message_parse.apart` holds for each statement, from the facts it
--- follows: the statement's membership, session and content, its message's
--- session and selected statement, and the binding of the statement's
--- session. The triggers below keep the column equal to it, except while
--- the index fills from empty (`meta.index_start`): composition then reads
--- the view's joins, and the fill's end sets the column in one pass.
-CREATE VIEW statement_apart AS
-SELECT p.pk,
-       CASE WHEN m.pk IS NULL OR m.session_pk IS NOT (SELECT s.pk FROM session s WHERE s.id = coalesce(
-                 (SELECT b.session_id FROM session_binding b WHERE b.alias = p.session_id LIMIT 1),
-                 p.session_id))
-            THEN 2
-            WHEN p.hash IS NOT selected.hash THEN 1 END AS apart
-FROM message_parse p
-LEFT JOIN message m ON m.pk = p.message_pk
-LEFT JOIN message_parse selected ON selected.pk = m.statement_pk;
-CREATE TRIGGER message_parse_apart_added AFTER INSERT ON message_parse
-WHEN NOT EXISTS (SELECT 1 FROM meta WHERE key = 'index_start')
-BEGIN
-  UPDATE message_parse SET apart = (SELECT a.apart FROM statement_apart a WHERE a.pk = NEW.pk)
-  WHERE pk = NEW.pk;
-END;
-CREATE TRIGGER message_parse_apart AFTER UPDATE OF message_pk, session_id, hash ON message_parse
-WHEN NOT EXISTS (SELECT 1 FROM meta WHERE key = 'index_start')
-BEGIN
-  UPDATE message_parse SET apart = (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk)
-  WHERE pk = NEW.pk
-    AND apart IS NOT (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk);
-  UPDATE message_parse SET apart = (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk)
-  WHERE message_pk = NEW.message_pk AND OLD.hash IS NOT NEW.hash
-    AND NEW.pk = (SELECT statement_pk FROM message WHERE pk = NEW.message_pk)
-    AND apart IS NOT (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk);
-END;
-CREATE TRIGGER message_apart_added AFTER INSERT ON message
-WHEN NOT EXISTS (SELECT 1 FROM meta WHERE key = 'index_start')
-BEGIN
-  UPDATE message_parse SET apart = (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk)
-  WHERE message_pk = NEW.pk
-    AND apart IS NOT (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk);
-END;
-CREATE TRIGGER message_apart_moved AFTER UPDATE OF session_pk, statement_pk ON message
-WHEN NOT EXISTS (SELECT 1 FROM meta WHERE key = 'index_start')
-BEGIN
-  UPDATE message_parse SET apart = (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk)
-  WHERE message_pk = NEW.pk
-    AND apart IS NOT (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk);
-END;
--- A binding follows the distinct pairs of an alias and its claimant.
-CREATE TRIGGER session_alias_apart_added AFTER INSERT ON session_alias
-WHEN NOT EXISTS (SELECT 1 FROM meta WHERE key = 'index_start')
-  AND (SELECT count(*) FROM session_alias WHERE alias = NEW.alias AND session_id = NEW.session_id) = 1
-BEGIN
-  UPDATE message_parse SET apart = (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk)
-  WHERE session_id = NEW.alias
-    AND apart IS NOT (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk);
-END;
-CREATE TRIGGER session_alias_apart_removed AFTER DELETE ON session_alias
-WHEN NOT EXISTS (SELECT 1 FROM meta WHERE key = 'index_start')
-  AND NOT EXISTS (SELECT 1 FROM session_alias WHERE alias = OLD.alias AND session_id = OLD.session_id)
-BEGIN
-  UPDATE message_parse SET apart = (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk)
-  WHERE session_id = OLD.alias
-    AND apart IS NOT (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk);
-END;
-
 -- Every session ID a session is shown as: its own unless it binds to
 -- another session, and each alias that binds to it (`session_binding`).
 CREATE VIEW session_name AS
@@ -621,7 +556,6 @@ CREATE TABLE transcript_line (
   source_key        BLOB,
   message_pk        INTEGER,
   event_pk          INTEGER,
-  time_bound        INTEGER,
   body              BLOB NOT NULL,
   class             INTEGER NOT NULL,
   call_id           TEXT,

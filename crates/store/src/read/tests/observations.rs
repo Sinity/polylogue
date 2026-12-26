@@ -187,15 +187,10 @@ fn an_observation_keeps_the_host_name_it_was_made_under() {
     let reader = pool.reader().unwrap();
     let host = |path: &str| {
         reader
-            .last_source_observation(crate::source_read::SourceSelector {
-                origin: "codex".into(),
-                machine: "machine-1".into(),
-                path_bytes: path.as_bytes().to_vec(),
-            })
+            .last_source_observation("codex", "machine-1", std::path::Path::new(path))
             .unwrap()
             .unwrap()
-            .1
-            .host
+            .2
     };
     assert_eq!(host("/home/op/a").as_deref(), Some("zeta"));
     assert_eq!(host("/home/op/b").as_deref(), Some("alpha"));

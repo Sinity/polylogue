@@ -163,26 +163,6 @@ fn source_range_binds_opened_file_and_rejects_swaps() {
     let facts = polylogue_store::FileFacts::of(&metadata);
     let source = Source::open(&path, facts, false, None).unwrap();
     assert_eq!(source.range(0, facts.size).unwrap(), b"original body");
-    {
-        use polylogue_store::source_read::{FileSnapshot, FileTime};
-        use std::os::unix::fs::MetadataExt;
-        assert_eq!(
-            source.observed,
-            FileSnapshot {
-                device: metadata.dev(),
-                inode: metadata.ino(),
-                size: 13,
-                modified: FileTime {
-                    seconds: metadata.mtime(),
-                    nanos: metadata.mtime_nsec() as u32,
-                },
-                changed: FileTime {
-                    seconds: metadata.ctime(),
-                    nanos: metadata.ctime_nsec() as u32,
-                },
-            }
-        );
-    }
     let replacement = dir.path().join("replacement");
     std::fs::write(&replacement, b"different body").unwrap();
     std::fs::rename(replacement, &path).unwrap();
@@ -508,15 +488,11 @@ fn parser_error_keeps_checkpoint_and_eof_across_reopen() {
             assert_eq!(current, commit);
         }
         commit = Some(current);
-        let wire = reader
-            .wire_shapes(polylogue_store::wire_shapes::Scope::current(Some(
-                "claude-code",
-            )))
-            .unwrap();
+        let report = reader.unexpected_fields(Some("claude-code")).unwrap();
         // The parser failure is the chain's parse state (docs/archive.md).
         assert_eq!(
-            wire.coverage[0].status(),
-            polylogue_store::wire_shapes::ParseStatus::Failed
+            report.coverage[0].status(),
+            polylogue_store::unexpected_fields::ParseStatus::Failed
         );
         drop(reader);
         assert_eq!(

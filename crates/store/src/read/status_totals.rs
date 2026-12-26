@@ -108,41 +108,6 @@ impl Reader<'_> {
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
-
-    /// The last 20 finished runs of each stage, newest first, for estimates.
-    pub fn stage_runs(&self) -> Result<Vec<crate::activity::StageRun>> {
-        let conn = self.conn()?;
-        let mut statement = conn.prepare_cached(
-            "SELECT name, unit, done, seconds, ended_at FROM (
-                 SELECT *, row_number() OVER (PARTITION BY name ORDER BY ended_at DESC) AS n
-                 FROM main.stage_run)
-             WHERE n <= 20 ORDER BY name, ended_at DESC",
-        )?;
-        let rows = statement.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, f64>(3)?,
-                row.get::<_, i64>(4)?,
-            ))
-        })?;
-        let mut runs = Vec::new();
-        for row in rows {
-            let (name, unit, done, seconds, ended_at) = row?;
-            let unit = crate::activity::Unit::from_name(&unit).ok_or_else(|| {
-                StoreError::stored_data(format!("stage_run holds an unknown unit {unit:?}"))
-            })?;
-            runs.push(crate::activity::StageRun {
-                name,
-                unit,
-                done: u64::try_from(done).unwrap_or(0),
-                seconds,
-                ended_at,
-            });
-        }
-        Ok(runs)
-    }
 }
 
 #[cfg(test)]

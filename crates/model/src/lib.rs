@@ -46,7 +46,9 @@ pub mod saved_result;
 pub use injection::{HookContextEmission, ParsedHookField};
 mod message;
 pub mod money;
+pub mod place;
 pub mod price;
+pub use place::{DirectoryStatement, DirectoryWas, RepositoryIdentity};
 pub mod query_objects;
 mod quota;
 mod reference;
@@ -61,6 +63,7 @@ mod route;
 pub use route::{FieldGroup, FinishState, Route};
 mod alternate;
 mod session;
+pub mod session_order;
 pub mod settings;
 pub mod statement;
 mod usage;
@@ -71,9 +74,9 @@ pub use alternate::{
 };
 
 pub use batch::{
-    Alias, BackgroundUpdate, CountMismatch, DocumentRow, EventRow, ExtractedBlob, IdKind,
-    MessageAttributes, MessageRow, OrderKey, Output, RecordCounts, RecordOutcome, RepoLookup,
-    StoredField, WireShape,
+    Alias, BackgroundUpdate, CountMismatch, DocumentRow, EventRow, ExtractedBlob, HeldFields,
+    IdKind, JsonType, MessageAttributes, MessageRow, OrderKey, Output, RecordCounts, RecordOutcome,
+    StoredField, UnexpectedField,
 };
 pub use block::{
     Attachment, AttachmentDirection, AttachmentFailure, Block, BlockKind, CallOutcome, ErrorReason,

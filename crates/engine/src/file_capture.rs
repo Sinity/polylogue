@@ -7,9 +7,8 @@ use polylogue_sources::origin::ProviderId;
 use polylogue_sources::{Arrival, OriginSpec, Parse, Support};
 use polylogue_store::blobs::StoredChain;
 use polylogue_store::read::RevisionPoint;
-use polylogue_store::source_read::{RawRange, RawStreamRole};
-use polylogue_store::staging::{PreparedBatch, PreparedBody};
-use polylogue_store::{Change, FileFacts, InputKey, Observation, ReadPool, StoreError};
+use polylogue_store::staging::{Op, PreparedBody, Store};
+use polylogue_store::{FileFacts, InFlight, InputKey, Observation, ReadPool, StoreError};
 use std::io::{BufRead, Read as _};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -57,8 +56,6 @@ pub(crate) struct FileCapture {
     pub held: u64,
     pub chunk: u64,
     pub framing: Framing,
-    /// Source facts sampled before reading.
-    pub context: crate::source_read::SourceReadContext,
     /// For an origin whose records name local files: they are collected
     /// from each range before its commit.
     pub references: Option<crate::local_files::ReferenceCapture>,
@@ -138,7 +135,8 @@ enum Held {
 
 /// Where the file's next bytes go.
 struct Next {
-    change: Change,
+    /// They extend the newest revision; else they replace it.
+    appended: bool,
     from: u64,
 }
 
@@ -173,19 +171,15 @@ impl CaptureWrite {
             .reply
             .recv()
             .map_err(|std::sync::mpsc::RecvError| StoreError::WriterGone)?
-            .outcome
-            .into_iter()
-            .next()
-            .ok_or_else(|| EngineError::internal("capture answered without its stored input"))??;
+            .one()?
+            .outcome;
         times.write_ack_seconds += self.queued.elapsed().as_secs_f64();
         *stored += committed.bytes_written;
         if let Some(newest) = self.newest {
             return Ok(newest);
         }
         Ok(RevisionPoint {
-            number: committed
-                .revision
-                .ok_or_else(|| EngineError::internal("file commit did not name a revision"))?,
+            number: committed.revision,
             chain: committed.chain,
             length: committed.length,
         })
@@ -327,15 +321,11 @@ impl FileWork {
             }
         }
         let container = self.container(source)?;
-        let (newest, chain) = context
+        let chain;
+        (self.head, chain) = context
             .archive
             .open_latest_chain(&self.file.input.id)?
             .unzip();
-        self.head = newest.map(|newest| RevisionPoint {
-            number: newest.revision,
-            chain: newest.chain,
-            length: newest.stored,
-        });
         let mut stream = source.stream()?;
         let held = match (self.head, &chain) {
             (Some(head), Some(chain)) => {
@@ -361,82 +351,40 @@ impl FileWork {
             )
             .into());
         }
-        let provider = matches!(self.file.named, Named::Provider(_));
-        let head = self.head;
-        let (change, length) = match held {
-            Held::Newest if provider => (Change::Unchanged, head.expect("compared").length),
+        let op = match held {
             Held::Newest => {
-                let head = head.expect("compared");
-                let change = Change::Observed {
-                    revision: head.number,
-                    chain: head.chain,
-                };
-                (change, head.length)
+                let over = self.head.expect("compared");
+                Op::Seen { over, point: over }
             }
             Held::Earlier(point) => {
-                let change = Change::Observed {
-                    revision: point.number,
-                    chain: point.chain,
-                };
-                (change, point.length)
+                let over = self.head.expect("compared");
+                Op::Seen { over, point }
             }
             Held::Within(length) => {
-                let chain = head.expect("compared").chain;
-                (Change::Shorter { chain }, length)
+                let over = self.head.expect("compared");
+                Op::Prefix { over, length }
             }
             Held::Beginning { after_newline } => {
                 self.file.at_once = true;
-                let from = head.expect("compared").length;
                 let next = Next {
-                    change: Change::Appended { from },
-                    from,
+                    appended: true,
+                    from: self.head.expect("compared").length,
                 };
-                return self.place(
-                    context,
-                    source,
-                    next,
-                    stream,
-                    after_newline.zip(chain),
-                    container,
-                );
+                let compared = after_newline.zip(chain);
+                return self.place(context, source, next, stream, compared, container);
             }
             Held::Nothing => {
-                let first = match self.file.named {
-                    Named::Location { seen, .. } => !seen,
-                    Named::Provider(_) => head.is_none(),
-                };
                 let next = Next {
-                    change: if first {
-                        Change::First
-                    } else {
-                        Change::Rewritten
-                    },
+                    appended: false,
                     from: 0,
                 };
                 return self.place(context, source, next, source.stream()?, None, container);
             }
         };
-        // The archive holds every byte. A copy of a provider's record still
-        // keeps what this read decoded it to.
-        let body = if provider && !matches!(change, Change::Shorter { .. }) {
-            let body = context.archive.prepare_bytes(source.stream()?)?;
-            source.check()?;
-            self.read += body.len();
-            Some(body)
-        } else {
-            None
-        };
-        let mut batch = crate::capture::batch(self.file.input.clone(), change, length);
-        batch.observation = Some(self.observation(container));
-        batch.capture_read = body.as_ref().map(|body| {
-            let range = RawRange {
-                start: 0,
-                end: length,
-            };
-            self.capture_read(source, &batch, range, range, body.hash())
-        });
-        let item = PreparedBatch::new(batch, body.into_iter().collect());
-        self.enqueue(context, item, head).map(Some)
+        // The archive holds every byte.
+        let seen = Some(self.observation(container));
+        self.enqueue(context, op, seen, InFlight::default(), self.head)
+            .map(Some)
     }
 
     /// Takes where the file's new bytes go. A stream is stored here, whole;
@@ -485,21 +433,24 @@ impl FileWork {
                 &mut self.collected,
             )?;
         }
-        let mut batch = crate::capture::batch(self.file.input.clone(), next.change, length);
-        batch.observation = Some(self.observation(container));
-        let range = RawRange {
-            start: next.from,
-            end: length,
-        };
-        // A provider's record was read whole, whatever of it was new.
-        let start = match self.file.named {
-            Named::Provider(_) => 0,
-            Named::Location { .. } => next.from,
-        };
-        let window = RawRange { start, end: length };
-        batch.capture_read = Some(self.capture_read(source, &batch, range, window, body.hash()));
-        self.enqueue(context, PreparedBody::from(body).place(batch), None)
+        let op = self.op(next.appended, body.into());
+        let seen = Some(self.observation(container));
+        self.enqueue(context, op, seen, InFlight::default(), None)
             .map(Some)
+    }
+
+    /// The bytes after the newest revision, or in place of it.
+    fn op(&self, appended: bool, body: PreparedBody) -> Op {
+        match self.head {
+            Some(to) if appended => Op::Append { to, body },
+            over => {
+                let first = match self.file.named {
+                    Named::Location { seen, .. } => !seen,
+                    Named::Provider(_) => over.is_none(),
+                };
+                Op::Replace { over, first, body }
+            }
+        }
     }
 
     /// Reads and commits the next range of a file whose place is known.
@@ -511,7 +462,7 @@ impl FileWork {
     ) -> Result<Option<CaptureWrite>, EngineError> {
         use polylogue_store::timing::{TimedStage, time};
         let next = self.next.as_ref().expect("a compared file");
-        let (change, from, total) = (next.change.clone(), next.from, source.length);
+        let (appended, from, total) = (next.appended, next.from, source.length);
         let end = match self.file.framing {
             Framing::Ranges => total.min(from.saturating_add(self.file.chunk)),
             Framing::Document | Framing::Stream => total,
@@ -539,21 +490,15 @@ impl FileWork {
                 Ok(PreparedBody::from(body))
             }
         })?;
-        let mut batch = crate::capture::batch(self.file.input.clone(), change, end);
-        batch.continues = self.start.is_some();
-        if self.start.is_none() {
-            batch.observation = Some(self.observation(None));
-        }
-        let window = RawRange {
-            start: self.start.unwrap_or(from),
-            end: total,
+        // A later range grows the revision the first one stored.
+        let seen = self.start.is_none().then(|| self.observation(None));
+        let release = if end == total {
+            pool::hold(hand, end - from)
+        } else {
+            InFlight::default()
         };
-        let range = RawRange { start: from, end };
-        batch.capture_read = Some(self.capture_read(source, &batch, range, window, body.hash()));
-        if end == total {
-            batch.release = pool::hold(hand, end - from);
-        }
-        let write = self.enqueue(context, body.place(batch), None)?;
+        let op = self.op(appended, body);
+        let write = self.enqueue(context, op, seen, release, None)?;
         if end == total {
             return Ok(Some(write));
         }
@@ -561,7 +506,10 @@ impl FileWork {
         self.start.get_or_insert(from);
         self.reached = Some(reached);
         self.head = Some(reached);
-        self.next.as_mut().expect("a compared file").from = reached.length;
+        self.next = Some(Next {
+            appended: true,
+            from: reached.length,
+        });
         Ok(None)
     }
 
@@ -697,47 +645,28 @@ impl FileWork {
         }
     }
 
-    fn capture_read(
-        &self,
-        source: &Source,
-        batch: &polylogue_store::Batch,
-        range: RawRange,
-        window: RawRange,
-        hash: polylogue_model::BlobHash,
-    ) -> polylogue_store::source_read::SourceRead {
-        let role = if self.file.compressed {
-            RawStreamRole::DecodedMember {
-                codec: "zstd".into(),
-                member_index: 0,
-                path_bytes: self.member_path(),
-            }
-        } else {
-            RawStreamRole::ProviderBytes
-        };
-        let observed = source.observed.clone();
-        self.file
-            .context
-            .finish_file(range, hash, batch.input.clone(), observed, role, window)
-    }
-
     /// Hands a commit to the archive's writer, which refuses it when the
     /// input's newest revision is no longer the one compared.
     fn enqueue(
         &self,
         context: &pool::Context,
-        item: PreparedBatch,
+        op: Op,
+        seen: Option<Observation>,
+        release: InFlight,
         newest: Option<RevisionPoint>,
     ) -> Result<CaptureWrite, EngineError> {
-        let item = match self.head {
-            Some(head) => item.with_expected_head(head.number, head.chain, head.length),
-            None => item.expect_missing(),
+        let step = Store {
+            input: self.file.input.clone(),
+            op,
+            seen,
+            release,
         };
         let queued = Instant::now();
         let path = self.file.path.to_string_lossy();
         polylogue_store::fault::check("capture.writer_taken", &path)?;
         let reply = context
             .originals
-            .enqueue_originals(vec![vec![item]], self.file.at_once)?;
+            .enqueue_originals(vec![vec![step]], self.file.at_once)?;
         Ok(CaptureWrite {
             queued,
             reply,

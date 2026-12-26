@@ -119,7 +119,7 @@ enum Woke {
 
 impl Engine {
     /// Whether neither half has anything found, pending or in flight, the
-    /// serving index's walk has reached the oldest input, and no table
+    /// serving index has parsed every input that lagged, and no table
     /// group waits to be recomputed.
     pub(crate) fn quiet(&self) -> bool {
         (!self.config.captures || self.capture.quiet())
@@ -132,13 +132,14 @@ impl Engine {
     /// retries, the chains catch-up retries in the serving index and in
     /// one being built, and the loop's own last step.
     fn failing(&self) -> Vec<Failure> {
+        let waiting = self.capture.references.lock().expect("waiting references");
         self.capture
             .retries
             .failures()
             .chain(self.catch_up.retries.failures())
             .chain(&self.loop_failure)
             .cloned()
-            .chain(self.capture.references.failures())
+            .chain(waiting.failures().cloned())
             .chain(
                 self.new_index
                     .iter()
@@ -195,7 +196,7 @@ impl Engine {
         if waiting && self.new_index.is_none() {
             self.apply_markers(report)?;
         }
-        if waiting && self.recomputing {
+        if self.recomputing && !stopping && (waiting || self.catch_up.waits_for_tables()) {
             self.recompute()?;
             // The next step follows at once.
             again |= self.recomputing;
@@ -204,7 +205,8 @@ impl Engine {
     }
 
     /// One step of the index's queued table-group recomputes, which run
-    /// when no input waits. Each step is newest first and commits on its
+    /// when no input waits, or when the list of lagging inputs waits for
+    /// them. Each step is newest first and commits on its
     /// own, so a stop loses at most one step.
     fn recompute(&mut self) -> Result<(), EngineError> {
         self.phases.enter("recomputing index tables");
@@ -217,6 +219,7 @@ impl Engine {
             use polylogue_model::missing::stages;
             let name = match step.group.as_str() {
                 "live" => stages::LIVE_STATES.to_owned(),
+                "places" => stages::PLACES.to_owned(),
                 "capture_facts" => stages::CAPTURE_FACTS.to_owned(),
                 group => format!("recomputing the {group} tables"),
             };
@@ -336,6 +339,7 @@ impl Engine {
     }
 
     /// Commits what the serving index's writer holds and counts it.
+    #[cfg(any(test, feature = "fixture"))]
     pub(crate) fn flush(&mut self, report: &mut Report) -> Result<(), EngineError> {
         self.catch_up.commit(report)?;
         if self.new_index.is_none() && self.catch_up.quiet() && self.catch_up.walked() {
@@ -581,7 +585,7 @@ impl Engine {
                     false
                 }
             };
-            let failed = self.loop_failure.is_some();
+            let mut failed = self.loop_failure.is_some();
             let quiet = !failed && self.quiet();
             if !failed && !quiet {
                 working = true;
@@ -610,13 +614,23 @@ impl Engine {
             }
             was_building = building;
             // Session summaries and search follow the rows on their own
-            // threads: the loop stays busy for `status` until they are done.
-            let summaries_pending =
-                |engine: &Self| engine.writer.summaries_pending().unwrap_or(0) > 0;
-            let mut summarizing = quiet && summaries_pending(self);
+            // threads: the loop stays busy for `status` until they are done,
+            // and while it cannot tell whether they are.
+            let summaries_pending = |engine: &Self| {
+                polylogue_store::fault::check("loop.summaries_pending", "")
+                    .and_then(|()| engine.writer.summaries_pending())
+                    .map(|sessions| sessions > 0)
+                    .map_err(|error| Failure::new("counting the sessions to summarize", &error))
+            };
+            let mut pending = if quiet {
+                summaries_pending(self)
+            } else {
+                Ok(false)
+            };
             if quiet {
                 // A run until idle finishes them itself, below.
-                if summarizing && summaries.is_none() && lifetime == Lifetime::UntilStopped {
+                if pending != Ok(false) && summaries.is_none() && lifetime == Lifetime::UntilStopped
+                {
                     let wake = tx.clone();
                     summaries = Some(self.writer.completion_commits_with_wake(
                         polylogue_store::completion::CommittedParts::CONTENT,
@@ -627,12 +641,22 @@ impl Engine {
                     ));
                     // The last summary may have committed before the
                     // subscription began.
-                    summarizing = summaries_pending(self);
+                    pending = summaries_pending(self);
                 }
-                if !summarizing {
+                if pending == Ok(false) {
                     summaries = None;
                 }
-                status.update(|status| status.busy = summarizing);
+                status.update(|status| status.busy = pending != Ok(false));
+                if let Err(failure) = pending
+                    && !self.archive.stop().is_cancelled()
+                {
+                    // Counted again soon; the report after that is without it.
+                    failed = true;
+                    working = true;
+                    let mut errors = self.failing();
+                    errors.push(failure);
+                    status.update(|status| status.last_report.errors = errors);
+                }
                 if lifetime == Lifetime::UntilIdle
                     && inbox.is_empty()
                     && !self.capture.waits()

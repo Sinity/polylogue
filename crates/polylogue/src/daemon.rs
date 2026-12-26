@@ -12,7 +12,6 @@ mod failure;
 pub(crate) mod handler;
 pub(crate) mod hangup;
 pub(crate) mod here;
-pub(crate) mod idle_wait;
 pub(crate) mod lifecycle;
 pub(crate) mod measure;
 pub(crate) mod output;

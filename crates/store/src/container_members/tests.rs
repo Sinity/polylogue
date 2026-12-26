@@ -1,7 +1,7 @@
 use super::*;
-use crate::staging::PreparedBatch;
+use crate::fixture::changes::PreparedBatch;
 use crate::writer::{InFlight, InputKey};
-use crate::{Archive, Change, ContainerDirectory, ImportMember, Observation, Writer};
+use crate::{Archive, Batch, Change, ContainerDirectory, ImportMember, Observation, Writer};
 use polylogue_model::BlobHash;
 use std::sync::Arc;
 
@@ -71,12 +71,8 @@ fn stage_as(
                 authorship: None,
             }),
         }),
-        continues: false,
-        new_blob: None,
-        blobs: vec![],
         length: prepared.len(),
         parse: vec![],
-        capture_read: None,
         release: InFlight::default(),
     };
     PreparedBatch::new(batch, vec![prepared])
@@ -240,7 +236,6 @@ fn historical_observation_requires_the_stored_revision_point_and_has_no_new_byte
         revision: 1,
         chain: 1,
     };
-    observed.new_blob = None;
     let observed = PreparedBatch::new(observed, Vec::new());
     let result = writer.store_group(vec![observed]).unwrap();
     assert!(result[0].as_ref().unwrap().stored.already_stored);
@@ -249,7 +244,6 @@ fn historical_observation_requires_the_stored_revision_point_and_has_no_new_byte
         revision: 1,
         chain: 2,
     };
-    wrong.new_blob = None;
     let wrong = PreparedBatch::new(wrong, Vec::new());
     let result = writer.store_group(vec![wrong]).unwrap();
     assert!(matches!(
@@ -288,7 +282,7 @@ fn a_standalone_file_has_no_member_and_only_one_receipt() {
     for _ in 0..2 {
         let mut item = stage(&archive, MEMBER, "unused", "standalone", None);
         item.batch_mut().observation.as_mut().unwrap().import = None;
-        let answers = writer.archive().commit_group(vec![item]).unwrap();
+        let answers = writer.archive().commit_batches(vec![item]).unwrap();
         answers.outcome.into_iter().next().unwrap().unwrap();
     }
     let db = crate::archive::open_read(&archive.paths.inputs_db()).unwrap();
@@ -328,7 +322,7 @@ fn parallel_imports_write_one_receipt_per_equal_occurrence() {
     std::thread::scope(|scope| {
         let submit = |sender: crate::WriterSender, prepared| {
             barrier.wait();
-            let results = sender.archive().commit_group(prepared).unwrap();
+            let results = sender.archive().commit_batches(prepared).unwrap();
             assert_eq!(results.outcome.len(), 2);
             assert!(results.outcome.iter().all(Result::is_ok), "{results:?}");
         };

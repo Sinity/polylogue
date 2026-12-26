@@ -84,18 +84,18 @@ fn every_table_is_strict_and_no_check_lists_enum_values() {
 fn an_archive_file_is_created_reopened_and_refused_when_newer() {
     let dir = tempfile::tempdir().unwrap();
     let conn = attached(dir.path(), ArchiveSchema::Queries);
-    assert_eq!(archive_file::open(&conn, &QUERIES, None, &id()).unwrap(), 1);
+    assert_eq!(archive_file::open(&conn, &QUERIES, None, &id()).unwrap(), 2);
     assert_eq!(
-        archive_file::open(&conn, &QUERIES, Some(1), &id()).unwrap(),
-        1
+        archive_file::open(&conn, &QUERIES, Some(2), &id()).unwrap(),
+        2
     );
-    conn.pragma_update(Some("queries"), "user_version", 2)
+    conn.pragma_update(Some("queries"), "user_version", 3)
         .unwrap();
     assert!(matches!(
         archive_file::open(&conn, &QUERIES, None, &id()),
         Err(StoreError::NewerSchema {
-            found: 2,
-            current: 1,
+            found: 3,
+            current: 2,
             ..
         })
     ));
@@ -103,6 +103,10 @@ fn an_archive_file_is_created_reopened_and_refused_when_newer() {
 
 #[test]
 fn an_archive_file_gains_an_addition_and_keeps_its_rows() {
+    const BEFORE: ArchiveFile = ArchiveFile {
+        additions: &[],
+        ..WITH
+    };
     const WITH: ArchiveFile = ArchiveFile {
         schema: ArchiveSchema::Queries,
         base: include_str!("queries.sql"),
@@ -111,7 +115,7 @@ fn an_archive_file_gains_an_addition_and_keeps_its_rows() {
     };
     let dir = tempfile::tempdir().unwrap();
     let conn = attached(dir.path(), ArchiveSchema::Queries);
-    archive_file::open(&conn, &QUERIES, None, &id()).unwrap();
+    archive_file::open(&conn, &BEFORE, None, &id()).unwrap();
     conn.execute(
         "INSERT INTO queries.query(hash, normal_form, definition, commit_number) VALUES (?1, '{}', x'00', 1)",
         ["a".repeat(64)],
@@ -182,8 +186,7 @@ fn a_changed_rule_recreates_that_group_and_its_dependents_only() {
 }
 
 /// A changed `parse` group starts an empty index: every group but `base`
-/// and `capture_facts` depends on it, and dropping its tables would free
-/// most of the index's pages one by one. The open path leaves the file as
+/// depends on it, and dropping its tables would free most of the index's pages one by one. The open path leaves the file as
 /// it was, every row and identity in place.
 #[test]
 fn a_changed_parse_group_starts_the_index_empty_and_leaves_the_file_alone() {

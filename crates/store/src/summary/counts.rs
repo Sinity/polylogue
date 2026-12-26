@@ -7,7 +7,7 @@
 //! arriving late changes the count without the earlier rows being read
 //! again.
 use super::Output;
-use super::ordered::{Context, OrderedSummary, ResumeCheck, SessionRow};
+use super::ordered::{Context, MessageRow, OrderedSummary, ResumeCheck, SessionRow};
 use crate::Result;
 use crate::session_sql::{COUNT_COLUMNS, CountPopulation, failed_calls};
 use rusqlite::{Connection, params};
@@ -41,6 +41,26 @@ pub(crate) struct State {
     value: Value,
 }
 
+impl Value {
+    /// Adds a message's own counts; which of its calls count depends on
+    /// later rows.
+    pub(super) fn add(&mut self, m: &MessageRow) {
+        if !m.own {
+            return;
+        }
+        let human = m.written_by == "human";
+        self.messages += 1;
+        self.human_prompts += i64::from(human && m.prompt_kind.as_deref() == Some("prose"));
+        self.human_commands += i64::from(human && m.prompt_kind.as_deref() == Some("command"));
+        let human_words = if human { m.words } else { 0 };
+        let model_words = if m.written_by == "model" { m.words } else { 0 };
+        self.human_words += human_words;
+        self.model_words += model_words;
+        self.words += human_words + model_words;
+        self.thinking_messages += i64::from(m.blocks.iter().any(|b| b.kind == "thinking"));
+    }
+}
+
 impl OrderedSummary for Counts {
     type State = State;
     const NAME: &'static str = "counts";
@@ -56,23 +76,7 @@ impl OrderedSummary for Counts {
             SessionRow::Event(e) => {
                 state.value.compactions += i64::from(e.kind == "compaction");
             }
-            SessionRow::Message(m) => {
-                if m.own {
-                    let v = &mut state.value;
-                    let human = m.written_by == "human";
-                    v.messages += 1;
-                    v.human_prompts +=
-                        i64::from(human && m.prompt_kind.as_deref() == Some("prose"));
-                    v.human_commands +=
-                        i64::from(human && m.prompt_kind.as_deref() == Some("command"));
-                    let human_words = if human { m.words } else { 0 };
-                    let model_words = if m.written_by == "model" { m.words } else { 0 };
-                    v.human_words += human_words;
-                    v.model_words += model_words;
-                    v.words += human_words + model_words;
-                    v.thinking_messages += i64::from(m.blocks.iter().any(|b| b.kind == "thinking"));
-                }
-            }
+            SessionRow::Message(m) => state.value.add(m),
         }
         Ok(ResumeCheck::Continue)
     }

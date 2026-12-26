@@ -11,7 +11,7 @@
 use crate::daemon::handler::{Call, Operation, Policy};
 use crate::daemon::service::{Daemon, Failure};
 use crate::protocol::acts::{
-    Claim, ClaimedDeliveries, Permission, PermissionDecision, Start, StartReply,
+    ActReply, Claim, ClaimedDeliveries, Permission, PermissionDecision, Start,
 };
 use command_surface::{Answer, TextStyle};
 use hosted::record_sent;
@@ -41,16 +41,17 @@ mod tests;
 pub(crate) mod web_chat;
 
 pub(crate) use continuation::{Continuation, briefing, resume_in};
-pub(crate) use control::{answer, interrupt};
-pub(crate) use hosted::check_hosted_send;
+pub(crate) use control::{answer, check_allow, interrupt};
 pub(super) use hosted::recover_host_submissions;
 pub(crate) use mailbox::finish_ended;
 pub(crate) use observer::Observation;
 pub(crate) use recipients::{RoleInstance, instance_starting, role, role_cwd, role_instance};
 #[cfg(test)]
 pub(super) use record::author;
-pub(crate) use running::{may_wake, refuse_running_resume, session_state};
-pub(crate) use send::send;
+pub(crate) use running::{Found, may_wake, refuse_running_resume, session_state};
+pub(crate) use send::{Message, send_channel, send_message};
+#[cfg(test)]
+pub(crate) use tests::send;
 
 /// `internal mail-claim`: a hook takes the messages and notices pending for
 /// its session.
@@ -109,18 +110,18 @@ pub(crate) struct StartSession;
 
 impl Operation for StartSession {
     type Arguments = Start;
-    type Reply = StartReply;
-    const PRINT: fn(&Self::Reply, TextStyle) -> String = crate::print::start;
+    type Reply = ActReply;
+    const PRINT: fn(&Self::Reply, TextStyle) -> String = crate::print::act;
     fn policy(_: &Start, _: polylogue_model::authorship::Channel) -> Result<Policy, Failure> {
         Ok(Policy::WRITE)
     }
-    fn run(a: Start, call: &Call<'_>) -> Result<Answer<StartReply>, Failure> {
+    fn run(a: Start, call: &Call<'_>) -> Result<Answer<ActReply>, Failure> {
         if let Some(provider) = a
             .harness
             .as_deref()
             .and_then(polylogue_sources::origin::web_chat_name)
         {
-            return Ok(web_chat::start(call, provider, a)?.map(StartReply::WebChat));
+            return Ok(web_chat::start(call, provider, a)?.map(ActReply::WebChat));
         }
         // These options reach web chats; for a harness session they are
         // designed and not built.
@@ -151,7 +152,7 @@ impl Operation for StartSession {
             &cwd,
             &a.text,
         )?
-        .map(StartReply::Hosted))
+        .map(|report| ActReply::Session(Box::new(report))))
     }
 }
 

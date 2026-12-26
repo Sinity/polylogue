@@ -1,14 +1,12 @@
 //! Revision chains whose index lags their stored bytes: what catch-up
 //! parses again from the archive, for watched and imported inputs alike,
-//! page by page in `catch_up_order` (newest activity first). One query
-//! joins the archive's chains with their `parse_state` rows, and the
-//! model's [`parse_need`] judges each; nothing here decides by itself whether a
-//! chain is caught up.
+//! newest activity first (`catch_up_order`). A start lists the inputs with
+//! such a chain from `stored_chain`. For the inputs it is given, one query
+//! joins the archive's chains with their `parse_state` rows, and the model's
+//! [`parse_need`] judges each; nothing here decides by itself whether a chain
+//! is caught up.
 use super::*;
-use polylogue_model::chain::{
-    ChainFacts, ChainState, ChainStatusName, ParseNeed, parse_need, status,
-};
-use polylogue_model::missing::MissingKind;
+use polylogue_model::chain::{ChainFacts, ChainState, ParseNeed, parse_need};
 use std::os::unix::ffi::OsStringExt as _;
 use std::path::PathBuf;
 
@@ -52,131 +50,6 @@ pub struct PendingChain {
     pub sidecar: Option<crate::assets::Sidecar>,
 }
 
-/// Where a page of [`Reader::pending_chains`] ended: the last input it read.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OrderKey {
-    pub observed_at: Option<i64>,
-    pub input: String,
-}
-
-/// One page of pending chains, and where the next page starts; `next` is
-/// `None` once the catch-up order is exhausted.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Page {
-    pub chains: Vec<PendingChain>,
-    pub next: Option<OrderKey>,
-}
-
-/// Every chain of the archive by origin and by how it is shown, and the
-/// chains pending with their stored bytes.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ChainCounts {
-    pub chains: BTreeMap<(String, ChainStatusName), u64>,
-    /// Why the chains shown as `parsing` are pending, counted by origin: never
-    /// parsed, parsed under another parser version, or stored further.
-    pub pending: BTreeMap<String, BTreeMap<MissingKind, u64>>,
-    /// The stored bytes of those chains, by origin and how they are shown;
-    /// for a chain that grew, only the part not read yet.
-    pub bytes: BTreeMap<(String, ChainStatusName), u64>,
-    /// The bytes of the pending chains by origin and why they are pending.
-    pub pending_bytes: BTreeMap<String, BTreeMap<MissingKind, u64>>,
-}
-
-impl ChainCounts {
-    /// Chains by how they are shown, over every origin.
-    pub fn by_status(&self) -> BTreeMap<String, u64> {
-        let mut counts = BTreeMap::new();
-        for ((_, name), n) in &self.chains {
-            *counts.entry(name.as_str().to_owned()).or_default() += n;
-        }
-        counts
-    }
-}
-
-/// A chain's contribution to the archive's parsed and pending counts.
-#[derive(Clone, Copy)]
-pub(super) struct ChainCount {
-    name: ChainStatusName,
-    pending: Option<MissingKind>,
-    /// Its stored bytes; for a chain that grew, the part not read yet.
-    bytes: u64,
-}
-
-impl ChainCount {
-    pub(super) fn add(self, counts: &mut ChainCounts, origin: &str) {
-        *counts
-            .chains
-            .entry((origin.to_owned(), self.name))
-            .or_default() += 1;
-        // Only bytes above zero have entries, so a walk and an update agree.
-        if self.bytes > 0 {
-            *counts
-                .bytes
-                .entry((origin.to_owned(), self.name))
-                .or_default() += self.bytes;
-        }
-        if let Some(why) = self.pending {
-            *counts
-                .pending
-                .entry(origin.to_owned())
-                .or_default()
-                .entry(why)
-                .or_default() += 1;
-            if self.bytes > 0 {
-                *counts
-                    .pending_bytes
-                    .entry(origin.to_owned())
-                    .or_default()
-                    .entry(why)
-                    .or_default() += self.bytes;
-            }
-        }
-    }
-
-    pub(super) fn remove(self, counts: &mut ChainCounts, origin: &str) {
-        fn remove<K: Ord>(counts: &mut BTreeMap<K, u64>, key: &K) {
-            let count = counts
-                .get_mut(key)
-                .expect("each input contributed to the chain counts");
-            *count -= 1;
-            if *count == 0 {
-                counts.remove(key);
-            }
-        }
-        remove(&mut counts.chains, &(origin.to_owned(), self.name));
-        // Bytes are a sum, so a removal subtracts and drops zero entries.
-        fn subtract<K: Ord>(sums: &mut BTreeMap<K, u64>, key: &K, bytes: u64) {
-            if let Some(sum) = sums.get_mut(key) {
-                *sum = sum.saturating_sub(bytes);
-                if *sum == 0 {
-                    sums.remove(key);
-                }
-            }
-        }
-        subtract(
-            &mut counts.bytes,
-            &(origin.to_owned(), self.name),
-            self.bytes,
-        );
-        if let Some(why) = self.pending {
-            if let Some(sums) = counts.pending_bytes.get_mut(origin) {
-                subtract(sums, &why, self.bytes);
-                if sums.is_empty() {
-                    counts.pending_bytes.remove(origin);
-                }
-            }
-            let reasons = counts
-                .pending
-                .get_mut(origin)
-                .expect("pending chains have a reason");
-            remove(reasons, &why);
-            if reasons.is_empty() {
-                counts.pending.remove(origin);
-            }
-        }
-    }
-}
-
 /// The facts of a chain of `stored` bytes whose origin's parser version is
 /// `parser` (`None`: it has no parser).
 fn chain_facts(stored: u64, parser: Option<&str>, imported: bool) -> ChainFacts {
@@ -189,7 +62,7 @@ fn chain_facts(stored: u64, parser: Option<&str>, imported: bool) -> ChainFacts 
 }
 
 /// Pure side-file origins still keep non-document inputs without a parser.
-fn reads_path(origin: &str, path: Option<&std::path::Path>) -> bool {
+pub(crate) fn reads_path(origin: &str, path: Option<&std::path::Path>) -> bool {
     polylogue_sources::origin::by_name(origin)
         .is_none_or(|spec| !spec.documents_only() || path.is_some_and(|path| spec.reads(path)))
 }
@@ -201,85 +74,21 @@ fn parser<'a>(versions: &'a [(String, String)], origin: &str) -> Option<&'a str>
         .map(|(_, version)| version.as_str())
 }
 
-/// Read the rest of the cursor's activity time, then seek to each earlier
-/// time. At one time the activity index can walk input IDs backwards,
-/// including within the final group of inputs with no recorded time.
-fn ordered_inputs(
-    conn: &Connection,
-    after: Option<&OrderKey>,
-    inputs: usize,
-) -> Result<Vec<(String, Option<i64>)>> {
-    let mut page = Vec::new();
-    if inputs == 0 {
-        return Ok(page);
-    }
-    let mut observed_at = match after {
-        Some(key) => key.observed_at,
-        None => conn.value(
-            "SELECT observed_at FROM catch_up_order WHERE observed_at IS NOT NULL
-             ORDER BY observed_at DESC LIMIT 1",
-            [],
-        )?,
-    };
-    let mut after_input = after.map(|key| key.input.as_str());
-    while page.len() < inputs {
-        let remaining = (inputs - page.len()) as u64;
-        let ids: Vec<String> = if let Some(input) = after_input.take() {
-            conn.values(
-                "SELECT input FROM catch_up_order WHERE observed_at IS ?1 AND input < ?2
-                 ORDER BY input DESC LIMIT ?3",
-                params![observed_at, input, remaining],
-            )?
-        } else {
-            conn.values(
-                "SELECT input FROM catch_up_order WHERE observed_at IS ?1
-                 ORDER BY input DESC LIMIT ?2",
-                params![observed_at, remaining],
-            )?
-        };
-        page.extend(ids.into_iter().map(|input| (input, observed_at)));
-        if page.len() == inputs || observed_at.is_none() {
-            break;
-        }
-        observed_at = conn.value(
-            "SELECT observed_at FROM catch_up_order WHERE observed_at < ?1
-             ORDER BY observed_at DESC LIMIT 1",
-            [observed_at],
-        )?;
-    }
-    Ok(page)
-}
-
 impl Reader<'_> {
-    /// The next `inputs` inputs in catch-up order after `after` (newest
-    /// activity first, then input, both descending), with every chain of
-    /// theirs that is pending under the parser `versions`: an input's
-    /// current chain first, then its older chains. `through` accepts chains
-    /// in existence at that inputs commit. The work for those chains uses
-    /// their latest facts and parse state in this read. An input with nothing
-    /// pending still moves the page on.
-    pub fn pending_chains(
-        &self,
-        versions: &[(String, String)],
-        after: Option<&OrderKey>,
-        through: u64,
-        inputs: usize,
-    ) -> Result<Page> {
+    /// The inputs with something to parse under the parser `versions` (a
+    /// chain, or a role a later import declared for its bytes), newest
+    /// activity first, then input, both descending. `None` while the index
+    /// is still taking in which chains the archive holds.
+    pub fn pending_at_start(&self, versions: &[(String, String)]) -> Result<Option<Vec<String>>> {
         let token = self.scope_token();
-        let page = ordered_inputs(self.conn()?, after, inputs)?;
-        let next = (page.len() == inputs)
-            .then(|| page.last().cloned())
-            .flatten()
-            .map(|(input, observed_at)| OrderKey { observed_at, input });
-        let selected: Vec<&str> = page.iter().map(|(input, _)| input.as_str()).collect();
-        let chains = self.pending_chains_for(&selected, versions, through)?;
+        let inputs = crate::stored_chains::pending_inputs(self.conn()?, versions)?;
         token.check()?;
-        Ok(Page { chains, next })
+        Ok(inputs)
     }
 
     /// Inputs whose revisions, extents or observations committed in `(after, through]`,
-    /// ordered newest first by `catch_up_order`. Catch-up and the chain counts
-    /// use this range to refresh only inputs whose stored facts changed.
+    /// ordered newest first by `catch_up_order`. Catch-up reads
+    /// only these after it has read the archive once.
     pub fn captured_inputs_between(&self, after: u64, through: u64) -> Result<Vec<String>> {
         if after >= through {
             return Ok(Vec::new());
@@ -305,7 +114,7 @@ impl Reader<'_> {
     }
 
     /// Up to `limit` failed parses and current import refusals, each with
-    /// its recorded reason, in no particular order. A failed chain
+    /// its recorded reason, the last observed first. A failed chain
     /// whose bytes or parser changed since is pending, and is listed until
     /// its new parse replaces the state.
     pub fn failed_chains(&self, limit: usize) -> Result<Vec<FailedChain>> {
@@ -316,16 +125,17 @@ impl Reader<'_> {
                 "SELECT k.id, p.failure_detail,
                     (SELECT o.path_bytes FROM inputs.observation o
                      WHERE o.input = k.id AND o.path_bytes IS NOT NULL
-                     ORDER BY o.id DESC LIMIT 1)
+                     ORDER BY o.id DESC LIMIT 1),
+                    (SELECT max(o.id) FROM inputs.observation o WHERE o.input = k.id) AS observed
                  FROM parse_state p JOIN input_key k ON k.pk = p.input_pk
                  WHERE p.state = 'failed'
                  UNION ALL
-                 SELECT r.id, r.not_expanded, r.path_bytes
+                 SELECT r.id, r.not_expanded, r.path_bytes, o.id
                  FROM inputs.observation o INDEXED BY observation_not_expanded
                  CROSS JOIN inputs.input_reading r ON r.id = o.input AND r.observation = o.id
                  WHERE o.kind = 'imported' AND json_valid(o.details_json)
                    AND json_extract(o.details_json, '$.import.not_expanded') IS NOT NULL
-                 LIMIT ?1",
+                 ORDER BY observed DESC LIMIT ?1",
             )?
             .query_map([limit as i64], |row| {
                 Ok(FailedChain {
@@ -363,20 +173,21 @@ impl Reader<'_> {
         }))
     }
 
-    /// Like [`Self::pending_chains`] for a page of known inputs.
+    /// Every chain of the `selected` inputs that is pending under the parser
+    /// `versions`, in the order of [`Self::pending_at_start`]; an input's
+    /// current chain first, then its older chains, then the roles later
+    /// imports declared for its bytes.
     pub fn pending_chains_for(
         &self,
         selected: &[&str],
         versions: &[(String, String)],
-        through: u64,
     ) -> Result<Vec<PendingChain>> {
         if selected.is_empty() {
             return Ok(Vec::new());
         }
         let token = self.scope_token();
-        let through = crate::to_i64(through, "inputs commit exceeds SQLite's integer range")?;
         let mut chains = self
-            .chain_rows(selected, through)?
+            .chain_rows(selected)?
             .into_iter()
             .map(|row| row.into_pending(versions))
             .filter_map(Result::transpose)
@@ -386,17 +197,15 @@ impl Reader<'_> {
         let mut roles = self.conn()?.prepare_cached(
             "SELECT m.input,m.revision,m.sidecar,m.chain,m.length,w.observed_at,w.format
              FROM json_each(?1) ids CROSS JOIN import_member m ON m.input=ids.value
-             JOIN inputs.observation o ON o.id=m.observation
              JOIN catch_up_order w ON w.input=m.input
-             WHERE m.sidecar IS NOT NULL AND m.body_hash IS NOT NULL AND o.commit_number<=?2
+             WHERE m.sidecar IS NOT NULL AND m.body_hash IS NOT NULL
                AND NOT EXISTS(SELECT 1 FROM import_asset_sidecar s
-                  WHERE s.input=m.input AND s.revision=m.revision AND s.sidecar=m.sidecar AND s.version=?3)
+                  WHERE s.input=m.input AND s.revision=m.revision AND s.sidecar=m.sidecar AND s.version=?2)
              GROUP BY m.input,m.revision,m.sidecar
              ORDER BY w.observed_at DESC,m.input DESC,m.revision DESC,m.sidecar"
         )?;
         let mut rows = roles.query(params![
             serde_json::to_string(selected)?,
-            through,
             crate::assets::RULES
         ])?;
         while let Some(row) = rows.next()? {
@@ -422,8 +231,8 @@ impl Reader<'_> {
         Ok(chains)
     }
 
-    /// Current facts and parse state of each accepted chain, in catch-up order.
-    fn chain_rows(&self, selected: &[&str], through: i64) -> Result<Vec<ChainRow>> {
+    /// Current facts and parse state of each chain, in catch-up order.
+    fn chain_rows(&self, selected: &[&str]) -> Result<Vec<ChainRow>> {
         if selected.is_empty() {
             return Ok(Vec::new());
         }
@@ -432,7 +241,7 @@ impl Reader<'_> {
         let sql = format!(
             "WITH chosen AS MATERIALIZED (SELECT value AS input FROM json_each(?1)),
              revisions AS MATERIALIZED (
-                 SELECT r.input, r.chain, r.number, r.length, r.kind, r.commit_number, r.seen_at
+                 SELECT r.input, r.chain, r.number, r.length, r.kind, r.seen_at
                  FROM chosen CROSS JOIN inputs.revision r ON r.input = chosen.input
              ),
              observations AS MATERIALIZED (
@@ -454,9 +263,8 @@ impl Reader<'_> {
                  FROM revisions GROUP BY input
              ),
              chains AS (
-                 SELECT input, chain, length, commit_number, max(number) AS number
+                 SELECT input, chain, length, max(number) AS number
                  FROM revisions GROUP BY input, chain
-                 HAVING count(*) FILTER (WHERE commit_number <= ?2) > 0
              ),
              first_paths AS MATERIALIZED (
                  SELECT input, path_bytes, min(id) AS observation FROM observations GROUP BY input
@@ -479,7 +287,7 @@ impl Reader<'_> {
         let conn = self.conn()?;
         let mut statement = conn.prepare_cached(&sql)?;
         let selected = serde_json::to_string(selected)?;
-        let mut rows = statement.query(params![selected, through])?;
+        let mut rows = statement.query([selected])?;
         let mut found = Vec::new();
         while let Some(row) = rows.next()? {
             token.check()?;
@@ -498,169 +306,6 @@ impl Reader<'_> {
         }
         token.check()?;
         Ok(found)
-    }
-
-    /// Every chain of the archive counted by origin and status, judged
-    /// against the origins' parser versions in `contracts`.
-    pub fn chain_counts(&self, contracts: &[ParserContract]) -> Result<ChainCounts> {
-        let mut counts = ChainCounts::default();
-        self.visit_counts(contracts, None, |_, origin, count| {
-            count.add(&mut counts, &origin)
-        })?;
-        Ok(counts)
-    }
-
-    pub(super) fn visit_counts(
-        &self,
-        contracts: &[ParserContract],
-        inputs: Option<&[String]>,
-        mut found: impl FnMut(String, String, ChainCount),
-    ) -> Result<()> {
-        let token = self.scope_token();
-        let mut parsers = HashMap::new();
-        for contract in contracts {
-            parsers.entry(contract.origin()).or_insert(match contract {
-                ParserContract::Expected { version, .. } => Some(version.as_str()),
-                _ => None,
-            });
-        }
-
-        // Keeping revisions in
-        // number order lets one input's chains take their latest lengths
-        // without sorting every chain in the archive. CROSS JOIN keeps the
-        // selected-input walk on revision's (input, number) primary key.
-        let selected = inputs.map(serde_json::to_string).transpose()?;
-        let revisions_where = if selected.is_some() {
-            "WHERE r.input IN (SELECT value FROM json_each(?1))"
-        } else {
-            ""
-        };
-        let state = crate::parse_state::PLANNED_COLUMNS;
-        let selective = serde_json::to_string(
-            &contracts
-                .iter()
-                .map(ParserContract::origin)
-                .filter(|name| {
-                    polylogue_sources::origin::by_name(name)
-                        .is_some_and(|spec| spec.documents_only())
-                })
-                .collect::<Vec<_>>(),
-        )?;
-        let revisions_sql = format!(
-            "SELECT r.input, r.chain, r.length, i.format,
-                    r.kind = 'imported', i.not_expanded,
-                    CASE WHEN i.format IN (SELECT value FROM json_each(?2))
-                     THEN COALESCE(i.path_bytes,(SELECT o.path_bytes FROM inputs.observation o
-                          WHERE o.input=r.input ORDER BY o.id LIMIT 1)) END,
-                    {state}
-             FROM inputs.revision r
-             CROSS JOIN inputs.input_reading i ON i.id = r.input
-             LEFT JOIN input_key ir ON ir.id = r.input
-             LEFT JOIN parse_state p ON p.input_pk = ir.pk AND p.chain = r.chain
-             {revisions_where}
-             ORDER BY r.input, r.number"
-        );
-        let conn = self.conn()?;
-        let mut revisions = conn.prepare_cached(&revisions_sql)?;
-        let mut rows = revisions.query(rusqlite::params![selected, selective])?;
-        let mut current: Option<CountedInput> = None;
-        while let Some(row) = rows.next()? {
-            token.check()?;
-            let input: String = row.get(0)?;
-            if current.as_ref().is_none_or(|current| current.id != input) {
-                if let Some(previous) = current.take() {
-                    previous.count(&parsers, &mut found);
-                }
-                let origin: String = row.get(3)?;
-                let path = row
-                    .get::<_, Option<Vec<u8>>>(6)?
-                    .map(|bytes| PathBuf::from(std::ffi::OsString::from_vec(bytes)));
-                let reads = reads_path(&origin, path.as_deref());
-                current = Some(CountedInput {
-                    id: input,
-                    reads,
-                    origin,
-                    not_expanded: row.get(5)?,
-                    imported: false,
-                    chains: BTreeMap::new(),
-                });
-            }
-            let current = current.as_mut().expect("a revision has an input");
-            current.imported |= row.get::<_, bool>(4)?;
-            let chain = row.get(1)?;
-            let stored = row.get(2)?;
-            match current.chains.entry(chain) {
-                std::collections::btree_map::Entry::Occupied(mut chain) => {
-                    // Revision numbers, not lengths or chain numbers, decide
-                    // which stored length a later rewrite leaves behind.
-                    chain.get_mut().stored = stored;
-                }
-                std::collections::btree_map::Entry::Vacant(chain) => {
-                    chain.insert(CountedChain {
-                        stored,
-                        state: crate::parse_state::ParseStateRow::planned(row, 7)?,
-                    });
-                }
-            }
-        }
-        if let Some(current) = current {
-            current.count(&parsers, &mut found);
-        }
-        token.check()
-    }
-}
-
-/// One input's latest chain lengths and their states in the reader's snapshot.
-struct CountedInput {
-    reads: bool,
-    id: String,
-    not_expanded: Option<String>,
-    origin: String,
-    imported: bool,
-    chains: BTreeMap<i64, CountedChain>,
-}
-
-struct CountedChain {
-    stored: u64,
-    state: ChainState<()>,
-}
-
-impl CountedInput {
-    fn count(
-        self,
-        parsers: &HashMap<&str, Option<&str>>,
-        found: &mut impl FnMut(String, String, ChainCount),
-    ) {
-        let base = parsers
-            .get(self.origin.as_str())
-            .copied()
-            .flatten()
-            .filter(|_| self.reads);
-        for CountedChain { stored, state } in self.chains.into_values() {
-            let mut facts = chain_facts(stored, base, self.imported);
-            facts.not_expanded = self.not_expanded.clone();
-            let parser = facts.parser.as_deref();
-            let name = status(&state, &facts).name();
-            let pending = (name == ChainStatusName::Parsing).then(|| match state.version() {
-                None => MissingKind::FilesNotRead,
-                Some(version) if parser != Some(version) => MissingKind::FilesReadAgain,
-                Some(_) => MissingKind::NewLinesNotRead,
-            });
-            let bytes = if pending == Some(MissingKind::NewLinesNotRead) {
-                stored.saturating_sub(state.parsed_to())
-            } else {
-                stored
-            };
-            found(
-                self.id.clone(),
-                self.origin.clone(),
-                ChainCount {
-                    name,
-                    pending,
-                    bytes,
-                },
-            );
-        }
     }
 }
 
@@ -708,6 +353,3 @@ impl ChainRow {
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod chain_counts_tests;

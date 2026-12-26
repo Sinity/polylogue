@@ -27,20 +27,19 @@ fn segmented_asset_ranges_and_hashes_match_and_old_selections_refuse_rewrites() 
         database: None,
     };
     let split = 8; // Inside the UTF-8 sequence; this API delivers bytes.
-    for (start, end, continues) in [(0, split, false), (split, original.len(), true)] {
+    for (start, end, change) in [
+        (0, split, Change::First),
+        (split, original.len(), Change::Continued),
+    ] {
         let file = archive.prepare_bytes(&original[start..end]).unwrap();
         let mut stored = sender
-            .store_group(vec![crate::staging::PreparedBatch::new(
+            .store_group(vec![crate::fixture::changes::PreparedBatch::new(
                 Batch {
                     input: input.clone(),
-                    change: Change::First,
+                    change,
                     observation: Some(observation.clone()),
-                    continues,
-                    new_blob: None,
-                    blobs: vec![],
                     length: end as u64,
                     parse: vec![],
-                    capture_read: None,
                     release: Default::default(),
                 },
                 vec![file],
@@ -58,7 +57,7 @@ fn segmented_asset_ranges_and_hashes_match_and_old_selections_refuse_rewrites() 
         format: Some(input.format.clone()),
     };
     sender
-        .store_group(vec![crate::staging::PreparedBatch::new(
+        .store_group(vec![crate::fixture::changes::PreparedBatch::new(
             Batch {
                 input: input.clone(),
                 change: Change::Observed {
@@ -69,12 +68,8 @@ fn segmented_asset_ranges_and_hashes_match_and_old_selections_refuse_rewrites() 
                     import: Some(member),
                     ..observation.clone()
                 }),
-                continues: false,
-                new_blob: None,
-                blobs: vec![],
                 length: original.len() as u64,
                 parse: vec![],
-                capture_read: None,
                 release: Default::default(),
             },
             vec![],
@@ -136,7 +131,7 @@ fn segmented_asset_ranges_and_hashes_match_and_old_selections_refuse_rewrites() 
     let replacement = b"replacement body";
     let file = archive.prepare_bytes(replacement.as_slice()).unwrap();
     let mut stored = sender
-        .store_group(vec![crate::staging::PreparedBatch::new(
+        .store_group(vec![crate::fixture::changes::PreparedBatch::new(
             Batch {
                 input: input.clone(),
                 change: Change::Rewritten,
@@ -144,12 +139,8 @@ fn segmented_asset_ranges_and_hashes_match_and_old_selections_refuse_rewrites() 
                     seen_at_ms: 2,
                     ..observation
                 }),
-                continues: false,
-                new_blob: None,
-                blobs: vec![],
                 length: replacement.len() as u64,
                 parse: vec![],
-                capture_read: None,
                 release: Default::default(),
             },
             vec![file],

@@ -13,6 +13,7 @@
   const provider = globalThis.polylogueProvider;
   if (!provider) return;
   globalThis.polylogueContent = true;
+  const { encode, sha256, turnDigest } = globalThis.polylogueBytes;
   globalThis.polylogueFetch = async (...args) => {
     const permit = await chrome.runtime.sendMessage({ type: "polylogue.provider-request" });
     if (permit?.ok !== true) {
@@ -36,20 +37,12 @@
   // Announce a change after the messages stop changing for this long.
   const CHANGE_PAUSE_MS = 3000;
 
-  function base64(bytes) {
-    let text = "";
-    for (let at = 0; at < bytes.length; at += 0x8000) {
-      text += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
-    }
-    return btoa(text);
-  }
-
   /** Sends a body (a Blob, or a fetch Response read as it arrives). */
   async function sendBody(body, send) {
     if (body instanceof Blob) {
       for (let at = 0; at < body.size; at += CHUNK_BYTES) {
         const chunk = new Uint8Array(await body.slice(at, at + CHUNK_BYTES).arrayBuffer());
-        await send({ type: "chunk", data: base64(chunk) });
+        await send({ type: "chunk", data: encode(chunk) });
       }
       return;
     }
@@ -61,7 +54,7 @@
         if (done) break;
         for (let at = 0; at < value.length; at += CHUNK_BYTES) {
           const chunk = value.subarray(at, at + CHUNK_BYTES);
-          await send({ type: "chunk", data: base64(chunk) });
+          await send({ type: "chunk", data: encode(chunk) });
         }
       }
     } finally { await reader.cancel().catch(() => {}); }
@@ -138,14 +131,9 @@
   }
   async function shownEvidence() {
     const messages = provider.shownMessages?.();
-    const bytes = new TextEncoder().encode(messages ? JSON.stringify([location.href, messages]) : shownConversation());
-    const digest = await crypto.subtle.digest("SHA-256", bytes);
-    const shown = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
-    const proof = messages?.every(([id]) => id) ? await Promise.all(messages.map(async ([id, text]) => {
-      const normalized = new TextEncoder().encode(String(text ?? "").replace(/\s+/g, " ").trim());
-      const hash = await crypto.subtle.digest("SHA-256", normalized);
-      return [id, Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("")];
-    })) : [];
+    const shown = await sha256(messages ? JSON.stringify([location.href, messages]) : shownConversation());
+    const proof = messages?.every(([id]) => id)
+      ? await Promise.all(messages.map(async ([id, text]) => [id, await turnDigest(text)])) : [];
     return { shown, proof };
   }
   function announce(reason) {

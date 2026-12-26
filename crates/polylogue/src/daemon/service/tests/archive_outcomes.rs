@@ -6,7 +6,6 @@
 use super::*;
 use crate::test_answers;
 use crate::test_daemon::{Call, TestDaemon};
-use polylogue_model::chain::ChainStatusName;
 use polylogue_store::fault::{self, Action};
 use serde_json::json;
 use std::path::Path;
@@ -44,13 +43,11 @@ fn bytes_only_origins_and_empty_files_leave_replies_ok_with_rows_and_empty_witho
     let d = test_daemon::start_over_morrow(&bytes_only_and_empty);
     let reader = d.daemon.reads.reader().unwrap();
     let counts = reader
-        .chain_counts(&polylogue_engine::parser_contracts())
+        .file_counts(&polylogue_engine::parser_contracts())
         .unwrap();
     assert_eq!(
-        counts
-            .chains
-            .get(&("tool-context".to_owned(), ChainStatusName::NoParser)),
-        Some(&1),
+        counts.total(polylogue_store::read::FileState::Side),
+        1,
         "{counts:?}"
     );
     let empty = reader
@@ -65,7 +62,7 @@ fn bytes_only_origins_and_empty_files_leave_replies_ok_with_rows_and_empty_witho
     let rows = listing(&d, ROWS);
     assert_eq!(rows.exit_code(), 0, "{rows:?}");
     let rows = test_answers::ok(rows);
-    assert_eq!(rows["reply"]["rows"].as_array().unwrap().len(), 1, "{rows}");
+    assert_eq!(rows["reply"]["rows"].as_array().unwrap().len(), 4, "{rows}");
     let none = listing(&d, NO_ROWS);
     assert_eq!(none.exit_code(), 1, "{none:?}");
     test_answers::empty(none);
@@ -94,16 +91,13 @@ fn a_failed_parse_leaves_reads_ok_and_status_names_it_with_its_origin() {
     let status = test_daemon::call(&d.daemon, "status", json!({}));
     assert_eq!(status.exit_code(), 5, "{status:?}");
     let (value, notes) = test_answers::degraded(status);
-    let [count, detail] = notes.as_slice() else {
-        panic!("the counts and source failure must both be reported: {notes:?}");
+    let [problem] = notes.as_slice() else {
+        panic!("one file is one problem: {notes:?}");
     };
-    assert_eq!(
-        count,
-        "1 claude-code file could not be parsed: the claude-code reader failed on it; it is parsed again when the file or the reader changes"
-    );
     assert!(
-        detail.contains("generated-broken.jsonl: panicked: injected panic at parse"),
-        "{detail}"
+        problem.starts_with("1 claude-code file could not be parsed: /")
+            && problem.contains("generated-broken.jsonl: panicked: injected panic at parse"),
+        "{problem}"
     );
     // Counted as a failed file with its stored bytes, never as pending work.
     let counts = value["files"]["counts"].as_array().unwrap();

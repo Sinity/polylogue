@@ -1,7 +1,7 @@
 //! Original commits share a sync only with work already queued.
 use super::*;
 use crate::fault::{self, Action};
-use crate::staging::PreparedBatch;
+use crate::fixture::changes::PreparedBatch;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -37,7 +37,10 @@ fn queued_originals_share_one_commit_through_the_next_live_change() {
     let store = |input: &str, live| {
         sender
             .archive()
-            .enqueue_originals(vec![group(&w, input)], live)
+            .enqueue_originals(
+                vec![sender.archive().steps(group(&w, input)).unwrap()],
+                live,
+            )
             .unwrap()
     };
     // Pause after the first turn is sealed. The next four requests are
@@ -72,7 +75,7 @@ fn a_single_original_commits_without_a_later_submission() {
     let w = test_archive();
     let sender = w.writer.sender();
     for input in ["one", "two"] {
-        let receipt = sender.archive().commit_group(group(&w, input)).unwrap();
+        let receipt = sender.archive().commit_batches(group(&w, input)).unwrap();
         assert_eq!(receipt.outcome[0].as_ref().unwrap().input, input);
     }
     let commits = commits(&w);

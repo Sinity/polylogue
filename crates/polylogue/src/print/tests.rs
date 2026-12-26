@@ -209,8 +209,8 @@ fn a_day_zone_this_machine_cannot_load_is_named_not_replaced() {
 fn typed_request(words: &[&str]) -> command_surface::RunnableRequest {
     let words: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
     let parsed = crate::cli::line::parse(&words, false).unwrap();
-    let mut request = crate::cli::run_line::request(&parsed).unwrap();
-    if parsed.line.request_id.is_none() {
+    let mut request = parsed.sent().unwrap();
+    if !parsed.names_request {
         request.request_id = "01971abc-dabc-7000-8000-000000000001".into();
     }
     request
@@ -258,6 +258,23 @@ fn a_rerun_line_keeps_the_options_typed_and_a_chosen_request_id() {
     assert_eq!(
         line(&["--request-id", "mine", "sessions", "--deadline", "200"]),
         "polylogue --request-id mine --deadline none -- sessions"
+    );
+    // The options keep the order they were typed in, and no default joins them.
+    assert_eq!(
+        line(&[
+            "--request-id",
+            "mine",
+            "sessions",
+            "read",
+            "--last",
+            "3",
+            "--view",
+            "dialogue",
+            "--hide",
+            "tools",
+            "brief",
+        ]),
+        "polylogue --request-id mine --deadline none -- sessions read --last 3 --view dialogue --hide tools brief"
     );
 }
 

@@ -36,7 +36,7 @@ function setup({
     },
     inspect: ({ receipt }) => ({ json: {
       conversation: { provider: receipt.provider, id: receipt.conversation }, scope: binding.scope ?? (files.length ? "example" : null),
-      files: files.map((file) => ({ ...file, slot: { field: file.id } })),
+      files: files.map((file) => ({ ...file, slot: { field: file.id }, result: archived.get(file.id) && { refusal: archived.get(file.id).refusal } })),
     } }),
     file: ({ result, bytes }) => {
       archived.set(result.slot.field, { bytes, refusal: result.refusal });

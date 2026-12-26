@@ -91,6 +91,7 @@ pub(crate) fn require_independent(conn: &Connection, request: &UserRequest) -> R
                         _ => false,
                     }
             }
+            UserWrite::Send { .. } => verb == Some("send"),
             UserWrite::ChatDecideConversation { .. } => verb == Some("answer"),
             _ => false,
         };

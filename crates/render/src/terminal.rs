@@ -31,7 +31,7 @@ fn is_direction_control(c: char) -> bool {
 }
 
 /// Serialized JSON stays valid and round trips controls even when shown on a terminal.
-pub fn json(value: &serde_json::Value, pretty: bool) -> String {
+pub fn json(value: &impl serde::Serialize, pretty: bool) -> String {
     let text = if pretty {
         serde_json::to_string_pretty(value)
     } else {

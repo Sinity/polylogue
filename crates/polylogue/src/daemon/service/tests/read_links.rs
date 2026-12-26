@@ -577,7 +577,7 @@ fn adding_a_parent_outside_the_cursor_frames_stales_the_links_walk() {
     let cursor =
         resume(shown.document.footer.next.as_ref()).expect("the other branch is unvisited");
     let status = test_daemon::Call::new("status", serde_json::json!({})).answer(&d.daemon);
-    let before = status.value().unwrap()["store"]["revisions"]
+    let before = status.value().unwrap()["store"]["stored_bytes"]
         .as_u64()
         .unwrap();
     let mut source = std::fs::OpenOptions::new()
@@ -588,7 +588,7 @@ fn adding_a_parent_outside_the_cursor_frames_stales_the_links_walk() {
         .write_all(continued(unvisited, leaf).as_bytes())
         .unwrap();
     drop(source);
-    d.wait_for(|status| status["store"]["revisions"].as_u64().unwrap() > before);
+    d.wait_for(|status| status["store"]["stored_bytes"].as_u64().unwrap() > before);
     let current = read(&d, 1_000_000, None);
     assert!(current.document.items.iter().any(|item|matches!(&item.kind,
         ItemKind::Card {card} if matches!(card.as_ref(),Card::LinkEdge {from,to,relation,..}

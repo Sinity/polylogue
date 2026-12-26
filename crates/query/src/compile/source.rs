@@ -273,27 +273,9 @@ pub(crate) fn saved_body<'o>(
 ) -> Result<(Query, &'o SavedQuery), QueryError> {
     refuse_cycle(name, expanding, position)?;
     let definition = saved::saved_definition(name, definitions)?;
-    if let crate::SavedQueryBody::Available {
-        object: Some(object),
-        ..
-    } = &definition.body
-        && !object.defines(definition.hash)
-    {
-        return Err(QueryError::invalid(
-            "saved query differs from its declared hash",
-        ));
-    }
-    // The body is read from its canonical text, which a stored object's
-    // tree is formatted to, so its spans are where the parser puts them in
-    // that text: a refusal inside the body names a place in it. A stored
-    // object's body was parsed once when its definition was made.
-    let mut body = match &definition.body {
-        crate::SavedQueryBody::Available {
-            parsed: Some(parsed),
-            ..
-        } => parsed.as_ref().clone(),
-        _ => crate::parse::with_catalog(definition.executable_text()?, catalog)?,
-    };
+    // Spans are positions in this text, so a refusal inside the body names a
+    // place in it.
+    let mut body = definition.tree(catalog)?;
     saved::Parameters::new(name, arguments).bind(&mut body, position)?;
     Ok((body, definition))
 }

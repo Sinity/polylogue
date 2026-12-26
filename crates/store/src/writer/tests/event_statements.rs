@@ -561,7 +561,7 @@ fn follows(session: &str) -> Event {
         at_precision: None,
         at_until: None,
         after: Some(MessageId::parse(&format!("claude-code:{session}~m")).unwrap()),
-        range: None,
+        range: Some((10, 11)),
         data: json!({}),
     }
 }
@@ -644,8 +644,8 @@ fn a_multipart_replacement_names_an_event_using_the_restored_alias() {
             input: "chain".into(),
             source: "claude-code".into(),
             source_chain: 1,
-            source_start: Some(0),
-            source_end: Some(50),
+            source_start: Some(10),
+            source_end: Some(11),
         }]
     );
     assert_eq!(read(&replaced), record);

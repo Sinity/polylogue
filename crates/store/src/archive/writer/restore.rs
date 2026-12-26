@@ -8,7 +8,8 @@ use polylogue_model::authored::{ImportAttribution, PreparedRequest};
 impl ArchiveSender {
     /// Restores a request a bundle carried without resolving its intent again.
     pub fn restore_authored(&self, prepared: PreparedRequest) -> Result<UserOutcome> {
-        restored(self.commit(Group::RestoredRequest(Box::new(prepared)))?)
+        let restored = self.restored(Group::RestoredRequest(Box::new(prepared)))?;
+        Ok(restored.outcome)
     }
 
     /// Restores an assertion and its separately observed import unchanged.
@@ -17,19 +18,23 @@ impl ArchiveSender {
         fact: AnnotationFact,
         import: Option<ImportAttribution>,
     ) -> Result<UserOutcome> {
-        restored(self.commit(Group::RestoredAnnotation {
-            fact: Box::new(fact),
-            import,
-        })?)
+        let fact = Box::new(fact);
+        let restored = self.restored(Group::RestoredAnnotation { fact, import })?;
+        Ok(restored.outcome)
     }
-}
 
-fn restored(committed: Committed<Outcome>) -> Result<UserOutcome> {
-    match committed.outcome {
-        Outcome::Restored(outcome) => Ok(outcome),
-        _ => Err(StoreError::internal(
-            "a restoration did not store authored rows",
-        )),
+    /// Commits one of the two restorations.
+    pub fn restored(&self, group: Group) -> Result<Committed<UserOutcome>> {
+        let committed = self.commit(group)?;
+        let Outcome::Restored(outcome) = committed.outcome else {
+            return Err(StoreError::internal(
+                "a restoration did not store authored rows",
+            ));
+        };
+        Ok(Committed {
+            position: committed.position,
+            outcome,
+        })
     }
 }
 

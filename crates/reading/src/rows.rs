@@ -20,6 +20,9 @@ impl Rows<'_> {
 pub(crate) struct RowStart {
     pub row: Option<OrderPosition>,
     pub place: Option<ItemPlace>,
+    /// Where a row read as a session resumes, and its accepted start.
+    pub within: Option<Box<PagePosition>>,
+    pub session_read: Option<SessionRead>,
     pub direction: ReadDirection,
 }
 
@@ -29,7 +32,7 @@ pub(crate) fn visit_rows(
     rows: &Rows<'_>,
     rendering: &Rendering<'_>,
     start: &RowStart,
-    keys: &mut RowKeys,
+    places: &mut Places,
     footer: &mut ReadFooter,
     emit: &mut EmitRecord<'_>,
 ) -> Result<(), Error> {
@@ -75,16 +78,16 @@ pub(crate) fn visit_rows(
             return Ok(());
         }
     };
-    let prefix_start = history.is_some() && start.row.is_none();
-    if prefix_start {
+    // A page starts in the history only when its cursor names no row.
+    let in_history = history.is_some() && start.row.is_none();
+    if in_history {
         let history = history.expect("a saved-query prefix");
-        let row = start.place.map_or(0, |place| place.selection.row);
         if !visit_history(
             reader,
             history,
             rendering,
             start.place,
-            row,
+            places,
             backwards,
             emit,
         )? || backwards
@@ -92,108 +95,110 @@ pub(crate) fn visit_rows(
             return Ok(());
         }
     }
-    let data_start = RowStart {
-        row: start.row.clone(),
-        place: start.place.filter(|_| !prefix_start),
-        direction: start.direction,
-    };
-    let start = &data_start;
     let mut walk = Walk {
         reader,
         selection,
         rendering,
         footer,
         emit,
+        places,
+        backwards,
+        start: (!in_history).then_some(start),
+        session: None,
+        passed: None,
+        current: None,
     };
+    let flow = |keep| {
+        if keep {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        }
+    };
+    let from = start.row.as_ref().map_or(
+        polylogue_store::read::VisitFrom::First,
+        polylogue_store::read::VisitFrom::At,
+    );
     let mut first = true;
-    let mut ordinal = start
-        .place
-        .map_or(u64::from(prefix_start), |place| place.selection.row);
+    let mut found = |row: &SelectionRow| {
+        let moved = first
+            && start
+                .row
+                .as_ref()
+                .is_some_and(|at| at.values != row.position.values);
+        first = false;
+        if moved {
+            return Err(missing_row(rendering.target));
+        }
+        Ok(())
+    };
+    let mut keep = true;
     if backwards {
-        let mut current = None;
-        selection.visit(
-            reader,
-            start.row.as_ref().map_or(
-                polylogue_store::read::VisitFrom::First,
-                polylogue_store::read::VisitFrom::At,
-            ),
-            rendering.near,
-            |row| {
-                current = Some(row);
-                Ok(ControlFlow::Break(()))
-            },
-        )?;
-        let row = current.ok_or_else(|| missing_row(rendering.target))?;
-        if start
-            .row
-            .as_ref()
-            .is_some_and(|at| at.values != row.position.values)
-        {
-            return Err(missing_row(rendering.target));
-        }
-        let row_position = row.position.clone();
-        keys.keys.insert(ordinal, row_position.clone());
-        if !walk.visit_row(ordinal, row, start.place, start.direction)? {
-            return Ok(());
-        }
-        let mut full = false;
-        selection.visit(
-            reader,
-            polylogue_store::read::VisitFrom::Before(&row_position),
-            rendering.near,
-            |row| {
-                ordinal = ordinal
-                    .checked_add(1)
-                    .ok_or_else(|| Error::Internal("a page counted more than 2^64 rows".into()))?;
-                keys.keys.insert(ordinal, row.position.clone());
-                Ok(if walk.visit_row(ordinal, row, None, start.direction)? {
-                    ControlFlow::Continue(())
-                } else {
-                    full = true;
-                    ControlFlow::Break(())
-                })
-            },
-        )?;
-        if !full && let Some(history) = history {
-            let row = ordinal
-                .checked_add(1)
-                .ok_or_else(|| Error::Internal("a page counted more than 2^64 rows".into()))?;
-            visit_history(reader, history, rendering, None, row, true, emit)?;
-        }
-    } else {
-        selection.visit(
-            reader,
-            start.row.as_ref().map_or(
-                polylogue_store::read::VisitFrom::First,
-                polylogue_store::read::VisitFrom::At,
-            ),
-            rendering.near,
-            |row| {
-                if first
-                    && start
-                        .row
-                        .as_ref()
-                        .is_some_and(|at| at.values != row.position.values)
-                {
-                    return Err(missing_row(rendering.target));
+        // The row the page before starts in, with those read together with
+        // it, and the row after it.
+        selection.visit(reader, from, |row| {
+            found(&row)?;
+            let next = walk.group(row)?;
+            let next = match &mut walk.current {
+                Some(own) => own.merge(next, false),
+                None => {
+                    walk.current = Some(next);
+                    None
                 }
-                let place = if first { start.place } else { None };
-                first = false;
-                keys.keys.insert(ordinal, row.position.clone());
-                let keep = walk.visit_row(ordinal, row, place, start.direction)?;
-                ordinal = ordinal
-                    .checked_add(1)
-                    .ok_or_else(|| Error::Internal("a page counted more than 2^64 rows".into()))?;
-                Ok(if keep {
-                    ControlFlow::Continue(())
-                } else {
-                    ControlFlow::Break(())
-                })
+            };
+            let whole =
+                next.is_some() || walk.current.as_ref().is_none_or(|own| own.scope.is_none());
+            walk.passed = next;
+            Ok(flow(!whole))
+        })?;
+        let row = walk
+            .current
+            .as_ref()
+            .map(|own| own.rows[0].position.clone())
+            .ok_or_else(|| missing_row(rendering.target))?;
+        selection.visit(
+            reader,
+            polylogue_store::read::VisitFrom::Before(&row),
+            |row| {
+                keep = walk.take(row)?;
+                Ok(flow(keep))
             },
         )?;
-        if first && start.place.is_some() {
+    } else {
+        if let (Some(row), Some(_)) = (&start.row, &start.within) {
+            // The row before can share messages with the one resumed.
+            selection.visit(
+                reader,
+                polylogue_store::read::VisitFrom::Before(row),
+                |row| {
+                    walk.passed = Some(walk.group(row)?);
+                    Ok(ControlFlow::Break(()))
+                },
+            )?;
+        }
+        selection.visit(reader, from, |row| {
+            found(&row)?;
+            keep = walk.take(row)?;
+            Ok(flow(keep))
+        })?;
+        if first && !in_history && start.place.is_some() {
             return Err(missing_row(rendering.target));
         }
+    }
+    keep = keep && walk.advance(None)?;
+    if keep
+        && backwards
+        && let Some(history) = history
+    {
+        visit_history(
+            reader,
+            history,
+            rendering,
+            None,
+            walk.places,
+            true,
+            walk.emit,
+        )?;
     }
     Ok(())
 }
@@ -204,7 +209,7 @@ fn visit_history(
     history: &crate::saved_query::SavedQuery,
     rendering: &Rendering<'_>,
     from: Option<ItemPlace>,
-    row: u64,
+    places: &mut Places,
     backwards: bool,
     emit: &mut EmitRecord<'_>,
 ) -> Result<bool, Error> {
@@ -229,15 +234,16 @@ fn visit_history(
         ));
     }
     let mut index = first;
+    places.begin(RowPlace::default());
     loop {
         reader.check()?;
-        let at = SelectionLocator {
-            row,
-            record: ReadRecordLocator {
+        let at = places.at(
+            0,
+            ReadRecordLocator {
                 kind: ReadRecordKind::Presentation,
                 ordinal: index as u64,
             },
-        };
+        );
         if !emit(Emission::Item(at, 0, history.item(index, seed)?))? {
             return Ok(false);
         }
@@ -263,31 +269,280 @@ fn missing_row(target: &str) -> Error {
     ))
 }
 
+/// What a page needs to continue from one of its rows: the row, and for a
+/// row read as a session its accepted start and the versions it binds.
+#[derive(Clone, Default)]
+pub(crate) struct RowPlace {
+    pub row: Option<OrderPosition>,
+    pub session_read: Option<SessionRead>,
+    pub versions: Option<polylogue_model::BlobHash>,
+}
+
+/// One opening line or entry a session reading offered to the page.
+pub(crate) struct Step {
+    pub at: SelectionLocator,
+    pub entry: Option<session::PageEntry>,
+    pub payload: bool,
+    /// Its place in the session.
+    pub position: PagePosition,
+}
+
+/// The rows of a page, numbered from its start, and where each entry of a
+/// session among them lies. A session's composed parts count as rows.
+#[derive(Default)]
+pub(crate) struct Places {
+    current: RowPlace,
+    part: Option<u64>,
+    rows: Vec<RowPlace>,
+    pub steps: Vec<Step>,
+}
+
+impl Places {
+    pub(crate) fn begin(&mut self, row: RowPlace) {
+        self.current = row;
+        self.part = None;
+    }
+
+    /// Where a record of `part` of the current row stands on the page.
+    pub(crate) fn at(&mut self, part: u64, record: ReadRecordLocator) -> SelectionLocator {
+        if self.part != Some(part) {
+            self.part = Some(part);
+            self.rows.push(self.current.clone());
+        }
+        SelectionLocator {
+            row: self.rows.len() as u64 - 1,
+            record,
+        }
+    }
+
+    pub(crate) fn step(&self, place: &ItemPlace) -> Option<&Step> {
+        self.steps.iter().find(|step| step.at == place.selection)
+    }
+
+    /// The position of a place in the session its row reads.
+    pub(crate) fn within(&self, place: &ItemPlace) -> Option<PagePosition> {
+        let mut position = self.step(place)?.position.clone();
+        match &mut position {
+            PagePosition::Opening { place: at } => *at = *place,
+            PagePosition::Entry { inside, .. } if place.item != 0 || place.character != 0 => {
+                *inside = Some(*place);
+            }
+            _ => (),
+        }
+        Some(position)
+    }
+
+    pub(crate) fn row(&self, place: &ItemPlace) -> RowPlace {
+        let row = self.rows.get(place.selection.row as usize);
+        row.cloned().unwrap_or_default()
+    }
+}
+
+/// One row of a selection, or neighbouring rows naming items of one message.
+struct Group {
+    rows: Vec<SelectionRow>,
+    /// Where a row read as a session reading lies; `None` for the others.
+    scope: Option<session::Scope>,
+}
+
+impl Group {
+    /// Take in the row that `next` holds when both name items of one message.
+    /// A repeated row stays a row of its own.
+    fn merge(&mut self, next: Self, backwards: bool) -> Option<Self> {
+        let (Some(own), Some(other)) = (&mut self.scope, &next.scope) else {
+            return Some(next);
+        };
+        let joins = own.range == other.range
+            && !own.selected.is_empty()
+            && !other.selected.is_empty()
+            && other
+                .selected
+                .iter()
+                .all(|source| !own.selected.contains(source));
+        if !joins {
+            return Some(next);
+        }
+        let at = if backwards { 0 } else { self.rows.len() };
+        own.selected.splice(at..at, other.selected.iter().cloned());
+        self.rows.splice(at..at, next.rows);
+        None
+    }
+
+    /// The messages this row reads of `session`.
+    fn range_in(&self, session: &polylogue_model::SessionId) -> Option<&(MessageId, MessageId)> {
+        self.scope
+            .as_ref()
+            .filter(|scope| &scope.session == session)
+            .and_then(|scope| scope.range.as_ref())
+    }
+}
+
 struct Walk<'a, 'pool, 'read, 'emit> {
     reader: &'a Reader<'pool>,
     selection: &'a ReadSelection<'read>,
     rendering: &'a Rendering<'a>,
     footer: &'a mut ReadFooter,
     emit: &'a mut EmitRecord<'emit>,
+    places: &'a mut Places,
+    backwards: bool,
+    /// Where the first row shown resumes.
+    start: Option<&'a RowStart>,
+    /// The session read last: another range of it reuses what was composed.
+    session: Option<session::SessionReading>,
+    /// The row passed last and the row in hand. A row is shown once the one
+    /// after it is known, since neighbours in one session share its messages.
+    passed: Option<Group>,
+    current: Option<Group>,
 }
-impl Walk<'_, '_, '_, '_> {
-    fn visit_row(
-        &mut self,
-        ordinal: u64,
-        row: SelectionRow,
-        place: Option<ItemPlace>,
-        direction: ReadDirection,
-    ) -> Result<bool, Error> {
-        let backwards = direction == ReadDirection::Before;
-        let start = place.map(|place| place.selection.record);
-        let Some(target) = row.target else {
-            let at = SelectionLocator {
-                row: ordinal,
-                record: ReadRecordLocator {
-                    kind: ReadRecordKind::Presentation,
-                    ordinal: 0,
-                },
+
+impl<'a, 'pool> Walk<'a, 'pool, '_, '_> {
+    fn group(&self, row: SelectionRow) -> Result<Group, Error> {
+        let scope = match &row.target {
+            Some(
+                target @ (ReadTarget::Session(_)
+                | ReadTarget::Message(_)
+                | ReadTarget::MessageRange { .. }
+                | ReadTarget::Block { .. }),
+            ) if self.rendering.request.delivery != ReadDelivery::Bundle
+                && self.rendering.options.view.takes_message_range() =>
+            {
+                session::scope(self.reader, &target.reference().to_string())?
+            }
+            _ => None,
+        };
+        Ok(Group {
+            rows: vec![row],
+            scope,
+        })
+    }
+
+    /// The next row in this walk's direction; false once the page is full.
+    fn take(&mut self, row: SelectionRow) -> Result<bool, Error> {
+        let next = self.group(row)?;
+        let next = match &mut self.current {
+            Some(current) => current.merge(next, self.backwards),
+            None => Some(next),
+        };
+        match next {
+            Some(next) => self.advance(Some(next)),
+            None => Ok(true),
+        }
+    }
+
+    /// Show the row in hand, now that `next` follows it.
+    fn advance(&mut self, next: Option<Group>) -> Result<bool, Error> {
+        let passed = self.passed.take();
+        let Some(current) = std::mem::replace(&mut self.current, next) else {
+            self.passed = passed;
+            return Ok(true);
+        };
+        let keep = if let Some(scope) = &current.scope {
+            let beside = |group: &Option<Group>| {
+                scope.range.as_ref()?;
+                group.as_ref()?.range_in(&scope.session).cloned()
             };
+            let (mut before, mut after) = (beside(&passed), beside(&self.current));
+            if self.backwards {
+                std::mem::swap(&mut before, &mut after);
+            }
+            self.visit_session(&current.rows[0], scope.clone(), before, after)?
+        } else {
+            self.visit_records(&current.rows[0])?
+        };
+        self.passed = Some(current);
+        Ok(keep)
+    }
+
+    fn visit_session(
+        &mut self,
+        row: &SelectionRow,
+        scope: session::Scope,
+        before: Option<(MessageId, MessageId)>,
+        after: Option<(MessageId, MessageId)>,
+    ) -> Result<bool, Error> {
+        if self.rendering.options.view == View::Context
+            && matches!(self.selection, ReadSelection::Query { .. })
+        {
+            return Err(Error::invalid_query(
+                "--view context reads one session or one message; select it by reference",
+            ));
+        }
+        let start = self.start.take();
+        if start.is_some_and(|start| start.place.is_some() && start.within.is_none()) {
+            return Err(missing_row(self.rendering.target));
+        }
+        let target = row
+            .target
+            .as_ref()
+            .map(|target| target.reference().to_string())
+            .unwrap_or_default();
+        let mut request = ReadRequest {
+            target,
+            references: None,
+            fixed_run: None,
+            accepted_question: None,
+            cursor: None,
+            start: start
+                .and_then(|start| start.session_read.clone())
+                .map_or(ReadStart::Beginning, |bound| {
+                    ReadStart::Bound(Box::new(bound))
+                }),
+            ..self.rendering.request.clone()
+        };
+        let options = &mut request.options;
+        let mut from_hit = false;
+        if let Some(Reference::Message(hit)) = &row.hit
+            && let hit = self.reader.canonical_message_id(hit)?
+            && scope.range.is_none()
+            && options.first.is_none()
+            && options.last.is_none()
+            && options.view != View::Context
+            && self.reader.message_session(&hit)?.as_ref() == Some(&scope.session)
+        {
+            options.from = Some(polylogue_model::message_reference(&hit.to_string()));
+            from_hit = true;
+        }
+        let reading = session::SessionReading::for_row(
+            self.reader,
+            &request,
+            self.rendering.operation,
+            scope,
+            session::Neighbours {
+                before: before.as_ref(),
+                after: after.as_ref(),
+                from_hit,
+            },
+            self.session.take(),
+        )?;
+        let keep = (self.emit)(Emission::Session {
+            reading: &reading,
+            row: &row.position,
+            within: start.and_then(|start| start.within.as_deref()),
+            places: self.places,
+        })?;
+        self.session = Some(reading);
+        Ok(keep)
+    }
+
+    fn visit_records(&mut self, row: &SelectionRow) -> Result<bool, Error> {
+        let start = self.start.take();
+        if start.is_some_and(|start| start.within.is_some()) {
+            return Err(missing_row(self.rendering.target));
+        }
+        let place = start.and_then(|start| start.place);
+        self.places.begin(RowPlace {
+            row: Some(row.position.clone()),
+            ..Default::default()
+        });
+        let options = self.rendering.options;
+        let at = self.places.at(
+            0,
+            ReadRecordLocator {
+                kind: ReadRecordKind::Presentation,
+                ordinal: 0,
+            },
+        );
+        let Some(target) = &row.target else {
             if place.is_some_and(|place| place.selection != at) {
                 return Err(Error::stale_cursor("a result row on this page changed"));
             }
@@ -297,20 +552,12 @@ impl Walk<'_, '_, '_, '_> {
                 presentation(self.selection, &row.values),
             ));
         };
-        let options = self.rendering.options;
         let mixed = self.selection.direct_target().is_none();
         let clock = self.selection.clock();
         if options.view == View::Live
-            && let ReadTarget::Session(id) = &target
+            && let ReadTarget::Session(id) = target
             && self.reader.session_commit(id)?.is_none()
         {
-            let at = SelectionLocator {
-                row: ordinal,
-                record: ReadRecordLocator {
-                    kind: ReadRecordKind::Presentation,
-                    ordinal: 0,
-                },
-            };
             if place.is_some_and(|place| place.selection != at || place.item != 0) {
                 return Err(missing_row(self.rendering.target));
             }
@@ -333,7 +580,7 @@ impl Walk<'_, '_, '_, '_> {
             ));
         }
         if self.rendering.page
-            && let ReadTarget::Document(id) = &target
+            && let ReadTarget::Document(id) = target
         {
             let selected = |_: &Source| Ok(false);
             let facts = LayoutFacts::default();
@@ -344,19 +591,12 @@ impl Walk<'_, '_, '_, '_> {
                 selected: &selected,
                 ready_attachment: self.rendering.ready_attachment,
                 per_item_source: false,
-                backwards,
+                backwards: self.backwards,
                 page_start: None,
             };
             if let Some(record) =
                 output::document_omission(&target.to_string(), options, mixed, self.footer)?
             {
-                let at = SelectionLocator {
-                    row: ordinal,
-                    record: ReadRecordLocator {
-                        kind: ReadRecordKind::Presentation,
-                        ordinal: 0,
-                    },
-                };
                 if place.is_some_and(|place| place.selection != at || place.item != 0) {
                     return Err(Error::stale_cursor(
                         "the document omitted on this page changed",
@@ -364,130 +604,152 @@ impl Walk<'_, '_, '_, '_> {
                 }
                 return output::emit_record(self.reader, &record, at, &layout, self.emit);
             }
-            return documents::visit(self.reader, id, ordinal, place, &layout, self.emit);
+            return documents::visit(self.reader, id, at.row, place, &layout, self.emit);
         }
-        let reader = self.reader;
-        let selection = self.selection;
-        let rendering = self.rendering;
-        let footer = &mut self.footer;
-        let emit = &mut self.emit;
-        let mut pending = start;
-        // The row's session, read once whichever of its items asks first.
-        let session_messages = std::cell::OnceCell::new();
-        let mut render = |record: records::SelectedRecord, mut facts: LayoutFacts, position| {
-            if let Some(expected) = pending.take()
-                && expected != position
-            {
-                return Err(Error::stale_cursor(
-                    "a record on this page changed since it was issued",
-                ));
+        let refused = match target {
+            ReadTarget::Document(_) => false,
+            ReadTarget::Annotation { .. } | ReadTarget::Delivery(_) => options.view == View::Raw,
+            _ => matches!(options.view, View::Raw | View::Context),
+        };
+        if refused {
+            return Err(Error::invalid_query(
+                if matches!(target, ReadTarget::Session(_)) || target.reference().is_message_item()
+                {
+                    format!(
+                        "a directory does not hold the {} view of {target}; read it as a page or a stream",
+                        options.view
+                    )
+                } else {
+                    format!("{target} has no {} view", options.view)
+                },
+            ));
+        }
+        if !self.rendering.page {
+            // The row's session, read once whichever of its items asks first.
+            let messages = std::cell::OnceCell::new();
+            return records::reference(self.reader, target, options, &mut |record, facts| {
+                self.emit_record(target, at, None, &messages, record, facts)
+            });
+        }
+        // What a row is besides messages is a few records: a session's card
+        // with its link problems, its links, or one record.
+        let mut records = Vec::new();
+        records::reference(self.reader, target, options, &mut |record, facts| {
+            records.push((record, facts));
+            Ok(true)
+        })?;
+        let messages = std::cell::OnceCell::new();
+        let mut from = place;
+        let mut records: Vec<_> = records.into_iter().enumerate().collect();
+        if self.backwards {
+            records.reverse();
+        }
+        for (ordinal, (record, facts)) in records {
+            let at = SelectionLocator {
+                record: ReadRecordLocator {
+                    kind: record.kind(),
+                    ordinal: ordinal as u64,
+                },
+                ..at
+            };
+            if from.is_some_and(|place| place.selection != at) {
+                continue;
             }
-            if options.view == View::Live
-                && let records::SelectedRecord::Original(original) = &record
-                && let polylogue_model::bundle::Record::Session(row) = original.as_ref()
-            {
-                facts.cards.push(live::card(
-                    reader,
-                    &row.session.id.to_string(),
-                    clock.now.as_millisecond(),
-                    clock.day.zone(),
-                )?);
+            if !self.emit_record(target, at, from.take(), &messages, record, facts)? {
+                return Ok(false);
             }
-            if options.view == View::Raw
-                && let records::SelectedRecord::Original(original) = &record
-                && let polylogue_model::bundle::Record::Document(row) = original.as_ref()
-            {
-                facts
-                    .raw
-                    .push(documents::raw_record(reader, &row.document.id)?);
-            }
-            if let records::SelectedRecord::Original(original) = &record {
-                layout_facts::present(reader, original, &mut facts, options, rendering.alternates)?;
-                if options.annotations() {
-                    if !matches!(options.view, View::Raw) {
-                        super::authored::observations(
-                            reader,
-                            rendering.at,
-                            original,
-                            &mut facts,
-                            rendering,
-                        )?;
-                    }
-                    layout_facts::annotate(
+        }
+        if from.is_some() {
+            return Err(Error::stale_cursor(
+                "a record on this page changed since it was issued",
+            ));
+        }
+        Ok(true)
+    }
+
+    /// Lay out one record of a row, from `place` within it.
+    fn emit_record(
+        &mut self,
+        target: &ReadTarget,
+        at: SelectionLocator,
+        place: Option<ItemPlace>,
+        messages: &std::cell::OnceCell<polylogue_store::read::MessageSelection<'a, 'pool>>,
+        record: records::SelectedRecord,
+        mut facts: LayoutFacts,
+    ) -> Result<bool, Error> {
+        let (reader, rendering) = (self.reader, self.rendering);
+        let options = rendering.options;
+        if options.view == View::Live
+            && let records::SelectedRecord::Original(original) = &record
+            && let polylogue_model::bundle::Record::Session(row) = original.as_ref()
+        {
+            let clock = self.selection.clock();
+            facts.cards.push(live::card(
+                reader,
+                &row.session.id.to_string(),
+                clock.now.as_millisecond(),
+                clock.day.zone(),
+            )?);
+        }
+        if options.view == View::Raw
+            && let records::SelectedRecord::Original(original) = &record
+            && let polylogue_model::bundle::Record::Document(row) = original.as_ref()
+        {
+            facts
+                .raw
+                .push(documents::raw_record(reader, &row.document.id)?);
+        }
+        if let records::SelectedRecord::Original(original) = &record {
+            layout_facts::present(reader, original, &mut facts, options, rendering.alternates)?;
+            if options.annotations() {
+                if !matches!(options.view, View::Raw) {
+                    super::authored::observations(
                         reader,
+                        rendering.at,
                         original,
                         &mut facts,
-                        rendering.at,
-                        options.annotation_at(),
+                        rendering,
                     )?;
                 }
-            }
-            polylogue_store::read::limit::ReadLimit::set_stage("read layout");
-            let Some(mut record) = output::project(record, options, &facts, mixed, footer)? else {
-                if place.is_some_and(|place| place.selection.record == position) {
-                    return Err(Error::stale_cursor(
-                        "the record this page continues from is no longer shown",
-                    ));
-                }
-                return Ok(true);
-            };
-            let at = SelectionLocator {
-                row: ordinal,
-                record: position,
-            };
-            let selected = |source: &Source| {
-                selected_source(
+                layout_facts::annotate(
                     reader,
-                    selection,
-                    Some(&target),
-                    options,
-                    rendering.near,
-                    &session_messages,
-                    source,
-                )
-            };
-            let attachments = if rendering.page {
-                None
-            } else {
-                output::attachments(reader, &mut record)?
-            };
-            let layout = layout_facts::Layout {
-                attachments: attachments.as_ref(),
-                options,
-                facts: &facts,
-                selected: &selected,
-                ready_attachment: rendering.ready_attachment,
-                per_item_source: false,
-                backwards,
-                page_start: place
-                    .filter(|place| place.selection == at)
-                    .map(|place| place.item),
-            };
-            output::emit_record(reader, &record, at, &layout, *emit)
-        };
-        if !backwards {
-            let keep = records::reference(
-                reader,
-                &target,
-                options.inherited(),
-                start.as_ref(),
-                &mut render,
-            )?;
-            if pending.is_some() {
-                return Err(missing_row(rendering.target));
+                    original,
+                    &mut facts,
+                    rendering.at,
+                    options.annotation_at(),
+                )?;
             }
-            return Ok(keep);
         }
-        match records::backward(
-            reader,
-            &target,
-            options.inherited(),
-            start.as_ref(),
-            &mut render,
-        )? {
-            Some(keep) => Ok(keep),
-            None => Err(missing_row(rendering.target)),
-        }
+        polylogue_store::read::limit::ReadLimit::set_stage("read layout");
+        let mixed = self.selection.direct_target().is_none();
+        let Some(mut record) = output::project(record, options, &facts, mixed, self.footer)? else {
+            if place.is_some() {
+                return Err(Error::stale_cursor(
+                    "the record this page continues from is no longer shown",
+                ));
+            }
+            return Ok(true);
+        };
+        let selection = self.selection;
+        let selected = |source: &Source| {
+            selected_source(reader, selection, Some(target), options, messages, source)
+        };
+        let attachments = if rendering.page {
+            None
+        } else {
+            output::attachments(reader, &mut record)?
+        };
+        let layout = layout_facts::Layout {
+            attachments: attachments.as_ref(),
+            options,
+            facts: &facts,
+            selected: &selected,
+            ready_attachment: rendering.ready_attachment,
+            per_item_source: false,
+            backwards: self.backwards,
+            page_start: place.map(|place| place.item),
+        };
+        output::emit_record(reader, &record, at, &layout, self.emit)
     }
 }
 

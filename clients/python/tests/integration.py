@@ -301,7 +301,8 @@ class ClientTests(unittest.TestCase):
                     complete.append(read_item)
                     continue
                 position = item["position"]
-                key = json.dumps([position["selection"], position["item"], position["item_hash"]], sort_keys=True)
+                # The row counts from each page's first.
+                key = json.dumps([position["selection"]["record"], position["item"], position["item_hash"]], sort_keys=True)
                 text, length = partial.get(key, ("", 0))
                 self.assertEqual(position["character"], length)
                 self.assertEqual(item["until"] - length, len(item["text"]))

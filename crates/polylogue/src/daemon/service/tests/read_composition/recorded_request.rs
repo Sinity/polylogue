@@ -673,7 +673,7 @@ fn recorded_request_cites_the_included_file_after_an_edit_and_streams_its_blob_o
                 &file.input_id,
                 head.chain,
                 0,
-                head.stored,
+                head.length,
                 &reader.blob_reader().unwrap()
             )
             .unwrap(),

@@ -6,7 +6,7 @@
 //!
 //! A stored vector keeps the key of the model that made it. Search ranks one
 //! [`Space`] at a time: the keys of the models a provider documents as one
-//! space, at one dimension. It holds every vector of the space in memory in a
+//! space, at one dimension. It holds every vector of the space in a
 //! compact form ([`LoadedVectors`], [`search`]) and scores only the texts a
 //! query selects, each by its best chunk, then re-scores the best
 //! [`RESCORED`] of them from their stored f32 values ([`Similarity`]). The
@@ -16,9 +16,10 @@
 //! The daemon keeps loaded vectors by space revision (the sum of
 //! `key_revision` over the space's keys, each raised by this writer in each
 //! transaction that changes a key's rows) read from the same SQLite snapshot
-//! as their rows, and brings them to another revision by reading only
-//! appended rows when the revision shows an append-only change
-//! ([`Vectors::bring`]), and reloading the snapshot after a replacement.
+//! as their rows. It reads only appended rows when the revision shows an
+//! append-only change, and the whole snapshot after any other
+//! ([`SearchFile::bring`]). One set serves every reader, each limited to the
+//! rows of its own snapshot ([`LoadedVectors::answers`]).
 //! [`writes`] is a coarse process-local invalidation counter for query
 //! continuations, not the identity of a loaded snapshot. Query vectors the
 //! provider answered are stored too ([`Vectors::query_vector`]), so a query
@@ -913,71 +914,50 @@ impl Vectors {
         )
     }
 
-    /// Every vector of `space` in memory, for `similar:`, in the compact
-    /// form ([`search`]): similarities within about 1% of the stored ones,
-    /// which the f32 re-score of a query's best texts then corrects.
+    /// The last `vector` row of this handle's snapshot, of any space.
+    pub fn last_row(&self) -> Result<i64> {
+        self.conn
+            .scalar("SELECT coalesce(max(id), 0) FROM vectors.vector", [])
+    }
+
+    /// Every vector of `space` in this handle's snapshot, in the compact
+    /// form ([`search`]) and in this process's memory: similarities within
+    /// about 1% of the stored ones, which the f32 re-score of a query's best
+    /// texts then corrects.
     pub fn load(&self, space: impl Into<Space>) -> Result<LoadedVectors> {
-        self.bring(&LoadedVectors::empty(&space.into()))
-    }
-
-    /// `base` brought to this handle's snapshot. The writer raises a key's
-    /// revision once per row it changes ([`raise_revision`]). When the
-    /// revision moved by exactly the number of appended rows, the earlier
-    /// records are shared; a snapshot older than `base` sees its first
-    /// records. Any other change (a refused text, or `vectors.db` put back
-    /// from a copy) reads the snapshot whole.
-    pub fn bring(&self, base: &LoadedVectors) -> Result<LoadedVectors> {
         let _read = self.read_transaction()?;
-        let space = Space {
-            name: base.key.clone(),
-            keys: base.keys.clone(),
-        };
+        let space = space.into();
         let revision = self.revision(&space)?;
-        if revision < base.revision {
-            let last: i64 = self
-                .conn
-                .scalar("SELECT coalesce(max(id), 0) FROM vectors.vector", [])?;
-            if let Some(part) = base.until(last, revision) {
-                return Ok(part);
-            }
-        } else if let Some(extension) = base.extended(revision) {
-            let loaded = self.read_after(extension, base.through())?;
-            if base.vectors() == 0
-                || revision.checked_sub(base.revision) == i64::try_from(loaded.rows_read).ok()
-            {
-                return Ok(loaded);
-            }
-            let mut whole = self.read_whole(&space, revision)?;
-            whole.rows_read += loaded.rows_read;
-            return Ok(whole);
-        }
-        self.read_whole(&space, revision)
+        let mut records = Vec::new();
+        let (dims, count) = self.write_records(&space, 0, 0, &mut records)?;
+        let records = search::Records::Memory(records);
+        LoadedVectors::new(&space, revision, dims, records, count, None)
     }
 
-    fn read_whole(&self, space: &Space, revision: i64) -> Result<LoadedVectors> {
-        let extension = LoadedVectors::empty(space)
-            .extended(revision)
-            .expect("an empty set is whole");
-        let mut whole = self.read_after(extension, 0)?;
-        whole.reread = true;
-        whole.extends = None;
-        Ok(whole)
-    }
-
-    fn read_after(&self, mut extension: search::Extension, through: i64) -> Result<LoadedVectors> {
-        let (key, keys) = extension.space();
-        crate::fault::check("vectors.read", &key)?;
-        let _flow = self
-            .conn
-            .each(&SpaceVector::AFTER_ID, params![keys, through], |row| {
-                let dims = usize::try_from(row.dims).unwrap_or(0);
-                let expected = match extension.dims() {
-                    0 => dims,
-                    known => known,
-                };
-                if dims != expected {
+    /// Writes the compact records of `space`'s rows after `through` to `out`
+    /// as they are read. Returns the values each stored vector has (`dims`,
+    /// unless that is 0 for not known) and the number of records.
+    fn write_records(
+        &self,
+        space: &Space,
+        through: i64,
+        mut dims: usize,
+        out: &mut dyn std::io::Write,
+    ) -> Result<(usize, usize)> {
+        let key = &space.name;
+        crate::fault::check("vectors.read", key)?;
+        let mut count = 0;
+        let _flow = self.conn.each(
+            &SpaceVector::AFTER_ID,
+            params![space.keys_json()?, through],
+            |row| {
+                let found = usize::try_from(row.dims).unwrap_or(0);
+                if dims == 0 {
+                    dims = found;
+                }
+                if found != dims {
                     return Err(StoreError::stored_data(format!(
-                        "a stored vector under {key} has {dims} values, not {expected}"
+                        "a stored vector under {key} has {found} values, not {dims}"
                     )));
                 }
                 if row.vector.len() != dims * 4 {
@@ -987,10 +967,13 @@ impl Vectors {
                         dims * 4
                     )));
                 }
-                extension.push(row.id, &row.text_hash, &floats(&row.vector))?;
+                let record = search::record_of(row.id, &row.text_hash, &floats(&row.vector))?;
+                out.write_all(&record)?;
+                count += 1;
                 Ok(ControlFlow::Continue(()))
-            })?;
-        Ok(extension.finish())
+            },
+        )?;
+        Ok((dims, count))
     }
 
     /// Every key that holds a vector or a refused text. A key counts its
@@ -1028,7 +1011,8 @@ fn floats(bytes: &[u8]) -> Vec<f32> {
 /// Raises `key`'s revision by `changed`, the `vector` and `vector_failure`
 /// rows of the key this transaction inserted, changed or deleted, in the
 /// same transaction. A loaded copy compares the revision with the rows it
-/// read after its last id ([`Vectors::bring`]), so every changed row counts.
+/// read after its last id ([`SearchFile::bring`]), so every changed row
+/// counts.
 fn raise_revision(tx: &Connection, key: &str, changed: i64) -> Result<()> {
     if changed == 0 {
         return Ok(());

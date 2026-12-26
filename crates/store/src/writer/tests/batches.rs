@@ -3,7 +3,7 @@
 //! not commit leaves.
 use super::*;
 use crate::fault::{self, Action};
-use crate::staging::PreparedBatch;
+use crate::fixture::changes::PreparedBatch;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -83,8 +83,10 @@ fn archive_commit_returns_while_the_index_commit_is_held() {
         .unwrap();
     assert!(fault::wait_held_within(Duration::from_secs(30)));
     let (sent, received) = std::sync::mpsc::sync_channel(1);
-    let ready =
-        std::thread::spawn(move || sent.send(sender.archive().commit_group(original)).unwrap());
+    let ready = std::thread::spawn(move || {
+        sent.send(sender.archive().commit_batches(original))
+            .unwrap()
+    });
     let result = received.recv_timeout(Duration::from_secs(5));
     let index_was_held = fault::held();
     drop(release);
@@ -327,7 +329,18 @@ fn atomic_members_share_one_commit_and_rollback() {
             .map(|(stored, batch)| {
                 (
                     Ok(stored.clone()),
-                    ParsedBatch::prepare(&sender, batch.clone(), &[]).unwrap(),
+                    ParsedBatch::prepare(
+                        &sender,
+                        ParsedChain {
+                            input: batch.input.clone(),
+                            chain: stored.chain,
+                            length: stored.length,
+                        },
+                        batch.parse.clone(),
+                        InFlight::default(),
+                        &[],
+                    )
+                    .unwrap(),
                 )
             })
             .unzip();
@@ -413,7 +426,7 @@ fn a_unit_refused_mid_batch_answers_the_units_before_it_as_stale() {
     let w = test_archive();
     let pending = group(&w, &["first", "refused", "last"]);
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
-    let before = record();
+    let before = facts().log;
     fault::arm("write.unit_rows", "refused", Action::Refuse, 0, 1);
     let answers = w.writer.store_group(pending).unwrap();
     fault::clear();
@@ -433,7 +446,7 @@ fn a_unit_refused_mid_batch_answers_the_units_before_it_as_stale() {
         read(&w),
         BTreeMap::from([("last".into(), vec!["claude-code:last".into()])])
     );
-    let after = record();
+    let after = facts().log;
     assert_eq!(after.units_refused - before.units_refused, 1);
     assert_eq!(after.batches_lost - before.batches_lost, 1);
 }
@@ -828,9 +841,9 @@ fn a_log_past_its_limit_holds_catch_up_until_the_reader_ends() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-    let record = crate::writer::record();
-    assert!(record.copies_stopped_short > 0);
-    assert!(record.log_held > Duration::ZERO);
+    let log = facts().log;
+    assert!(log.copies_stopped_short > 0);
+    assert!(log.held_seconds > 0.0);
 }
 
 /// A reader that outlasts the hold does not stop the writer: past the hold
@@ -853,6 +866,175 @@ fn the_writer_goes_on_after_the_hold() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(crate::writer::record().largest_log_bytes > LIMIT);
+    assert!(facts().log.largest_log_bytes > LIMIT);
     reader.execute_batch("COMMIT").unwrap();
+}
+
+/// Whether `session`'s summaries are applied by what the writer does from
+/// here on by itself.
+fn summarized(w: &TestArchive, session: &str) -> bool {
+    let commits = w.writer.sender().completion_commits();
+    let index = crate::archive::open_read(&w.archive.paths.index_db()).unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let due: bool = index
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM summary_pending p
+                               JOIN session s ON s.pk = p.session_pk WHERE s.native_id = ?1)",
+                [session],
+                |row| row.get(0),
+            )
+            .unwrap();
+        if !due {
+            return true;
+        }
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if commits.recv_timeout(left).is_err() {
+            return false;
+        }
+    }
+}
+
+/// The problems status names for the summary worker.
+fn summary_problems() -> Vec<String> {
+    crate::activity::threads(Duration::MAX)
+        .iter()
+        .filter_map(|thread| thread.worker.as_ref()?.problem(&thread.name))
+        .collect()
+}
+
+/// Status says why until a pass succeeds, and the next change of any
+/// session has the refused one summarized too.
+#[test]
+fn a_refused_summary_write_shows_and_is_made_with_the_next_commit() {
+    let w = test_archive();
+    w.writer.index_filled();
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    let refused = group(&w, &["refused"]);
+    let next = group(&w, &["next"]);
+    fault::arm("summary.before_apply", "", Action::Refuse, 0, 1);
+    for answer in w.writer.store_group(refused).unwrap() {
+        answer.unwrap();
+    }
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while summary_problems().is_empty() && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let shown = summary_problems();
+    fault::clear();
+    assert!(
+        matches!(shown.as_slice(), [only] if only.contains("injected refusal")),
+        "{shown:?}"
+    );
+    for answer in w.writer.store_group(next).unwrap() {
+        answer.unwrap();
+    }
+    assert!(summarized(&w, "refused") && summarized(&w, "next"));
+    // Answered once the pass before it has ended.
+    w.writer.summarize().unwrap();
+    assert_eq!(summary_problems(), Vec::<String>::new());
+}
+
+/// Summaries join the open batch, and one that rolls back takes them along.
+#[test]
+fn summaries_in_a_lost_batch_are_made_again_without_new_input() {
+    let w = test_archive();
+    w.writer.index_filled();
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    let first = group(&w, &["first"]);
+    let second = group(&w, &["second"]);
+    let summary = w.writer.sender().pause_summary_for_test();
+    for answer in w.writer.store_group(first).unwrap() {
+        answer.unwrap();
+    }
+    summary.wait().unwrap();
+    fault::arm("write.batch_commit", "", Action::Fail, 0, 1);
+    let written = w.writer.enqueue_group(second, Waits::Nobody).unwrap();
+    written.recv().unwrap();
+    summary.release();
+    let completed = summarized(&w, "first");
+    fault::clear();
+    assert!(completed, "the summaries of the lost batch are still due");
+    assert_eq!(read(&w).len(), 1);
+}
+
+/// A batch can hold a session's summaries and rows that make them due again.
+/// A pass leaves out a session whose summaries are not committed yet, so the
+/// one its commit asks for must come after they are.
+#[test]
+fn a_session_changed_in_the_batch_of_its_summaries_is_summarized_again() {
+    let w = test_archive();
+    w.writer.index_filled();
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    let first = group(&w, &["first"]);
+    // It has no session, so no summary of its own keeps the worker busy.
+    let document = super::documents::document("blocker", "no session", 1);
+    let blocker = super::documents::doc_batch("blocker", document);
+    let more = batch(
+        "more",
+        Route::Live,
+        0,
+        vec![row(
+            0,
+            text_message("more", "first", Role::User, "more", None),
+        )],
+        &["first"],
+    );
+    let stored = |reading: Batch, bytes: [u8; 100]| -> Vec<_> {
+        let bytes = w.archive.prepare_bytes(bytes.as_slice()).unwrap();
+        w.commit_readings([(reading, bytes)])
+            .unwrap()
+            .into_iter()
+            .map(|(_, parse)| PreparedBatch::new(parse, vec![]))
+            .collect()
+    };
+    let (blocker, more) = (stored(blocker, [b'b'; 100]), stored(more, [b'm'; 100]));
+    let summary = w.writer.sender().pause_summary_for_test();
+    for answer in w.writer.store_group(first).unwrap() {
+        answer.unwrap();
+    }
+    summary.wait().unwrap();
+
+    // While the writer is held, the session's summaries and its next rows
+    // queue up for one batch.
+    fault::arm("write.input", "blocker", Action::Hold, 0, 1);
+    let release = fault::ReleaseOnDrop;
+    let blocked = w.writer.enqueue_group(blocker, Waits::Reader).unwrap();
+    fault::wait_held();
+    let written = w.writer.enqueue_group(more, Waits::Reader).unwrap();
+    summary.release();
+    std::thread::sleep(Duration::from_millis(200));
+    // The blocker's batch passes; the next one is held once it committed.
+    fault::arm("write.batch_answered", "", Action::Hold, 1, 1);
+    fault::release_held();
+    blocked.recv().unwrap();
+    fault::wait_held();
+    // Long enough for a pass asked for too early to come and go.
+    std::thread::sleep(Duration::from_millis(200));
+    drop(release);
+    for answer in written.recv().unwrap() {
+        answer.unwrap();
+    }
+    let completed = summarized(&w, "first");
+    fault::clear();
+    assert!(completed, "the session's new rows are not summarized");
+}
+
+/// An archive commit ends the open batch of a serving index. Its own commits
+/// must not, or each batch would cut the next one short.
+#[test]
+fn an_index_commit_is_not_announced_as_an_archive_commit() {
+    let w = test_archive();
+    let parses = group(&w, &["first"]);
+    let archive = w.writer.archive().commit_reader().subscribe(|| {});
+    let readers = w.writer.completion_commits();
+    for answer in w.writer.store_group(parses).unwrap() {
+        answer.unwrap();
+    }
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    assert!(readers.try_recv().unwrap().content);
+    assert!(archive.try_recv().is_err());
+    group(&w, &["second"]);
+    assert!(archive.try_recv().unwrap().content);
+    assert!(readers.try_recv().unwrap().content);
 }

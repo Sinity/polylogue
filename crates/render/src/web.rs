@@ -118,7 +118,7 @@ pub fn read(
         dt { "Authored" } dd { (page.snapshot.read_position.authored) }
         dt { "Queries" } dd { (page.snapshot.read_position.queries) }
         dt { "Ran at" } dd { (page.snapshot.ran_at) }
-        dt { "Up to date" } dd { (!polylogue_model::missing::degrades(&page.snapshot.missing)) }
+        dt { "Up to date" } dd { (page.snapshot.missing.is_empty()) }
     } } };
     // A target with several views has a rail: its views, and where the page
     // was read. One with a single view (a query's rows, a note) reads at
@@ -299,8 +299,7 @@ fn navigation(current: Option<Section>) -> [web_shell::Navigation<'static>; 3] {
 
 fn missing_notice(missing: &[Missing], command: &str) -> Markup {
     html! { @for item in missing {
-        @let state = if item.is_note() { "note" } else { "behind" };
-        (web_shell::values::view_state(state, &item.sentence(), command))
+        (web_shell::values::view_state("behind", &item.sentence(), command))
     } }
 }
 

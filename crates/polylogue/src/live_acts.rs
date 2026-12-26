@@ -10,7 +10,7 @@ use polylogue_model::JsonExt as _;
 use polylogue_model::LockExt as _;
 use polylogue_model::SessionId;
 use polylogue_model::live::LiveFacts;
-use polylogue_model::live::channel::Probe;
+use polylogue_model::live::channel::{Probe, Running};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -1138,56 +1138,58 @@ impl LiveActs {
 /// What the act channels know about a session's harness: whether
 /// Polylogue hosts it, whether its live events show the hook installed,
 /// whether the installed harness asks the permission hook, whether it
-/// has a headless resume, and whether its live state is settled.
+/// has a headless resume, and whether it runs.
 pub(crate) fn probe(
     acts: &LiveActs,
     session: &SessionId,
     facts: &LiveFacts,
     subagent: bool,
-    settled: bool,
-    may_run: bool,
+    found: &crate::daemon::service::acts::Found,
 ) -> Probe {
-    let harness = session.origin().as_str().to_owned();
+    let declared = polylogue_model::live::channel::harness(session.origin().as_str());
     let hosted = acts.is_hosted(session);
-    let declared_inbox = polylogue_model::live::channel::harness(&harness).is_some_and(|h| h.inbox);
-    // The harness's own live record of the session's process, read now; a
-    // hosted session or a subagent has its own routes.
-    let reachable = declared_inbox && !subagent && !hosted;
-    let live = (reachable && harness == "claude-code")
-        .then(|| crate::inbox::find(&acts.claude_sessions(), session, &acts.inbox_host()))
-        .flatten();
-    let hooks = match &live {
+    // A hosted session or a subagent has its own routes.
+    let reachable = declared.is_some_and(|h| h.inbox) && !subagent && !hosted;
+    let inbox = found.inbox.as_ref().filter(|_| reachable);
+    let hooks = match inbox {
         Some(inbox) => crate::hook::ran_in(&acts.spool, &inbox.process),
         None => facts.root.is_some() || facts.hook_activity.is_some(),
     };
-    // A Codex thread's state is its app-server's word, asked only for a
-    // session that may be running: an ended or stale one is resumed, not
-    // queued to.
-    let (inbox, idle) = match &live {
-        Some(found) => (true, found.idle),
-        None if reachable && harness == "codex" && may_run => codex_thread(acts, session),
-        None => (false, None),
+    // Hosting is read again here: a connection opened since still means that
+    // nothing resumes the session.
+    let mut running = match found.running {
+        Running::LiveRecord => Running::LiveRecord,
+        _ if hosted => Running::Hosted,
+        running => running,
     };
+    let mut idle = inbox.and_then(|inbox| inbox.idle);
+    // A Codex thread's state is its app-server's word, asked only for a
+    // session that may be running: a stopped one is resumed, not queued to.
+    if reachable
+        && session.origin().as_str() == crate::hook::Harness::Codex.origin()
+        && matches!(running, Running::Archive | Running::Unsettled)
+        && let Some(says) = codex_thread(acts, session)
+    {
+        running = Running::LiveRecord;
+        idle = Some(says);
+    }
     Probe {
-        subagent,
-        settled,
-        inbox,
-        idle,
+        harness: session.origin().as_str().to_owned(),
         hosted,
         hooks,
-        permission_hook: polylogue_model::live::channel::harness(&harness)
-            .is_some_and(|h| h.permission_hook().is_some())
+        permission_hook: declared.is_some_and(|h| h.permission_hook().is_some())
             && acts.permission_hook(),
-        headless_resume: polylogue_model::live::channel::harness(&harness)
-            .is_some_and(|h| h.headless_resume.is_some()),
-        harness,
+        headless_resume: declared.is_some_and(|h| h.headless_resume.is_some()),
+        subagent,
+        running,
+        idle,
     }
 }
 
-/// Whether Codex's app-server has the thread loaded, and whether it says
-/// the thread is idle, asked now (`thread/read`); an app-server that does
-/// not answer has no inbox for it.
-fn codex_thread(acts: &LiveActs, session: &SessionId) -> (bool, Option<bool>) {
+/// For a thread Codex's app-server has loaded, whether it says the thread
+/// is idle, asked now (`thread/read`); an app-server that does not answer
+/// has no inbox for it.
+fn codex_thread(acts: &LiveActs, session: &SessionId) -> Option<bool> {
     let status = acts
         .codex_for_act()
         .and_then(|socket| CodexConnection::open(&socket))
@@ -1204,9 +1206,8 @@ fn codex_thread(acts: &LiveActs, session: &SessionId) -> (bool, Option<bool>) {
                 .map(str::to_owned)
         });
     match status.as_deref() {
-        None | Some("notLoaded") => (false, None),
-        Some("idle") => (true, Some(true)),
-        Some(_) => (true, Some(false)),
+        None | Some("notLoaded") => None,
+        Some(status) => Some(status == "idle"),
     }
 }
 

@@ -16,23 +16,23 @@ fn row_ids(value: &Value) -> BTreeSet<String> {
 #[test]
 fn in_ignores_unknown_group_values_and_keeps_unknown_left_values_unknown() {
     let w = morrow();
-    let set = "sessions where origin:codex | group by cwd";
-    // Both Codex sessions have an unknown cwd. Known cwd values are not members.
+    let set = "sessions where origin:chatgpt | group by cwd";
+    // The ChatGPT session has an unknown cwd. Known cwd values are not members.
     assert_eq!(
         q(&w, &format!("sessions where kind:* cwd in ({set})"))["count"],
         0
     );
     assert_eq!(
         ids(&q(&w, &format!("sessions where kind:* NOT cwd in ({set})"))),
-        ["#4", "#2", "#1"]
+        ["#6", "#5", "#4", "#2", "#1"]
     );
-    let empty = "sessions where origin:codex repo:absent | group by cwd";
+    let empty = "sessions where origin:chatgpt repo:absent | group by cwd";
     assert_eq!(
         ids(&q(
             &w,
             &format!("sessions where kind:* NOT cwd in ({empty})")
         )),
-        ["#4", "#2", "#1"]
+        ["#6", "#5", "#4", "#2", "#1"]
     );
 }
 

@@ -344,3 +344,33 @@ fn a_web_chat_session_names_its_provider_page() {
         assert_eq!(conversation_url(&session), None);
     }
 }
+
+/// The path is a declared one, with an optional closing `/`; the ID in it is
+/// the provider's, kept as it is spelled.
+#[test]
+fn a_conversation_path_is_read_as_declared() {
+    for (url, session) in [
+        ("https://www.chatgpt.com/c/demo/", "chatgpt:demo"),
+        ("https://chatgpt.com/g/g-p-project/c/demo", "chatgpt:demo"),
+        ("https://chatgpt.com/c/a%61b@c", "chatgpt:a%61b@c"),
+        ("https://chatgpt.com/c/a%2Fb", "chatgpt:a%2Fb"),
+    ] {
+        assert_eq!(
+            conversation_query_session(url),
+            Some(polylogue_model::SessionId::parse(session).unwrap()),
+            "{url}"
+        );
+    }
+    for url in [
+        "https://chatgpt.com/c/",
+        "https://chatgpt.com/c/demo//",
+        "https://chatgpt.com/c/demo/more",
+        "https://chatgpt.com//c/demo",
+        "https://chatgpt.com/chat/demo",
+        "https://chatgpt.com/g//c/demo",
+        "https://www.www.chatgpt.com/c/demo",
+        "chatgpt.com/c/demo",
+    ] {
+        assert_eq!(conversation_query_session(url), None, "{url}");
+    }
+}

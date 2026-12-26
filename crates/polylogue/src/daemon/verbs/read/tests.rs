@@ -105,7 +105,7 @@ fn a_continuation_carries_every_option_of_its_step() {
     ]
     .map(str::to_owned);
     let parsed = crate::cli::line::parse(&words, false).unwrap();
-    let call = crate::cli::run_line::request(&parsed).unwrap();
+    let call = parsed.sent().unwrap();
     assert!(call.cursor.is_none());
     let rows: Rows = serde_json::from_value(call.arguments).unwrap();
     let [Step::Read(step)] = rows.steps.as_slice() else {

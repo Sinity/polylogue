@@ -46,7 +46,7 @@ fn exact_revisions_are_distinguishable_and_missing_selection_stays_empty() {
         input,
         "claude-code",
         Change::Appended { from: 10 },
-        None,
+        at(),
         &bytes(10),
         20,
     );

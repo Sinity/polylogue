@@ -42,20 +42,7 @@ pub(super) fn inbox_send(
             .transcript
             .as_deref()
             .and_then(|path| transcript_offset(d, session, path));
-        consume(
-            d,
-            invocation,
-            &new_request_id(),
-            session,
-            Mailbox::BeginInbox {
-                id: delivery.to_owned(),
-                anchor: pinned
-                    .as_ref()
-                    .map(TranscriptOffset::encode)
-                    .transpose()
-                    .map_err(Failure::io)?,
-            },
-        )?;
+        begin_inbox(d, invocation, session, delivery, pinned.as_ref())?;
         invocation.check_parent_lifetime()?;
         Ok(())
     };
@@ -88,6 +75,25 @@ pub(super) fn inbox_send(
         return Ok(true);
     }
     Ok(false)
+}
+
+/// Records that the message is about to be written to an inbox, and where the
+/// recipient's transcript ended by then. The write may arrive from here on.
+pub(super) fn begin_inbox(
+    d: &Daemon,
+    invocation: &Invocation,
+    session: &SessionId,
+    delivery: &str,
+    anchor: Option<&TranscriptOffset>,
+) -> Result<(), Failure> {
+    let begin = Mailbox::BeginInbox {
+        id: delivery.to_owned(),
+        anchor: anchor
+            .map(TranscriptOffset::encode)
+            .transpose()
+            .map_err(Failure::io)?,
+    };
+    consume(d, invocation, &new_request_id(), session, begin).map(drop)
 }
 
 /// Ask the single observer to advance. Only a committed confirmation

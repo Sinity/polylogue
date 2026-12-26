@@ -237,7 +237,7 @@ fn mcp_schemas_follow_the_arguments() {
 fn line_listing_carries_its_selection_and_page_size() {
     let words = ["sessions", "--page-size", "5"].map(str::to_owned);
     let parsed = crate::cli::line::parse(&words, false).unwrap();
-    let request = crate::cli::run_line::request(&parsed).unwrap();
+    let request = parsed.sent().unwrap();
     assert_eq!(request.operation, "rows");
     let rows: crate::protocol::line::Rows = serde_json::from_value(request.arguments).unwrap();
     assert_eq!(rows.selection.as_deref(), Some("sessions"));
@@ -259,7 +259,7 @@ fn request_id_travels_beside_the_arguments_on_every_surface() {
     ]
     .map(str::to_owned);
     let parsed = crate::cli::line::parse(&words, false).unwrap();
-    let request = crate::cli::run_line::request(&parsed).unwrap();
+    let request = parsed.sent().unwrap();
     assert_eq!(request.request_id, "retry-one");
     assert_eq!(
         request.arguments["steps"],

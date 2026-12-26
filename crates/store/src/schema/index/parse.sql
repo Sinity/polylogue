@@ -15,7 +15,9 @@ CREATE TABLE parse_state (
   used              INTEGER NOT NULL DEFAULT 0,
   skipped           INTEGER NOT NULL DEFAULT 0,
   unreadable        INTEGER NOT NULL DEFAULT 0,
-  parser_state      BLOB,                    -- what the parser carries at parsed_length
+  -- Whether parser_checkpoint holds what the parser carries at parsed_length;
+  -- without it the next parse reads the chain from its start.
+  resumes           INTEGER NOT NULL DEFAULT 0 CHECK (resumes IN (0, 1)),
   failure_kind      TEXT,
   failure_detail    TEXT,
   -- The number of the chain's latest revision the index has taken in: how
@@ -26,14 +28,25 @@ CREATE TABLE parse_state (
   -- activity time of its input in the catch-up order once it is parsed,
   -- which is its file's time until then.
   stated_activity_at   INTEGER,
-  -- Index unit that supplied this chain's names and parser checkpoint.
-  incarnation       INTEGER NOT NULL DEFAULT 0,
+  commit_number     INTEGER NOT NULL DEFAULT 0, -- the index commit that last wrote this state
   -- A requested reread does not change which parser produced the visible rows.
   force_reparse     INTEGER NOT NULL DEFAULT 0 CHECK (force_reparse IN (0, 1)),
   PRIMARY KEY (input_pk, chain),
-  CHECK ((failure_kind IS NULL) = (failure_detail IS NULL))
+  CHECK ((failure_kind IS NULL) = (failure_detail IS NULL)),
+  CHECK ((state = 'failed') = (failure_kind IS NOT NULL)),
+  CHECK (resumes = 0 OR state = 'parsed')
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX parse_state_failed ON parse_state(failure_kind) WHERE state = 'failed';
+
+-- What the parser carries at a chain's parsed_length. Apart from parse_state,
+-- whose rows every count of files reads: one checkpoint can take hundreds of
+-- kilobytes. An export's holds how many of its deliveries are committed.
+CREATE TABLE parser_checkpoint (
+  input_pk          INTEGER NOT NULL REFERENCES input_key(pk),
+  chain             INTEGER NOT NULL,
+  state             BLOB NOT NULL,
+  PRIMARY KEY (input_pk, chain)
+) STRICT, WITHOUT ROWID;
 
 -- One chain's statement of a session (model Session as JSON, merged in byte order).
 CREATE TABLE session_parse (
@@ -63,7 +76,7 @@ CREATE TABLE message_alias (
   chain             INTEGER NOT NULL,
   name              TEXT NOT NULL,
   target            TEXT,
-  source_start      INTEGER NOT NULL,
+  source_start      INTEGER NOT NULL CHECK (source_start >= 0),
   source_length     INTEGER NOT NULL CHECK (source_length >= 0),
   PRIMARY KEY (input_pk, chain, name)
 ) STRICT, WITHOUT ROWID;
@@ -94,7 +107,7 @@ CREATE TABLE document_parse (
   chain             INTEGER NOT NULL,
   document_id       TEXT NOT NULL,
   route             TEXT NOT NULL,
-  source_start      INTEGER NOT NULL,
+  source_start      INTEGER NOT NULL CHECK (source_start >= 0),
   source_length     INTEGER NOT NULL CHECK (source_length >= 0),
   at                INTEGER,
   at_details        BLOB NOT NULL,
@@ -284,22 +297,30 @@ CREATE TABLE text (
 ) STRICT;
 CREATE INDEX text_group_member ON text(group_id);
 
--- Facts parses of repository lookups and of exports state: a recompute of
+-- Facts parses of directories and of exports state: a recompute of
 -- the parse group refills them as the chains are read again.
 
--- One chain's statement of which repository a directory is, from
--- polylogue-repo-lookup inputs.
-CREATE TABLE repository (
+-- One chain's statement of what a directory was at a time: it held a
+-- checkout, was inside one, or was outside any. Statements of different
+-- times stand side by side; the group `places` composes them.
+CREATE TABLE directory_statement (
   input_pk          INTEGER NOT NULL REFERENCES input_key(pk),
   chain             INTEGER NOT NULL,
-  path              TEXT NOT NULL,           -- the directory holding .git
-  remote            TEXT,
-  root_commits      TEXT NOT NULL,           -- JSON array, sorted
-  PRIMARY KEY (input_pk, chain, path)
+  position          INTEGER NOT NULL,        -- its place among the chain's statements
+  path              TEXT NOT NULL,           -- without a trailing '/'
+  from_at           INTEGER,                 -- NULL: the source gives no time
+  until_at          INTEGER,                 -- the last time the same was seen
+  was               TEXT NOT NULL,                     -- checkout | inside | outside
+  repository        TEXT,                    -- the normalised remote, else root:HASH; NULL: not stated
+  remote            TEXT,                    -- the remote as recorded
+  root              TEXT,                    -- the first of its sorted root commits
+  main              TEXT,                    -- a linked worktree's main checkout
+  PRIMARY KEY (input_pk, chain, position),
+  CHECK (until_at IS NULL OR until_at >= from_at),
+  CHECK (was <> 'outside' OR repository IS NULL)
 ) STRICT, WITHOUT ROWID;
--- A session's repository is the nearest stored directory above its cwd:
--- paths are stored without a trailing '/', so lookups seek them exactly.
-CREATE INDEX repository_path ON repository(path);
+CREATE INDEX directory_statement_path ON directory_statement(path);
+CREATE INDEX directory_statement_outside ON directory_statement(path) WHERE was = 'outside';
 
 -- One import's latest change: an index commit number that moves whenever its
 -- members, asset metadata or sidecars change.

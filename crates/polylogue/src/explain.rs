@@ -475,8 +475,7 @@ fn entries(subject: &str, unit: Option<Unit>) -> Result<Vec<Value>, String> {
             for harness in HARNESSES {
                 for hosted in [false,true] {
                     if hosted && harness.host.is_none() {continue;}
-                    let probe=declared_probe(harness,hosted);
-                    let route=|act,state|match channel(act,state,&probe) {
+                    let route=|act,state|match channel(act,state,&declared_probe(harness,hosted,state)) {
                         Ok(c)=>json!(c.as_str()),
                         Err(e)=>json!({"refused":e.reason}),
                     };

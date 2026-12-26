@@ -612,7 +612,7 @@ fn ready_preserves_uuid_and_all_envelope_options_in_printed_retries() {
         let (words, _) = line::tests::shell_arguments(&command);
         if call.arguments["selection"] == "sessions" {
             let parsed = line::parse(&words, false).unwrap();
-            let sent = run_line::request(&parsed).unwrap();
+            let sent = parsed.sent().unwrap();
             assert_eq!(sent.request_id, id);
             assert_eq!(sent.deadline, call.deadline);
             assert_eq!(sent.budget_tokens, call.budget_tokens);

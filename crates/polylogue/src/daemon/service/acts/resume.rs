@@ -1,13 +1,14 @@
 //! Headless resumes: one run per session at a time, each queued run decided
 //! from whether its session runs by then.
 use super::mailbox::transfer;
-use super::record::{Waiting, consume, record_outcome, report_outcome, worker};
-use super::running::{Running, running};
+use super::record::{consume, record_outcome, report_outcome, worker};
+use super::running::running;
 use crate::daemon::service::{Daemon, Failure};
 use crate::live_acts::ResumeRun;
 use crate::protocol::acts::NotSentReason;
 use polylogue_model::authored::DeliveryFacts;
 use polylogue_model::live::channel::Channel;
+use polylogue_model::live::channel::Running;
 use polylogue_model::{DeliveryOutcome, SessionId};
 use polylogue_reading::operation::Invocation;
 use polylogue_store::user_writes::{Mailbox, new_request_id};
@@ -22,7 +23,7 @@ pub(super) fn resume_send(
     session: &SessionId,
     delivery: &str,
     pack: &str,
-) -> Result<Waiting, Failure> {
+) -> Result<(), Failure> {
     let argv = crate::live_acts::headless_resume(session, pack);
     let cwd = d
         .reads
@@ -62,12 +63,12 @@ pub(super) fn resume_send(
                 ),
             )?;
             match d.acts.resume(run) {
-                Ok(None) => return Ok(Waiting::Resume),
+                Ok(None) => return Ok(()),
                 Ok(Some(started)) => match started.recv() {
-                    Ok(Ok(())) => return Ok(Waiting::Nowhere),
+                    Ok(Ok(())) => return Ok(()),
                     Ok(Err(message)) => NotSentReason::Failed { message },
                     Err(error) => {
-                        record_outcome(
+                        return record_outcome(
                             d,
                             invocation,
                             delivery,
@@ -78,8 +79,7 @@ pub(super) fn resume_send(
                                     "the resume worker stopped before confirming launch: {error}"
                                 ),
                             ),
-                        )?;
-                        return Ok(Waiting::Nowhere);
+                        );
                     }
                 },
                 Err(message) => NotSentReason::Failed { message },
@@ -91,8 +91,7 @@ pub(super) fn resume_send(
         invocation,
         delivery,
         DeliveryFacts::not_sent(reason, Some(Channel::Resume)),
-    )?;
-    Ok(Waiting::Nowhere)
+    )
 }
 
 /// Runs a session's resumed run, then each run queued behind it.
@@ -227,13 +226,18 @@ pub(super) fn queued_run(
     state: Option<&polylogue_store::LiveSession>,
     ended_at: i64,
 ) -> QueuedRun {
-    match running(d, reader, session, state) {
+    let found = running(d, reader, session, state);
+    match found.running {
         Running::Stopped => QueuedRun::Resume,
         Running::Unsettled | Running::Absent => QueuedRun::Wait,
-        Running::LiveRecord(inbox) if crate::hook::ran_in(&d.acts.spool, &inbox.process) => {
+        Running::LiveRecord
+            if found
+                .inbox
+                .is_some_and(|inbox| crate::hook::ran_in(&d.acts.spool, &inbox.process)) =>
+        {
             QueuedRun::Hook
         }
-        Running::LiveRecord(_) => QueuedRun::Wait,
+        Running::LiveRecord => QueuedRun::Wait,
         Running::Hosted | Running::Archive => {
             let active_since = state.is_some_and(|state| {
                 state

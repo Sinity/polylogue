@@ -80,40 +80,69 @@ polylogue_model::stored_names! {
     }
 }
 
-/// One session a message went to.
+polylogue_model::stored_names! {
+    /// Which act on a session a report is of.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Act {
+        Message => "message",
+        Answer => "answer",
+        Interrupt => "interrupt",
+        /// The first turn of a session Polylogue starts and hosts.
+        Start => "start",
+    }
+}
+
+/// What came of one act on one session, read from the act's delivery. The
+/// first reply and every repeat of the request report it alike.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct DeliveredSession {
+pub struct ActReport {
+    pub act: Act,
     pub session: SessionId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delivery: Option<String>,
+    pub delivery: String,
+    /// Absent when no channel took it, and for an act recorded before
+    /// channels were typed whose record did not say
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<Channel>,
     pub outcome: ActOutcome,
     /// Why it was not sent
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<NotSentReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancellation: Option<AnswerCancellation>,
     /// What the outcome means here: when a prepared message reaches its
     /// session, what left it unconfirmed, or that this repeats an act
     /// accepted earlier
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
-    /// The role whose new instance the message started
+    /// The request answered, `request:SESSION#AT`
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub started: Option<String>,
+    pub request: Option<String>,
+    /// The role a started session is an instance of
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// The session whose work a started session continues
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub briefed_from: Option<SessionId>,
+    /// The message it continues from
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+    /// The interrupt of the session it continues, with `--stop-source`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_source: Option<Box<command_surface::Answer<ActReport>>>,
+    pub undo: String,
 }
 
 pub use polylogue_model::delivery::NotSentReason;
 
-/// A message sent to one address: the message annotation (none when it
-/// started a role's instance) and each session it went to.
+/// A message: its annotation (none when it started a role's instance) and
+/// each session it went to.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SendReply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
-    pub deliveries: Vec<DeliveredSession>,
-    pub undo: String,
+    pub deliveries: Vec<ActReport>,
 }
 
 /// What one recipient of `send` got: a session's message, or a web chat's
@@ -158,95 +187,12 @@ pub struct AnswerCancellation {
     pub options: Vec<String>,
 }
 
-/// An answer to a session's pending request.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct AnswerReply {
-    pub delivery: String,
-    /// The request answered, `request:SESSION#AT`
-    pub request: String,
-    /// The channel the answer took; absent for one recorded before channels
-    /// were typed whose record did not say
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub channel: Option<Channel>,
-    pub outcome: ActOutcome,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cancellation: Option<AnswerCancellation>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub note: Option<String>,
-    pub undo: String,
-}
-
-/// A stopped turn.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct InterruptReply {
-    pub session: SessionId,
-    pub delivery: String,
-    pub channel: Channel,
-    pub outcome: ActOutcome,
-    /// What left the outcome unconfirmed, or that this repeats an earlier
-    /// interrupt
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub note: Option<String>,
-    pub undo: String,
-}
-
-/// A session Polylogue started and hosts, over the protocol it holds.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct StartedSession {
-    pub session: SessionId,
-    pub delivery: String,
-    pub channel: Channel,
-    /// What the first turn's delivery records: `delivered`, or, for a
-    /// repeated request, whatever its record says, `unknown` when nothing
-    /// confirmed it
-    pub outcome: ActOutcome,
-    /// Why the outcome is not `delivered`
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub note: Option<String>,
-    /// The role it is an instance of
-    pub role: Option<String>,
-    pub undo: String,
-}
-
-/// What `start` began: a hosted session, or a web chat's new conversation
-/// held as a chat action.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(untagged)]
-pub enum StartReply {
-    Hosted(StartedSession),
-    WebChat(ChatAnswer),
-}
-
-/// A session's work continued in a new hosted session of another harness.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ContinueReply {
-    pub session: SessionId,
-    pub delivery: String,
-    pub channel: Channel,
-    /// What the first turn's delivery records, as for `start`
-    pub outcome: ActOutcome,
-    /// Why the outcome is not `delivered`
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub note: Option<String>,
-    pub briefed_from: SessionId,
-    /// The message the new session continues from
-    pub at: Option<String>,
-    /// The interrupt of the source session, with `--stop-source`
-    pub stop_source: Option<command_surface::Answer<InterruptReply>>,
-    pub undo: String,
-}
-
-/// What `answer`, `interrupt` and `resume --in` did to each session.
+/// What `start`, `answer`, `interrupt` and `resume --in` did to a session,
+/// or the web chat's turn held as a chat action.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum ActReply {
-    Answered(AnswerReply),
-    Interrupted(InterruptReply),
-    Continued(Box<ContinueReply>),
+    Session(Box<ActReport>),
     WebChat(ChatAnswer),
 }
 

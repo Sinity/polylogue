@@ -37,7 +37,7 @@ pub struct SavedResultName {
 }
 
 /// The session columns each field's values come from.
-const SESSION_FIELDS: [&str; 5] = ["origin", "repo", "cwd", "branch", "harness"];
+const SESSION_FIELDS: [&str; 4] = ["origin", "cwd", "branch", "harness"];
 
 impl Reader<'_> {
     /// The values of `field` that start with `prefix`, most common first.
@@ -66,21 +66,23 @@ impl Reader<'_> {
                 }
                 *counts.entry(value).or_default() += n;
             }
-        } else if matches!(field, "project" | "tag") {
+        } else if let Some(population) = match field {
+            "repo" => Some("recorded"),
+            "project" | "worked_in" => Some("worked"),
+            _ => None,
+        } {
+            let of = if field == "repo" { "repo" } else { "project" };
+            let mut statement = conn.prepare(&format!(
+                "SELECT value, count(*) FROM ({}) WHERE value >= ?1 AND value < coalesce(?2, X'') GROUP BY value",
+                crate::places::attribution::sessions_and(of, population)
+            ))?;
+            let mut rows = statement.query(params![prefix, upper])?;
+            while let Some(row) = rows.next()? {
+                self.check()?;
+                counts.insert(row.get(0)?, row.get::<_, i64>(1)? as u64);
+            }
+        } else if field == "tag" {
             let current = crate::annotations::sql::current_annotation("n");
-            // Tags count annotations. Projects count distinct sessions linked
-            // to a tag, including continuations folded in a default listing.
-            let population = if field == "project" {
-                "SELECT substr(tag,9) AS value, count(DISTINCT l.ref) FROM tags
-                 JOIN authored.annotation_link l ON l.annotation=tags.id
-                 WHERE l.role='about' AND l.ref LIKE 'session:%' AND tag LIKE 'project:_%'
-                   AND substr(tag,9)>=?1 AND substr(tag,9)<coalesce(?2,X'') GROUP BY value"
-            } else {
-                "SELECT value, count(*) FROM (
-                     SELECT tag AS value FROM tags
-                     UNION ALL SELECT key FROM tags WHERE key IS NOT NULL AND key<>tag)
-                 WHERE value>=?1 AND value<coalesce(?2,X'') GROUP BY value"
-            };
             let mut statement = conn.prepare(&format!(
                 "WITH tags AS (
                     SELECT n.id, n.key, CASE
@@ -88,7 +90,10 @@ impl Reader<'_> {
                         WHEN json_extract(n.value,'$.value') IS NULL THEN n.key
                         ELSE n.key || ':' || json_extract(n.value,'$.value') END AS tag
                     FROM authored.annotation n WHERE n.kind='tag' AND {current}
-                ) {population}"
+                ) SELECT value, count(*) FROM (
+                     SELECT tag AS value FROM tags
+                     UNION ALL SELECT key FROM tags WHERE key IS NOT NULL AND key<>tag)
+                 WHERE value>=?1 AND value<coalesce(?2,X'') GROUP BY value"
             ))?;
             let mut rows = statement.query(params![prefix, upper])?;
             while let Some(row) = rows.next()? {
@@ -135,9 +140,10 @@ impl Reader<'_> {
         let conn = self.conn()?;
         let title = crate::session_sql::display_title("s");
         let columns = format!(
-            "s.id, s.native_id, coalesce({title}, ''), s.origin, s.repo, s.last_active_at,
+            "s.id, s.native_id, coalesce({title}, ''), s.origin, {}, s.last_active_at,
              (SELECT max(p.id) FROM session p WHERE p.id < s.id),
-             (SELECT min(n.id) FROM session n WHERE n.id > s.id)"
+             (SELECT min(n.id) FROM session n WHERE n.id > s.id)",
+            crate::places::attribution::session("s", "repo")
         );
         let mut statement = conn.prepare(&format!(
             "SELECT {columns} FROM session s WHERE s.id >= ?1 AND s.id < coalesce(?2, X'')"

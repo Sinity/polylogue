@@ -1,4 +1,5 @@
 use super::*;
+use polylogue_store::read::FileState;
 use polylogue_testkit::{ClaudeHome, claude_user};
 use std::collections::BTreeSet;
 use std::io::Read;
@@ -199,7 +200,11 @@ fn status_is_correct_after_a_writer_killed_mid_transaction() {
         assert_eq!(engine.run_until_idle().unwrap().errors, []);
     }
 
-    let status = || w.read(|reader| reader.status(&polylogue_engine::parser_contracts()));
+    let status = || w.read(|reader| reader.status());
+    let files = |state| {
+        w.read(|reader| reader.file_counts(&polylogue_engine::parser_contracts()))
+            .total(state)
+    };
     let figures = |status: &polylogue_store::read::Status| {
         (
             status.sessions,
@@ -216,15 +221,14 @@ fn status_is_correct_after_a_writer_killed_mid_transaction() {
     interrupt_write(&w, "write.index_commit", false);
 
     let (mut engine, _lock) = w.engine(64 << 20);
-    let mut reopened = status();
+    let reopened = status();
     assert_eq!(figures(&reopened), figures(&before));
-    assert_eq!(reopened.parse_states.remove("parsing"), Some(1));
-    assert_eq!(reopened.parse_states, before.parse_states);
+    assert_eq!((files(FileState::Read), files(FileState::NotRead)), (1, 1));
 
     assert_eq!(engine.run_until_idle().unwrap().errors, []);
     let after = status();
     assert_eq!(figures(&after), (2, 2, 2, 0, 0));
-    assert_eq!(after.parse_states.get("done"), Some(&2));
+    assert_eq!((files(FileState::Read), files(FileState::NotRead)), (2, 0));
     assert_eq!(w.texts("second"), ["second body"]);
 }
 
@@ -263,10 +267,12 @@ fn kill_scenario(w: &ClaudeHome) -> std::path::PathBuf {
     export
 }
 
-/// Runs the scenario: a pass, then the import.
+/// Runs the scenario: a pass, then the import and what it left to read, as
+/// an import answers after a while whether or not it was read.
 fn run_kill_scenario(engine: &mut polylogue_engine::Engine, export: &std::path::Path) {
     engine.run_until_idle().unwrap();
     engine.import(&[export.to_path_buf()]).unwrap();
+    engine.run_until_idle().unwrap();
 }
 
 /// What a reader sees of the scenario's sessions.
@@ -287,7 +293,7 @@ struct ScenarioRecord {
     revisions: Vec<(i64, i64, i64)>,
     blobs: Vec<Vec<u8>>,
     counts: (u64, u64, u64, u64),
-    parse_states: std::collections::BTreeMap<String, u64>,
+    files: polylogue_store::read::FileCounts,
 }
 
 fn scenario_record(w: &ClaudeHome) -> ScenarioRecord {
@@ -344,7 +350,7 @@ fn scenario_record(w: &ClaudeHome) -> ScenarioRecord {
             polylogue_store::blobs::read(&catalog, &store, &hash).unwrap()
         })
         .collect();
-    let status = w.read(|reader| reader.status(&polylogue_engine::parser_contracts()));
+    let status = w.read(|reader| reader.status());
     ScenarioRecord {
         commit_numbers,
         revisions,
@@ -355,7 +361,7 @@ fn scenario_record(w: &ClaudeHome) -> ScenarioRecord {
             status.documents,
             status.tool_calls,
         ),
-        parse_states: status.parse_states,
+        files: w.read(|reader| reader.file_counts(&polylogue_engine::parser_contracts())),
     }
 }
 
@@ -375,19 +381,24 @@ fn killed_child() {
     std::process::exit(87);
 }
 
-// The two tests share the declared inventory. Each restart has its
-// own durable directory, so the harness can schedule them independently.
-fn storage_point(point: &str) -> bool {
+// The three tests share the declared inventory: two take the points of their
+// areas, and the last every other one. Each restart has its own durable
+// directory, so the harness can schedule them independently.
+fn write_point(point: &str) -> bool {
+    matches!(point.split('.').next(), Some("index" | "write"))
+}
+
+fn capture_point(point: &str) -> bool {
     matches!(
         point.split('.').next(),
-        Some("capture" | "index" | "segment" | "summary" | "write")
+        Some("capture" | "segment" | "summary")
     )
 }
 
 #[test]
-fn restart_after_kill_at_storage_points() {
+fn restart_after_kill_at_capture_points() {
     check_restarts(
-        storage_point,
+        capture_point,
         &[
             "capture.after_commit",
             "capture.between_put_and_commit",
@@ -395,8 +406,20 @@ fn restart_after_kill_at_storage_points() {
             "segment.after_append",
             "segment.after_sync",
             "summary.before_apply",
+            "summary.computed",
+            "summary.requested_computed",
+        ],
+    );
+}
+
+#[test]
+fn restart_after_kill_at_write_points() {
+    check_restarts(
+        write_point,
+        &[
             "write.archive_commit",
             "write.archive_sync",
+            "write.batch_answered",
             "write.batch_commit",
             "write.catch_up_rows",
             "write.coverage",
@@ -419,10 +442,10 @@ fn contended_point(point: &str) -> bool {
 #[test]
 fn restart_after_kill_at_other_points() {
     check_restarts(
-        |point| !storage_point(point) && !contended_point(point),
+        |point| !write_point(point) && !capture_point(point) && !contended_point(point),
         &[
             "bytes.rows",
-            "catch_up.walk_page",
+            "catch_up.list",
             "export.delivery",
             "import.rows",
             "parse",

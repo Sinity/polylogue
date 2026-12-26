@@ -1,6 +1,6 @@
 //! Translate confirmed local revisions and complete selections into observations.
 use super::*;
-use polylogue_model::{Reference, RevisionReference, authorship::Channel};
+use polylogue_model::{Reference, authorship::Channel};
 use polylogue_reading::operation::Context;
 use polylogue_store::{Reader, read::authored_read::AuthoredRead};
 use shared_signals::{
@@ -65,13 +65,9 @@ fn confirmed(
     machine: &str,
 ) -> Result<Option<Author>, HeldNoticeBody> {
     let reference = annotation.fact.reference();
-    let root = RevisionReference {
-        root: annotation.fact.root.clone(),
-        revision: None,
-    };
     if !reader
-        .annotation_family_state(&root)?
-        .is_some_and(|s| s.heads.as_slice() == std::slice::from_ref(&reference))
+        .annotation_family_heads(&annotation.fact.root)?
+        .is_some_and(|heads| heads.as_slice() == std::slice::from_ref(&annotation.fact.id))
     {
         return Ok(None);
     }
@@ -177,69 +173,64 @@ fn observe(
     let mut seen = BTreeSet::new();
     let mut rows = Vec::new();
     let mut value = None;
-    reader.visit_occurrences(
-        &selection,
-        None,
-        true,
-        |_, row| -> Result<_, HeldNoticeBody> {
-            use std::ops::ControlFlow::Continue;
-            let target = row
-                .hit
-                .or_else(|| polylogue_store::selection::row_reference(program, &row.values));
-            let reference = match target {
-                Some(Reference::Session(session)) => {
-                    Reference::Session(reader.logical_root(&session)?).to_string()
-                }
-                Some(Reference::Delivery(id)) => {
-                    if active.author != Author::Shipped
-                        || reader.delivery(&id)?.is_none_or(|(record, _)| {
-                            record.sender == polylogue_model::DeliverySender::Signal
-                        })
-                    {
-                        return Ok(Continue(()));
-                    }
-                    Reference::Delivery(id).to_string()
-                }
-                Some(reference) => reference.to_string(),
-                None => canonical_json::canonical_hash(
-                    "notice-row",
-                    row.identity
-                        .as_ref()
-                        .ok_or("notice result has no stable identity")?,
-                )
-                .map_err(|e| e.to_string())?
-                .to_hex()
-                .to_string(),
-            };
-            if row.values.get("kind").and_then(|v| v.as_str()) == Some("injected_context")
-                || !seen.insert(reference.clone())
-            {
-                return Ok(Continue(()));
+    reader.visit_occurrences(&selection, true, |_, row| -> Result<_, HeldNoticeBody> {
+        use std::ops::ControlFlow::Continue;
+        let target = row
+            .hit
+            .or_else(|| polylogue_store::selection::row_reference(program, &row.values));
+        let reference = match target {
+            Some(Reference::Session(session)) => {
+                Reference::Session(reader.logical_root(&session)?).to_string()
             }
-            if rows.is_empty() && row.aggregates.len() == 1 {
-                value = row.aggregates.values().next().copied().flatten()
-            } else {
-                value = None
+            Some(Reference::Delivery(id)) => {
+                if active.author != Author::Shipped
+                    || reader.delivery(&id)?.is_none_or(|(record, _)| {
+                        record.sender == polylogue_model::DeliverySender::Signal
+                    })
+                {
+                    return Ok(Continue(()));
+                }
+                Reference::Delivery(id).to_string()
             }
-            let occurrence = Occurrence {
-                id: reference.clone(),
-                period: String::new(),
-            };
-            let observed = evaluator
-                .observed_row(&active.version, &occurrence)
-                .map_or(at, |old| old.observed);
-            rows.push(Row {
-                occurrence,
-                reference,
-                observed,
-                start: None,
-                end: None,
-                origin: Origin::Source,
-                evidence: row.values,
-            });
-            Ok(Continue(()))
-        },
-    )?;
+            Some(reference) => reference.to_string(),
+            None => canonical_json::canonical_hash(
+                "notice-row",
+                row.identity
+                    .as_ref()
+                    .ok_or("notice result has no stable identity")?,
+            )
+            .map_err(|e| e.to_string())?
+            .to_hex()
+            .to_string(),
+        };
+        if row.values.get("kind").and_then(|v| v.as_str()) == Some("injected_context")
+            || !seen.insert(reference.clone())
+        {
+            return Ok(Continue(()));
+        }
+        if rows.is_empty() && row.aggregates.len() == 1 {
+            value = row.aggregates.values().next().copied().flatten()
+        } else {
+            value = None
+        }
+        let occurrence = Occurrence {
+            id: reference.clone(),
+            period: String::new(),
+        };
+        let observed = evaluator
+            .observed_row(&active.version, &occurrence)
+            .map_or(at, |old| old.observed);
+        rows.push(Row {
+            occurrence,
+            reference,
+            observed,
+            start: None,
+            end: None,
+            origin: Origin::Source,
+            evidence: row.values,
+        });
+        Ok(Continue(()))
+    })?;
     Ok(Evaluation {
         rule: active.version.clone(),
         at,
@@ -396,11 +387,8 @@ impl Worker {
                 && !authored.iter().any(|r| r.version.id == old.version.id)
                 && !held.iter().any(|h| h.id.as_ref() == Some(&old.version.id))
                 && !reader
-                    .annotation_family_state(&RevisionReference {
-                        root: root.into(),
-                        revision: None,
-                    })?
-                    .is_some_and(|s| s.withdrawn())
+                    .annotation_family_heads(root)?
+                    .is_some_and(|heads| heads.is_empty())
             {
                 held.push(held_rule(&old.version.id));
             }

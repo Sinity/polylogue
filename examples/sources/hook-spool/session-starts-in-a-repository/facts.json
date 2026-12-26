@@ -1,0 +1,65 @@
+{
+  "sessions": [],
+  "events": [
+    {
+      "session": "claude-code:synthetic",
+      "kind": "hook_session_start",
+      "at": "2026-10-27T00:00:00Z"
+    },
+    {
+      "session": "claude-code:synthetic",
+      "kind": "hook_session_start",
+      "at": "2026-10-27T00:00:00Z"
+    }
+  ],
+  "directories": [
+    {
+      "path": "/work/morrow/code",
+      "at": "2026-10-27T00:00:00Z",
+      "was": {
+        "checkout": {
+          "remote": "https://example.invalid/op/morrow.git",
+          "root_commits": [
+            "abc",
+            "def"
+          ]
+        }
+      }
+    },
+    {
+      "path": "/work/morrow/code",
+      "at": "2026-10-27T00:00:00Z",
+      "was": {
+        "checkout": {
+          "remote": "https://example.invalid/op/morrow.git",
+          "root_commits": [
+            "abc",
+            "def"
+          ]
+        }
+      }
+    },
+    {
+      "path": "/work/trees/morrow-fix",
+      "at": "2026-10-27T00:00:00Z",
+      "was": {
+        "inside": {
+          "remote": "https://example.invalid/op/morrow.git",
+          "root_commits": [
+            "abc",
+            "def"
+          ],
+          "main": "/work/morrow/code"
+        }
+      }
+    }
+  ],
+  "counts": {
+    "records": 2,
+    "used": {
+      "SessionStart": 2
+    },
+    "skipped": {},
+    "unreadable": {}
+  }
+}

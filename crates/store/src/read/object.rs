@@ -79,8 +79,7 @@ impl Reader<'_> {
                 }
             }
             Reference::Run(id) => {
-                let run = self.query_run(id)?;
-                let outcome = self.query_run_outcome(id)?;
+                let (run, outcome) = self.recorded_run(id)?;
                 if outcome.as_ref().is_some_and(|outcome| &outcome.run != id) {
                     return Err(StoreError::stored_data(
                         "stored run completion names another run",
@@ -110,16 +109,6 @@ impl Reader<'_> {
                     ));
                 }
                 crate::query_objects::validate_run(&run)?;
-                if let Some(outcome) = &outcome {
-                    crate::query_objects::validate_run_outcome(outcome)?;
-                    if outcome.binding_hash != run.binding_hash()?
-                        || outcome.run_hash != run.record_hash()?
-                    {
-                        return Err(StoreError::stored_data(
-                            "stored run completion belongs to another execution",
-                        ));
-                    }
-                }
                 ObjectRecord::Run(Box::new(polylogue_model::query_objects::RecordedRun {
                     run,
                     outcome,

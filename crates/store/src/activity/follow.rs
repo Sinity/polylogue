@@ -1,8 +1,8 @@
 //! Commit-following work and its state in the thread activity.
-use crate::{Result, StoreError, completion::CommitSubscription};
+use crate::completion::{CommitWait, Woken};
+use crate::{Result, StoreError};
 use polylogue_model::{Cause, Failure, Timestamp};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The state of a worker that follows committed changes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -28,24 +28,19 @@ impl Worker {
 /// at the time `wake_at` names when no commit comes first (work it put off).
 /// A pass that failed waits for the next commit whatever `wake_at` says, so
 /// a lasting failure neither spins nor takes a new read on every pass. A
-/// halted worker stays visible
-/// until stopped, without attempting its work again. Returns whether its end
-/// was requested or its finite snapshot finished.
+/// halted worker stays visible until stopped, without attempting its work
+/// again. Returns once `commits` is stopped.
 pub fn follow(
     name: &'static str,
-    subscription: Option<&CommitSubscription>,
-    stop: &AtomicBool,
+    commits: &CommitWait,
     now: impl Fn() -> Timestamp,
     changed: impl Fn(),
     wake_at: impl Fn() -> Option<std::time::Instant>,
     mut work: impl FnMut() -> Result<()>,
-) -> bool {
+) {
     let mut state = Worker::Running;
     crate::activity::worker(state.clone());
-    loop {
-        if stop.load(Ordering::Acquire) {
-            return true;
-        }
+    while !commits.stopped() {
         let mut succeeded = false;
         if !matches!(state, Worker::Halted { .. }) {
             match work() {
@@ -59,8 +54,8 @@ pub fn follow(
                     }
                 }
                 Err(error) => {
-                    if stop.load(Ordering::Acquire) || matches!(error, StoreError::Stopped) {
-                        return true;
+                    if commits.stopped() || matches!(error, StoreError::Stopped) {
+                        return;
                     }
                     // A replacement ends the old read. Its next commit
                     // gives the follower new work, as when the index builds.
@@ -88,20 +83,8 @@ pub fn follow(
                 }
             }
         }
-        let Some(subscription) = subscription else {
-            return matches!(state, Worker::Running);
-        };
-        let woken = match succeeded.then(&wake_at).flatten() {
-            Some(at) => match subscription
-                .recv_timeout(at.saturating_duration_since(std::time::Instant::now()))
-            {
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(()),
-                _ => Ok(()),
-            },
-            None => subscription.recv().map(drop).map_err(drop),
-        };
-        if woken.is_err() {
-            return stop.load(Ordering::Acquire);
+        if commits.wait(succeeded.then(&wake_at).flatten()) == Woken::Stopped {
+            return;
         }
     }
 }

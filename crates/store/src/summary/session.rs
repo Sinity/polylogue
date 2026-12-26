@@ -1,5 +1,5 @@
 //! A session's own columns (kind, title, working directories, branch,
-//! tool version, start, repository named by its records) from the facts
+//! tool version, start) from the facts
 //! every input states about it (`session_parse`), by rules that depend on
 //! the records and their times, never on which input arrived first:
 //!
@@ -14,14 +14,14 @@
 //! - working directories: each input's in its own order, inputs by their
 //!   earliest time, each directory once where first used; `cwd` is the
 //!   last;
-//! - branch, tool version, mode and the record's repository: the latest
-//!   input that states one; then the greater value;
+//! - branch, tool version and mode: the latest input that states one; then
+//!   the greater value;
 //! - start: the earliest.
 //!
 //! Remaining ties between inputs with equal times go to the greater
 //! content, so the result is the same in every arrival order.
 
-use super::ordered::{Context, OrderedSummary, ResumeCheck, SessionRow};
+use super::ordered::{Context, MessageRow, OrderedSummary, ResumeCheck, SessionRow};
 use super::{Kind, Output, Summary};
 use crate::Result;
 use polylogue_model::Session;
@@ -33,7 +33,14 @@ use std::collections::BTreeMap;
 pub(super) const SUMMARY: Summary = Summary {
     name: "session",
     version: super::Version::Rules(7),
-    kind: Kind::AfterOrdered(compute),
+    kind: Kind::AfterOrdered(|conn, pk, out| {
+        out.session = Some(Box::new(facts(
+            conn,
+            pk,
+            &out.inputs.clone().unwrap_or_default(),
+        )?));
+        Ok(())
+    }),
 };
 
 /// The fold the session's columns read: each input's time, the span of the
@@ -111,6 +118,24 @@ impl LatestPeriod {
     }
 }
 
+impl Spans {
+    pub(super) fn add(&mut self, m: &MessageRow) {
+        let Some(at) = m.at else {
+            return;
+        };
+        self.latest.add(
+            at,
+            m.at_until,
+            m.at_precision.as_deref().unwrap_or("instant"),
+        );
+        for input in &m.inputs {
+            let span = self.inputs.entry(*input).or_insert((at, at));
+            span.0 = span.0.min(at);
+            span.1 = span.1.max(at);
+        }
+    }
+}
+
 impl OrderedSummary for Inputs {
     type State = Spans;
     const NAME: &'static str = "inputs";
@@ -122,19 +147,8 @@ impl OrderedSummary for Inputs {
         _: &Context<'_>,
         _: &mut Output,
     ) -> Result<ResumeCheck> {
-        if let SessionRow::Message(m) = row
-            && let Some(at) = m.at
-        {
-            state.latest.add(
-                at,
-                m.at_until,
-                m.at_precision.as_deref().unwrap_or("instant"),
-            );
-            for input in &m.inputs {
-                let span = state.inputs.entry(*input).or_insert((at, at));
-                span.0 = span.0.min(at);
-                span.1 = span.1.max(at);
-            }
+        if let SessionRow::Message(m) = row {
+            state.add(m);
         }
         Ok(ResumeCheck::Continue)
     }
@@ -171,16 +185,18 @@ fn later(a: Option<i64>, b: Option<i64>) -> Ordering {
 #[derive(Debug)]
 pub(crate) struct SessionSummaryFacts {
     /// The latest message time's start, exclusive end and precision.
-    last_active: (Option<i64>, Option<i64>, Option<String>),
-    /// Its columns from its inputs' facts; `None` when no input states any
-    /// and the session keeps the columns it has.
-    session: Option<Session>,
+    pub(super) last_active: (Option<i64>, Option<i64>, Option<String>),
+    /// Its columns from its inputs' facts.
+    pub(super) session: Session,
 }
 
 /// The session's columns from the facts its inputs state and the folded
 /// input times, after the folds ran.
-pub(super) fn compute(conn: &Connection, session_pk: i64, out: &mut Output) -> Result<()> {
-    let spans = out.inputs.clone().unwrap_or_default();
+pub(super) fn facts(
+    conn: &Connection,
+    session_pk: i64,
+    spans: &Spans,
+) -> Result<SessionSummaryFacts> {
     let mut statement = conn.prepare_cached(
         "SELECT r.input_pk, r.session_json,
                 CASE WHEN substr(r.session_id,1,7)='hermes:' THEN
@@ -234,26 +250,9 @@ pub(super) fn compute(conn: &Connection, session_pk: i64, out: &mut Output) -> R
         });
         merge(&inputs)
     };
-    out.session = Some(Box::new(SessionSummaryFacts {
+    Ok(SessionSummaryFacts {
         last_active: spans.latest.columns(),
-        session: Some(session),
-    }));
-    Ok(())
-}
-
-/// The session's working directory and the repository its records name,
-/// as computed in this run, or as stored when its inputs state none: what
-/// the repository summary reads.
-pub(super) fn place(
-    conn: &Connection,
-    session_pk: i64,
-    facts: &SessionSummaryFacts,
-) -> Result<(Option<String>, Option<String>)> {
-    Ok(match &facts.session {
-        Some(session) => (session.cwd.last().cloned(), session.repo.clone()),
-        None => conn
-            .prepare_cached("SELECT cwd, record_repo FROM session WHERE pk = ?1")?
-            .query_row([session_pk], |r| <(_, _)>::try_from(r))?,
+        session,
     })
 }
 
@@ -264,10 +263,7 @@ pub(super) fn apply(tx: &Connection, session_pk: i64, facts: &SessionSummaryFact
          WHERE pk=?1 AND NOT (last_active_at IS ?2 AND last_active_until IS ?3 AND last_active_precision IS ?4)",
     )?
     .execute(params![session_pk, at, until, precision])?;
-    if let Some(session) = &facts.session {
-        crate::session_row::write(tx, session_pk, session)?;
-    }
-    Ok(())
+    crate::session_row::write(tx, session_pk, &facts.session)
 }
 
 /// The session's facts from every input, `inputs` sorted by time then
@@ -310,7 +306,6 @@ fn merge(inputs: &[Input]) -> Session {
     s.instructions = latest(|f| &f.instructions);
     s.tool_version = latest(|f| &f.tool_version);
     s.mode = latest(|f| &f.mode);
-    s.repo = latest(|f| &f.repo);
     if let Some(input) = inputs
         .iter()
         .filter(|i| i.facts.started.is_some())

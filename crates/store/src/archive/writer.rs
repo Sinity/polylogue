@@ -27,7 +27,7 @@ use crate::source::ArchiveSchema;
 use crate::staging::PreparedBytes;
 use crate::staging::StoredInput;
 use crate::user_writes::{MailRequest, Taken};
-use crate::{Batch, Result, StoreError, WriteReport};
+use crate::{Result, StoreError, WriteReport};
 use polylogue_model::LockExt as _;
 use polylogue_model::user::{StepWrite, UserOutcome, UserRequest, UserWrite};
 use rusqlite::Connection;
@@ -35,20 +35,15 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-pub mod agreement;
 pub(crate) mod captured;
 pub use captured::StoredGroup;
 mod dispatch;
-#[cfg(any(test, feature = "fixture"))]
-pub(crate) use dispatch::DispatchPauses;
 mod query_objects;
 mod restore;
 mod saved;
 mod scoped;
 mod user_queue;
 pub use dispatch::ParentLifetime;
-#[cfg(any(test, feature = "fixture"))]
-pub use dispatch::{DispatchPause, DispatchStage};
 pub use query_objects::HistorySlot;
 
 /// The commit numbers of the archive files: every row carries the number of
@@ -185,13 +180,13 @@ enum UserMsg {
         Option<polylogue_model::authored::LineStep>,
         SyncSender<WriteOutcome>,
     ),
-    QueryObject(
-        Box<polylogue_model::query_objects::QueryObject>,
+    QueryObjects(
+        Vec<polylogue_model::query_objects::QueryObject>,
         Option<Arc<ParentLifetime>>,
         SyncSender<Result<()>>,
     ),
     QueryRun(
-        Option<Box<polylogue_model::query_objects::QueryObject>>,
+        Vec<polylogue_model::query_objects::QueryObject>,
         Box<polylogue_model::query_objects::QueryRun>,
         Option<Arc<ParentLifetime>>,
         SyncSender<Result<()>>,
@@ -203,10 +198,7 @@ enum UserMsg {
     History(Box<query_objects::History>, SyncSender<Result<()>>),
     /// A saved query's objects, sent by the authored writer before it
     /// commits the request that names them.
-    PreparedObjects(
-        Box<query_objects::PreparedObjects>,
-        SyncSender<Result<Vec<polylogue_model::query_objects::QueryObject>>>,
-    ),
+    PreparedObjects(Box<query_objects::PreparedObjects>, SyncSender<Result<()>>),
 }
 
 /// Messages waiting in either queue before their senders block.
@@ -248,12 +240,14 @@ struct WriterShared {
     report: Arc<Mutex<WriteReport>>,
     /// The commit numbers committed so far, which the index writer follows.
     followed: Arc<Mutex<Position>>,
+    /// These writers' own commits, for those who follow the archive.
+    archive_commits: crate::completion::CommitEvents,
+    /// Every change to what readers see. The index writer announces its
+    /// commits here too, so it must not follow the archive by it.
     commits: crate::completion::CommitEvents,
     /// Set when the writers are asked to stop: a thread that ends before
     /// it is a failure ([`crate::writer_exit`]).
     closed: std::sync::atomic::AtomicBool,
-    #[cfg(any(test, feature = "fixture"))]
-    dispatch: dispatch::DispatchPauses,
 }
 
 impl WriterShared {
@@ -355,8 +349,6 @@ impl ArchiveWriter {
         let segments = crate::bytes::SegmentHome::start(&capture, paths)?;
         let (authored, authored_number) = open(ArchiveSchema::Authored)?;
         let (queries, queries_number) = open(ArchiveSchema::Queries)?;
-        // Result bindings name saved rows (`query_objects::validate_result_bindings`).
-        crate::source::attach(&queries, paths, &[ArchiveSchema::Authored])?;
         let position = Position {
             inputs,
             authored: authored_number,
@@ -375,10 +367,9 @@ impl ArchiveWriter {
             pending: Mutex::default(),
             report: Arc::default(),
             followed: Arc::new(Mutex::new(position)),
+            archive_commits: crate::completion::CommitEvents::default(),
             commits,
             closed: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(any(test, feature = "fixture"))]
-            dispatch: Default::default(),
         });
         let inner = |conn, schema: ArchiveSchema| WriterThread {
             conn,
@@ -454,6 +445,11 @@ enum Queue {
 }
 
 impl ArchiveSender {
+    #[cfg(any(test, feature = "fixture"))]
+    pub(crate) fn location(&self) -> &Archive {
+        &self.0.location
+    }
+
     fn send_capture(&self, message: Capture) -> Result<()> {
         self.0
             .capture
@@ -694,7 +690,7 @@ impl ArchiveSender {
     pub(crate) fn commit_reader(&self) -> ArchiveCommitReader {
         ArchiveCommitReader {
             position: Arc::clone(&self.0.followed),
-            events: self.0.commits.clone(),
+            events: self.0.archive_commits.clone(),
         }
     }
 
@@ -761,25 +757,47 @@ impl ArchiveSender {
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Acts and retries are described by the same committed evidence.
-    pub fn accepted_delivery(&self, id: &str) -> Result<Option<AcceptedDelivery>> {
+    /// The committed request `id` with the deliveries it made, each with
+    /// every event so far. Acts and retries are described by it.
+    pub fn accepted_act(&self, id: &str) -> Result<Option<AcceptedAct>> {
         let conn = self.authored_reads()?;
         let Some(receipt) = crate::authored_records::stored_request(&conn, id)? else {
             return Ok(None);
         };
-        let request = receipt.request;
-        let known: bool = conn
-            .prepare_cached("SELECT 1 FROM authored.delivery WHERE id = ?1")?
-            .exists([id])?;
-        let delivery = match known
-            && matches!(
-                request.write,
-                UserWrite::Deliver(_) | UserWrite::Delivered(_)
-            ) {
-            false => None,
-            true => Some(crate::authored_records::delivery_from(&conn, id)?),
-        };
-        Ok(Some(AcceptedDelivery { request, delivery }))
+        let deliveries = crate::user_writes::literal_deliveries(&receipt.request)
+            .iter()
+            .map(|change| crate::authored_records::delivery_from(&conn, &change.delivery.id))
+            .collect::<Result<_>>()?;
+        Ok(Some(AcceptedAct {
+            request: receipt.request,
+            deliveries,
+        }))
+    }
+
+    /// One committed delivery with every event so far.
+    pub fn delivery(&self, id: &str) -> Result<Option<polylogue_model::authored::DeliveryRecord>> {
+        crate::authored_records::known_delivery(&self.authored_reads()?, id)
+    }
+
+    /// The deliveries of the send `id` accepted when its message and each
+    /// delivery were requests of their own, `ID-message` or `ID-N-message`
+    /// and `ID-N` or `ID-N-M`.
+    pub fn separate_deliveries(
+        &self,
+        id: &str,
+    ) -> Result<Vec<polylogue_model::authored::DeliveryRecord>> {
+        use crate::row::Rows as _;
+        let conn = self.authored_reads()?;
+        // `.` follows `-` in byte order.
+        let ids = conn.values::<String>(
+            "SELECT id FROM authored.delivery WHERE id>?1||'-' AND id<?1||'.'
+               AND event='message' AND json_extract(refs_json,'$[0]') LIKE 'annotation:%-message'
+             ORDER BY commit_number",
+            [id],
+        )?;
+        ids.iter()
+            .map(|id| crate::authored_records::delivery_from(&conn, id))
+            .collect()
     }
 
     /// The outcomes committed on a delivery, including those recorded while
@@ -792,10 +810,7 @@ impl ArchiveSender {
     }
 
     /// Has the query writer commit a saved query's objects, and waits.
-    fn write_prepared_objects(
-        &self,
-        prepared: query_objects::PreparedObjects,
-    ) -> Result<Vec<polylogue_model::query_objects::QueryObject>> {
+    fn write_prepared_objects(&self, prepared: query_objects::PreparedObjects) -> Result<()> {
         let (reply, wait) = sync_channel(1);
         self.0
             .query_queue
@@ -810,10 +825,10 @@ impl ArchiveSender {
     }
 }
 
-/// A request an act was accepted under ([`ArchiveSender::accepted_delivery`]).
-pub struct AcceptedDelivery {
+/// A request an act was accepted under ([`ArchiveSender::accepted_act`]).
+pub struct AcceptedAct {
     pub request: UserRequest,
-    pub delivery: Option<polylogue_model::authored::DeliveryRecord>,
+    pub deliveries: Vec<polylogue_model::authored::DeliveryRecord>,
 }
 
 /// Where [`ArchiveSender::try_submit`] left a request.
@@ -1022,6 +1037,7 @@ impl WriterThread {
             *followed
         };
         self.shared.report.locked().transactions += 1;
+        self.shared.archive_commits.committed(what);
         self.shared.commits.committed(what);
         position
     }
@@ -1095,20 +1111,21 @@ impl WriterThread {
                             ));
                     }
                 }
-                UserMsg::QueryObject(object, parent, reply) => {
+                UserMsg::QueryObjects(objects, parent, reply) => {
+                    let id = objects.last().map(|object| object.id.to_string());
                     let result = self
-                        .check_user_parent(&object.id.to_string(), parent.as_deref())
-                        .and_then(|()| self.write_query_object(&object));
+                        .check_user_parent(id.as_deref().unwrap_or(""), parent.as_deref())
+                        .and_then(|()| self.write_query_objects(&objects));
                     // Object writes are final even when the requester stopped waiting.
                     reply.send(result).ok();
                 }
-                UserMsg::QueryRun(object, run, parent, reply) => {
+                UserMsg::QueryRun(objects, run, parent, reply) => {
                     if let Err(error) = self.check_user_parent(run.id.as_str(), parent.as_deref()) {
                         // Parent cancellation can also close the reply channel.
                         reply.send(Err(error)).ok();
                         continue;
                     }
-                    let result = self.write_query_run(object.as_deref(), &run, None);
+                    let result = self.write_query_run(&objects, &run, None);
                     if let Err(error) = &result {
                         self.failed(format_args!("query run {}", run.id), error);
                     }
@@ -1128,7 +1145,7 @@ impl WriterThread {
                         .check_user_parent(history.run.id.as_str(), None)
                         .and_then(|()| {
                             self.write_query_run(
-                                history.object.as_ref(),
+                                &history.objects,
                                 &history.run,
                                 Some(&history.outcome),
                             )
@@ -1357,15 +1374,16 @@ impl WriterThread {
         } else if matches!(request.write, UserWrite::ResolveLine { .. }) {
             lines::begin(&tx, &request.id)?;
         }
-        let batch = query_objects::PreparedObjects::validate(&source, &selected, pending)?;
         source.rollback()?;
-        if let Some(batch) = batch {
+        let objects = pending.into_objects();
+        if !objects.is_empty() {
             crate::fault::check("write.before_definitions", &request.id)?;
-            let selected_statements =
-                ArchiveSender(Arc::clone(&self.shared)).write_prepared_objects(batch)?;
-            for selected in selected_statements {
-                crate::query_objects::validate_result_bindings(&tx, &selected)?;
-            }
+            ArchiveSender(Arc::clone(&self.shared)).write_prepared_objects(
+                query_objects::PreparedObjects {
+                    selected: selected.clone(),
+                    objects,
+                },
+            )?;
         }
         let position = self.commit_selected(
             tx,

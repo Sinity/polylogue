@@ -302,7 +302,7 @@ fn reads_go_on_while_the_writer_works_through_a_backlog() {
     let mut positions = Vec::new();
     while positions.len() < 3 {
         let reader = pool.reader().unwrap();
-        reader.status(&[]).unwrap();
+        reader.status().unwrap();
         let position = reader.read_position().unwrap().inputs;
         drop(reader);
         if let Some(last) = positions.last() {

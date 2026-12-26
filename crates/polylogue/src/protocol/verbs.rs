@@ -66,7 +66,7 @@ macro_rules! verbs {
         /// Every verb's declaration, in the order of the verb table: its
         /// fields, the access a line holding it needs, and whether an
         /// agent's tool offers it.
-        pub fn declarations() -> StepDeclarations {
+        pub fn declarations() -> &'static StepDeclarations {
             fn declare<A: LineVerb>(steps: &mut StepDeclarations) {
                 command_surface::arguments_from_schema(schemars::schema_for!(A).as_value(), false)
                     .and_then(|arguments| {
@@ -81,11 +81,16 @@ macro_rules! verbs {
                     })
                     .unwrap_or_else(|failure| panic!("{}: {}", A::NAME, failure.message));
             }
-            let mut steps = StepDeclarations::default();
-            $(declare::<$step>(&mut steps);)+
-            steps
-                .cli_selection("selection", "references")
-                .line_options(&[command_surface::LineOption::All, command_surface::LineOption::DryRun])
+            static DECLARED: std::sync::LazyLock<StepDeclarations> =
+                std::sync::LazyLock::new(|| {
+                    let mut steps = StepDeclarations::default();
+                    $(declare::<$step>(&mut steps);)+
+                    steps.cli_selection("selection", "references").line_options(&[
+                        command_surface::LineOption::All,
+                        command_surface::LineOption::DryRun,
+                    ])
+                });
+            &DECLARED
         }
     };
     (@type $step:ty, boxed) => { Box<$step> };

@@ -1,6 +1,17 @@
 use super::*;
 use serde_json::json;
 
+fn compared(values: &command_surface::ParsedCommand) -> ExitCode {
+    let call = LocalCall {
+        parsed: values,
+        output: crate::config::OutputConfig::new(false, false, false, None),
+        client: &|| panic!("a comparison reads no configuration"),
+        startup: &|| panic!("a comparison reads no configuration"),
+    };
+    let arguments = serde_json::from_value(values.request.arguments.clone()).unwrap();
+    diff(arguments, &call).unwrap()
+}
+
 #[test]
 fn infer_and_unread_share_typed_requests_and_keep_local_output_off_remote_surfaces() {
     let arguments = |argv: &[&str]| {
@@ -97,8 +108,9 @@ fn explicit_local_artifacts_are_reusable_for_diff_without_archive_access() {
         serde_json::to_vec(&infer(b"{\"a\":null,\"b\":true}\n")).unwrap(),
     )
     .unwrap();
-    let (command, values) = crate::cli::parse(&[
+    let (_, values) = crate::cli::parse(&[
         "polylogue",
+        "--json",
         "dev",
         "schema",
         "diff",
@@ -108,16 +120,7 @@ fn explicit_local_artifacts_are_reusable_for_diff_without_archive_access() {
         diff_output.to_str().unwrap(),
     ])
     .unwrap();
-    assert_eq!(
-        diff(
-            command,
-            &values,
-            serde_json::from_value(values.request.arguments.clone()).unwrap(),
-            crate::config::OutputConfig::new(false, false, false, None),
-            true
-        ),
-        ExitCode::SUCCESS
-    );
+    assert_eq!(compared(&values), ExitCode::SUCCESS);
     let diff: serde_json::Value =
         serde_json::from_slice(&std::fs::read(diff_output).unwrap()).unwrap();
     assert_eq!(diff["comparable"], false);
@@ -161,8 +164,9 @@ fn artifact_diff_reports_type_changes_in_empty_tables() {
         let artifact = json!({"selection":{"origin":"tool-database","explicit_inputs":true,"revision":null,"since_ms":null,"unknown_time_inputs":null,"missing_revisions":[],"selected_inputs":1,"selected_bytes":1,"read_bytes":1},"origins":{"tool-database":schema}});
         std::fs::write(path, serde_json::to_vec(&artifact).unwrap()).unwrap();
     }
-    let (command, values) = crate::cli::parse(&[
+    let (_, values) = crate::cli::parse(&[
         "polylogue",
+        "--json",
         "dev",
         "schema",
         "diff",
@@ -172,16 +176,7 @@ fn artifact_diff_reports_type_changes_in_empty_tables() {
         result.to_str().unwrap(),
     ])
     .unwrap();
-    assert_eq!(
-        diff(
-            command,
-            &values,
-            serde_json::from_value(values.request.arguments.clone()).unwrap(),
-            crate::config::OutputConfig::new(false, false, false, None),
-            true
-        ),
-        ExitCode::SUCCESS
-    );
+    assert_eq!(compared(&values), ExitCode::SUCCESS);
     let bytes = std::fs::read(result).unwrap();
     let report: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     let origin = &report["origins"]["tool-database"];

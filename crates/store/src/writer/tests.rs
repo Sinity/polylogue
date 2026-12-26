@@ -1,29 +1,13 @@
 use super::*;
 use crate::ReadPool;
-use crate::fixture::writer::WriterArchive as TestArchive;
-use crate::staging::{PreparedBatch, StoredInput};
+use crate::fixture::changes::PreparedBatch;
+use crate::fixture::writer::{WriterArchive as TestArchive, batch, counts, row, sid, text_message};
+use crate::staging::StoredInput;
 use polylogue_model::{
     Json, LinkKind, MessageId, MessageRow, PromptKind, RecordOutcome, Role, Route, SessionKind,
     TitleSource, Usage,
 };
 use std::sync::mpsc::TryRecvError;
-
-impl WriterSender {
-    /// Replaces one chain's parsed rows in one index transaction and waits
-    /// for its commit, as a replacement's `end` does.
-    pub(crate) fn replace_chain(
-        &self,
-        input: InputKey,
-        chain: i64,
-        length: u64,
-        parse: Replacement,
-    ) -> Result<u64> {
-        let (reply, wait) = sync_channel(1);
-        self.send_chain(input, chain, length, parse, reply)?;
-        wait.recv()
-            .map_err(|std::sync::mpsc::RecvError| StoreError::WriterGone)?
-    }
-}
 
 mod annotations;
 mod append_cost;
@@ -38,6 +22,8 @@ mod hook_catch_up;
 mod index_writer;
 mod input_events;
 mod items;
+mod line_cases;
+mod message_cases;
 mod message_statements;
 mod one_fact_cuts;
 mod parallel_summaries;
@@ -64,7 +50,7 @@ mod written_text;
 
 /// Wait for commit without forcing the outer transaction to commit.
 fn commit_unit(writer: &Writer, batch: Batch) -> Result<()> {
-    let item = crate::staging::PreparedBatch::new(batch, Vec::new());
+    let item = crate::fixture::changes::PreparedBatch::new(batch, Vec::new());
     let answers = writer
         .enqueue_group(vec![item], Waits::Nobody)?
         .recv()
@@ -73,38 +59,6 @@ fn commit_unit(writer: &Writer, batch: Batch) -> Result<()> {
 }
 
 impl TestArchive {
-    /// Close every handle before changing the index, then take a fresh lock.
-    fn reopen_after(self, change: impl FnOnce(&std::path::Path)) -> Self {
-        let (mut writer, archive, lock, dir) = self.into_parts();
-        writer.stop();
-        drop(writer);
-        let root = archive.root.clone();
-        let index = archive.paths.index_db();
-        let summary_work = archive.summary_work_kib();
-        let log = archive.index_log_limit();
-        let catalog = archive.state.prices.catalog.clone();
-        drop(archive);
-        drop(lock);
-        change(&index);
-        // Another test spawning a process can briefly inherit the lock
-        // until exec closes the descriptor.
-        let (archive, lock, _) = loop {
-            match Archive::open_with_prepared_index(&root, None, catalog.clone(), |_| {}) {
-                Err(StoreError::Locked { .. }) => {
-                    std::thread::sleep(std::time::Duration::from_millis(10))
-                }
-                opened => break opened.unwrap(),
-            }
-        };
-        Self::start(
-            dir,
-            archive
-                .with_summary_work_kib(summary_work)
-                .with_index_log_limit(log),
-            lock,
-        )
-    }
-
     fn reopened_without_index(self) -> Self {
         self.reopen_after(|index| {
             std::fs::remove_file(index).unwrap();
@@ -116,39 +70,6 @@ impl TestArchive {
                 }
             }
         })
-    }
-
-    fn commit_reading(&self, batch: Batch, bytes: &[u8]) -> Result<(StoredInput, Batch)> {
-        self.commit_readings([(batch, self.archive.prepare_bytes(bytes)?)])?
-            .pop()
-            .ok_or_else(|| StoreError::internal("no source receipt"))
-    }
-
-    /// Wait for this reading's own result. No implicit summary or search flush.
-    fn store_reading(&self, mut batch: Batch, bytes: Option<&[u8]>) -> Result<StoredInput> {
-        let original = if let Some(bytes) = bytes {
-            let (stored, parse) = self.commit_reading(batch, bytes)?;
-            if parse.parse.is_empty() {
-                return Ok(stored);
-            }
-            batch = parse;
-            Some(stored)
-        } else {
-            assert!(matches!(batch.change, Change::Reparse { .. }));
-            batch.observation = None;
-            None
-        };
-        let committed = self
-            .writer
-            .store_group(vec![PreparedBatch::new(batch, vec![])])?
-            .pop()
-            .expect("one reading")?;
-        Ok(original.unwrap_or(committed.stored))
-    }
-
-    /// Return the parse at the raw acknowledgment boundary, before queueing it.
-    fn commit_source(&self, batch: Batch, bytes: &[u8]) -> Result<Batch> {
-        self.commit_reading(batch, bytes).map(|(_, parse)| parse)
     }
 }
 
@@ -165,34 +86,8 @@ fn test_archive() -> TestArchive {
 fn retained_bytes(w: &TestArchive, input: &str) -> Vec<u8> {
     let (head, chain) = w.archive.open_latest_chain(input).unwrap().unwrap();
     chain
-        .read_range(&w.archive.blobs().unwrap(), 0, head.stored)
+        .read_range(&w.archive.blobs().unwrap(), 0, head.length)
         .unwrap()
-}
-
-fn sid(n: &str) -> SessionId {
-    SessionId::parse(&format!("claude-code:{n}")).unwrap()
-}
-
-fn text_message(id: &str, session: &str, role: Role, text: &str, stop: Option<&str>) -> Message {
-    Message {
-        at_quality: polylogue_model::TimeQuality::Intrinsic,
-        at_precision: Some(polylogue_model::Precision::Instant),
-        at_until: None,
-        id: MessageId::parse(&format!("claude-code:{id}")).unwrap(),
-        session: sid(session),
-        parent: None,
-        role,
-        at: Timestamp::from_unix_ms(1_000),
-        model: None,
-        prompt_kind: (role == Role::User).then_some(PromptKind::Prose),
-        blocks: vec![Block::Text { text: text.into() }],
-        usage: Usage::default(),
-        stop_reason: stop.map(Into::into),
-        reported_cost_usd: None,
-        duration_ms: None,
-        production: Default::default(),
-        attrs: Default::default(),
-    }
 }
 
 /// A Hermes path marker has no opinion about messages supplied only by
@@ -259,67 +154,6 @@ fn active_path_follows_the_selected_statement_of_an_unchanged_message() {
     assert_eq!(selected(), ("hermes".to_owned(), Some(0)));
 }
 
-fn counts(n: u64) -> RecordCounts {
-    let mut a = RecordCounts {
-        records: n,
-        ..RecordCounts::default()
-    };
-    for _ in 0..n {
-        a.add("user", &RecordOutcome::Used);
-    }
-    a
-}
-
-fn batch(input: &str, route: Route, start: u64, rows: Vec<MessageRow>, sessions: &[&str]) -> Batch {
-    let n = rows.len() as u64;
-    Batch {
-        input: InputKey {
-            id: input.into(),
-            format: "claude-code".into(),
-            route,
-        },
-        change: if start == 0 {
-            Change::First
-        } else {
-            Change::Appended { from: start }
-        },
-        observation: Some(Observation {
-            machine: "m".into(),
-            host: "h".into(),
-            path: format!("/p/{input}"),
-            path_bytes: format!("/p/{input}").into_bytes(),
-            facts: None,
-            seen_at_ms: 1,
-            import: None,
-            container: None,
-            database: None,
-        }),
-        continues: false,
-        new_blob: None,
-        blobs: vec![],
-        length: start + 100,
-        parse: vec![{
-            let mut step = ParsePart::new(
-                Output {
-                    sessions: sessions
-                        .iter()
-                        .map(|s| Session::new(sid(s), SessionKind::Main))
-                        .collect(),
-                    messages: rows,
-                    ..Output::default()
-                },
-                counts(n),
-                start..start + 100,
-                true,
-            );
-            step.parse_version = "synthetic=1".into();
-            step
-        }],
-        capture_read: None,
-        release: InFlight::default(),
-    }
-}
-
 /// An input ID that sorts before `other` among inputs whose messages share
 /// an order time: by the digest of the ID the session order holds
 /// (docs/sessions.md, messages), not by the ID's text.
@@ -329,18 +163,6 @@ fn input_sorting_before(other: &str, stem: &str) -> String {
         .map(|n| format!("{stem}-{n}"))
         .find(|id| digest(id) < digest(other))
         .expect("some name sorts first")
-}
-
-fn row(offset: u64, message: Message) -> MessageRow {
-    MessageRow {
-        response: None,
-        page_text: false,
-        id_kind: polylogue_model::IdKind::Native,
-        offset,
-        end: offset,
-        message,
-        attributes: Default::default(),
-    }
 }
 
 fn texts(w: &TestArchive, session: &str) -> Vec<String> {
@@ -639,7 +461,7 @@ fn the_search_thread_indexes_live_writes_without_a_flush() {
         // The hit and the queue are two facts: the summary worker can queue
         // search text after the search thread's write, so wait for both.
         // Emptying the queue is a commit, so the wait sees the last change.
-        if hits == 1 && r.status(&[]).unwrap().search_pending == 0 {
+        if hits == 1 && r.status().unwrap().search_pending == 0 {
             break;
         }
         drop(r);
@@ -839,7 +661,7 @@ fn acknowledged_ranges_survive_reopen_and_reparse_without_another_revision() {
         ]
     );
     let before = w.head("input-s").unwrap();
-    assert_eq!((before.revision, before.stored), (2, 8));
+    assert_eq!((before.number, before.length), (2, 8));
     w.reparse_session(
         "input-s",
         Session::new(sid("s"), SessionKind::Main),
@@ -854,7 +676,7 @@ fn acknowledged_ranges_survive_reopen_and_reparse_without_another_revision() {
     assert_eq!(texts(&w, "s"), ["revised"]);
     let after = w.head("input-s").unwrap();
     assert_eq!(
-        (after.revision, after.chain, after.stored),
+        (after.number, after.chain, after.length),
         (2, before.chain, 8)
     );
     assert_eq!(retained_bytes(&w, "input-s"), b"abc\ndef\n");
@@ -882,7 +704,7 @@ fn reparse_and_append_follow_a_rewrite_admitted_without_a_parse() {
     );
     w.write("s", prose("s", 2, 2000, "appended"));
     let head = w.head("input-s").unwrap();
-    assert_eq!((head.chain, head.stored), (rewritten.chain, 8));
+    assert_eq!((head.chain, head.length), (rewritten.chain, 8));
     assert_eq!(retained_bytes(&w, "input-s"), b"other\nr\n");
     assert_eq!(texts(&w, "s"), ["revised", "appended"]);
 }
@@ -1038,99 +860,6 @@ fn a_release_runs_once_when_its_batch_is_dropped() {
     w.store_reading(b, Some(&SOURCE_RECORD)).unwrap();
     w.writer.flush().unwrap();
     assert_eq!(released.load(Ordering::SeqCst), 7);
-}
-
-fn session_in(id: &str, cwd: &str, repo: Option<&str>) -> Session {
-    let mut s = Session::new(sid(id), SessionKind::Main);
-    s.offer_cwd(cwd);
-    s.repo = repo.map(Into::into);
-    s
-}
-
-fn lookup_batch(input: &str, path: &str, remote: Option<&str>, root: &str) -> Batch {
-    let mut b = batch(input, Route::Live, 0, vec![], &[]);
-    b.input.format = "polylogue-repo-lookup".into();
-    let p = b.parse.first_mut().unwrap();
-    p.output.repo_lookups.push(polylogue_model::RepoLookup {
-        path: path.into(),
-        remote: remote.map(Into::into),
-        root_commits: vec![root.into()],
-    });
-    p.counts = counts(1);
-    b
-}
-
-fn repo_of(w: &TestArchive, session: &str) -> (Option<String>, Option<String>) {
-    // Repository attribution is derived.
-    w.writer.summarize().unwrap();
-    let pool = ReadPool::open(&w.archive).unwrap();
-    let rows = pool
-        .reader()
-        .unwrap()
-        .query(
-            "SELECT repo, repo_root FROM session WHERE id = ?1",
-            &[crate::SqlValue::Text(sid(session).to_string())],
-        )
-        .unwrap();
-    let s = |k: &str| rows[0][k].as_str().map(str::to_owned);
-    (s("repo"), s("repo_root"))
-}
-
-#[test]
-fn sessions_take_the_repository_of_the_nearest_lookup_above_their_cwd() {
-    let w = test_archive();
-    let mut b = batch("i1", Route::Live, 0, vec![], &[]);
-    let out = &mut b.parse.first_mut().unwrap().output;
-    out.sessions
-        .push(session_in("deep", "/work/outer/inner/src", None));
-    out.sessions
-        .push(session_in("outer", "/work/outer/docs", None));
-    out.sessions
-        .push(session_in("near", "/work/outer-sibling", None));
-    out.sessions
-        .push(session_in("own", "/work/outer", Some("git@host:o/own.git")));
-    w.store_reading(b, Some(&SOURCE_RECORD)).unwrap();
-    // The lookup arrives after its sessions: the writer joins them then.
-    w.store_reading(
-        lookup_batch("l1", "/work/outer", Some("https://host/o/outer.git"), "r1"),
-        Some(&SOURCE_RECORD),
-    )
-    .unwrap();
-    w.writer.flush().unwrap();
-    assert_eq!(
-        repo_of(&w, "deep"),
-        (Some("https://host/o/outer.git".into()), Some("r1".into()))
-    );
-    // A path prefix that is not a whole component is another directory.
-    assert_eq!(repo_of(&w, "near"), (None, None));
-    // The session's own record names its repository; the root still joins.
-    assert_eq!(
-        repo_of(&w, "own"),
-        (Some("git@host:o/own.git".into()), Some("r1".into()))
-    );
-    // A nested repository is nearer than the outer one.
-    w.store_reading(
-        lookup_batch("l2", "/work/outer/inner", None, "r2"),
-        Some(&SOURCE_RECORD),
-    )
-    .unwrap();
-    w.writer.flush().unwrap();
-    // It has no remote, so the outer remote no longer describes the session.
-    assert_eq!(repo_of(&w, "deep"), (None, Some("r2".into())));
-    assert_eq!(
-        repo_of(&w, "outer"),
-        (Some("https://host/o/outer.git".into()), Some("r1".into()))
-    );
-    // A session written after its lookup joins as it is written.
-    let mut b = batch("i2", Route::Live, 0, vec![], &[]);
-    let out = &mut b.parse.first_mut().unwrap().output;
-    out.sessions.push(session_in("late", "/work/outer/x", None));
-    w.store_reading(b, Some(&SOURCE_RECORD)).unwrap();
-    w.writer.flush().unwrap();
-    assert_eq!(
-        repo_of(&w, "late"),
-        (Some("https://host/o/outer.git".into()), Some("r1".into()))
-    );
 }
 
 fn call_message(id: &str, call: &str) -> Message {
@@ -1686,7 +1415,7 @@ fn parse_positions_and_rows_commit_atomically_during_build() {
     assert!(!w.writer.flush().unwrap().errors.is_empty());
     let pool = ReadPool::open(&w.archive).unwrap();
     let reader = pool.reader().unwrap();
-    assert_eq!(reader.status(&[]).unwrap().messages, 0);
+    assert_eq!(reader.status().unwrap().messages, 0);
     let progress = reader.latest_chain("atomic-position").unwrap().unwrap();
     assert_eq!(progress.state, polylogue_model::chain::ChainState::Unparsed);
     drop(reader);
@@ -1694,7 +1423,7 @@ fn parse_positions_and_rows_commit_atomically_during_build() {
     w.writer.send(parsed).unwrap();
     assert!(w.writer.flush().unwrap().errors.is_empty());
     let reader = pool.reader().unwrap();
-    assert_eq!(reader.status(&[]).unwrap().messages, 1);
+    assert_eq!(reader.status().unwrap().messages, 1);
     let text: i64 = index.query_row(
         "SELECT t.id FROM text t JOIN block b ON b.text_id=t.id JOIN message m ON m.pk=b.message_pk",
         [], |r| r.get(0),

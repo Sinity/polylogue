@@ -102,8 +102,13 @@ daemon = subprocess.Popen(shlex.split(selected) + ["--listen", "off", "daemon", 
                           env=env, cwd=tour, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 try:
     deadline = time.monotonic() + 60
-    while subprocess.run(shlex.split(selected) + ["status"], env=env,
-                         capture_output=True).returncode != 0:
+    while True:
+        # A status names work still to do and exits 0, but a read over it
+        # is degraded: the lines below need a daemon with nothing to do.
+        status = subprocess.run(shlex.split(selected) + ["--json", "status"], env=env,
+                                capture_output=True, text=True)
+        if status.returncode == 0 and json.loads(status.stdout)["value"]["caught_up"]:
+            break
         assert daemon.poll() is None and time.monotonic() < deadline, "the demo daemon did not start"
         time.sleep(0.2)
     for line in printed:
@@ -128,6 +133,6 @@ units.mkdir(parents=True, exist_ok=True)
 for line in lines(without_nix):
     run(line)
 answer = json.loads(run("polylogue --json status --wait 60s"))
-assert answer["outcome"] == "ok", answer
+assert answer["outcome"] == "ok" and answer["value"]["caught_up"], answer
 pid = run("systemctl --user show --value --property=MainPID polylogue.service").strip()
 assert answer["value"]["pid"] == int(pid), (answer, pid)

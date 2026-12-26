@@ -471,7 +471,6 @@ fn session_words(
     reader.visit_selection::<Failure>(
         &selected,
         polylogue_store::read::VisitFrom::First,
-        None,
         |row| {
             if let Some(polylogue_model::read::ReadTarget::Session(session)) = &row.target {
                 sessions.push(session.clone());

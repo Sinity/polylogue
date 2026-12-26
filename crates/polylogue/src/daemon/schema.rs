@@ -320,10 +320,10 @@ fn observe_bytes(
 pub(super) fn unread(
     reader: &polylogue_store::Reader<'_>,
     origin: Option<&str>,
-) -> Answer<polylogue_store::wire_shapes::Report> {
-    match reader.wire_shapes(polylogue_store::wire_shapes::Scope::current(origin)) {
+) -> Answer<polylogue_store::unexpected_fields::Report> {
+    match reader.unexpected_fields(origin) {
         Ok(mut report) => {
-            report.shapes.retain(|shape| shape.unused_count > 0);
+            report.fields.retain(|field| field.unused_count > 0);
             Answer::ok(report)
         }
         Err(e) => store_error(&e),

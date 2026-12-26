@@ -6,7 +6,7 @@ use super::*;
 fn typed(words: &[&str]) -> Call {
     let words: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
     let parsed = crate::cli::line::parse(&words, false).unwrap();
-    Call::from_request(&crate::cli::run_line::request(&parsed).unwrap())
+    Call::from_request(&parsed.sent().unwrap())
 }
 
 fn listed(d: &TestDaemon, words: &[&str]) -> Value {

@@ -141,6 +141,14 @@ pub fn delete_index(root: &Path) {
     }
 }
 
+/// The session file `name` of the project directory, holding `text`.
+pub fn claude_file(name: &str, text: &str) -> crate::File {
+    crate::File {
+        path: Path::new(".claude/projects/-proj").join(name),
+        bytes: text.as_bytes().to_vec(),
+    }
+}
+
 /// A Claude Code user record holding `text`.
 pub fn claude_user(uuid: &str, session: &str, text: &str) -> String {
     format!(

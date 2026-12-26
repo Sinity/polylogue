@@ -1,14 +1,14 @@
-//! Visibility and idle-stop choices for live line records.
+//! Which live line records a follow shows.
 use crate::protocol::follow::Line;
-use serde_json::Value;
+use polylogue_model::read::ReadOptions;
 use std::io::{self, Write};
 
 pub(crate) fn record(
     client: &crate::config::Client,
-    step: &Value,
+    options: &ReadOptions,
     data: &str,
     json: bool,
-) -> io::Result<bool> {
+) -> io::Result<()> {
     let line: Line = serde_json::from_str(data).map_err(io::Error::other)?;
     let kind = match &line {
         Line::State { .. } | Line::Replaced { .. } => "state",
@@ -16,18 +16,9 @@ pub(crate) fn record(
         Line::ToolCall { .. } => "tool",
         Line::Marks { .. } => "marks",
     };
-    let matches = |key: &str| {
-        step[key]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .any(|word| word == kind || word == "all")
-    };
-    let has_show = step["show"]
-        .as_array()
-        .is_some_and(|words| !words.is_empty());
-    if (!has_show || matches("show") || kind == "state") && !matches("hide") {
+    let named = |words: &[String]| words.iter().any(|word| word == kind || word == "all");
+    if (options.show.is_empty() || named(&options.show) || kind == "state") && !named(&options.hide)
+    {
         if json {
             writeln!(
                 io::stdout().lock(),
@@ -42,7 +33,5 @@ pub(crate) fn record(
             }
         }
     }
-    Ok(step["until_idle"] == true
-        && matches!(&line, Line::Marks { marks }
-        if marks.sessions.values().all(|mark| !matches!(mark.state.state.as_str(), "working" | "waiting"))))
+    Ok(())
 }

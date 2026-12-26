@@ -369,7 +369,9 @@ fn the_last_page_follows_what_the_session_appends() {
         .write_all(user("c2", "cont", "2026-03-01T11:00:05Z", "appended question").as_bytes())
         .unwrap();
 
-    // Another input's commit can advance status before this message is indexed.
+    // Another input's commit can advance status before this message is
+    // indexed, and a wait that began before the line was stored does not
+    // wait for it.
     let session = polylogue_model::SessionId::parse("claude-code:cont").unwrap();
     let message = polylogue_model::MessageId::parse("claude-code:c2").unwrap();
     loop {
@@ -378,10 +380,7 @@ fn the_last_page_follows_what_the_session_appends() {
             after_changes: Some(changes),
             ..StatusArguments::default()
         });
-        assert!(
-            current.caught_up && current.changes > changes,
-            "{current:?}"
-        );
+        assert!(current.changes > changes, "{current:?}");
         changes = current.changes;
 
         let reader = d.daemon.reads.reader().unwrap();
@@ -1340,19 +1339,14 @@ fn a_session_page_header_costs_the_same_at_any_length() {
         figure(&short, "cost_complete").value.value(),
         Some(&json!(true))
     );
-    // `model` and `subagent_cost` read every response too: the latter is
-    // zero for a session that spawned nothing only when its own cost is
-    // known.
-    assert_eq!(
-        deferred(&long),
-        ["model", "cost", "cost_complete", "subagent_cost"].map(str::to_owned)
-    );
+    // Only `model` reads every message; costs come from the token sums.
+    assert_eq!(deferred(&long), ["model"].map(str::to_owned));
     // The summary's figures are never deferred.
     assert_eq!(figure(&long, "messages").value.value(), Some(&json!(8001)));
     assert_eq!(
-        figure(&long, "cost").value,
+        figure(&long, "model").value,
         polylogue_model::read::ValueState::deferred(format!(
-            "polylogue session:claude-code:{LONG} --fields cost --deadline none"
+            "polylogue session:claude-code:{LONG} --fields model --deadline none"
         ))
     );
     // The terminal says what was deferred, as a listing says `count
@@ -1370,20 +1364,16 @@ fn a_session_page_header_costs_the_same_at_any_length() {
     .unwrap();
     let text = String::from_utf8(bytes).unwrap();
     let lines: Vec<&str> = text.lines().skip(3).take(2).collect();
+    let totals = "8001 messages · 1 prompt · 4000 tool calls · $";
+    assert!(lines[0].starts_with(totals), "{text}");
     assert_eq!(
-        lines,
-        [
-            "8001 messages · 1 prompt · 4000 tool calls · cost deferred (subagent cost deferred)",
-            &format!(
-                "deferred: polylogue session:claude-code:{LONG} --fields model,cost,cost_complete,subagent_cost --deadline none"
-            ),
-        ],
+        lines[1],
+        format!("deferred: polylogue session:claude-code:{LONG} --fields model --deadline none"),
         "{text}"
     );
-    // The first deferred figure spends its allowance and the rest nothing,
-    // whatever the session's length.
+    // The deferred figure spends its allowance, whatever the session's
+    // length.
     let (short_steps, long_steps) = (short_limit.sqlite_steps(), long_limit.sqlite_steps());
-    let allowances = 4 * polylogue_reading::FIGURE_STEPS;
     assert!(
         long_steps < 2 * short_steps + polylogue_reading::FIGURE_STEPS,
         "the first page of 8,001 messages took {long_steps} SQLite steps, of 81 took {short_steps}"
@@ -1391,15 +1381,134 @@ fn a_session_page_header_costs_the_same_at_any_length() {
 
     let lifted = polylogue_store::read::limit::ReadLimit::without_deadline(Default::default());
     let whole = read(LONG, &lifted);
+    assert_eq!(figure(&long, "cost"), figure(&whole, "cost"));
     assert_eq!(deferred(&whole), Vec::<String>::new());
     assert!(
-        lifted.sqlite_steps() > long_steps + allowances,
+        lifted.sqlite_steps() > long_steps,
         "computing every figure took {} SQLite steps, the bounded page {long_steps}",
         lifted.sqlite_steps()
     );
     assert_eq!(
         figure(&whole, "cost_complete").value.value(),
         Some(&json!(true))
+    );
+}
+
+/// An overview and a live reading show a session's card, so they cost the
+/// same for a session of 8,001 messages as for one of 81, whether the
+/// session is named or a query finds it.
+#[test]
+fn a_card_view_costs_the_same_at_any_length() {
+    const SHORT: &str = "2a1b2c3d-0000-4000-8000-000000000001";
+    const LONG: &str = "2e5f6a7b-0000-4000-8000-000000000008";
+    let d = test_daemon::start_with_sources_and_workers(
+        "first prompt",
+        &|home| {
+            let dir = home.join(".claude/projects/-p");
+            session_with_calls(&dir, SHORT, 40);
+            session_with_calls(&dir, LONG, 4_000);
+        },
+        8_082,
+        2,
+    );
+    for view in ["overview", "live"] {
+        // A query's reading has no session header, whose figures have their
+        // own allowance.
+        let steps = |id: &str| {
+            let limit = polylogue_store::read::limit::ReadLimit::new(
+                std::time::Duration::from_secs(60),
+                Default::default(),
+            );
+            let page = crate::test_answers::read(
+                crate::test_daemon::Call::new(
+                    "rows",
+                    json!({"selection":&id[..8],"steps":[{"verb":"read","view":view,"budget":2000}]}),
+                )
+                .within(&limit)
+                .answer(&d.daemon),
+            );
+            let cards = page
+                .document
+                .items
+                .iter()
+                .filter(|item| matches!(item.kind, ItemKind::Card { .. }))
+                .count();
+            assert_eq!((page.document.items.len(), cards), (1, 1), "{view} of {id}");
+            limit.sqlite_steps()
+        };
+        let (short, long) = (steps(SHORT), steps(LONG));
+        assert!(
+            long < short * 2,
+            "the {view} of 8,001 messages took {long} SQLite steps, of 81 took {short}"
+        );
+    }
+}
+
+/// Reading three tool calls costs what the three show: finding them once,
+/// however many the query could have matched and however long their session.
+#[test]
+fn a_few_rows_cost_what_they_show() {
+    const SHORT: &str = "3a1b2c3d-0000-4000-8000-000000000001";
+    const LONG: &str = "3e5f6a7b-0000-4000-8000-000000000008";
+    let d = test_daemon::start_with_sources_and_workers(
+        "first prompt",
+        &|home| {
+            let dir = home.join(".claude/projects/-p");
+            session_with_calls(&dir, SHORT, 40);
+            session_with_calls(&dir, LONG, 4_000);
+        },
+        8_082,
+        2,
+    );
+    let steps = |arguments: serde_json::Value| {
+        let limit = polylogue_store::read::limit::ReadLimit::new(
+            std::time::Duration::from_secs(60),
+            Default::default(),
+        );
+        let answer = crate::test_daemon::Call::new("rows", arguments)
+            .within(&limit)
+            .answer(&d.daemon);
+        (limit.sqlite_steps(), crate::test_answers::ok(answer))
+    };
+    let mut costs = Vec::new();
+    for id in [SHORT, LONG] {
+        let selection = format!("tool_calls where session:claude-code:{id} | limit 3");
+        let (listed, listing) = steps(json!({"selection": selection}));
+        let references = listing["reply"]["resolved"]["first"].clone();
+        let read = json!([{"verb":"read","budget":2000}]);
+        let (queried, _) = steps(json!({"selection": selection, "steps": read}));
+        let (named, _) = if references.is_array() {
+            steps(json!({"references": references, "steps": read}))
+        } else {
+            (0, listing)
+        };
+        costs.push((listed, queried, named));
+    }
+    let [(short_listed, short, _), (long_listed, long, _)] = costs[..] else {
+        unreachable!()
+    };
+    assert!(
+        long.saturating_sub(long_listed) < 2 * short.max(short_listed),
+        "(listing, reading by query, reading by name) in SQLite steps: {costs:?}"
+    );
+}
+
+/// A context is one session's or one message's. Rows of a query have none
+/// and say so.
+#[test]
+fn a_context_of_several_rows_is_refused_by_name() {
+    let d = test_daemon::start("the parser prompt");
+    let failure = crate::test_answers::refusal(
+        crate::test_daemon::Call::new(
+            "rows",
+            json!({"selection":"messages where parser","steps":[{"verb":"read","view":"context"}]}),
+        )
+        .answer(&d.daemon),
+    );
+    assert_eq!(failure.code.as_deref(), Some("invalid_query"));
+    assert!(
+        failure.message.contains("--view context reads one session"),
+        "{failure:?}"
     );
 }
 
@@ -1521,4 +1630,81 @@ fn a_word_search_takes_added_columns_on_every_surface() {
         "added-columns",
     );
     assert_eq!(columns(&mcp.value().unwrap()["reply"]), expected);
+}
+
+/// Every further row of one session costs what it shows: finding its
+/// session's index, links and children is not repeated for it.
+#[test]
+fn a_further_row_of_a_session_costs_the_same_in_any_session() {
+    let sessions = [("small", 40, 2), ("large", 5_000, 1_000)];
+    let d = test_daemon::start_with_sources_and_workers(
+        "first prompt",
+        &|home| {
+            let dir = home.join(".claude/projects/-p");
+            for (id, prompts, children) in sessions {
+                // Two hundred, or every prompt, hold the word.
+                let every = (prompts / 200).max(1);
+                let text: String = (0..prompts)
+                    .map(|n| {
+                        let word = if n % every == 0 { "needle" } else { "prose" };
+                        let at = format!(
+                            "2026-03-01T{:02}:{:02}:{:02}Z",
+                            10 + n / 3600,
+                            n / 60 % 60,
+                            n % 60
+                        );
+                        user(&format!("{id}-{n}"), id, &at, &format!("{word} {n}"))
+                    })
+                    .collect();
+                std::fs::write(dir.join(format!("{id}.jsonl")), text).unwrap();
+                let agents = dir.join(id).join("subagents");
+                std::fs::create_dir_all(&agents).unwrap();
+                for n in 0..children {
+                    std::fs::write(
+                        agents.join(format!("agent-{id}{n}.jsonl")),
+                        line(json!({
+                            "type": "user", "uuid": format!("{id}-child-{n}"), "sessionId": id,
+                            "agentId": format!("{id}{n}"), "isSidechain": true,
+                            "timestamp": "2026-03-01T10:00:01Z",
+                            "message": {"role": "user", "content": "do the subtask"}
+                        })),
+                    )
+                    .unwrap();
+                }
+            }
+        },
+        40 + 2 + 5_000 + 1_000,
+        2,
+    );
+    let read = |id: &str, budget: u64| {
+        let limit = polylogue_store::read::limit::ReadLimit::new(
+            std::time::Duration::from_secs(60),
+            Default::default(),
+        );
+        let page = crate::test_answers::read(
+            crate::test_daemon::Call::new(
+                "rows",
+                json!({"selection": format!("messages where session:claude-code:{id} needle"),
+                    "steps": [{"verb": "read", "budget": budget}]}),
+            )
+            .within(&limit)
+            .answer(&d.daemon),
+        );
+        let rows = page
+            .document
+            .items
+            .iter()
+            .filter(|item| matches!(item.kind, ItemKind::MessageHeader { .. }))
+            .count() as u64;
+        (rows, limit.sqlite_steps())
+    };
+    let further = sessions.map(|(id, ..)| {
+        let ((few, before), (many, after)) = (read(id, 100), read(id, 6_000));
+        assert!(many >= few + 10, "{id}: {few} and {many} rows");
+        (after - before) / (many - few)
+    });
+    assert!(
+        further[1] < 2 * further[0] + 100,
+        "SQLite steps for a further row, in the small session and in the large: {further:?}"
+    );
 }

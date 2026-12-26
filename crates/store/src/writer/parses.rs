@@ -51,6 +51,8 @@ pub(crate) struct ChangedNames {
     /// both state; restating a stored link leaves every origin as it was.
     pub origin_links: BTreeSet<Vec<u8>>,
     pub documents: BTreeSet<String>,
+    /// Directories whose statements changed.
+    pub directories: BTreeSet<String>,
     /// Event IDs whose only change is statements from inputs that stated
     /// nothing for them before, with those statements' rows. Their
     /// selection compares the newcomers with the statement shown instead of
@@ -75,12 +77,6 @@ pub(crate) struct ChangedNames {
     /// session rows name the statements present
     /// ([`super::session_rows::defer`] keeps them until then).
     pub released_groups: BTreeSet<i64>,
-    /// Shown messages a withdrawn statement belonged to. Rows that select
-    /// a withdrawn statement cannot outlive the transaction: composition
-    /// replaces them, and deferring composition removes them.
-    pub withdrawn_members: BTreeSet<i64>,
-    /// Withdrawn event statements, which an event row may select.
-    pub withdrawn_events: BTreeSet<i64>,
 }
 
 impl ChangedNames {
@@ -108,6 +104,7 @@ impl ChangedNames {
         self.links.extend(unit.links);
         self.origin_links.extend(unit.origin_links);
         self.documents.extend(unit.documents);
+        self.directories.extend(unit.directories);
         for (id, added) in unit.message_additions {
             self.message_additions.entry(id).or_default().extend(added);
         }
@@ -118,8 +115,6 @@ impl ChangedNames {
         debug_assert!(unit.order.is_empty());
         self.released_texts.extend(unit.released_texts);
         self.released_groups.extend(unit.released_groups);
-        self.withdrawn_members.extend(unit.withdrawn_members);
-        self.withdrawn_events.extend(unit.withdrawn_events);
     }
 
     /// Names for whole composition the session statements call `stated`:
@@ -237,9 +232,7 @@ pub(crate) fn start_replacement(
 ) -> Result<()> {
     // A chain that has stated nothing has no parse to replace: what its
     // first parse states is appended.
-    if !touched.replaced.contains_key(&(input_pk, chain))
-        && !super::statements::states_anything(tx, input_pk, chain)?
-    {
+    if !super::statements::states_anything(tx, input_pk, chain)? {
         return Ok(());
     }
     super::statements::ReplacedChain::start(tx, changes, input_pk, chain, compared, touched)?;
@@ -292,7 +285,7 @@ pub(super) fn touch_copy(
 pub(crate) fn write(
     tx: &Connection,
     chain: &Chain<'_>,
-    batch: &Batch,
+    batch: &ParsedChain,
     step: &PreparedPart,
     touched: &mut ChangedNames,
 ) -> Result<()> {
@@ -337,8 +330,13 @@ pub(crate) fn write(
             .execute(params![chain.input_pk, chain.chain, origin, at])?;
         }
     }
-    for lookup in &step.rows.repo_lookups {
-        crate::repo_lookup::upsert_lookup(tx, lookup, chain.input_pk, chain.chain)?;
+    for statement in &step.rows.directories {
+        crate::places::state(
+            tx,
+            statement,
+            (chain.input_pk, chain.chain),
+            &mut touched.directories,
+        )?;
     }
     write_background_outcomes(tx, chain, step, touched)?;
     if chain.holds_changed {

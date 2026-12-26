@@ -261,24 +261,17 @@ fn an_ambiguous_reference_names_every_candidate() {
 }
 
 #[test]
-fn a_count_from_the_previous_run_is_a_note_and_missing_work_degrades() {
+fn missing_work_degrades_a_read_and_keeps_its_value() {
     use polylogue_model::missing::{Missing, MissingKind};
-    let note = Missing::new(MissingKind::CountFromPreviousRun);
-    let answer = read("delivered text", std::slice::from_ref(&note));
-    assert_eq!(answer.value(), Some(&"delivered text"));
-    assert_eq!(answer.exit_code(), 0);
-    assert_eq!(answer.envelope.notes, [note.sentence()]);
-
     let search = Missing::counted(MissingKind::SearchText, 12, false);
-    let answer = read("delivered text", &[note.clone(), search.clone()]);
+    let answer = read("delivered text", std::slice::from_ref(&search));
     assert_eq!(answer.value(), Some(&"delivered text"));
     assert_eq!(answer.exit_code(), 5);
     assert_eq!(answer.http_status(), Some(200));
     let notes: Vec<&str> = crate::protocol::notes(&answer)
         .map(String::as_str)
         .collect();
-    assert!(notes.contains(&search.sentence().as_str()), "{notes:?}");
-    assert!(notes.contains(&note.sentence().as_str()), "{notes:?}");
+    assert_eq!(notes, [search.sentence()]);
 
     assert!(matches!(
         read(json!({}), &[]),

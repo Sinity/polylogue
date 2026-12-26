@@ -442,7 +442,6 @@ fn repository_discovery_follows_new_and_removed_nested_repositories() {
     fs::create_dir_all(&cwd).unwrap();
     let mut cache = Cache::default();
     let out = temp.path().join("lookups");
-    assert_eq!(refresh([cwd.clone()], &out, &mut cache, "t1").unwrap(), 0);
     repository(&outer);
     assert_eq!(refresh([cwd.clone()], &out, &mut cache, "t2").unwrap(), 1);
     repository(&inner);
@@ -543,6 +542,18 @@ fn a_failed_repository_lookup_keeps_the_previous_lookup() {
 fn a_pass_does_not_wait_for_repository_lookups() {
     use polylogue_store::fault::{self, Action};
     fault::clear();
+    let lookups_ended = |engine: &mut crate::Engine| {
+        let mut report = crate::Report::default();
+        while engine
+            .capture
+            .background
+            .running(crate::capture::REPOSITORY_LOOKUPS)
+        {
+            engine.capture.take_results(&mut report);
+            std::thread::yield_now();
+        }
+        assert!(report.errors.is_empty(), "{report:?}");
+    };
     let home = polylogue_testkit::ClaudeHome::new();
     let repo = home.dir.path().join("project");
     repository(&repo);
@@ -560,15 +571,13 @@ fn a_pass_does_not_wait_for_repository_lookups() {
     let (mut engine, _lock) = crate::import::tests::engine(&home, 1 << 20);
     let first = engine.run_until_idle().unwrap();
     assert!(first.errors.is_empty(), "{first:?}");
-    while engine.capture.lookups.running() {
-        std::thread::yield_now();
-    }
+    lookups_ended(&mut engine);
     let spool = engine
         .config
         .spool_dir(polylogue_sources::repo_lookup::ORIGIN);
     let lookup_files = || fs::read_dir(&spool).map_or(0, |files| files.count());
     assert_eq!(lookup_files(), 0, "no session named the repository yet");
-    engine.capture.lookups_at = None;
+    engine.capture.collected_at = None;
     fault::arm("repo_lookup.refresh", "", Action::Hold, 0, 1);
     home.append("inrepo.jsonl", &record("u2", "second"));
     let pass = engine.run_until_idle().unwrap();
@@ -580,16 +589,16 @@ fn a_pass_does_not_wait_for_repository_lookups() {
     assert_eq!(home.texts("inrepo"), ["first", "second"]);
     assert_eq!(lookup_files(), 0, "the pass returned before the lookup");
     fault::release();
-    while engine.capture.lookups.running() {
-        std::thread::yield_now();
-    }
+    lookups_ended(&mut engine);
     fault::clear();
     assert_eq!(lookup_files(), 1);
-    engine.capture.lookups_at = None;
     engine.capture.collected_at = None;
     let collected = engine.run_until_idle().unwrap();
     assert!(collected.errors.is_empty(), "{collected:?}");
-    assert_eq!(home.count("SELECT count(*) AS n FROM repository"), 1);
+    assert_eq!(
+        home.count("SELECT count(*) AS n FROM directory_statement WHERE was='checkout'"),
+        1
+    );
 }
 
 #[test]
@@ -607,4 +616,36 @@ fn a_remote_git_refuses_leaves_the_roots_and_no_remote() {
     let lookup = read(&repo, &mut Cache::default()).unwrap();
     assert_eq!(lookup.root_commits, [root]);
     assert_eq!(lookup.remote, None);
+}
+
+#[test]
+fn an_unchanged_lookup_is_confirmed_weekly_and_keeps_its_start() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = t.path().join("repo");
+    repository(&repo);
+    let out = t.path().join("lookups");
+    let mut cache = Cache::default();
+    let mut at = |time: &str| refresh([repo.clone()], &out, &mut cache, time).unwrap();
+    assert_eq!(at("2026-01-01T00:00:00Z"), 1);
+    assert_eq!(at("2026-01-07T23:59:59Z"), 0);
+    assert_eq!(at("2026-01-08T00:00:00Z"), 1);
+    assert_eq!(at("2026-01-09T00:00:00Z"), 0);
+    let file = fs::read_dir(&out).unwrap().next().unwrap().unwrap().path();
+    let doc: serde_json::Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+    assert_eq!(doc["read_at"], "2026-01-01T00:00:00Z");
+    assert_eq!(doc["confirmed_at"], "2026-01-08T00:00:00Z");
+}
+
+#[test]
+fn a_linked_worktree_names_its_main_checkout() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let (repo, linked) = (root.join("repo"), root.join("fix"));
+    repository(&repo);
+    git(
+        &repo,
+        &["worktree", "add", "-b", "fix", linked.to_str().unwrap()],
+    );
+    assert_eq!(main_checkout(&repo), None);
+    assert_eq!(main_checkout(&linked), Some(repo));
 }

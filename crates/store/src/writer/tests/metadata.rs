@@ -29,8 +29,9 @@ fn corrupt_stored_session_facts_refuse_without_erasure_and_can_retry_after_repai
             vec![row(130, text_message("b", "s", Role::User, "new", None))],
             &["s"],
         );
+        let (_, next) = w.commit_reading(next, &SOURCE_RECORD).unwrap();
         assert!(
-            w.store_reading(next.clone(), Some(&SOURCE_RECORD)).is_err(),
+            w.store_reading(next.clone(), None).is_err(),
             "malformed stored facts must refuse, not become absent: {corrupt}"
         );
         assert!(w.writer.flush().unwrap().errors.is_empty());
@@ -43,7 +44,7 @@ fn corrupt_stored_session_facts_refuse_without_erasure_and_can_retry_after_repai
         assert_eq!(texts(&w, "s"), ["kept"]);
         conn.execute("UPDATE session_parse SET session_json=?1", [saved])
             .unwrap();
-        w.store_reading(next, Some(&SOURCE_RECORD)).unwrap();
+        w.store_reading(next, None).unwrap();
         assert!(w.writer.flush().unwrap().errors.is_empty());
         assert_eq!(texts(&w, "s"), ["kept", "new"]);
         let reads = ReadPool::open(&w.archive).unwrap();

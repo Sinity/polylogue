@@ -1,4 +1,5 @@
 //! Messages through a Codex thread's queue on the shared app-server.
+use super::inbox::begin_inbox;
 use super::observer::{register, transcript_offset};
 use super::record::record_outcome;
 use crate::daemon::service::{Daemon, Failure};
@@ -17,18 +18,18 @@ pub(super) const QUEUE_TAKEN: std::time::Duration = std::time::Duration::from_se
 /// message ID), on a connection subscribed to the thread first
 /// (`thread/resume`, which subscribes a connection to a thread's
 /// notifications). The queue's answer says only that the submission is
-/// queued, and a queued submission can still be edited or dropped, so it is
-/// recorded `unknown`. It is `delivered` only when the app-server reports
-/// the user message item that carries this delivery's client ID (a
-/// `userMessage` item whose `clientId` is the delivery) starting on the
-/// thread. With no such report within a moment, or a connection that closes
-/// while waiting, the reply is `unknown` as recorded, as a repeat of the
-/// request reports it; the thread's rollout is then watched from its end
-/// before the submission, and the user message item Codex completes there
-/// for this client ID moves the delivery `in_conversation` whenever a turn
-/// takes it (true when that watch is registered). A refusal is `not_sent`; an answer lost after the
-/// request was written is `unknown`. Codex does not deduplicate client
-/// message IDs, so nothing is submitted again for this delivery.
+/// queued, and a queued submission can still be edited or dropped, so it
+/// stays `unknown`, as recorded before the submission. It is `delivered`
+/// only when the app-server reports the user message item that carries this
+/// delivery's client ID (a `userMessage` item whose `clientId` is the
+/// delivery) starting on the thread. With no such report within a moment, or
+/// a connection that closes while waiting, the reply is `unknown`; the
+/// thread's rollout is then watched from its end before the submission, and
+/// the user message item Codex completes there for this client ID moves the
+/// delivery `in_conversation` whenever a turn takes it (true when that watch
+/// is registered). A refusal is `not_sent`; an answer lost after the request
+/// was written is `unknown`. Codex does not deduplicate client message IDs,
+/// so nothing is submitted again for this delivery.
 pub(super) fn codex_queue_send(
     d: &Daemon,
     invocation: &Invocation,
@@ -79,6 +80,7 @@ pub(super) fn codex_queue_send(
         .and_then(Value::as_str)
         .map(std::path::Path::new)
         .and_then(|path| transcript_offset(d, session, path));
+    begin_inbox(d, invocation, session, delivery, pinned.as_ref())?;
     let added = connection.call(
         "thread/queue/add",
         json!({
@@ -105,27 +107,18 @@ pub(super) fn codex_queue_send(
             return record(DeliveryOutcome::Unknown, detail).map(|()| false);
         }
     };
-    let queued = format!(
-        "queued on the thread by Codex's app-server as submission {submission}; a queued submission can still be dropped, so it is not yet delivered"
-    );
-    record(DeliveryOutcome::Unknown, queued.clone())?;
     // A turn may take the submission long after this reply: the rollout
     // records it, and the transcript observer settles the delivery then.
-    let watched = match pinned {
-        Some(anchor) => {
-            let data = anchor.encode().map_err(Failure::io)?;
-            record(DeliveryOutcome::Tracking, data)?;
-            register(
-                d,
-                session,
-                Channel::Inbox,
-                anchor,
-                vec![delivery.to_owned()],
-            );
-            true
-        }
-        None => false,
-    };
+    let watched = pinned.is_some();
+    if let Some(anchor) = pinned {
+        register(
+            d,
+            session,
+            Channel::Inbox,
+            anchor,
+            vec![delivery.to_owned()],
+        );
+    }
     let taken = |message: &Value| started_user_message(message, thread, delivery);
     let mut started = connection.take_pending().iter().any(taken);
     let until = std::time::Instant::now() + QUEUE_TAKEN;
@@ -150,7 +143,9 @@ pub(super) fn codex_queue_send(
         if closed {
             record(
                 DeliveryOutcome::Unknown,
-                format!("{queued}; the app-server's connection closed before any turn took it"),
+                format!(
+                    "queued on the thread by Codex's app-server as submission {submission}, whose connection closed before any turn took it; a queued submission can still be dropped"
+                ),
             )?;
         }
         return Ok(watched);

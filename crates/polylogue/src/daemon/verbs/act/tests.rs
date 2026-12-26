@@ -159,3 +159,40 @@ fn acts_dry_run_reports_channels_and_permissions() {
     );
     assert_eq!(deliveries["reply"]["count"], Value::from(0));
 }
+
+/// The sender is never its own recipient, and a dry run says so: among
+/// several it is left out, alone it is refused.
+#[test]
+fn a_dry_run_leaves_the_sender_out_as_the_send_does() {
+    let d = test_daemon::start("sender in a dry run");
+    let me = polylogue_model::authorship::Authorship {
+        author: polylogue_model::Author::Agent(Some(
+            polylogue_model::SessionId::parse("claude-code:s1").unwrap(),
+        )),
+        via: polylogue_model::authorship::Channel::Cli,
+    };
+    let would = |references: &[&str]| {
+        let report = crate::test_answers::ok(
+            Call::new(
+                "rows",
+                json!({"references": references, "dry_run": true,
+                    "steps": [{"verb": "send", "text": "continue"}]}),
+            )
+            .id("dry-self")
+            .authorship(me.clone())
+            .answer(&d.daemon),
+        );
+        report["reply"]["steps"][0]["outcome"]["would"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(
+        would(&["session:claude-code:s1", "session:claude-code:ghost"]),
+        "would send \"continue\" to claude-code:ghost: skipped: session missing"
+    );
+    assert_eq!(
+        would(&["session:claude-code:s1"]),
+        "would send \"continue\" to claude-code:s1: refused: the sender is never its own recipient"
+    );
+}

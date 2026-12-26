@@ -238,6 +238,53 @@ pub const COUNT_FIELDS: &[(&str, &str)] = &[
     ("errors", "error_count"),
 ];
 
+/// How a session ended and went, from its own rows; what annotations say and
+/// how it compares with its repository's sessions are joined on read.
+pub const SESSION_TRIAGE: Construct = Construct {
+    name: "open and triage facts",
+    represents: "What a session left open or failing, and whether its cost or duration is at least three times its repository's median",
+    reads: &[
+        "message.written_by",
+        "message.prompt_kind",
+        "message.on_active_path",
+        "message.duplicate_of",
+        "tool_call.result_message_id",
+        "tool_call.command_norm",
+        "tool_call.outcome",
+        "tool_call.exit_code",
+        "message cost priced under the reader's catalog",
+        "session_span.wall_ms",
+        "session.last_active_at",
+        "session.repo_root",
+        "session.repo",
+        "current annotations",
+    ],
+    unit: "sessions; commands; runs; annotations",
+    denominator: Some(
+        "one physical session; for the outlier, its repository's sessions of the 30 days before it",
+    ),
+    unknown: "While a session's facts are pending they are computed from its rows; an unknown cost or duration is left out of the medians and is never an outlier",
+    parameters: &[
+        Parameter {
+            name: "outlier_window",
+            value: 30,
+            unit: "days",
+        },
+        Parameter {
+            name: "outlier_factor",
+            value: 3,
+            unit: "times the median",
+        },
+    ],
+    validity: Validity::Exact,
+    tests: &[
+        "stored_facts_equal_the_rules_over_morrow_after_notes_and_an_append",
+        "an_outlier_is_three_times_its_repositorys_median_of_the_thirty_days_before",
+        "outliers_follow_the_readers_prices",
+    ],
+    figures: &[],
+};
+
 /// Exact structural ancestry excludes references and physical copy observations.
 pub const SESSION_LINEAGE: Construct = Construct {
     name: "logical session",
@@ -265,6 +312,7 @@ pub const PRODUCTS: &[Construct] = &[
     PROMPT_COUNT,
     SESSION_SPAN,
     SESSION_TIME,
+    SESSION_TRIAGE,
     OUTLOOK,
     FACETS,
     COMPARE,

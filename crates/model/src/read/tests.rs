@@ -101,32 +101,17 @@ fn dialogue_is_dialogue_and_original_positions_survive() {
     );
 }
 #[test]
-fn context_view_needs_prepared_membership() {
+fn context_view_keeps_inherited_and_abandoned_messages() {
     let options = ReadOptions {
         view: View::Context,
         ..Default::default()
     };
-    assert!(matches!(
-        project_record(
-            record(message(Role::Assistant, None)),
-            &options,
-            &LayoutFacts::default()
-        ),
-        Err(ReadError::MissingPreparedData { .. })
-    ));
     let facts = LayoutFacts {
         inherited: true,
         branch: BranchState::Abandoned {
             n: Some(1),
             total: Some(2),
         },
-        context: Some(ContextState {
-            selected: true,
-            complete: false,
-            reason: Some("latest summary absent".into()),
-            evicted: vec![],
-            not_recorded: vec![],
-        }),
         ..Default::default()
     };
     let Record::Message(row) =

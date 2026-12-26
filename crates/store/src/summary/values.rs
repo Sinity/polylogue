@@ -1,7 +1,7 @@
 //! The model and tool names each session contributes to completion, folded
 //! over its messages and calls.
 use super::Output;
-use super::ordered::{Context, OrderedSummary, ResumeCheck, SessionRow};
+use super::ordered::{Context, MessageRow, OrderedSummary, ResumeCheck, SessionRow};
 use crate::Result;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -13,7 +13,27 @@ pub(crate) struct Values;
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Value {
     /// By field (`model` or `tool`), then value.
-    counts: BTreeMap<String, BTreeMap<String, i64>>,
+    pub(super) counts: BTreeMap<String, BTreeMap<String, i64>>,
+}
+
+impl Value {
+    pub(super) fn add(&mut self, m: &MessageRow) {
+        let model = m.model.as_deref().filter(|m| !m.is_empty());
+        // A call whose tool the source does not name counts under no name.
+        let tools = m.calls.iter().filter_map(|call| call.tool.as_deref());
+        for (field, value) in model
+            .map(|model| ("model", model))
+            .into_iter()
+            .chain(tools.map(|tool| ("tool", tool)))
+        {
+            *self
+                .counts
+                .entry(field.into())
+                .or_default()
+                .entry(value.into())
+                .or_default() += 1;
+        }
+    }
 }
 
 impl OrderedSummary for Values {
@@ -27,25 +47,8 @@ impl OrderedSummary for Values {
         _: &Context<'_>,
         _: &mut Output,
     ) -> Result<ResumeCheck> {
-        let SessionRow::Message(m) = row else {
-            return Ok(ResumeCheck::Continue);
-        };
-        if let Some(model) = m.model.as_deref().filter(|m| !m.is_empty()) {
-            *state
-                .counts
-                .entry("model".into())
-                .or_default()
-                .entry(model.into())
-                .or_default() += 1;
-        }
-        // A call whose tool the source does not name counts under no name.
-        for tool in m.calls.iter().filter_map(|call| call.tool.as_deref()) {
-            *state
-                .counts
-                .entry("tool".into())
-                .or_default()
-                .entry(tool.into())
-                .or_default() += 1;
+        if let SessionRow::Message(m) = row {
+            state.add(m);
         }
         Ok(ResumeCheck::Continue)
     }

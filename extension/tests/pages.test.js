@@ -75,7 +75,7 @@ function page(url, scripts, { html = "<body></body>", routes = {}, resources = [
     run?.();
     await delivered();
   };
-  for (const script of scripts) window.eval(source(script));
+  for (const script of ["bytes.js", ...scripts]) window.eval(source(script));
   return { window, sent, fetched, elapse, requested };
 }
 
@@ -769,7 +769,7 @@ it("checks fresh scope inside the one-shot document dispatch after a grant", asy
 });
 
 it("refuses a requested effort on an account whose model switcher has no effort menu", async () => {
-  const { window } = page("https://chatgpt.com/", [], {
+  const { window } = page("https://chatgpt.com/", ["content/chatgpt.js"], {
     html: "<body><div id='prompt-textarea'></div><button data-testid='model-switcher-dropdown-button'>Model</button></body>",
   });
   const execute = window.eval(`(${chatActionInPage.toString()})`);

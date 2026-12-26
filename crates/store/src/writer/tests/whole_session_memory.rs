@@ -164,12 +164,9 @@ fn a_reparse_that_changes_session_kind_composes_events_a_page_at_a_time() {
     let same = replacing(&w, stored.chain, reading("first"));
     let mut other = reading("changed");
     other.parse[0].output.sessions[0].kind = SessionKind::Compaction;
-    let before = crate::writer::record::record().sessions_composed_whole;
+    let before = crate::writer::counted::WHOLE_SESSIONS.get();
     let changed = replacing(&w, stored.chain, other);
-    assert_eq!(
-        crate::writer::record::record().sessions_composed_whole - before,
-        1
-    );
+    assert_eq!(crate::writer::counted::WHOLE_SESSIONS.get() - before, 1);
 
     assert_eq!(
         count(&w, "SELECT count(*) AS n FROM event"),

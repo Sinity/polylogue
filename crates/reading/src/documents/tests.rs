@@ -202,9 +202,8 @@ fn a_document_page_stops_before_corrupt_later_blocks_but_full_transfer_refuses()
     let refusal = super::super::records::reference(
         &reader,
         &polylogue_model::read::ReadTarget::Document(id),
-        false,
-        None,
-        &mut |_, _, _| {
+        &ReadOptions::default(),
+        &mut |_, _| {
             visited += 1;
             Ok(true)
         },

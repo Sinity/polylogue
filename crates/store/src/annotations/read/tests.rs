@@ -160,10 +160,10 @@ fn withdrawal_names_its_family_and_keeps_facts_readable() {
     );
     assert!(
         reader
-            .annotation_family_state(&family)
+            .annotation_family_heads(&family.root)
             .unwrap()
             .unwrap()
-            .withdrawn()
+            .is_empty()
     );
 }
 

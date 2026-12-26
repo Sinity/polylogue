@@ -273,22 +273,22 @@ fn a_tag_over_no_matching_rows_keeps_an_empty_receipt_without_an_annotation() {
 fn annotation_refusals_carry_their_documented_reason() {
     use polylogue_model::Reason;
     let d = test_daemon::start("the first synthetic session");
-    let revisions = |d: &TestDaemon| {
+    let stored = |d: &TestDaemon| {
         Call::new("status", json!({}))
             .answer(&d.daemon)
             .value()
-            .unwrap()["store"]["revisions"]
+            .unwrap()["store"]["stored_bytes"]
             .as_u64()
             .unwrap()
     };
-    let before = revisions(&d);
+    let before = stored(&d);
     std::fs::write(
         d.home.join(".claude/projects/-p/s2.jsonl"),
         polylogue_testkit::claude_user("u2", "s2", "the second synthetic session"),
     )
     .unwrap();
     d.wait_for(|status| {
-        status["store"]["revisions"].as_u64().unwrap() > before
+        status["store"]["stored_bytes"].as_u64().unwrap() > before
             && status["store"]["search_pending"] == 0
     });
     let both: Vec<String> = vec![

@@ -60,8 +60,9 @@ pub struct CompactionBoundary {
     pub pre_tokens: Option<u64>,
     pub post_tokens: Option<u64>,
     pub trigger: Option<String>,
-    #[serde(default)]
-    pub evicted: Vec<MessageId>,
+    /// The messages the source says it removed: none when it records no
+    /// such list, which an empty list does not mean.
+    pub evicted: Option<Vec<MessageId>>,
     #[serde(default)]
     pub kept: Vec<MessageId>,
     pub kept_range: Option<KeptRange>,

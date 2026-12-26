@@ -1040,10 +1040,9 @@ fn independent_raw_file_has_one_synced_receipt_across_interruption_and_lost_ack(
     );
     let log = host.capture_log("grok", "grok-raw");
     let before = std::fs::read(&log).unwrap();
-    let id = uuid::Uuid::now_v7().to_string();
     let result = json!({"receipt":receipt,"slot":slot,"scope":null,"refusal":null});
     let mut frames = [
-        json!({"version":2,"type":"file","result":result,"id":id,"length":3}),
+        json!({"version":2,"type":"file","result":result,"length":3}),
         json!({"version":2,"type":"data","offset":0,"data":"AA=="}),
         json!({"version":2,"type":"data","offset":1,"data":"/wE="}),
         json!({"version":2,"type":"finish","offset":3,"checksum":"MJFrw5ice6xzYJqFw7/LSBEJq568nZ62i2amnmpiPK8="}),
@@ -1071,6 +1070,25 @@ fn independent_raw_file_has_one_synced_receipt_across_interruption_and_lost_ack(
         assert_eq!(reply.last().unwrap()["answer"]["outcome"], "error");
         assert_eq!(count(), 0);
     }
+    let stored = |host: &Arc<BrowserHost>| {
+        inspect(host, &receipt).json()["files"][0]
+            .get("result")
+            .cloned()
+    };
+    assert_eq!(stored(&host), None);
+    // A refusal is held until a later retrieval brings the bytes.
+    let mut refusal = result.clone();
+    refusal["refusal"] = json!("gone");
+    let refused = [
+        json!({"version":2,"type":"file","result":refusal,"length":0}),
+        json!({"version":2,"type":"finish","offset":0,"checksum":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}),
+    ];
+    for new in [true, false] {
+        let reply = file_exchange(&host, &refused);
+        assert_eq!(reply.last().unwrap()["answer"]["value"]["new"], new);
+        assert_eq!(count(), 1);
+    }
+    assert_eq!(stored(&host), Some(json!({"refusal":"gone"})));
     let frames_out = file_exchange(&host, &frames);
     assert_eq!(
         frames_out
@@ -1086,24 +1104,24 @@ fn independent_raw_file_has_one_synced_receipt_across_interruption_and_lost_ack(
     let verified = polylogue_sources::browser_file::verify(bytes.as_slice()).unwrap();
     assert_eq!(&bytes[verified.body_offset as usize..], &[0, 255, 1]);
     let restarted = host_without_daemon(dir.path());
-    let held = exchange(
-        &restarted,
-        json!({"version":2,"type":"file_receipt","id":id,"result":result}),
-    )
-    .json();
-    assert_eq!(held["digest"], ack["digest"]);
-    assert_eq!(held["input"], ack["input"]);
-    assert_eq!(held["new"], false);
+    assert_eq!(stored(&restarted), Some(json!({"refusal":null})));
+    let mut again = ack.clone();
+    again["new"] = json!(false);
     assert_eq!(
         file_exchange(&restarted, &frames).last().unwrap()["answer"]["value"],
-        held
+        again
     );
     frames[0]["result"]["scope"] = json!("other");
     assert_eq!(
         file_exchange(&restarted, &frames).last().unwrap()["answer"]["outcome"],
         "error"
     );
-    assert_eq!(std::fs::read(path).unwrap(), bytes);
-    assert_eq!(count(), 1);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert_eq!(count(), 2);
+    // An earlier extension named its results by a random ID.
+    let name = path.file_name().unwrap().to_str().unwrap();
+    let earlier = name.replace("body", "01800000-0000-7000-8000-000000000002");
+    std::fs::rename(&path, path.with_file_name(earlier)).unwrap();
+    assert_eq!(stored(&restarted), Some(json!({"refusal":null})));
     assert_eq!(std::fs::read(&log).unwrap(), before);
 }

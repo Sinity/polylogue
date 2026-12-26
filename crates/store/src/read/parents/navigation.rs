@@ -7,38 +7,6 @@ fn message_count(count: i64) -> Result<usize> {
 }
 
 impl MessageSelection<'_, '_> {
-    /// Seek this selection's metadata order without hydrating skipped bodies.
-    /// Physical selections share the session order used by message bundles.
-    pub fn locate_ordinal(&self, ordinal: u64) -> Result<Option<MessagePosition>> {
-        self.reader.check()?;
-        let Ok(message) = usize::try_from(ordinal) else {
-            return Ok(None);
-        };
-        if let Some(keys) = &self.with_parents {
-            return Ok(keys.get(message).map(|key| MessagePosition {
-                message,
-                key: Some(key.message_pk),
-            }));
-        }
-        let Some((session, _)) = &self.own else {
-            return Ok(None);
-        };
-        let Ok(ordinal) = i64::try_from(ordinal) else {
-            return Ok(None);
-        };
-        let key: Option<MessagePk> = self.reader.conn()?.value(
-            concat!(
-                super::super::order::record_ranks!(),
-                "SELECT pk FROM record_ranks WHERE record_order=?2"
-            ),
-            params![session, ordinal],
-        )?;
-        Ok(key.map(|key| MessagePosition {
-            message,
-            key: Some(key),
-        }))
-    }
-
     pub fn len(&self) -> Result<usize> {
         if let Some(keys) = &self.with_parents {
             return Ok(keys.len());

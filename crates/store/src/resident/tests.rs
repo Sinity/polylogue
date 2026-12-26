@@ -121,7 +121,7 @@ fn named_sessions_follow_actual_populations_and_question_fields_by_start_time() 
             .query_options
             .self_session = Some(SessionId::parse(incidental).unwrap());
         writer
-            .begin_query_run(Some(object.clone()), begin, None)
+            .begin_query_run(vec![object.clone()], begin, None)
             .unwrap();
     }
     let mut accepted = run(&words, "accepted", 300, position.clone());
@@ -136,7 +136,7 @@ fn named_sessions_follow_actual_populations_and_question_fields_by_start_time() 
         Reference::parse("span:message:claude-code:by-message-m0#c=1-3").unwrap(),
     ]);
     writer
-        .begin_query_run(Some(words.clone()), accepted, None)
+        .begin_query_run(vec![words.clone()], accepted, None)
         .unwrap();
 
     let session = |id| Reference::Session(SessionId::parse(id).unwrap());
@@ -156,7 +156,7 @@ fn named_sessions_follow_actual_populations_and_question_fields_by_start_time() 
                 references,
             },
         };
-        writer.begin_query_run(None, begin.clone(), None).unwrap();
+        writer.begin_query_run(vec![], begin.clone(), None).unwrap();
         assert_eq!(
             reads
                 .reader()
@@ -195,7 +195,7 @@ fn a_message_id_names_its_own_session_even_when_another_session_has_that_id() {
     fixture
         .writer
         .archive()
-        .begin_query_run(Some(object), begin, None)
+        .begin_query_run(vec![object], begin, None)
         .unwrap();
     assert_eq!(
         reads.resident_order(700, 100, &limit()).unwrap().named,

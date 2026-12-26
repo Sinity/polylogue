@@ -6,7 +6,7 @@ use polylogue_model::{BlobHash, Reference};
 fn prepare(
     reader: &Reader<'_>,
     request: &ReadRequest,
-) -> Result<(ResolvedRead, ReadRecord, BlobHash), Error> {
+) -> Result<(ReadRequest, ReadRecord, BlobHash), Error> {
     let card = if let Some(file) = request.target.strip_prefix("file:") {
         let (spec, line) = file
             .rsplit_once("#L")
@@ -56,9 +56,12 @@ fn prepare(
             _ => None,
         })
         .ok_or_else(|| Error::internal("a record trace has no holding message"))?;
-    let (mut reading, _) = reading(request)?;
-    reading.target = Reference::Message(message).to_string();
-    reading.references = None;
+    // The message holding the item is what the caller's selection answers for.
+    let holder = ReadRequest {
+        target: Reference::Message(message).to_string(),
+        references: None,
+        ..request.clone()
+    };
     let record = ReadRecord::Presentation {
         parts: vec![ReadPart::Item(ReadItem {
             source: Source::record(card.item.to_string()),
@@ -67,7 +70,7 @@ fn prepare(
             },
         })],
     };
-    Ok((reading, record, digest))
+    Ok((holder, record, digest))
 }
 
 /// The reading's header renamed for the traced record, once the message
@@ -77,16 +80,12 @@ fn trace_header(
     request: &ReadRequest,
     compiled: &CompiledTarget<'_>,
     mut header: ReadHeader,
-    near: Option<&NearFn<'_>>,
 ) -> Result<ReadHeader, Error> {
     let target = compiled
         .selection
         .direct_target()
         .ok_or_else(|| Error::internal("trace has no concrete message selection"))?;
-    if !compiled
-        .selection
-        .contains(reader, &target.reference(), near)?
-    {
+    if !compiled.selection.contains(reader, &target.reference())? {
         return Err(Error::not_found(&request.target));
     }
     header.target = request.target.clone();
@@ -103,33 +102,29 @@ pub(super) fn page(
     operation: &Arc<Context>,
     history: Option<HistorySlot>,
 ) -> Result<ReadPage, Error> {
-    let (reading, record, digest) = prepare(reader, request)?;
+    let (holder, record, digest) = prepare(reader, request)?;
     prepared(
         reader,
         services,
         operation,
-        &reading,
-        |compiled, mut snapshot, header, near| {
+        &holder,
+        |compiled, mut snapshot, header| {
             snapshot.selector.clone_from(&request.target);
-            let header = trace_header(reader, request, compiled, header, near)?;
+            let header = trace_header(reader, request, compiled, header)?;
             let page = rows_page(
                 reader,
                 services,
                 request,
                 operation,
-                &reading,
                 &rows::Rows::Object(&record, ReadRecordKind::Presentation),
                 snapshot,
                 header,
                 digest,
                 None,
-                None,
                 ReadFooter::default(),
             )?;
             if request.cursor.is_none() {
-                record_compiled(
-                    reader, services, operation, request, &reading, compiled, history,
-                )?;
+                record_compiled(reader, services, operation, request, compiled, history)?;
             }
             Ok(page)
         },
@@ -143,25 +138,23 @@ pub(super) fn stream(
     operation: &Arc<Context>,
     output: &mut dyn Write,
 ) -> Result<ReadFooter, Error> {
-    let (reading, record, _) = prepare(reader, request)?;
+    let (holder, record, _) = prepare(reader, request)?;
     prepared(
         reader,
         services,
         operation,
-        &reading,
-        |compiled, mut snapshot, header, near| {
+        &holder,
+        |compiled, mut snapshot, header| {
             snapshot.selector.clone_from(&request.target);
-            let header = trace_header(reader, request, compiled, header, near)?;
+            let header = trace_header(reader, request, compiled, header)?;
             rows_stream(
                 operation,
                 reader,
                 services,
                 request,
-                &reading,
                 &rows::Rows::Object(&record, ReadRecordKind::Presentation),
                 snapshot,
                 header,
-                None,
                 None,
                 ReadFooter::default(),
                 output,

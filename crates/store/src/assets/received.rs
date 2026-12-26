@@ -2,87 +2,42 @@
 //! substantiate that result only at the exact accepted revision.
 use super::*;
 use crate::OptionExt as _;
-use crate::source_read::{RawRange, ReadRoute, SourceRead};
 use polylogue_model::BlobHash;
 
-pub(super) struct ReceivedRevision<'a> {
-    pub input: &'a str,
-    pub chain: i64,
-    pub length: u64,
-    pub format: &'a str,
-    pub machine: &'a str,
-    pub path: &'a [u8],
-}
-
-impl ReceivedRevision<'_> {
-    pub(super) fn body(
-        &self,
-        conn: &Connection,
-        record: Option<&serde_json::Value>,
-    ) -> Result<Option<BlobHash>> {
-        let Self {
-            input,
-            chain,
-            length,
-            format,
-            machine,
-            path,
-        } = *self;
-        let Ok(hash) = BlobHash::parse(input) else {
+/// The body an import received: its input is named by the hash of it. `None`
+/// when the archive does not hold exactly those bytes there.
+pub(super) fn body(
+    conn: &Connection,
+    input: &str,
+    chain: i64,
+    length: u64,
+) -> Result<Option<BlobHash>> {
+    let Ok(hash) = BlobHash::parse(input) else {
+        return Ok(None);
+    };
+    if length == 0 {
+        if hash != BlobHash::of(b"") {
+            return Ok(None);
+        }
+    } else {
+        let Some(source) =
+            asset_on_chain(conn, input, chain, crate::to_i64(length, "asset length")?)?
+        else {
             return Ok(None);
         };
-        if chain <= 0 || format.is_empty() || machine.is_empty() || path.is_empty() {
-            return Ok(None);
-        }
-        // A first nonempty capture records its read in the extents.
-        // A sighting without extents keeps SourceRead in the observation.
-        if let Some(record) = record {
-            let read: SourceRead = serde_json::from_value(record.clone())?;
-            if read.route != ReadRoute::ExplicitImport
-                || read.source.origin != format
-                || read.source.machine != machine
-                || read.source.path_bytes != path
-                || read.range
-                    != (RawRange {
-                        start: 0,
-                        end: length,
-                    })
-                || read.hash != hash
-            {
-                return Ok(None);
-            }
-            read.validate_for(&crate::InputKey {
-                id: input.into(),
-                format: format.into(),
-                route: polylogue_model::Route::Export,
-            })?;
-        } else if length == 0 {
-            return Ok(None);
-        }
-        if length == 0 {
-            if hash != BlobHash::of(b"") {
-                return Ok(None);
-            }
-        } else {
-            let Some(source) =
-                asset_on_chain(conn, input, chain, crate::to_i64(length, "asset length")?)?
-            else {
-                return Ok(None);
-            };
-            // Split originals retain the chain as the handle. Its full
-            // digest is checked when the member is opened or transferred.
-            let Some(blob) = source.blob else {
-                return Ok(Some(hash));
-            };
-            if blob != hash {
-                return Ok(None);
-            }
-        }
-        let Some(frame) = frame(conn, hash, length)? else {
-            return Ok(None);
+        // Split originals retain the chain as the handle. Its full
+        // digest is checked when the member is opened or transferred.
+        let Some(blob) = source.blob else {
+            return Ok(Some(hash));
         };
-        Ok(Some(BlobHash(frame.hash.0)))
+        if blob != hash {
+            return Ok(None);
+        }
     }
+    let Some(frame) = frame(conn, hash, length)? else {
+        return Ok(None);
+    };
+    Ok(Some(BlobHash(frame.hash.0)))
 }
 
 fn frame(conn: &Connection, hash: BlobHash, length: u64) -> Result<Option<hashed_blobs::Extent>> {

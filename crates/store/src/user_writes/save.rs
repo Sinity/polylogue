@@ -48,23 +48,15 @@ pub(super) fn withdrawal_targets(
         let Reference::Annotation(wanted) = target else {
             continue;
         };
-        for head in crate::annotations::heads(
+        for id in crate::annotations::head_ids(
             conn,
-            &Reference::Annotation(RevisionReference {
-                root: wanted.root.clone(),
-                revision: None,
-            }),
+            crate::annotations::Entity::Annotation,
+            &wanted.root,
         )? {
-            let Reference::Annotation(exact) = head else {
-                continue;
-            };
-            if wanted.revision.is_some() && wanted.revision != exact.revision {
+            if wanted.revision.as_ref().is_some_and(|only| *only != id) {
                 continue;
             }
-            let Some(id) = &exact.revision else {
-                continue;
-            };
-            let Some(saved) = crate::annotations::get(conn, id)? else {
+            let Some(saved) = crate::annotations::get(conn, &id)? else {
                 continue;
             };
             if saved.fact.kind != AnnotationKind::SavedQuery {
@@ -123,16 +115,9 @@ pub(super) fn apply(
         let previous = single_named_current(conn, AnnotationKind::SavedQuery, name)?;
         let previous_value = previous
             .as_ref()
-            .map(|row| {
-                serde_json::from_value::<values::SavedQuery>(
-                    row.fact
-                        .value
-                        .clone()
-                        .ok_or_else(|| StoreError::stored_data("a saved query has no value"))?,
-                )
-                .map_err(StoreError::from)
-            })
-            .transpose()?;
+            .map(|row| row.fact.value_as::<values::SavedQuery>())
+            .transpose()
+            .map_err(StoreError::stored_data)?;
         // An own-name Save keeps the accepted original text. Reading its stored
         // object validates the old hash without parsing it as a new query.
         let value = match &previous_value {

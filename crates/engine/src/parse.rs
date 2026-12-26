@@ -24,7 +24,7 @@ use polylogue_store::read::PendingChain;
 use polylogue_store::staging::PreparedBytes;
 use polylogue_store::timing::{TimedStage, add, time};
 use polylogue_store::writer::{ParseCheckpoint, Replacement, Waits, WriterSender};
-use polylogue_store::{Batch, Change, InFlight, InputKey, ParsePart};
+use polylogue_store::{InFlight, InputKey, ParsePart};
 use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -60,6 +60,8 @@ pub(crate) struct Pending {
     checkpoint: Option<ParseCheckpoint>,
     /// What the parser carried at `from`, when the parse goes on there.
     resume: Option<Json>,
+    /// The deliveries of its export the index already holds.
+    delivered: u64,
     /// The bytes its first part holds in memory.
     first_bytes: u64,
     /// A document larger than a part: read whole, in one part that cannot
@@ -105,6 +107,7 @@ impl Pending {
             export,
             checkpoint: None,
             resume: None,
+            delivered: 0,
             path: pending.path,
             chain: pending.chain,
             stored: pending.stored,
@@ -166,10 +169,14 @@ impl Pending {
         } else if !self.checkpoint().current(&reader)? {
             return Ok(false);
         }
-        if self.from == 0 {
+        if self.from == 0 && !(self.export && !self.reparse) {
             return Ok(true);
         }
         let state = reader.chain_state(&self.input.id, self.chain)?;
+        if self.export {
+            self.delivered = state.deliveries(self.stored);
+            return Ok(true);
+        }
         let resume = state.resume().filter(|_| {
             state.parsed_to() == self.from && state.version() == Some(self.version.as_str())
         });
@@ -303,8 +310,6 @@ pub(crate) struct Parsed {
     pub end: End,
     /// Stored bytes read.
     pub bytes_read: u64,
-    /// Messages a re-parse wrote.
-    pub messages: u64,
     /// The writer's answer to the last hand-over, taken off the worker.
     answer: Option<Answer>,
     /// A diagnosis may be submitted once, after the last answer settles.
@@ -315,7 +320,7 @@ type Parts = Receiver<polylogue_store::Result<ParseCheckpoint>>;
 
 enum Answer {
     Parts(Parts),
-    Reparsed(Receiver<polylogue_store::Result<u64>>),
+    Reparsed(Receiver<polylogue_store::Result<()>>),
 }
 
 impl Parsed {
@@ -347,8 +352,7 @@ impl Parsed {
                     Answer::Parts(rx) => receive(rx, wait).map(|result| {
                         result.map(|checkpoint| self.chain.checkpoint = Some(checkpoint))
                     }),
-                    Answer::Reparsed(rx) => receive(rx, wait)
-                        .map(|result| result.map(|messages| self.messages += messages)),
+                    Answer::Reparsed(rx) => receive(rx, wait),
                 };
                 let Some(result) = result else { return false };
                 self.answer = None;
@@ -488,7 +492,7 @@ enum Write {
     /// The whole chain staged for one transaction that replaces its parse.
     Reparse {
         staged: Box<Replacement>,
-        committed: Receiver<polylogue_store::Result<u64>>,
+        committed: Receiver<polylogue_store::Result<()>>,
     },
 }
 
@@ -506,7 +510,8 @@ impl Rows {
         chain: &Pending,
         release: InFlight,
     ) -> polylogue_store::Result<Parts> {
-        // An export needs a committed cursor before its next delivery.
+        // Each delivery of an export commits before the next, so a stop
+        // repeats no more than one.
         // Ordinary imports can continue on the open batch's receipt.
         // Their end or diagnosis still asks for foreground publication,
         // as does every part of a live capture.
@@ -519,19 +524,12 @@ impl Rows {
         } else {
             Waits::Reader
         };
-        let batch = Batch {
-            input: chain.input.clone(),
-            change: Change::Reparse { chain: chain.chain },
-            observation: None,
-            continues: false,
-            new_blob: None,
-            blobs: Vec::new(),
-            length: chain.stored,
-            parse: self.parts,
-            capture_read: None,
+        let parsed = polylogue_store::Parsed {
+            parts: self.parts,
+            checkpoint: chain.checkpoint().clone(),
             release,
         };
-        writer.enqueue_parse(batch, self.files, waits, chain.checkpoint().clone())
+        writer.enqueue_parse(parsed, self.files, waits)
     }
 
     fn prepare_attachments(
@@ -931,7 +929,6 @@ impl<'p> ChainParse<'p> {
             chain,
             end,
             bytes_read: reached.bytes_read,
-            messages: 0,
             answer,
             diagnosis,
         }
@@ -1020,9 +1017,9 @@ impl Records {
 impl Export {
     /// The export's next delivery: its first part scans the stored
     /// export, and each part hands over the items that cover a part's
-    /// bytes of it. Each delivery commits with the export's position,
-    /// which the store keeps, before the next is handed over, so a later
-    /// parse goes on after the last committed one.
+    /// bytes of it. Each delivery commits with its number before the next is
+    /// handed over. A later parse reads the items before the last committed
+    /// one again for what the others go on from, and hands over the rest.
     fn part(
         &mut self,
         chain: &mut Pending,
@@ -1042,14 +1039,21 @@ impl Export {
         let scan = self.scan.as_mut().expect("scanned above");
         let whole = matches!(write, Write::Reparse { .. });
         while let Some(mut item) = scan.next(parser)? {
-            self.rows.prepare_attachments(context, &mut item.output)?;
             let done = item.done;
-            self.covered += item.source_bytes();
-            self.stage.add(item.source_bytes());
+            self.stage.add(item.bytes);
             self.items.add(1);
-            let (part, position) = item.into_parse(chain)?;
-            self.rows.parts.push(part);
-            scan.delivered(position)?;
+            if item.number < chain.delivered {
+                if done {
+                    return Err(EngineError::internal(
+                        "an export ended before the deliveries already committed",
+                    )
+                    .into());
+                }
+                continue;
+            }
+            self.rows.prepare_attachments(context, &mut item.output)?;
+            self.covered += item.bytes;
+            self.rows.parts.push(item.into_parse(chain));
             if whole || done || self.covered >= context.chunk {
                 polylogue_store::fault::check("export.delivery", &chain.input.id)?;
                 self.covered = 0;
@@ -1263,7 +1267,7 @@ fn replace_with_failure(
     writer: &WriterSender,
     chain: &Pending,
     failure: ChainFailure,
-) -> polylogue_store::Result<Receiver<polylogue_store::Result<u64>>> {
+) -> polylogue_store::Result<Receiver<polylogue_store::Result<()>>> {
     let (staged, committed) =
         Replacement::of(writer, chain.input.clone(), chain.chain, chain.stored)?;
     let mut staged = staged.continuing(chain.checkpoint().clone());

@@ -2,7 +2,6 @@ use super::*;
 
 #[test]
 fn saved_outputs_ignore_parser_atoms() {
-    use query_language::catalog::{Field, FieldKind};
     let mut previous = None;
     for origins in [vec![], vec!["claude-code".into(), "codex".into()]] {
         let mut bindings = Bindings {
@@ -24,65 +23,20 @@ fn saved_outputs_ignore_parser_atoms() {
             &bindings,
         )
         .unwrap();
-        let object = plan.query_object().unwrap();
-        let fields = &object.source_outputs[0].schema.fields;
-        assert!(fields.iter().any(|field| field.name == "title"));
-        assert!(!fields.iter().any(|field| field.name == "codex"));
-        let bytes = serde_json::to_vec(&object).unwrap();
-        assert!(!String::from_utf8_lossy(&bytes).contains("match_patterns"));
-        let decoded = serde_json::from_slice(&bytes).unwrap();
-        let restored = rerun(&decoded).unwrap();
+        let output = bindings.output_schema("query:qualified").unwrap();
+        assert!(output.fields.iter().any(|field| field.name == "title"));
+        assert!(!output.fields.iter().any(|field| field.name == "codex"));
+        let objects = plan.query_objects().unwrap();
+        let restored = stored_again(&plan);
         assert_eq!(restored.query_id(), plan.query_id());
         assert_eq!(
             restored.output_schema().unwrap(),
             plan.output_schema().unwrap()
         );
         if let Some(previous) = &previous {
-            assert_eq!(previous, &object);
+            assert_eq!(previous, &objects);
         }
-        previous = Some(object.clone());
-
-        let mut changed = object.clone();
-        changed.source_outputs[0].schema.fields.push(Field {
-            name: "codex".into(),
-            kind: FieldKind::Reference,
-            ..Field::default()
-        });
-        assert_eq!(
-            refusal(&changed),
-            "saved output schema differs from its saved definition"
-        );
-        let mut changed = object.clone();
-        changed.source_outputs[0].schema.fields[0].kind = FieldKind::Json;
-        assert_eq!(
-            refusal(&changed),
-            "saved output schema differs from its saved definition"
-        );
-        let mut changed = object.clone();
-        changed.source_outputs[0]
-            .schema
-            .fields
-            .iter_mut()
-            .find(|field| field.name == "kind")
-            .unwrap()
-            .values
-            .push("invented-kind".into());
-        assert_eq!(
-            refusal(&changed),
-            "saved output schema differs from its saved definition"
-        );
-        let mut changed = object.clone();
-        changed.source_outputs[0].schema.fields.swap(0, 1);
-        assert_eq!(
-            refusal(&changed),
-            "saved output schema differs from its saved definition"
-        );
-        let mut changed = object.clone();
-        changed.source_outputs[0].schema.main_time = None;
-        assert_eq!(
-            refusal(&changed),
-            "saved output schema differs from its saved definition"
-        );
+        previous = Some(objects);
     }
 }
 
@@ -118,38 +72,7 @@ fn metadata_preparation_uses_shared_binding_before_value_and_reference_formattin
                 identity::normal_form(direct.expanded_query().query(), direct.catalog()).unwrap(),
                 "{text}"
             );
-            let object = saved.query_object().unwrap();
-            let Source::Saved {
-                name, arguments, ..
-            } = &saved.identity_query().source
-            else {
-                panic!("saved identity source")
-            };
-            assert_eq!(
-                object.source_outputs[0].source,
-                OutputSource::Saved {
-                    name: name.clone(),
-                    arguments: arguments.clone()
-                },
-                "saved output uses the bound key"
-            );
-            let mut duplicate = object.clone();
-            let mut snapshot = duplicate.source_outputs[0].clone();
-            let OutputSource::Saved { arguments, .. } = &mut snapshot.source else {
-                panic!("saved output snapshot")
-            };
-            let Value::Scalar { quoted, .. } = &mut arguments[0].value else {
-                panic!("concrete reference argument")
-            };
-            *quoted = !*quoted;
-            duplicate.source_outputs.push(snapshot);
-            let error = validate_object(&duplicate).unwrap_err();
-            let QueryError::Language { error, .. } = error else {
-                panic!("expected a query language error, got {error:?}");
-            };
-            assert_eq!(error.kind, query_language::ErrorKind::Ambiguous);
-            assert_eq!(error.message, "duplicate source output schema");
-            let replayed = rerun(&object).unwrap();
+            let replayed = stored_again(&saved);
             assert_eq!(
                 identity::normal_form(replayed.expanded_query().query(), replayed.catalog())
                     .unwrap(),
@@ -175,5 +98,5 @@ fn metadata_preparation_uses_shared_binding_before_value_and_reference_formattin
         &bindings)
     .unwrap();
     assert!(nested.bound_query().typing().queries.len() > 1);
-    nested.query_object().unwrap();
+    assert_eq!(stored_again(&nested).query_id(), nested.query_id());
 }

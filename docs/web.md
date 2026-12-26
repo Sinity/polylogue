@@ -45,7 +45,6 @@ The keys are the shared key table of `web-shell`. The picker's keys are its own 
 | `g g`, `G` | first and last row |
 | `j`, `k`, arrows | move the focus |
 | `Enter` | open the focused row |
-| `x`, `*` | select the focused row; select the visible rows |
 | `y`, `Y`, `y c` | the copy menu; copy the default form; copy the view's CLI line |
 | `n`, `N` | next and previous match |
 | `Esc` | close or clear |

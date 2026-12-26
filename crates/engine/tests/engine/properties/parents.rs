@@ -204,7 +204,7 @@ fn parents_set_lineage_matches_morrow_facts() {
     }
     // FACTS.md: provider links table, excluding the Codex pair absent here;
     // copied history creates no provider link, and the briefing is in the hook spool.
-    let expected_links: BTreeSet<_> = [
+    let mut expected_links: BTreeSet<_> = [
         (1, 2, "spawn", Some("toolu_0203")),
         (4, 5, "spawn", Some("toolu_1102")),
         (4, 6, "spawn", Some("toolu_1101")),
@@ -224,7 +224,15 @@ fn parents_set_lineage_matches_morrow_facts() {
     })
     .into_iter()
     .collect();
-    assert_eq!(links, expected_links, "provider links");
+    // FACTS.md: reference links table.
+    expected_links.insert((
+        expected[3].0.to_owned(),
+        expected[1].0.to_owned(),
+        "reference".to_owned(),
+        None,
+        Some("mention".to_owned()),
+    ));
+    assert_eq!(links, expected_links, "provider and reference links");
     // FACTS.md: a copied message is stored once; L4 and L5 have four copies,
     // #4 has eighteen, and L8 has three copies belonging to 0199.
     // #3's fork-context-ref names #2's prefix through its fourth message.

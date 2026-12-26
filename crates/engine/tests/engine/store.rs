@@ -11,6 +11,7 @@ mod facets;
 mod fields;
 mod measures;
 mod saved;
+mod triage;
 
 use polylogue_model::Timestamp;
 use polylogue_model::authorship::{Authorship, Channel};

@@ -2,6 +2,7 @@
 //! parsed rows, and how blocks and events are packed for storage.
 
 use super::*;
+use crate::blobs::FileFacts;
 
 /// The input a batch belongs to, as `archive.db` names it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -130,8 +131,10 @@ impl std::ops::DerefMut for ParsePart {
 /// Parser controls are editable until the intact callback is consumed.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PartControl {
+    /// Which of an export's deliveries this is, counted from 0. An export's
+    /// items are not in byte order, so its parse goes on by this number.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delivery: Option<polylogue_model::batch::ExportDelivery>,
+    pub delivery: Option<u64>,
     /// For an export's delivery, the newest activity time its whole scan
     /// found: the same on every delivery, so the export's place and its
     /// rank between exports are settled before its first conversation.
@@ -164,7 +167,6 @@ pub struct PartControl {
     pub failure: Option<polylogue_model::ChainFailure>,
 }
 
-mod export;
 mod prepared;
 pub(crate) use prepared::{EventFacts, InputEvents, MessageFacts, PreparedPart};
 
@@ -216,31 +218,23 @@ impl ParsePart {
     }
 }
 
-/// What the writer stores for one input in one step. `new blob` holds the new
-/// bytes (already saved when they are a file); `parse` holds the rows
-/// parsed from them, if the origin is parsed.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Batch {
+/// The chain a parse read, through the stored length the parse was given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedChain {
     pub input: InputKey,
-    pub change: Change,
-    /// Present on the first batch of a change; absent on the later chunks
-    /// of a large file stored in several batches (`continues`).
-    pub observation: Option<Observation>,
-    /// This batch extends the revision the previous batch of this input
-    /// started, instead of starting a new one.
-    pub continues: bool,
-    pub new_blob: Option<NewBlob>,
-    /// Bytes records carried inline (base64 images), prepared like new blobs;
-    /// blocks name them by hash.
-    pub blobs: Vec<NewBlob>,
-    /// The chain's stored length after this batch.
+    pub chain: i64,
     pub length: u64,
-    pub parse: Vec<ParsePart>,
-    /// Releases payload memory after commit or refusal, or when dropped unsent.
+}
+
+/// Rows parsed from stored bytes, for the index writer. The checkpoint
+/// names the input, the chain and the stored length they were read from,
+/// and the state they go on from.
+#[derive(Debug)]
+pub struct Parsed {
+    pub parts: Vec<ParsePart>,
+    pub checkpoint: ParseCheckpoint,
+    /// Releases the parts' memory after commit or refusal, or when dropped.
     pub release: InFlight,
-    /// The receiver's record of the capture read that produced the body; not
-    /// parsed payload data.
-    pub capture_read: Option<crate::source_read::SourceRead>,
 }
 
 /// A callback that runs once, when the value holding it is dropped. The
@@ -411,7 +405,7 @@ impl Drop for Publisher {
 }
 
 /// Authority for one parser continuation. An index counter identifies
-/// a *published* incarnation only within its generation. Before publication
+/// a *published* state only within its generation. Before publication
 /// even the same counter and offset can belong to a different transaction.
 #[derive(Debug, Clone)]
 pub struct ParseCheckpoint {
@@ -432,6 +426,14 @@ pub(super) struct CheckpointState {
 }
 
 impl ParseCheckpoint {
+    pub(super) fn read_from(&self) -> ParsedChain {
+        ParsedChain {
+            input: self.input.clone(),
+            chain: self.chain,
+            length: self.length,
+        }
+    }
+
     pub fn receipt(&self) -> Option<&CommitResult> {
         self.receipt.as_ref()
     }
@@ -444,7 +446,7 @@ impl ParseCheckpoint {
 
     fn state(conn: &Connection, input: &str, chain: i64) -> Result<Option<CheckpointState>> {
         let mut statement = conn.prepare_cached(
-            "SELECT p.incarnation, p.force_reparse, p.parsed_length FROM input_key k
+            "SELECT p.commit_number, p.force_reparse, p.parsed_length FROM input_key k
              JOIN parse_state p ON p.input_pk=k.pk WHERE k.id=?1 AND p.chain=?2",
         )?;
         Ok(statement
@@ -457,22 +459,14 @@ impl ParseCheckpoint {
             .optional()?)
     }
 
-    pub(super) fn accepted(
-        mut self,
-        parse: Option<ParseCommitted>,
-        receipt: Option<CommitResult>,
-    ) -> Self {
-        if let Some(parse) = parse
-            && self.state.map(|state| state.stamp) != parse.incarnation
-        {
-            self.state = parse.incarnation.map(|stamp| CheckpointState {
+    pub(super) fn accepted(mut self, parse: ParseCommitted, receipt: Option<CommitResult>) -> Self {
+        if self.state.map(|state| state.stamp) != parse.stamp {
+            self.state = parse.stamp.map(|stamp| CheckpointState {
                 stamp,
                 parsed_to: parse.parsed_length,
             });
             self.receipt = receipt;
         }
-        // A duplicate export delivery proves only the predecessor. It
-        // inherits that result, independent of an unrelated open batch.
         self
     }
 

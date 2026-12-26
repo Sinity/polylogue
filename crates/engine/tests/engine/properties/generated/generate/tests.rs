@@ -1,9 +1,9 @@
 //! The generator reaches every case it is written from.
 
 use super::{delivered_activity, delivered_files};
-use crate::properties::generated::schedule::{Interruption, Schedule, ScheduleStep, is_rollout};
 use polylogue_testkit::File;
 use polylogue_testkit::activity::{Activity, ActivityPart, Body, ChangeHow};
+use polylogue_testkit::schedule::{Interruption, Schedule, ScheduleStep, is_rollout};
 use proptest::strategy::{Strategy, ValueTree};
 use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
 use std::collections::{BTreeMap, BTreeSet};
@@ -138,10 +138,12 @@ fn schedule_cases(files: &[File], schedule: &Schedule) -> BTreeSet<&'static str>
                 if is_rollout(&files[file]) {
                     found.insert("a Codex rollout");
                 }
-                if crate::properties::generated::schedule::is_document(&files[file]) {
+                if polylogue_testkit::schedule::is_document(&files[file]) {
                     found.insert("a document");
                 }
             }
+            // Only a written case saves a file with other contents.
+            ScheduleStep::Rewrite { .. } => {}
             ScheduleStep::Restart => {
                 found.insert("a restart between steps");
             }
@@ -324,7 +326,7 @@ fn mixed_deliveries_reach_every_schedule_case() {
 /// the file grows, and every line is read.
 #[test]
 fn the_gives_way_step_makes_a_parse_give_its_worker_up() {
-    use crate::properties::generated::schedule::{GAVE_WAY, deliver};
+    use polylogue_testkit::schedule::{GAVE_WAY, deliver};
     let home = polylogue_testkit::ClaudeHome::new();
     let lines: String = (0..60)
         .map(|n| {
@@ -363,7 +365,7 @@ fn the_gives_way_step_makes_a_parse_give_its_worker_up() {
 /// store parses the chain.
 #[test]
 fn a_new_index_with_a_parse_that_fails_once_serves_at_once() {
-    use crate::properties::generated::schedule::deliver_beside;
+    use polylogue_testkit::schedule::deliver_beside;
     let home = polylogue_testkit::ClaudeHome::new();
     let mut files = vec![File {
         path: ".claude/projects/-proj/fails-once.jsonl".into(),

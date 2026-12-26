@@ -28,6 +28,8 @@ pub enum Priority {
     Error,
     /// Something degraded, or will be tried again.
     Warning,
+    /// Long work started or ended.
+    Notice,
     /// Progress and lifecycle.
     Info,
 }
@@ -38,6 +40,7 @@ impl Priority {
         match self {
             Self::Error => 3,
             Self::Warning => 4,
+            Self::Notice => 5,
             Self::Info => 6,
         }
     }
@@ -141,6 +144,9 @@ macro_rules! log {
     };
     (warning, $($message:tt)+) => {
         $crate::log::write($crate::log::Priority::Warning, format_args!($($message)+))
+    };
+    (notice, $($message:tt)+) => {
+        $crate::log::write($crate::log::Priority::Notice, format_args!($($message)+))
     };
     (info, $($message:tt)+) => {
         $crate::log::write($crate::log::Priority::Info, format_args!($($message)+))

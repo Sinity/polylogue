@@ -3,9 +3,6 @@ use crate::Change;
 use crate::fixture::writer::{SourceStep, WriterArchive, seen, step};
 use crate::{Observation, ParsePart};
 
-/// No inputs commit bound: every stored row counts.
-const ALL: u64 = i64::MAX as u64;
-
 /// A chain pending a whole parse; `parsed_to` names a parse it has under
 /// version `v`, which a whole parse replaces.
 /// `input` names the input and its activity time.
@@ -119,36 +116,16 @@ fn failing(version: &str, length: u64, failure: polylogue_model::ChainFailure) -
     part
 }
 
-/// The inputs commit of the archive's latest stored step: its latest
-/// revision or observation (a step seeing stored bytes adds no revision).
-fn inputs_commit(fixture: &WriterArchive) -> u64 {
-    fixture.rows(
-        "SELECT max((SELECT max(commit_number) FROM inputs.revision),
-                    (SELECT max(commit_number) FROM inputs.observation)) AS n",
-    )[0]["n"]
-        .as_u64()
-        .unwrap()
-}
-
-/// Every page of the catch-up order, `per_page` inputs at a time, joined.
-fn sweep(
-    reader: &Reader<'_>,
-    versions: &[(String, String)],
-    through: u64,
-    per_page: usize,
-) -> Vec<PendingChain> {
-    let mut chains = Vec::new();
-    let mut after = None;
-    loop {
-        let page = reader
-            .pending_chains(versions, after.as_ref(), through, per_page)
-            .unwrap();
-        chains.extend(page.chains);
-        match page.next {
-            Some(next) => after = Some(next),
-            None => return chains,
-        }
-    }
+/// The listed inputs' pending chains, planned `at_once` inputs at a time.
+fn listed(reader: &Reader<'_>, versions: &[(String, String)], at_once: usize) -> Vec<PendingChain> {
+    let inputs = reader.pending_at_start(versions).unwrap().unwrap();
+    inputs
+        .chunks(at_once)
+        .flat_map(|inputs| {
+            let inputs: Vec<&str> = inputs.iter().map(String::as_str).collect();
+            reader.pending_chains_for(&inputs, versions).unwrap()
+        })
+        .collect()
 }
 
 #[test]
@@ -191,21 +168,25 @@ fn a_recognized_import_replaces_the_opaque_reading_in_every_status_view() {
         }]
     );
     let contracts = [
-        ParserContract::Kept {
+        ParserContract::Expected {
             origin: "export-file".into(),
+            version: "v".into(),
         },
         ParserContract::Expected {
             origin: "codex-rollout".into(),
             version: "v".into(),
         },
     ];
+    let counted = |reader: &Reader<'_>| -> Vec<(String, FileState, u64)> {
+        let counts = reader.file_counts(&contracts).unwrap().counts;
+        counts
+            .into_iter()
+            .map(|count| (count.origin, count.state, count.count))
+            .collect()
+    };
     assert_eq!(
-        pinned
-            .chain_counts(&contracts)
-            .unwrap()
-            .chains
-            .get(&("export-file".into(), ChainStatusName::Refused)),
-        Some(&1)
+        counted(&pinned),
+        [("export-file".into(), FileState::Refused, 1)]
     );
     observe(b"/read", "codex-rollout", 100, None, Change::Unchanged, b"");
     observe(
@@ -221,7 +202,7 @@ fn a_recognized_import_replaces_the_opaque_reading_in_every_status_view() {
     assert_eq!(stored.origin, "codex-rollout");
     assert!(stored.not_expanded.is_none());
     assert!(reader.failed_chains(4).unwrap().is_empty());
-    let chains = sweep(&reader, &versions(&["codex-rollout"]), ALL, 1);
+    let chains = listed(&reader, &versions(&["codex-rollout"]), 1);
     assert_eq!(chains.len(), 1);
     assert_eq!(chains[0].format, stored.origin);
     assert_eq!(
@@ -229,12 +210,8 @@ fn a_recognized_import_replaces_the_opaque_reading_in_every_status_view() {
         Some(std::path::Path::new("/read"))
     );
     assert_eq!(
-        reader
-            .chain_counts(&contracts)
-            .unwrap()
-            .chains
-            .get(&("codex-rollout".into(), ChainStatusName::Parsing)),
-        Some(&1)
+        counted(&reader),
+        [("codex-rollout".into(), FileState::NotRead, 1)]
     );
     assert_eq!(pinned.imported_input(&input).unwrap(), Some(before));
 }
@@ -347,7 +324,7 @@ fn pending_chains_preserve_revision_import_and_parser_choices() {
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let counts = reader
-        .chain_counts(&[
+        .file_counts(&[
             ParserContract::Expected {
                 origin: "codex-rollout".into(),
                 version: "v".into(),
@@ -359,17 +336,17 @@ fn pending_chains_preserve_revision_import_and_parser_choices() {
         .unwrap();
     let total = |origin: &str| {
         counts
-            .chains
+            .counts
             .iter()
-            .filter(|((format, _), _)| format == origin)
-            .map(|(_, count)| *count)
+            .filter(|count| count.origin == origin)
+            .map(|count| count.count)
             .sum::<u64>()
     };
     assert_eq!(total("codex-rollout"), 5);
     assert_eq!(total("export-file"), 1);
     assert_eq!(total("fallback"), 1);
     assert_eq!(total("native"), 2);
-    assert_eq!(counts.chains.values().sum::<u64>(), 9);
+    assert_eq!(counts.counts.iter().map(|c| c.count).sum::<u64>(), 9);
     let versions = versions(&["codex-rollout", "native", "fallback", "export-file"]);
     let format = ("codex-rollout", Some("/home/op/format"));
     let native = ("native", Some("/home/op/b"));
@@ -401,10 +378,10 @@ fn pending_chains_preserve_revision_import_and_parser_choices() {
         ),
     ];
     for per_page in [1, 2, 10] {
-        assert_eq!(sweep(&reader, &versions, ALL, per_page), all, "{per_page}");
+        assert_eq!(listed(&reader, &versions, per_page), all, "{per_page}");
     }
     // Waiting at its stored length, and parsed to its end: nothing pending.
-    let selected = reader.pending_chains_for(&["a"], &versions, ALL).unwrap();
+    let selected = reader.pending_chains_for(&["a"], &versions).unwrap();
     assert_eq!(
         selected,
         all.into_iter()
@@ -457,9 +434,8 @@ fn history_work(revisions: usize) -> u64 {
     let reader = pool.reader().unwrap();
     let (found, steps) = crate::fixture::steps(reader.conn().unwrap(), |_| {
         reader
-            .pending_chains(&versions(&["codex-rollout"]), None, ALL, 1)
+            .pending_chains_for(&["synthetic"], &versions(&["codex-rollout"]))
             .unwrap()
-            .chains
     });
     let rows: Vec<_> = (1..=chains)
         .rev()
@@ -522,7 +498,7 @@ fn a_chain_waiting_at_its_stored_length_is_due_once_the_length_changes() {
             },
         )
     };
-    assert!(sweep(&reader, &versions, ALL, 10).is_empty());
+    assert!(listed(&reader, &versions, 10).is_empty());
     assert_eq!(shown(&reader), ChainStatus::Waiting { length: 100 });
     store(
         &fixture,
@@ -534,9 +510,9 @@ fn a_chain_waiting_at_its_stored_length_is_due_once_the_length_changes() {
         140,
     );
     // A read keeps its snapshot.
-    assert!(sweep(&reader, &versions, ALL, 10).is_empty());
+    assert!(listed(&reader, &versions, 10).is_empty());
     let fresh = pool.reader().unwrap();
-    let pending = sweep(&fresh, &versions, ALL, 10);
+    let pending = listed(&fresh, &versions, 10);
     assert_eq!(pending.len(), 1);
     assert_eq!(
         (
@@ -583,10 +559,9 @@ fn failed_and_refused_chains_wait_for_new_bytes_or_a_new_parser_version() {
     }
     let reads = fixture.reads().unwrap();
     let pending = |version: &str| {
-        sweep(
+        listed(
             &reads.reader().unwrap(),
             &[("claude-code".into(), version.into())],
-            ALL,
             10,
         )
         .into_iter()
@@ -611,7 +586,7 @@ fn failed_and_refused_chains_wait_for_new_bytes_or_a_new_parser_version() {
 }
 
 /// A file whose time is in the future counts as active when it was read:
-/// a file written after that goes before it, in the pages and by the time
+/// a file written after that goes before it, in the list and by the time
 /// each chain states. A time already recorded in the future is bounded
 /// when it is read.
 #[test]
@@ -642,19 +617,10 @@ fn an_activity_time_is_never_later_than_when_the_bytes_were_read() {
     file("earlier", 500, 2_600);
     let page = |fixture: &WriterArchive| -> Vec<(String, Option<i64>)> {
         let pool = fixture.reads().unwrap();
-        let reader = pool.reader().unwrap();
-        let mut after = None;
-        let mut found = Vec::new();
-        loop {
-            let page = reader
-                .pending_chains(&versions(&["native"]), after.as_ref(), ALL, 1)
-                .unwrap();
-            found.extend(page.chains.into_iter().map(|c| (c.input, c.observed_at)));
-            match page.next {
-                Some(next) => after = Some(next),
-                None => break found,
-            }
-        }
+        listed(&pool.reader().unwrap(), &versions(&["native"]), 1)
+            .into_iter()
+            .map(|c| (c.input, c.observed_at))
+            .collect()
     };
     let bounded = vec![
         ("later".to_owned(), Some(2_000)),
@@ -662,7 +628,7 @@ fn an_activity_time_is_never_later_than_when_the_bytes_were_read() {
         ("earlier".to_owned(), Some(500)),
     ];
     assert_eq!(page(&fixture), bounded);
-    // As an index written before the bound holds it: the page it comes in
+    // As an index written before the bound holds it: its place in the list
     // follows the recorded time, the time it states is bounded.
     rusqlite::Connection::open(fixture.archive.paths.index_db())
         .unwrap()
@@ -678,7 +644,7 @@ fn an_activity_time_is_never_later_than_when_the_bytes_were_read() {
 }
 
 #[test]
-fn pages_follow_activity_then_input_and_go_on_past_inputs_with_nothing_pending() {
+fn the_list_follows_activity_then_input_and_leaves_out_inputs_with_nothing_pending() {
     // Activity times come from when each file was seen; `d` and `e` were
     // stored with no observation, so theirs is unknown.
     let fixture = WriterArchive::new();
@@ -711,151 +677,58 @@ fn pages_follow_activity_then_input_and_go_on_past_inputs_with_nothing_pending()
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let versions = [("native".into(), "new".into())];
-    let mut after = None;
-    let mut pages = Vec::new();
-    loop {
-        let page = reader
-            .pending_chains(&versions, after.as_ref(), ALL, 1)
-            .unwrap();
-        pages.push(
-            page.chains
-                .iter()
-                .map(|c| (c.input.clone(), c.chain, c.current, c.parse_from == 0))
-                .collect::<Vec<_>>(),
-        );
-        match page.next {
-            Some(next) => after = Some(next),
-            None => break,
-        }
-    }
-    let chain = |input: &str, chain, current| (input.to_owned(), chain, current, true);
     assert_eq!(
-        pages,
-        vec![
-            vec![chain("b", 1, true)],
-            // Parsed under the current parser: an empty page that still moves on.
-            vec![],
-            // The same activity time: input descending.
-            vec![chain("c", 1, true)],
-            // An older parser's parse is pending again.
-            vec![chain("a", 2, true), chain("a", 1, false)],
-            // Unknown activity after every known one.
-            vec![chain("e", 1, true)],
-            vec![chain("d", 1, true)],
-            // The last page is short, or empty at the order's end.
-            vec![],
-        ]
+        reader.pending_at_start(&versions).unwrap().unwrap(),
+        // `b` is newest, `c` and `a` were active at the same time, and the
+        // activity of `e` and `d` is unknown.
+        ["b", "c", "a", "e", "d"]
     );
-    let all: Vec<_> = pages.into_iter().flatten().collect();
-    for size in [2, 3, 5, 10] {
-        let actual: Vec<_> = sweep(&reader, &versions, ALL, size)
+    let chain = |input: &str, chain, current| (input.to_owned(), chain, current, true);
+    for at_once in [1, 2, 3, 5] {
+        let actual: Vec<_> = listed(&reader, &versions, at_once)
             .into_iter()
             .map(|c| (c.input, c.chain, c.current, c.parse_from == 0))
             .collect();
-        assert_eq!(actual, all, "page size {size}");
+        assert_eq!(
+            actual,
+            [
+                chain("b", 1, true),
+                chain("c", 1, true),
+                // An older parser's parse is pending again.
+                chain("a", 2, true),
+                chain("a", 1, false),
+                chain("e", 1, true),
+                chain("d", 1, true),
+            ],
+            "{at_once} at once"
+        );
     }
-    assert_eq!(
-        reader
-            .pending_chains(
-                &versions,
-                Some(&OrderKey {
-                    observed_at: None,
-                    input: "d".into()
-                }),
-                ALL,
-                5
-            )
-            .unwrap(),
-        Page {
-            chains: vec![],
-            next: None
-        }
-    );
 }
 
-fn page_work(unrelated: usize, after: bool) -> u64 {
-    // Each input is a file grown three times at one path. For a later page,
-    // the unrelated inputs are ahead of the cursor, including ties.
-    const NEWEST: i64 = 1_000_000;
-    let fixture = WriterArchive::new();
-    let inputs: Vec<String> = (0..=unrelated)
-        .map(|n| {
-            if n == 0 {
-                "newest".to_owned()
-            } else {
-                format!("other-{n}")
-            }
-        })
-        .collect();
-    let mut steps = Vec::new();
-    for (n, input) in inputs.iter().enumerate() {
-        let seen_at = if n == 0 {
-            NEWEST
-        } else if after {
-            NEWEST + (n % 2) as i64
-        } else {
-            n as i64
-        };
-        for length in 1..=4 {
-            steps.push(SourceStep {
-                input: input.as_str(),
-                format: "native",
-                change: if length == 1 {
-                    Change::First
-                } else {
-                    Change::Appended { from: length - 1 }
-                },
-                observation: at(b"/home/op/input", seen_at, None),
-                bytes: b"r",
-                length,
-            });
-        }
-    }
-    fixture.store_steps(steps);
-    let pool = fixture.reads().unwrap();
-    let reader = pool.reader().unwrap();
-    let cursor = after.then(|| OrderKey {
-        observed_at: Some(NEWEST),
-        input: "other".into(),
-    });
-    let (found, steps) = crate::fixture::steps(reader.conn().unwrap(), |_| {
-        reader
-            .pending_chains(&versions(&["native"]), cursor.as_ref(), ALL, 1)
-            .unwrap()
-    });
-    assert_eq!(
-        found.chains,
-        vec![expected(
-            ("newest", Some(NEWEST)),
-            1,
-            4,
-            true,
-            ("native", Some("/home/op/input")),
-            false,
-            None
-        )]
-    );
-    steps
-}
-
+/// With nothing pending the list costs the same however many inputs the
+/// archive holds.
 #[test]
-fn a_page_does_not_scan_the_inputs_after_it() {
-    let small = page_work(32, false);
-    let large = page_work(512, false);
-    assert!(
-        large <= small * 2,
-        "one page, 32 later inputs: {small} VM steps; 512 later inputs: {large}"
-    );
-}
-
-#[test]
-fn a_later_page_seeks_past_newer_inputs_and_ties() {
-    let small = page_work(32, true);
-    let large = page_work(512, true);
-    assert!(
-        large <= small * 2,
-        "one page, 32 earlier inputs: {small} VM steps; 512 earlier inputs: {large}"
-    );
+fn listing_nothing_does_not_read_the_stored_chains() {
+    let work = |inputs: usize| {
+        let mut fixture = WriterArchive::new();
+        for n in 0..inputs {
+            let session = format!("s{n}");
+            fixture.write_underived(
+                &session,
+                crate::fixture::writer::prose(&session, 1, 1, "a prompt"),
+            );
+        }
+        let pool = fixture.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let versions = [("claude-code".to_owned(), "synthetic=1".to_owned())];
+        let (found, steps) = crate::fixture::steps(reader.conn().unwrap(), |_| {
+            reader.pending_at_start(&versions).unwrap()
+        });
+        assert_eq!(found, Some(Vec::new()));
+        steps
+    };
+    let (small, large) = (work(4), work(60));
+    assert!(large <= small + 20, "{small} steps and {large} steps");
 }
 
 #[test]
@@ -908,9 +781,9 @@ fn parser_paths_keep_raw_bytes_of_one_observation() {
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let versions = versions(&["claude-code", "claude-export"]);
-    let rows = sweep(&reader, &versions, ALL, 10);
+    let rows = listed(&reader, &versions, 10);
     let selected = reader
-        .pending_chains_for(&["native", "manual", "fallback"], &versions, ALL)
+        .pending_chains_for(&["native", "manual", "fallback"], &versions)
         .unwrap();
     assert_eq!(rows, selected);
     let find = |id| rows.iter().find(|row| row.input == id).unwrap();
@@ -927,94 +800,4 @@ fn parser_paths_keep_raw_bytes_of_one_observation() {
         Some(b"/selected-without-bytes.json".as_slice())
     );
     assert_eq!(find("fallback").format, "claude-export");
-}
-
-#[test]
-fn a_sweep_admits_existing_chains_and_uses_current_facts() {
-    // `b` is an export file seen at one path, rewritten there, and its new
-    // bytes imported from another path as a Codex rollout; `c` comes after
-    // both bounds.
-    let fixture = WriterArchive::new();
-    store(
-        &fixture,
-        "a",
-        "native",
-        Change::First,
-        at(b"/home/op/a", 3, None),
-        &[b'a'; 10],
-        10,
-    );
-    store(
-        &fixture,
-        "b",
-        "export-file",
-        Change::First,
-        at(b"/home/op/original", 1, None),
-        &[b'b'; 30],
-        30,
-    );
-    let first = inputs_commit(&fixture);
-    store(
-        &fixture,
-        "a",
-        "native",
-        Change::Appended { from: 10 },
-        None,
-        &[b'a'; 10],
-        20,
-    );
-    store(
-        &fixture,
-        "b",
-        "export-file",
-        Change::Rewritten,
-        at(b"/home/op/original", 1, None),
-        &[b'B'; 40],
-        40,
-    );
-    store(
-        &fixture,
-        "b",
-        "export-file",
-        Change::Unchanged,
-        at(b"/home/op/later", 2, Some(Some("codex-rollout"))),
-        b"",
-        40,
-    );
-    let second = inputs_commit(&fixture);
-    store(
-        &fixture,
-        "c",
-        "native",
-        Change::First,
-        at(b"/home/op/c", 1, None),
-        &[b'c'; 50],
-        50,
-    );
-    let versions = versions(&["native", "codex-rollout", "export-file"]);
-    let pool = fixture.reads().unwrap();
-    let reader = pool.reader().unwrap();
-    let later = ("codex-rollout", Some("/home/op/later"));
-    let a = ("native", Some("/home/op/a"));
-    assert_eq!(
-        sweep(&reader, &versions, first, 1),
-        [
-            expected(("a", Some(3)), 1, 20, true, a, false, None),
-            expected(("b", Some(2)), 1, 30, false, later, false, None),
-        ],
-    );
-    assert_eq!(
-        reader
-            .pending_chains_for(&["a", "b", "c"], &versions, first)
-            .unwrap(),
-        sweep(&reader, &versions, first, 1),
-    );
-    assert_eq!(
-        sweep(&reader, &versions, second, 1),
-        [
-            expected(("a", Some(3)), 1, 20, true, a, false, None),
-            expected(("b", Some(2)), 2, 40, true, later, false, None),
-            expected(("b", Some(2)), 1, 30, false, later, false, None),
-        ],
-    );
 }

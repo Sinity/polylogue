@@ -2,9 +2,11 @@
 //!
 //! Its output is versioned by [`crate::parse::PART`].
 
-use polylogue_model::Json;
+use crate::walk::{Met, Path, Shape, Step, Walk};
+use polylogue_model::{HeldFields, Json, JsonType, RecordCounts, UnexpectedField};
+use serde::de::DeserializeSeed;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
 /// Expected field shapes are declarations, never inferred from provider values.
@@ -47,23 +49,17 @@ pub enum Rule {
 }
 
 /// Dotted object keys and `[]` array elements. Unknown arrays count each
-/// occurrence separately. A kept value is still walked down to its leaves.
+/// occurrence separately. Nothing below a value kept or read whole is looked
+/// at, except what the declaration names there.
 pub struct Fields {
     rules: &'static [(&'static str, Rule)],
     pub dynamic_maps: &'static [&'static str],
     pub known_kinds: &'static [KnownKinds],
-    /// The wire-shape kind of the records this declaration reads.
+    /// The kind of the records this declaration reads.
     record_kind: &'static str,
-    compiled: OnceLock<CompiledDeclaration>,
+    compiled: OnceLock<Declaration>,
 }
 
-/// A declaration's paths in shape form, built once: the rules, the dynamic
-/// maps and the known kinds, so a walk compares strings it already holds.
-struct CompiledDeclaration {
-    rules: HashMap<String, Rule>,
-    dynamic_maps: Vec<String>,
-    known_kinds: Vec<(String, &'static KnownKinds)>,
-}
 impl Fields {
     /// A declaration for records of kind `kind`, which names this
     /// declaration alone among its origin's. A kept path that holds `[]` or
@@ -90,10 +86,9 @@ impl Fields {
         self.known_kinds = kinds;
         self
     }
-    /// Public shape kinds come from declarations, never arbitrary wire scalars.
-    /// A field shapes is keyed by its kind and path, and a parse version
-    /// declares one shape per key, so a kind names one declaration: the
-    /// declaration's own kind, or a `type` it lists as known.
+    /// Public record kinds come from declarations, never arbitrary wire scalars.
+    /// A kind names one declaration: the declaration's own kind, or a `type`
+    /// it lists as known.
     pub fn kind(&self, supplied: &str) -> &'static str {
         let tail = supplied.rsplit('/').next().unwrap_or(supplied);
         self.known_kinds
@@ -105,24 +100,8 @@ impl Fields {
     pub fn declarations(&self) -> &'static [(&'static str, Rule)] {
         self.rules
     }
-    fn compiled(&self) -> &CompiledDeclaration {
-        self.compiled.get_or_init(|| CompiledDeclaration {
-            rules: self
-                .rules
-                .iter()
-                .map(|(path, rule)| (declared_path(path), *rule))
-                .collect(),
-            dynamic_maps: self
-                .dynamic_maps
-                .iter()
-                .map(|map| declared_path(map))
-                .collect(),
-            known_kinds: self
-                .known_kinds
-                .iter()
-                .map(|known| (declared_path(known.path), known))
-                .collect(),
-        })
+    fn compiled(&self) -> &Declaration {
+        self.compiled.get_or_init(|| Declaration::new(self))
     }
 }
 
@@ -161,272 +140,380 @@ const fn names_many(path: &[u8]) -> bool {
     false
 }
 
-/// What a declaration says of one path, and what the records walked so far
-/// held there. Everything but the counts depends on the path alone, so it is
-/// worked out once, when the path is first met.
-#[derive(Clone)]
+/// A declaration as a tree of places, built once: a walk goes down it beside
+/// the record.
+struct Declaration {
+    /// The first two are what no path declares, outside a map whose member
+    /// names are data and within one; then the record itself, and every
+    /// place after the one above it.
+    places: Vec<Place>,
+    /// The declared paths with their types, as [`HeldFields`] states them.
+    stated: String,
+}
+
+/// What a declaration says of the values at one path.
+#[derive(Default)]
 struct Place {
-    /// The record that first held the path, by the caller's count.
-    met: u64,
-    /// The path in shape form.
+    /// The path in shape form; empty outside the declared paths.
     path: String,
-    /// Read, or kept with a value above it: its leaves are not unused.
-    accounted: bool,
+    rule: Option<Rule>,
+    known: Option<&'static KnownKinds>,
+    /// Its member names are data: they share one place.
+    dynamic: bool,
     /// A value above keeps this one, or it is kept itself.
     kept: bool,
-    dynamic: bool,
-    /// Within a map whose member names are data.
-    open: bool,
-    expected: &'static [&'static str],
-    known: Option<&'static KnownKinds>,
-    keys: HashMap<Box<str>, usize>,
+    /// The types a value may have; none where nothing is declared.
+    expected: &'static [JsonType],
+    keys: HashMap<String, usize>,
     element: Option<usize>,
     any_key: Option<usize>,
-    /// Values by wire type, in the order of [`TYPES`].
-    types: [u64; TYPES.len()],
-    unknown_kinds: u64,
-    unused: u64,
+    /// Where a step leads that the declaration does not name: nowhere within
+    /// a value taken whole, whose parser expects anything there.
+    outside: Option<usize>,
 }
 
-const TYPES: [&str; 6] = ["null", "boolean", "number", "string", "array", "object"];
+const UNDECLARED: usize = 0;
+const UNDECLARED_IN_MAP: usize = 1;
+/// The place of the record.
+const RECORD: usize = 2;
 
-fn wire_type(value: &Json) -> usize {
-    match value {
-        Json::Null => 0,
-        Json::Bool(_) => 1,
-        Json::Number(_) => 2,
-        Json::String(_) => 3,
-        Json::Array(_) => 4,
-        Json::Object(_) => 5,
+impl Declaration {
+    fn new(fields: &Fields) -> Self {
+        let places = vec![
+            Place {
+                outside: Some(UNDECLARED),
+                ..Place::default()
+            },
+            Place {
+                expected: JsonType::ALL,
+                outside: Some(UNDECLARED_IN_MAP),
+                ..Place::default()
+            },
+            Place::default(),
+        ];
+        let mut declaration = Self {
+            places,
+            stated: String::new(),
+        };
+        for (path, rule) in fields.rules {
+            declaration.place(path).rule = Some(*rule);
+        }
+        for path in fields.dynamic_maps {
+            declaration.place(path).dynamic = true;
+        }
+        for known in fields.known_kinds {
+            declaration.place(known.path).known.get_or_insert(known);
+        }
+        let record = match fields.rules {
+            [] => &[],
+            rules if rules.iter().any(|(path, _)| path.starts_with("[]")) => {
+                ExpectedType::Array.types()
+            }
+            _ => ExpectedType::Object.types(),
+        };
+        declaration.settle(RECORD, false, false, record);
+        let stated: Vec<_> = declaration.places[RECORD..]
+            .iter()
+            .map(|place| (&place.path, place.expected))
+            .collect();
+        declaration.stated = serde_json::to_string(&stated).expect("paths and names serialize");
+        declaration
     }
-}
 
-impl Place {
-    fn new(path: String, met: u64, above: Option<&Place>, fields: &Fields) -> Self {
-        let compiled = fields.compiled();
-        let rule = compiled.rules.get(&path);
-        let open = above.is_some_and(|above| above.open || above.dynamic);
-        let expected = match rule {
+    /// The place `path` declares, made with those above it.
+    fn place(&mut self, path: &str) -> &mut Place {
+        let mut at = RECORD;
+        for step in declared_steps(path) {
+            let next = self.places.len();
+            let above = &mut self.places[at];
+            let below = match &step {
+                Declared::Element => *above.element.get_or_insert(next),
+                Declared::AnyKey => *above.any_key.get_or_insert(next),
+                Declared::Key(key) => *above.keys.entry(key.clone()).or_insert(next),
+            };
+            if below == next {
+                let path = [above.path.as_str(), "/", &step.segment()].concat();
+                self.places.push(Place {
+                    path,
+                    ..Place::default()
+                });
+            }
+            at = below;
+        }
+        &mut self.places[at]
+    }
+
+    /// Works out what follows for a place, and those below it, from the
+    /// places above: whether it is in a map whose member names are data,
+    /// whether a value above keeps it, and what it takes without a rule.
+    fn settle(&mut self, at: usize, in_map: bool, kept: bool, expected: &'static [JsonType]) {
+        let place = &mut self.places[at];
+        place.kept = kept || matches!(place.rule, Some(Rule::Kept(_) | Rule::ReadWhole(_)));
+        place.expected = match place.rule {
             Some(Rule::Read(expected)) => expected.types(),
-            Some(_) => ExpectedType::Any.types(),
-            None if open => ExpectedType::Any.types(),
-            None if path.is_empty() && !fields.rules.is_empty() => {
-                if fields.rules.iter().any(|(path, _)| path.starts_with("[]")) {
-                    ExpectedType::Array.types()
-                } else {
-                    ExpectedType::Object.types()
-                }
-            }
-            None => &[],
+            Some(_) => JsonType::ALL,
+            None => expected,
         };
-        let kept = above.is_some_and(|above| above.kept)
-            || matches!(rule, Some(Rule::Kept(_) | Rule::ReadWhole(_)));
-        Self {
-            met,
-            accounted: kept || matches!(rule, Some(Rule::Read(_))),
-            kept,
-            dynamic: compiled.dynamic_maps.contains(&path),
-            open,
-            expected,
-            known: compiled
-                .known_kinds
-                .iter()
-                .find(|(known, _)| *known == path)
-                .map(|(_, known)| *known),
-            path,
-            keys: HashMap::new(),
-            element: None,
-            any_key: None,
-            types: [0; TYPES.len()],
-            unknown_kinds: 0,
-            unused: 0,
+        let (in_map, kept) = (in_map || place.dynamic, place.kept);
+        place.outside = match (kept, in_map) {
+            (true, _) => None,
+            (false, true) => Some(UNDECLARED_IN_MAP),
+            (false, false) => Some(UNDECLARED),
+        };
+        let expected = if in_map || kept { JsonType::ALL } else { &[] };
+        let below: Vec<usize> = place
+            .keys
+            .values()
+            .copied()
+            .chain(place.element)
+            .chain(place.any_key)
+            .collect();
+        for below in below {
+            self.settle(below, in_map, kept, expected);
         }
+    }
+
+    fn below(&self, at: usize, step: Step<'_>) -> Option<usize> {
+        let place = &self.places[at];
+        match step {
+            Step::Element => place.element,
+            Step::Key(_) if place.dynamic => place.any_key,
+            Step::Key(key) => place.keys.get(key).copied(),
+        }
+        .or(place.outside)
+    }
+
+    /// A walked path in shape form.
+    fn path(&self, path: &Path<'_>) -> String {
+        let mut at = RECORD;
+        let mut out = String::new();
+        for step in path.steps() {
+            out.push('/');
+            match step {
+                Step::Element => out.push_str("[]"),
+                Step::Key(_) if self.places[at].dynamic => out.push('*'),
+                Step::Key(key) => out.push_str(&escape(key)),
+            }
+            at = self.below(at, step).unwrap_or(at);
+        }
+        out
     }
 }
 
-/// The paths one declaration's records have held, with their counts. The
-/// first place is the record itself.
+/// What the records read by one declaration held.
 #[derive(Default, Clone)]
-pub(crate) struct Places(Vec<Place>);
+pub(crate) struct Found {
+    /// One bit for each declared place, from the record's: whether any value
+    /// was there.
+    held: Vec<u8>,
+    /// The values the declaration does not expect or that nothing reads, by
+    /// place and type. What no path declares is also told apart by its path.
+    unexpected: BTreeMap<(usize, String, JsonType), Seen>,
+}
 
-impl Places {
-    /// The place of the values at `step` below `at`.
-    fn below(&mut self, at: usize, step: PathStep<'_>, met: u64, fields: &Fields) -> usize {
-        let place = &self.0[at];
-        let known = match step {
-            PathStep::Element => place.element,
-            PathStep::Key(_) if place.dynamic => place.any_key,
-            PathStep::Key(key) => place.keys.get(key).copied(),
-        };
-        if let Some(known) = known {
-            return known;
-        }
-        let segment = match step {
-            PathStep::Element => Cow::Borrowed("[]"),
-            PathStep::Key(_) if place.dynamic => Cow::Borrowed("*"),
-            PathStep::Key(key) => escape(key),
-        };
-        let path = [place.path.as_str(), "/", &segment].concat();
-        let new = Place::new(path, met, Some(place), fields);
-        let index = self.0.len();
-        let place = &mut self.0[at];
-        match step {
-            PathStep::Element => place.element = Some(index),
-            PathStep::Key(_) if place.dynamic => place.any_key = Some(index),
-            PathStep::Key(key) => {
-                place.keys.insert(key.into(), index);
-            }
-        }
-        self.0.push(new);
-        index
-    }
+#[derive(Default, Clone)]
+struct Seen {
+    count: u64,
+    unused: u64,
+    unknown_kinds: u64,
+    unknown_table: bool,
+    last_end: Option<u64>,
+}
 
-    /// One walk accounts for leaves and observes shape without keeping
-    /// scalar bodies. A leaf neither read nor kept is given to `unused` by
-    /// its dotted path, which is written out only then. `met` counts the
-    /// records before this one, whichever declaration reads them.
+/// Where the record being walked is from.
+#[derive(Clone, Copy)]
+pub(crate) struct Source {
+    /// Where the record ends in its input, when records are read one by one.
+    pub end: Option<u64>,
+    /// The record is a row of a table no parser knows.
+    pub unknown_table: bool,
+}
+
+impl Found {
+    /// Compares `value` with `fields`. A leaf neither read nor kept is given
+    /// to `unused` by its dotted path.
     pub(crate) fn walk(
         &mut self,
         value: &Json,
         fields: &Fields,
-        met: u64,
-        mut unused: impl FnMut(&str),
+        source: Source,
+        unused: impl FnMut(&str),
     ) {
-        if self.0.is_empty() {
-            self.0.push(Place::new(String::new(), met, None, fields));
-        }
-        // Each node's parent and step from it; node 0 is the root.
-        let mut nodes: Vec<(usize, PathStep<'_>)> = vec![(0, PathStep::Element)];
-        let mut pending = vec![(value, 0usize, 0usize)];
-        while let Some((value, node, at)) = pending.pop() {
-            let place = &mut self.0[at];
-            place.types[wire_type(value)] += 1;
-            if let Some(known) = place.known
-                && value
-                    .as_str()
-                    .is_some_and(|value| !known.values.contains(&value))
-            {
-                place.unknown_kinds += 1;
-            }
-            match value {
-                Json::Object(map) if !map.is_empty() => {
-                    for (key, child) in map.iter().rev() {
-                        let step = PathStep::Key(key);
-                        nodes.push((node, step));
-                        pending.push((child, nodes.len() - 1, self.below(at, step, met, fields)));
-                    }
-                }
-                Json::Array(items) if !items.is_empty() => {
-                    nodes.push((node, PathStep::Element));
-                    let element = nodes.len() - 1;
-                    let below = self.below(at, PathStep::Element, met, fields);
-                    pending.extend(items.iter().rev().map(|child| (child, element, below)));
-                }
-                _ if !place.accounted => {
-                    place.unused += 1;
-                    unused(&dotted(&nodes, node));
-                }
-                _ => {}
-            }
-        }
+        let declaration = fields.compiled();
+        self.held
+            .resize((declaration.places.len() - RECORD).div_ceil(8), 0);
+        let mut record = Record {
+            declaration,
+            found: self,
+            source,
+            unused,
+        };
+        Walk::new(&mut record, RECORD)
+            .deserialize(value)
+            .expect("a decoded value is JSON");
     }
 
-    /// The shape at each path, with the record that first held it.
-    pub(crate) fn shapes(&self) -> impl Iterator<Item = (u64, polylogue_model::WireShape)> {
-        let names = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
-        self.0.iter().map(move |place| {
-            (
-                place.met,
-                polylogue_model::WireShape {
-                    path: place.path.clone(),
-                    types: TYPES
-                        .iter()
-                        .zip(place.types)
-                        .filter(|(_, count)| *count > 0)
-                        .map(|(name, count)| ((*name).to_owned(), count))
-                        .collect(),
-                    expected: names(place.expected),
+    /// Adds what was found to `counts`, for records of `record_kind`.
+    pub(crate) fn finish(
+        self,
+        fields: &Fields,
+        record_kind: &str,
+        table: Option<&str>,
+        counts: &mut RecordCounts,
+    ) {
+        let Declaration { places, stated } = fields.compiled();
+        counts.held_fields.push(HeldFields {
+            record_kind: record_kind.to_owned(),
+            table: table.map(str::to_owned),
+            declaration: stated.clone(),
+            held: self.held,
+        });
+        let unexpected = self.unexpected.into_iter();
+        counts
+            .unexpected_fields
+            .extend(unexpected.map(|((at, path, json_type), seen)| {
+                let place = &places[at];
+                UnexpectedField {
+                    record_kind: record_kind.to_owned(),
+                    table: table.map(str::to_owned),
+                    path: if at < RECORD {
+                        path
+                    } else {
+                        place.path.clone()
+                    },
+                    json_type,
+                    count: seen.count,
+                    unused: seen.unused,
+                    unknown_kinds: seen.unknown_kinds,
+                    unknown_table: seen.unknown_table,
+                    expected: place.expected.to_vec(),
                     dynamic_map: place.dynamic,
-                    known_kinds: place
-                        .known
-                        .map_or_else(Vec::new, |known| names(known.values)),
-                    unknown_kind_count: place.unknown_kinds,
-                    unused_count: place.unused,
-                    ..Default::default()
-                },
-            )
-        })
+                    known_kinds: place.known.map_or_else(Vec::new, |known| {
+                        known.values.iter().map(|kind| (*kind).to_owned()).collect()
+                    }),
+                    last_end: seen.last_end,
+                }
+            }));
     }
 }
 
-/// One step of a dotted wire path: an object key or an array element.
-#[derive(Clone, Copy)]
-enum PathStep<'a> {
-    Key(&'a str),
-    Element,
+/// One record walked beside its declaration.
+struct Record<'a, U> {
+    declaration: &'a Declaration,
+    found: &'a mut Found,
+    source: Source,
+    unused: U,
 }
 
-/// The dotted wire path of node `at` (`a.b[]`), rendered from its parent
-/// chain only when the node is reported unused.
-fn dotted(nodes: &[(usize, PathStep<'_>)], mut at: usize) -> String {
-    let mut steps = Vec::new();
-    while at != 0 {
-        let (parent, step) = nodes[at];
-        steps.push(step);
-        at = parent;
+impl<U: FnMut(&str)> Shape for Record<'_, U> {
+    type At = usize;
+
+    fn below(&mut self, at: usize, step: Step<'_>) -> Option<usize> {
+        self.declaration.below(at, step)
     }
+
+    fn value(&mut self, at: usize, met: Met<'_>, path: &Path<'_>) {
+        let place = &self.declaration.places[at];
+        if let Some(bit) = at.checked_sub(RECORD) {
+            self.found.held[bit / 8] |= 1 << (bit % 8);
+        }
+        let unused = met.leaf && !place.kept && !matches!(place.rule, Some(Rule::Read(_)));
+        let unknown_kind = match (place.known, met.text) {
+            (Some(known), Some(text)) => !known.values.contains(&text),
+            _ => false,
+        };
+        let unknown_table = at == RECORD && self.source.unknown_table;
+        // Nothing is said of a map's own type, or of a record no rule reads.
+        let expected = if place.expected.is_empty() {
+            place.dynamic || at == RECORD
+        } else {
+            place.expected.contains(&met.json_type)
+        };
+        if expected && !unused && !unknown_kind && !unknown_table {
+            return;
+        }
+        let name = if at < RECORD {
+            self.declaration.path(path)
+        } else {
+            String::new()
+        };
+        let seen = self
+            .found
+            .unexpected
+            .entry((at, name, met.json_type))
+            .or_default();
+        seen.count += 1;
+        seen.unused += u64::from(unused);
+        seen.unknown_kinds += u64::from(unknown_kind);
+        seen.unknown_table |= unknown_table;
+        seen.last_end = seen.last_end.max(self.source.end);
+        if unused {
+            (self.unused)(&dotted(&path.steps()));
+        }
+    }
+}
+
+/// The dotted wire path of a walked value (`a.b[]`).
+fn dotted(steps: &[Step<'_>]) -> String {
     let mut path = String::new();
-    for step in steps.into_iter().rev() {
+    for step in steps {
         match step {
-            PathStep::Key(key) => {
+            Step::Key(key) => {
                 if !path.is_empty() {
                     path.push('.');
                 }
                 path.push_str(key);
             }
-            PathStep::Element => path.push_str("[]"),
+            Step::Element => path.push_str("[]"),
         }
     }
     path
 }
 
-fn declared_path(path: &str) -> String {
-    if path.is_empty() {
-        return String::new();
-    }
-    if path.starts_with('/') {
-        return path.to_owned();
-    }
-    let mut out = String::new();
-    for part in path.split('.') {
-        let mut rest = part;
-        loop {
-            if let Some(at) = rest.find("[]") {
-                if at > 0 {
-                    out.push('/');
-                    out.push_str(&if &rest[..at] == "*" {
-                        Cow::Borrowed("*")
-                    } else {
-                        escape(&rest[..at])
-                    });
-                }
-                out.push_str("/[]");
-                rest = &rest[at + 2..];
-                if rest.is_empty() {
-                    break;
-                }
-            } else {
-                out.push('/');
-                out.push_str(&if rest == "*" {
-                    Cow::Borrowed("*")
-                } else {
-                    escape(rest)
-                });
-                break;
-            }
+/// One step of a declared path.
+enum Declared {
+    Key(String),
+    AnyKey,
+    Element,
+}
+
+impl Declared {
+    fn segment(&self) -> Cow<'_, str> {
+        match self {
+            Self::Key(key) => escape(key),
+            Self::AnyKey => Cow::Borrowed("*"),
+            Self::Element => Cow::Borrowed("[]"),
         }
     }
-    out
+}
+
+/// The steps of a declared path: dotted (`a.b[].c`, `map.*.x`), or in shape
+/// form when it starts with `/`.
+fn declared_steps(path: &str) -> Vec<Declared> {
+    if path.is_empty() {
+        return Vec::new();
+    }
+    if let Some(path) = path.strip_prefix('/') {
+        return path
+            .split('/')
+            .map(|segment| match segment {
+                "[]" => Declared::Element,
+                "*" => Declared::AnyKey,
+                key => Declared::Key(unescape(key)),
+            })
+            .collect();
+    }
+    let mut steps = Vec::new();
+    for part in path.split('.') {
+        let key = part.split("[]").next().unwrap_or_default();
+        match key {
+            "" => {}
+            "*" => steps.push(Declared::AnyKey),
+            key => steps.push(Declared::Key(key.to_owned())),
+        }
+        steps.extend(part.matches("[]").map(|_| Declared::Element));
+    }
+    steps
 }
 
 /// A key as a shape path segment; borrowed when it holds nothing to escape.
@@ -440,6 +527,15 @@ fn escape(name: &str) -> Cow<'_, str> {
             .replace('*', "~2")
             .replace("[]", "~3"),
     )
+}
+
+/// The key [`escape`] wrote as `segment`.
+fn unescape(segment: &str) -> String {
+    segment
+        .replace("~3", "[]")
+        .replace("~2", "*")
+        .replace("~1", "/")
+        .replace("~0", "~")
 }
 
 /// Parent records expose their own fields; each child record is accounted by
@@ -468,18 +564,19 @@ pub fn header(value: &Json, records: &[&str]) -> Json {
 }
 
 impl ExpectedType {
-    pub const fn types(self) -> &'static [&'static str] {
+    pub const fn types(self) -> &'static [JsonType] {
+        use JsonType::{Array, Boolean, Null, Number, Object, String};
         match self {
-            Self::String => &["null", "string"],
-            Self::Number => &["null", "number"],
-            Self::Boolean => &["null", "boolean"],
-            Self::Object => &["null", "object"],
-            Self::Array => &["null", "array"],
-            Self::StringOrArray => &["null", "string", "array"],
-            Self::StringOrObject => &["null", "string", "object"],
-            Self::StringOrNumber => &["null", "string", "number"],
-            Self::NumberOrObject => &["null", "number", "object"],
-            Self::Any => &["null", "boolean", "number", "string", "array", "object"],
+            Self::String => &[Null, String],
+            Self::Number => &[Null, Number],
+            Self::Boolean => &[Null, Boolean],
+            Self::Object => &[Null, Object],
+            Self::Array => &[Null, Array],
+            Self::StringOrArray => &[Null, String, Array],
+            Self::StringOrObject => &[Null, String, Object],
+            Self::StringOrNumber => &[Null, String, Number],
+            Self::NumberOrObject => &[Null, Number, Object],
+            Self::Any => JsonType::ALL,
         }
     }
 }
@@ -500,12 +597,7 @@ pub fn attributes(value: &Json, fields: &Fields) -> serde_json::Map<String, Json
             }
             if let Some(path) = path.strip_prefix('/') {
                 for part in path.split('/') {
-                    let key = part
-                        .replace("~3", "[]")
-                        .replace("~2", "*")
-                        .replace("~1", "/")
-                        .replace("~0", "~");
-                    current = current.get(&key)?;
+                    current = current.get(unescape(part))?;
                 }
             } else {
                 for part in path.split('.') {

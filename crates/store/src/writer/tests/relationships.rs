@@ -188,7 +188,7 @@ fn status_session_totals_follow_transcripts_links_and_hidden_notes() {
     let w = test_archive();
     let pool = ReadPool::open(&w.archive).unwrap();
     let totals = |reader: &crate::Reader<'_>| {
-        let status = reader.status(&[]).unwrap();
+        let status = reader.status().unwrap();
         (status.sessions, status.sessions_physical)
     };
     let current = || totals(&pool.reader().unwrap());
@@ -244,7 +244,7 @@ fn status_session_totals_follow_transcripts_links_and_hidden_notes() {
     w.writer.flush().unwrap();
     assert_ne!(revision(), before);
     assert_eq!(current(), (1, 2));
-    assert_eq!(pool.reader().unwrap().status(&[]).unwrap().messages, 1);
+    assert_eq!(pool.reader().unwrap().status().unwrap().messages, 1);
     assert_eq!(totals(&pinned), (1, 1), "the older read stays pinned");
     drop(pinned);
 
@@ -283,7 +283,7 @@ fn status_session_totals_follow_transcripts_links_and_hidden_notes() {
         .unwrap();
     assert_eq!(revision(), before, "visibility is read from authored rows");
     assert_eq!(current(), (1, 1));
-    assert_eq!(pool.reader().unwrap().status(&[]).unwrap().messages, 0);
+    assert_eq!(pool.reader().unwrap().status().unwrap().messages, 0);
 
     let unlinked = batch("unlinked", Route::Live, 0, vec![], &["unlinked"]);
     w.store_reading(unlinked, Some(&SOURCE_RECORD)).unwrap();
@@ -303,7 +303,7 @@ fn status_totals_subtract_overlapping_hides_once_until_the_last_withdrawal() {
     w.writer.summarize().unwrap();
     let pool = ReadPool::open(&w.archive).unwrap();
     let counts = |r: &crate::Reader<'_>| {
-        let s = r.status(&[]).unwrap();
+        let s = r.status().unwrap();
         (s.sessions, s.sessions_physical, s.messages, s.tool_calls)
     };
     let target = "session:claude-code:other";
@@ -348,7 +348,7 @@ fn status_totals_retraction_still_publishes_removed_sessions_in_the_feed() {
     let pool = ReadPool::open(&w.archive).unwrap();
     let before = pool.reader().unwrap();
     let position = before.read_position().unwrap();
-    assert_eq!(before.status(&[]).unwrap().sessions_physical, 1);
+    assert_eq!(before.status().unwrap().sessions_physical, 1);
     source.parse[0].output.sessions.clear();
     let mut replacement = Replacement::new().unwrap();
     replacement.push(source.parse.remove(0)).unwrap();
@@ -356,7 +356,7 @@ fn status_totals_retraction_still_publishes_removed_sessions_in_the_feed() {
         .replace_chain(source.input, stored.chain, source.length, replacement)
         .unwrap();
     let after = pool.reader().unwrap();
-    assert_eq!(after.status(&[]).unwrap().sessions_physical, 0);
+    assert_eq!(after.status().unwrap().sessions_physical, 0);
     assert!(after.origin_sessions().unwrap().is_empty());
     let mut options =
         crate::fixture::options::query_options("2026-01-01T00:00:00Z", "UTC", 0, &["claude-code"]);
@@ -366,7 +366,7 @@ fn status_totals_retraction_still_publishes_removed_sessions_in_the_feed() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["kind"], "removed");
     assert_eq!(rows[0]["ref"], "claude-code:gone");
-    assert_eq!(before.status(&[]).unwrap().sessions_physical, 1);
+    assert_eq!(before.status().unwrap().sessions_physical, 1);
 }
 
 #[test]

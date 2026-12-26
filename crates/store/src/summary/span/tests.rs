@@ -106,6 +106,8 @@ fn rows(generated: &[Generated]) -> Vec<MessageRow> {
                         block_pk,
                         tool: Some(if c.code { "run" } else { "Bash" }.into()),
                         action: Some(if c.code { "code" } else { "shell" }.into()),
+                        directory: None,
+                        path: None,
                         command: (!c.code).then(|| format!("cmd{}", n % 2)),
                         command_norm: (!c.code).then(|| format!("cmd{}", n % 2)),
                         run_by_script: c.script,
@@ -115,6 +117,7 @@ fn rows(generated: &[Generated]) -> Vec<MessageRow> {
                         },
                         outcome: if c.failed { "error" } else { "ok" }.into(),
                         paired: result.is_some(),
+                        counted: true,
                         result: result.map(|r| ResultRow {
                             order: order(r),
                             id: format!("m{r}"),

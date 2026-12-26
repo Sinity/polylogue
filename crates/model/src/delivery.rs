@@ -177,6 +177,97 @@ pub enum Control {
     Interrupt,
 }
 
+/// How the text of a delivery opens. The daemon and the hooks write these
+/// lines; the parsers read them back from the recipient's own record.
+const MESSAGE_FROM: &str = "Message from ";
+const HAND_OFF_FROM: &str = "Hand-off from ";
+const TAKEOVER_OF: &str = "Polylogue takeover of session ";
+
+/// The first line of a message handed to a session: who sent it, its
+/// delivery, and the message annotation's family.
+pub fn message_header(author: &str, delivery: &str, family: &str) -> String {
+    format!("{MESSAGE_FROM}{author} (delivery:{delivery}, {family}):")
+}
+
+/// The author and the delivery a [`message_header`] line names.
+pub fn message_header_parts(line: &str) -> Option<(&str, &str)> {
+    let line = line.strip_prefix(MESSAGE_FROM)?.strip_suffix("):")?;
+    let (author, rest) = line.split_once(" (delivery:")?;
+    let (delivery, _) = rest.split_once(", ")?;
+    Some((author, delivery))
+}
+
+/// The line over a message inside the first turn of a session started for it.
+pub fn first_turn_message_header(author: &str) -> String {
+    format!("{MESSAGE_FROM}{author}:")
+}
+
+/// The first turn of a session Polylogue starts.
+pub fn first_turn(delivery: &str, text: &str) -> String {
+    format!("delivery:{delivery}\n{text}")
+}
+
+/// The line over the brief a session continuing `session` starts with.
+pub fn hand_off_header(session: &crate::SessionId, at: Option<&crate::Reference>) -> String {
+    match at {
+        Some(at) => format!("{HAND_OFF_FROM}{session}, continuing from {at}:"),
+        None => format!("{HAND_OFF_FROM}{session}:"),
+    }
+}
+
+/// A brief's first line: its form and, when it is delivered, its delivery.
+pub fn brief_first_line(form: &str, delivery: Option<&str>) -> String {
+    match delivery {
+        Some(id) => format!("[polylogue {form} delivery:{id}: refs in entry map]"),
+        None => format!("[polylogue {form}: refs in entry map]"),
+    }
+}
+
+/// The title of a takeover, its second line.
+pub fn takeover_title(session: &crate::SessionId) -> String {
+    format!("{TAKEOVER_OF}{session}")
+}
+
+/// What a delivered text says it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandedOver<'a> {
+    /// A message, and its author as written.
+    Message { author: &'a str },
+    /// The brief of one session, for continuing its work.
+    Takeover { session: &'a str },
+}
+
+/// Reads the opening of a delivered text. A text that names no delivery was
+/// not handed over by Polylogue, whatever else it holds.
+pub fn handed_over(text: &str) -> Option<HandedOver<'_>> {
+    if let Some((_, turn)) = text
+        .strip_prefix("delivery:")
+        .and_then(|rest| rest.split_once('\n'))
+    {
+        let first = turn.lines().next()?;
+        if let Some(from) = first.strip_prefix(HAND_OFF_FROM) {
+            let from = from.strip_suffix(':')?;
+            let session = from.split(", continuing from ").next()?;
+            return Some(HandedOver::Takeover { session });
+        }
+        // A role's instructions come before the message it is started with.
+        return turn.split("\n\n").find_map(|part| {
+            let author = part.lines().next()?.strip_prefix(MESSAGE_FROM)?;
+            let author = author.strip_suffix(':')?;
+            Some(HandedOver::Message { author })
+        });
+    }
+    let mut lines = text.lines();
+    let first = lines.next()?;
+    if let Some((author, _)) = message_header_parts(first) {
+        return Some(HandedOver::Message { author });
+    }
+    first.strip_prefix("[polylogue takeover delivery:")?;
+    let title = lines.next()?.strip_prefix(TAKEOVER_OF)?;
+    let session = title.split(' ').next()?;
+    Some(HandedOver::Takeover { session })
+}
+
 /// A delivery's state names: `prepared` while no event decides it, then
 /// the deciding outcomes in order of precedence.
 pub const DELIVERY_STATES: &[&str] = &[

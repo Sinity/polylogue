@@ -78,3 +78,41 @@ fn a_disappearance_the_archive_refused_is_recorded_at_the_next_look() {
     assert!(observed().is_none());
     assert_eq!(home.texts("gone"), ["stored"]);
 }
+
+/// The loop is not said to be idle while it cannot tell whether summaries
+/// are left: it says so, and counts again by itself.
+#[test]
+fn a_loop_that_cannot_count_its_summaries_is_busy_and_says_why() {
+    fault::clear();
+    let home = ClaudeHome::new();
+    let (mut engine, lock) = crate::import::tests::engine(&home, 1 << 20);
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
+    engine.config.live_every = Duration::from_millis(20);
+    fault::arm("loop.summaries_pending", "", Action::Fail, 0, u32::MAX);
+    let status = Arc::new(SharedLoopStatus::default());
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let stop = tx.clone();
+    let run = {
+        let status = Arc::clone(&status);
+        std::thread::spawn(move || {
+            let _lock = lock;
+            engine.run(tx, rx, &status, Lifetime::UntilStopped, || {})
+        })
+    };
+    let said = |status: &crate::LoopStatus| {
+        status.last_report.errors.iter().any(|error| {
+            error
+                .to_string()
+                .contains("counting the sessions to summarize")
+        })
+    };
+    wait_for("the failed count", || said(&status.get()));
+    assert!(status.get().busy);
+    fault::clear();
+    wait_for("the count made again", || {
+        let status = status.get();
+        !status.busy && status.last_report.errors.is_empty()
+    });
+    stop.send(LoopMsg::Stop).unwrap();
+    run.join().unwrap().unwrap();
+}

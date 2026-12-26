@@ -13,7 +13,7 @@ fn first(d: &Daemon, target: &str, id: &str) -> ReadPage {
     )
     .unwrap();
     let steps = parsed
-        .steps
+        .written
         .into_iter()
         .map(|step| step.step)
         .collect::<Vec<_>>();

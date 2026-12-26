@@ -255,14 +255,11 @@ fn a_resume_row_always_names_its_reason() {
 #[test]
 fn path_under_agrees_in_every_read() {
     use crate::fixture::writer::{WriterArchive, prose, sid};
-    use polylogue_model::{RepoLookup, Session, SessionKind};
+    use polylogue_model::{Session, SessionKind};
     let mut w = WriterArchive::new();
     for (path, root) in [("/", "root"), ("/a/b/", "nested")] {
-        w.repo_lookups.push(RepoLookup {
-            path: path.into(),
-            remote: None,
-            root_commits: vec![root.into()],
-        });
+        w.directories
+            .push(crate::fixture::writer::checkout(path, None, &[root]));
     }
     for (n, path) in ["/", "/a/b", "/a/b/", "/a/b/c", "/a/bc"].iter().enumerate() {
         let id = format!("path{n}");
@@ -324,16 +321,26 @@ fn path_under_agrees_in_every_read() {
         }
     }
     assert_eq!(
-        w.rows("SELECT repo_root FROM session ORDER BY id"),
-        ["root", "nested", "nested", "nested", "root"]
-            .map(|root| serde_json::json!({"repo_root":root}))
+        w.rows(&format!(
+            "SELECT {} AS repository FROM session s ORDER BY id",
+            crate::places::attribution::session("s", "key")
+        )),
+        // `/` itself states no place, even as a starting directory.
+        [
+            None,
+            Some("nested"),
+            Some("nested"),
+            Some("nested"),
+            Some("root")
+        ]
+        .map(|root| serde_json::json!({"repository": root.map(|root| format!("root:{root}"))}))
     );
     use crate::measure::{Access, Grain, Page, Paging};
     let mut opts = options();
     opts.fields.clear();
     let program = crate::query::compile("sessions | measure facets:repositories", &opts).unwrap();
     let page = Page::default();
-    let counts: Vec<(String, i64)> = r
+    let counts: Vec<(Option<String>, i64)> = r
         .with_measure(
             &program,
             Grain::Sessions,
@@ -346,12 +353,19 @@ fn path_under_agrees_in_every_read() {
         .into_iter()
         .map(|row| {
             (
-                row["value"].as_str().unwrap().to_owned(),
+                row["value"].as_str().map(str::to_owned),
                 row["selected_count"].as_i64().unwrap(),
             )
         })
         .collect();
-    assert_eq!(counts, [("nested".into(), 3), ("root".into(), 2)]);
+    assert_eq!(
+        counts,
+        [
+            (None, 1),
+            (Some("b".into()), 3),
+            (Some("root:root".into()), 1)
+        ]
+    );
 }
 
 #[test]

@@ -158,69 +158,25 @@ pub trait LocalCommand: Sync {
         declarations: &mut command_surface::DeclarationsBuilder,
         row: &'static Command,
     );
-    /// Decodes the arguments once, before any configuration loads, into the
-    /// action that runs with the configuration it needs.
-    fn prepare<'a>(
-        &self,
-        row: &'a Command,
-        parsed: &'a command_surface::ParsedCommand,
-    ) -> Result<Prepared<'a>, String>;
+    /// Decodes the arguments and runs the command.
+    fn run(&self, call: &LocalCall<'_>) -> Result<ExitCode, ExitCode>;
 }
 
-/// A local command's handler, by the configuration it needs, taking its
-/// decoded arguments `A`.
-pub enum Local<A> {
-    /// Its arguments and the output settings alone.
-    Alone(
-        fn(
-            &Command,
-            &command_surface::ParsedCommand,
-            A,
-            crate::config::OutputConfig,
-            bool,
-        ) -> ExitCode,
-    ),
-    /// The client's configuration: paths, the archive and output settings.
-    Client(
-        fn(&Command, &command_surface::ParsedCommand, A, &crate::config::Client, bool) -> ExitCode,
-    ),
-    /// The whole deployment: the daemon, and the commands that run the
-    /// engine or read the machine identity.
-    Deployment(
-        fn(&Command, &command_surface::ParsedCommand, A, &crate::config::Startup, bool) -> ExitCode,
-    ),
-    /// The client's configuration for the calls `client_only` accepts, the
-    /// whole deployment for the rest: a call that reads no machine identity
-    /// runs where there is none, such as a package build.
-    ByCall {
-        client_only: fn(&A) -> bool,
-        client: fn(
-            &Command,
-            &command_surface::ParsedCommand,
-            A,
-            &crate::config::Client,
-            bool,
-        ) -> ExitCode,
-        deployment: fn(
-            &Command,
-            &command_surface::ParsedCommand,
-            A,
-            &crate::config::Startup,
-            bool,
-        ) -> ExitCode,
-    },
-}
+/// A local command's function. Its arguments are decoded before it runs, and
+/// only it asks for a configuration, so a malformed command line fails even
+/// where the configuration would. `Err` is the exit of a failure it printed.
+pub struct Local<A>(pub fn(A, &LocalCall<'_>) -> Result<ExitCode, ExitCode>);
 
-/// What a client command still runs once it has its configuration.
-pub type ClientRun<'a> = Box<dyn FnOnce(&crate::config::Client, bool) -> ExitCode + 'a>;
-/// What a deployment command still runs once it has its configuration.
-pub type DeploymentRun<'a> = Box<dyn FnOnce(&crate::config::Startup, bool) -> ExitCode + 'a>;
-
-/// A local command with its arguments decoded, waiting for its configuration.
-pub enum Prepared<'a> {
-    Alone(Box<dyn FnOnce(crate::config::OutputConfig, bool) -> ExitCode + 'a>),
-    Client(ClientRun<'a>),
-    Deployment(DeploymentRun<'a>),
+/// What a local command runs with. A call that needs no machine identity
+/// loads only the client's configuration, so it runs where there is none,
+/// such as a package build.
+pub struct LocalCall<'a> {
+    pub parsed: &'a command_surface::ParsedCommand,
+    pub output: crate::config::OutputConfig,
+    /// Loads the paths, the archive and the output settings.
+    pub client: &'a dyn Fn() -> Result<crate::config::Client, ExitCode>,
+    /// Loads the whole deployment.
+    pub startup: &'a dyn Fn() -> Result<crate::config::Startup, ExitCode>,
 }
 
 impl<A> LocalCommand for Local<A>
@@ -243,38 +199,16 @@ where
             .expect("local arguments match their declaration");
     }
 
-    fn prepare<'a>(
-        &self,
-        row: &'a Command,
-        parsed: &'a command_surface::ParsedCommand,
-    ) -> Result<Prepared<'a>, String> {
-        let arguments = A::deserialize(&parsed.request.arguments).map_err(|e| e.to_string())?;
-        Ok(match *self {
-            Local::Alone(run) => Prepared::Alone(Box::new(move |output, json| {
-                run(row, parsed, arguments, output, json)
-            })),
-            Local::Client(run) => Prepared::Client(Box::new(move |client, json| {
-                run(row, parsed, arguments, client, json)
-            })),
-            Local::Deployment(run) => Prepared::Deployment(Box::new(move |startup, json| {
-                run(row, parsed, arguments, startup, json)
-            })),
-            Local::ByCall {
-                client_only,
-                client,
-                deployment,
-            } => {
-                if client_only(&arguments) {
-                    Prepared::Client(Box::new(move |config, json| {
-                        client(row, parsed, arguments, config, json)
-                    }))
-                } else {
-                    Prepared::Deployment(Box::new(move |startup, json| {
-                        deployment(row, parsed, arguments, startup, json)
-                    }))
-                }
-            }
-        })
+    fn run(&self, call: &LocalCall<'_>) -> Result<ExitCode, ExitCode> {
+        let arguments = A::deserialize(&call.parsed.request.arguments).map_err(|error| {
+            crate::cli::fail(
+                call.output,
+                call.parsed.json,
+                polylogue_model::Code::BadRequest,
+                &error.to_string(),
+            )
+        })?;
+        (self.0)(arguments, call)
     }
 }
 
@@ -441,11 +375,7 @@ pub static COMMANDS: &[Command] = &[
         name: "install",
         help: "Install harness hooks, Chrome or shell integration, or authorize Google Drive; --dry-run prints what it would write and writes nothing",
         examples: &["polylogue install zsh --dry-run"],
-        ..cli(CommandRunner::Local(&Local::ByCall {
-            client_only: local::installs_on_client,
-            client: local::install,
-            deployment: local::install_drive,
-        }))
+        ..cli(CommandRunner::Local(&Local(local::install)))
     },
     Command {
         name: "rows",
@@ -489,15 +419,13 @@ pub static COMMANDS: &[Command] = &[
         examples: &["polylogue dev schema diff /home/op/before.json /home/op/after.json"],
         help: "Compare explicit inferred schema files recursively, with sample differences labeled",
         calling_process: Some(calling_process::schema::<calling_process::SchemaOutput>),
-        ..cli(CommandRunner::Local(&Local::Alone(
-            crate::cli::schema::diff,
-        )))
+        ..cli(CommandRunner::Local(&Local(crate::cli::schema::diff)))
     },
     Command {
         name: "dev discover",
         examples: &["polylogue dev discover /home/op --json"],
         help: "List every file the daemon's discovery finds with ROOT as home, newest first, without an archive or daemon",
-        ..cli(CommandRunner::Local(&Local::Deployment(local::discover)))
+        ..cli(CommandRunner::Local(&Local(local::discover)))
     },
     Command {
         name: "dev recompute",
@@ -519,7 +447,7 @@ pub static COMMANDS: &[Command] = &[
         name: "demo",
         examples: &["polylogue demo /home/op/morrow-demo"],
         help: "Prepare a separate Morrow archive and walk through search, tool outcomes, parents, costs and notes",
-        ..cli(CommandRunner::Local(&Local::Deployment(crate::demo::tour)))
+        ..cli(CommandRunner::Local(&Local(crate::demo::tour)))
     },
     Command {
         name: "status",
@@ -558,7 +486,7 @@ pub static COMMANDS: &[Command] = &[
         name: "daemon",
         examples: &["polylogue daemon"],
         help: "Run the daemon in the foreground",
-        ..cli(CommandRunner::Local(&Local::Deployment(local::daemon)))
+        ..cli(CommandRunner::Local(&Local(local::daemon)))
     },
     Command {
         name: "import",
@@ -659,36 +587,34 @@ pub static COMMANDS: &[Command] = &[
         name: "web",
         examples: &["polylogue web"],
         help: "Open the web reader",
-        ..cli(CommandRunner::Local(&Local::Client(local::web)))
+        ..cli(CommandRunner::Local(&Local(local::web)))
     },
     Command {
         name: "internal browser-host",
         help: "The browser extension's native messaging host; Chrome starts it",
         cli: Cli::Hidden,
         tool: None,
-        ..cli(CommandRunner::Local(&Local::Deployment(
-            local::browser_host,
-        )))
+        ..cli(CommandRunner::Local(&Local(local::browser_host)))
     },
     Command {
         name: "mcp",
         examples: &["polylogue mcp"],
         help: "Serve MCP over stdio",
-        ..cli(CommandRunner::Local(&Local::Client(local::mcp)))
+        ..cli(CommandRunner::Local(&Local(local::mcp)))
     },
     Command {
         name: "internal hook",
         help: "Called by a harness hook; reads the event from stdin and answers with context when the event takes it: the brief at session start, the brief of a session whose ID or supported web link is pasted",
         tool: None,
         cli: Cli::Hidden,
-        ..cli(CommandRunner::Local(&Local::Deployment(local::hook)))
+        ..cli(CommandRunner::Local(&Local(local::hook)))
     },
     Command {
         name: "internal host",
         help: "Started by the daemon for a session it hosts over stdio (Claude Code stream-json, Gemini CLI and Hermes ACP): holds the agent's stdin and stdout so a daemon restart never ends it, and relays them to the daemon's connection",
         tool: None,
         cli: Cli::Hidden,
-        ..cli(CommandRunner::Local(&Local::Alone(local::host)))
+        ..cli(CommandRunner::Local(&Local(local::host)))
     },
     Command {
         name: "internal complete",

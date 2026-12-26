@@ -3,7 +3,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("hermes", 4);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("hermes", 5);
 
 pub mod snapshot;
 
@@ -26,7 +26,8 @@ use crate::fields::{Fields, Rule};
 use crate::parse::{Parse, ParseStep};
 use crate::row_dump::{GONE_SKIPPED, Line, key, superseded};
 use polylogue_model::{
-    Event, Json, Link, LinkKind, MessageId, Session, SessionId, SessionKind, TitleSource,
+    DirectoryStatement, Event, Json, Link, LinkKind, MessageId, RepositoryIdentity, Session,
+    SessionId, SessionKind, TitleSource,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -532,9 +533,16 @@ impl ExportParser for Database {
                     session.offer_cwd(&cwd);
                 }
                 session.git_branch = text(row, "git_branch");
-                session.repo = text(row, "git_remote");
+                let started = row.get("started_at").and_then(crate::time::epoch_seconds);
+                if let (Some(cwd), Some(remote)) = (native(row, "cwd"), native(row, "git_remote")) {
+                    sink.out.directories.push(DirectoryStatement::inside(
+                        &cwd,
+                        started.map(|at| at.timestamp()),
+                        RepositoryIdentity::of_remote(&remote),
+                    ));
+                }
 
-                session.set_time(row.get("started_at").and_then(crate::time::epoch_seconds));
+                session.set_time(started);
                 sink.out.sessions.push(session);
                 sink.push_event(unknown_time_event(
                     id.clone(),

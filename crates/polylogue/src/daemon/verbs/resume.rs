@@ -34,7 +34,7 @@ impl Verb for Resume {
                 call.invocation,
                 &continuation(&step, harness, &session, call),
             )?
-            .map(|continued| StepAnswer::Acted(vec![ActReply::Continued(Box::new(continued))]))
+            .map(|continued| StepAnswer::Acted(vec![ActReply::Session(Box::new(continued))]))
             .into()),
         }
     }
@@ -233,7 +233,7 @@ pub(crate) fn candidates(
 ) -> Result<usize, Failure> {
     let (cwd, caller, context) = scope(step, call)?;
     let reader = call.reader()?;
-    if polylogue_model::missing::degrades(&call.daemon.missing(&reader)?) {
+    if polylogue_model::missing::gaps(&call.daemon.missing(&reader)?) {
         return Err(Failure::not_yet_available(
             "the picker needs a complete population",
         ));

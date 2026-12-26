@@ -9,7 +9,7 @@ fn run_objects_distinguish_missing_pending_and_complete_records() {
     archive
         .writer
         .archive()
-        .query_object(object.clone(), None)
+        .query_objects(vec![object.clone()], None)
         .unwrap();
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
     let position = pool.reader().unwrap().read_position().unwrap();
@@ -37,7 +37,7 @@ fn run_objects_distinguish_missing_pending_and_complete_records() {
     archive
         .writer
         .archive()
-        .begin_query_run(None, beginning.clone(), None)
+        .begin_query_run(vec![], beginning.clone(), None)
         .unwrap();
     let pending_hash = {
         let reader = pool.reader().unwrap();
@@ -105,7 +105,7 @@ fn run_object_read_checks_the_completion_identity() {
     archive
         .writer
         .archive()
-        .query_object(object.clone(), None)
+        .query_objects(vec![object.clone()], None)
         .unwrap();
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
     let position = pool.reader().unwrap().read_position().unwrap();
@@ -113,7 +113,7 @@ fn run_object_read_checks_the_completion_identity() {
     archive
         .writer
         .archive()
-        .begin_query_run(None, beginning.clone(), None)
+        .begin_query_run(vec![], beginning.clone(), None)
         .unwrap();
     let mut completion = outcome(&beginning, 1);
     archive
@@ -124,7 +124,7 @@ fn run_object_read_checks_the_completion_identity() {
         .recv()
         .unwrap()
         .unwrap();
-    completion.run = run_id("another-object");
+    completion.binding_hash = polylogue_model::BlobHash::of(b"another binding");
     let conn = crate::archive::open_write(&archive.archive.paths.queries_db(), 1).unwrap();
     conn.execute(
         "UPDATE query_run SET outcome_record=?1 WHERE id=?2",
@@ -137,6 +137,6 @@ fn run_object_read_checks_the_completion_identity() {
     drop(conn);
     let reader = pool.reader().unwrap();
     assert!(
-        matches!(reader.prepare_object_read(&Reference::Run(beginning.id)), Err(StoreError::StoredValue { column: None, reason }) if reason == "stored run completion names another run")
+        matches!(reader.prepare_object_read(&Reference::Run(beginning.id)), Err(StoreError::StoredValue { column: None, reason }) if reason == "stored run completion belongs to another execution")
     );
 }

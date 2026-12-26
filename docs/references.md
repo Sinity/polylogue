@@ -42,8 +42,9 @@ Designs not built are in [unbuilt.md](unbuilt.md#references).
 The shared `references::local` codec reads and writes these stored forms.
 Polylogue declares each kind's form and checks its domain, including typed
 provider IDs and run IDs, which kinds can hold a span, and which revisions
-and parts can be read. The shared global catalog retains its own
-locator normalization. In particular, a Polylogue `url:` retains the
+and parts can be read. The crate's `Object` reads and writes the global form
+of a Sinex reference, and refuses one with an `@` or `#`, which would name a
+revision or a place. A Polylogue `url:` retains the
 supplied link verbatim, and the tail of a Git `file:` reference keeps the
 commit and any line suffix spelling.
 
@@ -83,7 +84,7 @@ Where text cites, a source may be given as a message and a quotation instead of 
 
 The shared language's `answer:<id>` form is refused with `did you mean: polylogue run:<id> read`; typed `annotation:<id>` and `alternate:<id>` spellings are refused with the corresponding `annotation:<id>` and `alternate:<id>` lines. The correction keeps an exact revision, part and span when present. Row numbers that reach the daemon are refused with "row numbers are resolved by the command line".
 
-Query and read preparation match provider conversation URLs through the shared `references::Catalog`, using the origin declarations' hosts, conversation paths and account/project prefixes. Supported `www` aliases and an optional trailing slash name the same session. Native ID segments retain their literal spelling, including percent escapes; neither a query string nor a browser fragment changes the selected physical session. Extra or embedded path segments and lookalike hosts do not name a declared conversation page.
+Query and read preparation match provider conversation URLs using the origin declarations' hosts, conversation paths and account/project prefixes. Supported `www` aliases and an optional trailing slash name the same session. Native ID segments retain their literal spelling, including percent escapes; neither a query string nor a browser fragment changes the selected physical session. Extra or embedded path segments and lookalike hosts do not name a declared conversation page.
 
 ### Reserved words
 
@@ -91,7 +92,7 @@ Query and read preparation match provider conversation URLs through the shared `
 |---|---|
 | `latest` | the most recently active main session that meets the line's other session conditions, never the caller |
 | `self` | the calling session |
-| `here` | the caller's repository: its checkout, the worktrees sharing its Git directory, and the repository names recorded there; also as a value, `repo:here` and `cwd:here` |
+| `here` | the caller's repository: its checkout, the worktrees sharing its Git directory, and every session that recorded a directory of a repository recorded there or worked in one; also as a value, `repo:here`, `project:here` and `cwd:here` |
 
 `latest` and `self` resolve when the line runs, so a saved query using them follows new sessions. A caller with no session of its own (a person's shell) has no `self`, and a line using it is refused `not_found` with that reason.
 

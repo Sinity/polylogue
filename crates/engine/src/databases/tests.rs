@@ -1,5 +1,5 @@
 use super::*;
-use polylogue_store::Batch;
+use polylogue_store::{Batch, Change};
 
 #[test]
 fn initial_database_capture_takes_one_snapshot_per_origin_before_the_next() {
@@ -96,15 +96,7 @@ fn completed_records_wake_the_loop_and_unchanged_sources_need_no_archive_read() 
             format: "codex-database".into(),
             route: polylogue_model::Route::Live,
         },
-        source_read: crate::source_read::SourceReadContext {
-            source: polylogue_store::source_read::SourceSelector {
-                origin: "codex-database".into(),
-                machine: "test-machine".into(),
-                path_bytes: db.as_os_str().as_encoded_bytes().to_vec(),
-            },
-            route: polylogue_store::source_read::ReadRoute::NativeCapture,
-            clock: polylogue_model::WallClock::fixed(jiff::Timestamp::from_millisecond(1).unwrap()),
-        },
+        clock: polylogue_model::WallClock::fixed(jiff::Timestamp::from_millisecond(1).unwrap()),
         observation: Observation {
             machine: "test-machine".into(),
             host: "test".into(),
@@ -205,12 +197,8 @@ fn capture_continues_the_input_at_the_observed_path() {
                         container: None,
                         database: None,
                     }),
-                    continues: false,
-                    new_blob: None,
-                    blobs: vec![],
                     length: bytes.len() as u64,
                     parse: vec![],
-                    capture_read: None,
                     release: Default::default(),
                 },
             )

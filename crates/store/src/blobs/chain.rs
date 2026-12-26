@@ -103,19 +103,19 @@ impl crate::Archive {
     pub fn open_latest_chain(
         &self,
         input: &str,
-    ) -> Result<Option<(crate::read::ArchivedChain, StoredChain)>> {
+    ) -> Result<Option<(crate::read::RevisionPoint, StoredChain)>> {
         self.chain_snapshot(|conn, catalog| {
-            let Some(latest) = crate::read::ArchivedChain::latest(&conn, input)? else {
+            let Some(latest) = crate::read::RevisionPoint::latest(&conn, input)? else {
                 return Ok(None);
             };
-            let stored = StoredChain::open_on(conn, catalog, input, latest.chain, latest.stored)?;
+            let stored = StoredChain::open_on(conn, catalog, input, latest.chain, latest.length)?;
             Ok(Some((latest, stored)))
         })
     }
 
     /// The latest revision of `input`, if the archive holds one.
-    pub fn latest_revision(&self, input: &str) -> Result<Option<crate::read::ArchivedChain>> {
-        self.chain_snapshot(|conn, _| crate::read::ArchivedChain::latest(&conn, input))
+    pub fn latest_revision(&self, input: &str) -> Result<Option<crate::read::RevisionPoint>> {
+        self.chain_snapshot(|conn, _| crate::read::RevisionPoint::latest(&conn, input))
     }
 
     fn chain_snapshot<T>(&self, read: impl FnOnce(Connection, &Path) -> Result<T>) -> Result<T> {

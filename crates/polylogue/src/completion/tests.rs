@@ -1,6 +1,9 @@
 use super::*;
-use polylogue_model::{Block, Role, Session, SessionId, SessionKind, Title, TitleSource};
-use polylogue_store::fixture::writer::{WriterArchive, message_in};
+use polylogue_model::{
+    Block, DirectoryStatement, RepositoryIdentity, Role, Session, SessionId, SessionKind, Title,
+    TitleSource,
+};
+use polylogue_store::fixture::writer::{WriterArchive, checkout_of, message_in};
 
 /// `session` with one message of `role` from
 /// `model` at `at` ms per entry of `messages` (full message IDs).
@@ -32,14 +35,13 @@ fn write(
     archive.write_session(session, messages);
 }
 
-fn session(id: &str, title: Option<&str>, repo: &str, cwd: Option<&str>) -> Session {
+fn session(id: &str, title: Option<&str>, cwd: String) -> Session {
     Session {
         title: title.map(|text| Title {
             text: text.into(),
             source: TitleSource::Generated,
         }),
-        repo: Some(repo.into()),
-        cwd: cwd.into_iter().map(str::to_owned).collect(),
+        cwd: vec![cwd],
         ..Session::new(SessionId::parse(id).unwrap(), SessionKind::Main)
     }
 }
@@ -48,14 +50,14 @@ fn session(id: &str, title: Option<&str>, repo: &str, cwd: Option<&str>) -> Sess
 /// directory and a model, a saved query and a saved result.
 fn populated() -> WriterArchive {
     let mut fixture = WriterArchive::new();
+    let cwd = "/home/op/project/sub";
+    let repository = RepositoryIdentity::of_remote("two words");
+    fixture
+        .directories
+        .push(DirectoryStatement::inside(cwd, None, repository));
     write(
         &mut fixture,
-        session(
-            "codex:abc123",
-            Some("A neutral test title"),
-            "two words",
-            Some("/home/op/project/sub"),
-        ),
+        session("codex:abc123", Some("A neutral test title"), cwd.into()),
         &["codex:m1", "codex:m2"],
         Role::Assistant,
         Some("alpha"),
@@ -224,7 +226,11 @@ fn terminal_controls_never_enter_candidates() {
     let hostile = "\x1b]8;;https://example.test\x1b\\link\x1b]8;;\x1b\\\x7f\u{202e}";
     write(
         &mut fixture,
-        session("claude-code:abc", Some(hostile), "path\\part \"λ\"", None),
+        session(
+            "claude-code:abc",
+            Some(hostile),
+            checkout_of("path\\part \"λ\""),
+        ),
         &["claude-code:abc-prompt"],
         Role::User,
         None,
@@ -232,7 +238,7 @@ fn terminal_controls_never_enter_candidates() {
     );
     write(
         &mut fixture,
-        session("claude-code:def", None, hostile, None),
+        session("claude-code:def", None, checkout_of(hostile)),
         &["claude-code:def-prompt"],
         Role::User,
         None,
@@ -395,7 +401,7 @@ fn completion_handler_answers_from_the_daemons_reader() {
 }
 
 #[test]
-fn projects_count_current_tags_and_servers_count_calls_across_tools() {
+fn tags_count_current_tags_and_servers_count_calls_across_tools() {
     use polylogue_store::fixture::writer::call;
     let mut fixture = WriterArchive::new();
     for (session, names) in [
@@ -439,14 +445,6 @@ fn projects_count_current_tags_and_servers_count_calls_across_tools() {
             ("atlas".into(), "3 occurrences".into()),
             ("amber".into(), "1 occurrence".into())
         ]
-    );
-    let filter = "project:mo";
-    let projects = candidates(&fixture, filter, filter.len());
-    assert!(
-        projects
-            .iter()
-            .any(|item| item.value == "morrow" && item.help == "2 tagged sessions"),
-        "{projects:?}"
     );
     let project = "tag:project:mo";
     let tags = candidates(&fixture, project, project.len());

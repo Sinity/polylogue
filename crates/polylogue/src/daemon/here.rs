@@ -120,8 +120,11 @@ fn worktree_paths(cwd: &Path) -> Result<Vec<String>, Failure> {
 
 pub(crate) fn scope(cwd: &Path, reader: &Reader<'_>) -> Result<HereScope, Failure> {
     let paths = paths(cwd)?;
-    let repo_roots = reader.repository_roots_at_paths(&paths)?;
-    Ok(HereScope { paths, repo_roots })
+    let repositories = reader.repositories_at(&paths)?;
+    Ok(HereScope {
+        paths,
+        repositories,
+    })
 }
 
 #[cfg(test)]
