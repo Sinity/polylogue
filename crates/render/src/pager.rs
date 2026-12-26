@@ -668,7 +668,12 @@ impl PageBuilder {
                 };
                 // The uncut interval either failed or is too large even
                 // without a footer. Search only within the byte ceiling.
-                let mut high = (slice.len() - 1).min(self.budget.bytes.get());
+                // Each character costs at least one encoded byte. Do not
+                // construct and serialize pieces that cannot fit even before
+                // quoting. A first character always gets a chance to fit.
+                let mut high = (slice.len() - 1)
+                    .min(self.budget.bytes.get())
+                    .min(max_bytes_for_tokens(remaining).max(1));
                 let mut low = 0;
                 let mut best = None;
                 while low < high {
