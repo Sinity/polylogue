@@ -159,33 +159,96 @@ fn winners(sessions: &HashMap<i64, Member>) -> Result<HashSet<i64>> {
 }
 
 #[derive(Default)]
-struct Window(Vec<i64>);
+struct Window {
+    // The lower half holds the extra value when the population is odd.
+    lower: Half,
+    upper: Half,
+}
+
+#[derive(Default)]
+struct Half {
+    counts: std::collections::BTreeMap<i64, usize>,
+    len: usize,
+}
+
+impl Half {
+    fn add(&mut self, value: i64) {
+        *self.counts.entry(value).or_default() += 1;
+        self.len += 1;
+    }
+
+    fn remove(&mut self, value: i64) {
+        let count = self
+            .counts
+            .get_mut(&value)
+            .expect("value entered this half");
+        *count -= 1;
+        if *count == 0 {
+            self.counts.remove(&value);
+        }
+        self.len -= 1;
+    }
+
+    fn last(&self) -> Option<i64> {
+        self.counts.keys().next_back().copied()
+    }
+
+    fn first(&self) -> i64 {
+        *self.counts.keys().next().expect("nonempty upper half")
+    }
+}
 
 impl Window {
+    fn half(&mut self, value: i64) -> &mut Half {
+        if self.lower.last().is_none_or(|last| value <= last) {
+            &mut self.lower
+        } else {
+            &mut self.upper
+        }
+    }
+
+    fn balance(&mut self) {
+        if self.lower.len > self.upper.len + 1 {
+            let value = self.lower.last().expect("nonempty lower half");
+            self.lower.remove(value);
+            self.upper.add(value);
+        } else if self.lower.len < self.upper.len {
+            let value = self.upper.first();
+            self.upper.remove(value);
+            self.lower.add(value);
+        }
+    }
+
     fn add(&mut self, value: Option<i64>) {
         if let Some(value) = value {
-            self.0
-                .insert(self.0.partition_point(|other| *other < value), value);
+            self.half(value).add(value);
+            self.balance();
         }
     }
 
     fn remove(&mut self, value: Option<i64>) {
         if let Some(value) = value {
-            let at = self
-                .0
-                .binary_search(&value)
-                .expect("value entered this window");
-            self.0.remove(at);
+            self.half(value).remove(value);
+            self.balance();
         }
     }
 
-    fn outlier(&self, value: Option<i64>) -> bool {
-        let n = self.0.len();
-        let (Some(value), Some(&upper)) = (value, self.0.get(n / 2)) else {
-            return false;
+    fn median(&self) -> Option<f64> {
+        let lower = self.lower.last()?;
+        let upper = if self.lower.len == self.upper.len {
+            self.upper.first()
+        } else {
+            lower
         };
-        let lower = self.0[(n - 1) / 2];
-        let median = (i128::from(lower) + i128::from(upper)) as f64 / 2.0;
-        median > 0.0 && value as f64 >= 3.0 * median
+        Some((i128::from(lower) + i128::from(upper)) as f64 / 2.0)
+    }
+
+    fn outlier(&self, value: Option<i64>) -> bool {
+        value
+            .zip(self.median())
+            .is_some_and(|(value, median)| median > 0.0 && value as f64 >= 3.0 * median)
     }
 }
+
+#[cfg(test)]
+mod tests;

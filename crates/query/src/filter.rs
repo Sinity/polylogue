@@ -52,7 +52,7 @@ pub(crate) const IN_RESULT: &str = "in:result:";
 #[derive(Debug, Clone, PartialEq)]
 pub enum Filter {
     /// Every condition holds. Search words directly inside one `All`
-    /// occur in the same message.
+    /// occur in the same prose block.
     All(Vec<Filter>),
     Any(Vec<Filter>),
     Not(Box<Filter>),

@@ -12,6 +12,7 @@ struct SelectionSql<'s> {
     scope: RowContext,
     /// The top-level `exists` and `seq` conditions, which `| matches` reads.
     patterns: Vec<&'s Filter>,
+    origin_only: bool,
     applied: Vec<(units::DefaultId, String)>,
     defaults_only: Vec<String>,
     where_sql: Vec<String>,
@@ -62,8 +63,7 @@ impl<'a> Compiler<'a> {
                 && parts.purpose.within.is_none()
                 && defaults.contains(&units::DefaultId::NotStub)
                 && self.parameter_count() > 0
-                && matches!(&selection.filter, Some(Filter::Field(field))
-                    if field.field.declaration().name == "origin")
+                && parts.origin_only
             {
                 let roots = roots_by_activity(&parts.scope, &parts.where_sql, &defaults);
                 let s = &parts.scope.a.s;
@@ -217,7 +217,14 @@ impl<'a> Compiler<'a> {
         let mut why = vec![];
         // An order condition makes the source a relation boundary, read by
         // the relation that holds it; the selection then has no filter.
-        if let Some(filter) = &selection.filter {
+        // Source spans distinguish explanations, not predicates. Lower a
+        // repeated origin once, retaining the original clauses for why.
+        let origin = conjuncts.first().copied().filter(|first| {
+            matches!(first, Filter::Field(field) if field.field.declaration().name == "origin"
+                && conjuncts.iter().all(|other| matches!(other, Filter::Field(f)
+                    if f.field == field.field && f.test == field.test)))
+        });
+        if let Some(filter) = origin.or(selection.filter.as_ref()) {
             where_sql.push(self.lower(filter, &scope, cx)?);
         }
         self.snippet_terms.extend(selection.search.terms.clone());
@@ -255,6 +262,7 @@ impl<'a> Compiler<'a> {
         };
         let ranking = ranking.map(Ranking::Text);
         Ok(SelectionSql {
+            origin_only: origin.is_some(),
             scope,
             patterns,
             applied,
@@ -313,8 +321,10 @@ impl<'a> Compiler<'a> {
                         unit_order = by_time.then_some(key.descending);
                         let mut value = OrderTerm::value(format!("({sql})"), key.descending);
                         if scope.unit == Unit::Sessions
-                            && matches!(&key.expression, Expression::Field { name }
-                                if matches!(name.as_str(), "triage_score" | "outlier"))
+                            && polylogue_query::predicate::expression_reads(
+                                &key.expression,
+                                &mut |name| matches!(name, "triage_score" | "outlier"),
+                            )
                         {
                             value.role = OrderRole::Comparison;
                         }

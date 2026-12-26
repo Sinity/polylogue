@@ -125,7 +125,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Conditions joined by AND. Search words among them must occur in the
-    /// same message, and so must several `output:` or several `thinking:`
+    /// same prose block, and so must several `output:` or several `thinking:`
     /// terms: each index is searched once for all of its terms, so a common
     /// word never brings its own list of every text holding it. `since:`
     /// and `until:` on one stored time read it once.
@@ -339,7 +339,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// A full-text condition over one index. Terms ANDed together must all
-    /// occur in the same message (or block). At the top level, the first
+    /// occur in the same indexed text. At the top level, the first
     /// term over the search leg's index ranks the rows.
     pub(super) fn text(
         &mut self,
