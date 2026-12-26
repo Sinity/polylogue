@@ -543,7 +543,25 @@ done
         "kind": "failed",
         "message": "the hosted session cannot accept an immediate prompt"
     });
-    assert_eq!(no_send(hosted("busy-immediate", exact, &before, 5)), busy);
+    // A new process event may unsettle the session between preview and
+    // submission. Each known refusal belongs to its own request ID. Keep
+    // the busy refusal's ID for the replay across restart below.
+    let mut attempt = 0;
+    wait_for(
+        "the held prompt to refuse immediate delivery as busy",
+        || {
+            attempt += 1;
+            let id = format!("busy-immediate-{attempt}");
+            let reason = no_send(hosted(&id, exact, &before, 5));
+            assert_eq!(prompt_count(), 1);
+            if reason == json!({"kind": "session_unsettled"}) {
+                return false;
+            }
+            assert_eq!(reason, busy);
+            true
+        },
+    );
+    let busy_id = format!("busy-immediate-{attempt}");
     assert_eq!(
         no_send(hosted(
             "expired-immediate",
@@ -690,7 +708,7 @@ done
         "{conflict}"
     );
     wait_for_state("waiting", 3);
-    let repeated = hosted("busy-immediate", exact, &before, 5);
+    let repeated = hosted(&busy_id, exact, &before, 5);
     assert_eq!(no_send(repeated), busy);
     release_prompt(3);
     wait_for_state("idle", 3);
