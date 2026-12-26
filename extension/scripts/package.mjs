@@ -12,7 +12,7 @@ export const runtimeFiles = Object.freeze([
   "src/background/host.js", "src/background/main.js", "src/background/notes.js",
   "src/background/outbox.js", "src/background/provider.js",
   "src/background/tabs.js",
-  "src/content/chatgpt.js", "src/content/claude.js", "src/content/gemini.js",
+  "src/content/conversation.js", "src/content/chatgpt.js", "src/content/claude.js", "src/content/gemini.js",
   "src/content/grok.js", "src/content/page.js", "src/content/panel.js",
   "src/bytes.js", "src/providers.js", "src/capture_state.js", "src/popup.html", "src/popup.js", "src/wording.js",
 ]);

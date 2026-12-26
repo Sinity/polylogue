@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { IDBFactory } from "fake-indexeddb";
 import { replySettled } from "../src/background/capture.js";
 import { start } from "../src/background/main.js";
-import { fakeChrome, json, until } from "./support/fake_chrome.js";
+import { fakeChrome, json, pageScripts, until } from "./support/fake_chrome.js";
 import "../src/wording.js";
 
 const CONVERSATION = {
@@ -123,7 +123,7 @@ describe("a capture", () => {
     const after = start(chrome, { indexedDB });
     await until(() => chrome.scripts.length === 1, "the open chat page refreshed");
     expect(chrome.scripts[0]).toEqual({
-      target: { tabId: 1 }, files: ["src/content/chatgpt.js", "src/content/page.js"],
+      target: { tabId: 1 }, files: pageScripts("https://chatgpt.com/"),
     });
     await after.tick();
     expect(chrome.runtime.reload).toHaveBeenCalledTimes(1);
@@ -619,7 +619,7 @@ describe("the background worker's own messages", () => {
     chrome.tabs.onUpdated.fire(tab.id, { status: "complete" }, tab);
     await until(() => host.stored.length === 1, "the tab's first capture");
     expect(chrome.scripts).toEqual([{
-      target: { tabId: tab.id }, files: ["src/content/chatgpt.js", "src/content/page.js"],
+      target: { tabId: tab.id }, files: pageScripts("https://chatgpt.com/"),
     }]);
     expect(JSON.parse(host.stored[0]).provenance.reason).toBe("opened");
   });

@@ -9,7 +9,7 @@ import { start } from "../src/background/main.js";
 import { attachmentInPage, chatActionInPage, failureOutcome, observeInPage, submitInPage } from "../src/actions/chatgpt.js";
 import { PROVIDERS } from "../src/background/tabs.js";
 import { JSDOM } from "jsdom";
-import { event, fakeChrome, json, portPair, until } from "./support/fake_chrome.js";
+import { event, fakeChrome, json, manifest, pageScripts, portPair, until } from "./support/fake_chrome.js";
 
 const SRC = join(dirname(fileURLToPath(import.meta.url)), "../src");
 const source = (path) => readFileSync(join(SRC, path), "utf8");
@@ -20,7 +20,7 @@ const chatgptSession = ["https://chatgpt.com/api/auth/session", [200, { accessTo
  * `routes`. With `manualTimers`, a page timer runs only when `elapse` is
  * called, as if its pause had passed.
  */
-function page(url, scripts, { html = "<body></body>", routes = {}, resources = [], storage = {}, manualTimers = false } = {}) {
+function page(url, { connect = false, panel = false, html = "<body></body>", routes = {}, resources = [], storage = {}, manualTimers = false } = {}) {
   const dom = new JSDOM(html, { url, runScripts: "outside-only", pretendToBeVisual: true });
   const { window } = dom;
   for (const [key, value] of Object.entries(storage)) window.localStorage.setItem(key, value);
@@ -75,13 +75,19 @@ function page(url, scripts, { html = "<body></body>", routes = {}, resources = [
     run?.();
     await delivered();
   };
-  for (const script of ["bytes.js", ...scripts]) window.eval(source(script));
+  // Use the registered order, leaving the automatic listeners and
+  // panel off when testing just the provider adapter.
+  for (const script of pageScripts(url)) {
+    if (!connect && script === "src/content/page.js") continue;
+    if (!panel && script === "src/content/panel.js") continue;
+    window.eval(source(script.slice("src/".length)));
+  }
   return { window, sent, fetched, elapse, requested };
 }
 
 describe("the ChatGPT page script", () => {
   it("reads the conversation with the page's sign-in", async () => {
-    const { window, fetched } = page("https://chatgpt.com/c/c1", ["content/chatgpt.js"], {
+    const { window, fetched } = page("https://chatgpt.com/c/c1", {
       routes: Object.fromEntries([chatgptSession, ["https://chatgpt.com/backend-api/conversation/c1", [200, { conversation_id: "c1" }]]]),
     });
     const answer = await window.polylogueProvider.fetchConversation(null);
@@ -92,14 +98,14 @@ describe("the ChatGPT page script", () => {
   });
 
   it("finds a temporary chat's ID in the requests the page made", async () => {
-    const { window } = page("https://chatgpt.com/?temporary-chat=true", ["content/chatgpt.js"], {
+    const { window } = page("https://chatgpt.com/?temporary-chat=true", {
       resources: ["https://chatgpt.com/backend-api/conversation/tmp-1", "https://chatgpt.com/backend-api/me"],
     });
     expect(await window.polylogueProvider.currentConversation()).toEqual({ id: "tmp-1", temporary: true });
   });
 
   it("finds the temporary chat opened last on a page that stays open", async () => {
-    const { window, requested } = page("https://chatgpt.com/?temporary-chat=true", ["content/chatgpt.js"], {
+    const { window, requested } = page("https://chatgpt.com/?temporary-chat=true", {
       resources: ["https://chatgpt.com/backend-api/conversation/tmp-1"],
     });
     requested("https://chatgpt.com/backend-api/conversation/tmp-9");
@@ -108,7 +114,7 @@ describe("the ChatGPT page script", () => {
   });
 
   it("finds a temporary chat's ID in the page's paged conversation read", async () => {
-    const { window } = page("https://chatgpt.com/?temporary-chat=true", ["content/chatgpt.js"], {
+    const { window } = page("https://chatgpt.com/?temporary-chat=true", {
       resources: ["https://chatgpt.com/backend-api/conversations/tmp-2?num_turns=10&include_has_versions=true",
         "https://chatgpt.com/backend-api/conversations?offset=0&limit=28"],
     });
@@ -116,7 +122,7 @@ describe("the ChatGPT page script", () => {
   });
 
   it("sees an answer being written from the composer's stop button", () => {
-    const { window } = page("https://chatgpt.com/c/c1", ["content/chatgpt.js"], {
+    const { window } = page("https://chatgpt.com/c/c1", {
       html: '<form data-composer-placement="thread"><button aria-label="Start Voice"></button></form>',
     });
     expect(window.polylogueProvider.generating()).toBe(false);
@@ -127,7 +133,7 @@ describe("the ChatGPT page script", () => {
 
   it("observes a fresh workspace even on consecutive empty lists", async () => {
     let account = "workspace-a";
-    const { window } = page("https://chatgpt.com/", ["content/chatgpt.js"], {
+    const { window } = page("https://chatgpt.com/", {
       routes: {
         [chatgptSession[0]]: () => [200, { accessToken: "token", account: { id: account } }],
         "https://chatgpt.com/backend-api/conversations?": [200, { items: [] }],
@@ -139,7 +145,7 @@ describe("the ChatGPT page script", () => {
   });
 
   it("pages through the four partitions of the conversation list", async () => {
-    const { window } = page("https://chatgpt.com/", ["content/chatgpt.js"], {
+    const { window } = page("https://chatgpt.com/", {
       routes: Object.fromEntries([chatgptSession,
         ["https://chatgpt.com/backend-api/conversations?offset=0&limit=28&order=updated&is_archived=false&is_starred=false",
           [200, { items: [{ id: "a", update_time: 1767225600 }], total: 1 }]],
@@ -156,7 +162,7 @@ describe("the ChatGPT page script", () => {
 
   it("keeps listing a partition whose reply has no total until a short page", async () => {
     const full = Array.from({ length: 28 }, (_, i) => ({ id: `c${i}` }));
-    const { window } = page("https://chatgpt.com/", ["content/chatgpt.js"], {
+    const { window } = page("https://chatgpt.com/", {
       routes: Object.fromEntries([chatgptSession,
         ["https://chatgpt.com/backend-api/conversations?offset=0&limit=28&order=updated&is_archived=false&is_starred=false", [200, { items: full }]],
         ["https://chatgpt.com/backend-api/conversations?offset=28&limit=28&order=updated&is_archived=false&is_starred=false", [200, { items: [{ id: "last" }] }]],
@@ -169,11 +175,11 @@ describe("the ChatGPT page script", () => {
   });
 
   it("reports a refused sign-in check as the refusal, and an empty one as signed out", async () => {
-    const refused = page("https://chatgpt.com/c/c1", ["content/chatgpt.js"], {
+    const refused = page("https://chatgpt.com/c/c1", {
       routes: { "https://chatgpt.com/api/auth/session": [403, "{}"] },
     });
     expect(await refused.window.polylogueProvider.fetchConversation(null)).toEqual({ status: 403, error: "chatgpt_http_403" });
-    const signedOut = page("https://chatgpt.com/c/c1", ["content/chatgpt.js"], {
+    const signedOut = page("https://chatgpt.com/c/c1", {
       routes: { "https://chatgpt.com/api/auth/session": [200, {}] },
     });
     expect(await signedOut.window.polylogueProvider.fetchConversation(null)).toEqual({ status: 401, error: "signed_out" });
@@ -181,7 +187,7 @@ describe("the ChatGPT page script", () => {
 
   it("downloads a file an answer links in the code interpreter's sandbox, and reports one gone", async () => {
     const download = "https://chatgpt.com/backend-api/conversation/c1/interpreter/download?message_id=m1&sandbox_path=%2Fmnt%2Fdata%2Freport.md";
-    const { window, fetched } = page("https://chatgpt.com/c/c1", ["content/chatgpt.js"], {
+    const { window, fetched } = page("https://chatgpt.com/c/c1", {
       routes: Object.fromEntries([chatgptSession,
         [download, [200, { download_url: "https://files.example.test/report", file_name: "report.md" }]],
         ["https://files.example.test/report", [200, "# Report", { "content-type": "text/markdown" }]],
@@ -199,7 +205,7 @@ describe("the ChatGPT page script", () => {
   });
 
   it("answers a provider's request to wait with its delay", async () => {
-    const { window } = page("https://chatgpt.com/c/c1", ["content/chatgpt.js"], {
+    const { window } = page("https://chatgpt.com/c/c1", {
       routes: { "https://chatgpt.com/api/auth/session": [429, "", { "retry-after": "30" }] },
     });
     expect(await window.polylogueProvider.fetchConversation(null)).toEqual({ status: 429, retry_after: "30" });
@@ -211,7 +217,7 @@ describe("the Claude page script", () => {
   const list = `https://claude.ai/api/organizations/${org}/chat_conversations`;
   const selected = { "omelette-org-settings-cache": JSON.stringify({ orgUuid: org }) };
   const open = (routes) => {
-    const { window } = page("https://claude.ai/recents", ["content/claude.js"], { routes, storage: selected });
+    const { window } = page("https://claude.ai/recents", { routes, storage: selected });
     return window.polylogueProvider;
   };
 
@@ -219,7 +225,7 @@ describe("the Claude page script", () => {
     // The page has requested another workspace's API, but claude.ai has no
     // selected organization stored: the script must not borrow that ID.
     const other = "https://claude.ai/api/organizations/9f8e7d6c-0000-4000-8000-000000000002/chat_conversations";
-    const { window, fetched } = page("https://claude.ai/chat/c1", ["content/claude.js"], {
+    const { window, fetched } = page("https://claude.ai/chat/c1", {
       routes: { [other]: [200, [{ uuid: "theirs", name: "Not ours" }]] },
       resources: [`${other}?limit=30`],
       storage: { "omelette-org-settings-cache": JSON.stringify({ orgUuid: "not-a-uuid" }) },
@@ -265,7 +271,7 @@ describe("the Claude page script", () => {
 describe("the Grok page script", () => {
   it("joins a conversation's three answers into one JSON object", async () => {
     const base = "https://grok.com/rest/app-chat/conversations/g1";
-    const { window } = page("https://grok.com/c/g1", ["content/grok.js"], {
+    const { window } = page("https://grok.com/c/g1", {
       routes: { [`${base}/responses`]: [200, { responses: [] }], [`${base}/response-node`]: [404, ""], [base]: [200, { conversationId: "g1" }] },
     });
     const answer = await window.polylogueProvider.fetchConversation(null);
@@ -274,14 +280,14 @@ describe("the Grok page script", () => {
 
   it("fails a capture when the optional response nodes are refused for a reason other than being absent", async () => {
     const base = "https://grok.com/rest/app-chat/conversations/g1";
-    const { window } = page("https://grok.com/c/g1", ["content/grok.js"], {
+    const { window } = page("https://grok.com/c/g1", {
       routes: { [`${base}/responses`]: [200, { responses: [] }], [`${base}/response-node`]: [403, ""], [base]: [200, { conversationId: "g1" }] },
     });
     expect(await window.polylogueProvider.fetchConversation(null)).toEqual({ status: 403, error: "grok_http_403" });
   });
 
   it("fetches a file only from Grok's asset host", async () => {
-    const { window } = page("https://grok.com/c/g1", ["content/grok.js"]);
+    const { window } = page("https://grok.com/c/g1");
     expect(await window.polylogueProvider.fetchFile({ url: "\\\\attacker.example/x" })).toMatchObject({ status: 400 });
   });
 });
@@ -303,7 +309,7 @@ describe("the Gemini page script", () => {
   const sentArgs = (init) => JSON.parse(JSON.parse(new URLSearchParams(init.body).get("f.req"))[0][0][1]);
 
   it("reads a conversation through the page's data calls, every page of its turns", async () => {
-    const { window, fetched } = page("https://gemini.google.com/app/abc", ["content/gemini.js"], {
+    const { window, fetched } = page("https://gemini.google.com/app/abc", {
       html: `<head>${signedIn}</head><body></body>`,
       routes: {
         [`${calls}hNvQHb`]: (init) => [200, sentArgs(init)[2] === "more"
@@ -325,7 +331,7 @@ describe("the Gemini page script", () => {
   });
 
   it("lists conversations newest first, continuing from the reply's position", async () => {
-    const { window, fetched } = page("https://gemini.google.com/app", ["content/gemini.js"], {
+    const { window, fetched } = page("https://gemini.google.com/app", {
       html: `<head>${signedIn}</head><body></body>`,
       routes: { [`${calls}MaZiqc`]: [200, reply("MaZiqc", [null, "page-2", [row]])] },
     });
@@ -339,7 +345,7 @@ describe("the Gemini page script", () => {
   });
 
   it("refuses a reply that holds no answer to the call", async () => {
-    const { window } = page("https://gemini.google.com/app", ["content/gemini.js"], {
+    const { window } = page("https://gemini.google.com/app", {
       html: `<head>${signedIn}</head><body></body>`,
       routes: { [`${calls}MaZiqc`]: [200, ")]}'\n\n12\n[[\"di\",31]]\n"] },
     });
@@ -347,7 +353,7 @@ describe("the Gemini page script", () => {
   });
 
   it("reads the prompts and answers the page shows when the data call is refused", async () => {
-    const { window } = page("https://gemini.google.com/app/abc", ["content/gemini.js"], {
+    const { window } = page("https://gemini.google.com/app/abc", {
       html: `<head>${signedIn}</head><body><nav><a href="/app/abc">Shown title</a></nav>`
         + "<user-query><div class='message-content'>question</div></user-query><model-response><message-content>answer</message-content></model-response></body>",
       routes: { [`${calls}hNvQHb`]: [403, ""] },
@@ -364,7 +370,7 @@ describe("the Gemini page script", () => {
   });
 
   it("is signed out without the page's token, and reads nothing it does not show", async () => {
-    const { window, fetched } = page("https://gemini.google.com/app/abc", ["content/gemini.js"]);
+    const { window, fetched } = page("https://gemini.google.com/app/abc");
     expect(await window.polylogueProvider.fetchConversation("other")).toEqual({ status: 401, error: "signed_out" });
     expect(await window.polylogueProvider.list(null)).toEqual({ status: 401, error: "signed_out" });
     expect(fetched).toEqual([]);
@@ -382,7 +388,7 @@ describe("the shared page script", () => {
   }
 
   it("answers through a port with the facts, then the body in chunks", async () => {
-    const { window } = page("https://claude.ai/chat/c1", ["content/claude.js", "content/page.js"]);
+    const { window } = page("https://claude.ai/chat/c1", { connect: true });
     const big = "x".repeat(5 * 1024 * 1024);
     window.polylogueProvider.fetchConversation = async () => ({ status: 200, info: { id: "c1" }, body: new window.Blob([big]) });
     const received = await exchanged(window);
@@ -394,7 +400,7 @@ describe("the shared page script", () => {
 
   it("distinguishes empty bodies from answers without a body", async () => {
     for (const body of [null, new Blob([]), new Response(""), new Response(null, { status: 204 })]) {
-      const { window } = page("https://claude.ai/chat/c1", ["content/claude.js", "content/page.js"]);
+      const { window } = page("https://claude.ai/chat/c1", { connect: true });
       window.polylogueProvider.fetchConversation = async () => ({ status: 200, info: { id: "c1" }, body });
       const received = await exchanged(window);
       expect(received[0].has_body).toBe(body !== null);
@@ -404,7 +410,7 @@ describe("the shared page script", () => {
   });
 
   it("sends a download as appended bytes as it arrives, before it has finished", async () => {
-    const { window } = page("https://claude.ai/chat/c1", ["content/claude.js", "content/page.js"]);
+    const { window } = page("https://claude.ai/chat/c1", { connect: true });
     const chunk = new Uint8Array(1024).fill(7);
     let release;
     const held = new Promise((resolve) => { release = resolve; });
@@ -432,7 +438,7 @@ describe("the shared page script", () => {
   });
 
   it("tells the background when the conversation's text changes, not when the markup does", async () => {
-    const { window, sent, elapse: pause } = page("https://claude.ai/chat/c1", ["content/claude.js", "content/page.js"], {
+    const { window, sent, elapse: pause } = page("https://claude.ai/chat/c1", { connect: true,
       html: "<body><main><p>first answer</p></main><div id='menu'></div></body>",
       manualTimers: true,
     });
@@ -467,7 +473,7 @@ describe("the shared page script", () => {
          <div data-chatgpt-search-message-ids="reasoning,m2">
            <div data-chatgpt-selection-message-id="m2"><div data-dil-message-id="m2"><p>${tail}</p></div></div>${menu}
          </div>`;
-    const { window, sent, fetched, elapse: settle } = page(url, ["content/chatgpt.js"], {
+    const { window, sent, fetched, elapse: settle } = page(url, {
       routes,
       html: `<main>${messages}</main>`,
       manualTimers: true,
@@ -529,7 +535,7 @@ describe("the in-page panel", () => {
   };
 
   it.each(Object.entries(layouts))("keeps a selection note on one message with %s", (_layout, messages) => {
-    const { window } = page("https://chatgpt.com/c/c1", ["content/chatgpt.js", "providers.js", "capture_state.js", "wording.js", "content/panel.js"], {
+    const { window } = page("https://chatgpt.com/c/c1", { panel: true,
       html: `<main>${messages}</main>`,
     });
     const { selectionNote } = window.polylogueTestHooks.panel;
@@ -554,7 +560,7 @@ describe("the in-page panel", () => {
   });
 
   it("keeps an unsaved note when another passage is selected", () => {
-    const { window } = page("https://chatgpt.com/c/c1", ["content/chatgpt.js", "providers.js", "capture_state.js", "wording.js", "content/panel.js"], {
+    const { window } = page("https://chatgpt.com/c/c1", { panel: true,
       html: `<main>${layouts["message IDs"]}</main>`,
     });
     const doc = window.document;
@@ -588,7 +594,7 @@ describe("the in-page panel", () => {
   });
 
   it("offers no note where the page names no message", () => {
-    const { window } = page("https://claude.ai/chat/c1", ["content/claude.js", "providers.js", "capture_state.js", "wording.js", "content/panel.js"], {
+    const { window } = page("https://claude.ai/chat/c1", { panel: true,
       html: "<main><p id='a'>an answer</p></main>",
     });
     const { mount, selectionNote } = window.polylogueTestHooks.panel;
@@ -601,7 +607,7 @@ describe("the in-page panel", () => {
   });
 
   it("stays through a failed message, leaves a newer capture's outcome in place, and comes back when shown again", async () => {
-    const { window } = page("https://chatgpt.com/c/c1", ["content/chatgpt.js", "providers.js", "capture_state.js", "wording.js", "content/panel.js"], {});
+    const { window } = page("https://chatgpt.com/c/c1", { panel: true });
     const shown = { provider: "chatgpt", conversation: "c1", host: "ok", daemon: "running", state: "archived", messages: 2, panel: true };
     const changed = event();
     window.chrome.storage = { onChanged: changed };
@@ -636,7 +642,7 @@ describe("the in-page panel", () => {
   });
 
   it("puts the chip above ChatGPT's Usage button, and in the corner where a provider names no place", () => {
-    const { window } = page("https://chatgpt.com/c/c1", ["content/chatgpt.js", "providers.js", "capture_state.js", "wording.js", "content/panel.js"], {
+    const { window } = page("https://chatgpt.com/c/c1", { panel: true,
       html: `<nav><button aria-label="Usage"></button><button aria-label="Open profile menu"></button></nav><main></main>`,
     });
     const doc = window.document;
@@ -662,7 +668,7 @@ describe("the in-page panel", () => {
   });
 
   it("anchors the chip to the laid-out Usage button outside the navigation", () => {
-    const { window } = page("https://chatgpt.com/c/c1", ["content/chatgpt.js"], {
+    const { window } = page("https://chatgpt.com/c/c1", {
       html: `<aside><nav><button aria-label="Open profile menu"></button></nav><div><button aria-label="Usage"></button></div></aside><main></main>`,
     });
     const doc = window.document;
@@ -678,7 +684,7 @@ it.each(["message IDs", "search wrappers", "ambiguous IDs"])("reads one post-cli
   const prompt = (id) => layout === "message IDs"
     ? `<div data-message-author-role="user" data-message-id="${id}">Same text</div>`
     : `<div data-chatgpt-search-message-ids="${id}"><div data-user-message-bubble="true">Same text</div></div>`;
-  const { window, fetched } = page("https://chatgpt.com/c/c1", ["content/chatgpt.js"], {
+  const { window, fetched } = page("https://chatgpt.com/c/c1", {
     routes: Object.fromEntries([chatgptSession]),
     html: `<main><div id="messages">${prompt("old")}</div><div contenteditable="true" id="prompt-textarea"></div>
       <button class="composer-submit-button-color">Send</button></main>`,
@@ -717,7 +723,7 @@ it.each(["message IDs", "search wrappers", "ambiguous IDs"])("reads one post-cli
 });
 
 it("rejects a replaced document or changed composer before and after granting", async () => {
-  const { window } = page("https://chatgpt.com/", ["content/chatgpt.js"], {
+  const { window } = page("https://chatgpt.com/", {
     routes: Object.fromEntries([chatgptSession]),
     html: '<main><div contenteditable="true" id="prompt-textarea"></div><button class="composer-submit-button-color">Send</button></main>',
   });
@@ -743,7 +749,7 @@ it("rejects a replaced document or changed composer before and after granting", 
 
 it("checks fresh scope inside the one-shot document dispatch after a grant", async () => {
   let account = "acct";
-  const { window } = page("https://chatgpt.com/", ["content/chatgpt.js"], {
+  const { window } = page("https://chatgpt.com/", {
     routes: { [chatgptSession[0]]: () => [200, { accessToken: "synthetic", account: { id: account } }] },
     html: '<main><div contenteditable="true" id="prompt-textarea"></div><button class="composer-submit-button-color">Send</button></main>',
   });
@@ -769,7 +775,7 @@ it("checks fresh scope inside the one-shot document dispatch after a grant", asy
 });
 
 it("refuses a requested effort on an account whose model switcher has no effort menu", async () => {
-  const { window } = page("https://chatgpt.com/", ["content/chatgpt.js"], {
+  const { window } = page("https://chatgpt.com/", {
     html: "<body><div id='prompt-textarea'></div><button data-testid='model-switcher-dropdown-button'>Model</button></body>",
   });
   const execute = window.eval(`(${chatActionInPage.toString()})`);
@@ -810,7 +816,7 @@ function pillComposer(window, effort = "Standard") {
 }
 
 it.each([["Standard", "Extended"], ["Extended", "Extended"]])("chooses the effort %s→%s from the pill's model submenu", async (shown, wanted) => {
-  const { window } = page("https://chatgpt.com/c/c1", ["content/chatgpt.js"], { routes: Object.fromEntries([chatgptSession]) });
+  const { window } = page("https://chatgpt.com/c/c1", { routes: Object.fromEntries([chatgptSession]) });
   const pill = pillComposer(window, shown);
   const composer = window.document.querySelector('[role="textbox"]');
   window.document.execCommand = (_method, _show, value) => { composer.textContent = value; return true; };
@@ -824,7 +830,7 @@ it.each([["Standard", "Extended"], ["Extended", "Extended"]])("chooses the effor
 });
 
 it("refuses an effort the pill's model submenu does not offer", async () => {
-  const { window } = page("https://chatgpt.com/c/c1", ["content/chatgpt.js"], { routes: Object.fromEntries([chatgptSession]) });
+  const { window } = page("https://chatgpt.com/c/c1", { routes: Object.fromEntries([chatgptSession]) });
   pillComposer(window);
   try {
     window.eval(`(${attachmentInPage.toString()})`)("a", "run", "begin");
@@ -870,7 +876,7 @@ function wireModelMenu(window) {
 
 describe("chat actions in ChatGPT's current composer", () => {
   const prepare = async (html, action) => {
-    const { window } = page("https://chatgpt.com/c/c1", ["content/chatgpt.js"], { routes: Object.fromEntries([chatgptSession]), html });
+    const { window } = page("https://chatgpt.com/c/c1", { routes: Object.fromEntries([chatgptSession]), html });
     const composer = window.document.querySelector('[role="textbox"]');
     window.document.execCommand = (_method, _show, value) => { composer.textContent = value; return true; };
     wireModelMenu(window);
@@ -896,7 +902,7 @@ describe("chat actions in ChatGPT's current composer", () => {
   });
 
   it("gives attachments to the general file input, not the photo input", async () => {
-    const { window } = page("https://chatgpt.com/c/c1", ["content/chatgpt.js"], { routes: Object.fromEntries([chatgptSession]), html: currentComposer() });
+    const { window } = page("https://chatgpt.com/c/c1", { routes: Object.fromEntries([chatgptSession]), html: currentComposer() });
     const composer = window.document.querySelector('[role="textbox"]');
     window.document.execCommand = (_method, _show, value) => { composer.textContent = value; return true; };
     const changed = [];
@@ -926,7 +932,7 @@ describe("chat actions in ChatGPT's current composer", () => {
   });
 
   it("does not click when the composer loses an upload that the page still names elsewhere", async () => {
-    const { window } = page("https://chatgpt.com/c/c1", ["content/chatgpt.js"], { routes: Object.fromEntries([chatgptSession]), html: currentComposer() });
+    const { window } = page("https://chatgpt.com/c/c1", { routes: Object.fromEntries([chatgptSession]), html: currentComposer() });
     const doc = window.document;
     const composer = doc.querySelector('[role="textbox"]');
     doc.execCommand = (_method, _show, value) => { composer.textContent = value; return true; };
@@ -977,7 +983,7 @@ describe("chat actions in ChatGPT's current composer", () => {
 
 it("charges each background HTTP request before fetch, including hidden authentication", async () => {
   const scheduler = new ProviderScheduler({ dailyBudget: 1, now: () => 0 });
-  const { window, fetched } = page("https://chatgpt.com/c/c1", ["content/chatgpt.js", "content/page.js"], {
+  const { window, fetched } = page("https://chatgpt.com/c/c1", { connect: true,
     routes: { "https://chatgpt.com/api/auth/session": [200, { accessToken: "synthetic" }] },
   });
   window.chrome.runtime.sendMessage = async () => {
@@ -992,7 +998,7 @@ it("charges each background HTTP request before fetch, including hidden authenti
 
 it("the content fetch wrapper stops an operation on the first retryable response", async () => {
   const scheduler = new ProviderScheduler();
-  const { window, fetched } = page("https://chatgpt.com/c/c1", ["content/chatgpt.js", "content/page.js"], {
+  const { window, fetched } = page("https://chatgpt.com/c/c1", { connect: true,
     routes: { "https://chatgpt.com/api/auth/session": [503, "", { "retry-after": "30" }] },
   });
   window.chrome.runtime.sendMessage = async () => {
@@ -1005,7 +1011,6 @@ it("the content fetch wrapper stops an operation on the first retryable response
 });
 
 it("has a page script and host permission for every host of every provider it reads", () => {
-  const manifest = JSON.parse(readFileSync(join(SRC, "../manifest.json"), "utf8"));
   const scripted = manifest.content_scripts.flatMap((entry) => entry.matches);
   const hosts = Object.values(PROVIDERS).flatMap((site) => site.hosts.map((host) => `https://${host}/*`));
   expect([...hosts].sort()).toEqual([...scripted].sort());
@@ -1016,7 +1021,7 @@ it.each([false, true])("checks scope again before publishing a streamed body (ch
   const url = "https://chatgpt.com/c/c1";
   const bytes = "streamed".repeat(40000);
   let account = "acct";
-  const { window } = page(url, ["content/chatgpt.js", "content/page.js"], {
+  const { window } = page(url, { connect: true,
     routes: {
       "https://chatgpt.com/api/auth/session": () => [200, { accessToken: "synthetic", account: { id: account } }],
       "https://chatgpt.com/backend-api/conversation/c1": [200, { conversation_id: "c1", mapping: {} }],
@@ -1049,5 +1054,22 @@ it.each([false, true])("checks scope again before publishing a streamed body (ch
       expect(files[0].bytes.toString()).toBe(bytes);
     }
     expect(await extension.outbox.pending("chatgpt", "c1")).toHaveLength(changed ? 1 : 0);
+  } finally { window.close(); }
+});
+
+it.each([
+  ["https://chatgpt.com/g/project/c/a1?view=full", "chatgpt", "a1", "https://chatgpt.com/g/project/c/a1?view=full"],
+  ["https://claude.ai/chat/b2", "claude-ai", "b2", "https://claude.ai/chat/b2"],
+  ["https://grok.com/c/c3", "grok", "c3", "https://grok.com/c/c3"],
+  ["https://gemini.google.com/u/2/app/d4", "gemini", "d4", "https://gemini.google.com/app/d4"],
+  ["https://gemini.google.com/?conversation=e5", "gemini", "e5", "https://gemini.google.com/app/e5"],
+])("loads the registered scripts in order and identifies %s", async (url, name, id, captured) => {
+  const { window } = page(url, { connect: true, panel: true });
+  try {
+    const provider = window.polylogueProvider;
+    expect(provider.name).toBe(name);
+    expect(await provider.currentConversation()).toEqual({ id, temporary: false });
+    expect(provider.pageUrl(id)).toBe(captured);
+    expect(window.chrome.runtime.onConnect.listeners).toHaveLength(1);
   } finally { window.close(); }
 });
