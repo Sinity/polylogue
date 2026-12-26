@@ -8,8 +8,17 @@ use shared_signals::{
 };
 use std::collections::BTreeSet;
 
-/// The rule that reads the daemon's own state instead of the archive.
+/// These rules read the same facts as status, even during an index fill.
 pub(super) const CAPTURE_STALLED: &str = "capture stalled";
+
+pub(super) const SOURCE_UNREADABLE: &str = "source unreadable";
+
+pub(super) fn status_rule(id: &str) -> bool {
+    matches!(
+        id.strip_prefix("builtin:"),
+        Some(CAPTURE_STALLED | SOURCE_UNREADABLE)
+    )
+}
 
 pub(super) fn defaults() -> Vec<ActiveRule> {
     [
@@ -27,13 +36,16 @@ pub(super) fn defaults() -> Vec<ActiveRule> {
         ),
         // The check that finds a stall has waited its ten minutes.
         (CAPTURE_STALLED, "status", 0, true),
+        (SOURCE_UNREADABLE, "status", 0, true),
     ]
     .into_iter()
     .map(|(name, query, delay, interrupt)| ActiveRule {
         version: RuleVersion {
             product: "polylogue".into(),
             id: format!("builtin:{name}"),
-            revision: 1,
+            // The first query rules used presentation hashes. Adopt native
+            // references as a fresh baseline without replaying old matches.
+            revision: if query == "status" { 1 } else { 2 },
         },
         rule: shared_signals::Rule {
             name: name.into(),
@@ -53,7 +65,7 @@ pub(super) fn defaults() -> Vec<ActiveRule> {
         },
         author: Author::Shipped,
         via: "builtin".into(),
-        live: delay > 0,
+        live: delay > 0 || name == SOURCE_UNREADABLE,
         shipped: Default::default(),
     })
     .collect()
@@ -101,14 +113,21 @@ fn confirmed(
 /// The stall under way, or the last one's end: each is one occurrence, so
 /// each is told once.
 #[derive(Default)]
-pub(super) struct Stall {
+pub(super) struct Health {
+    unreadable: Option<polylogue_model::Timestamp>,
     running: Option<polylogue_model::Timestamp>,
     ended: Option<(polylogue_model::Timestamp, polylogue_model::Timestamp)>,
 }
 
-impl Stall {
+impl Health {
     fn look(&mut self, d: &Daemon, now: polylogue_model::Timestamp) {
-        let running = d.status.get().capture_stalled.map(|stall| stall.since);
+        let status = d.status.get();
+        if status.last_report.unreadable_roots.is_empty() {
+            self.unreadable = None;
+        } else {
+            self.unreadable.get_or_insert(now);
+        }
+        let running = status.capture_stalled.map(|stall| stall.since);
         if running.is_none()
             && let Some(since) = self.running
         {
@@ -121,16 +140,29 @@ impl Stall {
     }
 
     fn evaluation(&self, evaluator: &Evaluator, active: &ActiveRule, at: i64) -> Evaluation {
-        let told = match (self.running, self.ended) {
-            (Some(since), _) => Some(format!("since {since}")),
-            (None, Some((since, until))) => Some(format!("ended: from {since} to {until}")),
-            (None, None) => None,
+        // Schedule the first boundary even if the source was unreadable
+        // when this rule was adopted. No paths enter authored history.
+        let (told, start) = if active.rule.name == SOURCE_UNREADABLE {
+            (
+                self.unreadable.map(|since| format!("since {since}")),
+                self.unreadable
+                    .map(|since| since.unix_ms().saturating_add(3_600_000)),
+            )
+        } else {
+            (
+                match (self.running, self.ended) {
+                    (Some(since), _) => Some(format!("since {since}")),
+                    (None, Some((since, until))) => Some(format!("ended: from {since} to {until}")),
+                    (None, None) => None,
+                },
+                None,
+            )
         };
         let rows = told
             .into_iter()
             .map(|words| {
                 let occurrence = Occurrence {
-                    id: format!("capture:{words}"),
+                    id: format!("{}:{words}", active.rule.name),
                     period: String::new(),
                 };
                 Row {
@@ -139,7 +171,7 @@ impl Stall {
                         .map_or(at, |old| old.observed),
                     occurrence,
                     reference: words,
-                    start: None,
+                    start,
                     end: None,
                     origin: Origin::Source,
                     evidence: serde_json::Value::Null,
@@ -175,9 +207,8 @@ fn observe(
     let mut value = None;
     reader.visit_occurrences(&selection, true, |_, row| -> Result<_, HeldNoticeBody> {
         use std::ops::ControlFlow::Continue;
-        let target = row
-            .hit
-            .or_else(|| polylogue_store::selection::row_reference(program, &row.values));
+        // The selection binds identities before display removes hidden keys.
+        let target = row.target.map(|target| target.reference()).or(row.hit);
         let reference = match target {
             Some(Reference::Session(session)) => {
                 Reference::Session(reader.logical_root(&session)?).to_string()
@@ -279,7 +310,7 @@ pub(super) fn advance(
 pub(super) struct Worker {
     last: Option<polylogue_model::BlobHash>,
     empty: Option<Evaluator>,
-    stall: Stall,
+    health: Health,
 }
 
 fn next_due(checkpoint: &Checkpoint) -> Option<i64> {
@@ -404,10 +435,10 @@ impl Worker {
             shared_signals::effective_rules(&defaults, &authored).map_err(|e| e.to_string())?;
         let mut observations = vec![];
         let filling = reader.index_filling()?;
-        self.stall.look(d, context.clock.now.into());
+        self.health.look(d, context.clock.now.into());
         for active in effective.iter().filter(|r| r.rule.enabled) {
-            if active.author == Author::Shipped && active.rule.name == CAPTURE_STALLED {
-                observations.push(self.stall.evaluation(&checkpoint.evaluator, active, now));
+            if status_rule(&active.version.id) {
+                observations.push(self.health.evaluation(&checkpoint.evaluator, active, now));
                 continue;
             }
             if filling {
@@ -456,7 +487,7 @@ impl Worker {
         });
         d.status.changed();
         drop(reader);
-        if filling || (idle && !checkpoint.rules.is_empty()) {
+        if idle && !checkpoint.rules.is_empty() {
             return Ok((None, vec![]));
         }
         // Our own commits also wake the worker. Compare observations without

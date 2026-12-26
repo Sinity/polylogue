@@ -1367,6 +1367,16 @@ impl Capture {
             .get_mut(&file.path)
             .filter(|known| known.input_id == file.input.id);
         if let (Some(known), Some(reached)) = (&mut known, reached) {
+            if let Some(watcher) = &self.watcher {
+                let length = if file.compressed {
+                    file.facts.size
+                } else {
+                    reached.length
+                };
+                watcher
+                    .growth
+                    .committed(&file.path, length, self.config.clock.now().into());
+            }
             known.stored = reached.length;
             known.chain = Some(reached.chain);
             // A file only Polylogue appends to has no other writer to

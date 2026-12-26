@@ -30,7 +30,7 @@ fn prepare(
         .unwrap_or_else(|| format!("delivery:{}", delivery.id()));
     let summary = format!("{} · {reference}", fired.rule_name);
     // Its row names a time, and `status` is where to look.
-    if fired.trigger.rule.id == format!("builtin:{}", evaluate::CAPTURE_STALLED) {
+    if evaluate::status_rule(&fired.trigger.rule.id) {
         refs.clear();
         reference = "status".into();
     }

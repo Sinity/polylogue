@@ -23,9 +23,7 @@ fn files_that_grow_while_the_loop_stands_still_are_a_stall_until_it_goes_on() {
     let home = ClaudeHome::new();
     let (mut engine, lock) = crate::import::tests::engine(&home, 1 << 20);
     assert!(engine.run_until_idle().unwrap().errors.is_empty());
-    let config = engine.config.clone();
-    let reads = Arc::clone(&engine.reads);
-    let stop = engine.archive.stop().clone();
+    engine.config.capture_stall_after = Duration::from_millis(150);
     home.append("held.jsonl", &claude_user("h", "held", "held"));
     fault::arm("capture.after_commit", "", Action::Hold, 0, 1);
     let release = fault::ReleaseOnDrop;
@@ -41,28 +39,11 @@ fn files_that_grow_while_the_loop_stands_still_are_a_stall_until_it_goes_on() {
     };
     assert!(fault::wait_held_within(Duration::from_secs(30)));
 
-    let growth = Arc::new(Growth::default());
-    let now = config.clock.now().into();
-    let _comparing: Comparing = Comparing::every(
-        Duration::from_millis(20),
-        Duration::from_millis(100),
-        Arc::clone(&growth),
-        config,
-        reads,
-        Arc::clone(&status),
-        &stop,
-    )
-    .unwrap();
     home.append("arrived.jsonl", &claude_user("a", "arrived", "one"));
-    growth.changed(&home.file("arrived.jsonl"), now);
     // Nothing captures this one, so nothing waits for it.
     home.append("notes.unknown", "not a session");
-    growth.changed(&home.file("notes.unknown"), now);
     let stall = wait_for_stall(&status, true).unwrap();
-    assert_eq!(
-        (stall.since, stall.files, stall.path),
-        (now, 1, home.file("arrived.jsonl"))
-    );
+    assert_eq!((stall.files, stall.path), (1, home.file("arrived.jsonl")));
 
     drop(release);
     assert_eq!(wait_for_stall(&status, false), None);

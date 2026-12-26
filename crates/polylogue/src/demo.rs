@@ -84,6 +84,7 @@ fn run(directory: &Path, startup: &crate::config::Startup) -> Result<Tour, Strin
         host: startup.engine.host.clone(),
         chunk: 64 << 20,
         live_every: Duration::from_secs(2),
+        capture_stall_after: polylogue_engine::STALLED_AFTER,
         captures: true,
     };
     let day = query_language::time::DaySetting::new(
