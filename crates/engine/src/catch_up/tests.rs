@@ -406,3 +406,53 @@ fn a_chain_lost_with_a_refused_unit_is_read_again_at_once() {
     let session = if innocent == &one { "one" } else { "two" };
     assert_eq!(home.texts(session), [session]);
 }
+
+#[test]
+fn a_full_page_of_live_parses_leaves_room_to_plan_the_walk() {
+    let home = ClaudeHome::new();
+    let (mut engine, _lock) = crate::import::tests::engine_with_workers(&home, 1 << 20, 1);
+    engine.capture_line(&home, "listed", "first", 1);
+    let catch = &mut engine.catch_up;
+    catch.walk_again();
+    catch.begin_walk().unwrap();
+    for n in 0..READ_AHEAD_PER_WORKER {
+        catch.ready.insert(Place {
+            rank: Rank::Parse {
+                walked: false,
+                activity: Reverse(None),
+            },
+            input: Reverse(format!("live-{n}")),
+        });
+    }
+    catch.read_listed(1, &mut engine.phases);
+    assert!(matches!(&catch.walk, Walk::Listed { left, .. } if left.is_empty()));
+    assert_eq!(catch.inputs.len(), 1);
+}
+
+#[cfg(feature = "faults")]
+#[test]
+fn an_append_during_decoding_reads_each_record_once() {
+    use polylogue_store::fault::{self, Action};
+    fault::clear();
+    let home = ClaudeHome::new();
+    let (mut engine, _lock) = crate::import::tests::engine_with_workers(&home, 1 << 20, 2);
+    engine.capture_line(&home, "growing", "first", 1);
+    let mut report = Report::default();
+    fault::arm("parse", "growing.jsonl", Action::Hold, 0, 1);
+    let guard = fault::ReleaseOnDrop;
+    engine
+        .catch_up
+        .step(&engine.pool, false, false, &mut report, &mut engine.phases)
+        .unwrap();
+    assert!(fault::wait_held_within(Duration::from_secs(10)));
+    engine.capture_line(&home, "growing", "second", 2);
+    drop(guard);
+    engine.finish_catch_up(&mut report).unwrap();
+    fault::clear();
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(home.texts("growing"), ["first", "second"]);
+    assert_eq!(
+        report.bytes_read,
+        std::fs::metadata(home.file("growing.jsonl")).unwrap().len()
+    );
+}

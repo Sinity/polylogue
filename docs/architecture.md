@@ -393,6 +393,9 @@ store's module documentation, not of this page.
   parse commits only where the stored state ends; one planned from an earlier
   state is refused and changes nothing, so no plan's memory of a position can
   disagree with the index. The state is the only record of parsing progress.
+  A queued parse refreshes its plan if the file grows. Once decoding starts,
+  a pure append at the same location leaves the planned prefix valid. The
+  suffix remains pending. A new observation or rewrite invalidates the plan.
 - **Repeating bytes does not retire a parse.** A record can end differently
   at the end of an input, and later records can amend earlier messages, so
   an older chain keeps its parse. When chains of one input state the same
@@ -535,7 +538,9 @@ rules for what is pending and how sources are read.
   found. Long parses and long files are handled in parts and step aside
   between parts, so a file being written now waits for at most the part in
   hand (with a single worker, for the task in hand). One part in nine goes
-  to the task that has waited longest, so no task waits without bound.
+  to the runnable task that has waited longest. Live and listed parses
+  have separate waiting space even when they share workers for long
+  documents and exports. Live work does not count against walk read-ahead.
 - **Memory is bounded.** The workers share 512 MiB for the bytes in
   flight, chains being parsed again, export scans and the rows kept by
   parses that stepped aside. A task that does not fit waits, and a waiting

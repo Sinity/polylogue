@@ -479,9 +479,8 @@ impl ParseCheckpoint {
         {
             return Ok(false);
         }
-        // Capture can advance while a plan waits for a parser. Avoid
-        // decoding a unit publication would already refuse.
-        match self.check_source(reader.conn()?) {
+        // A queued task can still take the newest end before decoding.
+        match self.validate_source(reader.conn()?, false) {
             Ok(()) => Ok(true),
             Err(StoreError::SourceChanged(_)) => Ok(false),
             Err(error) => Err(error),
@@ -537,6 +536,14 @@ impl ParseCheckpoint {
     /// Check the exact supplying input inside the unit's archive read.
     /// Other inputs advancing cannot invalidate a parser's work.
     pub(super) fn check_source(&self, archive: &Connection) -> Result<()> {
+        // An append at the same location only extends an immutable chain.
+        // Publish work already decoded at that cut. The later commit still
+        // makes the suffix pending. A new observation can change how the
+        // input is read, even when its bytes are unchanged.
+        self.validate_source(archive, true)
+    }
+
+    fn validate_source(&self, archive: &Connection, allow_growth: bool) -> Result<()> {
         let through = crate::source::commit_number(archive, ArchiveSchema::Inputs)?;
         if through < self.through {
             return Err(StoreError::SourceChanged(
@@ -548,11 +555,13 @@ impl ParseCheckpoint {
         }
         let moved: bool = archive
             .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM inputs.revision WHERE input=?1 AND commit_number>?2)
-             OR EXISTS(SELECT 1 FROM inputs.extent WHERE input=?1 AND chain=?3 AND commit_number>?2)
-             OR EXISTS(SELECT 1 FROM inputs.observation WHERE input=?1 AND commit_number>?2)",
+                "SELECT EXISTS(SELECT 1 FROM inputs.observation WHERE input=?1 AND commit_number>?2)
+             OR EXISTS(SELECT 1 FROM inputs.revision WHERE input=?1 AND commit_number>?2
+                       AND (NOT ?4 OR kind!='appended' OR chain!=?3))
+             OR (NOT ?4 AND EXISTS(SELECT 1 FROM inputs.extent
+                                   WHERE input=?1 AND chain=?3 AND commit_number>?2))",
             )?
-            .query_row(params![self.input.id, self.through, self.chain], |row| {
+            .query_row(params![self.input.id, self.through, self.chain, allow_growth], |row| {
                 row.get(0)
             })?;
         if moved {
