@@ -11,6 +11,7 @@ fn controls_are_visible_and_escaping_is_idempotent() {
     );
     assert_eq!(escape(&escaped), escaped);
     assert_eq!(escape("λ🙂\n\t"), "λ🙂\n\t");
+    assert_eq!(inline("λ\n\t🙂\r\u{2069}"), r"λ\n\t🙂\x0d\u{2069}");
     for code in 0..=159 {
         let c = char::from_u32(code).unwrap();
         if c.is_control() && c != '\n' && c != '\t' {

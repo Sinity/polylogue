@@ -120,9 +120,3 @@ impl Drop for Screen {
         }
     }
 }
-
-pub(super) fn safe_line(text: &str) -> String {
-    polylogue_render::terminal::escape(text)
-        .replace('\n', "\\n")
-        .replace('\t', "\\t")
-}

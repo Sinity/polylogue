@@ -268,7 +268,14 @@ fn terminal_cell(value: &Value) -> String {
 }
 
 fn one_line(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut line = String::with_capacity(s.len());
+    for word in s.split_whitespace() {
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    line
 }
 
 /// Whether any row carries a text-hit snippet: Markdown and HTML tables add
@@ -280,35 +287,41 @@ fn has_snippets(rows: &[&Value]) -> bool {
 /// The snippet with its marks (character ranges) wrapped by `open`/`close`.
 fn marked(snippet: &Value, open: &str, close: &str, escape: fn(&str) -> String) -> Option<String> {
     let text = snippet["text"].as_str()?;
-    // Byte offset of each character position, the end included.
-    let bytes: Vec<usize> = text
-        .char_indices()
-        .map(|(at, _)| at)
-        .chain([text.len()])
-        .collect();
+    let length = text.chars().count();
     let mut marks: Vec<(usize, usize)> = snippet["marks"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|m| {
             let (s, e) = (m[0].as_u64()? as usize, m[1].as_u64()? as usize);
-            (s <= e).then_some((*bytes.get(s)?, *bytes.get(e)?))
+            (s <= e && e <= length).then_some((s, e))
         })
         .collect();
     marks.sort_unstable();
-    let mut out = String::new();
+    // Accepted ranges are disjoint, so only their boundaries need byte offsets.
+    let mut rest = text;
+    let mut take = |count| {
+        let end = rest
+            .char_indices()
+            .nth(count)
+            .map_or(rest.len(), |(i, _)| i);
+        let (part, tail) = rest.split_at(end);
+        rest = tail;
+        part
+    };
+    let mut out = String::with_capacity(text.len());
     let mut at = 0;
     for (s, e) in marks {
         if s < at {
             continue;
         }
-        out.push_str(&escape(&text[at..s]));
+        out.push_str(&escape(take(s - at)));
         out.push_str(open);
-        out.push_str(&escape(&text[s..e]));
+        out.push_str(&escape(take(e - s)));
         out.push_str(close);
         at = e;
     }
-    out.push_str(&escape(&text[at..]));
+    out.push_str(&escape(rest));
     Some(one_line(&out))
 }
 

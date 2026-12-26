@@ -10,6 +10,7 @@ use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifier
 pub use matching::Spool;
 #[cfg(test)]
 use matching::{CANDIDATE_PAGE, FuzzyRows, fuzzy_page};
+use polylogue_render::terminal::inline as safe_line;
 use screen::Screen;
 use std::sync::mpsc;
 
@@ -838,7 +839,7 @@ fn draw(
     } else {
         footer(&options.enter)
     };
-    let mut footer = wrapped(&screen::safe_line(&labels), width);
+    let mut footer = wrapped(&safe_line(&labels), width);
     footer.truncate(usize::from(height) - 4);
     let available = (height as usize).saturating_sub(footer.len() + 3);
     let preview_lines = if state.preview {
@@ -887,8 +888,8 @@ fn draw(
     };
     let mut lines = vec![format!(
         "{} › {} [{}] → {}",
-        screen::safe_line(&state.selection),
-        screen::safe_line(state.text()),
+        safe_line(&state.selection),
+        safe_line(state.text()),
         if state.mode == Mode::Fuzzy {
             "fuzzy"
         } else {
@@ -914,13 +915,13 @@ fn draw(
                 " "
             },
             index + 1,
-            screen::safe_line(if row.title.is_empty() {
+            safe_line(if row.title.is_empty() {
                 &row.reference
             } else {
                 &row.title
             }),
-            screen::safe_line(&row.repository),
-            screen::safe_line(&row.description)
+            safe_line(&row.repository),
+            safe_line(&row.description)
         ));
     }
     while lines.len() < row_lines + 1 {
@@ -934,13 +935,13 @@ fn draw(
                 .text()
                 .split('\n')
                 .take(preview_lines.saturating_sub(1))
-                .map(screen::safe_line),
+                .map(safe_line),
         );
         while lines.len() < row_lines + preview_lines + 1 {
             lines.push(String::new());
         }
     }
-    lines.push(screen::safe_line(message));
+    lines.push(safe_line(message));
     lines.extend(footer);
     if let Err(error) = screen.draw(&lines) {
         source.shown(selection, &[])?;

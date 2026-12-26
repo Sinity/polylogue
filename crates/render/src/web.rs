@@ -168,11 +168,9 @@ pub fn tool_call(table: &OperationDeclarations, request: &RunnableRequest) -> Op
 fn field_text(selection: &str) -> String {
     use std::fmt::Write as _;
     let mut text = String::with_capacity(selection.len());
-    let mut one = [0; 4];
     let mut units = [0; 2];
     for c in selection.chars() {
-        let shown: &str = c.encode_utf8(&mut one);
-        if crate::terminal::escape(shown).as_str() == shown {
+        if matches!(c, '\n' | '\t') || !crate::terminal::is_control(c) {
             text.push(c);
         } else {
             for unit in c.encode_utf16(&mut units) {

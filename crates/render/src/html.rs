@@ -394,7 +394,7 @@ pub fn item(
 }
 /// The line of a tool call: its tool, target, outcome, exit and duration.
 fn call_line(call: &CallItem) -> Markup {
-    html! { "▸ " (crate::encode::call_label(call)) "  " code { @if let Some(target) = call.target.value() { (crate::encode::cut_target(&target.to_string())) } @else { (value(&call.target)) } } "  " (value(&call.outcome)) @for part in [crate::encode::call_exit(call), crate::encode::call_duration(call)].into_iter().flatten() { "  " (part) } }
+    html! { "▸ " (crate::encode::call_label(call)) "  " code { @if let Some(target) = call.target.value() { (crate::encode::cut_target(target)) } @else { (value(&call.target)) } } "  " (value(&call.outcome)) @for part in [crate::encode::call_exit(call), crate::encode::call_duration(call)].into_iter().flatten() { "  " (part) } }
 }
 /// The message a header item names.
 fn header_message(item: &ReadItem) -> Option<polylogue_model::MessageId> {

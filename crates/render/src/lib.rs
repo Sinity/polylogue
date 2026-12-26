@@ -107,26 +107,35 @@ pub fn duration(ms: u64, finest: DurationUnit) -> String {
     }
 }
 
-/// The display cells of `text`; colour sequences take none.
-fn width(text: &str) -> usize {
+/// Byte position and cumulative display width outside colour sequences.
+fn display_widths(text: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
     use unicode_width::UnicodeWidthChar;
     let mut cells = 0;
     let mut in_sequence = false;
-    for c in text.chars() {
-        match (in_sequence, c) {
-            (false, '\x1b') => in_sequence = true,
-            (true, 'm') => in_sequence = false,
-            (true, _) => {}
-            (false, c) => cells += c.width().unwrap_or(0),
+    text.char_indices().filter_map(move |(at, c)| {
+        if in_sequence {
+            in_sequence = c != 'm';
+            return None;
         }
-    }
-    cells
+        if c == '\x1b' {
+            in_sequence = true;
+            return None;
+        }
+        cells += c.width().unwrap_or(0);
+        Some((at, cells))
+    })
 }
 
 /// How many rows `text` takes on a screen of `columns`, long lines wrapped.
 pub fn screen_rows(text: &str, columns: usize) -> usize {
     text.lines()
-        .map(|line| width(line).div_ceil(columns.max(1)).max(1))
+        .map(|line| {
+            display_widths(line)
+                .last()
+                .map_or(0, |(_, cells)| cells)
+                .div_ceil(columns.max(1))
+                .max(1)
+        })
         .sum()
 }
 
@@ -134,36 +143,20 @@ pub fn screen_rows(text: &str, columns: usize) -> usize {
 /// no cells. With `ellipsis`, a cut text ends in `…` inside the width; a
 /// cut text that held colours ends by resetting them.
 pub fn cut(text: &str, cells: usize, ellipsis: bool) -> String {
-    use unicode_width::UnicodeWidthChar;
-    if width(text) <= cells {
+    let room = cells.saturating_sub(usize::from(ellipsis));
+    let mut widths = display_widths(text);
+    let Some((at, used)) = widths.find(|&(_, used)| used > room) else {
+        return text.to_owned();
+    };
+    // A final cell only needs to make way for an ellipsis if more follows.
+    if used <= cells && !widths.any(|(_, used)| used > cells) {
         return text.to_owned();
     }
-    let room = cells.saturating_sub(usize::from(ellipsis));
-    let (mut out, mut used, mut coloured) = (String::new(), 0, false);
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            coloured = true;
-            out.push(c);
-            for c in chars.by_ref() {
-                out.push(c);
-                if c == 'm' {
-                    break;
-                }
-            }
-            continue;
-        }
-        let width = c.width().unwrap_or(0);
-        if used + width > room {
-            break;
-        }
-        out.push(c);
-        used += width;
-    }
+    let mut out = text[..at].to_owned();
     if ellipsis && cells > 0 {
         out.push('…');
     }
-    if coloured {
+    if out.contains('\x1b') {
         out.push_str("\x1b[0m");
     }
     out

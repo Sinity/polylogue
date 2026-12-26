@@ -1012,6 +1012,59 @@ fn expanded_tool_output_has_omission_counts_and_zero_means_all() {
     assert!(call.output_excerpt.is_none());
 }
 #[test]
+fn output_excerpt_keeps_source_offsets_across_long_and_skipped_lines() {
+    let options = ReadOptions {
+        show: vec!["tools:1".into()],
+        ..Default::default()
+    };
+    let head = "λ".repeat(2000);
+    let tail = "🙂".repeat(1999);
+    let original = format!("{head}abc{tail}\n\nβ\r\nlast");
+    let (_, call) = result_output(original, options.clone());
+    assert_eq!(
+        call.output_excerpt.unwrap().parts,
+        vec![
+            OutputPart::Text {
+                text: head,
+                from: 0,
+                until: 2000
+            },
+            OutputPart::Omission {
+                lines: 0,
+                characters: 3,
+                from: 2000,
+                until: 2003
+            },
+            OutputPart::Text {
+                text: format!("{tail}\n"),
+                from: 2003,
+                until: 4003
+            },
+            OutputPart::Omission {
+                lines: 2,
+                characters: 4,
+                from: 4003,
+                until: 4007
+            },
+            OutputPart::Text {
+                text: "last".into(),
+                from: 4007,
+                until: 4011
+            },
+        ]
+    );
+    for original in [
+        String::new(),
+        "a\n\n".into(),
+        format!("{}\nx", "λ".repeat(4000)),
+    ] {
+        let (_, call) = result_output(original.clone(), options.clone());
+        assert_eq!(call.output, Some(original));
+        assert!(call.output_excerpt.is_none());
+    }
+}
+
+#[test]
 fn a_single_long_output_line_is_shortened_at_unicode_boundaries() {
     let original = "λ🙂".repeat(5000);
     let (_, call) = result_output(
@@ -1836,6 +1889,17 @@ fn alternates_replace_thinking_and_remote_tool_output_at_their_sources() {
             .unwrap(),
         original
     );
+    let beside = layout(
+        original.clone(),
+        &ReadOptions {
+            beside: true,
+            ..options.clone()
+        },
+        &facts,
+    );
+    assert!(beside.iter().any(|i| matches!(&i.kind, ItemKind::Call { call }
+        if call.output.as_deref() == Some("| Original | Alternate |\n| --- | --- |\n| original result | translated result |")
+        && call.result_source.as_ref()==Some(&result_source))));
     let items = layout(original, &options, &facts);
     assert!(items.iter().any(|i| matches!(&i.kind, ItemKind::Thinking { content: ThinkingContent::Text { text }, .. } if text == "translated thinking")));
     assert!(items.iter().any(|i| matches!(&i.kind, ItemKind::Call { call } if call.output.as_deref()==Some("translated result") && call.result_source.as_ref()==Some(&result_source))));
@@ -3695,6 +3759,9 @@ fn a_duration_changes_unit_at_each_boundary_and_is_floored() {
 /// character two; the ellipsis fits inside the width when asked for.
 #[test]
 fn a_cut_counts_display_cells_and_keeps_colours() {
+    assert_eq!(cut("a\u{301}\x1b[0m", 1, true), "a\u{301}\x1b[0m");
+    assert_eq!(cut("ab\x1b[1mc", 2, true), "a…");
+    assert_eq!(cut("\x1b[1m界", 0, true), "\x1b[1m\x1b[0m");
     assert_eq!(cut("0123456789", 10, true), "0123456789");
     // Wrapped and empty lines take their rows; colours take none.
     assert_eq!(
@@ -3902,6 +3969,51 @@ fn a_saved_result_link_quotes_the_opaque_key_for_the_query_reader() {
         uri,
         "/search?q=result%3A%22kept%23source.matches%22%20%7C%20offset%202%20%7C%20limit%201"
     );
+}
+
+#[test]
+fn a_transcript_piece_fills_the_space_left_by_escaped_items_in_both_directions() {
+    for direction in [ReadDirection::After, ReadDirection::Before] {
+        let limits = PageBudget {
+            bytes: NonZeroUsize::new(4096).unwrap(),
+            ..PageBudget::default().with_tokens(ReadBudget::Unlimited)
+        };
+        let mut builder =
+            pager::PageBuilder::new(frame(), limits, direction, None, framing()).unwrap();
+        let earlier = text(&"\u{9b}\u{202e}".repeat(50));
+        for row in 0..3 {
+            builder
+                .push_entry(
+                    SelectionLocator { row, ..selection() },
+                    Some(1),
+                    vec![earlier.clone()],
+                )
+                .unwrap();
+        }
+        builder
+            .push_entry(
+                SelectionLocator {
+                    row: 3,
+                    ..selection()
+                },
+                Some(1),
+                vec![text(&"x".repeat(9000))],
+            )
+            .unwrap();
+        let (page, interval) = finish(builder);
+        assert!(interval.more.is_some());
+        assert_eq!(page.document.footer.shown, 4);
+        let mut items = page.document.items.iter();
+        let edge = if direction == ReadDirection::Before {
+            items.next()
+        } else {
+            items.next_back()
+        }
+        .unwrap();
+        assert!(matches!(edge.kind, ItemKind::TextPiece { .. }));
+        assert!(items.eq([&earlier, &earlier, &earlier]));
+        assert_eq!(crate::json_bytes(&page).unwrap().len(), limits.bytes.get());
+    }
 }
 
 #[test]

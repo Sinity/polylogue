@@ -134,7 +134,7 @@ pub(crate) fn ask(
 }
 
 pub(super) fn candidate(value: String, help: String) -> Option<CompletionCandidate> {
-    if value.chars().any(char::is_control) || polylogue_render::terminal::escape(&value) != value {
+    if value.chars().any(polylogue_render::terminal::is_control) {
         return None;
     }
     let help = (!help.is_empty()).then(|| polylogue_render::terminal::escape(&help));
