@@ -899,3 +899,25 @@ fn details_show_the_process_counters() {
     status.counters = None;
     assert!(!render(&status, &[], &wide).contains("COUNTERS"));
 }
+
+#[test]
+fn historical_drive_gaps_are_visible_even_without_a_local_walk() {
+    use crate::protocol::status::{DriveRevisions, SourceCoverage, SourceWalks};
+    let mut status = answer();
+    status.sources = Some(SourceCoverage {
+        watching: true,
+        walks: SourceWalks::NotObserved,
+        drive_authorization_needed: false,
+        drive_revisions: DriveRevisions::Observed { undownloadable: 2 },
+    });
+    let text = plain(&status, &[]);
+    assert_eq!(
+        text.matches("Drive declined to serve 2 historical AI Studio prompt revisions")
+            .count(),
+        1
+    );
+    assert!(!text.contains("PROBLEMS"));
+    status.sources.as_mut().unwrap().drive_revisions =
+        DriveRevisions::Observed { undownloadable: 0 };
+    assert!(!plain(&status, &[]).contains("Drive declined"));
+}

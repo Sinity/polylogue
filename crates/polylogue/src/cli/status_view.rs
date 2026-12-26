@@ -1026,6 +1026,13 @@ fn sources(status: &Answer, view: &View<'_>) -> Vec<String> {
             );
         }
     }
+    if let Some(note) = status
+        .sources
+        .as_ref()
+        .and_then(|source| source.drive_revisions.note())
+    {
+        lines.push(note);
+    }
     let Some(SourceCoverage {
         walks: SourceWalks::Observed { machines },
         ..
