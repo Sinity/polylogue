@@ -393,7 +393,8 @@ fn older_vector_snapshot_does_not_replace_newer_cached_values() {
     let ranked = |reader: &polylogue_store::Reader<'_>| {
         let (set, through) = warm.vectors_of(reader, &space).unwrap();
         let near = set.similarity_through(&[1., 0.], through).unwrap();
-        ([1, 2, 3].map(|hash| near.of(&[hash])), set)
+        let store = reader.vectors().unwrap();
+        ([1, 2, 3].map(|hash| near.of(&store, &[hash]).unwrap()), set)
     };
     let (scores, current) = ranked(&reader);
     assert_eq!(scores, [Some(1.), Some(0.), None]);
@@ -546,11 +547,19 @@ fn vector_write_appends_without_reload() {
         assert_eq!(current.vectors(), whole.vectors());
         let appended = current.similarity(&[0.6, 0.8]).unwrap();
         let loaded = whole.similarity(&[0.6, 0.8]).unwrap();
+        let store = reader.vectors().unwrap();
         for hash in 1..=texts {
-            assert!(appended.of(&[hash]).is_some(), "text {hash}");
-            assert_eq!(appended.of(&[hash]), loaded.of(&[hash]), "text {hash}");
+            assert!(
+                appended.of(&store, &[hash]).unwrap().is_some(),
+                "text {hash}"
+            );
+            assert_eq!(
+                appended.of(&store, &[hash]).unwrap(),
+                loaded.of(&store, &[hash]).unwrap(),
+                "text {hash}"
+            );
         }
-        assert_eq!(appended.of(&[texts + 1]), None);
+        assert_eq!(appended.of(&store, &[texts + 1]).unwrap(), None);
     };
     let first = read();
     assert_eq!(first.vectors(), 1);
@@ -581,7 +590,14 @@ fn vector_write_appends_without_reload() {
     let current = read();
     assert_eq!(current.vectors(), 10);
     let similarity = current.similarity(&[0., 1.]).unwrap();
-    assert_eq!(similarity.of(&[1]), similarity.of(&[2]));
+    {
+        let reader = daemon.daemon.reads.reader().unwrap();
+        let store = reader.vectors().unwrap();
+        assert_eq!(
+            similarity.of(&store, &[1]).unwrap(),
+            similarity.of(&store, &[2]).unwrap()
+        );
+    }
     agree(current, 9);
     assert_eq!(
         warm.summary().vector_loads,

@@ -176,7 +176,7 @@ holds three directories, the run state, the tool-database comparison cache and t
 | Path | Holds | Can be rebuilt from |
 |---|---|---|
 | `archive/` | everything that cannot be recomputed: `archive.json` (the archive's identity, mode and the format of each file), `inputs.db`, `authored.db`, `queries.db`, `vectors.db`, and `segments/` | nothing: it is the source |
-| `index/` | `index.db` and the generation it selects, containing the catalog, content and search files; `vectors/`, the compact search form of the stored vectors | the archive |
+| `index/` | `index.db` and the generation it selects, containing the catalog, content and search files; `vectors/`, the mapped search form of the stored vectors | the archive |
 | `scratch/` | work files: prepared encodings before they are stored (`staging/`), an export's scan while it is parsed | nothing needed; emptied at open |
 | `run-state.json` | each machine's last completed walk of its watched folders, as the daemon's runs saw it | the next walk; it is not a function of the archive, so it is not in the index. A missing or damaged file reads as empty, and a backup of `archive/` does not hold it |
 | `tool-database-comparison.db` | for each tool-database input, what its newest stored dump states (the header, and each row's key and hash), stamped with the stored revision it was built from ([capture](capture.md#tool-databases)) | the archive, one replay of each database's stored dump at that database's next read. Deleting it is always safe, while the daemon runs too; it is run state, not archive content, and a backup or copy of `archive/` does not hold it |

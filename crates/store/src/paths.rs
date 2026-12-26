@@ -143,7 +143,7 @@ impl HomePaths {
         self.home.join("tool-database-comparison.db")
     }
 
-    /// The compact search form of one embedding space's vectors, derived
+    /// The mapped search form of one embedding space's vectors, derived
     /// from `vectors.db` and kept beside the index generations.
     pub(crate) fn search_vectors(&self, file_name: &str) -> PathBuf {
         self.index_dir().join("vectors").join(file_name)

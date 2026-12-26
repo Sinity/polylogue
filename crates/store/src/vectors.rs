@@ -6,12 +6,9 @@
 //!
 //! A stored vector keeps the key of the model that made it. Search ranks one
 //! [`Space`] at a time: the keys of the models a provider documents as one
-//! space, at one dimension. It holds every vector of the space in a
-//! compact form ([`LoadedVectors`], [`search`]) and scores only the texts a
-//! query selects, each by its best chunk, then re-scores the best
-//! [`RESCORED`] of them from their stored f32 values ([`Similarity`]). The
-//! compact form is also kept in a file beside the index ([`SearchFile`]), so
-//! a start does not read every stored value.
+//! space, at one dimension. The mapped search file ([`SearchFile`]) holds
+//! compact bounds. The reader uses the original values for the full
+//! dot product of its best chunk ([`Similarity`]).
 //!
 //! The daemon keeps loaded vectors by space revision (the sum of
 //! `key_revision` over the space's keys, each raised by this writer in each
@@ -38,13 +35,15 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex};
 
+mod bounds;
 mod prose;
+mod records;
 mod search;
 mod search_file;
 
 pub use prose::{ProseCursor, ProseText};
 pub(crate) use search::TextIds;
-pub use search::{BestTexts, LoadedVectors, RESCORED, SEARCH_DIMS, SPARSE, Similarity};
+pub use search::{BestTexts, LoadedVectors, SPARSE, Similarity};
 pub use search_file::SearchFile;
 
 /// Characters per chunk: a text longer than this is embedded in chunks of
@@ -176,16 +175,6 @@ row! {
              WHERE q.text_hash = ?2
              ORDER BY beginning.key, q.embedding_key LIMIT 1";
         const AT_ADDRESS = "SELECT vector FROM vectors.vector WHERE text_hash = ?1 AND embedding_key = ?2 AND chunk = ?3 AND chunk_chars = ?4";
-    }
-}
-
-row! {
-    struct TextVector {
-        text_hash: Vec<u8>,
-        vector: Vec<u8>,
-    }
-    statements {
-        const OF_TEXTS = "SELECT text_hash, vector FROM vectors.vector WHERE id <= ?1 AND embedding_key IN (SELECT value FROM json_each(?2)) AND text_hash IN (?3)";
     }
 }
 
@@ -373,7 +362,6 @@ pub(crate) fn declared_rows(
 ) {
     prose::declared_rows(index);
     embeddings.row::<VectorBytes>();
-    embeddings.row::<TextVector>();
     embeddings.row::<TextChunk>();
     embeddings.row::<RefusedText>();
     embeddings.row::<PurchasedVector>();
@@ -388,6 +376,7 @@ pub(crate) fn declared_rows(
 /// fill); each reader owns its optional connection.
 pub struct Vectors {
     conn: Connection,
+    scratch: std::path::PathBuf,
     owner: Arc<OpenState>,
     writable: bool,
 }
@@ -431,6 +420,7 @@ impl Vectors {
         conn.pragma_update(Some("vectors"), "mmap_size", 0)?;
         let vectors = Self {
             conn,
+            scratch: paths.scratch_dir(),
             owner,
             writable,
         };
@@ -580,49 +570,6 @@ impl Vectors {
             .models
             .into_values()
             .collect())
-    }
-
-    /// The stored f32 vectors of `hashes` under `keys`, every chunk of each
-    /// stored up to the row `through`: what a ranking pinned there reads.
-    fn stored(
-        &self,
-        keys: &[String],
-        hashes: &[&[u8]],
-        through: i64,
-    ) -> Result<HashMap<Vec<u8>, Vec<Vec<f32>>>> {
-        let mut out: HashMap<Vec<u8>, Vec<Vec<f32>>> = HashMap::new();
-        if hashes.is_empty() {
-            return Ok(out);
-        }
-        let _read = self.read_transaction()?;
-        let placeholders = (0..hashes.len())
-            .map(|index| format!("?{}", index + 3))
-            .collect::<Vec<_>>()
-            .join(",");
-        let mut arguments = vec![
-            rusqlite::types::Value::Integer(through),
-            rusqlite::types::Value::Text(serde_json::to_string(keys)?),
-        ];
-        arguments.extend(
-            hashes
-                .iter()
-                .map(|hash| rusqlite::types::Value::Blob(hash.to_vec())),
-        );
-        let select = TextVector::OF_TEXTS;
-        let statement = Statement::<TextVector>::built(select.sql().replacen(
-            "IN (?3)",
-            &format!("IN ({placeholders})"),
-            1,
-        ));
-        let _flow = self
-            .conn
-            .each(&statement, rusqlite::params_from_iter(arguments), |row| {
-                out.entry(row.text_hash)
-                    .or_default()
-                    .push(floats(&row.vector));
-                Ok(ControlFlow::Continue(()))
-            })?;
-        Ok(out)
     }
 
     pub(crate) fn writable(&self) -> bool {
@@ -920,21 +867,26 @@ impl Vectors {
             .scalar("SELECT coalesce(max(id), 0) FROM vectors.vector", [])
     }
 
-    /// Every vector of `space` in this handle's snapshot, in the compact
-    /// form ([`search`]) and in this process's memory: similarities within
-    /// about 1% of the stored ones, which the f32 re-score of a query's best
-    /// texts then corrects.
+    /// A snapshot outside the shared search file. Its values are evictable
+    /// just like those in the shared file, even for an old revision.
     pub fn load(&self, space: impl Into<Space>) -> Result<LoadedVectors> {
         let _read = self.read_transaction()?;
         let space = space.into();
-        let revision = self.revision(&space)?;
-        let mut records = Vec::new();
-        let (dims, count) = self.write_records(&space, 0, 0, &mut records)?;
-        let records = search::Records::Memory(records);
-        LoadedVectors::new(&space, revision, dims, records, count, None)
+        self.temporary(&space, self.revision(&space)?)
     }
 
-    /// Writes the compact records of `space`'s rows after `through` to `out`
+    fn temporary(&self, space: &Space, revision: i64) -> Result<LoadedVectors> {
+        let mut file = tempfile::tempfile_in(&self.scratch)?;
+        let (dims, count) = self.write_records(space, 0, 0, &mut file)?;
+        let records = if count == 0 {
+            search::Records::Memory(Vec::new())
+        } else {
+            search::Records::Temporary(search_file::map(&file)?)
+        };
+        LoadedVectors::new(space, revision, dims, records, count, None)
+    }
+
+    /// Writes the records of `space`'s rows after `through` to `out`
     /// as they are read. Returns the values each stored vector has (`dims`,
     /// unless that is 0 for not known) and the number of records.
     fn write_records(
@@ -942,8 +894,10 @@ impl Vectors {
         space: &Space,
         through: i64,
         mut dims: usize,
-        out: &mut dyn std::io::Write,
+        out: impl std::io::Write,
     ) -> Result<(usize, usize)> {
+        use std::io::Write;
+        let mut out = std::io::BufWriter::new(out);
         let key = &space.name;
         crate::fault::check("vectors.read", key)?;
         let mut count = 0;
@@ -967,12 +921,12 @@ impl Vectors {
                         dims * 4
                     )));
                 }
-                let record = search::record_of(row.id, &row.text_hash, &floats(&row.vector))?;
-                out.write_all(&record)?;
+                records::write(&mut out, row.id, &row.text_hash, &row.vector)?;
                 count += 1;
                 Ok(ControlFlow::Continue(()))
             },
         )?;
+        out.flush()?;
         Ok((dims, count))
     }
 
