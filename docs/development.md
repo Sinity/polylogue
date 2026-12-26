@@ -70,10 +70,16 @@ then compares remaining failures with the merge base. A test that also
 fails there does not count against the change. Local `check --base REF`
 and `check --changed` still run ordinary affected cases.
 
-The queue checks the proposed merge tree the same way. For one pull request
-it uses a protected squash merge and compares the resulting tree. For
-several it fast-forwards master once to the signed, tested commit, then
-closes the included pull requests with a link to that commit.
+The queue stages ready changes on master and checks that proposal once.
+A failed group splits in half, older changes first. Only a change that
+fails alone is sent back. After the first passing group lands, the queue
+stages the remaining changes on the new master. A host error stops the
+cycle without blaming a pull request.
+
+When a single head already has the proposed tree, the queue checks that
+head and compares the protected squash result with the proposal. Otherwise
+it advances master atomically to the checked commit and closes the included
+requests with a link to it. Source heads inherit no batch status.
 
 The scheduled workflows on master (the full `check`, `fuzz`, `properties`
 and `package` on push) are the thorough checks. A failing one becomes a
