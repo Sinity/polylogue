@@ -279,7 +279,13 @@ impl<'a> Compiler<'a> {
                         // sorted, as the activity of the whole logical session.
                         let sql = if by_time { self.row_time(&scope) } else { sql };
                         unit_order = by_time.then_some(key.descending);
-                        let value = OrderTerm::value(format!("({sql})"), key.descending);
+                        let mut value = OrderTerm::value(format!("({sql})"), key.descending);
+                        if scope.unit == Unit::Sessions
+                            && matches!(&key.expression, Expression::Field { name }
+                                if matches!(name.as_str(), "triage_score" | "outlier"))
+                        {
+                            value.role = OrderRole::Comparison;
+                        }
                         order.extend(OrderTerm::missing_last(value));
                     }
                     if let Some(descending) = unit_order
@@ -571,7 +577,18 @@ impl<'a> Compiler<'a> {
             })
         };
         let (count, members) = (count.map(whole), whole(members));
-        let (hidden, mut keys) = self.selection_order(&order);
+        let (mut hidden, mut keys) = self.selection_order(&order);
+        // A repository comparison must sort all the matching keys. Count
+        // them in the same pass, before a cursor or page limit is applied.
+        if keyed
+            && ranking.is_none()
+            && order
+                .get(1)
+                .is_some_and(|term| term.role == OrderRole::Comparison)
+        {
+            keys[0].partition = false;
+            hidden.push("count(*) OVER () AS _population".into());
+        }
         // A unit whose rows are computed (an aggregate, a relation over
         // other rows) is computed whole, so its page is not read as two
         // parts, which would compute it twice.

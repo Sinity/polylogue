@@ -401,11 +401,11 @@ impl Population {
     }
 
     /// Directory, session, time and first directory from calls and starts.
-    fn sources(self, project: bool) -> [String; 2] {
+    fn sources(self, project: bool, ranged: bool) -> [String; 2] {
         let first = "json_extract(s.cwd_json, '$[0]')";
         let start = if project { first } else { "NULL" };
         let scope = |column| {
-            if project {
+            if !ranged {
                 "true".to_owned()
             } else {
                 path_range(column, ["?1", "?2", "?3"].map(str::to_owned))
@@ -418,19 +418,39 @@ impl Population {
         // The work fold carries the last stated directory across turns.
         // Only the first span can therefore fall back to the start, even
         // when later calls name thousands of other places.
-        let fallback = if matches!(self, Self::Worked) {
-            format!(" AND {first} = d.cwd
-                   AND (NOT EXISTS (SELECT 1 FROM session_place p WHERE p.session_pk = s.pk AND p.calls > 0)
+        let directories = if matches!(self, Self::Worked) {
+            let fallback = "(NOT EXISTS (SELECT 1 FROM session_place p WHERE p.session_pk = s.pk AND p.calls > 0)
                      OR (SELECT w.basis FROM work_span w WHERE w.session_pk = s.pk
-                         ORDER BY w.from_order LIMIT 1) = 'start')")
+                         ORDER BY w.from_order LIMIT 1) = 'start')";
+            if !ranged {
+                // session_directory indexes the entries of cwd_json. With
+                // no path constraint, read the first entry in session order.
+                format!(
+                    "SELECT {first}, s.pk, s.started_at, {start} FROM session s
+                    WHERE {first} IS NOT NULL AND {fallback}"
+                )
+            } else {
+                format!(
+                    "SELECT d.cwd, d.session_pk, s.started_at, {start}
+                    FROM session_directory d CROSS JOIN session s ON s.pk=d.session_pk
+                    WHERE {} AND {first}=d.cwd AND {fallback}",
+                    scope("d.cwd")
+                )
+            }
         } else {
-            String::new()
+            format!(
+                "SELECT d.cwd, d.session_pk, s.started_at, {start}
+                FROM session_directory d CROSS JOIN session s ON s.pk=d.session_pk WHERE {}",
+                scope("d.cwd")
+            )
         };
         [
-            format!("SELECT p.directory, p.session_pk, {at}, {start}
-                FROM session_place p CROSS JOIN session s ON s.pk=p.session_pk WHERE {}{calls}",scope("p.directory")),
-            format!("SELECT d.cwd, d.session_pk, s.started_at, {start}
-                FROM session_directory d CROSS JOIN session s ON s.pk=d.session_pk WHERE {}{fallback}",scope("d.cwd")),
+            format!(
+                "SELECT p.directory, p.session_pk, {at}, {start}
+                FROM session_place p CROSS JOIN session s ON s.pk=p.session_pk WHERE {}{calls}",
+                scope("p.directory")
+            ),
+            directories,
         ]
     }
 }
@@ -455,14 +475,19 @@ fn sessions(
     value: Option<&str>,
 ) -> Result<SessionPlaces> {
     let project = of == Of::Project;
-    let roots = if project {
-        vec![Vec::new()]
+    // A named repository can seek to just its checkouts. Across all
+    // repositories, read in session order instead of jumping between the
+    // directory index and the same session rows for every checkout.
+    let range_name = value.filter(|_| !project);
+    let ranged = range_name.is_some();
+    let roots = if let Some(name) = range_name {
+        places.checkouts.ranges(of, name)
     } else {
-        places.checkouts.ranges(of, value)
+        vec![Vec::new()]
     };
     let mut keys = BTreeSet::new();
     let mut pairs = BTreeSet::new();
-    for sql in population.sources(project) {
+    for sql in population.sources(project, ranged) {
         let mut statement = conn.prepare_cached(&sql)?;
         for bounds in &roots {
             let mut rows = statement.query(rusqlite::params_from_iter(bounds))?;
@@ -498,7 +523,7 @@ fn sessions(
 }
 
 impl Checkouts {
-    fn ranges(&self, of: Of, value: Option<&str>) -> Vec<Vec<String>> {
+    fn ranges(&self, of: Of, value: &str) -> Vec<Vec<String>> {
         let mut roots = HashSet::new();
         for (path, stretches) in &self.stretches {
             for stretch in stretches {
@@ -513,10 +538,10 @@ impl Checkouts {
                     home: path,
                     recorded: false,
                 };
-                if value.is_none_or(|value| match of {
+                if match of {
                     Of::Key => repository.has_key(value),
                     _ => repository.named(value),
-                }) {
+                } {
                     roots.insert(path.as_str());
                     break;
                 }

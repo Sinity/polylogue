@@ -244,3 +244,33 @@ fn repository_outliers_belong_to_one_read_snapshot() {
     session_in(&mut f, "last", "r", Some("root"), 103 * DAY, 6 * DOLLAR);
     assert_eq!(winners(&pool.reader().unwrap()).0, ["test:last"]);
 }
+
+#[test]
+fn ranking_counts_the_whole_selection_but_a_cut_counts_only_its_rows() {
+    let mut f = WriterArchive::new();
+    for (day, name, dollars) in [(1, "a", 1), (2, "b", 3), (3, "c", 6)] {
+        session_in(&mut f, name, "r", Some("root"), day * DAY, dollars * DOLLAR);
+    }
+    let pool = f.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let mut opts = all_columns_options();
+    opts.fields = vec!["id".into()];
+    opts.page_size = Some(1);
+    let text = "sessions where triage_score > 0 | sort by triage_score desc";
+    let program = crate::query::compile(text, &opts).unwrap();
+    let first = reader.query_page(&program, None).unwrap();
+    assert!(first.more);
+    assert_eq!(first.rows[0]["id"], "test:b");
+    assert_eq!(reader.counted_query(&program).unwrap(), Some(2));
+    let position: Vec<_> = program
+        .order
+        .iter()
+        .map(|key| first.rows[0][&key.column].clone())
+        .collect();
+    let second = reader.query_page(&program, Some(&position)).unwrap();
+    assert!(!second.more);
+    assert_eq!(second.rows[0]["id"], "test:c");
+    let cut = crate::query::compile(&format!("{text} | first 1"), &opts).unwrap();
+    assert!(!reader.query_page(&cut, None).unwrap().more);
+    assert_eq!(reader.query_count(&cut).unwrap().unwrap().0, 1);
+}
