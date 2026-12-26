@@ -16,7 +16,7 @@ The benchmark driver in `xtask` uses testkit without its archive feature to keep
 
 Type-check a package and its tests with `cargo xtask compile -p PACKAGE --tests` (`compile` on a job runner). Run the tests you write or change with `cargo xtask test -p PACKAGE --lib -E 'test(NAME)'` (`focused`). Use `focused -- --workspace` for the whole suite. Use `--test NAME` for an integration target or `-p polylogue --lib` for the application's unit tests. The default targets are those marked for testing, including opted-in examples. Each package declares the features its tests need in its dev dependencies. Declare shared dependency features in `[workspace.dependencies]` and run `cargo xtask gen` after changing dependencies or features.
 
-For repeated edits in a dedicated worktree, the existing `exec` operation can reuse that worktree's incremental target without waiting for a verification slot:
+On this host, start cold tests with `focused` and cold type checks with `compile`. They share warm verification checkouts. For a custom compiler invocation use `exec --snapshot`. Use live `exec` only for an already warm local target or a required ignored override. For example, in a dedicated worktree with a warm incremental target run
 
 ```sh
 agentctl job start --project "$PWD" exec -- CARGO_INCREMENTAL=1 cargo xtask test -p xtask --bin xtask -E 'test(accounting_adds)'
@@ -60,11 +60,16 @@ draft. Push fixes to the same ready PR to requeue it.
 
 During pre-release the
 host runs `cargo xtask check` in a clean checkout in the locked Nix shell.
-It supplies `DEVKIT_TEST_BASE` for the merge check. Polylogue keeps the
-checks above, builds the affected test targets and runs the affected safety
+It supplies `DEVKIT_TEST_BASE` for the merge check. Polylogue checks formatting,
+generated files, workspace-hack and schema history on every batch. It skips
+quick Nix and extension checks only for nonempty diffs confined to Rust
+files under `crates/` and `xtask/` (excluding store schema snapshots) and
+Markdown under `docs/`. It builds the affected test targets and runs the affected safety
 cases selected by `MERGE_TESTS` in `xtask/src/main.rs`. These cover archive
 integrity, faults, schema changes, activation and recovery. Keep new safety
-suites in that selection. Ordinary Rust cases wait for scheduled master CI.
+suites in that selection. Scheduled master CI runs
+all-target Clippy (including the ignored-error check) and ordinary Rust
+cases. Local `lint` and full `check` still run Clippy.
 The report distinguishes filtered cases from passes. A signed `local-check`
 attests to this merge check on the submitted tree, not a full test run.
 

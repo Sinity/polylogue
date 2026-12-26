@@ -36,7 +36,7 @@ enum Cli {
     Lint,
     /// Run the full gate including schema history and extension checks.
     /// With `--changed` or `--base`, select affected Rust tests.
-    /// Host merge checks defer ordinary Rust cases to scheduled CI.
+    /// Host merge checks defer Clippy and ordinary Rust cases to scheduled CI.
     Check {
         #[command(flatten)]
         base: Base,
@@ -188,6 +188,19 @@ fn base_arguments(reference: Option<&str>) -> Vec<String> {
     reference.map_or_else(Vec::new, |base| vec!["--base".into(), base.into()])
 }
 
+// Quick Nix checks package the extension with the current revision. A
+// revision change alone does not affect its checks. Keep unknown inputs,
+// flake/toolchain changes and release format snapshots on the full path.
+fn needs_nix_and_extension(files: &[String]) -> bool {
+    files.is_empty()
+        || files.iter().any(|file| {
+            !((file.ends_with(".rs")
+                && (file.starts_with("crates/") || file.starts_with("xtask/"))
+                && !file.starts_with("crates/store/src/schema/snapshots/"))
+                || (file.starts_with("docs/") && file.ends_with(".md")))
+        })
+}
+
 fn affected_changes(run: &mut Run, base: &Base) -> devkit::Result<Option<Changes>> {
     base.reference()
         .map(|reference| {
@@ -323,33 +336,50 @@ fn main() -> ExitCode {
             fmt_check(run)?;
             run.step("generated files", |_| Ok(generate(true)?))?;
             workspace_hack(run)?;
-            nix::check(run)?;
+            let merge_base = std::env::var("DEVKIT_TEST_BASE")
+                .ok()
+                .filter(|base| !base.is_empty());
+            let check_packages = match &merge_base {
+                Some(reference) => {
+                    let diff = Changes::capture(&run.root, reference, &run.tree)?;
+                    needs_nix_and_extension(diff.files())
+                }
+                None => true,
+            };
             run.step("schema history", |run| {
                 Ok(schema_history::check_head(&run.root)?)
             })?;
-            for args in [&["ci"][..], &["run", "check"]] {
-                run.command(
-                    "extension",
-                    std::process::Command::new("npm")
-                        .args(["--prefix", "extension", "--cache", "extension/.npm-cache"])
-                        .args(args),
-                )?;
+            if check_packages {
+                nix::check(run)?;
+                for args in [&["ci"][..], &["run", "check"]] {
+                    run.command(
+                        "extension",
+                        std::process::Command::new("npm")
+                            .args(["--prefix", "extension", "--cache", "extension/.npm-cache"])
+                            .args(args),
+                    )?;
+                }
+            } else {
+                eprintln!(
+                    "Merge changes confined to Rust and documentation. Skipping Nix and extension checks."
+                );
             }
             // A diff confined to Nix sources has no Rust to build or test.
             let files = changes.as_ref().map(Changes::files);
             if !files.is_some_and(|files| {
                 !files.is_empty() && files.iter().all(|file| nix::is_nix_source(file))
             }) {
-                clippy(run)?;
                 // The commit compared above, also if the branch has moved.
                 let mut args = base_arguments(changes.as_ref().map(Changes::base));
                 // Only the host supplies this base. Devkit intersects it with
                 // our filter and clears it for children and isolated retries.
-                if std::env::var("DEVKIT_TEST_BASE").is_ok_and(|base| !base.is_empty()) {
+                if merge_base.is_some() {
                     eprintln!(
-                        "Pre-release merge check: building affected tests, running {MERGE_TESTS}. Ordinary Rust tests deferred to scheduled master CI."
+                        "Pre-release merge check: building affected tests, running {MERGE_TESTS}. Clippy and ordinary Rust tests deferred to scheduled master CI."
                     );
                     args.extend(["-E".into(), MERGE_TESTS.into()]);
+                } else {
+                    clippy(run)?;
                 }
                 let mut options = nextest(test_arguments(&args));
                 options.allow_no_tests = changes.is_some();
