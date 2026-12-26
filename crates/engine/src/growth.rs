@@ -219,10 +219,7 @@ impl Comparing {
         status: Arc<SharedLoopStatus>,
         stop: &Cancellation,
     ) -> std::io::Result<Self> {
-        #[cfg(any(test, feature = "fixture"))]
         let after = config.capture_stall_after;
-        #[cfg(not(any(test, feature = "fixture")))]
-        let after = STALLED_AFTER;
         growth.serve(reads);
         let stop = stop.child();
         let (wake, ended) = std::sync::mpsc::sync_channel(1);

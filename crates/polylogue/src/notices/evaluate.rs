@@ -43,7 +43,9 @@ pub(super) fn defaults() -> Vec<ActiveRule> {
         version: RuleVersion {
             product: "polylogue".into(),
             id: format!("builtin:{name}"),
-            revision: 1,
+            // The first query rules used presentation hashes. Adopt native
+            // references as a fresh baseline without replaying old matches.
+            revision: if query == "status" { 1 } else { 2 },
         },
         rule: shared_signals::Rule {
             name: name.into(),
@@ -205,9 +207,8 @@ fn observe(
     let mut value = None;
     reader.visit_occurrences(&selection, true, |_, row| -> Result<_, HeldNoticeBody> {
         use std::ops::ControlFlow::Continue;
-        let target = row
-            .hit
-            .or_else(|| polylogue_store::selection::row_reference(program, &row.values));
+        // The selection binds identities before display removes hidden keys.
+        let target = row.target.map(|target| target.reference()).or(row.hit);
         let reference = match target {
             Some(Reference::Session(session)) => {
                 Reference::Session(reader.logical_root(&session)?).to_string()

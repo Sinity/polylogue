@@ -255,7 +255,6 @@ pub struct Config {
     /// while it was read waits to be read again (two seconds).
     pub live_every: Duration,
     /// Monotonic deadline for watched bytes. Fixtures shorten it to exercise the real watcher.
-    #[cfg(any(test, feature = "fixture"))]
     pub capture_stall_after: Duration,
     /// Whether the daemon captures: provider locations, spools, tool
     /// databases and collectors (`daemon --no-sources` turns it off).
@@ -370,7 +369,6 @@ impl Config {
             host,
             chunk: 16 << 20,
             live_every: Duration::from_secs(2),
-            #[cfg(any(test, feature = "fixture"))]
             capture_stall_after: STALLED_AFTER,
             captures: true,
         })
