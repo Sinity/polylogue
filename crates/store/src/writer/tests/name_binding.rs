@@ -161,3 +161,55 @@ fn a_contested_copy_names_itself_until_one_claim_remains() {
     replace(&w, claim("names-k", "k", Some("c")));
     assert_eq!(shown(&w), expected("c", NAME, SCOPED));
 }
+
+#[test]
+fn replacing_aliases_keeps_only_the_last_target_and_range_of_each_name() {
+    let w = test_archive();
+    let alias = |name: &str, target: Option<&str>, offset| polylogue_model::Alias {
+        name: MessageId::parse(name).unwrap(),
+        target: target.map(|id| MessageId::parse(id).unwrap()),
+        offset,
+        end: offset + 2,
+    };
+    let reading = |aliases| {
+        let mut b = claim("a", "s", None);
+        b.parse[0].output.aliases = aliases;
+        b
+    };
+    let keep = || alias("claude-code:keep", None, 1);
+    let old = || alias("claude-code:change", Some("claude-code:old"), 3);
+    store(
+        &w,
+        reading(vec![keep(), old(), alias("claude-code:gone", None, 5)]),
+    );
+    replace(
+        &w,
+        reading(vec![
+            keep(),
+            old(),
+            alias("claude-code:change", None, 7),
+            alias("claude-code:new", Some("claude-code:next"), 9),
+        ]),
+    );
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let aliases = || {
+        pool.reader()
+            .unwrap()
+            .query(
+                "SELECT name,target,source_start AS start,source_length AS len
+                 FROM message_alias ORDER BY name",
+                &[],
+            )
+            .unwrap()
+    };
+    assert_eq!(
+        aliases(),
+        [
+            json!({"name":"claude-code:change","target":null,"start":7,"len":2}),
+            json!({"name":"claude-code:keep","target":null,"start":1,"len":2}),
+            json!({"name":"claude-code:new","target":"claude-code:next","start":9,"len":2}),
+        ]
+    );
+    replace(&w, reading(vec![]));
+    assert!(aliases().is_empty());
+}
