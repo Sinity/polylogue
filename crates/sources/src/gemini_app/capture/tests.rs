@@ -243,3 +243,11 @@ fn a_foreign_turn_moves_neither_the_start_nor_the_shown_path() {
         "gemini-app:rc_2"
     );
 }
+
+#[test]
+fn whole_second_turn_does_not_invent_nanoseconds() {
+    assert_eq!(
+        super::time(Some(&json!([1700000000]))),
+        crate::time::epoch_seconds(&json!(1700000000))
+    );
+}

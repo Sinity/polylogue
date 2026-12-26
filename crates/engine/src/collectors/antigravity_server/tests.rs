@@ -689,3 +689,25 @@ fn a_server_is_matched_to_its_own_data_folder_and_an_empty_listing_answers() {
         Some("antigravity-ide")
     );
 }
+
+#[test]
+fn refused_listing_keeps_the_server_reason() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("one.pb");
+    fs::write(&path, b"synthetic opaque bytes").unwrap();
+    let spool = temp.path().join("spool");
+    let mut refusal = search(1);
+    refusal.2 = 403;
+    let (client, task) = server(vec![refusal]);
+    collect(std::slice::from_ref(&path), &spool, &[client]);
+    task.join().unwrap();
+    let bytes =
+        fs::read(destination(&path, &spool).with_extension("conversion-state.json")).unwrap();
+    let state: Json = serde_json::from_slice(&bytes).unwrap();
+    assert!(
+        state["error"]
+            .as_str()
+            .is_some_and(|text| text.contains("403")),
+        "{state}"
+    );
+}

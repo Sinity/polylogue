@@ -12,7 +12,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("grok-cli", 2);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("grok-cli", 3);
 
 use crate::document::{Head, first_key, session_id, text_of};
 use crate::fields::ExpectedType as T;
@@ -36,6 +36,7 @@ pub(crate) const LOCATIONS: &[&str] = &[".grok/sessions/*/*/chat_history.jsonl"]
 pub(crate) struct HistoryFilePlace {
     pub(crate) session: String,
     pub(crate) cwd: Option<String>,
+    invalid_cwd: bool,
 }
 
 impl HistoryFilePlace {
@@ -45,17 +46,18 @@ impl HistoryFilePlace {
         }
         let dir = path.parent()?;
         let session = dir.file_name()?.to_str()?.to_owned();
-        let cwd = dir
-            .parent()
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            // `%2Fworkspace%2Fproject` is `/workspace/project`.
-            .map(|name| {
-                percent_encoding::percent_decode_str(name)
-                    .decode_utf8_lossy()
-                    .into_owned()
-            });
-        Some(Self { session, cwd })
+        let cwd = dir.parent().and_then(|p| p.file_name());
+        let decoded = cwd.and_then(|name| {
+            percent_encoding::percent_decode(name.as_encoded_bytes())
+                .decode_utf8()
+                .ok()
+                .map(|text| text.into_owned())
+        });
+        Some(Self {
+            session,
+            invalid_cwd: cwd.is_some() && decoded.is_none(),
+            cwd: decoded,
+        })
     }
 }
 
@@ -192,6 +194,12 @@ impl Parser for GrokCli {
         };
         if !parser_state.announced {
             let mut session = Session::new(sid.clone(), SessionKind::Main);
+            if self.place.invalid_cwd {
+                records.field_fault(
+                    &kind,
+                    "history directory is not UTF-8 after percent decoding",
+                );
+            }
             if let Some(cwd) = &self.place.cwd {
                 session.offer_cwd(cwd);
             }

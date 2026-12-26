@@ -82,7 +82,8 @@ export class ProviderScheduler {
       state.loaded = true;
     }
     if (background && state.until > this.now()) throw new ProviderDeferred(state.until, "the provider asked to wait; continuing later");
-    while (state.until > this.now()) await this.sleep(state.until - this.now());
+    // Browser timers accept a signed 32-bit delay. Recheck the deadline after each chunk.
+    while (state.until > this.now()) await this.sleep(Math.min(2147483647, state.until - this.now()));
     if (before) await before();
     state.background = background;
     state.owner = owner;

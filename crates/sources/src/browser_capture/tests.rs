@@ -835,3 +835,14 @@ fn a_receipt_that_fills_no_attachment_is_counted() {
         ]
     );
 }
+
+#[test]
+fn missing_grok_metadata_preserves_responses_with_a_fault() {
+    let bytes = capture(
+        json!({"responses":[{"responseId":"r1","sender":"human","message":"question"}]}),
+        json!({"provider":"grok","provider_session_id":"g1","turns":[]}),
+    );
+    let step = run_document(&Capture, &bytes).unwrap();
+    assert_eq!(step.output.messages.len(), 1);
+    assert_eq!(step.counts.field_faults.values().sum::<u64>(), 1);
+}

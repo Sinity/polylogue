@@ -203,10 +203,21 @@ impl Api<'_> {
     }
 
     fn bytes(&self, path: &str, query: &[(&str, &str)]) -> Result<Vec<u8>, DriveError> {
-        self.response(path, query)?
-            .bytes()
-            .map(Vec::from)
-            .map_err(|error| DriveError::Http(self.url(path), http_reason(error)))
+        // Each read has the client's timeout. A large response can keep
+        // making progress over many such intervals.
+        let mut response = self.response(path, query)?;
+        let mut bytes = Vec::new();
+        let mut buffer = [0; 16384];
+        loop {
+            check_stop(self.stop)?;
+            let n = response
+                .read(&mut buffer)
+                .map_err(|error| DriveError::Http(self.url(path), error.to_string()))?;
+            if n == 0 {
+                return Ok(bytes);
+            }
+            bytes.extend_from_slice(&buffer[..n]);
+        }
     }
 
     fn json(&self, path: &str, query: &[(&str, &str)]) -> Result<Json, DriveError> {

@@ -242,7 +242,10 @@ fn files(value: &Json, direction: AttachmentDirection, blocks: &mut Vec<Block>) 
 /// `[seconds, nanoseconds]` since the epoch.
 fn time(value: Option<&Json>) -> Option<SourceTime> {
     let seconds = value?.get(0)?.as_i64()?;
-    let nanos = value?.get(1).and_then(Json::as_i64).unwrap_or(0);
+    let Some(part) = value?.get(1) else {
+        return crate::time::epoch_seconds(value?.get(0)?);
+    };
+    let nanos = part.as_i64().filter(|n| (0..1_000_000_000).contains(n))?;
     crate::time::epoch_nanos(&Json::from(
         seconds.checked_mul(1_000_000_000)?.checked_add(nanos)?,
     ))

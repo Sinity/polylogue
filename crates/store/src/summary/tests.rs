@@ -1779,3 +1779,29 @@ fn a_moved_ordered_rule_marks_each_behind_session_once_and_skips_a_current_one()
     assert!(pending(&index).is_empty());
     assert_eq!(super::run(&mut index).unwrap(), 0);
 }
+
+#[test]
+fn clock_rollback_does_not_strand_pending_summaries() {
+    let index = rusqlite::Connection::open_in_memory().unwrap();
+    crate::schema::create_index(&index).unwrap();
+    crate::sql_functions::register(&index).unwrap();
+    index.execute("INSERT INTO session(id, origin, native_id, kind, commit_number) VALUES ('test:s','test','s','main',1)", []).unwrap();
+    super::mark_every_session(&index).unwrap();
+    index
+        .execute(
+            "UPDATE summary_pending SET waiting_since=?1",
+            [jiff::Timestamp::now().as_millisecond() + 3_600_000],
+        )
+        .unwrap();
+    let versions = &*super::VERSIONS;
+    let done = super::Pass::new(versions)
+        .run(
+            &index,
+            &mut |write| super::apply(&index, &write, versions),
+            &|| false,
+            false,
+            &mut || Ok(()),
+        )
+        .unwrap();
+    assert_eq!(done, 1);
+}

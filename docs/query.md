@@ -273,4 +273,7 @@ A list of references keeps its order and repetitions. A query uses its own order
 
 ## Read-only SQL
 
+The JSON row reader rejects non-finite real numbers and text that is
+not UTF-8. To inspect arbitrary bytes, select their hexadecimal encoding.
+
 `polylogue dev sql STATEMENT` runs one read-only statement against the index with the archive files attached (`inputs`, `authored`, `queries`), through versioned views (`v1_sessions`, `v1_messages`, `v1_tool_calls`, `v1_links` and `v1_annotations`, whose `about` is a JSON array of the references in order): `polylogue dev sql 'select count(*) from v1_sessions'`. It is an escape hatch outside the language: a need met repeatedly only through `dev sql` is a gap in the language. Over MCP it is the `dev sql` operation of every tool ([agents.md](agents.md#mcp-server)).

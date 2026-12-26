@@ -969,3 +969,27 @@ fn only_the_same_ordered_sparse_texts_can_lend_a_model() {
         [serde_json::json!({"content":"a", "donor":"f", "field_group":"model"})]
     );
 }
+
+#[test]
+fn incomplete_sparse_source_cannot_establish_a_commit() {
+    let w = test_archive();
+    let message = original();
+    for (input, ordinals) in [("a-first", &[0][..]), ("z-second", &[1, 2, 3][..])] {
+        let part = selected(&message, ordinals);
+        let mut batch = projected_batch(input, part.0, part.1);
+        batch.parse[0].output.messages[0].end = 100;
+        write(&w, batch);
+    }
+    let inputs = rusqlite::Connection::open(w.archive.paths().inputs_db()).unwrap();
+    assert_eq!(
+        inputs
+            .execute("UPDATE extent SET length=1 WHERE input='z-second'", [])
+            .unwrap(),
+        1
+    );
+    let pool = ReadPool::open(&w.archive).unwrap();
+    assert_eq!(
+        pool.reader().unwrap().message_commit(&message.id).unwrap(),
+        None
+    );
+}

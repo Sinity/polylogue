@@ -357,3 +357,13 @@ fn a_replaced_message_does_not_name_the_room() {
         Some((0, bytes.len() as u64))
     );
 }
+
+#[test]
+fn hazard_unspecified_media_type_stays_unknown() {
+    let step = parse(&room(
+        json!({"m": {"id":"m","type":"user","content":"read","attachments":[{"name":"f","content":"abc"}]}}),
+    ));
+    assert!(
+        matches!(step.output.messages[0].message.blocks.last(), Some(Block::File(a)) if a.media_type.is_none() && a.blob.is_some())
+    );
+}

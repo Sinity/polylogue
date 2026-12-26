@@ -394,12 +394,12 @@ fn session_help(session: &values::Session) -> String {
 /// values (`set KEY VALUE`): the keys and choices the settings table
 /// declares, and with `current`, each key's current value. Without
 /// `current` (no daemon answered) the declarations alone are offered.
-pub(crate) fn settings(
+pub(crate) fn settings<E>(
     key: Option<&str>,
     prefix: &str,
     authored_keys: &[String],
-    current: impl Fn(&str) -> Option<polylogue_model::settings::SettingValue>,
-) -> Vec<Completion> {
+    current: impl Fn(&str) -> std::result::Result<Option<polylogue_model::settings::SettingValue>, E>,
+) -> std::result::Result<Vec<Completion>, E> {
     let replace = query_language::ast::Span {
         start: 0,
         end: prefix.len(),
@@ -423,7 +423,7 @@ pub(crate) fn settings(
             keys.dedup();
             keys.into_iter()
                 .map(|key| {
-                    let help = current(&key).map(|current| {
+                    let help = current(&key)?.map(|current| {
                         if !current.conflicts.is_empty() {
                             format!(
                                 "current: conflict: {}",
@@ -443,15 +443,15 @@ pub(crate) fn settings(
                             format!("current: {value}")
                         }
                     });
-                    candidate(key, help.unwrap_or_default())
+                    Ok(candidate(key, help.unwrap_or_default()))
                 })
                 .collect()
         }
         Some(key) => {
             let Ok(declaration) = polylogue_model::settings::declaration(key) else {
-                return vec![];
+                return Ok(vec![]);
             };
-            let current = current(key);
+            let current = current(key)?;
             let mut choices: Vec<String> = declaration
                 .choices()
                 .iter()
@@ -468,7 +468,7 @@ pub(crate) fn settings(
             choices
                 .into_iter()
                 .filter(|value| value.starts_with(prefix))
-                .map(|value| candidate(value, String::new()))
+                .map(|value| Ok(candidate(value, String::new())))
                 .collect()
         }
     }

@@ -47,11 +47,20 @@ impl Connection {
     /// `cancellation` is cancelled when the peer disconnects; it derives
     /// from the archive's stop request, so a stop reaches it too.
     pub(super) fn new(stream: Stream, cancellation: Cancellation) -> io::Result<Self> {
-        let owned = stream.tcp().as_fd().try_clone_to_owned()?;
+        let report = |error: &io::Error| {
+            polylogue_store::log!(warning, "web reader connection setup failed: {error}");
+        };
+        let owned = stream
+            .tcp()
+            .as_fd()
+            .try_clone_to_owned()
+            .inspect_err(report)?;
         // SAFETY: this privately owned descriptor stays open and unchanged
         // until AsyncFd is dropped.
         #[allow(unsafe_code)]
-        let fd = unsafe { tokio::io::unix::AsyncFd::register(owned) }.map_err(io::Error::from)?;
+        let fd = unsafe { tokio::io::unix::AsyncFd::register(owned) }
+            .map_err(io::Error::from)
+            .inspect_err(report)?;
         let ends = stream
             .tcp()
             .peer_addr()

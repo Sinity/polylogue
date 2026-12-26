@@ -569,3 +569,41 @@ fn only_the_current_main_session_of_a_live_codex_process_can_take_mail() {
         .unwrap();
     assert_eq!(calls.current_hook(&other), HookPresence::Absent);
 }
+
+#[test]
+fn untimed_close_stays_after_its_open_in_the_same_spool() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("17.ndjson");
+    let registry = OpenCalls::new(dir.path().into());
+    append(&path, event("PreToolUse", "s", Some("call"), None));
+    let mut close = event("PostToolUse", "s", Some("call"), None);
+    close.as_object_mut().unwrap().remove("at_ns");
+    append(&path, close);
+    assert!(
+        registry
+            .identity_for_key(&ProcessKey::Fallback(17), &caller_details(Some("call")))
+            .is_none()
+    );
+}
+
+#[test]
+fn malformed_hook_line_reports_the_fault_without_its_payload() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("17.ndjson");
+    let registry = OpenCalls::new(dir.path().into());
+    append(
+        &path,
+        json!({"event":"PreToolUse","session_id":"private-fixture"}),
+    );
+    assert!(
+        registry
+            .identity_for_key(&ProcessKey::Fallback(17), &caller_details(Some("call")))
+            .is_none()
+    );
+    assert!(
+        polylogue_store::log::recent(20)
+            .iter()
+            .any(|r| r.text.contains("invalid hook record for process 17")
+                && !r.text.contains("private-fixture"))
+    );
+}

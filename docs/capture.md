@@ -17,6 +17,9 @@ Designs not built are in [unbuilt.md](unbuilt.md#capture).
 
 ## Locations
 
+In discovery JSON and document source locations, a path outside UTF-8 has
+a null `path` and a `path_hex` containing the original bytes in hexadecimal.
+
 ### Roots, locations and the ignored list
 
 - Each origin declares its **root**, a fixed set of **location** patterns, and an **ignored list** with one reason per entry (secret or account state, program files, cache, derived pile, the tool's lock files).
@@ -178,6 +181,11 @@ Hooks are a capture channel: every event each harness emits is recorded whole. H
 - **A stored dump that ends inside a record stays capturable.** Bytes cut inside a record (a write that stopped) state nothing to the comparison; a complete record lacking only its newline states its row. The next read begins its bytes with a newline, so the cut record stays one line of its own and no record is ever joined to it. A row the cut record named is stored again by the next read if the database's value differs from the last one stated. Row-dump readers count a cut record as one unreadable record and continue with the next line. Capture never writes a cut record itself; one can only come from bytes stored some other way. Row timestamps, when supplied by the source, keep their own meaning.
 
 ## Browser host
+
+Gemini looks for the conversation title across list pages and reports
+failed requests and repeated cursors. A failed tab load closes a tab opened
+for that job. A rejected page-change notice can be sent again while the
+extension is still available.
 
 Chrome starts `polylogue internal browser-host` for the extension IDs in its native messaging manifest. Each frame carries `version: 2`. A different version gets a typed `native_version_mismatch` refusal. Requests and final answers larger than 64 KiB travel as ordered `part` frames with `sequence`, base64 `data` and `last`. Each final `answer` carries the shared answer type.
 
@@ -342,6 +350,10 @@ contents, ownership or history of Polylogue-authored Pages.
 
 ## AI Studio through Drive
 
+Drive downloads apply the timeout to each read and check for shutdown
+between reads. A transfer that keeps making progress can span many timeout
+intervals.
+
 AI Studio stores its prompts in Google Drive, which is a known location like a harness’s home directory. Drive sync and revision acknowledgment run together on a worker, so local capture and imports continue while Drive responds.
 
 - The collector follows Drive's changes feed from a start page token, not folder relisting, and writes downloadable Drive revisions of each prompt, oldest first, into the spool. The listing retains the folder metadata, including assets. Only prompt MIME types and JSON filenames enter the prompt revision walk. Its first sync, and the first after the folder itself is removed, takes a start page token and then lists the folder once; every later sync reads the changes since the saved token and applies them to its listing (`files.json`, each prompt's Drive metadata by file ID). A prompt added to or changed in the folder takes its current metadata; one deleted, trashed or moved out keeps its entry, marked `removed`. The token is saved only once the sync has applied its changes and fetched the revisions they call for, so a sync that fails reads the same changes again. A prompt whose revision request fails leaves the token in place while the worker continues with the other prompts.
@@ -381,6 +393,14 @@ Gemini activity times keep their original text and zone. Explicit offsets are re
 AI Studio chunk times belong to the chunks. The Drive listing's file time is file metadata, separate from message times. Chunk parts keep their recorded order, including text, thoughts, code calls, results, and attachments. Chunk-level effects have no position in that array and appear after its leading prose. Adjacent text parts of the same kind join when their thought signatures are compatible. A part with a signature and no text keeps the signature in place as reasoning whose text was not given.
 
 ## Capture status
+
+Field faults include malformed Claude Code server tool counts, missing
+Grok conversation metadata, undecodable Grok CLI directories and unreadable
+Hermes model configuration. Usable parts of those records remain available.
+A Codex user event needs text or images. Gemini times without nanoseconds
+keep second precision. Unrecognized ChatGPT result states and absent
+OpenRouter attachment types stay unknown. OpenAI chat parts without a type
+keep their original payload as an unclassified block.
 
 `polylogue status` (CLI, MCP, HTTP and web) reports the source observations it can substantiate. Its report of what capture read is separate from the archive and index totals. A walk reports its roots, timestamp and accessible, absent, unavailable and incomplete scopes. Its discovery counts reflect matching files seen on the walk. The Drive collector reports whether a credential is missing and how many revision bodies Drive declined to serve in its recorded scope. Missing or unreadable observation state is explicit. None of these observations is a provider-wide inventory.
 

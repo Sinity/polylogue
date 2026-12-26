@@ -214,7 +214,12 @@ impl DocumentRead<'_, '_> {
                 .all(&InputLocation::OF_INPUT, [&parse.input])?
                 .into_iter()
                 .map(|seen| {
-                    serde_json::json!({"machine": seen.machine, "path": String::from_utf8_lossy(&seen.path_bytes), "seen_at_ms": seen.seen_at})
+                    let path = std::str::from_utf8(&seen.path_bytes).ok();
+                    let mut location = serde_json::json!({"machine": seen.machine, "path": path, "seen_at_ms": seen.seen_at});
+                    if path.is_none() {
+                        location["path_hex"] = hex::encode(&seen.path_bytes).into();
+                    }
+                    location
                 })
                 .collect();
             out.push(DocumentSource {

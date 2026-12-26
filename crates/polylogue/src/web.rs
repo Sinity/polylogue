@@ -433,9 +433,13 @@ impl OwnerListener {
 impl Accepting {
     async fn run(self) {
         loop {
-            let Ok((stream, peer)) = self.inner.accept().await else {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                continue;
+            let (stream, peer) = match self.inner.accept().await {
+                Ok(pair) => pair,
+                Err(error) => {
+                    polylogue_store::log!(warning, "web reader accept failed: {error}");
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    continue;
+                }
             };
             let Ok(server) = stream.local_addr() else {
                 continue;

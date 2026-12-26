@@ -79,3 +79,14 @@ it("waits longer after each retryable failure without Retry-After, and starts ov
   expect(waits[2]).toBeGreaterThan(waits[1]);
   expect(waits[4]).toBe(waits[1]);
 });
+
+it("waits through long retry delays without overflowing a browser timer", async () => {
+  let now = 0;
+  const scheduler = new ProviderScheduler({ now: () => now, sleep: async (ms) => {
+    expect(ms).toBeLessThanOrEqual(2147483647);
+    now += ms;
+  } });
+  await scheduler.run("chatgpt", async () => ({ status: 429, retry_after: "2592000" }));
+  await scheduler.run("chatgpt", async () => ({ status: 200 }));
+  expect(now).toBe(2592000000);
+});

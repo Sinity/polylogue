@@ -113,7 +113,7 @@ pub enum FileKind {
 
 /// One file the product's discovery finds, as `polylogue dev discover`
 /// prints it.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone)]
 pub struct DiscoveredFile {
     pub path: PathBuf,
     pub origin: &'static str,
@@ -121,6 +121,28 @@ pub struct DiscoveredFile {
     /// Modification time in milliseconds since the Unix epoch.
     pub modified_ms: Option<u64>,
     pub kind: FileKind,
+}
+
+impl serde::Serialize for DiscoveredFile {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("path", &self.path.to_str())?;
+        if self.path.to_str().is_none() {
+            map.serialize_entry(
+                "path_hex",
+                &hex::encode(self.path.as_os_str().as_encoded_bytes()),
+            )?;
+        }
+        map.serialize_entry("origin", &self.origin)?;
+        map.serialize_entry("bytes", &self.bytes)?;
+        map.serialize_entry("modified_ms", &self.modified_ms)?;
+        map.serialize_entry("kind", &self.kind)?;
+        map.end()
+    }
 }
 
 /// Every file the loop's discovery walk finds under `config`'s locations,

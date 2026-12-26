@@ -109,3 +109,13 @@ fn caller_sql_may_only_read() {
     assert_eq!(databases(&reader), databases_before);
     assert_eq!(query_only(&reader), query_only_before);
 }
+
+#[test]
+fn unrepresentable_cells_never_become_null_or_replacement_text() {
+    let fixture = crate::fixture::writer::WriterArchive::new();
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    for sql in ["SELECT 1e999 AS n", "SELECT CAST(x'ff' AS TEXT) AS word"] {
+        assert!(reader.query_untrusted(sql).is_err(), "{sql}");
+    }
+}

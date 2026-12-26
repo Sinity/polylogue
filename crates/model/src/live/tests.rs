@@ -523,3 +523,18 @@ fn unknown_without_activity_is_neither_listed_nor_safe_to_resume() {
     );
     assert!(view(None, Some(90), 100).running());
 }
+
+#[test]
+fn unclassified_stop_does_not_assert_an_api_error() {
+    let (facts, _) = run(&[("hook_stop_failure", MIN, hook(json!({})))]);
+    assert_eq!(facts.stall, None);
+}
+
+#[test]
+fn malformed_queue_update_does_not_clear_a_waiting_message() {
+    let (facts, _) = run(&[
+        ("registry_hosted_queued", MIN, json!({"queued":1})),
+        ("registry_hosted_queued", 2 * MIN, json!({"queued":"bad"})),
+    ]);
+    assert_eq!(facts.queued, Some(1));
+}

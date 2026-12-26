@@ -434,7 +434,11 @@ fn shape_items(shape: &polylogue_model::bundle::InputEventRecord) -> [ReadItem; 
         ReadItem {
             source,
             kind: ItemKind::Text {
-                text: if tools.is_empty() {
+                text: if shape_data.get("tools").is_none() {
+                    "Tool definitions: not recorded".into()
+                } else if !shape_data["tools"].is_array() {
+                    "Tool definitions: unreadable".into()
+                } else if tools.is_empty() {
                     "Tool definitions: none in the recorded request".into()
                 } else {
                     format!(
@@ -1140,3 +1144,6 @@ fn project_layout(
     })?;
     Ok(Some(record))
 }
+
+#[cfg(test)]
+mod tests;

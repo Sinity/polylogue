@@ -15,7 +15,7 @@ fn process(
         pid,
         parent_pid: Some(1),
         comm: Some("x".into()),
-        argv: argv.iter().map(|a| (*a).to_owned()).collect(),
+        argv: Some(argv.iter().map(|a| (*a).to_owned()).collect()),
         cwd: Some("/work/tide".into()),
         started_at: Some(MIN),
         ended_at: ended,

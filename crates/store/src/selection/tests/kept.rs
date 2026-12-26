@@ -458,3 +458,9 @@ fn a_saved_result_is_stored_as_a_header_and_one_row_per_reply_row() {
             .is_err()
     );
 }
+
+#[test]
+fn scalar_identities_cannot_disable_row_identity() {
+    let body = json!({"unit":"sessions","shape":"rows","columns":[],"rows":[],"identities":7});
+    assert!(crate::selection::decode_saved_result_body("bad", &body.to_string()).is_err());
+}

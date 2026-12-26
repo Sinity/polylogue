@@ -1219,3 +1219,15 @@ fn an_answer_delivered_through_a_tool_stays_the_assistants_answer() {
         }]
     );
 }
+
+#[test]
+fn hazard_unrecognized_result_status_is_unknown() {
+    assert!(matches!(
+        outcome(
+            "text",
+            &json!({"status":"finished_with_warning"}),
+            &Json::Null
+        ),
+        ToolOutcome::Unknown { .. }
+    ));
+}

@@ -277,9 +277,12 @@ impl Operation for CompleteOperation {
                 Ok(keys) => keys,
                 Err(error) => return Ok(store_error(&error)),
             };
-            crate::completion::settings(arguments.key.as_deref(), &text, &authored, |key| {
-                reader.setting_current(key, machine).ok()
-            })
+            match crate::completion::settings(arguments.key.as_deref(), &text, &authored, |key| {
+                reader.setting_current(key, machine).map(Some)
+            }) {
+                Ok(candidates) => candidates,
+                Err(error) => return Ok(store_error(&error)),
+            }
         } else {
             match crate::completion::complete(&reader, &text, position) {
                 Ok(candidates) => candidates,

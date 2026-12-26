@@ -506,14 +506,14 @@ impl Watcher {
             for ((pid, start), s) in &found {
                 if !w.children.contains_key(&(*pid, *start)) {
                     let base = proc_root.join(pid.to_string());
-                    let argv: Vec<String> = std::fs::read(base.join("cmdline"))
+                    let argv: Option<Vec<String>> = std::fs::read(base.join("cmdline"))
                         .map(|b| {
                             b.split(|c| *c == 0)
                                 .filter(|a| !a.is_empty())
                                 .map(|a| String::from_utf8_lossy(a).into_owned())
                                 .collect()
                         })
-                        .unwrap_or_default();
+                        .ok();
                     let cwd = std::fs::read_link(base.join("cwd"))
                         .ok()
                         .map(|p| p.to_string_lossy().into_owned());
@@ -665,6 +665,7 @@ impl Registry {
 #[derive(Default)]
 pub(crate) struct LiveClock {
     pending: BTreeMap<String, i64>,
+    unacknowledged: BTreeSet<String>,
 }
 
 impl LiveClock {
@@ -681,10 +682,11 @@ impl LiveClock {
             .filter(|(_, until)| **until <= now_ms)
             .map(|(session, _)| session.clone())
             .collect();
-        for session in &due {
-            self.pending.remove(session);
+        for session in due {
+            self.pending.remove(&session);
+            self.unacknowledged.insert(session);
         }
-        due
+        self.unacknowledged.iter().cloned().collect()
     }
 
     /// How long until the earliest remembered instant.
@@ -821,10 +823,11 @@ pub(crate) fn run(
         if changed.content || changed.authored || refresh_due {
             crate::daemon::service::acts::finish_ended(&daemon, now_ms, false);
         }
-        if !due.is_empty()
-            && let Err(error) = daemon.writer().live_clock(due)
-        {
-            polylogue_store::log!(warning, "live clock update failed: {error}");
+        if !due.is_empty() {
+            match daemon.writer().live_clock(due) {
+                Ok(()) => live_clock.unacknowledged.clear(),
+                Err(error) => polylogue_store::log!(warning, "live clock update failed: {error}"),
+            }
         }
         if record {
             let mut process_lines = watcher.update_roots(&roots, now);
