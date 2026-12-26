@@ -72,6 +72,12 @@ These properties are required for every input; named tests identify existing cov
 
 The generated Claude Code activity tests compare stored sessions and their inherited reads to a view computed independently from the activity. A fixed seed reaches equal timestamps, backwards time, split assistant responses, multiple text blocks, parent links, copied history, tools and results, compaction, sidechain records and UTF-8 cut inside a line. The engine reads those inputs whole and across arbitrary byte cuts, changes in arrival order, restarts and rebuilds. The smaller legacy-shaped session generator also retains its previously failing seeds.
 
+The mixed generator records Codex answer IDs and text, copied answers in prefix order, token counts and the IDs kept by compaction before delivery. It checks them against physical sessions, inherited reads and events on whole and scheduled deliveries and after rebuild. `copied_answer_then_first_child_reply` cuts after the copied token report and tries both parent and child first. `fork_across_an_append` checks the first compaction point on a plain fork and hook spool events delivered together or in appends.
+
+`rollout_retraction` rewrites a legacy rollout as paginated history, delivers the continuation page first and last, and also starts with only the rewritten history. It checks the child’s own turns, copied prefix, rollback event, older bytes and rebuilt view. `export_swap` checks both import orders after each ChatGPT export. The newer export revises one shared prompt and includes a branch with a tool result listed before its call, a cycle in the child lists and an image.
+
+`delivery_includes_the_last_database_rows` compares every archived ID and body with the committed rows before reopening. Sorting both lists retains duplicates, so a repeated row cannot stand in for a missing one.
+
 ## Fault points and crash tests
 
 Crash tests stop the writer after each of append, sync and commit, and check that the next open resumes each state a crash can leave, losing only the uncommitted group ([architecture.md#durability](architecture.md#durability) owns the states).

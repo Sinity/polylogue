@@ -282,7 +282,7 @@ fn mixed_deliveries_reach_every_schedule_case() {
     let strategy = delivered_files();
     let mut found = BTreeSet::new();
     for _ in 0..64 {
-        let (files, schedule) = strategy.new_tree(&mut runner).expect("a case").current();
+        let (files, schedule, _) = strategy.new_tree(&mut runner).expect("a case").current();
         found.extend(schedule_cases(&files, &schedule));
     }
     let listed: BTreeSet<&str> = [
@@ -371,9 +371,7 @@ fn a_new_index_with_a_parse_that_fails_once_serves_at_once() {
         path: ".claude/projects/-proj/fails-once.jsonl".into(),
         bytes: polylogue_testkit::claude_user("u1", "fails-once", "a line").into_bytes(),
     }];
-    files.extend(super::rollouts(&mut super::Choices::new(vec![
-        2, 1, 3, 1, 2,
-    ])));
+    files.extend(super::rollouts(&mut super::Choices::new(vec![2, 1, 3, 1, 2])).0);
     let mut steps: Vec<ScheduleStep> = files
         .iter()
         .enumerate()
@@ -392,4 +390,42 @@ fn a_new_index_with_a_parse_that_fails_once_serves_at_once() {
         began.elapsed()
     );
     assert_eq!(home.texts("fails-once").len(), 1);
+}
+
+#[test]
+fn copied_answer_then_first_child_reply() {
+    use polylogue_testkit::{ClaudeHome, View, schedule::deliver};
+    let (files, expected) = super::rollouts(&mut super::Choices::new(vec![
+        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 3, 0, 0, 0, 0, 0, 0, 1,
+    ]));
+    assert_eq!(expected[1].inherited, ["codex:a-0-2"]);
+    assert_eq!(expected[1].own, [("codex:a-1-2".into(), "the".into())]);
+    for order in [[0, 1], [1, 0]] {
+        let home = ClaudeHome::new();
+        let mut steps = Vec::new();
+        for file in order {
+            let bytes = &files[file].bytes;
+            if file == 1 {
+                let end = bytes
+                    .split_inclusive(|&c| c == b'\n')
+                    .take(5)
+                    .map(<[u8]>::len)
+                    .sum();
+                steps.extend([ScheduleStep::Write { file, end }, ScheduleStep::Store]);
+            }
+            steps.extend([
+                ScheduleStep::Write {
+                    file,
+                    end: bytes.len(),
+                },
+                ScheduleStep::Store,
+            ]);
+        }
+        let schedule = Schedule { chunk: 512, steps };
+        drop(deliver(&home, &files, &schedule));
+        let view = View::stored(&home);
+        for rollout in &expected {
+            rollout.check(&home, &view);
+        }
+    }
 }
