@@ -63,6 +63,7 @@ struct Served {
 struct Call {
     /// The reply's value with what differs between any two runs left out.
     content: Option<Value>,
+    metadata: Value,
     seconds: f64,
     steps: u64,
     failure: Option<String>,
@@ -182,6 +183,12 @@ impl Served {
         let before = unit::log_length(&self.log);
         let reply = self.client.request(args);
         let steps = sqlite_steps(&unit::log_after(&self.log, before));
+        Call::from_reply(args, reply, steps)
+    }
+}
+
+impl Call {
+    fn from_reply(args: &[String], reply: daemon::Reply, steps: u64) -> Self {
         let answered = reply.answered();
         let envelope = reply.value.unwrap_or(Value::Null);
         // The status bar prints its own one-field JSON object. Its words
@@ -189,6 +196,7 @@ impl Served {
         if args == ["status", "--line"] {
             return Call {
                 content: None,
+                metadata: Value::Null,
                 seconds: reply.seconds,
                 steps,
                 failure: (!answered || envelope["line"].as_str().is_none_or(str::is_empty)).then(
@@ -215,7 +223,18 @@ impl Served {
             ),
         });
         Call {
-            content: envelope.get("value").map(content),
+            content: envelope.get("value").map(|value| {
+                let stable = content(value);
+                if args == ["status"] {
+                    status_content(&stable)
+                } else {
+                    stable
+                }
+            }),
+            metadata: json!({
+                "outcome": envelope["outcome"],
+                "next": envelope["next"].as_array().is_some_and(|items| !items.is_empty()),
+            }),
             seconds: reply.seconds,
             steps,
             failure,
@@ -247,8 +266,6 @@ const VARYING: &[&str] = &[
     "ran_at",
     "read_position",
     "resolved",
-    "next",
-    "cursor",
     "snapshot",
 ];
 
@@ -258,7 +275,13 @@ fn content(value: &Value) -> Value {
         Value::Object(map) => Value::Object(
             map.iter()
                 .filter(|(key, _)| !VARYING.contains(&key.as_str()))
-                .map(|(key, value)| (key.clone(), content(value)))
+                .map(|(key, value)| {
+                    let stable = match key.as_str() {
+                        "next" | "cursor" => Value::Bool(!value.is_null()),
+                        _ => content(value),
+                    };
+                    (key.clone(), stable)
+                })
                 .collect(),
         ),
         Value::Array(items) => Value::Array(items.iter().map(content).collect()),
@@ -329,6 +352,35 @@ fn first_difference(a: &Value, b: &Value, path: &str) -> Option<String> {
         _ if a == b => None,
         _ => Some(format!("{path}: {} against {}", short(a), short(b))),
     }
+}
+
+/// Compare every successful answer against the same cold reference, including
+/// a single build's repeats. The status bar only promises a nonempty line.
+fn check_answers(
+    expected: &mut Option<(Value, Value)>,
+    label: &str,
+    calls: &[Call],
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    for (attempt, call) in calls.iter().enumerate() {
+        let problem = if let Some(error) = &call.failure {
+            Some(error.clone())
+        } else {
+            let value = call.content.as_ref().unwrap_or(&Value::Null);
+            match expected {
+                Some((metadata, first)) => first_difference(metadata, &call.metadata, "")
+                    .or_else(|| first_difference(first, value, "/value")),
+                None => {
+                    *expected = Some((call.metadata.clone(), value.clone()));
+                    None
+                }
+            }
+        };
+        if let Some(problem) = problem {
+            failures.push(format!("{label} request {}: {problem}", attempt + 1));
+        }
+    }
+    failures
 }
 
 /// One call both sides are asked, with its latency class.
@@ -872,56 +924,32 @@ pub(super) fn run(
         }
     }
 
-    // Every call: its content compared, then timed cold and warm.
+    // Compare the actual timed replies after the cold and warm requests.
     let mut timings = Vec::new();
     let mut figures = vec![Figures::default(); sides.len()];
-    let mut failed = vec![false; sides.len()];
     for probe in &probes {
         let mut cold = Vec::new();
         let mut warm = Vec::new();
         let mut p95 = Vec::new();
-        let mut contents = Vec::new();
+        let mut expected = None;
         let mut failures = Vec::new();
         for (n, side) in served.iter_mut().enumerate() {
             let (args, label) = (probe.args(n), labels[n]);
             side.restart_cold()?;
-            let first = side.request(args);
-            let mut later = Vec::new();
-            for _ in 0..WARM_RUNS {
-                later.push(side.request(args));
-            }
-            for (attempt, call) in std::iter::once(&first).chain(&later).enumerate() {
-                if let Some(problem) = &call.failure {
-                    failed[n] = true;
-                    failures.push(format!("{} request {}: {problem}", label, attempt + 1));
-                }
-            }
-            let content = if probe.class == "status" {
-                first.content.as_ref().map_or(Value::Null, status_content)
-            } else {
-                first.content.clone().unwrap_or(Value::Null)
-            };
-            contents.push(content);
+            let calls: Vec<_> = (0..=WARM_RUNS).map(|_| side.request(args)).collect();
+            let problems = check_answers(&mut expected, label, &calls);
+            let valid = problems.is_empty();
+            failures.extend(problems);
+            let (first, later) = calls.split_first().expect("one cold request");
             cold.push((first.seconds * 1000.0, first.steps));
             // With five warm samples the nearest-rank p95 is the slowest.
-            p95.push(
-                later
-                    .iter()
-                    .all(|c| c.failure.is_none())
-                    .then(|| later.iter().map(|c| c.seconds * 1000.0).fold(0.0, f64::max)),
-            );
+            p95.push(valid.then(|| later.iter().map(|c| c.seconds * 1000.0).fold(0.0, f64::max)));
             warm.push((
                 median(later.iter().map(|call| call.seconds * 1000.0).collect()),
                 later.iter().map(|call| call.steps).min().unwrap_or(0),
             ));
         }
-        let difference = if failures.is_empty() {
-            contents
-                .get(1)
-                .and_then(|other| first_difference(&contents[0], other, ""))
-        } else {
-            Some(failures.join("; "))
-        };
+        let difference = (!failures.is_empty()).then(|| failures.join("; "));
         let equal = difference.is_none();
         differs(probe.name.clone(), difference);
         timings.push(json!({
@@ -977,14 +1005,19 @@ pub(super) fn run(
         );
     }
     let run = run_id("readers");
-    for ((side, figures), failed) in sides.iter().zip(figures).zip(failed) {
+    for (side, figures) in sides.iter().zip(figures) {
         let results = Results {
             workload: "readers",
             run: run.clone(),
             binary: results::binary(&side.binary, true)?,
             sample: json!({"sessions_read_whole": chosen, "messages_read_with_trace": messages}),
             conditions: json!({"index_root": index_root}),
-            outcome: if failed { "failed" } else { "completed" }.into(),
+            outcome: if different == 0 {
+                "completed"
+            } else {
+                "failed"
+            }
+            .into(),
             quiet: None,
             figures,
             detail: json!({
@@ -1006,6 +1039,9 @@ pub(super) fn run(
 
 #[cfg(test)]
 mod fragment_tests;
+
+#[cfg(test)]
+mod answer_tests;
 
 #[cfg(test)]
 mod tests {

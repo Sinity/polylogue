@@ -1,6 +1,5 @@
 //! `bench trace` records how live files grow; `bench appends` replays that
-//! record against a converged sample and times each write until the daemon
-//! has read it.
+//! record against a converged sample and times observed file changes.
 //!
 //! A trace holds sizes and times only, never content: one JSON line per
 //! change of a file under a home, `{"t": seconds, "path": PATH_UNDER_HOME,
@@ -9,9 +8,8 @@
 //! in the sample (`bench sample --trace`) and at least as long as the trace
 //! made it. Each traced file starts cut to its size when the trace began;
 //! the daemon converges on that, then the changes are applied at their
-//! recorded times (divided by `--speed`). A write counts as read at the
-//! first status poll after it that shows the daemon caught up at a later
-//! index position than it had before the write.
+//! recorded times (divided by `--speed`). Completion requires the index to
+//! cover a matching archive observation for each path's final write.
 //!
 //! With `--base` the trace is replayed on a full-size settled base instead
 //! of a sample converged for the run: the serving path's cost at the size
@@ -32,10 +30,7 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -285,46 +280,95 @@ pub fn apply(source: &Path, target: &Path, event: &Event) -> Result<u64, String>
     Ok(bytes.len() as u64)
 }
 
-/// The daemon's index position and change count, which grow as it commits.
-pub type Marker = (u64, u64);
-
-pub fn marker(status: &Value) -> Marker {
-    (
-        {
-            // A number, or per stream (`inputs`, `authored`, `queries`).
-            let position = &status["index"]["installed"]["position"];
-            position
-                .as_u64()
-                .or_else(|| position["inputs"].as_u64())
-                .unwrap_or(0)
-        },
-        status["changes"].as_u64().unwrap_or(0),
-    )
+fn inputs(status: &Value) -> Option<u64> {
+    let position = &status["index"]["installed"]["position"];
+    position.as_u64().or_else(|| position["inputs"].as_u64())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Poll {
-    pub seconds: f64,
-    pub marker: Marker,
-    pub caught_up: bool,
+/// The file identity recorded in inputs.db. A rename can replace a file
+/// without changing its length, and different paths can grow together.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct FileState {
+    inode: i64,
+    length: i64,
+    ctime_ns: i64,
 }
 
-/// For each write (when, and the marker before it), the seconds until a
-/// poll showed the daemon caught up past that marker.
-pub fn readable_after(writes: &[(f64, Marker)], polls: &[Poll]) -> Vec<Option<f64>> {
-    writes
-        .iter()
-        .map(|(written, before)| {
-            polls
-                .iter()
-                .find(|p| {
-                    p.seconds > *written
-                        && p.caught_up
-                        && (p.marker.0 > before.0 || p.marker.1 > before.1)
-                })
-                .map(|p| p.seconds - written)
+#[derive(Default)]
+pub(super) struct Delivery {
+    pending: BTreeMap<(Vec<u8>, FileState), f64>,
+    latest: BTreeMap<Vec<u8>, FileState>,
+    pub(super) delays: Vec<f64>,
+    through: u64,
+    complete_at: Option<f64>,
+}
+
+impl Delivery {
+    pub(super) fn new(status: &Value) -> Result<Self, String> {
+        Ok(Self {
+            through: inputs(status).ok_or("missing initial index input position")?,
+            ..Self::default()
         })
-        .collect()
+    }
+
+    pub(super) fn written(&mut self, path: &Path, seconds: f64) -> Result<(), String> {
+        let meta = fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let path = path.as_os_str().as_encoded_bytes().to_vec();
+        let state = FileState {
+            inode: meta.ino() as i64,
+            length: meta.len() as i64,
+            ctime_ns: meta.ctime() * 1_000_000_000 + meta.ctime_nsec(),
+        };
+        self.latest.insert(path.clone(), state);
+        self.pending.insert((path, state), seconds);
+        Ok(())
+    }
+
+    pub(super) fn remaining(&self) -> usize {
+        self.latest.len()
+    }
+
+    /// Examine each newly indexed observation once. An intermediate write
+    /// that discovery skipped contributes no invented latency sample.
+    pub(super) fn observe(
+        &mut self,
+        db: &rusqlite::Connection,
+        through: u64,
+        seconds: f64,
+    ) -> rusqlite::Result<()> {
+        if through <= self.through {
+            return Ok(());
+        }
+        let mut query = db.prepare_cached(
+            "SELECT path_bytes, file_inode, file_length, file_ctime_ns FROM observation
+             WHERE commit_number > ?1 AND commit_number <= ?2 AND length IS NOT NULL
+               AND file_inode IS NOT NULL AND file_length IS NOT NULL AND file_ctime_ns IS NOT NULL"
+        )?;
+        let mut rows = query.query([self.through, through])?;
+        while let Some(row) = rows.next()? {
+            let path: Vec<u8> = row.get(0)?;
+            let state = FileState {
+                inode: row.get(1)?,
+                length: row.get(2)?,
+                ctime_ns: row.get(3)?,
+            };
+            let key = (path, state);
+            if let Some(&written) = self.pending.get(&key)
+                && seconds >= written
+            {
+                self.pending.remove(&key);
+                self.delays.push(seconds - written);
+                if self.latest.get(&key.0) == Some(&state) {
+                    self.latest.remove(&key.0);
+                    if self.latest.is_empty() {
+                        self.complete_at = Some(seconds);
+                    }
+                }
+            }
+        }
+        self.through = through;
+        Ok(())
+    }
 }
 
 /// A base's archive and home: the directories `--settle-only` kept.
@@ -483,34 +527,47 @@ pub fn run(
     // would be counted as an append's I/O.
     written_back();
     let before: Accounting = unit.accounting();
-    let initial_marker = marker(&before_append);
-    let stop = Arc::new(AtomicBool::new(false));
-    let polls = Arc::new(Mutex::new(Vec::<Poll>::new()));
+    let mut delivery = Delivery::new(&before_append)?;
+    let db = super::archive_sample::read_only(&run.archive.join("inputs.db"))?;
+    let (send, polls) = mpsc::channel();
+    let mut sent = delivery.through;
+    let (stop, stopped) = mpsc::channel::<()>();
+    let interval = Duration::from_millis(args.poll_milliseconds);
     let poller = {
-        let (client, stop, polls) = (run.client.clone(), stop.clone(), polls.clone());
-        let interval = Duration::from_millis(args.poll_milliseconds);
+        let client = run.client.clone();
         thread::spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
-                if let Some(status) = client.status() {
-                    let poll = Poll {
-                        seconds: started.elapsed().as_secs_f64(),
-                        marker: marker(&status),
-                        caught_up: status["caught_up"] == true,
-                    };
-                    polls.lock().expect("polls").push(poll);
+            loop {
+                if let Some(status) = client.status()
+                    && cold::caught_up(&status)
+                    && let Some(position) = inputs(&status)
+                    && position > sent
+                {
+                    let poll = (
+                        position,
+                        started.elapsed().as_secs_f64(),
+                        status["store"]["messages"].as_f64(),
+                    );
+                    if send.send(poll).is_err() {
+                        break;
+                    }
+                    sent = position;
                 }
-                thread::sleep(interval);
+                if !matches!(
+                    stopped.recv_timeout(interval),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    break;
+                }
             }
         })
     };
-    let (finish_reads, until) = std::sync::mpsc::channel();
+    let (finish_reads, until) = mpsc::channel();
     let reader = (args.reads_per_minute > 0).then(|| {
         let (client, per_minute) = (run.client.clone(), args.reads_per_minute);
         thread::spawn(move || cold::read_load(client, per_minute, until))
     });
     let replay_started = Instant::now();
-    let replay_at = started.elapsed().as_secs_f64();
-    let mut writes = Vec::new();
+    let mut first_write = None;
     let mut appended = 0u64;
     let mut lag: f64 = 0.0;
     for event in &plan.events {
@@ -519,29 +576,32 @@ pub fn run(
             thread::sleep(wait);
         }
         lag = lag.max(replay_started.elapsed().as_secs_f64() - due.as_secs_f64());
-        let last = polls
-            .lock()
-            .expect("polls")
-            .last()
-            .map_or(initial_marker, |p| p.marker);
-        let written = started.elapsed().as_secs_f64();
-        appended += apply(
-            &sample.dir.join("home").join(&event.path),
-            &run.home.join(&event.path),
-            event,
-        )?;
-        writes.push((written, last));
+        let target = run.home.join(&event.path);
+        first_write.get_or_insert_with(|| started.elapsed().as_secs_f64());
+        appended += apply(&sample.dir.join("home").join(&event.path), &target, event)?;
+        delivery.written(&target, started.elapsed().as_secs_f64())?;
     }
     let replay_seconds = replay_started.elapsed().as_secs_f64();
     let waited = Instant::now();
-    while waited.elapsed() < Duration::from_secs(120)
-        && unit.running()
-        && readable_after(&writes, &polls.lock().expect("polls"))
-            .iter()
-            .any(Option::is_none)
-    {
-        thread::sleep(Duration::from_millis(args.poll_milliseconds));
+    // Consume the polls after replay to keep database reads off the write schedule.
+    let mut final_messages = None;
+    while delivery.remaining() > 0 {
+        let Some(left) = Duration::from_secs(120).checked_sub(waited.elapsed()) else {
+            break;
+        };
+        match polls.recv_timeout(left.min(Duration::from_secs(1))) {
+            Ok((position, seconds, messages)) => {
+                delivery
+                    .observe(&db, position, seconds)
+                    .map_err(|e| e.to_string())?;
+                final_messages = messages;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) if unit.running() => continue,
+            Err(_) => break,
+        }
     }
+    drop(stop);
+    drop(db);
     let exited = !unit.running();
     drop(finish_reads);
     let timings = reader
@@ -556,7 +616,6 @@ pub fn run(
     written_back();
     let flush_seconds = flush_started.elapsed().as_secs_f64();
     let during = unit.accounting().since(before);
-    stop.store(true, Ordering::Relaxed);
     let polling = poller.join();
     let after_append = run.client.status().unwrap_or_default();
     let index_extents = extents(&run.archive.join("index/index.db"));
@@ -564,8 +623,7 @@ pub fn run(
     if polling.is_err() {
         return Err("append status poller panicked".into());
     }
-    let delays = readable_after(&writes, &polls.lock().expect("polls"));
-    let seen: Vec<f64> = delays.iter().flatten().copied().collect();
+    let seen = &delivery.delays;
     let mut figures = Figures::default();
     let per_appended = |bytes: Option<u64>| bytes.map(|b| b as f64 / appended.max(1) as f64);
     figures.work(
@@ -590,20 +648,14 @@ pub fn run(
     let messages_after = after_append["store"]["messages"].as_f64();
     figures.work("messages_before", messages_before);
     figures.work("messages_after", messages_after);
-    // Messages made readable per second, from the first write to the
-    // last write read; unknown while any write was never read.
-    let last_read = writes
-        .iter()
-        .zip(&delays)
-        .map(|((written, _), delay)| delay.map(|d| written + d))
-        .collect::<Option<Vec<f64>>>()
-        .and_then(|ends| ends.into_iter().reduce(f64::max));
+    // Net visible message growth over the replay through confirmed catch-up.
     figures.work(
         "messages_per_second",
         messages_before
-            .zip(messages_after)
-            .zip(last_read)
-            .map(|((before, after), end)| (after - before) / (end - replay_at).max(1e-9)),
+            .zip(final_messages)
+            .zip(first_write.zip(delivery.complete_at))
+            .filter(|&(_, (start, end))| !exited && end > start)
+            .map(|((before, after), (start, end))| (after - before) / (end - start)),
     );
     let counters_before: BTreeMap<_, _> = cold::product_counters(&before_append["since_start"])
         .into_iter()
@@ -617,15 +669,21 @@ pub fn run(
     writer_figures(&mut figures, &before_append, &after_append);
     cold::counter_figures(&mut figures, &after_append);
     let reads = cold::read_figures(&mut figures, &timings);
-    let (p50, p95, max) = results::percentiles(&seen)
+    let (p50, p95, max) = results::percentiles(seen)
         .map_or((None, None, None), |(a, b, c)| (Some(a), Some(b), Some(c)));
-    figures.time("append_to_readable.p50_seconds", p50);
-    figures.time("append_to_readable.p95_seconds", p95);
-    figures.time("append_to_readable.max_seconds", max);
+    figures.time("append_to_indexed.p50_seconds", p50);
+    figures.time("append_to_indexed.p95_seconds", p95);
+    figures.time("append_to_indexed.max_seconds", max);
     figures.time("clone_seconds", clone_seconds);
     figures.time("ready_seconds", Some(ready_seconds));
     figures.time("initial_converged_seconds", Some(converged_seconds));
     figures.time("wall_seconds", Some(replay_seconds));
+    figures.time(
+        "replay_to_indexed_seconds",
+        delivery
+            .complete_at
+            .map(|end| end - replay_started.duration_since(started).as_secs_f64()),
+    );
     let results = Results {
         workload: "appends",
         run: run.id.clone(),
@@ -640,7 +698,7 @@ pub fn run(
         })),
         outcome: if exited {
             "daemon_exited"
-        } else if seen.len() == delays.len() {
+        } else if delivery.complete_at.is_some() {
             "completed"
         } else {
             "timeout"
@@ -651,7 +709,9 @@ pub fn run(
         figures,
         detail: json!({
             "run_directory": run.dir, "changes_replayed": plan.events.len(),
-            "changes_left_out": plan.left_out, "never_read": delays.len() - seen.len(),
+            "changes_left_out": plan.left_out, "writes_observed": seen.len(),
+            "unconfirmed_final_paths": delivery.remaining(),
+            "unobserved_intermediate_writes": plan.events.len() - seen.len() - delivery.remaining(),
             "appended_bytes": appended, "most_behind_schedule_seconds": lag,
             "reads": reads,
             "exports": "not imported: this workload measures watched files",

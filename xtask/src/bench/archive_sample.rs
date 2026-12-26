@@ -16,6 +16,7 @@ pub(super) mod distribution;
 mod draw;
 
 use census::Census;
+pub(super) use copy::read_only;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::{

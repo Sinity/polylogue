@@ -925,6 +925,7 @@ fn recorded(cpu: f64, wall: f64) -> results::BenchResults {
     figures.work("cpu_seconds", Some(cpu));
     results::BenchResults {
         final_status: Value::Null,
+        reads: Value::Null,
         path: PathBuf::from(format!("/r/{cpu}")),
         workload: "cold".into(),
         sample: json!({"manifest_hash": "h"}),
@@ -1265,6 +1266,81 @@ fn reads_under_load_report_percentiles_and_failures_by_class() {
     assert_eq!(cold::search_word("a b c"), None);
 }
 
+#[test]
+fn paired_read_latency_shows_deadlines_and_classes_with_no_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |label: &str, answered: usize, seconds: f64| {
+        let mut figures = results::Figures::default();
+        let timings: Vec<_> = (0..10)
+            .map(|i| {
+                cold::ReadTiming::from_reply(
+                    "search",
+                    daemon::Reply {
+                        code: Some(if i < answered { 0 } else { 4 }),
+                        seconds,
+                        value: Some(if i < answered {
+                            json!({"value":["hit"]})
+                        } else {
+                            json!({"error":{"code":"deadline"}})
+                        }),
+                        error: String::new(),
+                    },
+                )
+            })
+            .collect();
+        let reads = cold::read_figures(&mut figures, &timings);
+        let path = results::Results {
+            workload: "cold",
+            run: label.into(),
+            binary: json!({}),
+            sample: json!({}),
+            conditions: json!({}),
+            outcome: "completed".into(),
+            quiet: Some(true),
+            figures,
+            detail: json!({"reads": reads}),
+        }
+        .write(dir.path())
+        .unwrap();
+        vec![results::read(&path).unwrap(); 6]
+    };
+    let p95 = |a: &[results::BenchResults], b: &[results::BenchResults]| {
+        compare::compare(a, b).unwrap()["figures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["figure"] == "read.search.p95_seconds")
+            .unwrap()
+            .clone()
+    };
+    let a = run("base", 10, 0.1);
+    let b = run("candidate", 1, 0.01);
+    let none = run("none", 0, 2.0);
+    let row = p95(&a, &b);
+    assert_eq!(row["a_median"], 0.1);
+    assert_eq!(row["b_median"], 0.01);
+    assert_eq!(
+        row["reads"]["b"],
+        json!({"attempted":60,"answered":6,"failed":54,"omitted_runs":0})
+    );
+    assert_eq!(
+        row["verdict"],
+        "answered requests only: incomplete coverage"
+    );
+    let missing = p95(&none, &none);
+    assert!(missing["b_median"].is_null());
+    assert_eq!(missing["reads"]["a"]["failed"], 60);
+    assert_eq!(missing["reads"]["b"]["omitted_runs"], 6);
+    assert_eq!(missing["reads"]["omitted_pairs"], 6);
+    let mut mixed = run("fast", 10, 0.01);
+    assert_eq!(p95(&a, &mixed)["verdict"], "B lower");
+    mixed[0] = none[0].clone();
+    let partial = p95(&a, &mixed);
+    assert_eq!(partial["pairs"], 5);
+    assert_eq!(partial["reads"]["omitted_pairs"], 1);
+    assert_ne!(partial["verdict"], "B lower");
+}
+
 // Append replay.
 
 #[test]
@@ -1329,27 +1405,59 @@ fn replayed_changes_append_in_place_or_replace_the_file() {
 }
 
 #[test]
-fn a_write_is_read_at_the_first_caught_up_poll_past_its_marker() {
-    let poll = |seconds, position, caught_up| appends::Poll {
-        seconds,
-        marker: (position, 0),
-        caught_up,
+fn replay_waits_for_each_final_file_and_times_only_observed_writes() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE observation(
+        path_bytes BLOB, file_inode INTEGER, file_length INTEGER, file_ctime_ns INTEGER,
+        length INTEGER, commit_number INTEGER)",
+    )
+    .unwrap();
+    let capture = |path: &Path, commit: i64| {
+        let file = fs::metadata(path).unwrap();
+        db.execute(
+            "INSERT INTO observation VALUES (?1, ?2, ?3, ?4, ?3, ?5)",
+            rusqlite::params![
+                path.as_os_str().as_encoded_bytes(),
+                file.ino() as i64,
+                file.len(),
+                file.ctime() * 1_000_000_000 + file.ctime_nsec(),
+                commit
+            ],
+        )
+        .unwrap();
     };
-    let polls = [
-        poll(1.0, 5, true),
-        poll(2.0, 6, false),
-        poll(3.0, 6, true),
-        poll(4.0, 7, true),
-    ];
-    let writes = [(1.5, (5, 0)), (3.5, (6, 0)), (4.5, (7, 0))];
-    assert_eq!(
-        appends::readable_after(&writes, &polls),
-        [Some(1.5), Some(0.5), None]
-    );
-    assert_eq!(
-        appends::marker(&status(true, "complete", "complete", "complete", 0)),
-        (5, 3)
-    );
+    let a = dir.path().join("a");
+    let b = dir.path().join("b");
+    let mut delivery =
+        appends::Delivery::new(&status(true, "complete", "complete", "complete", 0)).unwrap();
+    fs::write(&a, "alpha").unwrap();
+    delivery.written(&a, 1.0).unwrap();
+    capture(&a, 6);
+    fs::write(&b, "b").unwrap();
+    delivery.written(&b, 1.25).unwrap();
+    fs::write(&b, "bravo").unwrap();
+    delivery.written(&b, 1.5).unwrap();
+    capture(&b, 7);
+    let replacement = dir.path().join("replacement");
+    fs::write(&replacement, "delta").unwrap();
+    fs::rename(replacement, &b).unwrap();
+    delivery.written(&b, 1.75).unwrap();
+    // Even matching file facts from before the replay cannot settle B.
+    capture(&b, 5);
+    delivery.observe(&db, 5, 1.75).unwrap();
+    assert_eq!(delivery.remaining(), 2);
+    delivery.observe(&db, 6, 2.0).unwrap();
+    assert_eq!(delivery.remaining(), 1);
+    assert_eq!(delivery.delays, [1.0]);
+    capture(&b, 8);
+    delivery.observe(&db, 7, 3.0).unwrap();
+    assert_eq!(delivery.remaining(), 1);
+    delivery.observe(&db, 8, 4.0).unwrap();
+    assert_eq!(delivery.remaining(), 0);
+    assert_eq!(delivery.delays, [1.0, 1.5, 2.25]);
 }
 
 /// A serving run replays on a base or keeps one; it cannot do both, and
