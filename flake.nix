@@ -102,6 +102,17 @@
       overlays.default = final: _: {
         inherit (self.packages.${final.stdenv.hostPlatform.system}) polylogue polylogue-extension;
       };
-      devShells.${system} = { inherit (shells) default format; };
+      devShells.${system} = {
+        inherit (shells) format;
+        default = shells.default.overrideAttrs (old: {
+          # The merge check discards its target with the job. Keep incremental
+          # state for persistent targets, including focused verification slots.
+          shellHook = old.shellHook + ''
+            if [[ -n "''${AGENTCTL_SCRATCH:-}" && "''${CARGO_TARGET_DIR:-}" == "$AGENTCTL_SCRATCH/target" ]]; then
+              export CARGO_INCREMENTAL=0
+            fi
+          '';
+        });
+      };
     };
 }
