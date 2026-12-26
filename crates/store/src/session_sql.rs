@@ -63,7 +63,7 @@ pub fn path_under(path: &str, directory: &str) -> bool {
     path == exact || (path >= first.as_str() && path < end.as_str())
 }
 
-fn path_range(path: &str, [exact, first, end]: [String; 3]) -> String {
+pub(crate) fn path_range(path: &str, [exact, first, end]: [String; 3]) -> String {
     format!("({path} = {exact} OR ({path} >= {first} AND {path} < {end}))")
 }
 

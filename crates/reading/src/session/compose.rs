@@ -7,7 +7,7 @@ use crate::Error;
 use polylogue_model::Reason;
 use polylogue_model::{MessageId, SessionId, read::*};
 use polylogue_store::Reader;
-use polylogue_store::items::ItemVersions;
+use polylogue_store::items::{ItemLookup, ItemVersions};
 use polylogue_store::requests::RequestAttribution;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -625,9 +625,10 @@ pub(super) fn logical_header(
 pub(super) struct Runs {
     /// (part, first entry, end entry) for each segment.
     pub spans: Vec<(usize, usize, usize)>,
-    pub evicted: Vec<EntryKey>,
+    pub removed_messages: u64,
+    pub removed_events: u64,
     pub context: Option<(bool, Option<String>)>,
-    /// A context difference: `evicted` is what left between the two places
+    /// A context difference: the counts are what left between the two places
     /// and the spans are what entered.
     pub left: bool,
     /// Request attribution and the physical message used to establish it.
@@ -650,62 +651,31 @@ pub(super) fn runs(
                 .filter(|(_, part)| options.inherited() || !part.inherited)
                 .map(|(at, part)| (at, part.start, part.end))
                 .collect(),
-            evicted: Vec::new(),
+            removed_messages: 0,
+            removed_events: 0,
             context: None,
             left: false,
             request: None,
         });
     }
-    // The context view shows what the model had up to its place: it reads
-    // the composed entries up to there.
-    let loaded: Vec<Vec<IndexEntry>> = composed
-        .parts
-        .iter()
-        .zip(&composed.indexes)
-        .map(|(part, index)| {
-            Ok(reader
-                .item_window(index.pk, 0..part.end as u64, true, usize::MAX, |_| true)?
-                .into_iter()
-                .map(|stored| stored.entry)
-                .collect())
-        })
-        .collect::<Result<_, Error>>()?;
-    let entries = |part: usize| loaded[part].as_slice();
-    let keys = |places: &[CompositionPlace]| -> Vec<EntryKey> {
-        places
-            .iter()
-            .map(|place| loaded[place.part][place.entry].key.clone())
-            .collect()
-    };
-    let last = composed.parts.len() - 1;
-    // The composition ends at the selected message, or the session's latest.
-    let at = CompositionPlace {
-        part: last,
-        entry: composed.parts[last].end.saturating_sub(1),
-    };
-    let place_of = |message: &MessageId| -> Result<CompositionPlace, Error> {
-        let canonical = reader.canonical_message_id(message)?;
-        find(&composed.parts, entries, &EntryKey::header(&canonical))
-            .ok_or_else(|| Error::not_found(format!("message {message} is not in the reading")))
-    };
-    let context = context_at(&composed.parts, entries, at);
     let Some(diff) = &options.diff else {
-        // Metadata and other events may follow the latest message in the
-        // transcript. Its original physical record still anchors attribution.
-        let anchor = composed
-            .parts
-            .iter()
-            .zip(&loaded)
-            .rev()
-            .find_map(|(part, entries)| {
-                entries
-                    .get(part.start..part.end)?
-                    .iter()
-                    .rev()
-                    .find_map(|entry| entry.key.message())
-                    .map(|message| (part, message))
-            });
-        let request = if let Some((part, message)) = anchor {
+        let mut anchor = None;
+        for (part, index) in composed.parts.iter().zip(&composed.indexes).rev() {
+            if let Some(header) = reader
+                .item_window(
+                    index.pk,
+                    part.start as u64..part.end as u64,
+                    false,
+                    1,
+                    EntryClass::is_header,
+                )?
+                .pop()
+            {
+                anchor = header.entry.key.message().cloned().map(|id| (part, id));
+                break;
+            }
+        }
+        let request = if let Some((part, message)) = &anchor {
             let selected_part = match super::context_message(target) {
                 Some(id) if &id != message && reader.canonical_message_id(&id)? == *message => {
                     Some(id)
@@ -733,13 +703,12 @@ pub(super) fn runs(
         } else {
             None
         };
-        return Ok(Runs {
-            spans: spans(&context.members),
-            evicted: keys(&context.evicted),
-            context: Some((context.complete, context.reason)),
-            left: false,
-            request,
-        });
+        return context_runs(reader, composed, request);
+    };
+    let last = composed.parts.len() - 1;
+    let at = CompositionPlace {
+        part: last,
+        entry: composed.parts[last].end.saturating_sub(1),
     };
     // The other place: a message, or just before the Nth-last boundary.
     let other = if let Some(rest) = diff.strip_prefix("compaction") {
@@ -756,15 +725,16 @@ pub(super) fn runs(
             }
         };
         let mut boundaries = Vec::new();
-        for (part_at, part) in composed.parts.iter().enumerate() {
-            for entry in part.start..part.end {
-                let place = CompositionPlace {
-                    part: part_at,
-                    entry,
-                };
-                if place <= at && entries(part_at)[entry].boundary == Some(Boundary::Compaction) {
-                    boundaries.push(place);
-                }
+        for (i, part) in composed.parts.iter().enumerate() {
+            for entry in reader.item_find_all(
+                composed.indexes[i].pk,
+                ItemLookup::Compaction,
+                part.start as u64..part.end as u64,
+            )? {
+                boundaries.push(CompositionPlace {
+                    part: i,
+                    entry: entry as usize,
+                });
             }
         }
         let boundary = back
@@ -779,23 +749,39 @@ pub(super) fn runs(
             entry: boundary.entry - 1,
         }
     } else {
-        place_of(
-            &MessageId::parse(diff).map_err(|error| Reason::BadReference {
-                text: diff.to_owned(),
-                problem: error.to_string(),
-            })?,
-        )?
+        let id = MessageId::parse(diff).map_err(|error| Reason::BadReference {
+            text: diff.to_owned(),
+            problem: error.to_string(),
+        })?;
+        message_span(reader, composed, &reader.canonical_message_id(&id)?, None)?
+            .map(|(place, _)| place)
+            .ok_or_else(|| Error::not_found(format!("message {id} is not in the reading")))?
     };
-    let (earlier, later) = if other < at {
-        (context_at(&composed.parts, entries, other), context)
-    } else {
-        let later = context_at(&composed.parts, entries, other);
-        (context, later)
-    };
+    let (earlier, _) = load_context(reader, composed, other)?;
+    let (later, _) = load_context(reader, composed, at)?;
     let difference = context_difference(&earlier, &later);
+    let mut messages = HashSet::new();
+    let mut removed_events = 0;
+    for (part, start, end) in spans(&difference.left) {
+        for row in reader.item_window(
+            composed.indexes[part].pk,
+            start as u64..end as u64,
+            true,
+            usize::MAX,
+            |_| true,
+        )? {
+            match row.entry.key {
+                EntryKey::Message { message, .. } => {
+                    messages.insert(message);
+                }
+                EntryKey::Event { .. } => removed_events += 1,
+            }
+        }
+    }
     Ok(Runs {
         spans: spans(&difference.entered),
-        evicted: keys(&difference.left),
+        removed_messages: messages.len() as u64,
+        removed_events,
         context: Some((later.complete, later.reason)),
         left: true,
         request: None,
@@ -812,4 +798,193 @@ fn spans(places: &[CompositionPlace]) -> Vec<(usize, usize, usize)> {
         }
     }
     spans
+}
+
+/// A kept range ends with the whole last message, even when the next
+/// header is outside this part.
+fn message_span(
+    reader: &Reader<'_>,
+    composed: &ComposedSession,
+    id: &MessageId,
+    before: Option<CompositionPlace>,
+) -> Result<Option<(CompositionPlace, usize)>, Error> {
+    for (part, run) in composed.parts.iter().enumerate() {
+        if before.is_some_and(|b| part > b.part) {
+            break;
+        }
+        if let Some((header, end)) = reader.item_message_span(composed.indexes[part].pk, id)? {
+            let place = CompositionPlace {
+                part,
+                entry: header as usize,
+            };
+            if (run.start..run.end).contains(&place.entry) && before.is_none_or(|b| place < b) {
+                return Ok(Some((place, run.end.min(end as usize))));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn context_runs(
+    reader: &Reader<'_>,
+    composed: &ComposedSession,
+    request: Option<(Source, RequestAttribution)>,
+) -> Result<Runs, Error> {
+    let last = composed.parts.len() - 1;
+    let at = CompositionPlace {
+        part: last,
+        entry: composed.parts[last].end.saturating_sub(1),
+    };
+    // Without transitions the ordinary page walker already has the ranges.
+    for (i, part) in composed.parts.iter().enumerate().rev() {
+        let pk = composed.indexes[i].pk;
+        let range = part.start as u64..part.end as u64;
+        if reader
+            .item_find(pk, ItemLookup::Compaction, range.clone(), false)?
+            .is_some()
+            || reader
+                .item_find(pk, ItemLookup::Microcompaction, range, false)?
+                .is_some()
+        {
+            let (context, removed_messages) = load_context(reader, composed, at)?;
+            return Ok(Runs {
+                spans: spans(&context.members),
+                removed_messages,
+                removed_events: 0,
+                context: Some((context.complete, context.reason)),
+                left: false,
+                request,
+            });
+        }
+    }
+    Ok(Runs {
+        spans: composed
+            .parts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (i, p.start, p.end))
+            .collect(),
+        removed_messages: 0,
+        removed_events: 0,
+        context: Some((true, None)),
+        left: false,
+        request,
+    })
+}
+
+/// Present only the kept ranges and the live suffix to the context rules.
+/// Keep the original coordinates even where consecutive ranges have gaps.
+fn load_context(
+    reader: &Reader<'_>,
+    composed: &ComposedSession,
+    at: CompositionPlace,
+) -> Result<(ModelContext, u64), Error> {
+    let mut boundary = None;
+    let mut ranges = Vec::new();
+    let mut removed = 0;
+    for i in (0..=at.part).rev() {
+        let part = &composed.parts[i];
+        let end = if i == at.part {
+            part.end.min(at.entry + 1)
+        } else {
+            part.end
+        };
+        if end <= part.start {
+            continue;
+        }
+        if boundary.is_some() {
+            removed += composed.count(reader, i, (part.start, end), EntryClass::is_header)?;
+            continue;
+        }
+        let mut start = part.start;
+        if let Some(seq) = reader.item_find(
+            composed.indexes[i].pk,
+            ItemLookup::Compaction,
+            start as u64..end as u64,
+            false,
+        )? {
+            start = seq as usize;
+            boundary = Some(CompositionPlace {
+                part: i,
+                entry: start,
+            });
+            removed += composed.count(reader, i, (part.start, start), EntryClass::is_header)?;
+        }
+        ranges.push((i, start, end));
+    }
+    if let Some(b) = boundary
+        && let Some(data) = composed
+            .entry(reader, b.part, b.entry)?
+            .and_then(|e| e.compaction)
+    {
+        for id in &data.kept {
+            if let Some((p, end)) = message_span(reader, composed, id, Some(b))? {
+                ranges.push((p.part, p.entry, end));
+            }
+        }
+        if let Some(range) = data.kept_range
+            && let Some((first, _)) = message_span(reader, composed, &range.first, Some(b))?
+            && let Some((last, end)) = message_span(reader, composed, &range.last, Some(b))?
+            && first <= last
+        {
+            for i in first.part..=last.part {
+                let part = &composed.parts[i];
+                ranges.push((
+                    i,
+                    if i == first.part {
+                        first.entry
+                    } else {
+                        part.start
+                    },
+                    if i == last.part { end } else { part.end },
+                ));
+            }
+        }
+    }
+    ranges.sort_unstable();
+    let mut loaded = Vec::new();
+    let mut previous = None;
+    for (part, mut start, end) in ranges {
+        if let Some((i, until)) = previous
+            && part == i
+        {
+            start = start.max(until);
+        }
+        if start >= end {
+            continue;
+        }
+        previous = Some((part, end));
+        let rows = reader.item_window(
+            composed.indexes[part].pk,
+            start as u64..end as u64,
+            true,
+            usize::MAX,
+            |_| true,
+        )?;
+        loaded.push((part, rows));
+    }
+    let places = loaded
+        .iter()
+        .flat_map(|(part, rows)| {
+            rows.iter().map(|row| {
+                (
+                    CompositionPlace {
+                        part: *part,
+                        entry: row.seq as usize,
+                    },
+                    &row.entry,
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+    // Of the headers before the boundary only those retained by the
+    // model should be subtracted from the prefix count.
+    let supplied = places
+        .iter()
+        .take_while(|(p, _)| Some(*p) < boundary)
+        .filter(|(_, e)| e.kind == EntryKind::Header)
+        .count();
+    let context = context_from_entries(places);
+    removed -= (supplied - context.evicted.len()) as u64;
+    Ok((context, removed))
 }

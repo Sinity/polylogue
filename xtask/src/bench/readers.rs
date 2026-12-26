@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 const WALK_BUDGET: &str = "200000";
 /// Tokens in a timed page: the page a model reads.
 const PAGE_BUDGET: &str = "4000";
-const WARM_RUNS: usize = 3;
+const WARM_RUNS: usize = 5;
 /// How long a daemon may take to answer after it starts.
 const START_SECONDS: u64 = 600;
 /// How many rows to return in one stable-view reply.
@@ -170,16 +170,37 @@ impl Served {
         self.start()
     }
 
-    /// One call without a deadline: a comparison needs the whole answer,
-    /// and the time is judged against the class budget afterwards.
+    /// Setup and exhaustive comparisons need the whole answer. Timed
+    /// requests exercise the same deadline and optional work as the user.
     fn call(&self, args: &[String]) -> Call {
+        let mut line = args.to_vec();
+        line.extend(["--deadline".to_owned(), "none".to_owned()]);
+        self.request(&line)
+    }
+
+    fn request(&self, args: &[String]) -> Call {
         let before = unit::log_length(&self.log);
-        let mut line: Vec<&str> = args.iter().map(String::as_str).collect();
-        line.extend(["--deadline", "none"]);
-        let reply = self.client.request(&line);
+        let reply = self.client.request(args);
         let steps = sqlite_steps(&unit::log_after(&self.log, before));
         let answered = reply.answered();
         let envelope = reply.value.unwrap_or(Value::Null);
+        // The status bar prints its own one-field JSON object. Its words
+        // include live process state, which differs between two runs.
+        if args == ["status", "--line"] {
+            return Call {
+                content: None,
+                seconds: reply.seconds,
+                steps,
+                failure: (!answered || envelope["line"].as_str().is_none_or(str::is_empty)).then(
+                    || {
+                        format!(
+                            "status line missing (exit {:?}): {}",
+                            reply.code, reply.error
+                        )
+                    },
+                ),
+            };
+        }
         let failure = (!answered
             || envelope.get("value").is_none()
             || !matches!(
@@ -338,7 +359,8 @@ fn budget(class: &str) -> Option<f64> {
     match class {
         "status" | "read" => Some(100.0),
         "search" => Some(250.0),
-        "aggregate" => Some(400.0),
+        "brief" => Some(300.0),
+        "status-line" => Some(30.0),
         _ => None,
     }
 }
@@ -347,36 +369,51 @@ fn budget(class: &str) -> Option<f64> {
 fn fixed_probes() -> Vec<Probe> {
     let mut probes = vec![
         same("status", "status", &["status"]),
+        same("status bar", "status-line", &["status", "--line"]),
+        same("recall brief", "brief", &["deadline", "brief"]),
+        same("word since a date", "search", &["error since:2026-08-01"]),
+        same("word in a repository", "search", &["error repo:polylogue"]),
+        same(
+            "word in user messages",
+            "search",
+            &["messages where error role:user"],
+        ),
+        same("sessions waiting for triage", "search", &["triage"]),
+        same(
+            "session cost since a date",
+            "search",
+            &["sessions where since:2026-08-01 | agg count(), sum(cost)"],
+        ),
         same(
             "the 50 sessions last active",
-            "read",
+            "search",
             &["sessions | sort by last_active desc | limit 50"],
         ),
-        same("sessions of one origin", "read", &["origin:codex"]),
-        same("sessions since a date", "read", &["since:2026-08-01"]),
+        same("sessions of one origin", "search", &["origin:codex"]),
+        same("sessions since a date", "search", &["since:2026-08-01"]),
         same(
             "messages in a time range, by model",
-            "aggregate",
+            "search",
             &["messages where role:assistant since:2026-08-01 | group by model | count"],
         ),
         same(
             "sessions by origin",
-            "aggregate",
+            "search",
             &["sessions | group by origin | count"],
         ),
         same(
             "messages by role",
-            "aggregate",
+            "search",
             &["messages | group by role | count"],
         ),
         same(
             "failed tool calls by tool",
-            "aggregate",
+            "search",
             &["tool_calls where outcome:error | group by tool | count"],
         ),
         same(
             "tool calls by tool",
-            "aggregate",
+            "search",
             &["tool_calls | group by tool | count"],
         ),
         same(
@@ -386,7 +423,7 @@ fn fixed_probes() -> Vec<Probe> {
         ),
         same(
             "calls whose command holds a phrase, counted",
-            "aggregate",
+            "search",
             &["tool_calls where command:\"git status\" | count"],
         ),
         same(
@@ -401,7 +438,7 @@ fn fixed_probes() -> Vec<Probe> {
     for measure in ["daily:sessions", "outcomes", "facets"] {
         probes.push(same(
             &format!("measure {measure}"),
-            "aggregate",
+            "search",
             &[&format!(
                 "sessions where since:2026-06-01 | measure {measure}"
             )],
@@ -705,6 +742,18 @@ pub(super) fn run(
     for (n, session) in chosen.iter().enumerate() {
         let n = n + 1;
         let reference = format!("session:{session}");
+        probes.push(same(
+            &format!("context of session {n}"),
+            "read",
+            &[
+                &reference,
+                "read",
+                "--view",
+                "context",
+                "--budget",
+                PAGE_BUDGET,
+            ],
+        ));
         let walks = served
             .iter()
             .map(|side| walk(side, &reference, None))
@@ -830,15 +879,16 @@ pub(super) fn run(
     for probe in &probes {
         let mut cold = Vec::new();
         let mut warm = Vec::new();
+        let mut p95 = Vec::new();
         let mut contents = Vec::new();
         let mut failures = Vec::new();
         for (n, side) in served.iter_mut().enumerate() {
             let (args, label) = (probe.args(n), labels[n]);
             side.restart_cold()?;
-            let first = side.call(args);
+            let first = side.request(args);
             let mut later = Vec::new();
             for _ in 0..WARM_RUNS {
-                later.push(side.call(args));
+                later.push(side.request(args));
             }
             for (attempt, call) in std::iter::once(&first).chain(&later).enumerate() {
                 if let Some(problem) = &call.failure {
@@ -853,6 +903,13 @@ pub(super) fn run(
             };
             contents.push(content);
             cold.push((first.seconds * 1000.0, first.steps));
+            // With five warm samples the nearest-rank p95 is the slowest.
+            p95.push(
+                later
+                    .iter()
+                    .all(|c| c.failure.is_none())
+                    .then(|| later.iter().map(|c| c.seconds * 1000.0).fold(0.0, f64::max)),
+            );
             warm.push((
                 median(later.iter().map(|call| call.seconds * 1000.0).collect()),
                 later.iter().map(|call| call.steps).min().unwrap_or(0),
@@ -874,6 +931,7 @@ pub(super) fn run(
             "equal": equal,
         }));
         for (n, figures) in figures.iter_mut().enumerate() {
+            figures.time(format!("{}.warm_p95_ms", probe.name), p95[n]);
             for (when, (ms, steps)) in [("cold", cold[n]), ("warm", warm[n])] {
                 figures.time(format!("{}.{when}_ms", probe.name), Some(ms));
                 figures.work(
@@ -888,7 +946,7 @@ pub(super) fn run(
     }
 
     println!(
-        "call (cold / warm ms; warm SQLite steps): {}",
+        "call (cold / warm median / warm p95 ms; warm SQLite steps): {}",
         labels.join(" | ")
     );
     for timing in &timings {
@@ -900,9 +958,12 @@ pub(super) fn run(
         for figures in &figures {
             let figure = |what: &str| figures.get(&format!("{name}.{what}")).unwrap_or(0.0);
             print!(
-                " | {:>7.1} /{:>7.1};{:>8}",
+                " | {:>7.1} /{:>7.1} /{:>7};{:>8}",
                 figure("cold_ms"),
                 figure("warm_ms"),
+                figures
+                    .get(&format!("{name}.warm_p95_ms"))
+                    .map_or("-".to_owned(), |ms| format!("{ms:.1}")),
                 figure("warm_sqlite_steps")
             );
         }

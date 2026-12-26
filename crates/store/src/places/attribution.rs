@@ -13,7 +13,9 @@
 //! in the index.
 
 use super::{COLUMNS, Stretch};
-use crate::session_sql::{directories_above, directory_key, path_under};
+use crate::session_sql::{
+    directories_above, directory_bounds, directory_key, path_range, path_under,
+};
 use crate::{Reader, Result};
 use polylogue_model::ToolAction;
 use polylogue_model::place::{call_directories, normalize_remote, states_place};
@@ -395,40 +397,40 @@ impl Population {
         }
     }
 
-    /// The rows `(directory, session, at, first directory)` of one directory,
-    /// from calls and from the sessions' own directories.
-    fn sources(self) -> [&'static str; 2] {
-        const WORKED: &str = "SELECT p.directory, p.session_pk, coalesce(p.at, s.started_at), json_extract(s.cwd_json, '$[0]')
-             FROM session_place p JOIN session s ON s.pk = p.session_pk WHERE p.calls > 0 AND p.directory = ?1";
-        match self {
-            Self::Recorded => [
-                WORKED,
-                "SELECT d.cwd, d.session_pk, s.started_at, json_extract(s.cwd_json, '$[0]')
-                 FROM session_directory d JOIN session s ON s.pk = d.session_pk WHERE d.cwd = ?1",
-            ],
-            Self::Worked => [
-                WORKED,
-                "SELECT d.cwd, d.session_pk, s.started_at, json_extract(s.cwd_json, '$[0]')
-                 FROM session_directory d JOIN session s ON s.pk = d.session_pk
-                 WHERE d.cwd = ?1 AND json_extract(s.cwd_json, '$[0]') = d.cwd
+    /// Directory, session, time and first directory from calls and starts.
+    fn sources(self, project: bool) -> [String; 2] {
+        let first = "json_extract(s.cwd_json, '$[0]')";
+        let start = if project { first } else { "NULL" };
+        let scope = |column| {
+            if project {
+                "true".to_owned()
+            } else {
+                path_range(column, ["?1", "?2", "?3"].map(str::to_owned))
+            }
+        };
+        let (at, calls) = match self {
+            Self::Named => ("p.at", ""),
+            _ => ("coalesce(p.at, s.started_at)", " AND p.calls > 0"),
+        };
+        let fallback = if matches!(self, Self::Worked) {
+            format!(" AND {first} = d.cwd
                    AND (NOT EXISTS (SELECT 1 FROM session_place p WHERE p.session_pk = s.pk AND p.calls > 0)
-                     OR EXISTS (SELECT 1 FROM work_span w WHERE w.session_pk = s.pk AND w.basis = 'start'))",
-            ],
-            Self::Named => [
-                "SELECT p.directory, p.session_pk, p.at, json_extract(s.cwd_json, '$[0]')
-                 FROM session_place p JOIN session s ON s.pk = p.session_pk WHERE p.directory = ?1",
-                "SELECT d.cwd, d.session_pk, s.started_at, json_extract(s.cwd_json, '$[0]')
-                 FROM session_directory d JOIN session s ON s.pk = d.session_pk WHERE d.cwd = ?1",
-            ],
-        }
+                     OR EXISTS (SELECT 1 FROM work_span w WHERE w.session_pk = s.pk AND w.basis = 'start'))")
+        } else {
+            String::new()
+        };
+        [
+            format!("SELECT p.directory, p.session_pk, {at}, {start}
+                FROM session_place p CROSS JOIN session s ON s.pk=p.session_pk WHERE {}{calls}",scope("p.directory")),
+            format!("SELECT d.cwd, d.session_pk, s.started_at, {start}
+                FROM session_directory d CROSS JOIN session s ON s.pk=d.session_pk WHERE {}{fallback}",scope("d.cwd")),
+        ]
     }
 }
 
-/// The sessions with a directory of the population that belongs to
-/// something, as `(session, what)`; with `value`, only what it names.
-///
-/// Whole directories are passed over first: a directory none of whose
-/// stretches the value names cannot match at any time.
+/// Repository membership can only come from a recorded checkout at or
+/// above the directory. Seek these ranges first, then check the actual
+/// attribution at the time of each row. Projects can also name other paths.
 fn sessions(
     conn: &Connection,
     places: &Places,
@@ -436,42 +438,32 @@ fn sessions(
     population: Population,
     value: Option<&str>,
 ) -> Result<BTreeSet<(i64, String)>> {
-    let directories: [Vec<String>; 2] = [
-        "SELECT DISTINCT directory FROM session_place",
-        "SELECT DISTINCT cwd FROM session_directory",
-    ]
-    .map(|sql| -> Result<Vec<String>> {
-        Ok(conn
-            .prepare(sql)?
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?)
-    })
-    .into_iter()
-    .collect::<Result<Vec<_>>>()?
-    .try_into()
-    .expect("two sources");
+    let project = of == Of::Project;
+    let roots = if project {
+        vec![Vec::new()]
+    } else {
+        places.checkouts.ranges(of, value)
+    };
     let mut found = BTreeSet::new();
-    for (directories, sql) in directories.iter().zip(population.sources()) {
-        let mut statement = conn.prepare(sql)?;
-        for directory in directories {
-            if !states_place(directory_key(directory)) {
-                continue;
-            }
-            if of != Of::Project && !places.checkouts.can_match(directory, of, value) {
-                continue;
-            }
-            let mut rows = statement.query([directory])?;
+    for sql in population.sources(project) {
+        let mut statement = conn.prepare_cached(&sql)?;
+        for bounds in &roots {
+            let mut rows = statement.query(rusqlite::params_from_iter(bounds))?;
             while let Some(row) = rows.next()? {
+                let directory: String = row.get(0)?;
+                if !states_place(directory_key(&directory)) {
+                    continue;
+                }
                 let pk: i64 = row.get(1)?;
                 let at: Option<i64> = row.get(2)?;
                 let start: Option<String> = row.get(3)?;
                 let start = start.as_deref();
                 if value.is_some_and(|value| {
-                    of.named(places, directory, start, at, value) != Some(true)
+                    of.named(places, &directory, start, at, value) != Some(true)
                 }) {
                     continue;
                 }
-                for shown in of.shown(places, directory, start, at) {
+                for shown in of.shown(places, &directory, start, at) {
                     found.insert((pk, shown));
                 }
             }
@@ -481,29 +473,42 @@ fn sessions(
 }
 
 impl Checkouts {
-    /// Whether any stretch at or above `directory` is a repository, and one
-    /// `value` names when it is given.
-    fn can_match(&self, directory: &str, of: Of, value: Option<&str>) -> bool {
-        directories_above(directory).into_iter().any(|path| {
-            self.stretches.get(path).is_some_and(|stretches| {
-                stretches.iter().any(|stretch| {
-                    stretch.repository.as_deref().is_some_and(|key| {
-                        let repository = InRepository {
-                            key,
-                            name: stretch.name.as_deref(),
-                            root: stretch.root.as_deref(),
-                            at: path,
-                            home: path,
-                            recorded: false,
-                        };
-                        value.is_none_or(|value| match of {
-                            Of::Key => repository.has_key(value),
-                            _ => repository.named(value),
-                        })
-                    })
-                })
+    fn ranges(&self, of: Of, value: Option<&str>) -> Vec<Vec<String>> {
+        let mut roots = HashSet::new();
+        for (path, stretches) in &self.stretches {
+            for stretch in stretches {
+                let Some(key) = stretch.repository.as_deref() else {
+                    continue;
+                };
+                let repository = InRepository {
+                    key,
+                    name: stretch.name.as_deref(),
+                    root: stretch.root.as_deref(),
+                    at: path,
+                    home: path,
+                    recorded: false,
+                };
+                if value.is_none_or(|value| match of {
+                    Of::Key => repository.has_key(value),
+                    _ => repository.named(value),
+                }) {
+                    roots.insert(path.as_str());
+                    break;
+                }
+            }
+        }
+        // A nested checkout may supersede its parent at a different time.
+        // Visit the range once and let repository() pick the right one.
+        roots
+            .iter()
+            .filter(|path| {
+                !directories_above(path)
+                    .into_iter()
+                    .skip(1)
+                    .any(|parent| roots.contains(parent))
             })
-        })
+            .map(|path| directory_bounds(path).into())
+            .collect()
     }
 }
 
