@@ -299,7 +299,7 @@ What is Polylogue's:
 - **A watch is a rule** with `fires: on_change` and `deliver: notice`, written by `save NAME --watch` (`polylogue 'tool_calls where outcome:error since:7d' save failing --watch`; [saved-queries.md](saved-queries.md#watches)); there is no second watch mechanism.
 - **A page watch** is a watch named after its page, written by `polylogue page:flaky-ci save --watch` over what the page places ([pages.md](pages.md#time-and-checkpoints)). Its notices are those of any watch, and like every notice it never starts or resumes an agent.
 - **Occurrences** follow lineage: for rows about sessions, the occurrence is the logical session ([sessions.md#logical-sessions](sessions.md#logical-sessions)), so a waiting episode carried across a fork, resume or continuation fires once. Repeats of the same note (same kind, target and value) are one occurrence.
-- **Injected text** (`injected_context`) and deliveries are excluded from every rule's input.
+- **Injected text** (`injected_context`) and signal deliveries are excluded from every rule’s input. Only built-in rules can observe other delivery rows.
 - **Imports only:** a rule whose query reads only imported exports can fire no earlier than the next import, and writing it says so.
 - **Incomplete:** a rule is `incomplete` while `status` does not say "up to date" for the data it reads.
 - **Outlets:** `status` (count and latest), the next session-start brief whose scope the notice concerns, a desktop notification for interrupting notices, the change feed, and the built-in saved query `notices` (`polylogue notices`). Notices addressed to sessions reach them at their next context-accepting hook event ([session-control.md#notices-to-sessions](session-control.md#notices-to-sessions)).
@@ -308,13 +308,16 @@ What is Polylogue's:
 
 **What interrupts.** A notice interrupts only when the operator would want to stop what he is doing for it; everything else is passive (status, briefs, the feed). "Agent waiting on you" is passive unless the operator makes it interrupting.
 
-**Built-in rules.** Built-in rules are data in the code, listed and read like authored rules, with no author record; they count as the operator's for the interrupt budget. An authored rule with the same name replaces the built-in one, withdrawing it brings the built-in one back, and disabling is an authored revision with `enabled: false`. There are three; more are designed ([unbuilt.md](unbuilt.md#built-in-notice-rules)).
+**Built-in rules.** Built-in rules are data in the code, listed and read like authored rules, with no author record; they count as the operator's for the interrupt budget. An authored rule with the same name replaces the built-in one, withdrawing it brings the built-in one back, and disabling is an authored revision with `enabled: false`. There are four. More are designed ([unbuilt.md](unbuilt.md#built-in-notice-rules)).
 
 | Rule | Condition | Fires | Default channel |
 |---|---|---|---|
-| capture stalled | a watched file has grown and the archive has not committed it for 10 minutes, checked once a minute beside the capture loop; tool databases, which are copied by rows, are not checked. One notice when it starts and one when it ends, and `status` leads with it; a restart during a stall forgets it, so its end is not told | `on_new` | interrupting |
+| capture stalled | a watched file has grown and its bytes are still missing from the archive after 10 minutes. One notice when the stall starts and one when it ends. `status` leads with it | `on_new` | interrupting |
+| source unreadable | the loop has continuously reported at least one unreadable location for an hour. One notice until all locations are readable again | `on_new` | interrupting |
 | agent waiting on you | a session in live state `waiting` | `on_new`, `for: 5m` | passive |
-| brief lost | a prepared brief ended `not_sent` | `on_new` | passive, and to the session at its next hook |
+| brief lost | a recorded session or search brief acquired a `not_sent` outcome. A hook that never wrote a brief leaves no delivery to observe | `on_new` | passive, operator only |
+
+The file watcher starts a deadline on the first outstanding growth. At that deadline a separate thread checks committed bytes, even while the ingestion loop is blocked. Tool databases are copied by row and excluded. A stall or readability change wakes the notice worker directly. The two status rules continue while the serving index fills and query rules wait for complete data. They use the normal interrupt budget and quiet hours. The notice points to `polylogue status` without carrying source paths or content. Restarting forgets the in-memory timers and any pending recovery notice.
 
 Sinex's own notices are Sinex's and reach the operator through Sinex's deliverer; Polylogue does not repeat them. A refused archive (exit 78) and a dead process are reported by the service manager's failure notification.
 

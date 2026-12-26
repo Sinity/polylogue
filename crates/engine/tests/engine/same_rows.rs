@@ -187,6 +187,7 @@ fn generated_sessions_built_twice_hold_the_same_rows() {
         host: "test".into(),
         chunk,
         live_every: std::time::Duration::from_secs(2),
+        capture_stall_after: polylogue_engine::STALLED_AFTER,
         captures: true,
     };
     let first = build(&dir.path().join("first"), config(3, 64 << 20), &[]);
