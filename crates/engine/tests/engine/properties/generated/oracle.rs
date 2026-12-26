@@ -6,6 +6,8 @@
 //! beside it, the search index and the record are compared with a delivery
 //! of the files whole.
 
+mod revisions;
+
 use polylogue_testkit::activity::{ActivityPart, ToolResult};
 use polylogue_testkit::{
     Activity, ClaudeHome, Transcript, View, delete_index, index_differences, search_index,
@@ -157,11 +159,99 @@ fn delivery_includes_the_last_database_rows() {
             ScheduleStep::Database { rows: 3 },
         ],
     };
-    drop(deliver(&home, &[], &schedule));
+    let (_engine, _lock) = deliver(&home, &[], &schedule);
+    let path = home.home.join(".codex/state_5.sqlite");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let committed: Vec<(i64, String)> = db
+        .prepare("SELECT id,body FROM kept ORDER BY id")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(committed.len(), 4);
+    let bytes = archived(&home, &path, None);
+    let mut captured: Vec<_> = std::str::from_utf8(&bytes)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|row| row["t"] == "kept")
+        .map(|row| {
+            (
+                row["r"]["id"].as_i64().unwrap(),
+                row["r"]["body"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    captured.sort();
+    assert_eq!(captured, committed);
     assert_eq!(
         home.count("SELECT count AS n FROM parse_unused WHERE item='field:kept.id'"),
         4
     );
+}
+
+fn archived(home: &ClaudeHome, path: &std::path::Path, original: Option<(i64, u64)>) -> Vec<u8> {
+    let input = home
+        .read(|r| {
+            r.known_watched_input_at(
+                &home.config(WHOLE_FILES).machine,
+                path.as_os_str().as_encoded_bytes(),
+            )
+        })
+        .unwrap();
+    let (chain, len) = original.unwrap_or((input.chain.unwrap(), input.stored));
+    let bytes = home.read(|r| r.stored_chain(&input.input_id, chain, len));
+    bytes
+        .read_range(
+            &polylogue_store::paths::HomePaths::of(&home.root).blobs(),
+            0,
+            len,
+        )
+        .unwrap()
+}
+
+fn check_providers(home: &ClaudeHome, model: &super::generate::Providers) -> View {
+    let view = View::stored(home);
+    for rollout in &model.rollouts {
+        rollout.check(home, &view);
+    }
+    for n in 0..model.conversations {
+        let session =
+            polylogue_model::SessionId::parse(&format!("chatgpt:conversation-{n}")).unwrap();
+        let actual: Vec<_> = home
+            .read(|r| r.messages(&session, true))
+            .iter()
+            .map(|m| (m.id.to_string(), m.text()))
+            .collect();
+        let text = if model.newer && n == 1 {
+            "revised prompt".to_owned()
+        } else {
+            format!("export text {n} ").repeat(20)
+        };
+        let mut wanted = vec![(format!("chatgpt:m{n}"), text)];
+        if model.newer {
+            wanted.push((format!("chatgpt:a{n}"), format!("reply a{n}")));
+        }
+        assert_eq!(actual, wanted);
+    }
+    if model.newer && model.conversations > 0 {
+        use polylogue_model::{Block, SessionId};
+        let branch = SessionId::parse("chatgpt:conversation-0-branch").unwrap();
+        let messages = home.read(|r| r.messages(&branch, true));
+        let ids: Vec<_> = messages.iter().map(|m| m.id.native().as_str()).collect();
+        assert_eq!(ids, ["m0", "run", "output", "b0"]);
+        assert!(
+            matches!(&messages[1].blocks[..], [Block::ToolCall{call_id:Some(id),..}] if id=="run")
+        );
+        assert!(
+            matches!(&messages[2].blocks[..], [Block::ToolResult{call_id:Some(id),output:Some(value),..}] if id=="run" && value==&model.conversations.to_string())
+        );
+        assert!(
+            matches!(&messages[3].blocks[..], [Block::Text{text},Block::Image(asset)] if text=="reply b0" && asset.source_id==Some(format!("file-{}",model.conversations)))
+        );
+    }
+    view
 }
 
 proptest! {
@@ -200,20 +290,19 @@ proptest! {
     /// always fails, and the index rows a build from the stored bytes gives.
     #[test]
     fn every_schedule_gives_the_view_of_a_whole_delivery(
-        (files, schedule) in delivered_files(),
+        (files, schedule, model) in delivered_files(),
         broken in any::<bool>(),
     ) {
         let broken = broken.then_some("broken.jsonl");
         let whole = ClaudeHome::new();
         drop(deliver_beside(&whole, &files, &Schedule::whole(&files), broken));
-        let expected = View::stored(&whole);
-        prop_assert!(expected.sessions.iter().any(|session| session.id.starts_with("codex:")));
+        let expected = check_providers(&whole, &model);
         prop_assert!(!expected.sessions.iter().any(|session| session.id.ends_with(":broken")));
         let home = ClaudeHome::new();
         let (engine, lock) = deliver_beside(&home, &files, &schedule, broken);
         settle(&engine);
         drop((engine, lock));
-        prop_assert_eq!(&View::stored(&home), &expected);
+        prop_assert_eq!(&check_providers(&home, &model), &expected);
         // Built again, reading other parts, the index has the same rows. The
         // broken file parses there, so it is left out.
         if broken.is_none() {
@@ -222,6 +311,7 @@ proptest! {
             store_pass(&mut engine);
             settle(&engine);
             drop((engine, lock));
+            prop_assert_eq!(&check_providers(&home, &model), &expected);
             prop_assert_eq!(index_differences(&kept, &home.index_db()), "");
         }
     }

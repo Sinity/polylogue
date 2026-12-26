@@ -169,3 +169,75 @@ impl View {
         Self { sessions, links }
     }
 }
+
+/// Source facts for one rollout. A fork reads copied answers but owns
+/// only the ones it produced. Usage belongs to the original session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RolloutView {
+    pub session: String,
+    pub own: Vec<(String, String)>,
+    pub inherited: Vec<String>,
+    pub usage: Vec<(u64, u64)>,
+    pub kept: Vec<Vec<String>>,
+}
+
+impl RolloutView {
+    pub fn check(&self, home: &ClaudeHome, view: &View) {
+        let session = view
+            .sessions
+            .iter()
+            .find(|s| s.id == self.session)
+            .expect("rollout");
+        let answers: Vec<_> = session
+            .messages
+            .iter()
+            .filter_map(|m| match m.blocks.as_slice() {
+                [BlockView::Text(text)] if m.role == Role::Assistant => {
+                    Some((m.id.clone(), text.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(answers, self.own, "answers in {}", self.session);
+        let read: Vec<_> = session
+            .read
+            .iter()
+            .filter(|id| id.starts_with("codex:a-"))
+            .collect();
+        assert_eq!(
+            read,
+            self.inherited
+                .iter()
+                .chain(self.own.iter().map(|(id, _)| id))
+                .collect::<Vec<_>>(),
+            "history in {}",
+            self.session
+        );
+        let events = home.read(|r| r.events(&SessionId::parse(&self.session).unwrap()));
+        let mut usage = Vec::new();
+        let mut kept = Vec::new();
+        for event in events {
+            match event.kind.as_str() {
+                "usage_report" => {
+                    let report: polylogue_model::UsageReport =
+                        serde_json::from_value(event.data).unwrap();
+                    usage.push((report.usage.input.unwrap(), report.usage.output.unwrap()));
+                }
+                "compaction" => {
+                    let boundary: polylogue_model::CompactionBoundary =
+                        serde_json::from_value(event.data).unwrap();
+                    kept.push(
+                        boundary
+                            .kept
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>(),
+                    );
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(usage, self.usage, "usage in {}", self.session);
+        assert_eq!(kept, self.kept);
+    }
+}

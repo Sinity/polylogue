@@ -508,8 +508,11 @@ impl Delivery<'_> {
                 )
                 .unwrap();
                 for _ in 0..rows {
-                    conn.execute("INSERT INTO kept(body) VALUES ('a row')", [])
-                        .unwrap();
+                    conn.execute(
+                        "INSERT INTO kept(body) SELECT printf('row %d', count(*) + 1) FROM kept",
+                        [],
+                    )
+                    .unwrap();
                 }
             }
         }
@@ -754,7 +757,7 @@ pub fn chatgpt_export(name: &str, count: usize) -> File {
 
 /// A later ChatGPT export of the same `count` conversations, for
 /// `exports/<name>`: each restates its message and now ends at a reply to
-/// it, and the first was branched into a conversation of its own that
+/// it. The second prompt has changed. The first was branched into a conversation of its own that
 /// restates that message beside the conversation it came from (a joint
 /// export's shared node).
 pub fn newer_chatgpt_export(name: &str, count: usize) -> File {
@@ -768,7 +771,7 @@ pub fn newer_chatgpt_export(name: &str, count: usize) -> File {
             "mapping": {
                 m.clone(): {"id": m, "parent": null, "children": [reply],
                     "message": {"id": m, "author": {"role": "user"},
-                        "content": {"content_type": "text", "parts": [format!("export text {n} ").repeat(20)]},
+                        "content": {"content_type": "text", "parts": [if n == 1 { "revised prompt".to_owned() } else { format!("export text {n} ").repeat(20) }]},
                         "create_time": 1_700_000_000 + n as u64}},
                 reply: {"id": reply, "parent": m, "children": [],
                     "message": {"id": reply, "author": {"role": "assistant"},
@@ -779,7 +782,22 @@ pub fn newer_chatgpt_export(name: &str, count: usize) -> File {
     let mut conversations: Vec<_> = (0..count)
         .map(|n| conversation(format!("conversation-{n}"), n, &format!("a{n}")))
         .collect();
-    conversations.push(conversation("conversation-0-branch".into(), 0, "b0"));
+    // The branch lists the result before its call. A back edge in the
+    // children must neither loop nor emit the call twice.
+    use serde_json::json;
+    let mut branch = conversation("conversation-0-branch".into(), 0, "b0");
+    let nodes = &mut branch["mapping"];
+    nodes["m0"]["children"] = json!(["run"]);
+    nodes["b0"]["parent"] = json!("output");
+    nodes["b0"]["message"]["content"] = json!({"content_type":"multimodal_text","parts":[
+        "reply b0", {"content_type":"image_asset_pointer","asset_pointer":format!("file-service://file-{count}")}]});
+    nodes["output"] = json!({"id":"output","parent":"run","children":["b0","run"],
+        "message":{"id":"output","author":{"role":"tool","name":"python"},
+            "create_time":1_700_000_300,"content":{"content_type":"execution_output","text":count.to_string()}}});
+    nodes["run"] = json!({"id":"run","parent":"m0","children":["output"],
+        "message":{"id":"run","author":{"role":"assistant"},"recipient":"python",
+            "create_time":1_700_000_200,"content":{"content_type":"code","language":"python","text":format!("print({count})")}}});
+    conversations.push(branch);
     File {
         path: Path::new(EXPORTS).join(name),
         bytes: serde_json::to_vec(&conversations).expect("an export"),

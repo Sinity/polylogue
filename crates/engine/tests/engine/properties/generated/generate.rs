@@ -16,6 +16,7 @@ use polylogue_testkit::activity::{
     ToolResult, Transcript,
 };
 use polylogue_testkit::schedule::{Interruption, Schedule, ScheduleStep, is_export, is_rollout};
+use polylogue_testkit::view::RolloutView;
 use proptest::prelude::*;
 use serde_json::json;
 
@@ -56,11 +57,18 @@ pub fn delivered_activity() -> impl Strategy<Value = (Activity, Vec<File>, Sched
     })
 }
 
+#[derive(Debug, Clone)]
+pub struct Providers {
+    pub rollouts: Vec<RolloutView>,
+    pub conversations: usize,
+    pub newer: bool,
+}
+
 /// An activity's Claude Code files beside Codex rollouts and sometimes a
 /// ChatGPT export, a newer one restating its conversations, and a
 /// Claude.ai export, with a schedule for them all: the exports are
 /// imported in any order among the other files.
-pub fn delivered_files() -> impl Strategy<Value = (Vec<File>, Schedule)> {
+pub fn delivered_files() -> impl Strategy<Value = (Vec<File>, Schedule, Providers)> {
     (
         activity(),
         prop::collection::vec(any::<u8>(), 0..96),
@@ -69,7 +77,8 @@ pub fn delivered_files() -> impl Strategy<Value = (Vec<File>, Schedule)> {
     )
         .prop_flat_map(|(activity, choices, conversations, (newer, claude_ai))| {
             let mut files = activity.claude_code_files();
-            files.extend(rollouts(&mut Choices::new(choices)));
+            let (sources, rollouts) = rollouts(&mut Choices::new(choices));
+            files.extend(sources);
             if conversations > 0 {
                 files.push(polylogue_testkit::schedule::chatgpt_export(
                     "conversations.json",
@@ -92,7 +101,15 @@ pub fn delivered_files() -> impl Strategy<Value = (Vec<File>, Schedule)> {
                 files.push(polylogue_testkit::schedule::gemini_document("document"));
             }
             let schedule = schedule(&files);
-            (Just(files), schedule)
+            (
+                Just(files),
+                schedule,
+                Just(Providers {
+                    rollouts,
+                    conversations,
+                    newer,
+                }),
+            )
         })
 }
 
@@ -101,7 +118,9 @@ pub fn delivered_files() -> impl Strategy<Value = (Vec<File>, Schedule)> {
 /// next call, an answer and a token count. A later rollout is sometimes a
 /// subagent its parent spawned, or one forked from an earlier rollout that
 /// begins with a copy of part of that rollout's history.
-fn rollouts(choices: &mut Choices) -> Vec<File> {
+fn rollouts(choices: &mut Choices) -> (Vec<File>, Vec<RolloutView>) {
+    let mut expected = Vec::<RolloutView>::new();
+    let mut answer_positions = Vec::<Vec<usize>>::new();
     let count = 1 + choices.below(3);
     let mut written: Vec<(String, Vec<String>)> = Vec::new();
     for n in 0..count {
@@ -117,8 +136,20 @@ fn rollouts(choices: &mut Choices) -> Vec<File> {
         // an earlier one with a copy of its history.
         let parent = if n > 0 { choices.below(3) } else { 0 };
         let mut copied = Vec::new();
+        let mut model = RolloutView {
+            session: format!("codex:{thread}"),
+            ..Default::default()
+        };
+        let mut positions = Vec::new();
         if parent > 0 {
-            let (from, lines) = &written[choices.below(n)];
+            let source = choices.below(n);
+            // A copied prefix here has one physical origin.
+            let source = if parent == 2 && !expected[source].inherited.is_empty() {
+                0
+            } else {
+                source
+            };
+            let (from, lines) = &written[source];
             meta["source"] = json!({"subagent": {"thread_spawn": {
                 "parent_thread_id": from, "depth": 1}}});
             meta["parent_thread_id"] = json!(from);
@@ -128,6 +159,13 @@ fn rollouts(choices: &mut Choices) -> Vec<File> {
                 // they were written.
                 let take = 1 + choices.below(lines.len() - 1);
                 copied = lines[1..=take].to_vec();
+                model.inherited = expected[source]
+                    .own
+                    .iter()
+                    .zip(&answer_positions[source])
+                    .take_while(|(_, pos)| **pos <= take)
+                    .map(|((id, _), _)| id.clone())
+                    .collect();
                 meta["forked_from_id"] = json!(from);
                 meta["subagent_history_start_ordinal"] = json!(take + 2);
             }
@@ -143,6 +181,7 @@ fn rollouts(choices: &mut Choices) -> Vec<File> {
             item += 1;
             format!("{kind}-{n}-{item}")
         };
+        let mut total = 0u64;
         for _ in 0..1 + choices.below(4) {
             records.push((
                 "response_item",
@@ -176,22 +215,34 @@ fn rollouts(choices: &mut Choices) -> Vec<File> {
                 }
             }
             records.extend(delayed);
+            let answer = id("a");
+            let text = choices.text();
+            positions.push(lines.len() + records.len());
+            model.own.push((format!("codex:{answer}"), text.clone()));
             records.push((
                 "response_item",
-                json!({"type": "message", "id": id("a"), "role": "assistant",
-                    "content": [{"type": "output_text", "text": choices.text()}]}),
+                json!({"type": "message", "id": answer, "role": "assistant",
+                    "content": [{"type": "output_text", "text": text}]}),
             ));
-            let total = lines.len() + records.len();
+            let last = (lines.len() + records.len()) as u64;
+            total += last;
+            model.usage.push((10 * last, last));
             records.push((
                 "event_msg",
                 json!({"type": "token_count", "rate_limits": null, "info": {
                     "total_token_usage": {"input_tokens": 10 * total, "cached_input_tokens": 0,
                         "output_tokens": total, "reasoning_output_tokens": 0,
                         "total_tokens": 11 * total},
-                    "last_token_usage": {"input_tokens": 10, "cached_input_tokens": 0,
-                        "output_tokens": 1, "reasoning_output_tokens": 0, "total_tokens": 11}}}),
+                    "last_token_usage": {"input_tokens": 10 * last, "cached_input_tokens": 0,
+                        "output_tokens": last, "reasoning_output_tokens": 0, "total_tokens": 11 * last}}}),
             ));
+            if model.own.len() == 1 {
+                model.kept.push(vec![format!("codex:{answer}")]);
+                records.push(("compacted", json!({"replacement_history":[{"id":answer, "type":"message", "role":"assistant"}]})));
+            }
         }
+        expected.push(model);
+        answer_positions.push(positions);
         for (kind, payload) in records {
             let i = lines.len();
             lines.push(format!(
@@ -201,7 +252,7 @@ fn rollouts(choices: &mut Choices) -> Vec<File> {
         }
         written.push((thread, lines));
     }
-    written
+    let files = written
         .into_iter()
         .enumerate()
         .map(|(n, (thread, lines))| File {
@@ -213,7 +264,8 @@ fn rollouts(choices: &mut Choices) -> Vec<File> {
             .into(),
             bytes: lines.concat().into_bytes(),
         })
-        .collect()
+        .collect();
+    (files, expected)
 }
 
 /// A schedule for `files`. Each watched file is written whole or cut at up
