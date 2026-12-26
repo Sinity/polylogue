@@ -84,7 +84,7 @@ impl Cache {
         let sql = format!(
             "SELECT o.last_active_at, {}, {} FROM session o
              WHERE o.pk=?1 AND o.last_active_at IS NOT NULL",
-            crate::measure::cost_of("o.pk"),
+            session_sql::own_cost("o"),
             session_sql::span("o", "wall_ms")
         );
         let mut figures = conn.prepare_cached(&sql)?;

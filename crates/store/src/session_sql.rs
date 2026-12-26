@@ -533,6 +533,10 @@ pub fn open_items(s: &str) -> String {
         ),
     )
 }
+pub(crate) fn own_cost(s: &str) -> String {
+    crate::measure::cost_of(&format!("{s}.pk"))
+}
+
 pub fn outlier(s: &str) -> String {
     format!("pl_outlier({s}.pk)")
 }
