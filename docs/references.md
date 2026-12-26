@@ -84,7 +84,7 @@ Where text cites, a source may be given as a message and a quotation instead of 
 
 The shared language's `answer:<id>` form is refused with `did you mean: polylogue run:<id> read`; typed `annotation:<id>` and `alternate:<id>` spellings are refused with the corresponding `annotation:<id>` and `alternate:<id>` lines. The correction keeps an exact revision, part and span when present. Row numbers that reach the daemon are refused with "row numbers are resolved by the command line".
 
-Query and read preparation match provider conversation URLs using the origin declarations' hosts, conversation paths and account/project prefixes. Supported `www` aliases and an optional trailing slash name the same session. Native ID segments retain their literal spelling, including percent escapes; neither a query string nor a browser fragment changes the selected physical session. Extra or embedded path segments and lookalike hosts do not name a declared conversation page.
+Prompt hooks, reads and queries recognize the same provider conversation URLs. Use `https://` and a declared host without credentials or a port. Use the provider's conversation path and optional account or project prefix. Gemini and AI Studio account numbers contain only ASCII digits. Supported `www` aliases and an optional trailing slash name the same session. Native ID segments retain their literal spelling, including percent escapes; neither a query string nor a browser fragment changes the selected physical session. Extra or embedded path segments and lookalike hosts do not name a declared conversation page.
 
 ### Reserved words
 

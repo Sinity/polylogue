@@ -187,7 +187,7 @@ impl CompositionWork<'_, '_> {
         &mut self,
         (parent, child, kind, reason): &RelationKey,
     ) -> Result<Vec<crate::lineage::Relation>> {
-        struct Stated {
+        struct LinkStatement {
             input: String,
             input_pk: i64,
             chain: i64,
@@ -196,7 +196,7 @@ impl CompositionWork<'_, '_> {
             link: Link,
         }
         // The statements by their shown coordinates.
-        let mut by_coordinates = BTreeMap::<Vec<u8>, Vec<Stated>>::new();
+        let mut by_coordinates = BTreeMap::<Vec<u8>, Vec<LinkStatement>>::new();
         for stated_child in self.reducer.ids.stated(child)? {
             let rows = self
                 .tx()
@@ -224,7 +224,7 @@ impl CompositionWork<'_, '_> {
                 by_coordinates
                     .entry(parses::link_statement(&link)?)
                     .or_default()
-                    .push(Stated {
+                    .push(LinkStatement {
                         input,
                         input_pk,
                         chain,

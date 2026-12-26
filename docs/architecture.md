@@ -87,13 +87,17 @@ words keep their ordinary sense and are explained where they are used.
 - **Harness**: the program that runs a model and writes session files (Claude Code, Codex) ([capture](capture.md)).
 - **Route**: one way a conversation reached the archive (`live`, `capture`, `export`, ...) ([sessions](sessions.md#one-conversation-through-several-routes)).
 - **Parse**: what a parser, at its parser version, makes of one chain ([archive](archive.md#parses)).
+- **Parser version**: the combination of the named components that determine a parser's output. A `ParserPart` names one component and its version. A `ParsePart` holds the rows and byte range from one step of a parse.
 - **Chain state**: no parse yet, parsed to a length, or failed with a reason; a chain whose state differs from its stored length or parser version is pending ([archive](archive.md#parser-versions)).
 - **Statement**: what one parse says about one message, event, document or link; several inputs can state the same message, and composition chooses one statement to show, the **chosen statement**, with other statements supplying individual fields ([composition](#composition)).
+- **Stated** means recorded directly by the source, as with a working directory supplied by a tool. A **restated** message appears again in another history (`CopyMode::Restated`). During reparse the writer also tracks which old message and event keys the replacement states again (`Restated`), so it can withdraw the missing ones.
 - **Commit position**: the commit numbers of `inputs.db` and `authored.db` an index has taken in; two builds at the same commit position give the same replies ([durability](#durability)).
 - **Snapshot lock**: the short lock that lets a read start on one consistent set of files: archive commits, full-text commits and an index switch take it while becoming visible, and a read takes it only to start. Index commits take no lock ([index commits](#index-commits)).
 - **Index generation**: one index directory under `index/`; a rebuild makes a new generation beside the serving one and switches to it when caught up ([the index file](#durability)).
 - **Catch-up**: parsing pending chains into the serving index, newest first ([one path](#one-path)).
 - **Rebuilding the index**: catch-up started from an empty index, or from an emptied table group ([index groups](#the-indexs-table-groups)).
+- **Input state** during catch-up: idle, parsing or publishing. A worker can take another input while the writer finishes publishing the first. The same input waits for the outcome.
+- **Host incarnation**: the ID of one launch of a stdio host. Reattachment checks it along with the session ID so an old permission cannot reach a new process ([session control](session-control.md)).
 - **Logical session**: a session together with its forks, spawns, continuations and resumes; the default unit ([sessions](sessions.md#logical-sessions)).
 - **Reference**: a name for exactly one thing (`session:codex:…`, `query:NAME`) ([references](references.md)).
 - **Selection**: the first argument of a line: a query in quotes, a reference, a row number or a saved name ([query](query.md)).
@@ -102,9 +106,17 @@ words keep their ordinary sense and are explained where they are used.
 - **Annotation**: anything a person or agent wrote about the archive: notes, tags, judgments, settings ([annotations](annotations.md)).
 - **Receipt**: the record that something was accepted, kept with what it did, so a repeated request gets the same answer: an authored step's, a browser capture's, a hook delivery's ([annotations](annotations.md), [browser host](capture.md#browser-host), [agent context](agent-context.md)).
 - **Settled**: with nothing left to compute: a settled index has taken in every stored input and written its summaries and search entries; a session's settled live state follows its last stored event.
-- **Resident set**: the sessions the daemon keeps decoded in memory because they are likely to be read next ([the daemon's cache](operations.md#the-daemons-cache)).
+- **Resident set**: the sessions the daemon keeps decoded for likely reads. `daemon.resident_memory` budgets those sessions in bytes, subject to the process allowance ([the daemon's cache](operations.md#the-daemons-cache)).
 - **Page** and **slot**: a named arrangement of the archive, and one placed item on it ([pages](pages.md)).
 - **Brief**: context packaged under a token budget for an agent ([agent context](agent-context.md)).
+
+To **admit** work is to accept it for processing. A receipt can acknowledge
+that step before the result is visible. A **proof** is the evidence for a
+specific check, such as a matching request digest. A **witness** is one
+record that establishes a condition, such as an earlier owner of a message.
+A **lease** on a browser turn is a temporary claim to execute it. In Claude
+Code records the **carrier** is the session whose file contains a record.
+Its ID alone cannot establish which nested agent did the work.
 
 The Morrow example archive and goldens are defined in [testing](testing.md#test-data); the
 words of Polylogue on Sinex are defined in [primary mode](primary-mode.md).
@@ -794,6 +806,10 @@ and passes it, with a `Clock`, to every component. Libraries never read the
 environment or the system time zone, and no component has a default
 constructor for a setting. A time zone is resolved to a named zone or the
 daemon refuses to start; paths are absolute.
+
+The process entry point starts thread accounting unconditionally. It also
+reads [development logging switches](development.md), including
+`POLYLOGUE_LOG_PERFORMANCE`, once before starting workers.
 
 - **The logical day** is one `DaySetting`, a named zone and a start time
   (default 04:00), with one implementation in the common

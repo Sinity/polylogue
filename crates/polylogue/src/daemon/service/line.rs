@@ -435,7 +435,7 @@ fn named_selection(text: &str, steps: &[Step]) -> Option<Reference> {
 /// or not the archive holds it yet. Any other text, a saved query's name
 /// included, is a query.
 fn named(text: &str) -> Option<Reference> {
-    if let Some(session) = polylogue_sources::origin::conversation_session(text) {
+    if let Some(session) = polylogue_sources::origin::conversation_reference(text) {
         return Some(Reference::Session(session));
     }
     parse_selection_reference(text).ok().filter(|reference| {

@@ -184,7 +184,7 @@ fn a_capture_before_the_walk_opens_keeps_its_priority() {
 
 #[cfg(feature = "faults")]
 #[test]
-fn publication_lease_outlives_worker_and_rollback_retries_only_after_release() {
+fn publication_outlives_worker_and_rollback_retries_only_after_release() {
     for fail_suffix in [false, true] {
         rolled_back_prefix(fail_suffix);
     }
@@ -259,7 +259,7 @@ fn publication_holds_input_without_holding_pool_and_coalesces_reconsideration() 
                     && e.catch_up
                         .inputs
                         .get(&input)
-                        .is_some_and(|work| matches!(work.lease, Lease::Publishing(_))))
+                        .is_some_and(|work| matches!(work.state, InputState::Publishing(_))))
             },
         )
         .unwrap();
@@ -313,13 +313,13 @@ fn publication_delayed_failure_waits_for_the_admitted_prefix() {
                     return Ok(false);
                 };
                 Ok(e.pool.idle()
-                    && matches!(&work.lease, Lease::Publishing(done) if done.chain.receipt().is_some()))
+                    && matches!(&work.state, InputState::Publishing(done) if done.chain.receipt().is_some()))
             },
         )
         .unwrap();
     assert!(fault::wait_held_within(Duration::from_secs(10)));
-    let Lease::Publishing(done) = &engine.catch_up.inputs[&input].lease else {
-        panic!("the failed parse must retain its input lease");
+    let InputState::Publishing(done) = &engine.catch_up.inputs[&input].state else {
+        panic!("the input must stay busy after a failed parse");
     };
     let receipt = done.chain.receipt().unwrap().clone();
     assert!(receipt.outcome().is_none());

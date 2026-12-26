@@ -396,7 +396,7 @@ impl CommitResult {
     }
 }
 
-/// The unique resolving end. Unwinding cannot strand a catch-up lease.
+/// The unique resolving end. Unwinding cannot leave an input busy forever.
 pub(super) struct Publisher {
     pub receipt: CommitResult,
     pub progress: Arc<WriterPublication>,

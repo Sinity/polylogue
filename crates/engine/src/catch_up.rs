@@ -55,22 +55,22 @@ fn place(chain: &Pending) -> Place {
 }
 
 /// Only the front of an idle input's plan may appear in the ready order.
-/// An archive change while leased supersedes the plan on release.
+/// An archive change during a parse supersedes the plan once publication ends.
 #[derive(Default)]
 struct InputWork {
     plan: VecDeque<Pending>,
-    lease: Lease,
+    state: InputState,
     /// True if only the list requested a new plan.
     after: Option<bool>,
 }
 
 #[derive(Default)]
-enum Lease {
+enum InputState {
     #[default]
     Idle,
     Parsing,
     /// The final commit may arrive before or after the worker's reply.
-    /// Both it and the outer publication are part of this input's lease.
+    /// Wait for the writer’s reply and any outer publication outcome.
     Publishing(Box<Parsed>),
 }
 
@@ -264,11 +264,11 @@ impl CatchUp {
     }
 
     /// A worker queue can drain between pages. Check this index's
-    /// leases after dispatch: even a parse waiting for room can send
+    /// inputs after dispatch: even a parse waiting for room can send
     /// another part. A yielded parser, however, needs the writer to
     /// publish its checkpoint before it can resume.
     fn finish_batch(&self) {
-        let publishing = |work: &InputWork| matches!(work.lease, Lease::Publishing(_));
+        let publishing = |work: &InputWork| matches!(work.state, InputState::Publishing(_));
         if self.inputs.values().all(publishing) {
             self.writer.parses_drained();
         }
@@ -335,7 +335,7 @@ impl CatchUp {
         let requested: Vec<_> = self
             .inputs
             .iter()
-            .filter(|(_, work)| matches!(work.lease, Lease::Idle) && work.after.is_some())
+            .filter(|(_, work)| matches!(work.state, InputState::Idle) && work.after.is_some())
             .map(|(input, _)| input.clone())
             .collect();
         for ids in requested.chunks(128) {
@@ -387,8 +387,8 @@ impl CatchUp {
     }
 
     fn release(&mut self, input: &str) {
-        let work = self.inputs.get_mut(input).expect("leased input");
-        work.lease = Lease::Idle;
+        let work = self.inputs.get_mut(input).expect("active input");
+        work.state = InputState::Idle;
         if work.after.is_none() {
             if let Some(next) = work.plan.front() {
                 self.ready.insert(place(next));
@@ -463,7 +463,7 @@ impl CatchUp {
                 continue;
             }
             let chain = work.plan.pop_front().expect("ready chain");
-            work.lease = Lease::Parsing;
+            work.state = InputState::Parsing;
             pool.submit(chain.task(self.writer.clone(), self.results.0.clone()));
         }
         Ok(())
@@ -480,8 +480,8 @@ impl CatchUp {
                     let work = self
                         .inputs
                         .get_mut(&parsed.chain.input.id)
-                        .expect("leased input");
-                    work.lease = Lease::Publishing(parsed);
+                        .expect("active input");
+                    work.state = InputState::Publishing(parsed);
                 }
                 Outcome::Lost {
                     input,
@@ -504,7 +504,7 @@ impl CatchUp {
         }
         let mut resolved = Vec::new();
         for (input, work) in &mut self.inputs {
-            if let Lease::Publishing(parsed) = &mut work.lease
+            if let InputState::Publishing(parsed) = &mut work.state
                 && parsed.advance(false)
                 && parsed
                     .chain
@@ -516,8 +516,8 @@ impl CatchUp {
         }
         for input in resolved {
             let work = self.inputs.get_mut(&input).expect("publishing input");
-            let Lease::Publishing(done) = std::mem::take(&mut work.lease) else {
-                unreachable!("selected a resolved lease");
+            let InputState::Publishing(done) = std::mem::take(&mut work.state) else {
+                unreachable!("selected a finished publication");
             };
             match done.chain.receipt().and_then(|receipt| receipt.outcome()) {
                 None | Some(PublicationOutcome::Visible) => {
