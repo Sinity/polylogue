@@ -2484,7 +2484,7 @@ dependencies = [
 name = "polylogue-sandbox"
 version = "0.1.0"
 dependencies = [
- "libc",
+ "devkit",
  "tempfile",
  "workspace-hack",
 ]
