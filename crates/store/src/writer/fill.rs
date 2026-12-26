@@ -86,12 +86,18 @@ impl IndexWriterThread {
             fill::resolve_messages,
             |step, range| step.messages(range),
         )?;
+        // Each shown ID belongs to exactly one range. Only a resumed
+        // composition can have projections to compare before this pass.
+        let existing = Steps::new(&self.index, INDEX_WRITER, "index start").step(
+            "event rows",
+            self.index.exists("SELECT EXISTS(SELECT 1 FROM event)", []),
+        )?;
         self.compose_ranges(
             "event_parse",
             workers,
             (rx, held_back),
             fill::resolve_events,
-            |step, range| step.events(range),
+            |step, range| step.events(range, existing),
         )?;
         self.fill_step(|context| {
             let mut step = fill::FillStep::new(context);
@@ -116,7 +122,7 @@ impl IndexWriterThread {
             &mut std::collections::VecDeque<IndexWriterMessage>,
         ),
         resolve: fn(&Connection, (i64, i64)) -> Result<fill::Resolved<T>>,
-        write: fn(&mut fill::FillStep<'_, '_>, fill::Resolved<T>) -> Result<()>,
+        write: impl Fn(&mut fill::FillStep<'_, '_>, fill::Resolved<T>) -> Result<()>,
     ) -> std::result::Result<(), StepFailed> {
         let ranges = Steps::new(&self.index, INDEX_WRITER, "index start")
             .step("ranges", fill::ranges(&self.index, table))?;

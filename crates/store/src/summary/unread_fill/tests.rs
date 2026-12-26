@@ -88,12 +88,18 @@ fn an_end_stopped_at_any_step_goes_on_from_there() {
                 .map(|(n, name)| said(session, &format!("{session}-{name}"), 1_000 * n as i64))
                 .collect();
             let after = messages[messages.len() / 2].id.to_string();
-            w.events = vec![crate::fixture::writer::event(
-                &format!("claude-code:{session}"),
-                names[0],
-                500,
-                Some(&after),
-            )];
+            // Cross a commit boundary within the event pass as well.
+            // A restart may find only a prefix of the projections.
+            w.events = (0..8)
+                .map(|n| {
+                    crate::fixture::writer::event(
+                        &format!("claude-code:{session}"),
+                        names[0],
+                        500 + n,
+                        Some(&after),
+                    )
+                })
+                .collect();
             w.write(session, messages);
         }
         w.writer.flush().unwrap();
@@ -154,6 +160,11 @@ fn repeated_sources_in_a_fill_share_their_rows_and_keep_their_order() {
                 said("s", "d", 105),
             ];
             rows.push(said("s", source, 80));
+            // The same four events straddle ranges and occur again in
+            // later inputs, next to one distinct event per input.
+            archive.events = ["a", "b", "c", "d", source]
+                .map(|kind| crate::fixture::writer::event("claude-code:s", kind, 120, None))
+                .into();
             archive.write_from_underived(source, session, rows);
         }
         archive.writer.flush().unwrap();
@@ -163,6 +174,8 @@ fn repeated_sources_in_a_fill_share_their_rows_and_keep_their_order() {
     filled.writer.index_filled();
     filled.writer.summarize().unwrap();
     assert_eq!(count(&filled, "SELECT count(*) FROM message"), 7);
+    assert_eq!(count(&filled, "SELECT count(*) FROM event_parse"), 15);
+    assert_eq!(count(&filled, "SELECT count(*) FROM event"), 7);
     assert_eq!(
         count(
             &filled,
@@ -188,4 +201,44 @@ fn repeated_sources_in_a_fill_share_their_rows_and_keep_their_order() {
         "{:?}",
         compared.differences
     );
+}
+
+/// Whichever range owns an event, it must see both the direct statement
+/// and the one renamed by a session binding in the other range.
+#[test]
+fn an_event_shared_across_ranges_keeps_both_sources_after_renaming() {
+    use crate::fixture::writer::{event, sid};
+    use polylogue_model::{Session, SessionKind};
+    for order in [["s", "copy"], ["copy", "s"]] {
+        let mut w = WriterArchive::preparing();
+        for name in order {
+            let mut session = Session::new(sid(name), SessionKind::Main);
+            if name == "s" {
+                session.aliases.push(sid("copy"));
+            }
+            w.events = (0..6)
+                .map(|at| event(&format!("claude-code:{name}"), "sample", at, None))
+                .collect();
+            w.write_from_underived(name, session, vec![]);
+        }
+        assert!(w.writer.flush().unwrap().errors.is_empty());
+        w.writer.index_filled();
+        assert!(w.writer.flush().unwrap().errors.is_empty());
+        w.writer.summarize().unwrap();
+        assert_eq!(
+            count(
+                &w,
+                "SELECT count(*) FROM event_parse WHERE shown_as IS NOT NULL"
+            ),
+            6
+        );
+        assert_eq!(count(&w, "SELECT count(*) FROM event"), 6);
+        assert_eq!(
+            count(
+                &w,
+                "SELECT count(*) FROM event e JOIN event_parse p ON coalesce(p.shown_as,p.event_id)=e.id"
+            ),
+            12
+        );
+    }
 }

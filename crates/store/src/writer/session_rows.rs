@@ -610,6 +610,7 @@ impl<'c> CompositionWork<'_, 'c> {
             released_groups,
             replaced: _,
             counter: _,
+            storing: _,
             // Composed with each chain (`rows::Pending::finish_chains`).
             directories: _,
         } = touched;

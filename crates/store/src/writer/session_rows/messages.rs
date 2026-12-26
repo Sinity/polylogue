@@ -293,18 +293,21 @@ fn known_statements(
     conn: &Connection,
     ids: &[&str],
     (input, chain): (i64, i64),
+    new_input: bool,
 ) -> Result<HashMap<String, KnownStatements>> {
     let mut found = HashMap::<String, KnownStatements>::new();
     if ids.is_empty() {
         return Ok(found);
     }
     let list = serde_json::to_string(ids)?;
-    for existing in statements(conn, &THIS_CHAIN_STATEMENTS, params![list, input, chain])? {
-        found
-            .entry(existing.id.clone())
-            .or_default()
-            .this_chain
-            .push(existing);
+    if !new_input {
+        for existing in statements(conn, &THIS_CHAIN_STATEMENTS, params![list, input, chain])? {
+            found
+                .entry(existing.id.clone())
+                .or_default()
+                .this_chain
+                .push(existing);
+        }
     }
     let mut query = conn.prepare_cached(INDEPENDENT_STATEMENTS)?;
     let mut rows = query.query(params![list, input, chain])?;
@@ -892,7 +895,7 @@ pub(in crate::writer) fn withdraw_unrestated(
         if page.is_empty() {
             return Ok(());
         }
-        for found in known_statements(tx, &page, (input_pk, chain))?.into_values() {
+        for found in known_statements(tx, &page, (input_pk, chain), false)?.into_values() {
             for existing in &found.this_chain {
                 if restated.messages.get(&existing.session_key()) == Some(&false) {
                     parent_facts(
@@ -1351,12 +1354,13 @@ impl SourceReader<'_> {
 /// their surviving messages or events.
 fn select_edits(
     tx: &Connection,
-    source: (i64, i64),
+    chain: &parses::Chain<'_>,
     step: &PreparedPart,
     groups: &mut crate::content::StoredGroupRows<'_>,
     touched: &mut ChangedNames,
     stored: &mut crate::content::Reader,
 ) -> Result<Vec<Edit>> {
+    let source = (chain.input_pk, chain.chain);
     let mut reader = SourceReader {
         step,
         group_matches: HashMap::new(),
@@ -1371,7 +1375,7 @@ fn select_edits(
             break;
         }
         let ids: Vec<_> = page.iter().map(|(id, _)| id.as_str()).collect();
-        let mut previous = known_statements(tx, &ids, source)?;
+        let mut previous = known_statements(tx, &ids, source, chain.new_input)?;
         for (id, slots) in page {
             let mut found = previous.remove(&id).unwrap_or_default();
             for (key, slot) in slots {
@@ -1548,14 +1552,7 @@ pub(in crate::writer) fn write(
         return Ok(());
     }
     let mut reader = crate::content::Reader::with_group_cache();
-    let edits = select_edits(
-        tx,
-        (chain.input_pk, chain.chain),
-        step,
-        groups,
-        touched,
-        &mut reader,
-    )?;
+    let edits = select_edits(tx, chain, step, groups, touched, &mut reader)?;
     let texts = step_texts(
         tx,
         step,
