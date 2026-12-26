@@ -15,6 +15,7 @@ struct Inputs {
     commit: i64,
     places: Option<String>,
     sessions: HashMap<i64, Member>,
+    replay: HashSet<i64>,
 }
 
 #[derive(Clone)]
@@ -53,19 +54,36 @@ impl Cache {
         {
             previous = None;
         }
+        // A replay of unchanged rows withholds the wall time. Refresh on
+        // entry and exit, even if the mark itself did not advance a commit.
+        // Other pending sessions can gain partial work spans between reads.
+        let mut replay = HashSet::new();
+        let mut changed = Vec::new();
+        let mut pending = conn.prepare_cached(&format!(
+            "SELECT dd.session_pk, {} FROM summary_pending dd",
+            session_sql::VERSION_ONLY
+        ))?;
+        let mut rows = pending.query([])?;
+        while let Some(row) = rows.next()? {
+            let pk = row.get(0)?;
+            if row.get::<_, bool>(1)? {
+                replay.insert(pk);
+            } else {
+                changed.push(pk);
+            }
+        }
         let changed = if let Some(old) = &previous {
-            // Pending rows can have partial work spans and price their
-            // messages directly. Keep reading them until publication
-            // advances summary_commit_number, even without a new message.
-            Some(
-                conn.prepare_cached(
-                    "SELECT pk FROM session WHERE commit_number>?1
-                     UNION SELECT pk FROM session WHERE summary_commit_number>?1
-                     UNION SELECT session_pk FROM summary_pending",
-                )?
-                .query_map([old.commit], |row| row.get::<_, i64>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?,
-            )
+            changed.extend(replay.symmetric_difference(&old.replay).copied());
+            let mut statement = conn.prepare_cached(
+                "SELECT pk FROM session WHERE commit_number>?1
+                 UNION ALL SELECT pk FROM session WHERE summary_commit_number>?1",
+            )?;
+            for pk in statement.query_map([old.commit], |row| row.get::<_, i64>(0))? {
+                changed.push(pk?);
+            }
+            changed.sort_unstable();
+            changed.dedup();
+            Some(changed)
         } else {
             None
         };
@@ -111,6 +129,7 @@ impl Cache {
                 commit,
                 places,
                 sessions,
+                replay,
             }),
             |old| old.commit > commit,
         );
