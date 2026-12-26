@@ -1,5 +1,5 @@
 //! Schema reports contain structure and counts only.
-use crate::Format;
+use crate::{Format, terminal::inline};
 use serde_json::Value;
 use std::io::{self, Write};
 
@@ -18,12 +18,6 @@ pub fn render(data: &Value, format: Format, out: &mut dyn Write) -> io::Result<(
         crate::terminal::escape(std::str::from_utf8(&text).expect("rendered strings are UTF-8"))
             .as_bytes(),
     )
-}
-
-fn inline(text: &str) -> String {
-    crate::terminal::escape(text)
-        .replace('\n', "\\n")
-        .replace('\t', "\\t")
 }
 
 fn render_text(data: &Value, out: &mut dyn Write) -> io::Result<()> {

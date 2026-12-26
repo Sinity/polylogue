@@ -161,12 +161,12 @@ impl<'a, W: Write> Encoder<'a, W> {
                     encoder.line(&line)?;
                 }
                 if let HeaderKind::Query { query } = &header.kind {
-                    encoder.line(&terminal::escape(&format!("query: {query}")))?;
+                    encoder.line(&format!("query: {query}"))?;
                 }
                 match session_figure_lines(header) {
                     Some(lines) => {
                         for line in lines {
-                            encoder.line(&terminal::escape(&line))?;
+                            encoder.line(&line)?;
                         }
                     }
                     None => {
@@ -256,33 +256,24 @@ impl<'a, W: Write> Encoder<'a, W> {
                 Ok(())
             }
             Format::Terminal | Format::Markdown => {
-                let (out, format, options) = (&mut self.out, self.format, self.options);
                 if let (Some(ended), Some(_)) = (&footer.ended_by, &footer.next) {
                     let line = format!("\n… the page ended at {ended}; the next page continues");
-                    if format == Format::Markdown {
-                        writeln!(out, "{}", markdown_escape(&line))?;
-                    } else {
-                        writeln!(out, "{}", terminal::escape(&line))?;
-                    }
+                    self.line(&line)?;
                 }
                 if footer.referenced_by.is_empty() {
                     return Ok(());
                 }
-                let heading = if format == Format::Markdown {
+                let heading = if self.format == Format::Markdown {
                     format!("\n## {CITED_AND_LINKED}")
                 } else {
                     format!("\n{CITED_AND_LINKED}")
                 };
-                writeln!(out, "{heading}")?;
+                writeln!(self.out, "{heading}")?;
                 for reference in &footer.referenced_by {
                     let line = format!("{} · {}", reference.reference, reference.role);
-                    if format == Format::Markdown {
-                        writeln!(out, "{}", markdown_escape(&line))?;
-                    } else {
-                        writeln!(out, "{}", terminal::escape(&line))?;
-                    }
+                    self.line(&line)?;
                     if let Some(call) = &reference.open {
-                        writeln!(out, "{}", follow_up_text(options, call)?)?;
+                        writeln!(self.out, "{}", self.call_text(call)?)?;
                     }
                 }
                 Ok(())
@@ -847,16 +838,7 @@ impl serde_json::ser::Formatter for ArchiveFormatter {
         writer: &mut W,
         fragment: &str,
     ) -> io::Result<()> {
-        let mut start = 0;
-        for (index, c) in fragment.char_indices() {
-            if matches!(c,'\u{7f}'..='\u{9f}'|'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
-            {
-                writer.write_all(&fragment.as_bytes()[start..index])?;
-                write!(writer, "\\u{:04x}", c as u32)?;
-                start = index + c.len_utf8();
-            }
-        }
-        writer.write_all(&fragment.as_bytes()[start..])
+        terminal::write_json_fragment(writer, fragment)
     }
 }
 fn json(out: &mut dyn Write, value: &impl Serialize) -> io::Result<()> {
