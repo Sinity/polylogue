@@ -637,6 +637,28 @@ impl Reader<'_> {
         Ok(out)
     }
 
+    /// Walk a range in transcript order, dropping each decoded window before
+    /// fetching the next. Resident reads also check cancellation between windows.
+    pub fn visit_items<B>(
+        &self,
+        session_pk: i64,
+        mut range: std::ops::Range<u64>,
+        mut visit: impl FnMut(StoredEntry) -> ControlFlow<B>,
+    ) -> Result<Option<B>> {
+        while !range.is_empty() {
+            self.check()?;
+            let rows = self.item_window(session_pk, range.clone(), true, 256, |_| true)?;
+            let Some(last) = rows.last() else { break };
+            range.start = last.seq + 1;
+            for row in rows {
+                if let ControlFlow::Break(value) = visit(row) {
+                    return Ok(Some(value));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// The counts of the entries before `seq`: those stored on its unit's
     /// first entry and the unit's entries before it.
     pub fn item_counts_before(&self, session_pk: i64, seq: u64) -> Result<ItemCounts> {
@@ -654,9 +676,10 @@ impl Reader<'_> {
         };
         let mut counts = decode_counts(&counts)?;
         let first = counter(first)?;
-        for stored in self.item_window(session_pk, first..seq, true, usize::MAX, |_| true)? {
+        self.visit_items(session_pk, first..seq, |stored| {
             counts.add(&stored.entry, stored.class);
-        }
+            ControlFlow::<()>::Continue(())
+        })?;
         Ok(counts)
     }
 
@@ -685,21 +708,45 @@ impl Reader<'_> {
                 .optional()?
                 .map(counter)
                 .transpose()?),
-            EntryKey::Message { message, block } => {
-                let Some(header) = self.item_header(session_pk, message)? else {
-                    return Ok(None);
-                };
-                if block.is_none() {
-                    return Ok(Some(header));
+            EntryKey::Message {
+                message,
+                block: None,
+            } => self.item_header(session_pk, message),
+            EntryKey::Message {
+                message,
+                block: Some(wanted),
+            } => self.visit_message_blocks(session_pk, message, |seq, block| {
+                if block == *wanted {
+                    ControlFlow::Break(seq)
+                } else {
+                    ControlFlow::Continue(())
                 }
-                let end = self.item_unit_end(session_pk, header)?;
-                Ok(self
-                    .item_window(session_pk, header..end, true, usize::MAX, |_| true)?
-                    .into_iter()
-                    .find(|stored| &stored.entry.key == key)
-                    .map(|stored| stored.seq))
-            }
+            }),
         }
+    }
+
+    /// Visit (transcript position, original block ordinal). Events after a
+    /// message share its span but do not belong to it.
+    pub fn visit_message_blocks<B>(
+        &self,
+        session_pk: i64,
+        message: &MessageId,
+        mut visit: impl FnMut(u64, u64) -> ControlFlow<B>,
+    ) -> Result<Option<B>> {
+        let Some((header, end)) = self.item_message_span(session_pk, message)? else {
+            return Ok(None);
+        };
+        self.visit_items(session_pk, header + 1..end, |row| {
+            if let polylogue_model::read::EntryKey::Message {
+                message: owner,
+                block: Some(block),
+            } = row.entry.key
+                && owner == *message
+            {
+                return visit(row.seq, block);
+            }
+            ControlFlow::Continue(())
+        })
     }
 
     /// The header entry of a message in a session's index.
