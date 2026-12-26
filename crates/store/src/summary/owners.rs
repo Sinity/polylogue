@@ -75,23 +75,6 @@ impl Drop for Claim {
     }
 }
 
-/// Probe at most one checkpoint interval on each side of the change in
-/// the order index. Count ties with the tail. This only affects scheduling:
-/// even a fold forced back to the start has the whole allowance.
-pub(super) fn short_tail(read: &Connection, pk: i64, from: &super::Key) -> Result<bool> {
-    Ok(read
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM event INDEXED BY event_session_order
-                 WHERE session_pk = ?1 AND session_order < ?2 LIMIT 1 OFFSET ?3)
-             AND NOT EXISTS(SELECT 1 FROM event INDEXED BY event_session_order
-                 WHERE session_pk = ?1 AND session_order >= ?2 LIMIT 1 OFFSET ?3)",
-        )?
-        .query_row(
-            params![pk, from.order(), super::ordered::EVERY - 1],
-            |row| row.get(0),
-        )?)
-}
-
 /// Cap the estimate at the first item over the allowance. Charge at
 /// least a KiB per row and account for the decoded payload of wide rows.
 /// Messages, calls and events are counted in their indexes first, so a
