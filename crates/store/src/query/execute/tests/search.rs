@@ -2314,17 +2314,23 @@ fn logical_activity_survives_projection_compound_order_and_cuts() {
 
 #[test]
 fn long_word_queries_count_only_the_matching_messages() {
-    for stem in ["a".repeat(32768), "界".repeat(10923), "short".to_owned()] {
+    for stem in [
+        "short".to_owned(),
+        "a".repeat(32766),
+        "a".repeat(32767),
+        "a".repeat(32768),
+        "界".repeat(10923),
+    ] {
         let x = format!("{stem}x");
         let y = format!("{stem}y");
         let messages = [
-            ("test:a", x.clone()),
-            ("test:b", y),
-            ("test:c", format!("{x}tra")),
+            ("test:a", 3000, x.clone()),
+            ("test:b", 2000, y),
+            ("test:c", 1000, format!("{x}tra")),
         ]
         .into_iter()
-        .map(|(id, body)| {
-            let mut m = said("test:long", id, Role::User, Some(1000), &body);
+        .map(|(id, at, body)| {
+            let mut m = said("test:long", id, Role::User, Some(at), &body);
             m.blocks.push(result_block(id, ToolOutcome::Ok, &body));
             m
         })
@@ -2342,15 +2348,24 @@ fn long_word_queries_count_only_the_matching_messages() {
                 (format!("{stem}z"), vec![]),
             ] {
                 let query = format!("messages where {field}\"{term}\"");
-                let program = crate::query::compile(&query, &options).unwrap();
-                let rows = pages(&reader, &program);
-                let mut actual = ids(&rows);
-                actual.sort_unstable();
-                assert_eq!(actual, expected, "{field} {} bytes", term.len());
-                assert_eq!(
-                    reader.query_count(&program).unwrap(),
-                    Some((expected.len() as u64, 0))
-                );
+                // Each body is one token, so equal scores break by time.
+                for (suffix, wanted) in [
+                    ("", expected.as_slice()),
+                    (" | offset 1", expected.get(1..).unwrap_or_default()),
+                ] {
+                    let program =
+                        crate::query::compile(&format!("{query}{suffix}"), &options).unwrap();
+                    assert_eq!(
+                        ids(&pages(&reader, &program)),
+                        wanted,
+                        "{field} {} bytes{suffix}",
+                        term.len()
+                    );
+                    assert_eq!(
+                        reader.query_count(&program).unwrap(),
+                        Some((wanted.len() as u64, 0))
+                    );
+                }
             }
         }
     }
