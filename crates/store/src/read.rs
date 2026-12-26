@@ -55,6 +55,7 @@ pub use pending_chains::{FailedChain, PendingChain};
 pub(crate) use tool_pairs::tool_result_reference;
 mod notices;
 mod order;
+pub(crate) mod outliers;
 mod rows;
 pub(crate) mod session_counts;
 mod snapshot_cache;
@@ -323,6 +324,7 @@ pub struct ReadPool {
     cache_kib: i64,
     counts: Mutex<crate::query::execute::CountCache>,
     side_files: snapshot_cache::SnapshotCache<(i64, Vec<SideFiles>)>,
+    outliers: Arc<outliers::Cache>,
     session_counts: snapshot_cache::SnapshotCache<session_counts::Count>,
     /// Wakes waiting checkouts when the access scope changes.
     _scope_wake: Arc<scope::ResetWake>,
@@ -671,6 +673,7 @@ impl ReadPool {
             cache_kib,
             counts: Mutex::default(),
             side_files: Default::default(),
+            outliers: Default::default(),
             session_counts: Default::default(),
             _scope_wake: scope_wake,
             index_files,
@@ -920,6 +923,7 @@ impl ReadPool {
             Some((connection, functions)) => (Some(connection), functions),
             None => (None, crate::sql_functions::ReadFunctions::default()),
         };
+        functions.checkout(scope.clone(), Arc::clone(&self.outliers));
         // Hold the slot before the open and BEGIN, which can fail. Every
         // failure releases the slot and wakes a waiter, including a racing close.
         let reader = Reader {
