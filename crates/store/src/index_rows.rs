@@ -152,9 +152,35 @@ fn table_query(conn: &Connection, table: &str) -> Result<String> {
 type Digest = [u8; 16];
 
 fn digest(row: &str) -> Digest {
+    term_key(row.as_bytes())
+}
+
+pub(crate) fn term_key(bytes: &[u8]) -> Digest {
     let mut out = [0; 16];
-    out.copy_from_slice(&blake3::hash(row.as_bytes()).as_bytes()[..16]);
+    out.copy_from_slice(&blake3::hash(bytes).as_bytes()[..16]);
     out
+}
+
+/// Both readers visit a document's postings in dictionary order and
+/// increasing position within a term. Chain fixed-width records so memory
+/// per document stays small even for very long outputs.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Postings(Digest);
+
+impl std::fmt::Display for Postings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:032x}", u128::from_be_bytes(self.0))
+    }
+}
+
+impl Postings {
+    pub(crate) fn push(&mut self, term: Digest, position: u32) {
+        let mut record = [0; 36];
+        record[..16].copy_from_slice(&self.0);
+        record[16..32].copy_from_slice(&term);
+        record[32..].copy_from_slice(&position.to_le_bytes());
+        self.0 = term_key(&record);
+    }
 }
 
 /// One index opened for comparison, with its full-text files attached.
@@ -231,56 +257,29 @@ impl Opened {
         Ok(())
     }
 
-    /// The terms of one full-text index, over all its files when it is one
-    /// of the search files' indexes: each with how many rows hold it and
-    /// how often it occurs.
+    /// The auxiliary indexes have only vocabulary comparisons.
     fn terms(&self, index: &str, mut each: impl FnMut(&str)) -> Result<()> {
-        if index == "search prose" {
-            if let Some(prose) = crate::search::files::prose(&self.conn)? {
-                prose.snapshot()?.terms(|term, rows, occurrences| {
-                    each(&format!(
-                        "term={term:?} rows={rows} occurrences={occurrences}"
-                    ));
-                })?;
-            }
-            return Ok(());
-        }
-        let schemas: Vec<String> = match index.strip_prefix("search ") {
-            Some(_) if !crate::search::files::attached(&self.conn)? => return Ok(()),
-            Some(_) => (0..crate::search::files::FILES)
-                .map(crate::search::files::schema)
-                .collect(),
-            None => vec!["main".to_owned()],
-        };
-        let fts = index.trim_start_matches("search ");
-        let mut terms = BTreeMap::<String, (i64, i64)>::new();
-        for schema in &schemas {
-            let vocabulary = format!("terms_{schema}_{fts}");
-            self.conn.execute_batch(&format!(
-                "CREATE VIRTUAL TABLE IF NOT EXISTS temp.{vocabulary}
-                 USING fts5vocab({schema}, {fts}, 'row')"
-            ))?;
-            let mut statement = self
-                .conn
-                .prepare(&format!("SELECT term, doc, cnt FROM temp.{vocabulary}"))?;
-            let mut rows = statement.query([])?;
-            while let Some(row) = rows.next()? {
-                let term = terms.entry(row.get(0)?).or_default();
-                term.0 += row.get::<_, i64>(1)?;
-                // An index that keeps no positions counts no occurrences.
-                term.1 += row.get::<_, Option<i64>>(2)?.unwrap_or(0);
-            }
-        }
-        for (term, (rows, occurrences)) in terms {
+        self.conn.execute_batch(&format!(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS temp.terms_{index}
+             USING fts5vocab(main, {index}, 'row')"
+        ))?;
+        let mut statement = self.conn.prepare(&format!(
+            "SELECT term, doc, coalesce(cnt,0) FROM temp.terms_{index}"
+        ))?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let term: String = row.get(0)?;
+            let count: i64 = row.get(1)?;
+            let occurrences: i64 = row.get(2)?;
             each(&format!(
-                "term={term:?} rows={rows} occurrences={occurrences}"
+                "term={term:?} rows={count} occurrences={occurrences}"
             ));
         }
         Ok(())
     }
 
     /// The entries of one full-text index over all its files, each as its
-    /// text's hash and token counts; or the files' totals added up.
+    /// text's hash, token counts and positional postings; or the files' totals added up.
     fn search_rows(&self, table: &str, mut each: impl FnMut(&str)) -> Result<()> {
         if !crate::search::files::attached(&self.conn)? {
             return Ok(());
@@ -319,45 +318,85 @@ impl Opened {
             }
         }
         for schema in &schemas {
-            let mut statement = self.conn.prepare(&format!(
-                "SELECT id, hex(sz) FROM {schema}.{fts}_docsize WHERE id <> 0"
+            // FTS5 streams instances in term, document, offset order. Keep
+            // only a digest per document in this file, never all instances.
+            self.conn.execute_batch(&format!(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS temp.instances_{schema}
+                 USING fts5vocab({schema}, {fts}, 'instance')"
             ))?;
+            let mut postings = HashMap::<i64, Postings>::new();
+            let mut instances = self.conn.prepare(&format!(
+                "SELECT term, doc, offset FROM temp.instances_{schema}"
+            ))?;
+            let mut rows = instances.query([])?;
+            let mut previous = Vec::new();
+            let mut key = [0; 16];
+            while let Some(row) = rows.next()? {
+                let term = row
+                    .get_ref(0)?
+                    .as_bytes()
+                    .map_err(|e| crate::StoreError::stored(0, e.to_string()))?;
+                if previous != term {
+                    previous.clear();
+                    previous.extend_from_slice(term);
+                    key = term_key(term);
+                }
+                postings
+                    .entry(row.get(1)?)
+                    .or_default()
+                    .push(key, row.get(2)?);
+            }
+            let mut statement = self
+                .conn
+                .prepare(&format!("SELECT id, hex(sz) FROM {schema}.{fts}_docsize"))?;
             let mut rows = statement.query([])?;
             while let Some(row) = rows.next()? {
                 let id: i64 = row.get(0)?;
-                let text = hashes
-                    .get(&id)
-                    .map_or_else(|| format!("no text row {id}"), Clone::clone);
-                each(&format!("text={text} tokens={}", row.get::<_, String>(1)?));
+                let text = if id == 0 {
+                    "statistics".to_owned()
+                } else {
+                    hashes
+                        .get(&id)
+                        .map_or_else(|| format!("no text row {id}"), Clone::clone)
+                };
+                let words = postings.remove(&id).unwrap_or_default();
+                each(&format!(
+                    "text={text} tokens={} postings={words}",
+                    row.get::<_, String>(1)?
+                ));
+            }
+            for (id, words) in postings {
+                each(&format!(
+                    "missing docsize for {:?} postings={words}",
+                    hashes.get(&id)
+                ));
             }
         }
         Ok(())
     }
 
-    /// The prose entries, each by the block that owns it as every index
-    /// names it.
+    /// Resolve physical keys only after accumulating positions, once per
+    /// live entry. Segment, document and database row numbers can all change.
     fn prose_rows(&self, mut each: impl FnMut(&str)) -> Result<()> {
         let Some(prose) = crate::search::files::prose(&self.conn)? else {
             return Ok(());
         };
-        crate::search::prose::table::attach(&self.conn, prose)?;
         let mut statement = self.conn.prepare(
-            "SELECT p.kind, CASE WHEN p.kind = 3 THEN (SELECT id FROM document WHERE pk = p.message)
-                      ELSE (SELECT id FROM message WHERE pk = p.message) END,
-                    CASE WHEN p.kind = 3 THEN p.block
-                      ELSE (SELECT position FROM block WHERE pk = p.block) END,
-                    (SELECT id FROM session WHERE pk = p.session),
-                    p.at, p.at_until, p.own, p.eligible, p.length
-             FROM prose(NULL) p",
+            "SELECT ?1, CASE WHEN ?1 = 3 THEN (SELECT id FROM document WHERE pk = ?3)
+                      ELSE (SELECT id FROM message WHERE pk = ?3) END,
+                    CASE WHEN ?1 = 3 THEN ?2
+                      ELSE (SELECT position FROM block WHERE pk = ?2) END,
+                    (SELECT id FROM session WHERE pk = ?4), ?5, ?6, ?7, ?8, ?9",
         )?;
-        let mut rows = statement.query([])?;
-        while let Some(row) = rows.next()? {
-            let values = (0..9)
-                .map(|at| Ok(format!("{:?}", row.get::<_, rusqlite::types::Value>(at)?)))
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            each(&values.join(" "));
-        }
-        Ok(())
+        prose.snapshot()?.entries(|values, words| {
+            let fields = statement.query_row(rusqlite::params_from_iter(values), |row| {
+                (0..9)
+                    .map(|at| Ok(format!("{:?}", row.get::<_, rusqlite::types::Value>(at)?)))
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })?;
+            each(&format!("{} postings={words}", fields.join(" ")));
+            Ok(())
+        })
     }
 
     fn all_tables(&self) -> Vec<String> {
@@ -375,8 +414,6 @@ const FULL_TEXT_AND_TOTALS: &[&str] = &[
     "search prose",
     "search output_fts",
     "search totals",
-    "search prose terms",
-    "search output_fts terms",
     "tool_call_trigram terms",
     "alternate_fts terms",
     "transcript totals",

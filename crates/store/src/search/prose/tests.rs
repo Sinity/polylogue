@@ -593,7 +593,7 @@ fn posting_owners_and_positions_survive_incremental_delivery_and_rebuild() {
         } else {
             format!(
                 "({}) h JOIN block b ON b.text_id=h.text_id AND b.role=2 JOIN message m ON m.pk=b.message_pk",
-                crate::search::matching_texts("?1")
+                crate::search::matching_texts("?1", phrase)
             )
         };
         conn.prepare(&format!("SELECT m.id FROM {source} ORDER BY m.id"))

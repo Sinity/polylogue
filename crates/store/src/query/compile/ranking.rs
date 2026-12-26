@@ -165,8 +165,10 @@ impl FullTextPart {
                 ranked,
                 limit,
             ),
-            None if ranked => crate::search::ranked_texts(&self.parameter, None, limit),
-            None => crate::search::matching_texts(&self.parameter),
+            None if ranked => {
+                crate::search::ranked_texts(&self.parameter, &self.expression, None, limit)
+            }
+            None => crate::search::matching_texts(&self.parameter, &self.expression),
         }
     }
 
