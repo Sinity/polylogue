@@ -5,7 +5,7 @@ use crate::daemon::query::annotations;
 use polylogue_model::Reference;
 use polylogue_model::annotation::{AnnotationKind, LinkRole, TargetState, values};
 use polylogue_model::page::{PlacedSlot, SlotBody, page_reference, reading_order};
-use polylogue_model::read::{PageReview, SlotContent};
+use polylogue_model::read::PageReview;
 use polylogue_store::StoreError;
 use polylogue_store::annotations::StoredPage;
 use std::collections::BTreeSet;
@@ -107,39 +107,27 @@ pub(super) fn entry_for(
                 {
                     open.push(note.fact.reference().to_string());
                 }
-                let content =
-                    crate::daemon::verbs::page::annotation_content(reader, revision, false, None)
-                        .map_err(|error| annotations::store_error(&error, &target.to_string()))?;
-                if let SlotContent::Text {
-                    annotation,
-                    text,
-                    author,
+                let (review, approved) = crate::daemon::verbs::page::brief_text(reader, &note.fact)
+                    .map_err(|error| annotations::store_error(&error, &target.to_string()))?;
+                if matches!(
                     review,
-                    citations,
-                    accepted,
-                    ..
-                } = content
-                {
-                    let approved = if review.is_some_and(|state| state != PageReview::Accepted) {
-                        if review != Some(PageReview::Rejected) {
-                            proposals += 1;
+                    Some(PageReview::Proposed | PageReview::Deferred | PageReview::Conflict)
+                ) {
+                    proposals += 1;
+                }
+                if let Some(approved) = approved {
+                    writeln!(
+                        body,
+                        "{} by {} · {}",
+                        approved.annotation, approved.author, approved.text
+                    )
+                    .expect("write to String");
+                    refs.push(approved.annotation);
+                    for citation in approved.citations {
+                        if citation.state == TargetState::Changed {
+                            sources.push(citation.reference.clone());
                         }
-                        accepted.map(|prior| {
-                            (prior.annotation, prior.text, prior.author, prior.citations)
-                        })
-                    } else {
-                        Some((annotation, text, author, citations))
-                    };
-                    if let Some((annotation, text, author, citations)) = approved {
-                        refs.push(annotation.clone());
-                        writeln!(body, "{annotation} by {author} · {text}")
-                            .expect("write to String");
-                        for citation in citations {
-                            if citation.state == TargetState::Changed {
-                                sources.push(citation.reference.clone());
-                            }
-                            refs.push(citation.reference);
-                        }
+                        refs.push(citation.reference);
                     }
                 }
             }

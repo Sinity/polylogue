@@ -1,7 +1,7 @@
 //! Whom an address names when it is sent: a session, a role's running
 //! instance, or every session a query selects then.
 use super::record::now;
-use super::running::running;
+use super::running::{index_current, running};
 use crate::daemon::service::{Daemon, Failure};
 use polylogue_model::live::channel::Running;
 use polylogue_model::{DeliveryOutcome, SessionId};
@@ -84,6 +84,7 @@ pub(crate) enum RoleInstance {
 /// started for it that it still hosts or whose live state is running.
 pub(crate) fn role_instance(d: &Daemon, name: &str, now: i64) -> Result<RoleInstance, Failure> {
     let reader = d.reads.reader()?;
+    let current = index_current(&reader);
     for started in reader.sessions_started_with(&role_reference(name))? {
         let Ok(id) = SessionId::parse(&started.session) else {
             continue;
@@ -106,7 +107,7 @@ pub(crate) fn role_instance(d: &Daemon, name: &str, now: i64) -> Result<RoleInst
         // index caught up, never ran.
         let state = reader.live_state(&started.session, now)?;
         if !matches!(
-            running(d, &reader, &id, state.as_ref()).running,
+            running(d, &id, state.as_ref(), &current).running,
             Running::Stopped | Running::Absent
         ) {
             return Ok(if instructed {
