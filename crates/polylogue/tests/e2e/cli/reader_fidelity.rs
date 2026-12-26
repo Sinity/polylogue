@@ -30,7 +30,7 @@ fn indexed_branches_and_provider_sources_survive_cli_reading() {
     }}]);
     std::fs::write(&source, serde_json::to_vec(&capture).unwrap()).unwrap();
     let env = crate::Fixture::under(dir.path());
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     let imported = cli(&env, &["--json", "import", source.to_str().unwrap()]);
     let _ = import_report(&env, &imported);
     let target = "session:chatgpt:study";

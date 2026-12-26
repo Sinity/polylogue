@@ -3166,32 +3166,31 @@ fn an_idle_standalone_codex_takes_its_queue_without_a_resume() {
     let socket = d.daemon.acts.codex();
     std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
     let (tx, rx) = mpsc::channel();
-    let _server = FakeCodex::start(&socket, Vec::new(), move |request| match request["method"]
-        .as_str()
-        .unwrap()
-    {
-        "thread/read" => {
-            json!({"thread":{"id":"solo","path":path,"status":{"type":"notLoaded"}}})
-        }
-        "thread/resume" => panic!("must not load a standalone thread"),
-        "thread/queue/add" => {
-            let params = &request["params"];
-            let client = &params["clientUserMessageId"];
-            tx.send((params["threadId"].clone(), client.clone()))
-                .unwrap();
-            let row = json!({"type":"event_msg","payload":{"type":"item_completed","thread_id":"solo",
+    let _server: FakeCodex = FakeCodex::start(&socket, Vec::new(), move |request| {
+        match request["method"].as_str().unwrap() {
+            "thread/read" => {
+                json!({"thread":{"id":"solo","path":path,"status":{"type":"notLoaded"}}})
+            }
+            "thread/resume" => panic!("must not load a standalone thread"),
+            "thread/queue/add" => {
+                let params = &request["params"];
+                let client = &params["clientUserMessageId"];
+                tx.send((params["threadId"].clone(), client.clone()))
+                    .unwrap();
+                let row = json!({"type":"event_msg","payload":{"type":"item_completed","thread_id":"solo",
                     "item":{"type":"UserMessage","client_id":client}}});
-            writeln!(
-                std::fs::OpenOptions::new()
-                    .append(true)
-                    .open(&path)
-                    .unwrap(),
-                "{row}"
-            )
-            .unwrap();
-            json!({"queuedSubmission":{"id":"submission"}})
+                writeln!(
+                    std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(&path)
+                        .unwrap(),
+                    "{row}"
+                )
+                .unwrap();
+                json!({"queuedSubmission":{"id":"submission"}})
+            }
+            _ => json!({}),
         }
-        _ => json!({}),
     });
     event("Stop");
     let refused = sent_row(send_text(
