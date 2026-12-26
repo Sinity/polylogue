@@ -16,7 +16,7 @@
 //! moved or disappeared, or the composing links changed, `rewrite_version`
 //! moves and outstanding cursors go stale.
 
-use super::ordered::Key;
+use super::ordered::{EventRow, Key};
 use super::suffix::Suffix;
 #[cfg(test)]
 mod tests;
@@ -243,22 +243,75 @@ pub(super) fn publish(
     apply(tx, session_pk, &lines)
 }
 
-/// The whole transcript of a session that has none published. Every
-/// composing transaction publishes one, except in a fill nobody reads
-/// ([`super::unread_fill`]): until that fill ends its marks are not set.
-pub(super) fn unpublished(conn: &Connection, session_pk: i64) -> Result<Option<Lines>> {
-    if state(conn, session_pk)?.is_some() || super::unread_fill::running(conn)? {
-        return Ok(None);
+/// The first publication after an unread fill shares the ordered fold's
+/// snapshot and row stream. Its output stays private until token validation.
+pub(super) struct First {
+    layout: Layout,
+    session_pk: i64,
+    session: String,
+    texts: crate::content::Reader,
+}
+
+impl First {
+    pub(super) fn new(conn: &Connection, session_pk: i64, session: &str) -> Result<Self> {
+        Ok(Self {
+            layout: Layout::new(conn, session_pk, &Key::start(), None, false)?,
+            session_pk,
+            session: session.to_owned(),
+            texts: crate::content::Reader::with_group_cache(),
+        })
     }
-    let lines = compute(
-        conn,
-        session_pk,
-        &Key::start(),
-        None,
-        &mut ProjectedEntries::default(),
-        false,
-    )?;
-    Ok((lines.state.entries != 0).then_some(lines))
+
+    pub(super) fn event(&mut self, conn: &Connection, row: &EventRow) -> Result<()> {
+        let unit = event_unit(conn, &mut self.texts, row)?;
+        self.layout.emit(conn, self.session_pk, None, unit, None)
+    }
+
+    pub(super) fn message(
+        &mut self,
+        conn: &Connection,
+        row: &mut super::ordered::MessageRow,
+        header: Header,
+    ) -> Result<()> {
+        let mut blocks = Vec::new();
+        let mut ordinals = Vec::new();
+        crate::ordered_blocks::for_transcript(
+            conn,
+            row.pk,
+            &mut self.layout.content,
+            |pk, kind, ordinal, block| {
+                row.blocks.push(super::ordered::BlockRow { pk, kind });
+                ordinals.push(ordinal);
+                blocks.push(block);
+            },
+        )?;
+        let mut message = MessageRow {
+            pk: row.pk,
+            id: row.id.clone(),
+            at: row.at,
+            prompt_kind: row.prompt_kind.clone(),
+            model: row.model.clone(),
+            header,
+            source: MessageSource::Stored(Vec::new()),
+        };
+        let body = message_body(&self.session, &message, blocks)?;
+        message.source = MessageSource::Projected(
+            message_entries(&body, &ordinals, message.header.place).into_boxed_slice(),
+        );
+        self.layout
+            .emit_message(conn, self.session_pk, None, &self.session, message)
+    }
+
+    pub(super) fn finish(self, conn: &Connection) -> Result<Option<Lines>> {
+        let pk = self.session_pk;
+        let changed = conn
+            .prepare_cached("SELECT commit_number FROM session WHERE pk=?1")?
+            .query_row([pk], |r| r.get(0))?;
+        let lines = self
+            .layout
+            .finish(conn, pk, None, links_identity(conn, pk)?, changed)?;
+        Ok((lines.state.entries != 0).then_some(lines))
+    }
 }
 
 /// The lines of the units at or after `from`. Without a previous
@@ -359,11 +412,9 @@ enum Unit {
     },
     Event {
         pk: i64,
-        id: String,
-        kind: String,
-        at: Option<i64>,
-        data_bytes: u64,
-        data: Option<Vec<u8>>,
+        identity: [u8; 32],
+        entries: Vec<IndexEntry>,
+        encoded: Vec<u8>,
     },
 }
 
@@ -373,7 +424,7 @@ impl Unit {
     /// identities whatever order its rows were written in. A message's is
     /// its content's identity followed by its place and time, which its
     /// lines take from its row.
-    fn identity(&self) -> Result<Vec<u8>> {
+    fn identity(&self) -> Vec<u8> {
         match self {
             Self::Message {
                 content, place, at, ..
@@ -390,19 +441,9 @@ impl Unit {
                 if let Some(at) = at {
                     out.extend(at.to_be_bytes());
                 }
-                Ok(out)
+                out
             }
-            Self::Event {
-                id,
-                kind,
-                at,
-                data_bytes,
-                data,
-                ..
-            } => event_identity(
-                id,
-                &event_item(id, kind, *at, *data_bytes, data.as_deref())?,
-            ),
+            Self::Event { identity, .. } => identity.to_vec(),
         }
     }
 
@@ -428,11 +469,36 @@ struct MessageRow {
     at: Option<i64>,
     prompt_kind: Option<String>,
     model: Option<String>,
+    header: Header,
+    source: MessageSource,
+}
+
+/// Additional fields of a message needed only when laying out lines.
+pub(super) struct Header {
     role: String,
     version: Vec<u8>,
     tokens: [Option<i64>; 3],
     place: MessagePlace,
-    source: MessageSource,
+}
+
+impl Header {
+    pub(super) const COLUMNS: &'static str = "m.role, s.hash,
+        m.input_tokens, m.cache_read_tokens, m.cache_write_tokens, m.on_active_path,
+        EXISTS(SELECT 1 FROM message c INDEXED BY message_parent
+               WHERE c.session_pk=m.session_pk AND c.parent_id=m.id
+                 AND c.duplicate_of IS NULL LIMIT 1 OFFSET 1)";
+
+    pub(super) fn read(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Self> {
+        Ok(Self {
+            role: row.get(at)?,
+            version: row.get(at + 1)?,
+            tokens: [row.get(at + 2)?, row.get(at + 3)?, row.get(at + 4)?],
+            place: MessagePlace {
+                active_path: (row.get::<_, Option<i64>>(at + 5)? == Some(0)).then_some(false),
+                branch_point: row.get(at + 6)?,
+            },
+        })
+    }
 }
 
 impl MessageRow {
@@ -441,9 +507,9 @@ impl MessageRow {
         digest.update(b"message\0");
         digest.update(self.id.as_bytes());
         digest.update(b"\0");
-        digest.update(&self.version);
+        digest.update(&self.header.version);
         for value in [
-            Some(self.role.as_str()),
+            Some(self.header.role.as_str()),
             self.prompt_kind.as_deref(),
             self.model.as_deref(),
         ] {
@@ -479,7 +545,7 @@ impl MessageRow {
             }
             MessageSource::Stored(ordinals) => ordinals.iter().copied().for_each(add),
         }
-        for value in self.tokens {
+        for value in self.header.tokens {
             digest.update(&value.map_or([0xFF; 9], |n| {
                 let mut bytes = [0; 9];
                 bytes[1..].copy_from_slice(&n.to_be_bytes());
@@ -516,68 +582,45 @@ pub(crate) mod counted {
     }
 }
 
-struct Event {
-    pk: i64,
-    kind: String,
-    at: Option<i64>,
-    length: i64,
-    data: Option<crate::content::ContentRange>,
-}
-
 fn next_event(
     conn: &Connection,
-    rows: &mut Suffix<(Key, Event)>,
+    rows: &mut Suffix<EventRow>,
     reader: &mut crate::content::Reader,
 ) -> Result<Option<(Key, Unit)>> {
-    let Some((key, event)) = rows.next(
-        conn,
-        "SELECT e.pk, e.id, e.session_order, e.kind, e.at, s.data_length,
-                    CASE WHEN e.kind IN ('compaction','microcompaction') THEN s.content_group END,
-                    s.content_start + s.content_length
-             FROM event e INDEXED BY event_session_order
-             JOIN event_parse s ON s.pk = e.statement_pk
-             WHERE e.session_pk = ?1",
-        "e",
-        |row| {
-            let id: String = row.get(1)?;
-            let length = row.get(5)?;
-            let data = match row.get::<_, Option<i64>>(6)? {
-                Some(group) => Some(crate::content::ContentRange {
-                    group,
-                    start: row.get(7)?,
-                    length,
-                }),
-                None => None,
-            };
-            Ok((
-                Key::event(&row.get::<_, Vec<u8>>(2)?, &id),
-                Event {
-                    pk: row.get(0)?,
-                    kind: row.get(3)?,
-                    at: row.get(4)?,
-                    length,
-                    data,
-                },
-            ))
-        },
-    )?
-    else {
+    rows.fill_events(conn)?;
+    let Some(event) = rows.rows.next() else {
         return Ok(None);
     };
     #[cfg(any(test, feature = "fixture"))]
     counted::add(&counted::EVENT_ROWS, 1);
-    let unit = Unit::Event {
-        pk: event.pk,
-        kind: event.kind,
-        at: event.at,
-        data_bytes: event.length.max(0) as u64,
-        data: match event.data {
-            Some(at) => Some(reader.bytes(conn, at)?.to_vec()),
-            None => None,
-        },
-        id: key.id().to_owned(),
+    let unit = event_unit(conn, reader, &event)?;
+    Ok(Some((event.key, unit)))
+}
+
+fn event_unit(
+    conn: &Connection,
+    reader: &mut crate::content::Reader,
+    event: &EventRow,
+) -> Result<Unit> {
+    let id = event.key.id();
+    let data = match event.kind.as_str() {
+        "compaction" | "microcompaction" => Some(reader.bytes(conn, event.data)?),
+        _ => None,
     };
-    Ok(Some((key, unit)))
+    let entry = event_item(
+        id,
+        &event.kind,
+        event.at,
+        event.data.length.max(0) as u64,
+        data,
+    )?;
+    let encoded = encode(&entry, None)?;
+    Ok(Unit::Event {
+        pk: event.pk,
+        identity: event_identity(id, &encoded),
+        entries: vec![entry],
+        encoded,
+    })
 }
 
 /// A unit already written from the run's start on: where it is and its
@@ -686,40 +729,28 @@ impl Layout {
         let mut blocks = conn.prepare_cached(
             "SELECT position, source_position FROM block WHERE message_pk=?1 ORDER BY position",
         )?;
-        while let Some((key, mut message)) = messages.next(
-            conn,
-            "SELECT m.pk, m.id, m.at, m.prompt_kind, m.model, m.role, s.hash,
-                    m.input_tokens, m.cache_read_tokens, m.cache_write_tokens, m.on_active_path,
-                    EXISTS(SELECT 1 FROM message c INDEXED BY message_parent
-                           WHERE c.session_pk=m.session_pk AND c.parent_id=m.id
-                             AND c.duplicate_of IS NULL LIMIT 1 OFFSET 1),
-                    m.session_order
+        let sql = format!(
+            "SELECT m.pk, m.id, m.at, m.prompt_kind, m.model, {}, m.session_order
              FROM message m INDEXED BY message_session
              JOIN message_parse s ON s.pk=m.statement_pk
              WHERE m.session_pk=?1 AND m.duplicate_of IS NULL",
-            "m",
-            |row| {
-                let pk: i64 = row.get(0)?;
-                let id: String = row.get(1)?;
-                let key = Key::message(&row.get::<_, Vec<u8>>(12)?, &id);
-                let message = MessageRow {
-                    pk,
-                    id,
-                    at: row.get(2)?,
-                    prompt_kind: row.get(3)?,
-                    model: row.get(4)?,
-                    role: row.get(5)?,
-                    version: row.get(6)?,
-                    tokens: [row.get(7)?, row.get(8)?, row.get(9)?],
-                    place: MessagePlace {
-                        active_path: (row.get::<_, Option<i64>>(10)? == Some(0)).then_some(false),
-                        branch_point: row.get(11)?,
-                    },
-                    source: MessageSource::Stored(Vec::new()),
-                };
-                Ok((key, message))
-            },
-        )? {
+            Header::COLUMNS
+        );
+        while let Some((key, mut message)) = messages.next(conn, &sql, "m", |row| {
+            let pk: i64 = row.get(0)?;
+            let id: String = row.get(1)?;
+            let key = Key::message(&row.get::<_, Vec<u8>>(12)?, &id);
+            let message = MessageRow {
+                pk,
+                id,
+                at: row.get(2)?,
+                prompt_kind: row.get(3)?,
+                model: row.get(4)?,
+                header: Header::read(row, 5)?,
+                source: MessageSource::Stored(Vec::new()),
+            };
+            Ok((key, message))
+        })? {
             let pk = message.pk;
             while let Some((_, unit)) = event.take_if(|(at, _)| *at < key) {
                 self.emit(conn, session_pk, state, unit, None)?;
@@ -739,19 +770,30 @@ impl Layout {
                     MessageSource::Stored(ordinals)
                 }
             };
-            let unit = Unit::Message {
-                pk,
-                at: message.at,
-                content: message.content(),
-                place: message.place,
-            };
-            self.emit(conn, session_pk, state, unit, Some((session, message)))?;
+            self.emit_message(conn, session_pk, state, session, message)?;
         }
         while let Some((_, unit)) = event {
             self.emit(conn, session_pk, state, unit, None)?;
             event = next_event(conn, &mut events, &mut texts)?;
         }
         Ok(())
+    }
+
+    fn emit_message(
+        &mut self,
+        conn: &Connection,
+        session_pk: i64,
+        state: Option<&LineState>,
+        session: &str,
+        message: MessageRow,
+    ) -> Result<()> {
+        let unit = Unit::Message {
+            pk: message.pk,
+            at: message.at,
+            content: message.content(),
+            place: message.header.place,
+        };
+        self.emit(conn, session_pk, state, unit, Some((session, message)))
     }
 
     fn emit(
@@ -763,7 +805,7 @@ impl Layout {
         message: Option<(&str, MessageRow)>,
     ) -> Result<()> {
         self.read += 1;
-        let identity = unit.identity()?;
+        let identity = unit.identity();
         let (message_pk, event_pk) = unit.columns();
         let end = state.map_or(0, |state| state.entries);
         let previous = self.written.front();
@@ -799,10 +841,10 @@ impl Layout {
             self.next = next;
             self.running = Some(running);
         }
-        let entries = unit_entries(
+        let (entries, mut encoded) = unit_entries(
             conn,
             session_pk,
-            &unit,
+            unit,
             previous.map(|p| p.seq),
             message,
             &mut self.content,
@@ -821,7 +863,10 @@ impl Layout {
         let running = self.running.as_mut().expect("started writing");
         let mut head = Some(identity);
         for (entry, class) in entries.iter().zip(entry_classes(&entries)) {
-            let bytes = encode(entry, head.is_none().then(|| &entries[0]))?;
+            let bytes = match encoded.take() {
+                Some(bytes) => bytes,
+                None => encode(entry, head.is_none().then(|| &entries[0]))?,
+            };
             let first = head.is_some();
             self.lines.push(
                 conn,
@@ -929,11 +974,11 @@ fn unit_counts(conn: &Connection, session_pk: i64, seq: i64) -> Result<ItemCount
 fn unit_entries(
     conn: &Connection,
     session_pk: i64,
-    unit: &Unit,
+    unit: Unit,
     replaced: Option<i64>,
     message: Option<(&str, MessageRow)>,
     reader: &mut crate::content::Reader,
-) -> Result<Vec<IndexEntry>> {
+) -> Result<(Vec<IndexEntry>, Option<Vec<u8>>)> {
     match unit {
         Unit::Message {
             at, content, place, ..
@@ -958,8 +1003,10 @@ fn unit_entries(
                     let Some((seq, _)) =
                         stored.filter(|(_, identity)| identity.get(..32) == Some(&content[..]))
                     else {
-                        let message = message_body(conn, reader, session, &row)?;
-                        return Ok(message_entries(&message, ordinals, *place));
+                        let blocks = crate::ordered_blocks::message(conn, row.pk, false, reader)?;
+                        reader.release_large_group();
+                        let message = message_body(session, &row, blocks)?;
+                        return Ok((message_entries(&message, ordinals, place), None));
                     };
                     let until = next_head(conn, session_pk, seq, i64::MAX)?;
                     // The stored run was selected by this row's pk and
@@ -976,26 +1023,15 @@ fn unit_entries(
                 }
             };
             for entry in &mut entries {
-                entry.at = *at;
+                entry.at = at;
                 entry.active_path = place.active_path;
                 entry.branch_point = place.branch_point;
             }
-            Ok(entries)
+            Ok((entries, None))
         }
         Unit::Event {
-            id,
-            kind,
-            at,
-            data_bytes,
-            data,
-            ..
-        } => Ok(vec![event_item(
-            id,
-            kind,
-            *at,
-            *data_bytes,
-            data.as_deref(),
-        )?]),
+            entries, encoded, ..
+        } => Ok((entries, Some(encoded))),
     }
 }
 
@@ -1024,39 +1060,36 @@ fn event_item(
     Ok(entry)
 }
 
-fn event_identity(id: &str, entry: &IndexEntry) -> Result<Vec<u8>> {
+fn event_identity(id: &str, encoded: &[u8]) -> [u8; 32] {
     let mut digest = blake3::Hasher::new();
     digest.update(b"event\0");
     digest.update(id.as_bytes());
     digest.update(b"\0");
-    digest.update(&encode(entry, None)?);
-    Ok(digest.finalize().as_bytes().to_vec())
+    digest.update(encoded);
+    *digest.finalize().as_bytes()
 }
 
 /// Reconstruct a message without structured tool result data.
 fn message_body(
-    conn: &Connection,
-    reader: &mut crate::content::Reader,
     session: &str,
     row: &MessageRow,
+    blocks: Vec<polylogue_model::Block>,
 ) -> Result<Message> {
     #[cfg(any(test, feature = "fixture"))]
     counted::add(&counted::BODIES, 1);
-    let blocks = crate::ordered_blocks::message(conn, row.pk, false, reader)?;
-    reader.release_large_group();
     let token = |n: Option<i64>| {
         n.map(u64::try_from)
             .transpose()
             .map_err(StoreError::stored_data)
     };
-    let [input, cached_input, cache_write] = row.tokens;
+    let [input, cached_input, cache_write] = row.header.tokens;
     let (input, cached_input, cache_write) =
         (token(input)?, token(cached_input)?, token(cache_write)?);
     let message = Message {
         id: MessageId::parse(&row.id).map_err(StoreError::stored_data)?,
         session: SessionId::parse(session).map_err(StoreError::stored_data)?,
         parent: None,
-        role: crate::row::decode_name::<Role>(0, row.role.clone())?,
+        role: crate::row::decode_name::<Role>(0, row.header.role.clone())?,
         at: row
             .at
             .map(|ms| {

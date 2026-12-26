@@ -1012,13 +1012,13 @@ impl Fold {
             return Ok(None);
         }
         let id = session_id(snapshot, pk)?;
-        let transcript = lines::unpublished(snapshot, pk)?;
+        let unpublished = lines::state(snapshot, pk)?.is_none() && !unread_fill::running(snapshot)?;
         let doing = crate::activity::doing_on("folding session summaries", id.clone());
         let run = ordered::OrderedSummaryDriver {
             conn: snapshot,
             end_states,
         }
-        .resume(pk, &from, resume_at)?;
+        .resume(pk, &from, resume_at, unpublished.then_some(id.as_str()))?;
         drop(doing);
         let from_start = if run.after.is_start() { run.read } else { 0 };
         let mut output = run.output;
@@ -1053,7 +1053,7 @@ impl Fold {
                     kept: run.kept,
                     end: run.end,
                 }),
-                transcript,
+                transcript: run.transcript,
             },
             from_start,
         )))
