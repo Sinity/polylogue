@@ -2804,6 +2804,7 @@ impl IndexWriterThread {
             changes: crate::change_summary::ChangeSummary::of(&tx)?,
             names: parses::ChangedNames {
                 counter,
+                storing: !composes,
                 prepared: session_rows::PreparedValues::with_limit(if composes {
                     crate::memory::PREPARED_VALUES
                 } else {

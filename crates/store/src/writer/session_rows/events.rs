@@ -133,16 +133,16 @@ const PROJECTIONS: &str = "SELECT pk,id,statement_pk,session_pk,position,
     WHERE pk IN (SELECT value FROM json_each(?1))";
 
 // Neither provenance JSON nor the source format participates in selection.
-pub(super) const CANDIDATES_BY_PK: &str =
-    "SELECT p.pk,p.event_id,p.input_pk,p.chain,i.id,p.route,p.hash,
+const CANDIDATES: &str = "SELECT p.pk,p.event_id,p.input_pk,p.chain,i.id,p.route,p.hash,
     p.session_id,p.after_message_id,p.position,p.source_start,p.kind,p.shown_as,
     p.at,p.at_until,p.at_precision
-    FROM event_parse p JOIN input_key i ON i.pk=p.input_pk
-    WHERE p.pk IN (SELECT value FROM json_each(?1))";
+    FROM event_parse p JOIN input_key i ON i.pk=p.input_pk";
 
-/// The IDs a range of statements is shown under.
-const SHOWN_IN_RANGE: &str =
-    "SELECT coalesce(shown_as,event_id) FROM event_parse WHERE pk BETWEEN ?1 AND ?2";
+static CANDIDATES_BY_PK: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!("{CANDIDATES} WHERE p.pk IN (SELECT value FROM json_each(?1))")
+});
+static CANDIDATES_IN_RANGE: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| format!("{CANDIDATES} WHERE p.pk BETWEEN ?1 AND ?2"));
 
 /// The chains of an input, and whether one of them states an event.
 const INPUT_CHAINS: &str = "SELECT chain FROM parse_state WHERE input_pk=?1";
@@ -161,8 +161,8 @@ pub(crate) fn statement_reads() -> Vec<String> {
                 PROJECTIONS,
                 RENAMED,
                 AS_STATED,
-                CANDIDATES_BY_PK,
-                SHOWN_IN_RANGE,
+                &CANDIDATES_BY_PK,
+                &CANDIDATES_IN_RANGE,
                 INPUT_CHAINS,
                 CHAIN_STATES,
             ]
@@ -203,14 +203,13 @@ fn statements_shown_as<S: AsRef<str>>(
 fn stated_events<'i>(
     conn: &Connection,
     ids: &'i [String],
-    find: impl Fn(&Connection, Keyed, &[&[u8]]) -> Result<HashMap<Vec<u8>, Vec<i64>>>,
 ) -> Result<BTreeMap<&'i str, Vec<Candidate>>> {
     let mut stated: BTreeMap<_, Vec<Candidate>> = ids
         .iter()
         .map(|id| (id.as_str(), Vec::with_capacity(1)))
         .collect();
-    let shown = statements_shown_as(conn, ids, find)?;
-    let mut query = conn.prepare_cached(CANDIDATES_BY_PK)?;
+    let shown = statements_shown_as(conn, ids, crate::row_keys::written)?;
+    let mut query = conn.prepare_cached(&CANDIDATES_BY_PK)?;
     let mut rows = query.query([serde_json::to_string(&shown)?])?;
     while let Some(r) = rows.next()? {
         let id: String = r.get(1)?;
@@ -343,6 +342,9 @@ fn store_first(
 /// A first statement of the ID by this chain: selection weighs it against
 /// the statement shown ([`CompositionWork::screen_event_additions`]).
 fn touch_first(statement: &EventStatement, pk: i64, touched: &mut ChangedNames) {
+    if touched.storing {
+        return;
+    }
     touched.sessions.extend(statement.session.iter().cloned());
     touched
         .event_additions
@@ -457,21 +459,49 @@ impl Reducer<'_> {
         (first, last): (i64, i64),
     ) -> Result<Vec<ResolvedEvent>> {
         let conn = self.conn;
-        let ids: Vec<String> = conn
-            .prepare_cached(SHOWN_IN_RANGE)?
-            .query_map([first, last], |row| row.get(0))?
-            .collect::<rusqlite::Result<BTreeSet<_>>>()?
-            .into_iter()
-            .collect();
-        let mut resolved = Vec::with_capacity(ids.len());
-        for (id, statements) in stated_events(conn, &ids, crate::row_keys::read)? {
-            if statements
-                .iter()
-                .map(|statement| statement.pk)
-                .min()
-                .is_some_and(|earliest| (first..=last).contains(&earliest))
-            {
-                resolved.push(self.resolve_event(id, statements)?);
+        // Read the range once in table order. Drop its cursor before
+        // looking up other statements or placing events on messages.
+        let mut stated = BTreeMap::<String, Vec<Candidate>>::new();
+        {
+            let mut query = conn.prepare_cached(&CANDIDATES_IN_RANGE)?;
+            let mut rows = query.query([first, last])?;
+            while let Some(row) = rows.next()? {
+                let item = candidate(row)?;
+                let shown = row
+                    .get::<_, Option<String>>(12)?
+                    .unwrap_or_else(|| item.id.clone());
+                stated
+                    .entry(shown)
+                    .or_insert_with(|| Vec::with_capacity(1))
+                    .push(item);
+            }
+        }
+        let names: Vec<_> = stated.keys().map(String::as_str).collect();
+        let wanted: Vec<_> = names.iter().map(|name| name.as_bytes()).collect();
+        let mut others = crate::row_keys::event_parse_candidates(conn, &wanted)?;
+        others.extend(
+            conn.prepare_cached(RENAMED)?
+                .query_map([serde_json::to_string(&names)?], |row| row.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+        );
+        others.retain(|pk| !(first..=last).contains(pk));
+        if !others.is_empty() {
+            // IN reads each extant key once, even when both indexes name
+            // it. A hash hit alone cannot establish the displayed identity.
+            let mut query = conn.prepare_cached(&CANDIDATES_BY_PK)?;
+            let mut rows = query.query([serde_json::to_string(&others)?])?;
+            while let Some(row) = rows.next()? {
+                let item = candidate(row)?;
+                let alias: Option<String> = row.get(12)?;
+                if let Some(group) = stated.get_mut(alias.as_deref().unwrap_or(&item.id)) {
+                    group.push(item);
+                }
+            }
+        }
+        let mut resolved = Vec::with_capacity(stated.len());
+        for (id, statements) in stated {
+            if !statements.iter().any(|statement| statement.pk < first) {
+                resolved.push(self.resolve_event(&id, statements)?);
             }
         }
         Ok(resolved)
@@ -868,19 +898,21 @@ pub(in crate::writer) fn write(
         }
     }
     let mut stored = HashMap::new();
-    each(
-        tx,
-        OWN,
-        params![
-            serde_json::to_string(&stated_ids)?,
-            chain.input_pk,
-            chain.chain
-        ],
-        |event| {
-            stored.insert(event.source.id.clone(), event);
-            Ok(())
-        },
-    )?;
+    if !chain.new_input {
+        each(
+            tx,
+            OWN,
+            params![
+                serde_json::to_string(&stated_ids)?,
+                chain.input_pk,
+                chain.chain
+            ],
+            |event| {
+                stored.insert(event.source.id.clone(), event);
+                Ok(())
+            },
+        )?;
+    }
     let mut reader = crate::content::Reader::with_group_cache();
     let mut pieces = StoredPieces {
         reader: &mut reader,
@@ -1192,7 +1224,7 @@ impl CompositionWork<'_, '_> {
         let mut pks = added.to_vec();
         pks.push(shown);
         let mut candidates = Vec::with_capacity(pks.len());
-        let mut query = tx.prepare_cached(CANDIDATES_BY_PK)?;
+        let mut query = tx.prepare_cached(&CANDIDATES_BY_PK)?;
         let mut rows = query.query([serde_json::to_string(&pks)?])?;
         while let Some(r) = rows.next()? {
             if r.get::<_, Option<String>>(12)?.is_some() {
@@ -1303,7 +1335,7 @@ impl CompositionWork<'_, '_> {
     fn compose_event_page(&mut self, page: &[String]) -> Result<()> {
         let tx = self.context.tx;
         let projections = self.event_projections(page)?;
-        for (id, statements) in stated_events(tx, page, crate::row_keys::written)? {
+        for (id, statements) in stated_events(tx, page)? {
             let row = projections.get(id);
             if !statements.is_empty() {
                 self.compose_event(id, statements, row)?;
@@ -1327,9 +1359,17 @@ impl CompositionWork<'_, '_> {
     }
 
     /// Writes events resolved together where they differ from their rows.
-    pub(super) fn write_events(&mut self, resolved: Vec<ResolvedEvent>) -> Result<()> {
-        let ids: Vec<String> = resolved.iter().map(|event| event.id.clone()).collect();
-        let projections = self.event_projections(&ids)?;
+    pub(super) fn write_events(
+        &mut self,
+        resolved: Vec<ResolvedEvent>,
+        existing: bool,
+    ) -> Result<()> {
+        let projections = if existing {
+            let ids: Vec<String> = resolved.iter().map(|event| event.id.clone()).collect();
+            self.event_projections(&ids)?
+        } else {
+            BTreeMap::new()
+        };
         for event in resolved {
             let row = projections.get(&event.id);
             self.show_event(row, event)?;

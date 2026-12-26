@@ -14,6 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) struct ChangedNames {
     /// The transaction's commit number.
     pub counter: i64,
+    /// Only storing statements until the unread fill starts composing.
+    pub storing: bool,
     /// Sessions whose parses changed, as stated.
     pub sessions: BTreeSet<String>,
     /// Sessions to compose whole, by the names statements give them and by
@@ -135,6 +137,8 @@ impl ChangedNames {
 /// The chain a step's rows belong to and what they are written with.
 pub(crate) struct Chain<'a> {
     pub source: ChainSource<'a>,
+    /// This step inserted the input key, so none of its chains has prior rows.
+    pub new_input: bool,
     /// The record commit the rows were read at, kept with each row.
     pub committed: Option<i64>,
     /// The transaction's change summary: relations named by copied-prefix
