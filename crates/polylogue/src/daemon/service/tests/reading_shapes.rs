@@ -267,7 +267,7 @@ fn the_context_view_and_its_difference_across_a_compaction() {
         context.iter().any(|text| text == "removed from context"),
         "{context:?}"
     );
-    let difference = texts(&read(
+    let diff_page = read(
         &d,
         "session:claude-code:cmp",
         ReadOptions {
@@ -275,13 +275,28 @@ fn the_context_view_and_its_difference_across_a_compaction() {
             diff: Some("compaction".into()),
             ..ReadOptions::default()
         },
-    ));
-    assert!(
-        difference
-            .iter()
-            .any(|text| text == "left the context between the two places"),
-        "{difference:?}"
     );
+    let difference = texts(&diff_page);
+    let mut bytes = Vec::new();
+    polylogue_render::encode_document(
+        &diff_page.document,
+        polylogue_model::read::Format::Terminal,
+        Default::default(),
+        &mut bytes,
+    )
+    .unwrap();
+    let rendered = String::from_utf8(bytes).unwrap();
+    let removed: Vec<_> = rendered
+        .lines()
+        .filter(|line| {
+            line.contains("left the context between the two places")
+                && line.contains("message:claude-code:m1")
+        })
+        .collect();
+    assert_eq!(removed.len(), 1, "{rendered}");
+    for evidence in ["human", "2026-03-01T13:00:00Z", "before compaction"] {
+        assert!(removed[0].contains(evidence), "{rendered}");
+    }
     assert!(
         difference.iter().any(|text| text == "after compaction"),
         "{difference:?}"
@@ -1776,4 +1791,44 @@ fn a_further_row_of_a_session_costs_the_same_in_any_session() {
         further[1] < 2 * further[0] + 100,
         "SQLite steps for a further row, in the small session and in the large: {further:?}"
     );
+}
+
+#[test]
+fn an_unavailable_parent_is_visible_without_inherited_text() {
+    let d = test_daemon::start("placeholder");
+    let mut record: serde_json::Value = serde_json::from_str(&polylogue_testkit::claude_user(
+        "owned",
+        "child",
+        "child question",
+    ))
+    .unwrap();
+    record["resumeSessionId"] = json!("absent");
+    std::fs::write(d.home.join(".claude/projects/-p/child.jsonl"), line(record)).unwrap();
+    d.wait_for(|status| {
+        status["store"]["messages"] == 2
+            && status["store"]["search_pending"] == 0
+            && status["caught_up"] == true
+    });
+    for target in ["session:claude-code:child", "message:claude-code:owned"] {
+        let page = read(&d, target, ReadOptions::default());
+        let mut bytes = Vec::new();
+        polylogue_render::encode_document(
+            &page.document,
+            polylogue_model::read::Format::Terminal,
+            Default::default(),
+            &mut bytes,
+        )
+        .unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(
+            text.contains("claude-code:absent") && text.contains("child question"),
+            "{text}"
+        );
+        assert!(
+            page.document
+                .items
+                .iter()
+                .any(|item| matches!(item.kind, ItemKind::LinkIssue { .. }))
+        );
+    }
 }

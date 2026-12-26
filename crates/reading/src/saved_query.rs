@@ -107,7 +107,7 @@ impl SavedQuery {
             self.query
                 .revisions
                 .iter()
-                .map(|revision| &revision.reference)
+                .map(|revision| (&revision.reference, &revision.standing))
                 .collect::<Vec<_>>(),
             self.query
                 .saved_rows

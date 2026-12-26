@@ -3,7 +3,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("hermes", 5);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("hermes", 6);
 
 pub mod snapshot;
 
@@ -152,11 +152,11 @@ struct HermesSelection {
 static SESSION_FIELDS: Fields = Fields::new(
     "session",
     &[
-        ("id", Rule::Read(T::String)),
+        ("id", Rule::Read(T::StringOrNumber)),
         ("source", Rule::Read(T::String)),
         ("model", Rule::Read(T::String)),
         ("model_config", Rule::Read(T::StringOrObject)),
-        ("parent_session_id", Rule::Read(T::String)),
+        ("parent_session_id", Rule::Read(T::StringOrNumber)),
         ("title", Rule::Read(T::String)),
         ("cwd", Rule::Read(T::String)),
         ("git_branch", Rule::Read(T::String)),
@@ -174,6 +174,12 @@ fn text(value: &Json, field: &str) -> Option<String> {
 fn native(value: &Json, field: &str) -> Option<String> {
     text(value, field).filter(|value| !value.is_empty())
 }
+/// Older state databases use SQLite integers for session keys. Read
+/// both ends of a reference in the same spelling, without a float round trip.
+fn database_session(row: &Json, field: &str) -> Option<String> {
+    native(row, field).or_else(|| row.get(field)?.as_i64().map(|id| id.to_string()))
+}
+
 fn decoded(value: &Json, field: &str) -> Option<Json> {
     serde_json::from_str(value.str(field)?).ok()
 }
@@ -312,14 +318,14 @@ impl ExportParser for Database {
                 return Ok(());
             };
             let selected = if table == "sessions" {
-                if let Some(id) = native(row, "id") {
+                if let Some(id) = database_session(row, "id") {
                     let config = decoded(row, "model_config").unwrap_or(Json::Null);
                     let source = text(row, "source");
                     self.sessions.insert(
                         id,
                         HermesSessionFacts {
                             model: text(row, "model"),
-                            parent: native(row, "parent_session_id"),
+                            parent: database_session(row, "parent_session_id"),
                             branch: if config
                                 .get("_branched_from")
                                 .is_some_and(|value| !value.is_null())
@@ -357,7 +363,7 @@ impl ExportParser for Database {
                 }
             } else {
                 HermesSelection {
-                    session: native(row, "session_id"),
+                    session: database_session(row, "session_id"),
                     number: row.i64("id"),
                     seed: message::seed(row),
                     id: None,
@@ -415,7 +421,7 @@ impl ExportParser for Database {
                     row,
                 }) => {
                     order.push(1);
-                    let id = text(row, "id").unwrap_or_default();
+                    let id = database_session(row, "id").unwrap_or_default();
                     order.extend_from_slice(
                         &self.order.get(&id).copied().unwrap_or(0).to_be_bytes(),
                     );
@@ -427,7 +433,7 @@ impl ExportParser for Database {
                     row,
                 }) => {
                     order.push(2);
-                    let sid = text(row, "session_id").unwrap_or_default();
+                    let sid = database_session(row, "session_id").unwrap_or_default();
                     order.extend_from_slice(
                         &self.order.get(&sid).copied().unwrap_or(0).to_be_bytes(),
                     );
@@ -495,10 +501,12 @@ impl ExportParser for Database {
         };
         match table {
             "sessions" => {
-                let Some(raw) = native(row, "id") else {
+                let Some(raw) = database_session(row, "id") else {
                     sink.records.record(
                         table,
-                        &RecordOutcome::unreadable("Hermes session ID is not a nonempty string"),
+                        &RecordOutcome::unreadable(
+                            "Hermes session ID must be a nonempty string or integer",
+                        ),
                     );
                     return Ok(());
                 };
@@ -664,7 +672,7 @@ impl ExportParser for Database {
                     sink.records.record(
                         table,
                         &RecordOutcome::unreadable(
-                            "Hermes message needs a textual session and integer insertion ID",
+                            "Hermes message needs a string or integer session ID and integer insertion ID",
                         ),
                     );
                     return Ok(());

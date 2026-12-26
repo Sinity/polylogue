@@ -2,11 +2,10 @@ use super::*;
 
 #[test]
 fn the_daemon_reopens_the_archive_after_sigterm_and_sigkill() {
-    use rustix::process::{Pid, Signal, kill_process};
     use serde_json::json;
     use std::os::unix::process::ExitStatusExt;
 
-    for signal in [Signal::TERM, Signal::KILL] {
+    for signal in [libc::SIGTERM, libc::SIGKILL] {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
         let project = home.join(".claude/projects/-restart");
@@ -39,10 +38,9 @@ fn the_daemon_reopens_the_archive_after_sigterm_and_sigkill() {
             );
 
             if messages == 1 {
-                let pid = Pid::from_raw(daemon.0.id().try_into().unwrap()).unwrap();
-                kill_process(pid, signal).unwrap();
-                let exit = daemon.0.wait().unwrap();
-                if signal == Signal::TERM {
+                daemon.signal(signal).unwrap();
+                let exit = daemon.wait().unwrap();
+                if signal == libc::SIGTERM {
                     assert!(exit.success(), "{exit}");
                 } else {
                     assert_eq!(exit.signal(), Some(libc::SIGKILL), "{exit}");
@@ -130,16 +128,15 @@ fn daemon_refusal_of_inputs(change: impl FnOnce(&rusqlite::Connection)) -> Strin
         .env("XDG_CONFIG_HOME", dir.path().join("config"))
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let mut daemon = Daemon(polylogue_sandbox::spawn_daemon(&mut command).unwrap());
+    let mut daemon = Daemon::spawn(&mut command).unwrap();
     let mut stderr = String::new();
     daemon
-        .0
         .stderr
         .take()
         .unwrap()
         .read_to_string(&mut stderr)
         .unwrap();
-    assert_eq!(daemon.0.wait().unwrap().code(), Some(78), "{stderr}");
+    assert_eq!(daemon.wait().unwrap().code(), Some(78), "{stderr}");
     assert!(!stderr.contains("serving"), "{stderr}");
     let socket = crate::Fixture::under(dir.path()).socket();
     assert!(!socket.exists());

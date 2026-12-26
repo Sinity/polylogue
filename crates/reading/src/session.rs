@@ -398,7 +398,7 @@ fn make_header(
 pub(super) struct SessionReading {
     /// The request as accepted: its seen marks bound to every physical owner.
     request: ReadRequest,
-    /// An explicit start in the prefix makes that prefix part of the layout.
+    /// An explicit target can require an otherwise hidden prefix or branch.
     layout: Option<ReadOptions>,
     /// The request a continuation repeats: a historical context bound to
     /// its message, else the accepted request.
@@ -485,10 +485,24 @@ impl SessionReading {
         };
         bind::trim_start(reader, &accepted, &mut composed)?;
         still_wanted(reader)?;
-        let layout = (inherited_from && !options.inherited()).then(|| {
+        let explicit_message = scope
+            .range
+            .as_ref()
+            .is_some_and(|(first, last)| first == last)
+            && options.around.unwrap_or(0) == 0
+            && options.view != View::Context
+            && !options.hide.iter().any(|name| name == "branches")
+            && !options.branches();
+        let show_prefix = inherited_from && !options.inherited();
+        let layout = (show_prefix || explicit_message).then(|| {
             let mut options = options.clone();
-            options.hide.retain(|item| item != "inherited");
-            options.show.push("inherited".into());
+            if show_prefix {
+                options.hide.retain(|item| item != "inherited");
+                options.show.push("inherited".into());
+            }
+            if explicit_message {
+                options.show.push("branches".into());
+            }
             options
         });
         let options = layout.as_ref().unwrap_or(options);
@@ -645,6 +659,24 @@ impl SessionReading {
         );
         self.lead.splice(0..0, lead);
         Ok((session, title))
+    }
+
+    // Fetch removed prose only for the opening lines this page actually visits.
+    fn opening_len(&self) -> usize {
+        self.lead.len() + self.runs.left.as_ref().map_or(0, Vec::len)
+    }
+
+    fn opening_item(&self, reader: &Reader<'_>, index: usize) -> Result<ReadItem, Error> {
+        if let Some(item) = self.lead.get(index) {
+            return Ok(item.clone());
+        }
+        let source = self
+            .runs
+            .left
+            .as_ref()
+            .and_then(|left| left.get(index - self.lead.len()))
+            .ok_or_else(|| Error::stale_cursor("the context difference changed"))?;
+        lay_out::removed(reader, source)
     }
 
     /// The header of a reading of this session alone.
@@ -912,7 +944,15 @@ pub(super) fn stream(
         blobs.as_mut(),
     )?;
     check()?;
-    stream.finish(ReadFooter::default())
+    stream.finish(ReadFooter {
+        referenced_by: layout_facts::backlinks(
+            reader,
+            Some(&reading.addressed),
+            &request.options,
+            operation,
+        )?,
+        ..Default::default()
+    })
 }
 
 impl SessionReading {
@@ -987,8 +1027,8 @@ impl SessionReading {
                 }
             }
         }
-        for item in &self.lead {
-            stream.item(item.clone())?;
+        for index in 0..self.opening_len() {
+            stream.item(self.opening_item(reader, index)?)?;
         }
         let mut cache = None;
         shown.walk(shown.start(), |entry| {

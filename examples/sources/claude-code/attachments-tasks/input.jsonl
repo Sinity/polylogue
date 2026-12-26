@@ -1,0 +1,9 @@
+{"type":"attachment","sessionId":"s1","attachment":{"type":"queued_command","origin":{"kind":"task-notification"},"prompt":"done"}}
+{"type":"attachment","sessionId":"s1","attachment":{"type":"task_status","taskId":"t","status":"running"}}
+{"type":"attachment","sessionId":"s1","attachment":{"type":"task_reminder","tasks":[]}}
+{"type":"attachment","sessionId":"s1","attachment":{"type":"diagnostics","files":[]}}
+{"type":"attachment","sessionId":"s1","attachment":{"type":"goal_status","status":"complete"}}
+{"type":"attachment","sessionId":"s1","attachment":{"type":"date_change","newDate":"2026-03-02"}}
+{"type":"attachment","sessionId":"s1","attachment":{"type":"read_truncation_notice","path":"report.txt"}}
+{"type":"attachment","sessionId":"s1","attachment":{"type":"structured_output","output":{"ok":true}}}
+{"type":"attachment","sessionId":"s1","attachment":{"type":"max_turns_reached","maxTurns":5}}

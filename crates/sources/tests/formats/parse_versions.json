@@ -40,15 +40,15 @@
     "1946be8cd9c3c29f3d16f27533bcd395800901b352cb4a0c4b10d52f2e6c51b4"
   ],
   "claude-code": [
-    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,claude-code=10,inline-bytes=1",
-    "5b168ed504b83c7ac0636bec9ada8fdf0d5c53db785b33a720767a8596825261"
+    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,claude-code=11,inline-bytes=1",
+    "247cacdfb8979f7d7b68576e64f90bdfbf4358e67a71fa7090718e8848f85ef0"
   ],
   "claude-code-history": [
-    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,claude-code=10,claude-code-side-files=3,inline-bytes=1",
+    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,claude-code=11,claude-code-side-files=3,inline-bytes=1",
     "635061702dddf8cb20ea4d17b9740b0c6dbe7dde3311b9ec6cd7c074d2474638"
   ],
   "claude-code-side": [
-    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,native-documents=1,claude-code=10,claude-code-side-files=3,inline-bytes=1",
+    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,native-documents=1,claude-code=11,claude-code-side-files=3,inline-bytes=1",
     "27ae0456023092a3d499b9990d3a91a86704b81e3cd6d9ba14a3a572bb2167a8"
   ],
   "claude-design": [
@@ -68,7 +68,7 @@
     "c2d05836e3316db47e3da024edd708484e3222174f8ef50116683a115b399db5"
   ],
   "direct-llm-api": [
-    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,direct-llm-api=5,claude-code=10,inline-bytes=1,openai-chat=3",
+    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,direct-llm-api=5,claude-code=11,inline-bytes=1,openai-chat=3",
     "1bc40177acbebceab208cef1234fc7fc734f8f7828e2cc63739e7ad3fe1a032c"
   ],
   "gemini-app": [
@@ -76,8 +76,8 @@
     "97b60bc1b86d341a821a4131b4c7704655ccc404e465cbca4ffd9d4b150c68bb"
   ],
   "gemini-cli": [
-    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,gemini-cli=5",
-    "a64da9aebb88ec4060a38b307b936da629e822ecf9a53fdaef00768d85092f94"
+    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,gemini-cli=6",
+    "17b0ff6656df75879d42bfc7b4c9f77cf69f13db668c577a1b1aa89f60d1c8ea"
   ],
   "grok": [
     "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,grok=3",
@@ -88,15 +88,15 @@
     "ed531a33bca23c2c4857dd5d3738f21321cdd517c2215cb240f2c45978444b72"
   ],
   "hermes": [
-    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,hermes=5,row-dump=1",
-    "e75b351351183bf0eccbe44f7a7f85ff8584530d88361e099a8951f2f92cd71c"
+    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,hermes=6,row-dump=1",
+    "a5428fac460b460ef374ce7624cb18be659744b56db6c31a9f70bde715d2e69d"
   ],
   "hermes-snapshot": [
-    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,hermes-snapshot=2,hermes=5,row-dump=1",
+    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,hermes-snapshot=2,hermes=6,row-dump=1",
     "afd06f1dc33d0e435976cdac80dfbdf0b641728ebf2a7aceb7f62ad82de2faab"
   ],
   "hook-spool": [
-    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,hook-spool=3,hook-envelope=1",
+    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,hook-spool=3,hook-envelope=2",
     "67a2e156c9860aa8d5d19a8e0ddd1b228d75ce41fedf9a4cdd04119319249b3d"
   ],
   "llm": [

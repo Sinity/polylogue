@@ -1,0 +1,6 @@
+{"type":"attachment","sessionId":"s1","attachment":{"type":"auto_mode"}}
+{"type":"attachment","sessionId":"s1","attachment":{"type":"auto_mode_exit"}}
+{"type":"attachment","sessionId":"s1","attachment":{"type":"plan_mode"}}
+{"type":"attachment","sessionId":"s1","attachment":{"type":"plan_mode_exit"}}
+{"type":"attachment","sessionId":"s1","attachment":{"type":"plan_mode_reentry"}}
+{"type":"attachment","sessionId":"s1","attachment":{"type":"ultrathink_effort","effort":"high"}}

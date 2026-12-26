@@ -743,8 +743,16 @@ fn cli_reads_deep_parents_and_reports_incomplete_parent_prefixes() {
         "json",
         "10000",
     );
-    assert_eq!(lineage(&own), &ValueState::NotApplicable);
-    assert!(issues(&own).is_empty());
+    // Hiding inherited bodies must still disclose the broken link.
+    assert_eq!(lineage(&own), &ValueState::known(false));
+    assert_eq!(
+        issues(&own),
+        [ParentIssue::MissingBranchPoint {
+            child: sid("missing-branch-point"),
+            parent: sid("s0"),
+            branch_point: Some("claude-code:absent-message".into()),
+        }]
+    );
     assert_eq!(messages(&own), ["claude-code:missing-branch-point-message"]);
     for format in ["terminal", "markdown", "html"] {
         let reading = read(

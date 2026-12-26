@@ -407,3 +407,54 @@ fn history_copied_into_subagents_is_shown_once() {
         );
     });
 }
+
+#[test]
+fn identical_side_files_keep_their_own_calls_as_the_transcript_grows() {
+    let first = user("u", "shared", "Read both.");
+    let grown = first.clone() + &assistant("a", "shared", "Done.");
+    let files = [
+        claude_file("shared.jsonl", &first),
+        claude_file(
+            "shared/subagents/agent-x.jsonl",
+            concat!(
+                r#"{"type":"assistant","agentId":"x","isSidechain":true,"sessionId":"shared","uuid":"c","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_a","name":"Read","input":{}}]}}"#,
+                "\n"
+            ),
+        ),
+        claude_file("shared/tool-results/toolu_a.txt", "same output"),
+        claude_file("shared/tool-results/toolu_b.txt", "same output"),
+        claude_file("shared.jsonl", &grown),
+    ];
+    check_in_parts(&files, 128, &|home| {
+        assert_eq!(home.texts("shared"), ["Read both.", "Done."]);
+        assert_eq!(
+            home.count(
+                "SELECT count(*) AS n FROM parser_checkpoint c
+                 JOIN input_key i ON i.pk=c.input_pk WHERE i.origin='claude-code-side'"
+            ),
+            0
+        );
+        let carrier = SessionId::parse("claude-code:shared").unwrap();
+        let child = SessionId::parse("claude-code:agent-x").unwrap();
+        let calls = home.read(|reader| reader.messages(&child, false));
+        assert_eq!(calls.len(), 1);
+        assert!(matches!(calls[0].blocks.as_slice(),
+            [Block::ToolCall { call_id: Some(id), .. }] if id == "toolu_a"));
+        let events = home.read(|reader| reader.events(&carrier));
+        let mut files: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == "tool_output_file")
+            .map(|e| {
+                (
+                    e.data["call_id"].as_str().unwrap(),
+                    e.data["file"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        files.sort_unstable();
+        assert_eq!(
+            files,
+            [("toolu_a", "toolu_a.txt"), ("toolu_b", "toolu_b.txt")]
+        );
+    });
+}

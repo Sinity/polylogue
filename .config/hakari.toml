@@ -9,6 +9,6 @@ dep-format-version = "4"
 resolver = "2"
 platforms = ["x86_64-unknown-linux-gnu"]
 
-# devkit is xtask's; it stays out of the products' normal dependencies.
+# Only xtask and the test sandbox use devkit. Keep it out of product builds.
 [final-excludes]
 third-party = [{ name = "devkit", git = "https://github.com/Sinity/polylogue-sinex-common", branch = "master" }]

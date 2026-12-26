@@ -53,6 +53,30 @@ impl<'a> Compiler<'a> {
         let mut parts = self.selection_sql(selection, purpose)?;
         let defaults: Vec<_> = parts.applied.iter().map(|(id, _)| *id).collect();
         if defaults.contains(&units::DefaultId::LogicalSessions) {
+            // An origin can name a handful of transcripts or most of the
+            // archive. Probe the covering index before choosing a direction.
+            let by_activity = if parts.purpose.answer
+                // Sorting does not change the population. In particular,
+                // spelling out the default order must yield the same plan.
+                && stages.iter().all(|stage| matches!(stage.kind, TransformKind::Sort { .. }))
+                && parts.purpose.within.is_none()
+                && defaults.contains(&units::DefaultId::NotStub)
+                && self.parameter_count() > 0
+                && matches!(&selection.filter, Some(Filter::Field(field))
+                    if field.field.declaration().name == "origin")
+            {
+                let roots = roots_by_activity(&parts.scope, &parts.where_sql, &defaults);
+                let s = &parts.scope.a.s;
+                let origin = parts.where_sql.last_mut().expect("origin condition");
+                let named = format!(
+                    "SELECT {s}.pk FROM session {s} INDEXED BY session_origin_activity
+                     WHERE {s}.has_transcript=1 AND {origin}"
+                );
+                *origin = format!("{s}.pk IN ({named})");
+                Some((roots, named))
+            } else {
+                None
+            };
             let filtered = parts.where_sql.len() > parts.defaults_only.len();
             self.logical_sessions
                 .borrow_mut()
@@ -64,6 +88,14 @@ impl<'a> Compiler<'a> {
                 &mut parts.where_sql,
                 filtered,
             );
+            if let Some((roots, named)) = by_activity {
+                self.candidates.push(Candidates {
+                    named,
+                    testing: and_all(&roots),
+                    driving: and_all(&parts.where_sql),
+                });
+                parts.where_sql = roots;
+            }
         }
         self.apply_transform_spans(selection, stages, &mut parts)?;
         let count_relation = self.finish_conditions(selection, &mut parts)?;
@@ -1194,6 +1226,28 @@ impl<'a> Compiler<'a> {
         );
         order
     }
+}
+
+/// A short page of a common origin can stop in logical activity order.
+/// A root can match through a child of another origin. Structural links
+/// give candidates only: an ambiguous ancestry still stands alone.
+fn roots_by_activity(
+    scope: &RowContext,
+    conditions: &[String],
+    defaults: &[units::DefaultId],
+) -> Vec<String> {
+    let s = &scope.a.s;
+    let mut roots = merged_sessions(scope, "", &[], defaults, false);
+    let physical = and_all(conditions);
+    let descendants = fields::descendants("candidate");
+    let root = fields::logical_root(s);
+    roots.push(format!(
+        "(({physical}) OR EXISTS (
+           SELECT 1 FROM (SELECT {s}.pk AS pk) candidate
+           CROSS JOIN session {s} ON {s}.pk IN ({descendants})
+           WHERE {s}.pk<>candidate.pk AND {physical} AND {root}=candidate.pk))"
+    ));
+    roots
 }
 
 /// The inner row is a physical match; outer visibility also applies to its root.

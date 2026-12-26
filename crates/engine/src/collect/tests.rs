@@ -1164,3 +1164,24 @@ fn instruction_aliases_are_limited_to_declared_files_in_the_configured_home() {
     std::os::unix::fs::symlink("../AGENTS.md", &alias).unwrap();
     assert_eq!(found(), (false, false));
 }
+
+#[test]
+fn a_symlinked_claude_project_is_not_a_second_transcript_source() {
+    let home = tempfile::tempdir().unwrap();
+    let projects = home.path().join(".claude/projects");
+    let project = projects.join("sample");
+    fs::create_dir_all(&project).unwrap();
+    let file = project.join("s1.jsonl");
+    fs::write(
+        &file,
+        "{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&project, projects.join("linked")).unwrap();
+    let scan = scan_with_file_counts(&config(home.path()));
+    assert_eq!(scan.found.len(), 1);
+    assert_eq!(scan.found[0].path, file);
+    assert!(coverage(&scan).iter().any(|row| row.reason.as_deref()
+        == Some("symbolic link is not followed")
+        && row.files == 1));
+}

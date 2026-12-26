@@ -318,10 +318,13 @@ pub(super) fn compose(
             .ok_or_else(|| Error::not_found(format!("no session {}", scope.session)))?,
     };
     composed.parts.clear();
-    composed.issues.clear();
-    composed.unstored_copy = false;
     if scope.range.is_none() || context {
         prefix(reader, &scope.session, &mut composed)?;
+    } else if !reused {
+        // A message range excludes inherited bodies, not evidence of gaps.
+        let (parents, unstored) = reader.parent_status(&scope.session)?;
+        composed.issues = parents.issues;
+        composed.unstored_copy = unstored;
     }
     composed.gap = None;
     let (start, end) = match &scope.range {
@@ -622,11 +625,10 @@ pub(super) struct Runs {
     /// (part, first entry, end entry) for each segment.
     pub spans: Vec<(usize, usize, usize)>,
     pub removed_messages: u64,
-    pub removed_events: u64,
     pub context: Option<(bool, Option<String>)>,
-    /// A context difference: the counts are what left between the two places
-    /// and the spans are what entered.
-    pub left: bool,
+    /// A context difference records what left in reading order. Its spans
+    /// cover only what entered.
+    pub left: Option<Vec<Source>>,
     /// Request attribution and the physical message used to establish it.
     pub request: Option<(Source, RequestAttribution)>,
 }
@@ -648,9 +650,8 @@ pub(super) fn runs(
                 .map(|(at, part)| (at, part.start, part.end))
                 .collect(),
             removed_messages: 0,
-            removed_events: 0,
             context: None,
-            left: false,
+            left: None,
             request: None,
         });
     }
@@ -757,24 +758,34 @@ pub(super) fn runs(
     let (later, _) = load_context(reader, composed, at)?;
     let difference = context_difference(&earlier, &later);
     let mut messages = HashSet::new();
-    let mut removed_events = 0;
+    let mut left = Vec::new();
     for (part, start, end) in spans(&difference.left) {
         reader.visit_items(composed.indexes[part].pk, start as u64..end as u64, |row| {
             match row.entry.key {
-                EntryKey::Message { message, .. } => {
-                    messages.insert(message);
+                EntryKey::Message { message, block } => {
+                    if messages.insert(message.clone()) {
+                        left.push(Source {
+                            reference: block.map_or_else(
+                                || format!("message:{message}"),
+                                |n| format!("block:{message}#{n}"),
+                            ),
+                            message: Some(message),
+                            block,
+                            source_session: Some(composed.parts[part].session.clone()),
+                            inherited: composed.parts[part].inherited,
+                        });
+                    }
                 }
-                EntryKey::Event { .. } => removed_events += 1,
+                EntryKey::Event { event } => left.push(Source::record(format!("event:{event}"))),
             }
             std::ops::ControlFlow::<()>::Continue(())
         })?;
     }
     Ok(Runs {
         spans: spans(&difference.entered),
-        removed_messages: messages.len() as u64,
-        removed_events,
+        removed_messages: 0,
         context: Some((later.complete, later.reason)),
-        left: true,
+        left: Some(left),
         request: None,
     })
 }
@@ -841,9 +852,8 @@ fn context_runs(
             return Ok(Runs {
                 spans: spans(&context.members),
                 removed_messages,
-                removed_events: 0,
                 context: Some((context.complete, context.reason)),
-                left: false,
+                left: None,
                 request,
             });
         }
@@ -856,9 +866,8 @@ fn context_runs(
             .map(|(i, p)| (i, p.start, p.end))
             .collect(),
         removed_messages: 0,
-        removed_events: 0,
         context: Some((true, None)),
-        left: false,
+        left: None,
         request,
     })
 }

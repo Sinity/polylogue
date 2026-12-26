@@ -91,7 +91,9 @@ fn densest(
         if counts[word] == 1 {
             distinct += 1;
         }
-        while words[at].2 - words[hits[first].0].1 > limit {
+        // Keep a single oversized token as the focus. The renderer
+        // cuts its text to the passage budget.
+        while first < last && words[at].2 - words[hits[first].0].1 > limit {
             let leaving = hits[first].1;
             counts[leaving] -= 1;
             if counts[leaving] == 0 {

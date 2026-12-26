@@ -491,6 +491,19 @@ struct CompiledTarget<'a> {
 }
 
 impl CompiledTarget<'_> {
+    fn footer(
+        &self,
+        reader: &Reader<'_>,
+        options: &ReadOptions,
+        operation: &Context,
+    ) -> Result<ReadFooter, Error> {
+        let target = self.selection.direct_target().map(ReadTarget::reference);
+        Ok(ReadFooter {
+            referenced_by: layout_facts::backlinks(reader, target.as_ref(), options, operation)?,
+            ..Default::default()
+        })
+    }
+
     fn page_version(&self) -> Result<polylogue_model::BlobHash, Error> {
         // History already includes the bound query ID. Other queries over
         // kept rows must name their result bindings even if the new
@@ -581,7 +594,7 @@ fn present<T>(
         notes: program.map_or_else(Vec::new, |program| program.notes.clone()),
         incomplete: program.map_or_else(Vec::new, |program| program.incomplete.clone()),
     };
-    let figures = match selection.direct_target() {
+    let mut figures = match selection.direct_target() {
         Some(ReadTarget::Session(id)) => session::figures(reader, id, &request.options, operation)?,
         Some(_) => Vec::new(),
         // A query's reading says how many rows the query has when a
@@ -612,6 +625,40 @@ fn present<T>(
     };
     let (title, mut kind) = match selection.direct_target() {
         Some(ReadTarget::Session(id)) => session::title_and_kind(reader, id)?,
+        Some(ReadTarget::Document(id)) => {
+            let document = reader
+                .select_document(id)?
+                .ok_or_else(|| Error::not_found(format!("no document {id}")))?;
+            let purpose = document.purpose().as_str();
+            let author = document.authorship().as_str();
+            for (name, value) in [
+                ("Purpose", ValueState::known(purpose.into())),
+                ("Authorship", ValueState::known(author.into())),
+                (
+                    "Source time",
+                    document
+                        .source_time()
+                        .map_or(ValueState::NotRecorded, |time| {
+                            ValueState::known(time.to_string().into())
+                        }),
+                ),
+            ] {
+                figures.push(Figure {
+                    name: name.into(),
+                    value,
+                    unit: None,
+                });
+            }
+            (
+                document.title().map_or(ValueState::NotRecorded, |title| {
+                    ValueState::known(title.into())
+                }),
+                HeaderKind::Document {
+                    purpose: ValueState::known(purpose.into()),
+                    author: ValueState::known(author.into()),
+                },
+            )
+        }
         Some(target) => (
             ValueState::NotApplicable,
             HeaderKind::Record {
@@ -1267,7 +1314,7 @@ pub fn page(
                             header,
                             compiled.page_version()?,
                             None,
-                            ReadFooter::default(),
+                            compiled.footer(reader, &request.options, operation)?,
                         )
                     };
                     if request.cursor.is_none() && executes_query {
@@ -1595,7 +1642,7 @@ pub fn stream(
                     snapshot,
                     header,
                     None,
-                    ReadFooter::default(),
+                    compiled.footer(reader, &request.options, operation)?,
                     output,
                     !record,
                 )

@@ -9,7 +9,7 @@ publish = false
 blake3.workspace = true
 clap = { version = "4", features = ["derive"] }
 hashed-blobs.workspace = true
-devkit = { workspace = true, features = ["cli", "bench"] }
+devkit.workspace = true
 libc.workspace = true
 notify.workspace = true
 polylogue-sandbox.workspace = true

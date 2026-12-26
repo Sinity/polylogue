@@ -274,3 +274,56 @@ fn ranking_counts_the_whole_selection_but_a_cut_counts_only_its_rows() {
     assert!(!reader.query_page(&cut, None).unwrap().more);
     assert_eq!(reader.query_count(&cut).unwrap().unwrap().0, 1);
 }
+
+#[test]
+fn outlier_inputs_follow_directory_evidence_pending_rows_and_publication() {
+    let mut f = WriterArchive::new();
+    for (id, day, dollars) in [("test:first", 100, 1), ("test:later", 101, 3)] {
+        let mut session = session_of(id);
+        session.offer_cwd("/work/initially-unknown");
+        f.write_session(
+            session,
+            vec![priced(id, &format!("{id}-m"), day * DAY, dollars * DOLLAR)],
+        );
+    }
+    let pool = f.reads().unwrap();
+    let mut opts = all_columns_options();
+    opts.fields = vec!["id".into()];
+    let program = crate::query::compile("sessions where outlier:true", &opts).unwrap();
+    let winners = || {
+        pool.reader()
+            .unwrap()
+            .query_rows(&program)
+            .unwrap()
+            .into_iter()
+            .map(|row| row["id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert!(winners().is_empty());
+
+    // Neither priced session changed. A new source identifies their
+    // checkout, so the second one is now right at the threshold.
+    f.directories.push(checkout(
+        "/work/initially-unknown",
+        Some("newly-known"),
+        &[],
+    ));
+    session(&mut f, "test:source");
+    assert_eq!(winners(), ["test:later"]);
+
+    // Price the changed input from messages before its token rows publish.
+    f.write_underived(
+        "test:first",
+        vec![priced("test:first", "test:extra", 100 * DAY, DOLLAR)],
+    );
+    assert!(winners().is_empty());
+    f.writer.summarize().unwrap();
+    assert!(winners().is_empty());
+    f.write_underived(
+        "test:later",
+        vec![priced("test:later", "test:more", 101 * DAY, 3 * DOLLAR)],
+    );
+    assert_eq!(winners(), ["test:later"]);
+    f.writer.summarize().unwrap();
+    assert_eq!(winners(), ["test:later"]);
+}

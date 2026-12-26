@@ -19,6 +19,18 @@ pub enum BranchState {
         versions: Option<u64>,
     },
 }
+impl From<Option<bool>> for BranchState {
+    fn from(active: Option<bool>) -> Self {
+        match active {
+            Some(true) => Self::Active,
+            Some(false) => Self::Abandoned {
+                n: None,
+                total: None,
+            },
+            None => Self::default(),
+        }
+    }
+}
 impl Default for BranchState {
     fn default() -> Self {
         Self::Unknown { versions: None }
@@ -99,6 +111,8 @@ pub struct LayoutFacts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authored: Option<AuthoredSelection>,
     /// Current observations keyed by the exact annotation revision.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub concurrent_roots: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub registrations: BTreeMap<String, crate::saved_queries::Registration>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

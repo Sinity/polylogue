@@ -508,8 +508,12 @@ impl ShowProfile {
                     0
                 }
             }
+            // An Other entry may carry a prose citation. The view filter
+            // checks its type and fields before emitting any item.
             EntryKind::Attachment | EntryKind::Other => {
-                if self.view == View::Dialogue || self.view == View::Changes {
+                if self.view == View::Dialogue && entry.kind == EntryKind::Attachment
+                    || self.view == View::Changes
+                {
                     return None;
                 }
                 entry.tokens_line

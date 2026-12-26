@@ -1,0 +1,9 @@
+{
+  "message_attributes":["displayContent"],
+  "sessions":[{"id":"gemini-cli:s1","kind":"main","messages":[
+    {"id":"gemini-cli:u","role":"user","at":null,"parent":null,"text":"Read @notes","attributes":{"displayContent":[{"text":"Read @notes"}]}},
+    {"id":"gemini-cli:v","role":"user","at":null,"parent":"gemini-cli:u","text":"Check the expanded plan.","attributes":{"displayContent":"Check @plan"}},
+    {"id":"gemini-cli:w","role":"assistant","at":null,"parent":"gemini-cli:v","text":"Done.","attributes":{"displayContent":"UI only"}}
+  ]}],
+  "counts":{"records":4,"used":{"session":1,"user":2,"gemini":1},"skipped":{},"unreadable":{}}
+}

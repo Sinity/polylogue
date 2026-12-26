@@ -11,6 +11,32 @@ use crate::{Author, BlobHash, Json, Reference, Timestamp, authorship::Channel};
 use authored::{Uniqueness, WhenHeld};
 use serde::{Deserialize, Serialize};
 
+stored_names! {
+    /// A revision's place in its family, as `revision_standing.state` stores it.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum RevisionStanding {
+        /// Not withdrawn, and no later revision that is not withdrawn revises it.
+        Current => "current",
+        /// A later revision that is not withdrawn revises it.
+        Superseded => "superseded",
+        /// A withdrawal that is not itself withdrawn names it or its root.
+        Withdrawn => "withdrawn",
+    }
+}
+
+impl RevisionStanding {
+    /// The standing of the shared rule's verdict, which never calls a
+    /// withdrawn revision current.
+    pub fn of(current: bool, withdrawn: bool) -> Result<Self, &'static str> {
+        match (current, withdrawn) {
+            (true, false) => Ok(Self::Current),
+            (false, false) => Ok(Self::Superseded),
+            (false, true) => Ok(Self::Withdrawn),
+            (true, true) => Err("the current-revisions rule called a withdrawn revision current"),
+        }
+    }
+}
+
 /// Kinds with no uniqueness key: a target may hold many.
 const MANY: Option<Uniqueness> = None;
 /// One current value per target: `title`, `outcome`, `hidden`.

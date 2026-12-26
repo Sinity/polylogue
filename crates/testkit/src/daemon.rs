@@ -7,7 +7,6 @@ use serde_json::Value;
 use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
-    fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -287,7 +286,7 @@ impl OriginActivity {
 /// appended to a log. Dropping it kills the daemon; [`Served::stop`] asks
 /// it to stop and reports an exit that was not a success.
 pub struct Served {
-    child: Option<std::process::Child>,
+    child: polylogue_sandbox::Daemon,
     log: PathBuf,
 }
 
@@ -301,21 +300,11 @@ impl Served {
         log: &Path,
         limit: Duration,
     ) -> Result<Served, String> {
-        let output = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log)
-            .map_err(|e| format!("{}: {e}", log.display()))?;
-        let mut command = client.command();
-        command
-            .arg("daemon")
-            .args(args)
-            .stdout(Stdio::null())
-            .stderr(output);
-        let child = polylogue_sandbox::spawn_daemon(&mut command)
-            .map_err(|e| format!("{}: {e}", client.binary.display()))?;
+        let child =
+            polylogue_sandbox::Daemon::logged(client.command().arg("daemon").args(args), log)
+                .map_err(|e| format!("{}: {e}", client.binary.display()))?;
         let mut served = Served {
-            child: Some(child),
+            child,
             log: log.to_owned(),
         };
         let started = Instant::now();
@@ -336,8 +325,7 @@ impl Served {
 
     /// An error once the daemon has exited, naming how and where it logged.
     pub fn check_running(&mut self) -> Result<(), String> {
-        let child = self.child.as_mut().ok_or("the daemon was stopped")?;
-        match child.try_wait().map_err(|e| e.to_string())? {
+        match self.child.try_wait().map_err(|e| e.to_string())? {
             None => Ok(()),
             Some(status) => Err(format!(
                 "the daemon exited ({status}); see {}",
@@ -349,15 +337,10 @@ impl Served {
     /// Asks the daemon to stop as a service manager would and waits for it;
     /// an exit other than success, or a daemon already gone, is an error.
     pub fn stop(mut self) -> Result<(), String> {
-        let mut child = self.child.take().ok_or("the daemon was stopped")?;
-        if let Ok(Some(status)) = child.try_wait() {
-            return Err(format!(
-                "the daemon had already exited ({status}); see {}",
-                self.log.display()
-            ));
-        }
-        signal(child.id(), libc::SIGTERM);
-        let status = child.wait().map_err(|e| e.to_string())?;
+        let status = self
+            .child
+            .stop(Instant::now() + Duration::from_secs(30))
+            .map_err(|e| format!("stopping daemon: {e}; see {}", self.log.display()))?;
         if !status.success() {
             return Err(format!(
                 "the daemon exited with {status} when asked to stop; see {}",
@@ -365,21 +348,6 @@ impl Served {
             ));
         }
         Ok(())
-    }
-}
-
-impl Drop for Served {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            if let Err(error) = child.kill()
-                && error.kind() != std::io::ErrorKind::InvalidInput
-            {
-                eprintln!("cannot stop test daemon: {error}");
-            }
-            if let Err(error) = child.wait() {
-                eprintln!("cannot reap test daemon: {error}");
-            }
-        }
     }
 }
 

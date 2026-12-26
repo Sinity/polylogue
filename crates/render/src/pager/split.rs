@@ -77,6 +77,10 @@ pub(super) fn split(kind: &ItemKind, format: Format) -> Option<Split> {
             raw_line(record),
             std::str::from_utf8(&record.bytes).ok()?.to_owned(),
         ),
+        ItemKind::ProviderCitation { title, url } => titled(
+            "Source".into(),
+            crate::encode::citation_text(title.as_deref(), url),
+        ),
         ItemKind::Other { type_name, data } => titled(
             type_name.clone(),
             crate::note::text(type_name, data).unwrap_or_else(|| pretty(data)),

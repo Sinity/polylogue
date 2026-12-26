@@ -307,7 +307,7 @@ impl CodexConnection {
 
     /// Never attribute a status to the requested thread on the strength
     /// of the request alone.
-    fn thread_status(&mut self, thread: &str) -> std::io::Result<Value> {
+    fn read_thread(&mut self, thread: &str) -> std::io::Result<Value> {
         let read = self.call(
             "thread/read",
             json!({"threadId": thread, "includeTurns": false}),
@@ -321,10 +321,25 @@ impl CodexConnection {
         if read.pointer("/thread/id").and_then(Value::as_str) != Some(thread) {
             return Err(invalid());
         }
-        read.pointer("/thread/status")
-            .filter(|status| status.str("type").is_some())
-            .cloned()
-            .ok_or_else(invalid)
+        if read
+            .pointer("/thread/status/type")
+            .and_then(Value::as_str)
+            .is_none()
+        {
+            return Err(invalid());
+        }
+        Ok(read)
+    }
+
+    /// A standalone TUI consumes the same queue, but subscribing would load
+    /// a second copy of its thread in the server. The caller must independently
+    /// verify the TUI before writing to an unsubscribed queue.
+    pub(crate) fn queue_target(&mut self, thread: &str) -> std::io::Result<(Value, bool)> {
+        let read = self.read_thread(thread)?;
+        if Self::loaded(&read)?.is_none() {
+            return Ok((read, false));
+        }
+        self.subscribe(thread).map(|resumed| (resumed, true))
     }
 
     /// Subscribe to a thread the server still holds. A stored host record
@@ -336,6 +351,10 @@ impl CodexConnection {
                 "the Codex thread is no longer loaded",
             ));
         }
+        self.subscribe(thread)
+    }
+
+    fn subscribe(&mut self, thread: &str) -> std::io::Result<Value> {
         let resumed = self.call("thread/resume", json!({"threadId": thread}))?;
         if resumed.pointer("/thread/id").and_then(Value::as_str) != Some(thread) {
             return Err(std::io::Error::new(
@@ -348,7 +367,11 @@ impl CodexConnection {
 
     /// Whether a loaded thread is idle. Only an explicit notLoaded is absence.
     pub(crate) fn loaded_thread(&mut self, thread: &str) -> std::io::Result<Option<bool>> {
-        match self.thread_status(thread)?.str("type") {
+        Self::loaded(&self.read_thread(thread)?)
+    }
+
+    fn loaded(read: &Value) -> std::io::Result<Option<bool>> {
+        match read["thread"]["status"].str("type") {
             Some("active") => Ok(Some(false)),
             Some("idle") => Ok(Some(true)),
             Some("notLoaded") => Ok(None),
@@ -628,7 +651,8 @@ impl CodexStatus {
             if stopped() {
                 return Ok(None);
             }
-            let status = connection.thread_status(&thread)?;
+            let read = connection.read_thread(&thread)?;
+            let status = read["thread"]["status"].clone();
             out.insert(thread, status);
         }
         // Status changes announced meanwhile are already in the reads.

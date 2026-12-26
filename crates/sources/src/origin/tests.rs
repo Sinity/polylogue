@@ -374,3 +374,50 @@ fn a_conversation_path_is_read_as_declared() {
         assert_eq!(conversation_query_session(url), None, "{url}");
     }
 }
+
+#[test]
+fn nearby_metadata_and_binary_files_are_not_transcripts() {
+    for (origin, path, bytes) in [
+        (
+            "claude-code",
+            ".claude/projects/p/s/subagents/agent-a.meta.json",
+            r#"{"agentId":"a","sessionId":"s"}"#,
+        ),
+        (
+            "claude-code",
+            ".claude/projects/p/s/workflows/wf_a.json",
+            r#"{"runId":"a","sessionId":"s"}"#,
+        ),
+        (
+            "claude-code",
+            ".claude/projects/p/s/tool-results/hook-a.jsonl",
+            r#"{"event":"Stop","sessionId":"s"}"#,
+        ),
+        (
+            "claude-code",
+            ".claude/projects/p/other.jsonl",
+            "SQLite format 3\0",
+        ),
+        (
+            "antigravity",
+            ".gemini/antigravity/brain/s/report.md.metadata.json",
+            r#"{"artifactType":"other","summary":"Report"}"#,
+        ),
+        (
+            "hermes-snapshot",
+            ".hermes/skills/template.json",
+            r#"[{"role":"user","content":"sample"}]"#,
+        ),
+        (
+            "gemini-cli",
+            ".gemini/tmp/p/chats/session-stub.jsonl",
+            r#"{"$set":{"messages":[]}}"#,
+        ),
+    ] {
+        let head = crate::document::Head::new(bytes.as_bytes());
+        assert!(
+            !(by_name(origin).unwrap().recognize)(std::path::Path::new(path), &head),
+            "{path}"
+        );
+    }
+}

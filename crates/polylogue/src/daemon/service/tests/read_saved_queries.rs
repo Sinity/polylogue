@@ -117,6 +117,8 @@ fn saved_query_read_lists_dependents_with_executable_resave_lines() {
     let saved_history = history(&first);
     assert_eq!(saved_history, before);
     assert_eq!(saved_history.revisions.len(), 2);
+    assert_eq!(saved_history.revisions[0].standing.as_str(), "superseded");
+    assert_eq!(saved_history.revisions[1].standing.as_str(), "current");
     assert_eq!(
         saved.selected_revision,
         saved_history.revisions[1].reference
@@ -162,7 +164,7 @@ fn saved_query_read_lists_dependents_with_executable_resave_lines() {
         .unwrap();
         let text = String::from_utf8(bytes).unwrap();
         assert!(text.contains("Saved query: focus"), "{text}");
-        assert!(text.contains("Revision 1:"));
+        assert!(text.contains("Revision 1: superseded") && text.contains("Revision 2: current"));
         assert!(text.contains("Saved result:"));
         assert!(text.contains("Watch:"));
         assert!(text.contains("Dependent:"));
@@ -248,8 +250,10 @@ fn saved_query_reads_keep_missing_withdrawn_and_historical_names_distinct() {
         assert!(failure.message.contains(name), "{failure:?}");
     }
     assert_eq!(
-        history(&read(&d.daemon, "query:focus@1")).revisions.len(),
-        1
+        history(&read(&d.daemon, "query:focus@1")).revisions[0]
+            .standing
+            .as_str(),
+        "withdrawn"
     );
     save(&d.daemon, "recent-override", "recent", "messages", false);
     assert!(matches!(

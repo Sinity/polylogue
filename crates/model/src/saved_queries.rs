@@ -71,6 +71,7 @@ pub struct SavedQueryRecord {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct SavedRevision {
+    pub standing: crate::annotation::RevisionStanding,
     pub revision: u32,
     pub reference: String,
     pub text: String,

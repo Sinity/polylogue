@@ -769,3 +769,97 @@ fn claude_hook_summary_id_survives_rewrite() {
     assert_eq!(before, after);
     assert!(before.starts_with("claude-code:s1~system-"), "{before}");
 }
+
+#[test]
+fn agent_name_and_both_frame_link_shapes_survive_without_a_branch_title() {
+    let frames = [
+        json!({"type":"frame-link","sessionId":"s1","artifactCount":2}),
+        json!({"type":"frame-link","sessionId":"s1","artifactId":"doc","path":"draft.md"}),
+    ];
+    let prompt = record(
+        "user",
+        "u",
+        json!({"role":"user","content":"Start"}),
+        json!({"gitBranch":"claude/auto-topic"}),
+    );
+    let before = run(std::slice::from_ref(&prompt));
+    assert!(before["output"]["sessions"][0]["title"].is_null());
+    let parsed = run(&[
+        prompt,
+        json!({"type":"agent-name","sessionId":"s1","agentName":"Reviewer"}),
+        frames[0].clone(),
+        frames[1].clone(),
+    ]);
+    assert_eq!(parsed["output"]["sessions"][0]["title"]["text"], "Reviewer");
+    let links = events(&parsed, "frame_link");
+    assert_eq!(links.len(), 2);
+    for (event, expected) in links.iter().zip(frames) {
+        assert_eq!(event["data"], expected);
+    }
+}
+
+#[test]
+fn only_enqueue_carries_the_draft() {
+    let parsed = run(&[
+        json!({"type":"queue-operation","sessionId":"s1","operation":"enqueue","content":"Check this."}),
+        json!({"type":"queue-operation","sessionId":"s1","operation":"dequeue"}),
+        json!({"type":"queue-operation","sessionId":"s1","operation":"remove"}),
+        json!({"type":"queue-operation","sessionId":"s1","operation":"popAll"}),
+    ]);
+    let ops = events(&parsed, "queue");
+    assert_eq!(ops.len(), 4);
+    assert_eq!(ops[0]["data"]["content"], "Check this.");
+    for (op, name) in ops[1..].iter().zip(["dequeue", "remove", "popAll"]) {
+        assert_eq!(op["data"]["operation"], name);
+        assert!(op["data"].get("content").is_none());
+    }
+}
+
+#[test]
+fn a_reemitted_call_retains_both_message_occurrences() {
+    let call = json!([{"type":"tool_use","id":"same","name":"Read","input":{"path":"notes"}}]);
+    let parsed = run(&[
+        assistant("a", call.clone(), json!({})),
+        assistant("b", call, json!({})),
+        user("c", json!([tool_result("same", "body", Some(false))])),
+    ]);
+    for id in ["a", "b"] {
+        assert_eq!(message(&parsed, id)["blocks"][0]["call_id"], "same");
+    }
+    assert_eq!(message(&parsed, "c")["blocks"][0]["output"], "body");
+}
+
+#[test]
+fn future_time_signature_only_thinking_and_exact_metadata_survive() {
+    let names: Vec<_> = (0..63).map(|i| format!("notes/{i}.md")).collect();
+    let parsed = run(&[
+        record(
+            "user",
+            "u",
+            json!({"role":"user","content":"Read"}),
+            json!({"thinkingMetadata":{"maxThinkingTokens":-1}}),
+        ),
+        assistant(
+            "a",
+            json!([{"type":"thinking","thinking":"","signature":"opaque"}]),
+            json!({"timestamp":"2099-01-02T03:04:05Z"}),
+        ),
+        record(
+            "user",
+            "r",
+            json!({"role":"user","content":[tool_result("read","files",Some(false))]}),
+            json!({"toolUseResult":{"filenames":names,"size":9007199254740993_u64}}),
+        ),
+    ]);
+    assert_eq!(
+        message(&parsed, "u")["attrs"]["thinkingMetadata"]["maxThinkingTokens"],
+        -1
+    );
+    let a = message(&parsed, "a");
+    assert_eq!(a["at"], "2099-01-02T03:04:05Z");
+    assert_eq!(a["blocks"][0]["signature"], "opaque");
+    assert_eq!(a["blocks"][0]["text"], "");
+    let data = &message(&parsed, "r")["blocks"][0]["data"];
+    assert_eq!(data["filenames"], json!(names));
+    assert_eq!(data["size"], 9007199254740993_u64);
+}

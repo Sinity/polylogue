@@ -55,17 +55,20 @@ pub(super) fn reference(
 ) -> Result<bool, Error> {
     match target {
         ReadTarget::Session(id) => session(reader, id, options, visit),
-        ReadTarget::Message(id) => visit(message(reader, id, None)?.into(), LayoutFacts::default()),
-        ReadTarget::Block { message: id, n } => visit(
-            message(reader, id, Some(*n))?.into(),
-            LayoutFacts::default(),
-        ),
+        ReadTarget::Message(id) => {
+            let (record, facts) = message(reader, id, None)?;
+            visit(record.into(), facts)
+        }
+        ReadTarget::Block { message: id, n } => {
+            let (record, facts) = message(reader, id, Some(*n))?;
+            visit(record.into(), facts)
+        }
         ReadTarget::MessageRange { first, last } => {
             let mut result = Ok(true);
             reader
                 .visit_message_range(first, last, 0, |id| {
                     let next = message(reader, &id, None)
-                        .and_then(|record| visit(record.into(), LayoutFacts::default()));
+                        .and_then(|(record, facts)| visit(record.into(), facts));
                     Ok(stop(next, &mut result))
                 })
                 .map_err(Error::from)?;
@@ -123,13 +126,14 @@ pub(super) fn message(
     reader: &Reader<'_>,
     id: &polylogue_model::MessageId,
     block: Option<u64>,
-) -> Result<Record, Error> {
+) -> Result<(Record, LayoutFacts), Error> {
     let (mut message, mut block_selection) = reader
         .message_with_block_selection(id)
         .map_err(Error::from)?
         .ok_or_else(|| Error::not_found(format!("no message {id}")))?;
     let reference = polylogue_model::message_reference(&id.to_string());
-    let commit = required_commit(reader.message_commit(id).map_err(Error::from)?, &reference)?;
+    let (commit, active_path) = reader.message_commit_and_path(id)?;
+    let commit = required_commit(commit, &reference)?;
     let order = reader
         .message_order(id)
         .map_err(Error::from)?
@@ -147,7 +151,13 @@ pub(super) fn message(
         message.blocks = vec![message.blocks.swap_remove(position)];
         block_selection.block_ordinals = vec![n];
     }
-    message_record(reader, message, block_selection, commit, order)
+    Ok((
+        message_record(reader, message, block_selection, commit, order)?,
+        LayoutFacts {
+            branch: active_path.into(),
+            ..Default::default()
+        },
+    ))
 }
 
 fn link_record(
@@ -215,28 +225,27 @@ fn session(
     // Overview and tree exports carry links but never the transcript.
     let transcript = !matches!(options.view, View::Overview | View::Tree);
     let selected = reader.select_messages(id, inherited).map_err(Error::from)?;
+    let parents = if inherited {
+        selected.parents().clone()
+    } else {
+        reader.parent_status(id)?.0
+    };
     if !visit(
         session_record(reader, id)?.into(),
         LayoutFacts {
-            lineage_complete: if inherited {
-                polylogue_model::read::ValueState::known(selected.parents().complete())
-            } else {
-                polylogue_model::read::ValueState::NotApplicable
-            },
+            lineage_complete: polylogue_model::read::ValueState::known(parents.complete()),
             ..Default::default()
         },
     )? {
         return Ok(false);
     }
-    if inherited {
-        for issue in &selected.parents().issues {
-            let issue = SelectedRecord::LinkIssue {
-                session: id.clone(),
-                issue: Box::new(issue.clone()),
-            };
-            if !visit(issue, LayoutFacts::default())? {
-                return Ok(false);
-            }
+    for issue in parents.issues {
+        let issue = SelectedRecord::LinkIssue {
+            session: id.clone(),
+            issue: Box::new(issue),
+        };
+        if !visit(issue, LayoutFacts::default())? {
+            return Ok(false);
         }
     }
     let mut result = Ok(true);
@@ -260,14 +269,7 @@ fn session(
                         // `--show branches`, as a session reading does.
                         let facts = LayoutFacts {
                             inherited,
-                            branch: match on_active_path {
-                                Some(true) => BranchState::Active,
-                                Some(false) => BranchState::Abandoned {
-                                    n: None,
-                                    total: None,
-                                },
-                                None => BranchState::Unknown { versions: None },
-                            },
+                            branch: BranchState::from(on_active_path),
                             ..Default::default()
                         };
                         visit(

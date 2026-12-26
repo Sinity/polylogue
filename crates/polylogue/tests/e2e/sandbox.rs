@@ -165,9 +165,9 @@ fn daemon_under_a_marker_parent() {
     assert_ne!(port, DEFAULT_PORT);
     let mut command = env.command();
     command.arg("daemon").stderr(Stdio::piped());
-    let mut daemon = crate::cli::Daemon(polylogue_sandbox::spawn_daemon(&mut command).unwrap());
+    let mut daemon = crate::cli::Daemon::spawn(&mut command).unwrap();
     // The daemon reports its web reader right after it starts serving.
-    let mut stderr = BufReader::new(daemon.0.stderr.take().unwrap());
+    let mut stderr = BufReader::new(daemon.stderr.take().unwrap());
     let mut web = String::new();
     loop {
         web.clear();
@@ -252,8 +252,8 @@ fn cargo_xtask_run_serves_its_scratch_archive_and_stops_with_its_daemon() {
         }))
         .stdin(Stdio::null())
         .stdout(Stdio::piped());
-    let mut xtask = crate::cli::Daemon(xtask.spawn().unwrap());
-    let mut stdout = BufReader::new(xtask.0.stdout.take().unwrap());
+    let mut xtask = crate::cli::Daemon::spawn(&mut xtask).unwrap();
+    let mut stdout = BufReader::new(xtask.stdout.take().unwrap());
     let mut printed = BTreeMap::new();
     while !printed.contains_key("cli") {
         let mut line = String::new();
@@ -281,11 +281,9 @@ fn cargo_xtask_run_serves_its_scratch_archive_and_stops_with_its_daemon() {
     assert_eq!(status["caught_up"], true, "{status}");
     assert_eq!(status["store"]["stored_bytes"], 0, "{status}");
 
-    // SAFETY: kill takes scalar arguments.
-    #[allow(unsafe_code)]
-    let signalled = unsafe { libc::kill(xtask.0.id() as libc::pid_t, libc::SIGTERM) };
-    assert_eq!(signalled, 0);
-    xtask.0.wait().unwrap();
+    xtask
+        .stop(std::time::Instant::now() + std::time::Duration::from_secs(60))
+        .unwrap();
     // The command reaps its daemon before it exits: a daemon or a process
     // of its group still there outlived the command.
     for target in [daemon, -daemon] {
@@ -344,8 +342,8 @@ fn a_daemon_whose_web_address_is_taken_starts_its_reader_once_the_address_is_fre
     let holder = std::net::TcpListener::bind(address).unwrap();
     let mut command = env.command();
     command.arg("daemon").stderr(Stdio::piped());
-    let mut daemon = crate::cli::Daemon(polylogue_sandbox::spawn_daemon(&mut command).unwrap());
-    let mut stderr = BufReader::new(daemon.0.stderr.take().unwrap());
+    let mut daemon = crate::cli::Daemon::spawn(&mut command).unwrap();
+    let mut stderr = BufReader::new(daemon.stderr.take().unwrap());
     let reason =
         format!("waiting for {address} to come free (Address already in use (os error 98))");
     assert_eq!(
@@ -390,8 +388,8 @@ fn a_daemon_with_its_web_reader_off_serves_its_socket_without_it() {
         .env("POLYLOGUE_LISTEN", "off")
         .arg("daemon")
         .stderr(Stdio::piped());
-    let mut daemon = crate::cli::Daemon(polylogue_sandbox::spawn_daemon(&mut command).unwrap());
-    let mut stderr = BufReader::new(daemon.0.stderr.take().unwrap());
+    let mut daemon = crate::cli::Daemon::spawn(&mut command).unwrap();
+    let mut stderr = BufReader::new(daemon.stderr.take().unwrap());
     assert_eq!(web_reader_line(&mut stderr), "<6>polylogue: web reader off");
     std::thread::spawn(move || std::io::copy(&mut stderr, &mut std::io::sink()));
     let (status, _) = socket_status(&env);

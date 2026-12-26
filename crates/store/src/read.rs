@@ -55,6 +55,7 @@ pub use pending_chains::{FailedChain, PendingChain};
 pub(crate) use tool_pairs::tool_result_reference;
 mod notices;
 mod order;
+pub(crate) mod outliers;
 mod rows;
 pub(crate) mod session_counts;
 mod snapshot_cache;
@@ -197,9 +198,10 @@ row! {
     struct MessageCommit {
         pk: MessagePk,
         version_hash: Vec<u8>,
+        on_active_path: Option<bool>,
     }
     statements {
-        const OF_MESSAGE = "SELECT m.pk, p.hash AS version_hash
+        const OF_MESSAGE = "SELECT m.pk, p.hash AS version_hash, m.on_active_path
             FROM message m JOIN message_parse p ON p.pk=m.statement_pk WHERE m.id=?1";
     }
 }
@@ -322,6 +324,7 @@ pub struct ReadPool {
     cache_kib: i64,
     counts: Mutex<crate::query::execute::CountCache>,
     side_files: snapshot_cache::SnapshotCache<(i64, Vec<SideFiles>)>,
+    outliers: Arc<outliers::Cache>,
     session_counts: snapshot_cache::SnapshotCache<session_counts::Count>,
     /// Wakes waiting checkouts when the access scope changes.
     _scope_wake: Arc<scope::ResetWake>,
@@ -670,6 +673,7 @@ impl ReadPool {
             cache_kib,
             counts: Mutex::default(),
             side_files: Default::default(),
+            outliers: Default::default(),
             session_counts: Default::default(),
             _scope_wake: scope_wake,
             index_files,
@@ -919,6 +923,7 @@ impl ReadPool {
             Some((connection, functions)) => (Some(connection), functions),
             None => (None, crate::sql_functions::ReadFunctions::default()),
         };
+        functions.checkout(scope.clone(), Arc::clone(&self.outliers));
         // Hold the slot before the open and BEGIN, which can fail. Every
         // failure releases the slot and wakes a waiter, including a racing close.
         let reader = Reader {
@@ -1616,11 +1621,20 @@ impl Reader<'_> {
     /// parses. A parse of a source file uses its source extent commit; an
     /// older record without one stays unknown.
     pub fn message_commit(&self, id: &MessageId) -> Result<Option<u64>> {
+        Ok(self.message_commit_and_path(id)?.0)
+    }
+
+    /// The physical message's standing and commit come from the same
+    /// selection. The compact transcript index marks only off-path entries.
+    pub fn message_commit_and_path(&self, id: &MessageId) -> Result<(Option<u64>, Option<bool>)> {
         let conn = self.conn()?;
         let id = crate::chain_names::resolved_message(conn, id)?;
         match conn.maybe(&MessageCommit::OF_MESSAGE, [id.to_string()])? {
-            Some(commit) => version_commit(conn, commit.pk, &commit.version_hash),
-            None => Ok(None),
+            Some(commit) => Ok((
+                version_commit(conn, commit.pk, &commit.version_hash)?,
+                commit.on_active_path,
+            )),
+            None => Ok((None, None)),
         }
     }
 

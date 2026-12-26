@@ -246,6 +246,43 @@ fn dialogue_has_no_thinking_harness_or_tools_and_keeps_original_ordinals() {
     );
 }
 #[test]
+fn dialogue_keeps_claude_sources_without_arbitrary_metadata() {
+    let items = layout(
+        message(vec![
+            Block::Text {
+                text: "Result".into(),
+            },
+            Block::Other {
+                type_name: "citations".into(),
+                data: json!({"block":0,"citations":[
+                    {"url":"https://example.org/source","title":"A study","cited_text":"separate quote"}
+                ]}),
+            },
+            Block::Other {
+                type_name: "content_references".into(),
+                data: json!([
+                    {"type":"client_defined_widget","url":"https://example.org/widget"}
+                ]),
+            },
+            Block::Other {
+                type_name: "tool_state".into(),
+                data: json!({"url":"https://example.org/tool"}),
+            },
+        ]),
+        &ReadOptions {
+            view: View::Dialogue,
+            ..Default::default()
+        },
+        &LayoutFacts::default(),
+    );
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[2].source.block, Some(1));
+    assert!(
+        matches!(&items[2].kind, ItemKind::ProviderCitation { title: Some(title), url }
+        if title == "A study" && url == "https://example.org/source")
+    );
+}
+#[test]
 fn tool_pair_uses_declared_relationship_outside_current_record() {
     let call = Block::ToolCall {
         written_text: None,
@@ -3296,6 +3333,7 @@ fn every_kind_document() -> ReadDocument {
     ]
     .into_iter()
     .map(|author| AnnotationMark {
+        concurrent_root: None,
         key: None,
         reference: "annotation:a1@a1".into(),
         author,
@@ -3844,6 +3882,7 @@ fn saved_query_times_print_in_the_reading_zone() {
         ["Saved result: result:one · 3 rows · 2026-11-23 11:00 +01:00"]
     );
     let revision = SavedQueryItem::Revision(polylogue_model::saved_queries::SavedRevision {
+        standing: polylogue_model::annotation::RevisionStanding::Current,
         revision: 2,
         reference: "query:q@2".into(),
         text: "sessions".into(),
@@ -3853,7 +3892,10 @@ fn saved_query_times_print_in_the_reading_zone() {
     });
     assert_eq!(
         encode::saved_query_item_lines(&revision, &zone),
-        ["Revision 2: query:q@2 · h · a · time unknown", "sessions"]
+        [
+            "Revision 2: current · query:q@2 · h · a · time unknown",
+            "sessions"
+        ]
     );
 }
 #[test]

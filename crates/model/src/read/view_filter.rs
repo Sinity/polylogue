@@ -51,7 +51,7 @@ pub fn project_record(
             let old = std::mem::take(&mut row.message.blocks);
             let ordinals = std::mem::take(&mut row.block_ordinals);
             for (ordinal, block) in ordinals.into_iter().zip(old) {
-                let keep = options.view.block_kinds().contains(&block.kind())
+                let keep = options.view.keeps_block(&block)
                     && !matches!(
                         &block,
                         Block::Thinking {
@@ -109,4 +109,55 @@ pub fn project_record(
         | Record::Blob(_) => {}
     }
     Ok(Some(record))
+}
+
+impl View {
+    /// The index groups extension blocks together. Only the stored provider
+    /// fields can tell a citation from unrelated metadata.
+    pub fn keeps_block(self, block: &Block) -> bool {
+        self.block_kinds().contains(&block.kind())
+            || (self == Self::Dialogue && provider_citations(block).next().is_some())
+    }
+}
+
+/// ChatGPT records web pages, grouped pages and older URL citations.
+/// Claude wraps the citations of each prose block in a citations array.
+pub fn provider_citations(block: &Block) -> impl Iterator<Item = (Option<&str>, &str)> {
+    use serde_json::Value;
+    let entries = match block {
+        Block::Other { type_name, data }
+            if matches!(type_name.as_str(), "citations" | "content_references") =>
+        {
+            data.get("citations").unwrap_or(data).as_array()
+        }
+        _ => None,
+    };
+    entries
+        .into_iter()
+        .flatten()
+        .flat_map(|entry| match entry.get("type").and_then(Value::as_str) {
+            Some("grouped_webpages") => entry["items"].as_array().map_or(&[][..], Vec::as_slice),
+            Some("client_defined_widget") => &[],
+            _ => std::slice::from_ref(entry),
+        })
+        .filter_map(|page| {
+            let fields = page
+                .get("metadata")
+                .or_else(|| page.get("source"))
+                .filter(|v| v.is_object())
+                .unwrap_or(page);
+            let url = fields["url"]
+                .as_str()
+                .or_else(|| page["url"].as_str())
+                .or_else(|| {
+                    page.as_str()
+                        .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+                })
+                .filter(|url| !url.is_empty())?;
+            let title = fields["title"]
+                .as_str()
+                .or_else(|| page["title"].as_str())
+                .or_else(|| fields["document_title"].as_str());
+            Some((title, url))
+        })
 }

@@ -702,43 +702,115 @@ impl Reader<'_> {
     }
 
     /// Direct submissions matching at least the requested number of
-    /// distinct words in one text block. Use the same pinned entries and
+    /// distinct phrases in one text block. Use the same pinned entries and
     /// visibility as a message search.
     pub fn matching_prompts(
         &self,
         words: &[String],
         minimum: usize,
         excluded: &[polylogue_model::SessionId],
-        limit: u64,
+        limit: usize,
     ) -> Result<Vec<(String, String)>> {
         let terms = words
             .iter()
             .filter_map(|word| polylogue_model::text::fts_phrase(word))
             .collect::<Vec<_>>();
         let expression = format!("{minimum} OF {}", terms.join(" OR "));
+        // The prose table streams in rank order. Once enough distinct
+        // visible submissions qualify, finish that rank only: ties need
+        // stable message identities, not physical block numbers.
         let hits = crate::search::prose_hits(
             crate::search::prose::Kind::Text,
             "?1",
             " AND prose_hit.own=1 AND prose_hit.eligible=1",
             true,
-            None,
+            Some("-1"),
         );
         let conn = self.conn()?;
-        let mut stmt = conn.prepare_cached(&format!(
-            "SELECT s.id,m.id FROM ({hits}) h CROSS JOIN message m ON m.pk=h.message
-             JOIN session s ON s.pk=m.session_pk
-             WHERE m.written_by='human' AND NOT ({}) AND s.id NOT IN (SELECT value FROM json_each(?2))
-             GROUP BY m.pk ORDER BY min(h.rank), m.at DESC, m.id LIMIT ?3",
+        let mut lookup = conn.prepare_cached(&format!(
+            "SELECT s.id,m.id,m.at FROM message m JOIN session s ON s.pk=m.session_pk
+             WHERE m.pk=?1 AND m.written_by='human' AND NOT ({}) AND s.id NOT IN (SELECT value FROM json_each(?2))",
             crate::query::fields::hidden("s")
         ))?;
-        let ids = stmt
-            .query_map(
-                rusqlite::params![expression, serde_json::to_string(excluded)?, limit],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?
+        let excluded = serde_json::to_string(excluded)?;
+        let mut stmt = conn.prepare_cached(&hits)?;
+        let mut rows = stmt.query([expression])?;
+        let mut seen = std::collections::HashSet::new();
+        let mut ids = Vec::new();
+        let mut last = None;
+        while let Some(row) = rows.next()? {
+            self.check()?;
+            let rank: f64 = row.get("rank")?;
+            if ids.len() >= limit && last != Some(rank) {
+                break;
+            }
+            let key: i64 = row.get("message")?;
+            if !seen.insert(key) {
+                continue;
+            }
+            let Some((session, id, at)) = lookup
+                .query_row(rusqlite::params![key, excluded], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<i64>>(2)?,
+                    ))
+                })
+                .optional()?
+            else {
+                continue;
+            };
+            last = Some(rank);
+            ids.push((rank, std::cmp::Reverse(at), id, session));
+        }
+        ids.sort_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        Ok(ids
+            .into_iter()
+            .take(limit)
+            .map(|(_, _, id, session)| (session, id))
+            .collect())
+    }
+
+    /// The tool excerpts for a brief. Its prose comes directly from
+    /// passages, so only output hits need a search for a source block.
+    pub fn output_snippets(
+        &self,
+        words: &[String],
+        messages: &[&str],
+    ) -> Result<std::collections::HashMap<String, String>> {
+        use crate::search::{HitScope, SnippetIndex, SnippetQuery};
+        if messages.is_empty() {
+            return Ok(Default::default());
+        }
+        let mut lookup = self
+            .conn()?
+            .prepare_cached("SELECT pk FROM message WHERE id=?1")?;
+        let scopes = messages
+            .iter()
+            .map(|message| lookup.query_row([message], |r| Ok(HitScope::Message(r.get(0)?))))
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        self.check()?;
-        Ok(ids)
+        let index = SnippetIndex::Output;
+        let terms = words
+            .iter()
+            .map(|text| polylogue_query::search::SnippetTerms::Word {
+                text: text.clone(),
+                index,
+            })
+            .collect::<Vec<_>>();
+        let query = SnippetQuery {
+            index,
+            terms: &terms,
+        };
+        Ok(self
+            .snippets(&[query], &scopes)?
+            .into_iter()
+            .flatten()
+            .map(|s| (s.message, s.text))
+            .collect())
     }
 
     /// The message with its prose; `None` for an unknown message.

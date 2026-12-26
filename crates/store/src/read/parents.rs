@@ -89,6 +89,20 @@ pub struct MessageSelection<'r, 'a> {
 }
 
 impl<'a> Reader<'a> {
+    /// A range needs known lineage gaps without locating the inherited
+    /// transcript lines or reading any of their bodies.
+    pub fn parent_status(&self, id: &SessionId) -> Result<(Parents, bool)> {
+        let Some(pk) = self.session_pk(id)? else {
+            return Ok((Parents { issues: Vec::new() }, false));
+        };
+        let conn = self.conn()?;
+        if !has_parent_history(conn, pk)? {
+            return Ok((Parents { issues: Vec::new() }, false));
+        }
+        let (_, issues, unstored) = parent_keys(conn, pk, id, KeyScope::Inherited)?;
+        Ok((Parents { issues }, unstored))
+    }
+
     /// Parent transcript ranges use the same copied members and order as message reads.
     pub fn parent_parts(
         &self,

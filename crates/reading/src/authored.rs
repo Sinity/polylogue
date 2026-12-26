@@ -131,6 +131,11 @@ pub(super) fn observations(
         _ => return Ok(()),
     };
     for note in annotations {
+        if reader.is_concurrent_head_at(&note.root, &note.id, rendering.options.annotation_at())? {
+            facts
+                .concurrent_roots
+                .insert(note.id.clone(), note.root.clone());
+        }
         if note.kind == AnnotationKind::Method {
             let method = serde_json::from_value(note.value.clone().unwrap_or_default())
                 .map_err(|error| Error::BadValue(error.to_string()))?;

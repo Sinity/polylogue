@@ -1,9 +1,110 @@
-//! Claude Code's message-record fields: each read or excluded with a
-//! reason. Records that become events keep all their fields in the event's
-//! data, so only message records are checked.
+//! Claude Code wire declarations. Even a record kept whole as an event
+//! can introduce a new discriminator that needs interpretation.
 
 use crate::fields::ExpectedType as T;
-use crate::fields::{Fields, Rule::*};
+use crate::fields::{Fields, KnownKinds, Rule::*};
+
+// An unrecognized record still counts as skipped. Check its discriminator
+// against the transcript vocabulary and leave its other leaves unread.
+pub(crate) static UNKNOWN_RECORD: Fields =
+    Fields::new("unlisted_record", &[("type", Read(T::String))]).shape(
+        &[],
+        &[KnownKinds {
+            path: "type",
+            values: &[
+                "user",
+                "assistant",
+                "system",
+                "attachment",
+                "progress",
+                "summary",
+                "custom-title",
+                "ai-title",
+                "agent-name",
+                "agent-color",
+                "pr-link",
+                "permission-mode",
+                "last-prompt",
+                "bridge-session",
+                "frame-link",
+                "worktree-state",
+                "artifact-comment-monitor",
+                "artifact-autoreact-ledger",
+                "file-history-snapshot",
+                "file-history-delta",
+                "cost-state",
+                "api-request",
+                "api-request-shape",
+                "api-request-blob",
+                "started",
+                "result",
+                "queue-operation",
+                "relocated",
+                "continued-in",
+                "fork-context-ref",
+                "mode",
+                "atis-latch",
+                "init",
+            ],
+        }],
+    );
+
+pub(crate) static ATTACHMENT_FIELDS: Fields = Fields::new(
+    "attachment",
+    &[
+        ("", Kept("complete attachment record in the event")),
+        ("type", Read(T::String)),
+        ("timestamp", Read(T::StringOrNumber)),
+        ("attachment", Read(T::Object)),
+        ("attachment.type", Read(T::String)),
+    ],
+)
+.shape(
+    &[],
+    &[KnownKinds {
+        path: "attachment.type",
+        values: &[
+            "file",
+            "edited_text_file",
+            "nested_memory",
+            "plan_file_reference",
+            "compact_file_reference",
+            "directory",
+            "hook_success",
+            "hook_non_blocking_error",
+            "hook_blocking_error",
+            "hook_cancelled",
+            "hook_system_message",
+            "hook_additional_context",
+            "auto_mode",
+            "auto_mode_exit",
+            "plan_mode",
+            "plan_mode_exit",
+            "plan_mode_reentry",
+            "deferred_tools_delta",
+            "mcp_instructions_delta",
+            "agent_listing_delta",
+            "skill_listing",
+            "invoked_skills",
+            "output_style",
+            "command_permissions",
+            "queued_command",
+            "task_status",
+            "task_reminder",
+            "diagnostics",
+            "goal_status",
+            "date_change",
+            "read_truncation_notice",
+            "ultrathink_effort",
+            "structured_output",
+            "max_turns_reached",
+            "total_tokens_reminder",
+            "todo_reminder",
+            "context_tip",
+            "companion_intro",
+        ],
+    }],
+);
 
 pub(crate) static MESSAGE_FIELDS: Fields = Fields::new(
     "unlisted_message",
@@ -342,7 +443,7 @@ pub(crate) static MESSAGE_FIELDS: Fields = Fields::new(
     &[
         crate::fields::KnownKinds {
             path: "type",
-            values: &["assistant", "user"],
+            values: &["assistant", "user", "summary"],
         },
         crate::fields::KnownKinds {
             path: "message.content[].type",

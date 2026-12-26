@@ -221,3 +221,41 @@ fn hermes_snapshots_merge_with_the_profile_database_and_restore_from_the_record(
         }
     }
 }
+
+#[test]
+fn integer_session_keys_keep_ownership_after_the_database_is_gone() {
+    let w = ClaudeHome::new();
+    let path = w.home.join(".hermes/state.db");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    rusqlite::Connection::open(&path).unwrap().execute_batch(
+        "CREATE TABLE sessions(id INTEGER PRIMARY KEY, source TEXT, parent_session_id INTEGER, started_at REAL);
+         CREATE TABLE messages(id INTEGER PRIMARY KEY, session_id INTEGER, role TEXT, content TEXT, timestamp REAL, active INTEGER);
+         INSERT INTO sessions VALUES (9007199254740993,'cli',NULL,1),(0,'tool',9007199254740993,2);
+         INSERT INTO messages VALUES (1,9007199254740993,'user','Main',1,1),(2,0,'user','Task',2,1);"
+    ).unwrap();
+    let check = || {
+        let ids = hermes_ids(&w);
+        assert_eq!(ids.len(), 2);
+        for (id, text) in [
+            ("hermes:0@profile-default", "Task"),
+            ("hermes:9007199254740993@profile-default", "Main"),
+        ] {
+            let session = SessionId::parse(id).unwrap();
+            let rows = w.read(|reader| reader.messages(&session, false));
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].text(), text);
+        }
+    };
+    {
+        let (mut engine, _lock) = w.engine(64 << 20);
+        let pass = engine.run_until_idle().unwrap();
+        assert!(pass.errors.is_empty(), "{pass:?}");
+        check();
+    }
+    fs::remove_file(path).unwrap();
+    delete_index(&w.root);
+    let (mut restored, _lock) = w.engine(64 << 20);
+    let pass = restored.run_until_idle().unwrap();
+    assert!(pass.errors.is_empty(), "{pass:?}");
+    check();
+}

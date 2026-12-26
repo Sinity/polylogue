@@ -24,9 +24,9 @@ impl Mcp {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut process = Daemon(polylogue_sandbox::spawn_daemon(&mut command).unwrap());
-        let input = process.0.stdin.take().unwrap();
-        let output = BufReader::new(process.0.stdout.take().unwrap());
+        let mut process = Daemon::spawn(&mut command).unwrap();
+        let input = process.stdin.take().unwrap();
+        let output = BufReader::new(process.stdout.take().unwrap());
         Self {
             _process: process,
             input,
@@ -56,7 +56,7 @@ impl Mcp {
 
     /// The server's process.
     pub(super) fn pid(&self) -> u32 {
-        self._process.0.id()
+        self._process.id()
     }
 
     /// Writes `bytes` to the server's input as they are.

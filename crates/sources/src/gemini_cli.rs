@@ -10,7 +10,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("gemini-cli", 5);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("gemini-cli", 6);
 
 mod jsonl;
 mod tool_output;
@@ -83,7 +83,7 @@ pub(crate) struct GeminiCli {
 #[derive(Default)]
 struct SessionState {
     metadata: Option<Json>,
-    session: Option<polylogue_model::SessionId>,
+    session: Option<(polylogue_model::SessionId, PromptKind)>,
     previous: Option<polylogue_model::MessageId>,
 }
 
@@ -116,7 +116,7 @@ static MESSAGE_FIELDS: Fields = Fields::new(
         ("content", Rule::Read(T::StringOrArray)),
         (
             "displayContent",
-            Rule::Excluded("the prompt as shown, with file references collapsed"),
+            Rule::Kept("prompt as typed, before file references were expanded"),
         ),
         ("thoughts", Rule::Read(T::Array)),
         ("model", Rule::Read(T::String)),
@@ -264,7 +264,7 @@ impl ExportParser for GeminiCli {
         let m: Json = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         let m = &m;
         let kind = m.text("type").unwrap_or("?").to_owned();
-        let Some(sid) = self.state.session.clone() else {
+        let Some((sid, prompt_kind)) = self.state.session.clone() else {
             sink.records
                 .record(&kind, &RecordOutcome::unreadable("no session"));
             return Ok(());
@@ -304,7 +304,8 @@ impl ExportParser for GeminiCli {
         let message = Message {
             parent: self.state.previous.replace(id.clone()),
             model: m.text("model").map(str::to_owned),
-            prompt_kind: (role == Role::User).then_some(PromptKind::Prose),
+            prompt_kind: (role == Role::User).then_some(prompt_kind),
+            attrs: crate::fields::attributes(m, &MESSAGE_FIELDS),
             blocks: blocks(m, &sid),
             usage: usage(m.get("tokens")),
             ..Message::new(id, sid.clone(), role, m.get("timestamp").and_then(time_of))
@@ -403,7 +404,12 @@ impl GeminiCli {
             });
         }
 
-        self.state.session = Some(sid);
+        let prompt_kind = if kind == SessionKind::Subagent {
+            PromptKind::Model
+        } else {
+            PromptKind::Prose
+        };
+        self.state.session = Some((sid, prompt_kind));
     }
 }
 
@@ -437,7 +443,16 @@ fn blocks(m: &Json, session: &polylogue_model::SessionId) -> Vec<Block> {
             redacted: false,
         });
     }
-    if let Some(text) = crate::document::text_of(m.get("content")) {
+    // Do not append the displayed prompt to its expansion. Some recordings
+    // have only the displayed prompt, with no model-facing text.
+    let text = crate::document::text_of(m.get("content")).or_else(|| {
+        if m.str("type") == Some("user") {
+            crate::document::text_of(m.get("displayContent"))
+        } else {
+            None
+        }
+    });
+    if let Some(text) = text {
         out.push(Block::Text { text });
     }
     for call in m.array("toolCalls").into_iter().flatten() {

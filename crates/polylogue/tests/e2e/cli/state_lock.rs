@@ -171,8 +171,8 @@ fn a_killed_holder_leaves_the_state_directory_free() {
     let dir = tempfile::tempdir().unwrap();
     let (live, scratch) = two_archives(dir.path());
     let mut killed = start_daemon(&live);
-    killed.0.kill().unwrap();
-    killed.0.wait().unwrap();
+    killed.kill().unwrap();
+    killed.wait().unwrap();
     // The lock file stays, naming the dead holder; its lock went with it.
     assert_eq!(holder(&state(&live)), live.archive().display().to_string());
     let mut command = scratch.command();

@@ -21,8 +21,6 @@
 //! - `pl_random(text_key, decimal_seed)`: a seeded integer order value;
 //! - `pl_percentile(x, p)`, `pl_integer_percentile(x, p)`: nearest-rank
 //!   percentiles of the known values; a `p` outside 0 to 100 is refused;
-//! - `pl_median(x)`: the median of the known values, the mean of the middle
-//!   two of an even number, also over a moving window;
 //! - `pl_day(ms)`, `pl_week(ms)`, `pl_month(ms)`, `pl_weekday(ms)`,
 //!   `pl_month_day(ms)`, `pl_hour(ms)`, `pl_year(ms)`: calendar labels and
 //!   numbers of an instant on the logical day ([`register_calendar`]);
@@ -185,11 +183,11 @@ pub(crate) fn register_with_prices(
     references::register(conn)?;
     page_slots::register(conn)?;
     conn.create_scalar_function("pl_summary_current", 2, FLAGS, move |ctx| {
-        let name: String = ctx.get(0)?;
-        let version: String = ctx.get(1)?;
+        let name = ctx.get_raw(0).as_str()?;
+        let version = ctx.get_raw(1).as_str()?;
         Ok(crate::summary::VERSIONS
-            .get(name.as_str())
-            .is_some_and(|wanted| *wanted == version))
+            .get(name)
+            .is_some_and(|wanted| wanted == version))
     })?;
     // The first text of an agent's message and the block naming its sender
     // and recipient, as stored.
@@ -415,12 +413,32 @@ fn decompress(ctx: &Context<'_>, i: usize) -> rusqlite::Result<Option<Vec<u8>>> 
 #[derive(Clone, Default)]
 pub(crate) struct ReadFunctions {
     pub calendar: CalendarContext,
-    outliers: Arc<Mutex<Option<std::collections::HashSet<i64>>>>,
+    outliers: Arc<Mutex<Option<Comparison>>>,
+}
+
+struct Comparison {
+    scope: crate::read::scope::ReadScopeToken,
+    cache: Arc<crate::read::outliers::Cache>,
+    winners: Option<std::collections::HashSet<i64>>,
 }
 
 impl ReadFunctions {
+    pub(crate) fn checkout(
+        &self,
+        scope: crate::read::scope::ReadScopeToken,
+        cache: Arc<crate::read::outliers::Cache>,
+    ) {
+        *self.outliers.locked() = Some(Comparison {
+            scope,
+            cache,
+            winners: None,
+        });
+    }
+
     pub(crate) fn end_snapshot(&self) {
-        self.outliers.locked().take();
+        if let Some(held) = self.outliers.locked().as_mut() {
+            held.winners = None;
+        }
     }
 
     pub(crate) fn register(&self, conn: &Connection) -> rusqlite::Result<()> {
@@ -429,9 +447,14 @@ impl ReadFunctions {
         conn.create_scalar_function("pl_outlier", 1, FunctionFlags::SQLITE_UTF8, move |ctx| {
             let pk = ctx.get::<Option<i64>>(0)?;
             let mut slot = held.locked();
-            let set = match &mut *slot {
+            let Comparison {
+                scope,
+                cache,
+                winners,
+            } = slot.as_mut().expect("checked out reader");
+            let set = match winners {
                 Some(set) => set,
-                empty @ None => empty.insert(outlier_sessions(ctx)?),
+                empty @ None => empty.insert(outlier_sessions(ctx, scope, cache)?),
             };
             // Preserve SQL IN for a missing owner, including an empty set.
             Ok(match pk {
@@ -444,12 +467,17 @@ impl ReadFunctions {
 }
 
 #[allow(unsafe_code)]
-fn outlier_sessions(ctx: &Context<'_>) -> rusqlite::Result<std::collections::HashSet<i64>> {
+fn outlier_sessions(
+    ctx: &Context<'_>,
+    scope: &crate::read::scope::ReadScopeToken,
+    cache: &crate::read::outliers::Cache,
+) -> rusqlite::Result<std::collections::HashSet<i64>> {
     // SAFETY: this synchronous SELECT stays on the calling thread, inside
     // this callback, using the reader's transaction and price functions.
     let conn = unsafe { ctx.get_connection()? };
-    let mut statement = conn.prepare(&crate::session_sql::outlier_sessions())?;
-    statement.query_map([], |row| row.get(0))?.collect()
+    cache
+        .compare(&conn, scope)
+        .map_err(crate::cancellation::function_error)
 }
 
 /// One connection's calendar scope. Cached statements consult this scope at

@@ -180,6 +180,7 @@ fn collapsed_thinking_links_to_the_message_with_its_thinking_shown() {
 #[test]
 fn a_note_beside_a_message_reads_as_its_text_and_links_to_its_page() {
     let mark = AnnotationMark {
+        concurrent_root: None,
         reference: "annotation:n1@n1".into(),
         key: None,
         author: Author::Operator,
@@ -290,6 +291,7 @@ fn a_saved_query_links_its_references_and_shows_a_resave_as_its_command() {
     let sections = reader(vec![
         item(SavedQueryItem::Revision(
             polylogue_model::saved_queries::SavedRevision {
+                standing: polylogue_model::annotation::RevisionStanding::Current,
                 revision: 1,
                 reference: "annotation:q1@q1".into(),
                 text: "sessions where origin:codex".into(),
@@ -321,7 +323,7 @@ fn a_saved_query_links_its_references_and_shows_a_resave_as_its_command() {
         sections[0],
         format!(
             concat!(
-                "<section class=\"read-card\"><p>Revision 1: ",
+                "<section class=\"read-card\"><p>Revision 1: current · ",
                 "<a href=\"/a/annotation%3Aq1%40q1\">annotation:q1@q1</a> · ",
                 "<a href=\"/rows?selection=query%3A{hash}&amp;steps=read\">query:{hash}</a>",
                 " · operator · time unknown</p>",

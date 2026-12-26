@@ -513,3 +513,59 @@ fn codex_item_without_id_shown_once_after_offset_shift() {
     assert_eq!(after[1..], before[..]);
     assert!(before[0].starts_with(&format!("codex:{SID}~user-")));
 }
+
+#[test]
+fn empty_call_ids_do_not_bind_a_result() {
+    let p = run(&[
+        meta(json!({})),
+        call("", "exec_command"),
+        output("", "unrelated"),
+    ]);
+    let items = blocks(&p);
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["tool"], "exec_command");
+    assert_eq!(items[1]["output"], "unrelated");
+    assert!(items.iter().all(|block| block["call_id"].is_null()));
+}
+
+#[test]
+fn adjacent_prompt_mirrors_a_millisecond_apart_are_one_prompt() {
+    let mut event = record(
+        "event_msg",
+        json!({"type":"user_message","message":"review"}),
+    );
+    event["timestamp"] = json!("2026-03-01T10:00:01.001Z");
+    for pair in [[event.clone(), user("review")], [user("review"), event]] {
+        let p = run(&[
+            meta(json!({})),
+            pair[0].clone(),
+            pair[1].clone(),
+            user("different"),
+        ]);
+        let turns = messages(&p);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0]["blocks"][0]["text"], "review");
+        assert_eq!(turns[1]["blocks"][0]["text"], "different");
+    }
+}
+
+#[test]
+fn progressive_reasoning_keeps_the_native_id_and_each_supplied_summary() {
+    let reasoning = |text: &str| {
+        record(
+            "response_item",
+            json!({"type":"reasoning","id":"r","summary":[{"type":"summary_text","text":text}]}),
+        )
+    };
+    let p = run(&[
+        meta(json!({})),
+        reasoning("Read"),
+        reasoning("Read the test."),
+    ]);
+    let rows = messages(&p);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["id"], "codex:r");
+    assert_eq!(rows[1]["id"], "codex:r");
+    assert_eq!(rows[0]["blocks"][0]["text"], "Read");
+    assert_eq!(rows[1]["blocks"][0]["text"], "Read the test.");
+}

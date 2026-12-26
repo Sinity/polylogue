@@ -76,8 +76,9 @@ fn resolve(
     } else {
         HookPresence::Absent
     };
-    let hook = presence == HookPresence::Main;
-    let thread = if !hosted && codex && d.acts.codex().try_exists().unwrap_or(true) {
+    let hook = matches!(presence, HookPresence::Main | HookPresence::IdleCodex);
+    let probe_server = !hosted && codex && d.acts.codex().try_exists().unwrap_or(true);
+    let thread = if probe_server {
         d.acts
             .codex_for_act()
             .and_then(|socket| crate::live_events::CodexConnection::open(&socket))
@@ -99,7 +100,10 @@ fn resolve(
         running,
         inbox,
         hook,
-        codex_idle: thread.ok().flatten(),
+        codex_idle: match thread {
+            Ok(None) if probe_server && presence == HookPresence::IdleCodex => Some(true),
+            other => other.ok().flatten(),
+        },
     }
 }
 

@@ -49,6 +49,9 @@ fn one(note: &Value, data: &Value) -> String {
             heading.push_str(value);
         }
     }
+    if let Some(root) = data["concurrent_roots"][word("id").unwrap_or_default()].as_str() {
+        heading.push_str(&format!(" · concurrent head of annotation:{root}"));
+    }
     let mut parts = vec![heading];
     parts.extend(Some(value(&note["value"])).filter(|value| !value.is_empty()));
     let mut lines: Vec<String> = note["links"]

@@ -54,7 +54,7 @@ Footer = More(ReadyCall)?
 
 [Session links](sessions.md#session-links) and their `copies_prefix` flag are part of the parsed model. A child whose link copies a prefix (a fork, a resume, a copied spawn) is stored thin, holding only its own messages.
 
-- **Default:** one indicator stands for the inherited messages: `↳ continues claude-code:7f3a2c10-0002 (18 earlier messages; --show inherited to show)`. The same default holds on the CLI, MCP and the web.
+- **Default:** one indicator stands for the inherited messages: `↳ continues claude-code:7f3a2c10-0002 (18 earlier messages; --show inherited to show)`. The same default holds on the CLI, MCP and the web. Known lineage issues remain visible when inherited text is hidden, including when opening a single message.
 - **`--show inherited`** shows the parent's composed prefix up to the branch point first, each message marked inherited (a dim `↳` gutter in the terminal, a collapsed section in HTML).
 - **Composition rules:**
   - `fork`, `resume` and copied `spawn`: the parent's composed prefix through the branch point;
@@ -67,10 +67,14 @@ Footer = More(ReadyCall)?
 - Every message row carries `source_session` and `inherited`. The header shows `10 own + 18 inherited`.
 - A copy whose source session is not stored shows as the child's own message, marked by one line before the first message, `(repeated from a session not in the archive, counted as own)`. It is no link issue; a parent that is missing from a link that copies nothing is.
 
+## Provider citations
+
+Transcript and dialogue present recorded ChatGPT and Claude web citations with their titles and destinations. HTML links to HTTP and HTTPS sources without fetching them. Other destinations remain text. The original prose, including any inline provider markers, and the original metadata remain in the archive.
+
 ## Branches
 
 - Messages off the active path (edits, regenerations) are hidden in `transcript` and `dialogue`. Where a branch leaves the path one indicator appears: `⑂ 2 other versions of this reply (--show branches to show)`.
-- `--show branches` shows abandoned versions indented under their split point, each labelled `branch N of M`.
+- `--show branches` shows discarded answers labelled `on an abandoned branch`. Opening one by its own message reference also shows its standing.
 - When the active path is unknown, every version is shown in source order with `⑂ active version unknown: 3 versions`. Unknown never collapses to "off the path".
 - A branch whose parent message is missing shows standalone with `parent not stored`.
 - Header counts cover every branch: `18 messages (3 on other branches)`.
@@ -97,7 +101,7 @@ The context view reconstructs what the model had at the selected message from th
 - Positions are in the composed transcript. A child with no compaction of its own sees its parent's composed prefix unchanged; a parent's compaction reaches a child only when the child's source says so.
 - The newest boundary that fits is chosen before it is checked. An incomplete newest boundary gives the available prefix with `context.complete: false` and the reason, and never falls back to an older summary.
 - A Claude Code response's original record names its request through `requestRef`. A block or native response-part reference uses its own record's ID. A request for the joined response uses the recorded references in its parts and reports any disagreement. Request lookup stays within the physical session. The view distinguishes missing original bytes, missing request records and conflicting evidence. A timed human prompt or tool result without a request reference may show the latest request at or before that time as an inferred candidate. Ties between different requests are reported as uncertain.
-- The view shows the selected request's parameters and resolves its shape by the recorded shape hash in that physical session, including untimed shapes. It cites the request and shape events and names a missing or conflicting shape. The source records remain available through event reads, and the context stream carries the selected originals. This exposes the recorded parameters, system prompt and tool names without verifying the full outbound request digest or asserting which instructions were received by the provider. If no applicable request evidence exists, the system prompt and tool definitions are shown as not recorded for that context. A `--diff` shows changes in transcript membership.
+- The view shows the selected request's parameters and resolves its shape by the recorded shape hash in that physical session, including untimed shapes. It cites the request and shape events and names a missing or conflicting shape. The source records remain available through event reads, and the context stream carries the selected originals. This exposes the recorded parameters, system prompt and tool names without verifying the full outbound request digest or asserting which instructions were received by the provider. If no applicable request evidence exists, the system prompt and tool definitions are shown as not recorded for that context. A `--diff` shows changes in transcript membership. Each affected message appears once with its speaker, recorded time, a short prose excerpt when available and a source reference. A cleared block names that block without quoting retained prose.
 - The selection is the message (`polylogue message:codex:019d0f2a:m41 read --view context`); its context includes the earlier prefix, up to that message, with the same recorded parent branch cut. A session selection means its latest message. Paged `--at TIME|POSITION` selects the annotations separately ([reading.md](reading.md#ranges)); continuations bind the accepted message, so later appends cannot move that anchor. `--diff MESSAGE` or `--diff compaction[:N]` (just before the last or the Nth-last boundary) shows what left the context between the two places, as omission lines, and what entered, as the reading.
 
 ## The tree view

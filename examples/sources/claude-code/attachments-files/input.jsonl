@@ -1,0 +1,6 @@
+{"type":"attachment","sessionId":"s1","attachment":{"type":"file","path":"notes.txt","content":"notes"}}
+{"type":"attachment","sessionId":"s1","attachment":{"type":"edited_text_file","filename":"draft.txt"}}
+{"type":"attachment","sessionId":"s1","attachment":{"type":"nested_memory","path":"src/CLAUDE.md"}}
+{"type":"attachment","sessionId":"s1","attachment":{"type":"plan_file_reference","path":"plan.md"}}
+{"type":"attachment","sessionId":"s1","attachment":{"type":"compact_file_reference","path":"report.md"}}
+{"type":"attachment","sessionId":"s1","attachment":{"type":"directory","path":"src","content":"lib.rs"}}

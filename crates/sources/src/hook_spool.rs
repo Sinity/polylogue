@@ -33,7 +33,7 @@ use polylogue_model::JsonExt;
 pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("hook-spool", 3);
 /// Hook-file framing and envelope interpretation, used only by the spool reader.
 pub const ENVELOPE_PART: crate::origin::ParserPart =
-    crate::origin::ParserPart::new("hook-envelope", 1);
+    crate::origin::ParserPart::new("hook-envelope", 2);
 
 use crate::document::{first_key, session_id};
 use crate::fields::ExpectedType as T;
@@ -328,10 +328,12 @@ impl Parser for HookSpool {
         else {
             return RecordOutcome::unreadable("no provider");
         };
-        let native = value
-            .text("session_id")
-            .or_else(|| value.pointer("/payload/session_id").and_then(Json::as_str))
-            .filter(|s| !s.is_empty());
+        let native = value.text("session_id").or_else(|| {
+            let payload = value.get("payload")?;
+            payload
+                .text("session_id")
+                .or_else(|| payload.text("sessionId"))
+        });
         let Some(native) = native else {
             return RecordOutcome::skipped("event names no session");
         };

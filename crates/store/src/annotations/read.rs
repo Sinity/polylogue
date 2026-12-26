@@ -118,6 +118,17 @@ impl Reader<'_> {
         Ok(ControlFlow::Continue(()))
     }
 
+    pub fn is_concurrent_head_at(
+        &self,
+        root: &str,
+        id: &str,
+        at: Option<polylogue_model::read::AnnotationAt>,
+    ) -> Result<bool> {
+        let mut standing = super::standing_at::StandingAt::new(self.conn()?, at)?;
+        let heads = standing.heads(root)?;
+        Ok(heads.len() > 1 && heads.iter().any(|head| head == id))
+    }
+
     fn resolved_annotation_revision(
         &self,
         reference: &RevisionReference,

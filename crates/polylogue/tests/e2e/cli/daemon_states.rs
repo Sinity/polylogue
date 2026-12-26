@@ -707,11 +707,12 @@ fn status_shows_how_the_previous_run_ended() {
     drop(first);
     let mut second = start_daemon(&env);
     assert_eq!(previous(&env), json!({"end": "unknown"}));
-    // SAFETY: kill takes scalar arguments.
-    #[allow(unsafe_code)]
-    let signalled = unsafe { libc::kill(second.0.id() as libc::pid_t, libc::SIGTERM) };
-    assert_eq!(signalled, 0);
-    assert!(second.0.wait().unwrap().success());
+    assert!(
+        second
+            .stop(std::time::Instant::now() + READY_DEADLINE)
+            .unwrap()
+            .success()
+    );
     let _third: crate::cli::Daemon = start_daemon(&env);
     assert_eq!(previous(&env), json!({"end": "clean"}));
     let out = cli(&env, &["status"]);

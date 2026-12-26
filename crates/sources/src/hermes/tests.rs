@@ -724,3 +724,58 @@ fn delegation_and_parent_links_recorded() {
     assert_eq!(link.call_id.as_deref(), Some("call-1"));
     assert_eq!(step.output.events[1].event.data["parent_uuid"], "p1");
 }
+
+#[test]
+fn scope_markers_preserve_correlation_despite_clock_skew_and_duplicates() {
+    let marker = |id: &str, phase: &str, time: &str| {
+        json!({
+            "atof_version":"0.1","kind":"scope","category":"tool","scope_category":phase,
+            "uuid":id,"timestamp":time,"name":"terminal","metadata":{"session_id":"s"},"data":{}
+        })
+    };
+    let start = marker("a", "start", "2026-01-02T03:04:06Z");
+    let end = marker("a", "end", "2026-01-02T03:04:05Z");
+    let open = marker("b", "start", "2026-01-02T03:04:07Z");
+    let step = atof(
+        "/synthetic/.hermes/observability/nemo-relay/atof/events.jsonl",
+        &[start, end.clone(), end, open],
+    );
+    let markers: Vec<_> = step
+        .output
+        .events
+        .iter()
+        .map(|row| {
+            (
+                row.event.data["uuid"].as_str().unwrap(),
+                row.event.kind.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        markers,
+        [
+            ("a", "hermes_tool_start"),
+            ("a", "hermes_tool_end"),
+            ("a", "hermes_tool_end"),
+            ("b", "hermes_tool_start")
+        ]
+    );
+    assert!(step.output.events[1].event.at < step.output.events[0].event.at);
+}
+
+#[test]
+fn integer_parent_keys_bind_but_fractional_session_keys_are_unreadable() {
+    let step = parse(vec![
+        header("work"),
+        json!({"t":"sessions","k":[8],"r":{"id":8,"source":"cli"}}),
+        json!({"t":"sessions","k":[9],"r":{"id":9,"source":"tool","parent_session_id":8}}),
+        json!({"t":"sessions","k":[9.5],"r":{"id":9.5,"source":"cli"}}),
+        json!({"t":"messages","k":[2],"r":{"id":2,"session_id":9,"role":"user","content":"Task","active":1}}),
+    ]);
+    assert_eq!(step.counts.unreadable.values().sum::<u64>(), 1);
+    let link = &step.output.links[0];
+    assert_eq!(link.kind, LinkKind::Spawn);
+    assert_eq!(link.parent.to_string(), "hermes:8@profile-work");
+    assert_eq!(link.child.to_string(), "hermes:9@profile-work");
+    assert_eq!(step.output.messages[0].message.session, link.child);
+}
