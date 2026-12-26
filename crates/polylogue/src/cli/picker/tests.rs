@@ -135,7 +135,10 @@ impl Source for Fixture {
         if request.selection == "invalid" {
             return Err(Failure::invalid_query("invalid query text"));
         }
-        if self.case == "query" && matches!(request.selection.as_str(), "" | "sessions") {
+        if self.case == "query" && request.selection.is_empty() {
+            return Err(Failure::invalid_query("empty query"));
+        }
+        if self.case == "query" && request.selection == "sessions" {
             std::future::pending::<()>().await;
         }
         Ok(Page {
@@ -355,7 +358,11 @@ impl Terminal {
         self.input.as_mut().unwrap().write_all(text).unwrap();
     }
     fn paste(&mut self, text: &str) {
-        self.send(b"\x15\x1b[200~");
+        self.send(b"\x15");
+        self.insert_paste(text);
+    }
+    fn insert_paste(&mut self, text: &str) {
+        self.send(b"\x1b[200~");
         self.send(text.as_bytes());
         self.send(b"\x1b[201~");
     }
@@ -500,7 +507,13 @@ fn picker_query_mode_reruns_and_drops_stale() {
     terminal.send(b"\x05");
     terminal.paste("older");
     terminal.event(|event| event["started"] == "query");
-    terminal.paste("newer");
+    terminal.until("older [query] → loading");
+    // Finish the intermediate request before the replacement arrives.
+    // The older request remains outstanding until "newer" starts.
+    let start = terminal.bytes.len();
+    terminal.send(b"\x15");
+    terminal.until_after(start, "empty query");
+    terminal.insert_paste("newer");
     terminal.event(|event| event["completed"] == "query");
     terminal.until("New title");
     terminal.send(b"\r");

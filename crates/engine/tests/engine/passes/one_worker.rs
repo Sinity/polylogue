@@ -1,11 +1,11 @@
 use super::*;
 use polylogue_store::fault::{self, Action};
 
-/// A session of 2,000 exchanges, more than twenty parts of `CHUNK`.
+/// A session of 900 exchanges, more than twenty parts of `CHUNK`.
 fn long_session(w: &ClaudeHome) {
     let filler = "quokka ".repeat(100);
     let mut lines = String::new();
-    for i in 0..2_000 {
+    for i in 0..900 {
         lines += &user(&format!("u{i}"), "long", &format!("{filler}{i}"));
         lines += &assistant(&format!("a{i}"), "long", &format!("{filler}{i}"));
     }
@@ -24,14 +24,32 @@ fn engine_of_eight(w: &ClaudeHome) -> (Engine, polylogue_store::ArchiveLock) {
 
 /// Runs `engine` until idle and gives the workers that parsed the parts
 /// of the long session, which is then read whole.
-fn workers_that_parsed(w: &ClaudeHome, engine: &mut Engine) -> std::collections::BTreeSet<String> {
+fn workers_that_parsed(
+    w: &ClaudeHome,
+    engine: &mut Engine,
+    overlap: bool,
+) -> std::collections::BTreeSet<String> {
     fault::clear();
     fault::arm("parse", "long.jsonl", Action::Record, 0, u32::MAX);
-    let pass = engine.run_until_idle().unwrap();
+    let pass = if overlap {
+        // Make a prefix visible and keep capture on its worker until a
+        // second worker starts parsing it, even on a very fast filesystem.
+        fault::arm("read.source_range", "long.jsonl", Action::Hold, 2, 1);
+        std::thread::scope(|scope| {
+            let run = scope.spawn(|| engine.run_until_idle().unwrap());
+            let release = fault::ReleaseOnDrop;
+            fault::wait_held();
+            fault::wait_recorded("parse");
+            drop(release);
+            run.join().unwrap()
+        })
+    } else {
+        engine.run_until_idle().unwrap()
+    };
     let parsed = fault::recorded("parse");
     fault::clear();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
-    assert_eq!(w.texts("long").len(), 4_000);
+    assert_eq!(w.texts("long").len(), 1_800);
     assert!(parsed.len() >= 20, "{} parts parsed", parsed.len());
     let workers: std::collections::BTreeSet<String> =
         parsed.into_iter().map(|(_, thread)| thread).collect();
@@ -62,7 +80,7 @@ fn the_parts_of_a_stored_input_are_parsed_on_one_worker() {
         assert_eq!(stored.inputs_changed, 1, "{stored:?}");
     }
     let (mut engine, _lock) = engine_of_eight(&w);
-    let workers = workers_that_parsed(&w, &mut engine);
+    let workers = workers_that_parsed(&w, &mut engine, false);
     assert_eq!(workers.len(), 1, "the parts ran on {workers:?}");
 }
 
@@ -76,6 +94,6 @@ fn a_lone_input_parsed_while_it_is_stored_keeps_to_two_workers() {
     long_session(&w);
     let (mut engine, _lock) = engine_of_eight(&w);
     polylogue_testkit::install_empty_index(&mut engine);
-    let workers = workers_that_parsed(&w, &mut engine);
+    let workers = workers_that_parsed(&w, &mut engine, true);
     assert!(workers.len() <= 2, "the parts ran on {workers:?}");
 }

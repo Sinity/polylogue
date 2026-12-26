@@ -19,7 +19,9 @@ fn large_original() -> Vec<u8> {
     let record = claude_user("large-user", "large-session", "hello");
     let mut bytes = Vec::with_capacity((72 << 20) + record.len() + 16);
     bytes.extend_from_slice(br#"{"padding":""#);
-    for _ in 0..(72 << 20) / 16 {
+    // Only the prefix needs entropy to exercise multi-block placement.
+    // The full input size selects direct staging before compression.
+    for _ in 0..(8 << 20) / 16 {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
@@ -27,6 +29,7 @@ fn large_original() -> Vec<u8> {
             bytes.push(b"0123456789abcdef"[((state >> (4 * shift)) & 15) as usize]);
         }
     }
+    bytes.resize(72 << 20, b'x');
     bytes.extend_from_slice(b"\",");
     bytes.extend_from_slice(&record.as_bytes()[1..]);
     bytes
@@ -48,9 +51,7 @@ fn large_original_child() {
     w.home = base.join("home");
     w.root = base.join("archive");
     let (mut engine, _lock) = w.engine(64 << 20);
-    if point != "staging" {
-        fault::arm(&point, "", Action::StopProcess, 0, 1);
-    }
+    fault::arm(&point, "", Action::StopProcess, 0, 1);
     engine
         .import_with_options(&[base.join("large.jsonl")], &options())
         .expect("import failed before the kill point");
@@ -83,27 +84,17 @@ fn kill_at(w: &ClaudeHome, point: &str) {
     )
     .spawn()
     .unwrap();
-    if point == "staging" {
-        // Kill while the encoding is being written to its staged file.
-        let started = std::time::Instant::now();
-        while staged_bytes(&w.root) < 1 << 20 {
-            assert!(
-                child.try_wait().unwrap().is_none(),
-                "the child finished before it was killed while staging"
-            );
-            assert!(started.elapsed().as_secs() < 120, "nothing was staged");
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-    } else {
-        let mut status = 0;
-        assert_eq!(
-            unsafe { libc::waitpid(child.id() as libc::pid_t, &mut status, libc::WUNTRACED) },
-            child.id() as libc::pid_t
-        );
-        assert!(
-            libc::WIFSTOPPED(status),
-            "child exited before {point}: {status}"
-        );
+    let mut status = 0;
+    assert_eq!(
+        unsafe { libc::waitpid(child.id() as libc::pid_t, &mut status, libc::WUNTRACED) },
+        child.id() as libc::pid_t
+    );
+    assert!(
+        libc::WIFSTOPPED(status),
+        "child exited before {point}: {status}"
+    );
+    if point == "staging.before_finish" {
+        assert!(staged_bytes(&w.root) >= 1 << 20);
     }
     child.kill().unwrap();
     use std::os::unix::process::ExitStatusExt;
@@ -142,7 +133,7 @@ fn verify(w: &ClaudeHome) -> polylogue_store::verify::Verification {
 fn a_large_original_survives_a_kill_at_each_step() {
     let original = large_original();
     for (point, durable) in [
-        ("staging", false),
+        ("staging.before_finish", false),
         ("segment.after_append", false),
         ("segment.after_sync", false),
         ("capture.after_commit", true),
