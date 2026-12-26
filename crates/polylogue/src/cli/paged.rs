@@ -1,63 +1,50 @@
 //! Text on its way to a person's terminal: written there when it fits the
 //! screen, through the configured pager when it does not.
 
-use std::cell::Cell;
 use std::io::{self, Write};
 use std::process::{Child, ChildStdin};
-use std::rc::Rc;
 
 /// Holds what it is given until that no longer fits the screen, then starts
 /// the pager and streams into it.
 pub(crate) struct Paged<'a> {
     client: &'a crate::config::Client,
     out: Out,
-    rows: usize,
-    columns: usize,
-    streaming: Rc<Cell<bool>>,
 }
 
 enum Out {
-    Held(Vec<u8>),
+    Held {
+        bytes: Vec<u8>,
+        screen: polylogue_render::ScreenRows,
+        rows: usize,
+    },
     Pager(Child, ChildStdin),
 }
 
 impl<'a> Paged<'a> {
     /// With `always`, the pager was asked for and starts whatever the length.
     pub(crate) fn new(client: &'a crate::config::Client, always: bool) -> io::Result<Self> {
-        // A terminal that does not know its size reports none.
-        let (columns, rows) = rustix::termios::tcgetwinsize(io::stdout())
-            .ok()
-            .map(|size| (size.ws_col, size.ws_row))
-            .filter(|&(columns, rows)| columns > 0 && rows > 0)
-            .unwrap_or((80, 24));
-        let mut paged = Self {
-            client,
-            out: Out::Held(Vec::new()),
-            rows: usize::from(rows),
-            columns: usize::from(columns),
-            streaming: Rc::default(),
+        let out = if always {
+            let (pager, input) = start_pager(client)?;
+            Out::Pager(pager, input)
+        } else {
+            // A terminal that does not know its size reports none.
+            let (columns, rows) = rustix::termios::tcgetwinsize(io::stdout())
+                .ok()
+                .map(|size| (size.ws_col, size.ws_row))
+                .filter(|&(columns, rows)| columns > 0 && rows > 0)
+                .unwrap_or((80, 24));
+            Out::Held {
+                bytes: Vec::new(),
+                screen: polylogue_render::ScreenRows::new(columns.into()),
+                rows: rows.into(),
+            }
         };
-        if always {
-            paged.start()?;
-        }
-        Ok(paged)
+        Ok(Self { client, out })
     }
 
     /// Whether the pager runs, so that what is written is shown at once.
-    pub(crate) fn streaming(&self) -> Rc<Cell<bool>> {
-        Rc::clone(&self.streaming)
-    }
-
-    fn start(&mut self) -> io::Result<()> {
-        let (pager, mut input) = start_pager(self.client)?;
-        let held = match &mut self.out {
-            Out::Held(held) => std::mem::take(held),
-            Out::Pager(..) => return Ok(()),
-        };
-        self.streaming.set(true);
-        let written = input.write_all(&held);
-        self.out = Out::Pager(pager, input);
-        written
+    pub(crate) fn streaming(&self) -> bool {
+        matches!(self.out, Out::Pager(..))
     }
 
     /// Writes out what fits the screen, or waits for the reader to leave
@@ -65,9 +52,9 @@ impl<'a> Paged<'a> {
     /// early is not.
     pub(crate) fn finish(self) -> io::Result<()> {
         match self.out {
-            Out::Held(held) => {
+            Out::Held { bytes, .. } => {
                 let mut stdout = io::stdout().lock();
-                stdout.write_all(&held)?;
+                stdout.write_all(&bytes)?;
                 stdout.flush()
             }
             Out::Pager(mut pager, input) => {
@@ -86,22 +73,32 @@ impl<'a> Paged<'a> {
 impl Write for Paged<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         match &mut self.out {
-            Out::Pager(_, input) => return input.write(bytes),
-            Out::Held(held) => held.extend_from_slice(bytes),
+            Out::Pager(_, input) => input.write(bytes),
+            Out::Held {
+                bytes: held,
+                screen,
+                rows,
+            } => {
+                // Reserve the last row for the shell prompt.
+                if screen.push(bytes) < *rows {
+                    held.extend_from_slice(bytes);
+                    return Ok(bytes.len());
+                }
+                let (pager, mut input) = start_pager(self.client).inspect_err(|_| {
+                    // On spawn failure finish still shows everything received so far.
+                    held.extend_from_slice(bytes);
+                })?;
+                let written = input.write_all(held).and_then(|()| input.write(bytes));
+                // Even on a broken pipe finish must reap the child.
+                self.out = Out::Pager(pager, input);
+                written
+            }
         }
-        if let Out::Held(held) = &self.out
-            // The shell's prompt takes the last row.
-            && polylogue_render::screen_rows(&String::from_utf8_lossy(held), self.columns)
-                >= self.rows
-        {
-            self.start()?;
-        }
-        Ok(bytes.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
         match &mut self.out {
-            Out::Held(_) => Ok(()),
+            Out::Held { .. } => Ok(()),
             Out::Pager(_, input) => input.flush(),
         }
     }

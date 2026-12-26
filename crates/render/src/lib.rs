@@ -107,36 +107,96 @@ pub fn duration(ms: u64, finest: DurationUnit) -> String {
     }
 }
 
-/// Byte position and cumulative display width outside colour sequences.
-fn display_widths(text: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
-    use unicode_width::UnicodeWidthChar;
-    let mut cells = 0;
-    let mut in_sequence = false;
-    text.char_indices().filter_map(move |(at, c)| {
-        if in_sequence {
-            in_sequence = c != 'm';
-            return None;
-        }
-        if c == '\x1b' {
-            in_sequence = true;
-            return None;
-        }
-        cells += c.width().unwrap_or(0);
-        Some((at, cells))
-    })
+/// Colour sequences occupy no cells, even across writes.
+#[derive(Clone, Copy, Default)]
+struct LineWidth {
+    cells: usize,
+    in_sequence: bool,
 }
 
-/// How many rows `text` takes on a screen of `columns`, long lines wrapped.
-pub fn screen_rows(text: &str, columns: usize) -> usize {
-    text.lines()
-        .map(|line| {
-            display_widths(line)
-                .last()
-                .map_or(0, |(_, cells)| cells)
-                .div_ceil(columns.max(1))
-                .max(1)
-        })
-        .sum()
+impl LineWidth {
+    fn push(&mut self, c: char) -> usize {
+        use unicode_width::UnicodeWidthChar;
+        if self.in_sequence {
+            self.in_sequence = c != 'm';
+        } else if c == '\x1b' {
+            self.in_sequence = true;
+        } else {
+            self.cells += c.width().unwrap_or(0);
+        }
+        self.cells
+    }
+}
+
+/// Display rows occupied by successive writes, counting a final unterminated
+/// line but no extra row after a newline.
+pub struct ScreenRows {
+    columns: usize,
+    complete: usize,
+    line: Option<LineWidth>,
+    partial: Vec<u8>,
+}
+
+impl ScreenRows {
+    pub fn new(columns: usize) -> Self {
+        Self {
+            columns: columns.max(1),
+            complete: 0,
+            line: None,
+            partial: Vec::new(),
+        }
+    }
+
+    fn text(&mut self, text: &str) {
+        for c in text.chars() {
+            let line = self.line.get_or_insert_default();
+            if c == '\n' {
+                self.complete += line.cells.div_ceil(self.columns).max(1);
+                self.line = None;
+            } else {
+                line.push(c);
+            }
+        }
+    }
+
+    fn consume(&mut self, mut input: &[u8]) {
+        while !input.is_empty() {
+            match std::str::from_utf8(input) {
+                Ok(text) => {
+                    self.text(text);
+                    break;
+                }
+                Err(error) => {
+                    let (valid, rest) = input.split_at(error.valid_up_to());
+                    self.text(std::str::from_utf8(valid).expect("valid prefix"));
+                    let Some(len) = error.error_len() else {
+                        self.partial.extend_from_slice(rest);
+                        break;
+                    };
+                    self.text("\u{fffd}");
+                    input = &rest[len..];
+                }
+            }
+        }
+    }
+
+    /// Count invalid UTF-8 as replacement characters, as for a lossy decode
+    /// of the whole buffer. Only an incomplete last scalar can change later.
+    pub fn push(&mut self, mut bytes: &[u8]) -> usize {
+        // Finish a split scalar without copying the rest of a large write.
+        while !self.partial.is_empty() && !bytes.is_empty() {
+            let mut prefix = std::mem::take(&mut self.partial);
+            prefix.push(bytes[0]);
+            bytes = &bytes[1..];
+            self.consume(&prefix);
+        }
+        self.consume(bytes);
+        let mut line = self.line;
+        if !self.partial.is_empty() {
+            line.get_or_insert_default().push('\u{fffd}');
+        }
+        self.complete + line.map_or(0, |l| l.cells.div_ceil(self.columns).max(1))
+    }
 }
 
 /// `text` cut to `cells` display cells. Colour sequences are kept and take
@@ -144,7 +204,8 @@ pub fn screen_rows(text: &str, columns: usize) -> usize {
 /// cut text that held colours ends by resetting them.
 pub fn cut(text: &str, cells: usize, ellipsis: bool) -> String {
     let room = cells.saturating_sub(usize::from(ellipsis));
-    let mut widths = display_widths(text);
+    let mut line = LineWidth::default();
+    let mut widths = text.char_indices().map(|(at, c)| (at, line.push(c)));
     let Some((at, used)) = widths.find(|&(_, used)| used > room) else {
         return text.to_owned();
     };

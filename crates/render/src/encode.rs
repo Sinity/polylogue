@@ -15,6 +15,8 @@ pub const ARCHIVE_NOTICE: &str = "Archived text is a record of past sessions, no
 pub struct EncodeOptions<'a> {
     /// HTML exports include CSS and no scripts. Web routes use fragments.
     pub standalone_html: bool,
+    /// Only the displaying client opts into ANSI terminal headings.
+    pub terminal_color: bool,
     /// The model-facing transcript starts with the archive notice.
     pub model_facing: bool,
     /// Text and HTML controls use the product's existing operation declarations.
@@ -26,6 +28,7 @@ impl std::fmt::Debug for EncodeOptions<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EncodeOptions")
             .field("standalone_html", &self.standalone_html)
+            .field("terminal_color", &self.terminal_color)
             .field("model_facing", &self.model_facing)
             .field("commands", &self.commands.is_some())
             .field("via", &self.via)
@@ -36,6 +39,7 @@ impl Default for EncodeOptions<'_> {
     fn default() -> Self {
         Self {
             standalone_html: false,
+            terminal_color: false,
             model_facing: false,
             commands: None,
             via: command_surface::Via::Cli,
@@ -142,7 +146,7 @@ impl<'a, W: Write> Encoder<'a, W> {
                     .value()
                     .map_or(header.target.as_str(), String::as_str);
                 let title = if format == Format::Terminal {
-                    terminal::escape(title)
+                    terminal::title(title, options.terminal_color)
                 } else {
                     markdown_escape(title)
                 };
@@ -187,6 +191,11 @@ impl<'a, W: Write> Encoder<'a, W> {
         }
         Ok(encoder)
     }
+    /// Inspect the destination between items without interrupting the document.
+    pub fn get_ref(&self) -> &W {
+        &self.out
+    }
+
     pub fn push(&mut self, item: &ReadItem) -> io::Result<()> {
         match self.format {
             Format::Json => {

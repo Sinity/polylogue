@@ -91,17 +91,22 @@ pub(crate) fn line(out: &mut dyn Write, args: fmt::Arguments<'_>) -> io::Result<
 
 /// Add a fixed heading style after escaping at the displaying client.
 pub fn heading(text: &str, color: bool) -> String {
-    bold_first_line(&escape(text), color)
+    let mut heading = title(text, color);
+    if color && !text.contains('\n') {
+        heading.push('\n');
+    }
+    heading
 }
 
-/// Style the first line of already escaped terminal text as the heading.
-pub fn bold_first_line(escaped: &str, color: bool) -> String {
+/// A document supplies its own newline after the title.
+pub(crate) fn title(text: &str, color: bool) -> String {
+    let mut escaped = escape(text);
     if color {
-        let (first, rest) = escaped.split_once('\n').unwrap_or((escaped, ""));
-        format!("\x1b[1m{first}\x1b[0m\n{rest}")
-    } else {
-        escaped.to_owned()
+        let end = escaped.find('\n').unwrap_or(escaped.len());
+        escaped.insert_str(end, "\x1b[0m");
+        escaped.insert_str(0, "\x1b[1m");
     }
+    escaped
 }
 
 #[cfg(test)]
