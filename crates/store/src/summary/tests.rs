@@ -1232,6 +1232,153 @@ fn a_fold_outrun_by_an_append_keeps_its_states_before_the_append() {
 }
 
 #[test]
+fn rejected_fold_keeps_the_first_issue_evidence() {
+    let links = "SELECT repo, number, t.call_id FROM issue_link i
+                 JOIN tool_call t ON t.call_block_pk=i.evidence_block_pk";
+    let call = || {
+        bash(
+            "s",
+            1,
+            1_000,
+            "inspect",
+            true,
+            "https://github.com/example/morrow/issues/7",
+        )
+    };
+    let expected = [json!({"repo":"example/morrow", "number":7, "call_id":"t1"})];
+    let mut w = WriterArchive::new();
+    w.write("s", prose("s", 0, 100, "investigate"));
+    let pause = w.writer.sender().pause_summary_for_test();
+    w.write_underived("s", call());
+    pause.wait().unwrap();
+    w.write_underived("s", prose("s", 2, 2_000, "later"));
+    pause.release();
+    w.writer.summarize().unwrap();
+    assert_eq!(w.rows(links), expected);
+
+    // Reopen a settled index missing the link under the previous rule.
+    w.writer.stop();
+    let conn = rusqlite::Connection::open(w.archive.index_db()).unwrap();
+    conn.execute("DELETE FROM issue_link", []).unwrap();
+    age_ordered_rule(&conn, "links", 3);
+    drop(conn);
+    w.restart();
+    w.writer.summarize().unwrap();
+    assert_eq!(w.rows(links), expected);
+
+    let mut clean = WriterArchive::new();
+    let mut rows = prose("s", 0, 100, "investigate");
+    rows.extend(call());
+    rows.extend(prose("s", 2, 2_000, "later"));
+    clean.write("s", rows);
+    assert_eq!(clean.rows(links), expected);
+}
+
+#[test]
+fn rejected_fold_withdraws_issue_evidence_when_only_the_result_changes() {
+    let mut w = WriterArchive::new();
+    let session = || Session::new(sid("s"), SessionKind::Main);
+    let mut pair = bash(
+        "s",
+        1,
+        1_000,
+        "inspect",
+        true,
+        "https://github.com/example/morrow/issues/7",
+    );
+    let result = pair.pop().unwrap();
+    w.write("s", pair);
+    w.write_from("result", session(), vec![result]);
+    let links = "SELECT number FROM issue_link";
+    assert_eq!(w.rows(links), [json!({"number":7})]);
+
+    // Replacing a different input leaves the call block and its link intact
+    // until the new fold publishes.
+    let mut replacement = bash("s", 1, 1_000, "inspect", true, "no reference");
+    let pause = w.writer.sender().pause_summary_for_test();
+    w.reparse_session_underived("result", session(), vec![replacement.pop().unwrap()]);
+    pause.wait().unwrap();
+    assert_eq!(w.rows(links), [json!({"number":7})]);
+    w.write_underived("s", prose("s", 2, 2_000, "later"));
+    pause.release();
+    w.writer.summarize().unwrap();
+    assert!(w.rows(links).is_empty());
+}
+
+#[test]
+fn copied_call_time_follows_result_visibility_in_both_session_orders() {
+    use polylogue_model::{Block, LinkKind, Timestamp};
+
+    let timing = "SELECT tool_sum_ms, tool_untimed, tool_no_result FROM session_timing t
+                  JOIN session s ON s.pk=t.session_pk WHERE s.id='claude-code:b'";
+    let timed = json!({"tool_sum_ms":2000, "tool_untimed":0, "tool_no_result":0});
+    let untimed = json!({"tool_sum_ms":null, "tool_untimed":1, "tool_no_result":0});
+    for child_first in [false, true] {
+        let mut w = WriterArchive::new();
+        let mut origin = bash("a", 1, 1_000, "inspect original", true, "done");
+        origin[0].blocks.push(Block::Text {
+            text: "original".into(),
+        });
+        origin[1].at = Timestamp::from_unix_ms(3_000);
+        origin[1].parent = Some(origin[0].id.clone());
+        let mut sibling = prose("a", 2, 4_000, "other branch").remove(0);
+        sibling.parent = Some(origin[0].id.clone());
+        origin.push(sibling);
+        let mut copy = bash("b", 1, 1_000, "inspect copy", true, "unused").remove(0);
+        copy.id = origin[0].id.clone();
+        copy.blocks.push(Block::Text {
+            text: "copy".into(),
+        });
+        if child_first {
+            w.write("b", prose("b", 0, 100, "begin"));
+        }
+        w.write("a", origin);
+        w.links
+            .push(link(LinkKind::Fork, "claude-code:a", "claude-code:b"));
+        w.write("b", vec![copy]);
+        assert_eq!(
+            w.session_pk("claude-code:b") < w.session_pk("claude-code:a"),
+            child_first
+        );
+        assert_eq!(
+            w.rows(
+                "SELECT m.copy_of, t.result_message_id FROM tool_call t
+                    JOIN block b ON b.pk=t.call_block_pk JOIN message m ON m.pk=b.message_pk
+                    WHERE m.copy_of IS NOT NULL"
+            ),
+            [json!({"copy_of":"claude-code:a-c1","result_message_id":"claude-code:a-r1"})]
+        );
+        assert_eq!(one(&w, timing), timed);
+        for (at, leaf, expected) in [
+            (5_000, "claude-code:a-p2", &untimed),
+            (6_000, "claude-code:a-r1", &timed),
+        ] {
+            let mut marker = event("claude-code:a", "active_leaf", at, Some(leaf));
+            let start = w.next_byte("input-a");
+            marker.range = Some((start, start + 1));
+            w.events.push(marker);
+            w.write("a", vec![]);
+            assert_eq!(&one(&w, timing), expected);
+            if expected == &untimed {
+                // A settled copy written before visibility reached other sessions.
+                w.writer.stop();
+                let conn = rusqlite::Connection::open(w.archive.index_db()).unwrap();
+                conn.execute(
+                    "UPDATE session_timing SET tool_sum_ms=2000, tool_untimed=0
+                     WHERE session_pk=(SELECT pk FROM session WHERE id='claude-code:b')",
+                    [],
+                )
+                .unwrap();
+                age_ordered_rule(&conn, "session_span", 4);
+            }
+            w.restart();
+            w.writer.summarize().unwrap();
+            assert_eq!(&one(&w, timing), expected);
+        }
+    }
+}
+
+#[test]
 fn an_append_during_a_reparse_still_removes_the_old_pull_request_link() {
     let mut w = WriterArchive::new();
     w.write(

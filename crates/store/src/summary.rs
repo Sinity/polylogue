@@ -325,7 +325,8 @@ pub(crate) fn publish_transcript(
     check_duplicates: bool,
     check_path: bool,
     projected: &mut lines::ProjectedEntries,
-) -> Result<Key> {
+    mut lower_fold: impl FnMut(i64, Key),
+) -> Result<()> {
     let duplicates = if check_duplicates || from.is_start() {
         let (marks, moved) = mark_repeats(tx, pk)?;
         from = moved.into_iter().fold(from, Ord::min);
@@ -338,20 +339,18 @@ pub(crate) fn publish_transcript(
     } else {
         Vec::new()
     };
-    let mut fold_from = Key::past_every_row();
-    if !from.is_start() && (!duplicates.is_empty() || !active_path.is_empty()) {
+    if !duplicates.is_empty() || !active_path.is_empty() {
         let mut key = tx.prepare_cached(
             "SELECT m.session_order, m.id, p.session_order, p.id FROM message m
              LEFT JOIN message p ON p.id = m.parent_id AND p.session_pk = m.session_pk
              WHERE m.pk = ?1",
         )?;
         let mut call = tx.prepare_cached(
-            "SELECT m.session_order, m.id
+            "SELECT t.session_pk, m.session_order, m.id
              FROM tool_call t INDEXED BY tool_call_result
              CROSS JOIN block b ON b.pk = t.call_block_pk
              CROSS JOIN message m ON m.pk = b.message_pk
-             WHERE t.result_message_id = ?1 AND t.session_pk = ?2
-             ORDER BY m.session_order, m.id LIMIT 1",
+             WHERE t.result_message_id = ?1",
         )?;
         let marked = duplicates
             .iter()
@@ -368,18 +367,18 @@ pub(crate) fn publish_transcript(
                 if repeat && let (Some(order), Some(id)) = (parent_order, parent) {
                     from = from.min(Key::message(&order, &id));
                 }
-                // A call's fold reads whether its result is on the active path.
-                if let Some((order, id)) = call
-                    .query_row(params![id, pk], |r| <(Vec<u8>, String)>::try_from(r))
-                    .optional()?
-                {
-                    fold_from = fold_from.min(Key::message(&order, &id));
+                // A copied call can read a result in its origin session, even
+                // when the origin itself is being published from the start.
+                for row in call.query_map([id], |r| <(i64, Vec<u8>, String)>::try_from(r))? {
+                    let (session, order, id) = row?;
+                    lower_fold(session, Key::message(&order, &id));
                 }
             }
         }
     }
     lines::publish(tx, pk, &from, projected)?;
-    Ok(from.min(fold_from))
+    lower_fold(pk, from);
+    Ok(())
 }
 
 /// Computes the marks a session's transcript and folds read
@@ -1410,6 +1409,7 @@ fn keep_before_recent(tx: &Connection, session: &SessionWrite) -> Result<()> {
                 WHERE session_pk = ?1 AND evidence = 'commit-output' AND row_key > ?2
             UNION ALL SELECT min(row_key) FROM pull_request_link
                 WHERE session_pk = ?1 AND evidence = 'gh-output' AND row_key > ?2
+            UNION ALL SELECT min(row_key) FROM issue_link WHERE session_pk = ?1 AND row_key > ?2
         )",
         )?
         .query_row(params![session.pk, folded.after.0], |r| r.get(0))?;
