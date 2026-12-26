@@ -4,8 +4,8 @@ use super::directory::scope_dirs;
 use super::fit::Fitter;
 use super::notes::{note_item, unjudged_other_annotations};
 use super::{
-    BriefContext, PreparedBrief, SEARCH_PAGE, SearchSummary, brief_command, budget_arg, delivered,
-    first_line, recall,
+    BriefContext, PreparedBrief, SEARCH_PAGE, SearchSummary, brief_command, delivered, first_line,
+    recall,
 };
 use crate::daemon::query::annotations;
 use crate::protocol::ProductCode as _;
@@ -25,8 +25,7 @@ struct Hit {
 }
 
 /// A search brief's query: messages with every word in prose, every word in
-/// tool output and, with `similarity`, every message ranked by similarity
-/// to the whole text, ranked together by reciprocal rank fusion. With three
+/// tool output, ranked together by reciprocal rank fusion. With three
 /// words or more, the messages holding all but one of them in prose are
 /// further lists, one per word left out: a message holding more of the
 /// words is in more lists and fuses higher, and a message that misses one
@@ -59,6 +58,15 @@ fn search_query(
             annotations::quoted(&session.to_string())
         )
         .expect("writing to a String");
+    }
+    if similarity {
+        return Some((
+            format!(
+                "messages where {excluded} similar:{}",
+                annotations::quoted(text)
+            ),
+            vec!["semantic"],
+        ));
     }
     let mut lists: Vec<(&'static str, String)> = Vec::new();
     let mut word_terms = Vec::new();
@@ -103,15 +111,6 @@ fn search_query(
                 ));
             }
         }
-    }
-    if similarity {
-        lists.push((
-            "semantic",
-            format!(
-                "messages where {excluded} similar:{}",
-                annotations::quoted(text)
-            ),
-        ));
     }
     let ((_, first), rest) = lists.split_first()?;
     let mut query = first.clone();
@@ -170,7 +169,14 @@ pub(super) fn recall_brief(
         .map(|session| reader.logical_sessions(session))
         .transpose()?
         .unwrap_or_default();
-    let mut similarity = near.is_some() && !text.is_empty();
+    // A union with similar: ranks the entire archive before returning
+    // even the first word hit. On its own, similarity can instead read
+    // from the best vectors. Continue each query with its own cursor.
+    let semantic_cursor = cursor.and_then(|c| c.strip_prefix("semantic-"));
+    let can_rank = near.is_some() && !text.is_empty();
+    let mut similarity = semantic_cursor.is_some() || (words.is_empty() && can_rank);
+    let cursor = semantic_cursor.or(cursor);
+    let mut lexical = None;
     let mut similarity_failed = None;
     let found = loop {
         let Some((query, indexes)) = search_query(
@@ -201,12 +207,17 @@ pub(super) fn recall_brief(
                     .value
                     .into_rows()
                     .map_err(|f| search_failure(&query, &f))?;
+                if !similarity && cursor.is_none() && rows.rows.is_empty() && can_rank {
+                    lexical = Some((rows, indexes));
+                    similarity = true;
+                    continue;
+                }
                 break Some((rows, indexes));
             }
             // The provider could not embed the text: the words still search.
-            Err(f) if similarity && f.is(polylogue_model::Code::Embed) => {
-                similarity = false;
+            Err(f) if similarity && cursor.is_none() && f.is(polylogue_model::Code::Embed) => {
                 similarity_failed = Some(f.error.message);
+                break lexical;
             }
             Err(f) => return Err(search_failure(&query, &f)),
         }
@@ -215,6 +226,9 @@ pub(super) fn recall_brief(
     let mut indexes: Vec<&'static str> = Vec::new();
     let mut next = None;
     if let Some((answer, names)) = found {
+        if similarity && !answer.incomplete.is_empty() {
+            similarity_failed = Some(answer.incomplete.join(" "));
+        }
         let mut exhausted = false;
         for row in &answer.rows {
             let field = |name: &str| row.get(name).unwrap_or(&Value::Null);
@@ -253,7 +267,13 @@ pub(super) fn recall_brief(
             });
         }
         if !exhausted {
-            next = answer.next;
+            next = answer.next.map(|c| {
+                if similarity {
+                    format!("semantic-{c}")
+                } else {
+                    c
+                }
+            });
         }
         for name in names {
             if !indexes.contains(&name) {
@@ -280,8 +300,17 @@ pub(super) fn recall_brief(
         writeln!(out, "A later page of hits.").expect("writing to a String");
     }
     if let Some(reason) = &similarity_failed {
-        writeln!(out, "Similarity could not run ({reason}); words only.")
+        writeln!(out, "Similarity unavailable ({reason}).").expect("writing to a String");
+    }
+    if similarity && !words.is_empty() && !page.is_empty() {
+        writeln!(out, "No word hits. Showing related messages by similarity.")
             .expect("writing to a String");
+    } else if !similarity && can_rank {
+        writeln!(
+            out,
+            "Word hits only. Use similar: to search for related wording."
+        )
+        .expect("writing to a String");
     }
     if page.is_empty() {
         writeln!(
@@ -380,7 +409,6 @@ pub(super) fn recall_brief(
         more: next.is_some(),
     };
     let brief_command = brief_command(text, cwd, recipient);
-    let budget_arg = budget_arg(budget);
     let mut closing = String::new();
     if search_summary.indexes.is_empty() {
         writeln!(
@@ -391,7 +419,7 @@ pub(super) fn recall_brief(
     } else {
         writeln!(
             closing,
-            "\nHow this was found: {}, ranked together by reciprocal rank fusion{}; \
+            "\nHow this was found: {}{}; \
          {} hits in {} sessions{}. Before each hit an agent wrote, the last prompt a person \
          submitted was read and is listed when it holds the words. Order: what people wrote, \
          then what agents and tools wrote; within each, more of the distinct words first.",
@@ -408,17 +436,18 @@ pub(super) fn recall_brief(
                 })
                 .collect::<Vec<_>>()
                 .join(", "),
-            if directory.is_some() && !search_summary.words.is_empty() {
-                ", with the hits in this directory's sessions ranked once more"
-            } else {
+            if similarity {
                 ""
+            } else if directory.is_some() && !search_summary.words.is_empty() {
+                ", ranked together by reciprocal rank fusion with the hits in this directory's sessions ranked once more"
+            } else {
+                ", ranked together by reciprocal rank fusion"
             },
             search_summary.hits,
             search_summary.sessions,
-            match &next {
-                Some(c) => format!("; more: `{brief_command} --cursor {c} --budget {budget_arg}`"),
-                None => String::new(),
-            }
+            // The runnable next call already carries the cursor. Its
+            // encoded query can consume a small brief's entire budget.
+            if next.is_some() { ", with more on the next page" } else { "" }
         )
         .expect("writing to a String");
     }
@@ -474,7 +503,10 @@ pub(super) fn recall_brief(
         })
         .partition(|hit| hit.entry.by_a_person());
     let mut fit = Fitter::new(budget, out);
-    let heading = format!("What people wrote ({}):\n", people.len());
+    let heading = format!(
+        "What people submitted ({}), including any quoted text:\n",
+        people.len()
+    );
     fit.section(&heading, people, "messages people wrote", &pull);
     fit.section(
         "Notes on these sessions:",

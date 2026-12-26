@@ -365,6 +365,94 @@ fn recall_ranks_toward_the_directory_from_its_hits_alone() {
     );
 }
 
+/// A word hit must be usable without waiting for a vector. When words
+/// miss, the semantic page and its continuation keep the recipient out.
+#[test]
+fn recall_uses_similarity_only_after_a_word_miss() {
+    let mut f = WriterArchive::new();
+    let body = "The burrow is ready";
+    for (session, count) in [("test:reader", 1), ("test:other", 21)] {
+        f.write_session(
+            session_of(session, None, None, None),
+            (0..count)
+                .map(|i| {
+                    said(
+                        session,
+                        &format!("{session}-{i}"),
+                        Role::User,
+                        None,
+                        vec![text(body)],
+                    )
+                })
+                .collect(),
+        );
+    }
+    let pool = f.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let key = "local/test/2/document/unit";
+    reader
+        .vectors_writer()
+        .unwrap()
+        .put(
+            key,
+            &[polylogue_store::vectors::Vector {
+                text_hash: blake3::hash(body.as_bytes()).as_bytes().to_vec(),
+                chunk: 0,
+                values: vec![1.0, 0.0],
+            }],
+            &polylogue_model::WallClock::new(jiff::Timestamp::now),
+        )
+        .unwrap();
+    let loaded = std::sync::Arc::new(reader.vectors().unwrap().load(key).unwrap());
+    let near = |q: &str| {
+        assert_eq!(q, "shelter");
+        Ok(std::sync::Arc::new(loaded.similarity(&[1.0, 0.0]).unwrap()))
+    };
+    let ask = |words: &str, cursor| {
+        prepare(
+            BriefContext {
+                reader: &reader,
+                pending_deliveries: &[],
+                coverage: None,
+                delivery_id: None,
+                context: &fixture_context(Timestamp::from_unix_ms(T0).unwrap()),
+                ranking_identity: Some(key),
+                near: Some(&near),
+                checks: None,
+            },
+            &[],
+            &BriefRequest::Words {
+                text: words.into(),
+                cwd: None,
+                for_session: Some(SessionId::parse("test:reader").unwrap()),
+                cursor,
+            },
+            Default::default(),
+        )
+        .unwrap()
+    };
+    let exact = ask("burrow", None);
+    assert!(exact.text.contains(body));
+    assert!(
+        !exact
+            .search_summary
+            .unwrap()
+            .indexes
+            .iter()
+            .any(|i| i == "semantic")
+    );
+    let first = ask("shelter", None);
+    assert_eq!(first.search_summary.unwrap().indexes, ["semantic"]);
+    let second = ask("shelter", Some(first.next.unwrap()));
+    assert!(second.next.is_none());
+    let mut hits = entries_of(&first.text);
+    hits.extend(entries_of(&second.text));
+    hits.sort();
+    hits.dedup();
+    assert_eq!(hits.len(), 21);
+    assert!(hits.iter().all(|id| id.starts_with("test:other-")));
+}
+
 #[test]
 fn recall_with_no_exact_hit_says_semantic_search_is_off() {
     let mut fixture = WriterArchive::new();
@@ -809,6 +897,11 @@ fn recall_pages_continue_by_cursor() {
             })
             .collect(),
     );
+    let small = recall_of(&f, "wombat", command_surface::TokenBudget::Tokens(768));
+    assert!(small.text.len() <= 768 * 4);
+    assert!(small.text.contains("the wombat burrow"));
+    assert!(small.next.is_some());
+    assert!(small.search_summary.unwrap().more);
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let now = Timestamp::from_unix_ms(0).unwrap();
@@ -956,7 +1049,7 @@ fn recall_lists_a_persons_statement_before_the_agents_discussion_of_it() {
         .unwrap();
     assert!(
         people.contains(
-            "What people wrote (1):\n\nmessage:test:statement  2026-10-01 12:01 +00:00  written by a person  in session:test:s1 (test queue)\n  \
+            "What people submitted (1), including any quoted text:\n\nmessage:test:statement  2026-10-01 12:01 +00:00  written by a person  in session:test:s1 (test queue)\n  \
              holds 1 of the 2 words (checkout); found in the prompt before a hit\n  \
              the turn before it, written by a model, message:test:plan:\n  ┃ I will start seven runners, one per worktree.\n  \
              the message:\n  ┃ why seven? run just one per checkout, the others can wait\n  \

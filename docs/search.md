@@ -152,8 +152,9 @@ A brief of a search fuses these ranked lists of messages:
 2. tool output holding every word;
 3. with three words or more, prose holding all but one of them, one list for each word left out, so that a message holding more of the words is in more lists and fuses higher, and a message one word short of the question is still found;
 4. with three words or more, the messages a person submitted (`written_by:human`) that hold every word, and with four or more also those holding all but one: an agent restating a person outranks the person's own shorter message in a list of everything. Full text cannot filter by writer, so such a list reads every message that holds its words; a conjunction of three words keeps that small, and two common words do not, which is why shorter queries have no such list;
-5. `similar:` to the whole text, when a vector for it exists;
-6. the hits of lists 1 and 2 that lie in sessions of the `--cwd` directory, as one `fuse` list each. A directory list ranks hits only, so its cost follows the hits and not the directory's history.
+5. the hits of lists 1 and 2 that lie in sessions of the `--cwd` directory, as one `fuse` list each. A directory list ranks hits only, so its cost follows the hits and not the directory's history.
+
+When the word lists have no hits, the brief tries `similar:` on the whole text if semantic search is configured. Running it separately lets the vector search start from the nearest texts. Including it in the union would require ranking the whole archive before returning even one word hit. Each continuation stays with the search that produced its first page. For related wording even when there are word hits, use `polylogue 'messages where similar:"retry after rate limit"'`.
 
 The brief orders what the lists found ([agent-context.md](agent-context.md#the-brief-of-a-search)): what people submitted first, then by distinct query words held, then by this fused order; each entry carries its `found_in`, and text not written by the operator is labelled with its writer. A budget cuts what is shown, never what is ranked. When exact search matches nothing and the semantic list did not run, the reply says so: "semantic search is off, so related work under other wording may exist". The query the brief shows can itself be run or saved like any query.
 
