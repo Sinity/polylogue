@@ -425,7 +425,9 @@ fn query_selection<'a>(rows: &'a Rows, saved: Option<&'a str>) -> Option<&'a str
     }
 }
 
-fn parse_selection_reference(text: &str) -> Result<Reference, polylogue_model::ReferenceError> {
+pub(super) fn parse_selection_reference(
+    text: &str,
+) -> Result<Reference, polylogue_model::ReferenceError> {
     Reference::parse_with_origins(text.trim(), |kind| {
         polylogue_sources::origin::by_name(kind).is_some()
     })
