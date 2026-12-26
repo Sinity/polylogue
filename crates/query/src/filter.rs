@@ -417,7 +417,7 @@ impl Binder<'_> {
                     match self.bind_native_scalar(c, unit)? {
                         Some(filter) => filter,
                         None => Filter::Scalar {
-                            predicate: ScalarPredicate::bind(&c.kind, typing.as_ref())
+                            predicate: ScalarPredicate::bind(&c.kind, typing.as_ref())?
                                 .expect("a scalar comparison"),
                             span: c.span,
                         },

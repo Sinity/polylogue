@@ -100,3 +100,41 @@ fn metadata_preparation_uses_shared_binding_before_value_and_reference_formattin
     assert!(nested.bound_query().typing().queries.len() > 1);
     assert_eq!(stored_again(&nested).query_id(), nested.query_id());
 }
+
+#[test]
+fn a_missing_prefix_operand_cannot_silently_select_text_matching() {
+    use crate::{
+        bound::TypingAt,
+        predicate::{ScalarComparison, ScalarPredicate},
+    };
+    use query_language::scope::NodePath;
+    let plan = prepare("sessions where cwd ^ /work", &Bindings::default()).unwrap();
+    let bound = plan.expanded_query();
+    let Source::Unit {
+        condition: Some(condition),
+        ..
+    } = &bound.query().source
+    else {
+        panic!("expected a source condition");
+    };
+    let bind = |base| {
+        ScalarPredicate::bind(
+            &condition.kind,
+            Some(&TypingAt {
+                typing: bound.typing(),
+                base,
+            }),
+        )
+    };
+    assert!(matches!(
+        bind(NodePath::default().field("source").field("condition")),
+        Ok(Some(ScalarPredicate::Compare {
+            op: ScalarComparison::Under,
+            ..
+        }))
+    ));
+    assert!(matches!(
+        bind(NodePath::default()),
+        Err(QueryError::Unavailable { .. })
+    ));
+}
