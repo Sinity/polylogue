@@ -199,3 +199,13 @@ it("checks each file offset and stops if the host exits between grants", async (
   native.onDisconnect.fire();
   await expect(interrupted.finish()).rejects.toMatchObject({ code: "host_stopped" });
 });
+
+it("stops a file transfer on a second grant before the next request", async () => {
+  const grant = { version: 2, type: "ready", offset: 0 };
+  const port = scriptedPort((_message, emit) => { emit(grant); emit(grant); });
+  const upload = new Host({ connectNative: () => port }).file({}, 0);
+  try {
+    await upload.start();
+    await expect(upload.finish()).rejects.toMatchObject({ code: "host_answer_unreadable" });
+  } finally { upload.close(); }
+});

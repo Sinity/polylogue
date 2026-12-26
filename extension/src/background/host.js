@@ -25,6 +25,8 @@ class NativePort {
     this.onDisconnect = () => this.close(new HostError(
       /not found/i.test(runtime.lastError?.message || "") ? "host_missing" : "host_stopped",
     ));
+    this.onMessage = (frame) => this.receive(frame);
+    this.port.onMessage.addListener(this.onMessage);
     this.port.onDisconnect.addListener(this.onDisconnect);
   }
 
@@ -32,55 +34,52 @@ class NativePort {
     if (this.closed) return;
     this.closed = error;
     this.pending?.reject(error);
+    this.pending = null;
+    this.port.onMessage.removeListener(this.onMessage);
     this.port.onDisconnect.removeListener(this.onDisconnect);
     try { this.port.disconnect(); } catch { /* Already closed. */ }
+  }
+
+  receive(frame) {
+    const pending = this.pending;
+    if (!pending) return this.close(new HostError("host_answer_unreadable"));
+    try {
+      if (frame?.version !== 2) throw new HostError("native_version_mismatch", null, "Reload the extension to use this browser host.");
+      if (frame.type === "part") {
+        const { parts } = pending;
+        if (frame.sequence !== parts.length || typeof frame.last !== "boolean") throw new HostError("host_answer_unreadable");
+        const bytes = decodePart(frame.data, CHUNK_BYTES);
+        if (!bytes) throw new HostError("host_answer_unreadable");
+        pending.decoder ??= new TextDecoder("utf-8", { fatal: true });
+        parts.push(pending.decoder.decode(bytes, { stream: !frame.last }));
+        if (!frame.last) return;
+        frame = JSON.parse(parts.join(""));
+        if (frame?.version !== 2 || frame.type !== "answer") throw new HostError("host_answer_unreadable");
+      } else if (pending.parts.length) throw new HostError("host_answer_unreadable");
+      this.pending = null;
+      pending.resolve(frame);
+    } catch (error) {
+      this.close(error instanceof HostError ? error : new HostError("host_answer_unreadable"));
+    }
   }
 
   async send(message, expectedOffset = null) {
     if (this.closed) throw this.closed;
     if (this.pending) throw new HostError("unexpected_file_offset");
-    let sequence = 0;
-    let decoder;
-    const parts = [];
-    const onMessage = (frame) => {
-      try {
-        if (frame?.version !== 2) throw new HostError("native_version_mismatch", null, "Reload the extension to use this browser host.");
-        if (frame.type === "part") {
-          if (frame.sequence !== sequence || typeof frame.last !== "boolean") throw new HostError("host_answer_unreadable");
-          const bytes = decodePart(frame.data, CHUNK_BYTES);
-          if (!bytes) throw new HostError("host_answer_unreadable");
-          sequence++;
-          decoder ??= new TextDecoder("utf-8", { fatal: true });
-          parts.push(decoder.decode(bytes, { stream: !frame.last }));
-          if (!frame.last) return;
-          frame = JSON.parse(parts.join(""));
-        } else if (sequence) throw new HostError("host_answer_unreadable");
-        this.pending.resolve(frame);
-      } catch (error) {
-        this.pending.reject(error instanceof HostError ? error : new HostError("host_answer_unreadable"));
-      }
-    };
-    this.port.onMessage.addListener(onMessage);
-    try {
-      const frame = await new Promise((resolve, reject) => {
-        this.pending = { resolve, reject };
-        post(this.port, message);
-      });
-      if (frame?.version !== 2) throw new HostError("host_answer_unreadable");
-      if (frame.type === "ready" && expectedOffset !== null) {
-        if (frame.offset !== expectedOffset) throw new HostError("unexpected_file_offset");
-        return;
-      }
-      const answer = frame.answer;
-      if (frame.type !== "answer" || !answer) throw new HostError("host_answer_unreadable");
-      if (answer.outcome === "error") throw failure(answer.error);
-      if (expectedOffset !== null || !["ok", "empty", "degraded"].includes(answer.outcome) || !("value" in answer)
-          || (message.type === "finish" && answer.outcome !== "ok")) throw new HostError("host_answer_unreadable");
-      return answer.value;
-    } finally {
-      this.port.onMessage.removeListener(onMessage);
-      this.pending = null;
+    const frame = await new Promise((resolve, reject) => {
+      this.pending = { resolve, reject, parts: [] };
+      post(this.port, message);
+    });
+    if (frame.type === "ready" && expectedOffset !== null) {
+      if (frame.offset !== expectedOffset) throw new HostError("unexpected_file_offset");
+      return;
     }
+    const answer = frame.answer;
+    if (frame.type !== "answer" || !answer) throw new HostError("host_answer_unreadable");
+    if (answer.outcome === "error") throw failure(answer.error);
+    if (expectedOffset !== null || !["ok", "empty", "degraded"].includes(answer.outcome) || !("value" in answer)
+        || (message.type === "finish" && answer.outcome !== "ok")) throw new HostError("host_answer_unreadable");
+    return answer.value;
   }
 }
 

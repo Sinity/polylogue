@@ -519,7 +519,7 @@ fn a_import_job_runs_through_the_daemon_and_survives_an_extension_restart() {
         FailureKind::Conflict
     );
     let before = call(&host, "rows", json!({"selection":"import_jobs"})).unwrap();
-    check("ext-1", first);
+    check("ext-1", first).unwrap();
     assert_eq!(
         call(&host, "rows", json!({"selection":"import_jobs"})).unwrap()["reply"]["rows"],
         before["reply"]["rows"]
