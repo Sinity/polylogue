@@ -331,3 +331,98 @@ fn outlier_inputs_follow_directory_evidence_pending_rows_and_publication() {
     f.writer.summarize().unwrap();
     assert_eq!(winners(), ["test:later"]);
 }
+
+#[test]
+fn triage_during_an_unrelated_rule_replay_reads_unchanged_facts() {
+    let mut f = WriterArchive::new();
+    let id = "claude-code:busy";
+    let mut session = session_of(id);
+    session.offer_cwd(&checkout_of("r"));
+    let mut messages = vec![priced(id, "claude-code:priced", DAY, DOLLAR)];
+    for n in 0..128 {
+        messages.extend(run(id, n, DAY + i64::from(n) + 1, "cargo test", n != 127));
+    }
+    f.write_session(session, messages);
+    let mut opts = all_columns_options();
+    opts.fields = vec!["id".into()];
+    let program = crate::query::compile(
+        "sessions where triage_score > 0 | sort by triage_score desc",
+        &opts,
+    )
+    .unwrap();
+    let read = |pool: &crate::ReadPool| {
+        let reader = pool.reader().unwrap();
+        let (rows, steps) = crate::fixture::steps(reader.conn().unwrap(), |_| {
+            reader.query_rows(&program).unwrap()
+        });
+        (
+            rows.into_iter()
+                .map(|r| r["id"].clone())
+                .collect::<Vec<_>>(),
+            steps,
+        )
+    };
+    let (before, settled) = read(&f.reads().unwrap());
+    assert_eq!(before, [json!(id)]);
+    let mut conn = crate::archive::open_write(&f.archive.index_db(), 64).unwrap();
+    conn.execute_batch(
+        "UPDATE summary_state SET version='old' WHERE name='session';
+         UPDATE meta SET value=json_set(value,'$.session','old') WHERE key='summary_versions';",
+    )
+    .unwrap();
+    crate::summary::mark_moved_versions(&mut conn, &crate::summary::VERSIONS).unwrap();
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM summary_pending", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    let pool = f.reads().unwrap();
+    let (during, initial) = read(&pool);
+    let (again, repeated) = read(&pool);
+    assert_eq!(before, during);
+    assert_eq!(during, again);
+    println!("triage steps: settled {settled}, replay {initial}, repeated {repeated}");
+    assert!(initial < 2 * settled, "{initial} vs {settled}");
+    assert!(repeated < initial, "{repeated} vs {initial}");
+
+    // A real write during replay recovers the failed command immediately,
+    // before the writer publishes the next summary.
+    let pause = f.writer.sender().pause_summary_for_test();
+    f.write_underived("busy", run(id, 128, DAY + 129, "cargo test", true));
+    pause.wait().unwrap();
+    assert!(read(&pool).0.is_empty());
+    pause.release();
+    f.writer.summarize().unwrap();
+    assert!(read(&pool).0.is_empty());
+}
+
+#[test]
+fn triage_rejects_an_old_rule_and_a_row_mark_past_the_last_message() {
+    for old_rule in [true, false] {
+        let mut f = WriterArchive::new();
+        let id = "test:failed";
+        f.write_session(session_of(id), run(id, 1, DAY, "cargo test", false));
+        let mut conn = crate::archive::open_write(&f.archive.index_db(), 64).unwrap();
+        // An earlier published value missed the failure. Neither a stale
+        // rule nor a row change outside the ordered fold permits reuse.
+        conn.execute("UPDATE session_triage SET unrecovered_failures=0", [])
+            .unwrap();
+        if old_rule {
+            conn.execute_batch(
+                "UPDATE summary_state SET version='old' WHERE name='triage';
+                 UPDATE meta SET value=json_set(value,'$.triage','old') WHERE key='summary_versions';",
+            ).unwrap();
+            crate::summary::mark_moved_versions(&mut conn, &crate::summary::VERSIONS).unwrap();
+        } else {
+            let pk = conn
+                .query_row("SELECT pk FROM session", [], |r| r.get(0))
+                .unwrap();
+            crate::summary::mark(&conn, pk, &crate::summary::Key::past_every_row(), None).unwrap();
+        }
+        let found = rows(&f, "sessions where triage_score > 0", &["id"]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0]["id"], id);
+        f.writer.summarize().unwrap();
+    }
+}
