@@ -29,9 +29,9 @@ struct Hit {
 /// words or more, the messages holding all but one of them in prose are
 /// further lists, one per word left out: a message holding more of the
 /// words is in more lists and fuses higher, and a message that misses one
-/// word of the question is still found. With three words or more the
+/// word of the question is still found. With three or four words the
 /// messages a person submitted that hold every word are a list of their
-/// own, and with four or more so are those holding all but one. With
+/// own, and with four so are those holding all but one. With
 /// `directory`, the word hits in
 /// sessions there rank once more, each word list in a list of its own. A
 /// directory list holds hits only: ranking every message of the directory
@@ -82,13 +82,15 @@ fn search_query(
         // restating a person outranks the person's own, shorter message.
         // A conjunction of two common words filtered by writer reads every
         // message that holds both, so these lists keep three words or more.
-        lists.push((
-            PEOPLE,
-            format!(
-                "messages where {excluded} written_by:human {}",
-                quoted("", &mut words.iter())
-            ),
-        ));
+        if words.len() <= 4 {
+            lists.push((
+                PEOPLE,
+                format!(
+                    "messages where {excluded} written_by:human {}",
+                    quoted("", &mut words.iter())
+                ),
+            ));
+        }
         for left_out in 0..words.len() {
             let rest = || {
                 words
@@ -101,7 +103,7 @@ fn search_query(
                 ONE_WORD_SHORT,
                 format!("messages where {excluded} {}", quoted("", &mut rest())),
             ));
-            if words.len() >= 4 {
+            if words.len() == 4 {
                 lists.push((
                     PEOPLE_ONE_WORD_SHORT,
                     format!(
@@ -176,6 +178,15 @@ pub(super) fn recall_brief(
     let can_rank = near.is_some() && !text.is_empty();
     let mut similarity = semantic_cursor.is_some() || (words.is_empty() && can_rank);
     let cursor = semantic_cursor.or(cursor);
+    // Longer questions often have two words supplied by the asker
+    // rather than the source. Rank submissions separately, reading each
+    // posting list once instead of fusing every pair of omissions.
+    let wider = cursor.is_none() && words.len() >= 5;
+    let submissions = if wider {
+        reader.matching_prompts(&words, words.len() - 2, &excluded_sessions, 8)?
+    } else {
+        Vec::new()
+    };
     let mut lexical = None;
     let mut similarity_failed = None;
     let found = loop {
@@ -207,7 +218,12 @@ pub(super) fn recall_brief(
                     .value
                     .into_rows()
                     .map_err(|f| search_failure(&query, &f))?;
-                if !similarity && cursor.is_none() && rows.rows.is_empty() && can_rank {
+                if !similarity
+                    && cursor.is_none()
+                    && rows.rows.is_empty()
+                    && submissions.is_empty()
+                    && can_rank
+                {
                     lexical = Some((rows, indexes));
                     similarity = true;
                     continue;
@@ -281,6 +297,16 @@ pub(super) fn recall_brief(
             }
         }
     }
+    for (session, message) in submissions {
+        if !page.iter().any(|h| h.message == message) {
+            page.push(Hit {
+                session,
+                message,
+                found_in: vec!["submission missing at most two words"],
+                snippet: None,
+            });
+        }
+    }
     let mut sessions: Vec<String> = Vec::new();
     for h in &page {
         if !sessions.contains(&h.session) {
@@ -309,6 +335,13 @@ pub(super) fn recall_brief(
         writeln!(
             out,
             "Word hits only. Use similar: to search for related wording."
+        )
+        .expect("writing to a String");
+    }
+    if wider {
+        writeln!(
+            out,
+            "First page includes up to eight separately ranked submissions missing at most two words."
         )
         .expect("writing to a String");
     }

@@ -153,7 +153,7 @@ fn recall_leaves_out_the_callers_resumed_work_and_injected_context() {
             "test:own",
             Role::User,
             None,
-            vec![text("quokka")],
+            vec![text("quokka woodland trail")],
         )],
     );
     archive.links = vec![link(LinkKind::Resume, "test:original", "test:recipient")];
@@ -164,7 +164,7 @@ fn recall_leaves_out_the_callers_resumed_work_and_injected_context() {
             "test:resumed",
             Role::Assistant,
             None,
-            vec![text("quokka")],
+            vec![text("quokka woodland trail")],
         )],
     );
     let mut injected = said(
@@ -172,7 +172,7 @@ fn recall_leaves_out_the_callers_resumed_work_and_injected_context() {
         "test:injected",
         Role::User,
         None,
-        vec![text("quokka")],
+        vec![text("quokka woodland trail")],
     );
     injected.prompt_kind = Some(PromptKind::InjectedContext);
     archive.write_session(
@@ -184,33 +184,35 @@ fn recall_leaves_out_the_callers_resumed_work_and_injected_context() {
                 "test:independent",
                 Role::User,
                 None,
-                vec![text("quokka observation")],
+                vec![text("quokka woodland trail observation")],
             ),
         ],
     );
     let pool = archive.reads().unwrap();
     let reader = pool.reader().unwrap();
-    let ask = BriefRequest::Words {
-        text: "quokka".into(),
-        cwd: None,
-        for_session: Some(SessionId::parse("test:recipient").unwrap()),
-        cursor: None,
-    };
-    let brief = brief_of(
-        &reader,
-        &ask,
-        "d1",
-        &fixture_context(Timestamp::from_unix_ms(0).unwrap()),
-        Default::default(),
-    )
-    .unwrap();
-    assert_eq!(
-        entries_of(&brief.text),
-        ["test:independent"],
-        "{}",
-        brief.text
-    );
-    assert!(!brief.refs.contains(&"message:test:injected".to_owned()));
+    for query in ["quokka", "quokka woodland trail shelter area"] {
+        let ask = BriefRequest::Words {
+            text: query.into(),
+            cwd: None,
+            for_session: Some(SessionId::parse("test:recipient").unwrap()),
+            cursor: None,
+        };
+        let brief = brief_of(
+            &reader,
+            &ask,
+            "d1",
+            &fixture_context(Timestamp::from_unix_ms(0).unwrap()),
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            entries_of(&brief.text),
+            ["test:independent"],
+            "{}",
+            brief.text
+        );
+        assert!(!brief.refs.contains(&"message:test:injected".to_owned()));
+    }
 }
 
 #[test]
@@ -2591,4 +2593,41 @@ fn a_method_transfers_only_to_a_directory_with_its_prerequisite() {
             expected
         );
     }
+}
+
+#[test]
+fn recall_finds_a_submission_two_words_short_of_a_long_question() {
+    let mut f = WriterArchive::new();
+    f.write_session(
+        session_of("test:s1", None, None, Some(T0)),
+        vec![
+            said(
+                "test:s1",
+                "test:source",
+                Role::User,
+                Some(T0),
+                vec![text("Keep nightly volume snapshots.")],
+            ),
+            said(
+                "test:s1",
+                "test:fewer",
+                Role::User,
+                Some(T0 + 1000),
+                vec![text("nightly nightly volume")],
+            ),
+            said(
+                "test:s1",
+                "test:response",
+                Role::Assistant,
+                Some(T0 + 2000),
+                vec![text("nightly volume snapshots")],
+            ),
+        ],
+    );
+    let p = recall_of(
+        &f,
+        "nightly volume snapshots backup retention",
+        Default::default(),
+    );
+    assert_eq!(entries_of(&p.text), ["test:source"], "{}", p.text);
 }
