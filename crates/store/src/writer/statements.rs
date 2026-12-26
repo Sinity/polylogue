@@ -4,7 +4,7 @@
 //! Every table that holds rows of a chain is declared here once
 //! ([`TABLES`]): what its rows are, which columns name the input, the
 //! chain and the sessions a row is about, and whether a replaced parse's
-//! rows are removed. A [`ReplacedChain`] keeps the previous message and
+//! rows are removed. A [`ReplacedChain`] keeps the previous message, alias and
 //! event keys for withdrawal. The writer handles changes to these rows
 //! as they arrive, just as for an append. Old keys and changes of ownership
 //! feed the same affected names as new statements.
@@ -189,7 +189,7 @@ pub(crate) const TABLES: &[ChainTable] = &[
         ReadAsStated,
         &[],
         None,
-        true,
+        false,
     ),
     statements(
         "complete_export",
@@ -345,6 +345,7 @@ pub(in crate::writer) fn statement_session<'a>(id: &str, session: &'a str) -> &'
 #[derive(Debug)]
 pub(crate) struct ReplacedChain {
     pub(super) rows: Restated,
+    pub(super) missing_aliases: BTreeSet<String>,
     owners: Owners,
 }
 
@@ -371,9 +372,20 @@ impl ReplacedChain {
         };
         Scope::ReplacedChain(input_pk, chain).affect(tx, changes, touched)?;
         let owners = Owners::read(tx, input_pk, chain)?;
-        touched
-            .replaced
-            .insert((input_pk, chain), Self { rows, owners });
+        // Keep only the old names. Each part upserts the last value it
+        // states, so repeated names need no special treatment.
+        let missing_aliases = tx
+            .prepare_cached("SELECT name FROM message_alias WHERE input_pk=?1 AND chain=?2")?
+            .query_map(params![input_pk, chain], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        touched.replaced.insert(
+            (input_pk, chain),
+            Self {
+                rows,
+                missing_aliases,
+                owners,
+            },
+        );
         Ok(())
     }
 
@@ -384,6 +396,12 @@ impl ReplacedChain {
         chain: i64,
         touched: &mut ChangedNames,
     ) -> Result<()> {
+        for name in self.missing_aliases {
+            tx.prepare_cached(
+                "DELETE FROM message_alias WHERE input_pk=?1 AND chain=?2 AND name=?3",
+            )?
+            .execute(params![input_pk, chain, name])?;
+        }
         let mut before = self.owners;
         let after = Owners::read(tx, input_pk, chain)?;
         // Compare the completed parse, never the transient headers between parts.
