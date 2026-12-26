@@ -137,3 +137,55 @@ fn an_end_stopped_at_any_step_goes_on_from_there() {
     // Names, at least two ranges of messages and one of events, and the rest.
     assert!(stopped >= 6, "{stopped} steps");
 }
+
+/// A later range may contain both old statements and new messages.
+/// Tied and decreasing times must still inherit the prefix maximum.
+#[test]
+fn repeated_sources_in_a_fill_share_their_rows_and_keep_their_order() {
+    use crate::fixture::writer::sid;
+    use polylogue_model::{Session, SessionKind};
+    let write = |archive: &mut WriterArchive| {
+        for source in ["first", "second", "third"] {
+            let session = Session::new(sid("s"), SessionKind::Main);
+            let mut rows = vec![
+                said("s", "a", 100),
+                said("s", "b", 90),
+                said("s", "c", 100),
+                said("s", "d", 105),
+            ];
+            rows.push(said("s", source, 80));
+            archive.write_from_underived(source, session, rows);
+        }
+        archive.writer.flush().unwrap();
+    };
+    let mut filled = WriterArchive::preparing();
+    write(&mut filled);
+    filled.writer.index_filled();
+    filled.writer.summarize().unwrap();
+    assert_eq!(count(&filled, "SELECT count(*) FROM message"), 7);
+    assert_eq!(
+        count(
+            &filled,
+            "SELECT count(*) FROM message_parse WHERE order_time=100"
+        ),
+        9
+    );
+    assert_eq!(
+        count(
+            &filled,
+            "SELECT count(*) FROM message_parse WHERE order_time=105"
+        ),
+        6
+    );
+    let mut served = WriterArchive::new();
+    write(&mut served);
+    served.writer.summarize().unwrap();
+    let compared =
+        crate::index_rows::compare(&served.archive.index_db(), &filled.archive.index_db(), 5)
+            .unwrap();
+    assert!(
+        compared.differences.is_empty(),
+        "{:?}",
+        compared.differences
+    );
+}
