@@ -68,7 +68,7 @@ def existing_state_is_read(status):
     assert sources["drive_revisions"] == {"state": "observed", "undownloadable": 1}, sources
     notes = status["notes"]
     assert not any("not authorized" in note for note in notes), notes
-    assert "Drive declined to serve 1 AI Studio prompt revision" in notes, notes
+    assert "Drive declined to serve 1 historical AI Studio prompt revision" in notes, notes
 
 
 main = service_status("polylogue", expected_pid, expected["archive"], wait=True)

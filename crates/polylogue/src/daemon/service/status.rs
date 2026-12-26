@@ -831,19 +831,12 @@ fn finish(
     } else {
         command_surface::Answer::degraded(status, problems)
     };
-    if let Some(sources) = answer.value().and_then(|status| status.sources.as_ref())
-        && let crate::protocol::status::DriveRevisions::Observed { undownloadable } =
-            sources.drive_revisions
-        && undownloadable > 0
+    if let Some(note) = answer
+        .value()
+        .and_then(|status| status.sources.as_ref())
+        .and_then(|sources| sources.drive_revisions.note())
     {
-        let revisions = if undownloadable == 1 {
-            "revision"
-        } else {
-            "revisions"
-        };
-        answer.envelope.notes.push(format!(
-            "Drive declined to serve {undownloadable} AI Studio prompt {revisions}"
-        ));
+        answer.envelope.notes.push(note);
     }
     answer
 }

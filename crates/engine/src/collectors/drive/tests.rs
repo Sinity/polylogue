@@ -880,3 +880,48 @@ fn a_denied_revision_is_saved_before_a_later_pending_revision_can_be_acknowledge
 }
 
 mod killed_handoff;
+
+#[test]
+fn two_historical_drive_gaps_remain_distinct_after_restart_and_later_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = drive(&[
+        ("a", "2026-05-17T12:01:00Z"),
+        ("b", "2026-05-17T12:02:00Z"),
+        ("head", "2026-05-17T12:03:00Z"),
+    ]);
+    for id in ["a", "b"] {
+        provider.answer_status_when(
+            move |path| path.starts_with(&format!("/drive/files/1AbC/revisions/{id}?")),
+            "403 Forbidden",
+            REVISION_DENIED,
+        );
+    }
+    let stop = AtomicBool::new(false);
+    let mut c = collector(&provider, dir.path());
+    c.spool = dir.path().join("drive/ai-studio");
+    c.sync(&stop).unwrap();
+    assert_eq!(published(&c, "1AbC"), "head");
+    c.advance(&|_, _, _| Ok(true)).unwrap();
+    assert_eq!(revision_coverage(dir.path()).unwrap(), Some(2));
+    let restarted = Drive {
+        spool: c.spool,
+        ..collector(&provider, dir.path())
+    };
+    provider.save("1AbC", "next", "2026-05-17T12:04:00Z", &body("next"));
+    restarted.sync(&stop).unwrap();
+    assert_eq!(published(&restarted, "1AbC"), "next");
+    restarted.advance(&|_, _, _| Ok(true)).unwrap();
+    let state = restarted.load_state().unwrap();
+    assert_eq!(state.revision("1AbC"), Some("next"));
+    for (id, time) in [("a", "2026-05-17T12:01:00Z"), ("b", "2026-05-17T12:02:00Z")] {
+        assert_eq!(state.undownloadable_revisions["1AbC"][id], time);
+        assert_eq!(
+            provider
+                .seen()
+                .iter()
+                .filter(|path| path.starts_with(&format!("/drive/files/1AbC/revisions/{id}?")))
+                .count(),
+            1
+        );
+    }
+}

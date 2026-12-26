@@ -1179,7 +1179,7 @@ fn revisions_drive_declined_are_a_note_and_a_lost_authorization_is_a_problem() {
             .iter()
             .map(|note| note.as_str())
             .collect::<Vec<_>>(),
-        ["Drive declined to serve 2 AI Studio prompt revisions"]
+        ["Drive declined to serve 2 historical AI Studio prompt revisions"]
     );
     let (value, problems) = crate::test_answers::degraded(reply);
     assert_eq!(value["caught_up"], true, "{value}");
