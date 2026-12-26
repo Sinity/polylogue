@@ -237,13 +237,21 @@ impl<'t> TypingAt<'t> {
         self.typing.query(&self.base)
     }
 
-    pub(crate) fn subtree_prefix(&self, op: Op, left: &NodePath) -> bool {
-        // A literal left side names no operand and is never a subtree.
-        op == Op::Prefix
-            && matches!(
-                self.typing.operand(&self.at(left).base),
-                Ok(Some(operand)) if operand.result.field.natural_match() == NaturalMatch::Subtree
-            )
+    pub(crate) fn subtree_prefix(&self, left: &Expression) -> Result<bool, QueryError> {
+        // Literals have no operand address. A missing address for a written
+        // field or function, however, must not change path matching to text.
+        if matches!(left, Expression::Value { .. }) {
+            return Ok(false);
+        }
+        let path = self.base.field("kind").field("left");
+        let operand = self
+            .typing
+            .operand(&path)
+            .map_err(|error| QueryError::Unavailable {
+                reason: error.to_string(),
+            })?;
+        Ok(operand
+            .is_some_and(|operand| operand.result.field.natural_match() == NaturalMatch::Subtree))
     }
 }
 
@@ -317,7 +325,7 @@ impl QueryBinding {
                 NodePath::default().field("source").field("condition"),
                 condition.exposed_order(),
                 binder,
-            )),
+            )?),
             _ => None,
         };
         let mut patterns: Vec<&Condition> = match &query.source {
@@ -346,7 +354,7 @@ impl QueryBinding {
                         transform_path(index).field("condition"),
                         condition.exposed_order(),
                         binder,
-                    )));
+                    )?));
                     patterns.extend(match_patterns(condition));
                     binding
                 }
@@ -407,16 +415,17 @@ impl QueryBinding {
                             .iter()
                             .enumerate()
                             .map(|(at, aggregate)| match &aggregate.function {
-                                AggregateFunction::Share(condition) => Some(relation_condition(
+                                AggregateFunction::Share(condition) => relation_condition(
                                     condition,
                                     &rows,
                                     share_path(transform_path(index), at),
                                     None,
                                     binder,
-                                )),
-                                _ => None,
+                                )
+                                .map(Some),
+                                _ => Ok(None),
                             })
-                            .collect(),
+                            .collect::<Result<_, QueryError>>()?,
                     )
                 }
                 _ => {
@@ -513,7 +522,7 @@ fn relation_condition(
     path: NodePath,
     exposed: Option<&Condition>,
     binder: &Binder<'_>,
-) -> RelationCondition {
+) -> Result<RelationCondition, QueryError> {
     query_language::depth::deeper(|| {
         let typing = scope.typing.map(|typing| typing.at(&path));
         let no_unit = || QueryError::NotBuilt {
@@ -542,7 +551,7 @@ fn relation_condition(
                         binder,
                     )
                 })
-                .collect::<Vec<_>>()
+                .collect::<Result<Vec<_>, _>>()
         };
         let kind = match &condition.kind {
             ConditionKind::Order {
@@ -568,8 +577,8 @@ fn relation_condition(
                     .map(Box::new),
                 exposed: exposed.is_some_and(|exposed| std::ptr::eq(exposed, condition)),
             },
-            ConditionKind::And { conditions } => RelationTest::All(parts(conditions)),
-            ConditionKind::Or { conditions } => RelationTest::Any(parts(conditions)),
+            ConditionKind::And { conditions } => RelationTest::All(parts(conditions)?),
+            ConditionKind::Or { conditions } => RelationTest::Any(parts(conditions)?),
             ConditionKind::Not { condition: inner } => {
                 RelationTest::Not(Box::new(relation_condition(
                     inner,
@@ -577,10 +586,10 @@ fn relation_condition(
                     path.field("kind").field("condition"),
                     exposed,
                     binder,
-                )))
+                )?))
             }
             ConditionKind::Compare { .. } | ConditionKind::Between { .. } => {
-                let predicate = ScalarPredicate::bind(&condition.kind, typing.as_ref())
+                let predicate = ScalarPredicate::bind(&condition.kind, typing.as_ref())?
                     .expect("a scalar comparison");
                 let unit = match scope
                     .unit
@@ -628,11 +637,11 @@ fn relation_condition(
             RelationTest::Not(inner) => inner.has_order,
             RelationTest::Leaf { .. } => false,
         };
-        RelationCondition {
+        Ok(RelationCondition {
             span: condition.span,
             has_order,
             kind,
-        }
+        })
     })
 }
 
