@@ -634,10 +634,12 @@ fn posting_owners_and_positions_survive_incremental_delivery_and_rebuild() {
         // every term still occurs once, in exactly one entry.
         let mut writer = Writer::new(files::prose(&conn).unwrap().unwrap()).unwrap();
         for (id, (prose, output)) in ["claude-code:a", "claude-code:b"].into_iter().zip(bodies) {
-            let (block, text): (i64,i64) = conn.query_row(
+            let (block, text): (i64, i64) = conn.query_row(
                 "SELECT p.pk,o.text_id FROM message m JOIN block p ON p.message_pk=m.pk AND p.kind='text'
-                 JOIN block o ON o.message_pk=m.pk AND o.role=2 WHERE m.id=?1", [id],
-                |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+                 JOIN block o ON o.message_pk=m.pk AND o.role=2 WHERE m.id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ).unwrap();
             let mut entry = queue::block(&conn, block).unwrap().unwrap();
             entry.folded = prose.into();
             writer.replace(Owner::Block(block), &[entry]).unwrap();
@@ -661,6 +663,11 @@ fn posting_owners_and_positions_survive_incremental_delivery_and_rebuild() {
         let changed = rows();
         detected.push([clean[0] != changed[0], clean[1] != changed[1]]);
     }
+    conn.execute(
+        "ATTACH ?1 AS authored",
+        [archive.paths.authored_db().to_str().unwrap()],
+    )
+    .unwrap();
     files::replace(&conn).unwrap();
     files::refill(&conn).unwrap();
     crate::text_rows::index_pending(&conn).unwrap();
