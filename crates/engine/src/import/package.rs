@@ -315,8 +315,7 @@ fn prepare_source(path: PathBuf, archive: &HomePaths) -> std::io::Result<Pending
     let format = Container::of(&path, &magic);
     if !matches!(format, Ok(None)) {
         source.rewind()?;
-        let mut hasher = blake3::Hasher::new();
-        let length = std::io::copy(&mut source, &mut hasher)?;
+        let (hash, length) = polylogue_model::BlobHash::of_reader(&mut source)?;
         unchanged(&source.0, before, length)?;
         return Ok(PendingMember {
             path,
@@ -324,10 +323,7 @@ fn prepare_source(path: PathBuf, archive: &HomePaths) -> std::io::Result<Pending
             in_container: None,
             refusal: None,
             format,
-            body: Received::File(
-                polylogue_model::BlobHash(*hasher.finalize().as_bytes()),
-                before,
-            ),
+            body: Received::File(hash, before),
         });
     }
     source.rewind()?;

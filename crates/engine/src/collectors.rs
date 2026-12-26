@@ -229,10 +229,10 @@ impl CollectorArchive {
                 )
                 .map_err(|e| keep(e.into()))?;
             drop(reader);
-            let mut bytes = chain.reader(Arc::clone(&self.blobs));
-            let mut actual = blake3::Hasher::new();
-            let read = std::io::copy(&mut bytes, &mut actual).map_err(|e| keep(e.into()))?;
-            Ok(read == length && polylogue_model::BlobHash(*actual.finalize().as_bytes()) == hash)
+            let bytes = chain.reader(Arc::clone(&self.blobs));
+            let identity =
+                polylogue_model::BlobHash::of_reader(bytes).map_err(|e| keep(e.into()))?;
+            Ok(identity == (hash, length))
         });
         match (advanced, failed.into_inner()) {
             (Ok(()), _) => Ok(()),

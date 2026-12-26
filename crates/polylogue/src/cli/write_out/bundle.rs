@@ -4,7 +4,7 @@ use polylogue_model::{BlobHash, SessionId, bundle::*, read::*};
 use polylogue_store::export_items::{ExportItems, Order};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
@@ -34,7 +34,6 @@ pub struct Bundle {
     /// and options, which the manifest records.
     header: ReadHeader,
     manifest: Manifest,
-    format: Format,
     items: ExportItems,
     received: Counts,
     failed: bool,
@@ -93,7 +92,6 @@ impl Bundle {
             staging,
             header,
             manifest,
-            format,
             items,
             received: Counts::default(),
             failed: false,
@@ -268,9 +266,7 @@ impl Bundle {
         let counts = self.write_blob_members(&mut inventory)?;
         self.manifest.counts = counts;
         self.manifest.coverage = footer.coverage.clone();
-        if self.format != Format::Jsonl {
-            self.write_grouped_members(&mut inventory, footer)?;
-        }
+        self.write_grouped_members(&mut inventory, footer)?;
         self.finish_members(&inventory)?;
         Ok(counts)
     }
@@ -280,7 +276,7 @@ impl Bundle {
     /// `records.jsonl` is written in the same pass.
     fn write_blob_members(&mut self, inventory: &mut File) -> Staged<Counts> {
         let mut counts = Counts::default();
-        let mut records = if matches!(self.format, Format::Markdown | Format::Html) {
+        let mut records = if matches!(self.manifest.flags.format, Format::Markdown | Format::Html) {
             Some(File::create(self.staging.join("records.jsonl"))?)
         } else {
             None
@@ -326,216 +322,177 @@ impl Bundle {
         }
         if let Some(records) = records {
             // Listed only once every blob is verified.
-            records.sync_all()?;
-            line(
+            self.finish_member(
                 inventory,
-                &InventoryRecord {
-                    kind: MemberKind::Records,
-                    reference: None,
-                    file: describe(&self.staging, "records.jsonl")?,
-                },
+                records,
+                "records.jsonl",
+                MemberKind::Records,
+                None,
             )?;
         }
         Ok(counts)
     }
 
-    /// One member per session or group: its records as JSON, or its page as
-    /// Markdown or HTML with an index page linking them.
+    /// One member per session or group. JSONL has only the primary member.
     fn write_grouped_members(&mut self, inventory: &mut File, footer: &ReadFooter) -> Staged<()> {
-        {
-            self.items.reset(Order::Grouped)?;
-            let mut pending = self.next()?;
-            let rendered = matches!(self.format, Format::Markdown | Format::Html);
-            let mut index = if rendered {
-                Some(File::create(self.staging.join(
-                    if self.format == Format::Html {
-                        "index.html"
-                    } else {
-                        "index.md"
-                    },
-                ))?)
-            } else {
-                None
-            };
-            if let Some(index) = &mut index {
-                index.write_all(if self.format == Format::Html {
-                    b"<!doctype html><meta charset=\"utf-8\"><ul>"
-                } else {
-                    b"# Sessions\n\n"
-                })?;
+        let format = self.manifest.flags.format;
+        let (extension, opening): (_, Option<&[u8]>) = match format {
+            Format::Jsonl => return Ok(()),
+            Format::Json => ("json", None),
+            Format::Markdown => ("md", Some(b"# Sessions\n\n")),
+            Format::Html => ("html", Some(b"<!doctype html><meta charset=\"utf-8\"><ul>")),
+        };
+        self.items.reset(Order::Grouped)?;
+        let mut index = if let Some(opening) = opening {
+            let path = format!("index.{extension}");
+            let mut file = File::create(self.staging.join(&path))?;
+            file.write_all(opening)?;
+            Some((path, file))
+        } else {
+            None
+        };
+        let mut pending = self.next()?;
+        while let Some(first) = pending {
+            if format == Format::Json && first.record().is_none() {
+                pending = self.next()?;
+                continue;
             }
-            while let Some(first) = pending.take() {
-                if self.format == Format::Json && first.record().is_none() {
-                    pending = self.next()?;
-                    continue;
-                }
-                let name = group(&first);
-                let records_path = format!("{name}.json");
-                let absolute = self.staging.join(&records_path);
-                fs::create_dir_all(absolute.parent().expect("member parent"))?;
-                let mut file = if rendered {
-                    None
-                } else {
-                    Some(File::create(absolute)?)
-                };
-                if let Some(file) = &mut file {
-                    file.write_all(b"[")?;
-                }
-                let mut rendered_file = if rendered {
-                    Some(File::create(self.staging.join(format!(
-                        "{name}.{}",
-                        if self.format == Format::Html {
-                            "html"
-                        } else {
-                            "md"
+            let name = group(&first);
+            let path = format!("{name}.{extension}");
+            let absolute = self.staging.join(&path);
+            fs::create_dir_all(absolute.parent().expect("member parent"))?;
+            let mut file = File::create(absolute)?;
+            let (kind, reference) = if let Some((_, index)) = &mut index {
+                let header = self.group_header(&first)?;
+                let html = format == Format::Html;
+                let mut encoder = polylogue_render::Encoder::new(
+                    &header,
+                    if html {
+                        polylogue_render::Format::Html
+                    } else {
+                        polylogue_render::Format::Markdown
+                    },
+                    polylogue_render::EncodeOptions {
+                        commands: Some(crate::commands::declarations()),
+                        standalone_html: true,
+                        ..Default::default()
+                    },
+                    &mut file,
+                )?;
+                pending = self.write_group(&name, first, |item| {
+                    for part in item.parts() {
+                        if let ReadPart::Item(item) = part {
+                            encoder.push(item)?;
                         }
-                    )))?)
-                } else {
-                    None
-                };
-                // JSON groups have no encoder, so they need no header.
-                let mut target = None;
-                let mut encoder = match rendered_file.as_mut() {
-                    None => None,
-                    Some(file) => {
-                        let mut header = first
-                            .parts()
-                            .iter()
-                            .find_map(|part| {
-                                if let ReadPart::Header(header) = part {
-                                    Some(header.clone())
-                                } else {
-                                    None
-                                }
-                            })
-                            .unwrap_or_else(|| self.header.clone());
-                        header.target = reference(&first).to_owned();
-                        let session_record = if let Some(id) = first.record().and_then(session_id) {
-                            self.items
-                                .source_item(&format!("session:{id}"))?
-                                .map(|item| serde_json::from_reader::<_, ReadRecord>(item.reader))
-                                .transpose()?
-                        } else {
-                            None
-                        };
-                        if let Some(Record::Session(s)) =
-                            session_record.as_ref().and_then(ReadRecord::record)
-                        {
-                            header.kind = HeaderKind::Session {
-                                session: Box::new(s.session.clone()),
-                            };
-                            header.target = s.reference.clone();
-                            header.title = s
-                                .session
-                                .title
-                                .as_ref()
-                                .map(|t| ValueState::known(t.text.clone()))
-                                .unwrap_or_default();
-                        }
-                        target = Some(header.target.clone());
-                        Some(polylogue_render::Encoder::new(
-                            &header,
-                            if self.format == Format::Html {
-                                polylogue_render::Format::Html
-                            } else {
-                                polylogue_render::Format::Markdown
-                            },
-                            polylogue_render::EncodeOptions {
-                                commands: Some(crate::commands::declarations()),
-                                standalone_html: true,
-                                ..Default::default()
-                            },
-                            file,
-                        )?)
                     }
-                };
-                let mut current = Some(first);
+                    Ok(())
+                })?;
+                encoder.finish(&ReadFooter {
+                    counts: Default::default(),
+                    ..footer.clone()
+                })?;
+                if html {
+                    writeln!(index, "<li><a href=\"{path}\">{path}</a></li>")?;
+                } else {
+                    writeln!(index, "- [{path}]({path})")?;
+                }
+                (MemberKind::Rendered, Some(header.target))
+            } else {
+                file.write_all(b"[")?;
                 let mut separator = false;
-                while let Some(item) = current.take() {
-                    if let (Some(file), Some(record)) = (&mut file, item.record()) {
+                pending = self.write_group(&name, first, |item| {
+                    if let Some(record) = item.record() {
                         if separator {
                             file.write_all(b",")?;
                         }
-                        serde_json::to_writer(file, record)?;
+                        serde_json::to_writer(&mut file, record)?;
+                        separator = true;
                     }
-                    separator |= item.record().is_some();
-                    if let Some(encoder) = &mut encoder {
-                        for part in item.parts() {
-                            if let ReadPart::Item(item) = part {
-                                encoder.push(item)?;
-                            }
-                        }
-                    }
-                    let next = self.next()?;
-                    match next {
-                        Some(next) if group(&next) == name => current = Some(next),
-                        other => pending = other,
-                    }
-                }
-                if let Some(encoder) = encoder {
-                    encoder.finish(&ReadFooter {
-                        counts: Default::default(),
-                        ..footer.clone()
-                    })?;
-                }
-                if let Some(mut file) = file {
-                    file.write_all(b"]\n")?;
-                    file.sync_all()?;
-                    line(
-                        inventory,
-                        &InventoryRecord {
-                            kind: MemberKind::Records,
-                            reference: None,
-                            file: describe(&self.staging, &records_path)?,
-                        },
-                    )?;
-                }
-                if let Some(file) = rendered_file {
-                    file.sync_all()?;
-                    let path = format!(
-                        "{name}.{}",
-                        if self.format == Format::Html {
-                            "html"
-                        } else {
-                            "md"
-                        }
-                    );
-                    line(
-                        inventory,
-                        &InventoryRecord {
-                            kind: MemberKind::Rendered,
-                            reference: target.take(),
-                            file: describe(&self.staging, &path)?,
-                        },
-                    )?;
-                    if let Some(index) = &mut index {
-                        if self.format == Format::Html {
-                            writeln!(index, "<li><a href=\"{path}\">{path}</a></li>")?;
-                        } else {
-                            writeln!(index, "- [{path}]({path})")?;
-                        }
-                    }
-                }
+                    Ok(())
+                })?;
+                file.write_all(b"]\n")?;
+                (MemberKind::Records, None)
+            };
+            self.finish_member(inventory, file, &path, kind, reference)?;
+        }
+        if let Some((path, mut index)) = index {
+            if format == Format::Html {
+                index.write_all(b"</ul>\n")?;
             }
-            if let Some(mut index) = index {
-                let path = if self.format == Format::Html {
-                    index.write_all(b"</ul>\n")?;
-                    "index.html"
-                } else {
-                    "index.md"
-                };
-                index.sync_all()?;
-                line(
-                    inventory,
-                    &InventoryRecord {
-                        kind: MemberKind::Rendered,
-                        reference: None,
-                        file: describe(&self.staging, path)?,
-                    },
-                )?;
-            }
+            self.finish_member(inventory, index, &path, MemberKind::Rendered, None)?;
         }
         Ok(())
+    }
+
+    fn finish_member(
+        &self,
+        inventory: &mut File,
+        file: File,
+        path: &str,
+        kind: MemberKind,
+        reference: Option<String>,
+    ) -> Staged<()> {
+        file.sync_all()?;
+        line(
+            inventory,
+            &InventoryRecord {
+                kind,
+                reference,
+                file: describe(&self.staging, path)?,
+            },
+        )
+    }
+
+    /// Return the first item of the next group without collecting either group.
+    fn write_group(
+        &mut self,
+        name: &str,
+        mut item: ReadRecord,
+        mut write: impl FnMut(&ReadRecord) -> Staged<()>,
+    ) -> Staged<Option<ReadRecord>> {
+        loop {
+            write(&item)?;
+            match self.next()? {
+                Some(next) if group(&next) == name => item = next,
+                other => return Ok(other),
+            }
+        }
+    }
+
+    fn group_header(&mut self, first: &ReadRecord) -> Staged<ReadHeader> {
+        let mut header = first
+            .parts()
+            .iter()
+            .find_map(|part| {
+                if let ReadPart::Header(header) = part {
+                    Some(header.clone())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| self.header.clone());
+        header.target = reference(first).to_owned();
+        let session_record = if let Some(id) = first.record().and_then(session_id) {
+            self.items
+                .source_item(&format!("session:{id}"))?
+                .map(|item| serde_json::from_reader::<_, ReadRecord>(item.reader))
+                .transpose()?
+        } else {
+            None
+        };
+        if let Some(Record::Session(s)) = session_record.as_ref().and_then(ReadRecord::record) {
+            header.kind = HeaderKind::Session {
+                session: Box::new(s.session.clone()),
+            };
+            header.target = s.reference.clone();
+            header.title = s
+                .session
+                .title
+                .as_ref()
+                .map(|t| ValueState::known(t.text.clone()))
+                .unwrap_or_default();
+        }
+        Ok(header)
     }
 
     /// The inventory and the primary member: `manifest.json`, or for JSON
@@ -544,7 +501,7 @@ impl Bundle {
         inventory.sync_all()?;
         self.manifest.inventory = Some(describe(&self.staging, "members.jsonl")?);
         self.manifest.validate()?;
-        let primary_path = if self.format == Format::Jsonl {
+        let primary_path = if self.manifest.flags.format == Format::Jsonl {
             "records.jsonl"
         } else {
             "manifest.json"
@@ -554,7 +511,7 @@ impl Bundle {
             &mut primary,
             &Record::Manifest(Box::new(self.manifest.clone())),
         )?;
-        if self.format == Format::Jsonl {
+        if self.manifest.flags.format == Format::Jsonl {
             self.items.reset(Order::Primary)?;
             while let Some(item) = self.next()? {
                 if let Some(record) = item.record() {
@@ -668,21 +625,10 @@ fn session_path(id: &SessionId) -> String {
     format!("{origin}/{name}")
 }
 fn describe(root: &Path, path: &str) -> Staged<FileDescriptor> {
-    let mut file = File::open(root.join(path))?;
-    let mut hash = blake3::Hasher::new();
-    let mut buffer = [0; 65536];
-    let mut size = 0;
-    loop {
-        let n = file.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        hash.update(&buffer[..n]);
-        size += n as u64;
-    }
+    let (hash, size) = BlobHash::of_reader(File::open(root.join(path))?)?;
     Ok(FileDescriptor {
         path: path.into(),
-        hash: BlobHash::parse(hash.finalize().to_hex().as_ref())?,
+        hash,
         size,
     })
 }
