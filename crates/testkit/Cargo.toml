@@ -12,7 +12,7 @@ publish.workspace = true
 default = ["archive"]
 archive = [
     "dep:blake3", "dep:clap", "dep:crossbeam-channel", "dep:polylogue-engine",
-    "polylogue-model/fixture", "dep:polylogue-store", "dep:rusqlite", "dep:zstd",
+    "dep:polylogue-store", "dep:rusqlite", "dep:zstd",
 ]
 
 [dependencies]
@@ -22,7 +22,9 @@ command-surface.workspace = true
 crossbeam-channel = { workspace = true, optional = true }
 libc.workspace = true
 polylogue-engine = { workspace = true, optional = true, features = ["faults", "fixture"] }
-polylogue-model.workspace = true
+# Keep xtask and workspace tests on one model and sources build, even
+# when the benchmark driver leaves out the archive and its writer.
+polylogue-model = { workspace = true, features = ["fixture"] }
 polylogue-sandbox.workspace = true
 polylogue-store = { workspace = true, optional = true, features = ["faults", "fixture"] }
 rusqlite = { workspace = true, optional = true }

@@ -10,6 +10,8 @@ Where the host runs a shared sccache server (it exports `SCCACHE_DIR` and `SCCAC
 
 The local merge check builds in a fresh target inside the job's scratch directory. The development shell disables incremental compilation for that target, as the full CI check does. Nothing can reuse its incremental files after the job. Cargo still reuses unchanged artifacts for retries in the same job, and the host compiler cache can serve eligible compilations across jobs. Focused jobs keep incremental compilation on their persistent targets.
 
+The benchmark driver in `xtask` uses testkit without its archive feature to keep the writer and engine out of the command build. Both forms of testkit enable the model fixtures so Cargo can reuse the same model and sources libraries when the command builds workspace tests. Tests use testkit’s default features even in a single-package run. Selecting only `archive` drops the `default` feature from Cargo’s fingerprint and forces a new test binary.
+
 ## While writing
 
 Type-check a package and its tests with `cargo xtask compile -p PACKAGE --tests` (`compile` on a job runner). Run the tests you write or change with `cargo xtask test -p PACKAGE --lib -E 'test(NAME)'` (`focused`). Use `focused -- --workspace` for the whole suite. Use `--test NAME` for an integration target or `-p polylogue --lib` for the application's unit tests. The default targets are those marked for testing, including opted-in examples. Each package declares the features its tests need in its dev dependencies. Declare shared dependency features in `[workspace.dependencies]` and run `cargo xtask gen` after changing dependencies or features.
