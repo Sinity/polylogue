@@ -256,3 +256,79 @@ fn footer_reproduces_view_in_cli_and_mcp() {
         );
     }
 }
+
+#[test]
+fn scope_filters_and_call_addresses_agree_across_transports() {
+    let morrow = polylogue_testkit::Morrow::build(polylogue_testkit::MorrowSet::Main);
+    let env = crate::Fixture::new(
+        &morrow.root,
+        &morrow.home,
+        &morrow.dir.path().join("config"),
+    );
+    let _daemon = start_daemon(&env);
+    let mut mcp = Mcp::start(&env);
+    for (name, selection) in [("repo", "repo:morrow"), ("cwd", "cwd:/home/op/morrow")] {
+        let explain = request(
+            &format!("explain-{name}"),
+            json!({"selection":selection,"explain":true}),
+        );
+        for (via, answer) in answers(&env, &mut mcp, &explain) {
+            let explained = value(answer).unwrap();
+            let reply = &explained["reply"];
+            assert_eq!(reply["form"], "query", "{via} {selection}");
+            let plan = &reply["plan"]["explanation"];
+            assert_eq!(plan["program"]["unit"], "sessions", "{via} {selection}");
+            assert!(
+                plan["parsed"]["source"]["condition"]
+                    .to_string()
+                    .contains(name),
+                "{via} {plan}"
+            );
+        }
+        let list = request(name, json!({"selection":selection,"fields":["id"]}));
+        for (via, answer) in answers(&env, &mut mcp, &list) {
+            let rows = listing(value(answer).unwrap());
+            assert_eq!(rows["unit"], "sessions", "{via} {selection}");
+            assert!(
+                rows["references"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r == SESSION),
+                "{via} {rows}"
+            );
+        }
+    }
+
+    let tool = "tool:claude-code:7f3a2c10-0001-4000-8000-000000000001#toolu_0101";
+    let read = request("call", json!({"selection":tool,"steps":[{"verb":"read"}]}));
+    for (via, answer) in answers(&env, &mut mcp, &read) {
+        let page = read_page(value(answer).unwrap());
+        let call = page.document.items.iter().find(|item| matches!(&item.kind,
+            polylogue_model::read::ItemKind::Call { call } if call.call_id.as_deref() == Some("toolu_0101")
+        )).unwrap_or_else(|| panic!("{via} {:?}", page.document.items));
+        assert_eq!(call.source.block, Some(1), "{via}");
+    }
+    // A fixed population goes through the record reader, including repeats.
+    // Its continuation must name the same two concrete occurrences.
+    let fixed = request(
+        "calls",
+        json!({"references":[tool,tool],"steps":[{"verb":"read","view":"raw","budget":1}]}),
+    );
+    {
+        let answer = tool_answer(
+            &mut mcp,
+            "polylogue_read",
+            serde_json::to_value(fixed).unwrap(),
+        );
+        let first = read_page(value(answer).unwrap());
+        let next = first.document.footer.next.expect("tiny first page");
+        let again = tool_answer(
+            &mut mcp,
+            "polylogue_read",
+            serde_json::to_value(next.request).unwrap(),
+        );
+        let second = read_page(value(again).unwrap());
+        assert_eq!(first.snapshot.selection, second.snapshot.selection);
+    }
+}

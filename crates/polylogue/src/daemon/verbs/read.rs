@@ -144,9 +144,9 @@ pub(crate) fn target(selection: &Selection) -> Result<String, Failure> {
     // The fixed empty population supplies membership; its question still
     // supplies the reading's unit and recorded query identity.
     if selection.resolved.as_ref().is_some_and(Vec::is_empty)
-        && let Some(query) = &selection.query
+        && let Some(query) = selection.given.query()
     {
-        return Ok(query.clone());
+        return Ok(query.to_owned());
     }
     selection
         .query_text()
@@ -232,7 +232,7 @@ pub(crate) fn step_from(request: &ReadRequest, cursor: Option<String>) -> ReadSt
         format: Some(request.format.name().to_owned()),
         budget: request.budget,
         cursor,
-        fixed_run: request.fixed_run.as_ref().map(|run| run.id.clone()),
+        fixed_run: request.fixed_run.clone(),
         delivery: request.delivery,
         ..ReadStep::default()
     }
@@ -262,18 +262,9 @@ pub(crate) fn page(
             reader.fixed_read_population(&id, &invocation.machine, &invocation.authorship)?;
         request.target = format!("{} selected references", population.references.len());
         request.references = Some(population.references);
-        request.fixed_run = Some(polylogue_reading::FixedRun {
-            id,
-            identity: population.identity,
-        });
-    } else if history.is_some()
-        && let Some(references @ [_, _, ..]) = request.references.as_deref()
-    {
-        request.fixed_run = Some(polylogue_reading::FixedRun {
-            id: polylogue_reading::operation::new_run_id(),
-            identity: polylogue_model::query_objects::FixedReadPopulation::identity(references)
-                .map_err(Failure::internal)?,
-        });
+        request.fixed_run = Some(id);
+    } else if history.is_some() && matches!(request.references.as_deref(), Some([_, _, ..])) {
+        request.fixed_run = Some(polylogue_reading::operation::new_run_id());
     }
     polylogue_reading::resolve_start(&reader, &context, &mut request)
         .map_err(|error| failure(error, &request, context.invocation().accepted_request()))?;

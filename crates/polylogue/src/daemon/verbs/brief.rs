@@ -112,7 +112,7 @@ impl Verb for Brief {
                         mentioned_sessions(step.mentions, reader, context)?;
                     return named(sessions, unresolved, None);
                 }
-                let form = if selection.resolved.is_some() || selection.query.is_some() {
+                let form = if selection.resolved.is_some() || selection.retained.is_some() {
                     form(selection)
                 } else {
                     let (subject, rows) = line::brief_subject(&selection.given, reader)?;

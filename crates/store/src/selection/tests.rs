@@ -244,7 +244,7 @@ fn latest_respects_scope() {
     );
 }
 fn address<'a>(reader: &'a Reader<'_>, text: &str, options: &Options) -> FixedSelection<'a> {
-    let ReadInput::Address(address) = reader.prepare_read(text, options).unwrap() else {
+    let ReadInput::Address(address) = reader.prepare_read(text, None, options).unwrap() else {
         panic!("expected an exact address for {text}");
     };
     address
@@ -258,7 +258,8 @@ fn prepared_selection_keeps_block_reference() {
     let target = "block:test:one:m#0";
     let prepared = address(&reader, target, &options());
     let refs: Vec<_> = prepared
-        .references()
+        .population()
+        .references
         .iter()
         .map(ToString::to_string)
         .collect();
@@ -570,7 +571,7 @@ fn annotation_reference_keeps_its_family_and_revision() {
     assert_eq!(exact_values, vec![serde_json::json!({"value":"first"})]);
     assert_eq!(
         reader
-            .prepare_read(&format!("annotation:{first}"), &options)
+            .prepare_read(&format!("annotation:{first}"), None, &options)
             .err()
             .unwrap()
             .code(),
@@ -586,6 +587,7 @@ fn annotation_reference_keeps_its_family_and_revision() {
         reader
             .prepare_read(
                 &format!("annotations where annotation:{first} | sort by id"),
+                None,
                 &options
             )
             .unwrap(),
@@ -673,7 +675,11 @@ fn direct_reads_keep_opaque_ids_and_ranges_whole() {
         reference_atom(&ReadTarget::try_from(missing.clone()).unwrap()),
     ] {
         assert_eq!(
-            reader.prepare_read(&target, &options).err().unwrap().code(),
+            reader
+                .prepare_read(&target, None, &options)
+                .err()
+                .unwrap()
+                .code(),
             polylogue_model::Code::NotFound
         );
     }
@@ -682,7 +688,7 @@ fn direct_reads_keep_opaque_ids_and_ranges_whole() {
         .unwrap();
     assert!(matches!(
         reader
-            .prepare_read("query:literal-target", &options)
+            .prepare_read("query:literal-target", None, &options)
             .unwrap(),
         ReadInput::Query(_)
     ));
@@ -701,7 +707,7 @@ fn direct_reads_keep_opaque_ids_and_ranges_whole() {
     );
     assert_eq!(
         reader
-            .prepare_read("block:test:a#999", &options)
+            .prepare_read("block:test:a#999", None, &options)
             .err()
             .unwrap()
             .code(),
@@ -724,7 +730,7 @@ fn direct_reads_keep_opaque_ids_and_ranges_whole() {
     let query_count = all_rows(&reader, &query_rows).len();
     assert_eq!(query_count, 2);
     let range = address(&reader, "message:test:a..test:b", &options);
-    assert_eq!(range.references().len(), 1);
+    assert_eq!(range.population().references.len(), 1);
     assert!(
         reader
             .fixed_selection_contains(&range, &Reference::parse("message:test:b").unwrap())
@@ -746,14 +752,31 @@ fn direct_authored_reference_uses_family_revision_membership() {
     let reference = format!("annotation:{first}@{first}");
     let prepared = address(&reader, &reference, &options());
     let selected: Vec<_> = prepared
-        .references()
+        .population()
+        .references
         .iter()
         .map(ToString::to_string)
         .collect();
     assert_eq!(selected, [reference]);
+    let family = Reference::parse(&format!("annotation:{first}")).unwrap();
+    let exact = Reference::parse(&reference).unwrap();
+    let occurrences = [family.clone(), exact.clone(), family];
+    let fixed = reader
+        .prepare_bound_population(&occurrences, &options().clock)
+        .unwrap();
+    let population = fixed.population();
+    assert_eq!(population.references, vec![exact; 3]);
+    assert_eq!(
+        population.identity,
+        FixedReadPopulation::identity(&population.references).unwrap()
+    );
+    assert_ne!(
+        population.identity,
+        FixedReadPopulation::identity(&occurrences).unwrap()
+    );
     let missing = format!("annotation:{first}@{second}");
     assert!(
-        matches!(reader.prepare_read(&missing, &options()), Err(StoreError::Selection { code, .. }) if code == polylogue_model::Code::NotFound)
+        matches!(reader.prepare_read(&missing, None, &options()), Err(StoreError::Selection { code, .. }) if code == polylogue_model::Code::NotFound)
     );
     let wrong_family = reader
         .prepare_query_selection(&missing, &options())
@@ -806,7 +829,7 @@ fn event_read_target_uses_event_grain() {
     let direct = address(&reader, &target, &options());
     assert_eq!(direct.direct_target(), Some(&references[0]));
     assert_eq!(
-        direct.references(),
+        direct.population().references,
         references
             .iter()
             .map(ReadTarget::reference)
