@@ -2631,3 +2631,40 @@ fn recall_finds_a_submission_two_words_short_of_a_long_question() {
     );
     assert_eq!(entries_of(&p.text), ["test:source"], "{}", p.text);
 }
+
+#[test]
+fn recall_keeps_the_reply_after_a_quoted_proposal() {
+    let mut f = WriterArchive::new();
+    for (id, body) in [
+        (
+            "test:a",
+            format!(
+                "archive migration proposal nightly. {}",
+                "Discussion. ".repeat(1100)
+            ),
+        ),
+        (
+            "test:b",
+            format!(
+                "> archive migration proposal. {}\nDeclined. Keep the current archive.",
+                "Background. ".repeat(180)
+            ),
+        ),
+    ] {
+        f.write_session(
+            session_of(id, None, None, Some(T0)),
+            vec![said(id, id, Role::User, Some(T0), vec![text(&body)])],
+        );
+    }
+    let p = recall_of(
+        &f,
+        "archive migration proposal nightly",
+        command_surface::TokenBudget::Tokens(1800),
+    );
+    assert_eq!(entries_of(&p.text), ["test:a", "test:b"]);
+    assert!(
+        p.text.contains("Declined. Keep the current archive."),
+        "{}",
+        p.text
+    );
+}
