@@ -109,6 +109,12 @@ impl DocumentRead<'_, '_> {
     pub fn title(&self) -> Option<&str> {
         self.fields.title.as_deref()
     }
+    pub fn source_time(&self) -> Option<polylogue_model::Timestamp> {
+        self.fields.source_time
+    }
+    pub fn authorship(&self) -> polylogue_model::DocumentAuthorship {
+        self.fields.authorship
+    }
     pub fn purpose(&self) -> polylogue_model::DocumentPurpose {
         self.fields.purpose
     }

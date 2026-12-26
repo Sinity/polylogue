@@ -8,33 +8,7 @@ use polylogue_model::Timestamp;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeSet;
 
-polylogue_model::stored_names! {
-    /// A revision's place in its family, as `revision_standing.state` stores it.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum Standing {
-        /// Not withdrawn, and no later revision that is not withdrawn revises it.
-        Current => "current",
-        /// A later revision that is not withdrawn revises it.
-        Superseded => "superseded",
-        /// A withdrawal that is not itself withdrawn names it or its root.
-        Withdrawn => "withdrawn",
-    }
-}
-
-impl Standing {
-    /// The standing of the shared rule's verdict, which never calls a
-    /// withdrawn revision current.
-    pub(crate) fn of(current: bool, withdrawn: bool) -> Result<Self> {
-        match (current, withdrawn) {
-            (true, false) => Ok(Self::Current),
-            (false, false) => Ok(Self::Superseded),
-            (false, true) => Ok(Self::Withdrawn),
-            (true, true) => Err(crate::StoreError::internal(
-                "the current-revisions rule called a withdrawn revision current",
-            )),
-        }
-    }
-}
+pub(crate) use polylogue_model::annotation::RevisionStanding as Standing;
 
 /// Visit each dirty family once. A missing predecessor can name a
 /// family without any stored revisions. It contributes no standing row.
@@ -52,7 +26,8 @@ fn standings(
                 entity,
                 &root,
                 &native(&state.revision.rev),
-                Standing::of(state.current, state.withdrawn)?,
+                Standing::of(state.current, state.withdrawn)
+                    .map_err(crate::StoreError::internal)?,
             )?;
         }
     }
@@ -176,7 +151,8 @@ pub(crate) fn prepare_history(conn: &Connection, cutoff: i64) -> Result<()> {
         {
             rows.push((
                 revision.revision,
-                Standing::of(revision.current, revision.withdrawn)?,
+                Standing::of(revision.current, revision.withdrawn)
+                    .map_err(crate::StoreError::internal)?,
             ));
         }
     }

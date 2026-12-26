@@ -174,6 +174,9 @@ pub enum SavedQueryItem {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AnnotationMark {
+    /// The common family of competing visible revisions at this read position.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrent_root: Option<String>,
     pub reference: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
@@ -231,6 +234,11 @@ pub struct ReadItem {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ItemKind {
+    /// A source named by the provider. The original metadata stays in the archive.
+    ProviderCitation {
+        title: Option<String>,
+        url: String,
+    },
     Comparison {
         prompt: Option<String>,
         columns: Vec<ComparedAnswer>,

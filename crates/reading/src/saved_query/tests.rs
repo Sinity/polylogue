@@ -19,6 +19,7 @@ fn history_version_work_uses_immutable_ids_not_original_query_text() {
             name: "focus".into(),
             revisions: vec![
                 SavedRevision {
+                    standing: polylogue_model::annotation::RevisionStanding::Current,
                     revision: 1,
                     reference: "annotation:first@first".into(),
                     text: "sessions".into(),
@@ -27,6 +28,7 @@ fn history_version_work_uses_immutable_ids_not_original_query_text() {
                     author: "operator".into(),
                 },
                 SavedRevision {
+                    standing: polylogue_model::annotation::RevisionStanding::Current,
                     revision: 2,
                     reference: "annotation:second@second".into(),
                     text: "sessions".into(),
