@@ -115,6 +115,30 @@ fn encode(doc: &ReadDocument, format: Format) -> String {
     .unwrap();
     String::from_utf8(out).unwrap()
 }
+#[test]
+fn terminal_color_styles_only_the_first_line_after_escaping() {
+    for title in ["Example", "Example\nmore", "\x1b[31m\nmore"] {
+        let mut doc = document(vec![text("body")]);
+        doc.header.title = ValueState::known(title.into());
+        let plain = encode(&doc, Format::Terminal);
+        let (first, rest) = plain.split_once('\n').unwrap();
+        assert!(!plain.contains('\x1b'));
+        let mut out = vec![];
+        encode_document(
+            &doc,
+            Format::Terminal,
+            EncodeOptions {
+                terminal_color: true,
+                commands: Some(read_commands()),
+                ..Default::default()
+            },
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out, format!("\x1b[1m{first}\x1b[0m\n{rest}").as_bytes());
+    }
+}
+
 /// The HTML of a session's page around its items.
 fn html_page(view: View, items: &str) -> String {
     format!(
