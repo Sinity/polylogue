@@ -340,7 +340,7 @@ pub(crate) fn preview(
     ask: QueryRequest<'_>,
     seed: u64,
 ) -> Result<QueryPreview, Failure> {
-    let prepared = prepare_internal(reader, ask, Some(seed))?;
+    let prepared = prepare_internal(reader, ask, Purpose::Preview(seed))?;
     Ok(QueryPreview {
         query_id: prepared.query_id,
         here: prepared.here.clone(),
@@ -361,15 +361,31 @@ fn prepare<'read, 'pool>(
     reader: &'read Reader<'pool>,
     ask: QueryRequest<'_>,
 ) -> Result<PreparedQuery<'read, 'pool>, Failure> {
-    prepare_internal(reader, ask, None)
+    prepare_internal(reader, ask, Purpose::Listing)
+}
+
+#[derive(Clone, Copy)]
+enum Purpose {
+    Listing,
+    Preview(u64),
+    Recall,
+}
+
+/// Recall reads the messages themselves and cuts its own passages. Only
+/// tool-output hits need excerpts, which recall requests by message.
+pub(crate) fn recall_page(
+    reader: &Reader<'_>,
+    ask: QueryRequest<'_>,
+) -> Result<QueryAnswer, Failure> {
+    Ok(prepare_internal(reader, ask, Purpose::Recall)?.answer)
 }
 
 fn prepare_internal<'read, 'pool>(
     reader: &'read Reader<'pool>,
     ask: QueryRequest<'_>,
-    preview_seed: Option<u64>,
+    purpose: Purpose,
 ) -> Result<PreparedQuery<'read, 'pool>, Failure> {
-    prepare_with(reader, ask, None, None, &mut None, preview_seed, |page| {
+    prepare_with(reader, ask, None, None, &mut None, purpose, |page| {
         Ok(polylogue_reading::execution::InvocationResult {
             value: page,
             count: None,
@@ -397,7 +413,7 @@ pub(super) fn listing<'read, 'pool, 'daemon, T>(
         fixed.is_none().then_some(call),
         fixed,
         started,
-        None,
+        Purpose::Listing,
         finish,
     )
 }
@@ -408,12 +424,16 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
     call: Option<&super::handler::Call<'daemon>>,
     fixed: Option<&[polylogue_model::Reference]>,
     started: &mut Option<history::StartedQuery<'daemon>>,
-    preview_seed: Option<u64>,
+    purpose: Purpose,
     finish: impl FnOnce(
         PreparedQuery<'read, 'pool>,
     ) -> Result<polylogue_reading::execution::InvocationResult<T>, Failure>,
 ) -> Result<polylogue_reading::execution::InvocationResult<T>, Failure> {
     polylogue_store::read::limit::ReadLimit::set_stage("query preparation");
+    let preview_seed = match purpose {
+        Purpose::Preview(seed) => Some(seed),
+        _ => None,
+    };
     let seal = CursorSeal::new(reader.cursor_key()?);
     let position = reader.read_position()?;
     let index_file = reader.index_identity()?;
@@ -503,6 +523,9 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
     opts.random_seed = Some(seed);
     let (plan, mut program, mut prepared_context) =
         reader.prepare_plan_selection(plan, &opts)?.into_execution();
+    if matches!(purpose, Purpose::Recall) {
+        program.snippet_terms.clear();
+    }
     if fixed.is_some() {
         prepared_context.query = query_id;
         prepared_context
@@ -625,7 +648,10 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
         let listed =
             fixed.is_none() && matches!(answer.value, crate::protocol::query::Answer::Rows(_));
         let why = listed && ask.why;
-        let empty = listed && ask.cursor.is_none() && answer.value.is_empty();
+        let empty = listed
+            && !matches!(purpose, Purpose::Recall)
+            && ask.cursor.is_none()
+            && answer.value.is_empty();
         let explanations = (why || empty)
             .then(|| reader.explanations(&plan, &opts))
             .transpose()?

@@ -2668,3 +2668,57 @@ fn recall_keeps_the_reply_after_a_quoted_proposal() {
         p.text
     );
 }
+
+#[test]
+fn recall_finds_a_field_name_without_the_questions_other_words() {
+    let mut f = WriterArchive::new();
+    for (id, body) in [
+        ("test:a", "Keep garden_path as it is."),
+        ("test:b", "The garden has a long path."),
+        ("test:c", "The path through the garden."),
+    ] {
+        f.write_session(
+            session_of(id, None, None, Some(T0)),
+            vec![said(id, id, Role::User, Some(T0), vec![text(body)])],
+        );
+    }
+    let p = recall_of(&f, "rename field garden_path", Default::default());
+    assert_eq!(entries_of(&p.text), ["test:a"], "{}", p.text);
+    assert!(p.text.contains("Keep garden_path as it is."));
+}
+
+#[test]
+fn recall_finishes_equal_scores_before_selecting_the_most_recent_submissions() {
+    let mut f = WriterArchive::new();
+    let mut messages = vec![];
+    for i in 0..12 {
+        messages.push(said(
+            "test:room",
+            &format!("test:item-{i:02}"),
+            Role::User,
+            Some(T0 + 1000 * (i / 2)),
+            vec![text("retain garden path"), text("retain garden path")],
+        ));
+    }
+    f.write_session(session_of("test:room", None, None, Some(T0)), messages);
+    let p = recall_of(
+        &f,
+        "retain garden path decision rationale",
+        Default::default(),
+    );
+    assert_eq!(
+        entries_of(&p.text),
+        [
+            "test:item-10",
+            "test:item-11",
+            "test:item-08",
+            "test:item-09",
+            "test:item-06",
+            "test:item-07",
+            "test:item-04",
+            "test:item-05"
+        ],
+        "{}",
+        p.text
+    );
+}

@@ -21,7 +21,6 @@ struct Hit {
     message: String,
     /// The lists that rank it, by name.
     found_in: Vec<&'static str>,
-    snippet: Option<String>,
 }
 
 /// A search brief's query: messages with every word in prose, every word in
@@ -187,6 +186,18 @@ pub(super) fn recall_brief(
     } else {
         Vec::new()
     };
+    // A field name is often the only part of a question present in
+    // the original submission. Keep its words adjacent in this list.
+    let identifiers = text
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|s| s.contains('_') && search::words(s).len() >= 2)
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let named = if cursor.is_none() && words.len() >= 3 && !identifiers.is_empty() {
+        reader.matching_prompts(&identifiers, 1, &excluded_sessions, SEARCH_PAGE as usize)?
+    } else {
+        Vec::new()
+    };
     let mut lexical = None;
     let mut similarity_failed = None;
     let found = loop {
@@ -199,7 +210,7 @@ pub(super) fn recall_brief(
         ) else {
             break None;
         };
-        let answer = crate::daemon::query::page(
+        let answer = crate::daemon::query::recall_page(
             reader,
             crate::daemon::query::QueryRequest {
                 cursor,
@@ -222,6 +233,7 @@ pub(super) fn recall_brief(
                     && cursor.is_none()
                     && rows.rows.is_empty()
                     && submissions.is_empty()
+                    && named.is_empty()
                     && can_rank
                 {
                     lexical = Some((rows, indexes));
@@ -279,7 +291,6 @@ pub(super) fn recall_brief(
                 session: session.to_owned(),
                 message: message.to_owned(),
                 found_in,
-                snippet: field("snippet")["text"].as_str().map(str::to_owned),
             });
         }
         if !exhausted {
@@ -297,14 +308,18 @@ pub(super) fn recall_brief(
             }
         }
     }
-    for (session, message) in submissions {
-        if !page.iter().any(|h| h.message == message) {
-            page.push(Hit {
-                session,
-                message,
-                found_in: vec!["submission missing at most two words"],
-                snippet: None,
-            });
+    for (hits, source) in [
+        (submissions, "submission missing at most two words"),
+        (named, "submission matching an identifier phrase"),
+    ] {
+        for (session, message) in hits {
+            if !page.iter().any(|h| h.message == message) {
+                page.push(Hit {
+                    session,
+                    message,
+                    found_in: vec![source],
+                });
+            }
         }
     }
     let mut sessions: Vec<String> = Vec::new();
@@ -399,6 +414,12 @@ pub(super) fn recall_brief(
     let enough = if words.len() >= 3 { 2 } else { 1 };
     let mut candidates: Vec<recall::Candidate> = Vec::new();
     let mut prompts: Vec<recall::Candidate> = Vec::new();
+    let output: Vec<_> = page
+        .iter()
+        .filter(|h| h.found_in.contains(&"output"))
+        .map(|h| h.message.as_str())
+        .collect();
+    let mut snippets = reader.output_snippets(&words, &output)?;
     for h in &page {
         let Some(passage) = reader.passage(&h.message)? else {
             continue;
@@ -426,7 +447,7 @@ pub(super) fn recall_brief(
             title: title(&passage.session)?,
             passage,
             found_in: h.found_in.clone(),
-            snippet: h.snippet.clone(),
+            snippet: snippets.remove(&h.message),
             before,
             after: None,
         });
