@@ -1,4 +1,4 @@
-//! Session links from tool calls, found by their structure: the commits and
+//! Issue references in tool output, and the commits and
 //! pull requests a session's commands made (from the output of `git commit` and
 //! `gh pr create`). A session's live task never comes from here: a command's
 //! name or arguments establish no task (`polylogue_model::live`).
@@ -35,6 +35,7 @@ impl CallLinks {
     pub(super) fn first_row(&self) -> Option<&Key> {
         self.commits
             .values()
+            .chain(self.issues.values())
             .map(|(_, key)| key)
             .chain(self.pulls.values())
             .min()
@@ -49,7 +50,7 @@ impl CallLinks {
 impl OrderedSummary for Links {
     type State = ();
     const NAME: &'static str = "links";
-    const VERSION: i64 = 3;
+    const VERSION: i64 = 4;
 
     fn step(
         _: &mut (),

@@ -1574,22 +1574,27 @@ fn no_unreferenced_versions_after_each_operation() {
 /// although a chain with a higher number is parsed.
 #[test]
 fn a_rewrite_back_to_an_earlier_chain_shows_that_chain_again() {
-    let w = test_archive();
+    let mut w = test_archive();
     let parse = |text: &str| {
-        batch(
+        let mut input = batch(
             "file",
             Route::Live,
             0,
             vec![row(1, text_message("m", "s", Role::User, text, None))],
             &["s"],
-        )
+        );
+        input.parse[0].output.sessions[0].offer_title(text, TitleSource::Generated);
+        input
     };
+    let title = "SELECT title FROM session WHERE id='claude-code:s'";
     w.store_reading(parse("first"), Some(&[b'a'; 100])).unwrap();
     let mut second = parse("second");
     second.change = Change::Rewritten;
     let stored = w.store_reading(second, Some(&[b'b'; 100])).unwrap();
     assert_eq!(stored.chain, 2);
     assert!(w.writer.flush().unwrap().errors.is_empty());
+    w.writer.summarize().unwrap();
+    assert_eq!(w.rows(title), [json!({"title":"second"})]);
     assert_eq!(texts(&w, "s"), ["second"]);
     assert_eq!(
         text_storage(&w),
@@ -1605,6 +1610,14 @@ fn a_rewrite_back_to_an_earlier_chain_shows_that_chain_again() {
     assert!(w.writer.flush().unwrap().errors.is_empty());
     w.writer.summarize().unwrap();
     assert_eq!(texts(&w, "s"), ["first"]);
+    assert_eq!(w.rows(title), [json!({"title":"first"})]);
+    w.restart();
+    w.writer.summarize().unwrap();
+    assert_eq!(w.rows(title), [json!({"title":"first"})]);
+    let append = batch("file", Route::Live, 100, vec![], &["s"]);
+    w.store_reading(append, Some(&SOURCE_RECORD)).unwrap();
+    w.writer.summarize().unwrap();
+    assert_eq!(w.rows(title), [json!({"title":"first"})]);
     assert_eq!(
         text_storage(&w),
         json!([{"texts":0,"wrong_owner_counts":0}])

@@ -548,13 +548,13 @@ impl WriterArchive {
     pub(crate) fn preparing() -> Self {
         let dir = tempfile::tempdir().expect("temporary directory");
         let root = dir.path().join("archive");
-        let catalog = polylogue_model::Catalog::builtin_shared();
-        let mut w = Self::open(dir, &root, catalog, |archive| archive);
-        w.restart_preparing();
-        w
+        let (archive, lock) = Archive::open_or_create(&root).expect("open the archive");
+        let writer = Writer::start_preparing(&archive).expect("start the writer");
+        Self::with_writer(dir, archive, lock, writer)
     }
 
     /// Stops the writer and goes on filling an index nobody reads.
+    #[cfg(test)]
     pub(crate) fn restart_preparing(&mut self) {
         self.writer.stop();
         self.writer = Writer::start_preparing(&self.archive).expect("start the writer");
@@ -603,6 +603,15 @@ impl WriterArchive {
         lock: crate::ArchiveLock,
     ) -> Self {
         let writer = Writer::start(&archive).expect("start the writer");
+        Self::with_writer(dir, archive, lock, writer)
+    }
+
+    fn with_writer(
+        dir: tempfile::TempDir,
+        archive: Archive,
+        lock: crate::ArchiveLock,
+        writer: Writer,
+    ) -> Self {
         Self {
             _dir: dir,
             archive,

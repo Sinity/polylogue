@@ -110,6 +110,20 @@ fn same(a: &[BenchResults], b: &[BenchResults]) -> Result<(), String> {
     Ok(())
 }
 
+/// Latencies describe answered requests only. Keep the denominator and
+/// missing runs beside each statistic, even when neither side answered.
+fn read_counts(side: &[BenchResults], class: &str, omitted: usize) -> Value {
+    let count = |key: &str| {
+        side.iter()
+            .filter_map(|run| run.reads[key][class].as_u64())
+            .sum::<u64>()
+    };
+    let answered = count("answered");
+    let failed = count("failed");
+    json!({"attempted": answered + failed, "answered": answered,
+           "failed": failed, "omitted_runs": omitted})
+}
+
 pub fn compare(a: &[BenchResults], b: &[BenchResults]) -> Result<Value, String> {
     if a.is_empty() || b.is_empty() {
         return Err("each side needs at least one run".into());
@@ -154,22 +168,36 @@ pub fn compare(a: &[BenchResults], b: &[BenchResults]) -> Result<Value, String> 
             };
             let ratio = median(&mut ratios);
             let interval = median_interval(&ratios);
+            let reads = name.strip_prefix("read.").and_then(|tail| tail.rsplit_once('.'))
+                .map(|(class, _)| [
+                    read_counts(a, class, a.len() - ma.len()),
+                    read_counts(b, class, b.len() - mb.len()),
+                ]);
+            let incomplete = reads.as_ref().is_some_and(|counts| {
+                counts.iter().any(|side| side["failed"] != 0 || side["answered"] == 0)
+                    || ratios.len() != a.len() || !paired
+            });
             let verdict = match (ratio, interval) {
                 // Times hold only from runs made alone.
                 _ if *kind == Kind::Time && !all_quiet => "time under load: not compared",
+                _ if incomplete => "answered requests only: incomplete coverage",
                 (None, _) => "not comparable",
                 (Some(_), None) => "one pair: no interval",
                 (Some(_), Some((low, _, _))) if low > 1.0 => "B higher",
                 (Some(_), Some((_, high, _))) if high < 1.0 => "B lower",
                 _ => "no difference shown",
             };
-            json!({
+            let mut row = json!({
                 "figure": name, "kind": if *kind == Kind::Work { "work" } else { "time" },
                 "a_median": median(&mut ma), "b_median": median(&mut mb),
                 "ratio_median": ratio, "ratio_low": interval.map(|i| i.0),
                 "ratio_high": interval.map(|i| i.1), "coverage": interval.map(|i| i.2),
                 "pairs": ratios.len(), "verdict": verdict,
-            })
+            });
+            if let Some([a, b]) = reads {
+                row["reads"] = json!({"a": a, "b": b, "omitted_pairs": paired.then(|| va.len() - ratios.len())});
+            }
+            row
         })
         .collect();
     Ok(json!({

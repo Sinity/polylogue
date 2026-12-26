@@ -7,7 +7,7 @@ use polylogue_query::filter::{FieldTest, Filter, SpecialCondition, Test, TimeTes
 
 /// The conditions of `all`, those of a group of conditions among them each
 /// on its own.
-pub(super) fn flatten<'b>(all: &'b [Filter], output: &mut Vec<&'b Filter>) {
+fn flatten<'b>(all: &'b [Filter], output: &mut Vec<&'b Filter>) {
     query_language::depth::deeper(|| {
         for filter in all {
             if let Filter::All(inner) = filter {
@@ -68,7 +68,12 @@ impl<'a> Compiler<'a> {
     ) -> Result<String, QueryError> {
         query_language::depth::deeper(|| {
             Ok(match filter {
-                Filter::All(all) => self.lower_all(all, scope, cx)?,
+                Filter::All(all) => {
+                    // Parentheses do not separate terms or bounds joined by AND.
+                    let mut flat = vec![];
+                    flatten(all, &mut flat);
+                    self.lower_conjuncts(&flat, scope, cx)?
+                }
                 Filter::Any(any) => {
                     let parts = any
                         .iter()
@@ -124,9 +129,9 @@ impl<'a> Compiler<'a> {
     /// terms: each index is searched once for all of its terms, so a common
     /// word never brings its own list of every text holding it. `since:`
     /// and `until:` on one stored time read it once.
-    fn lower_all(
+    pub(super) fn lower_conjuncts(
         &mut self,
-        all: &[Filter],
+        flat: &[&Filter],
         scope: &RowContext,
         cx: LoweringContext<'_>,
     ) -> Result<String, QueryError> {
@@ -138,11 +143,6 @@ impl<'a> Compiler<'a> {
         } else {
             None
         };
-        // AND is associative: a parenthesised group of conditions is the
-        // same conjunction, so its search terms and time bounds meet the
-        // ones written beside it.
-        let mut flat = vec![];
-        flatten(all, &mut flat);
         // Conditions through one single-valued relation (`session.`) test
         // the same related row: they are one conjunction there, so its
         // time window and search terms combine as they do on that row.
@@ -154,7 +154,7 @@ impl<'a> Compiler<'a> {
                 .is_some_and(|rel| !matches!(rel.via, Via::Exists { .. }))
         };
         let mut related: Vec<(&str, Unit, Span, Vec<Filter>)> = vec![];
-        for filter in &flat {
+        for filter in flat {
             match filter {
                 Filter::Related {
                     prefix,
@@ -181,7 +181,7 @@ impl<'a> Compiler<'a> {
             }
         }
         let mut placed = std::collections::HashSet::new();
-        for filter in flat {
+        for &filter in flat {
             match filter {
                 Filter::Related { prefix, .. } if single(prefix) => {
                     if !placed.insert(prefix.as_str()) {

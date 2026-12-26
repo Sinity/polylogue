@@ -76,35 +76,35 @@ impl Compiler<'_> {
         if ranking.leg.prose.is_none() || selection.unit != Unit::Messages {
             return Ok(false);
         }
-        let mut conjuncts = vec![];
-        if let Some(filter) = &selection.filter {
-            conditions::flatten(std::slice::from_ref(filter), &mut conjuncts);
-        }
         let mut covered = only_these;
         let mut hits = RowContext::plain(Unit::Messages);
         hits.a.m = "prose_hit".into();
-        let mut on_hits = vec![];
+        let mut bounds = vec![];
         let mut on_sessions = vec![];
         let mut visible = vec![];
-        for filter in conjuncts {
+        for filter in selection.conjuncts() {
             match filter {
                 Filter::Word(_) => {}
                 Filter::Related { prefix, .. } if prefix == "session" => {
-                    on_sessions.push(self.lower(filter, &hits, cx.inner())?);
+                    on_sessions.push(filter);
                 }
                 Filter::Field(field) if field.field.declaration().unit == Unit::Sessions => {
-                    on_sessions.push(self.lower(filter, &hits, cx.inner())?);
+                    on_sessions.push(filter);
                 }
                 Filter::Field(field)
                     if matches!(field.field.declaration().name, "since" | "until") =>
                 {
-                    // A period without a known end counts from its start,
-                    // as an instant does, so its precision changes nothing.
-                    let window = self.lower(filter, &hits, cx.inner())?;
-                    on_hits.push(window.replace("prose_hit.at_precision", "'instant'"));
+                    bounds.push(filter);
                 }
                 _ => covered = false,
             }
+        }
+        let mut on_hits = vec![];
+        if !bounds.is_empty() {
+            // A period without a known end counts from its start,
+            // as an instant does, so its precision changes nothing.
+            let window = self.lower_conjuncts(&bounds, &hits, cx.inner())?;
+            on_hits.push(window.replace("prose_hit.at_precision", "'instant'"));
         }
         let holds = |id| applied.iter().any(|(default, _)| *default == id);
         if holds(DefaultId::NotDuplicate) && holds(DefaultId::OnActivePath) {
@@ -119,15 +119,15 @@ impl Compiler<'_> {
                 _ => covered = false,
             }
         }
-        let in_sessions = |conditions: &[String]| {
+        let in_sessions = |condition: &str| {
             format!(
-                "prose_hit.session IN (SELECT {s}.pk FROM session {s} WHERE {})",
-                and_all(conditions),
+                "prose_hit.session IN (SELECT {s}.pk FROM session {s} WHERE {condition})",
                 s = hits.a.s
             )
         };
         if !on_sessions.is_empty() {
-            on_hits.push(in_sessions(&on_sessions));
+            let condition = self.lower_conjuncts(&on_sessions, &hits, cx.inner())?;
+            on_hits.push(in_sessions(&condition));
         }
         let leg = &mut ranking.leg;
         if let Some((_, conditions)) = &mut leg.prose {
@@ -144,7 +144,7 @@ impl Compiler<'_> {
         // Few sessions are hidden, and finding which reads them all: only a
         // count, which may read the hits alone, asks it of them.
         if !visible.is_empty() {
-            leg.shown = format!(" AND {}", in_sessions(&visible));
+            leg.shown = format!(" AND {}", in_sessions(&and_all(&visible)));
         }
         if let Some(hits) = leg.matching.first().cloned() {
             debug_assert!(hits.starts_with(&leg.name));

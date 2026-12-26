@@ -10,6 +10,7 @@
 //! after a state gives what folding every row from the start gives, which
 //! `summaries_after_any_appends_equal_those_from_the_final_rows` checks.
 
+use super::lines;
 use super::suffix::Suffix;
 use crate::{Result, StoreError};
 pub(crate) use polylogue_model::session_order::Key;
@@ -213,11 +214,42 @@ pub(crate) struct ResultRow {
 }
 
 pub(crate) struct EventRow {
+    pub(super) pk: i64,
     pub key: Key,
     pub kind: String,
     pub at: Option<i64>,
     /// Where its data is stored.
     pub data: crate::content::ContentRange,
+}
+
+impl Suffix<EventRow> {
+    pub(super) fn fill_events(&mut self, conn: &Connection) -> Result<()> {
+        self.fill(
+            conn,
+            "SELECT e.id, e.session_order, e.kind, e.at, s.content_group,
+                            s.content_start + s.content_length, s.data_length, e.pk
+                     FROM event e INDEXED BY event_session_order
+                     JOIN event_parse s ON s.pk = e.statement_pk
+                     WHERE e.session_pk = ?1",
+            "e",
+            |r| {
+                let id: String = r.get(0)?;
+                let order: Vec<u8> = r.get(1)?;
+                Ok(EventRow {
+                    pk: r.get(7)?,
+                    key: Key::event(&order, &id),
+                    kind: r.get(2)?,
+                    at: r.get(3)?,
+                    data: crate::content::ContentRange {
+                        group: r.get(4)?,
+                        start: r.get(5)?,
+                        length: r.get(6)?,
+                    },
+                })
+            },
+            |e| &e.key,
+        )
+    }
 }
 
 /// What a fold may read besides the row: stored content, through the run's
@@ -444,6 +476,7 @@ impl std::fmt::Display for RunStart {
 /// What a run folded: from where, every fold's output and the states to
 /// keep.
 pub(crate) struct OrderedSummaryRun {
+    pub(super) transcript: Option<lines::Lines>,
     /// The state the run started from stands after this row; the run read
     /// every row after it.
     pub after: Key,
@@ -470,7 +503,7 @@ impl OrderedSummaryDriver<'_> {
     /// before `from` (from its first row when `from` is the start).
     #[cfg(test)]
     pub(crate) fn session(&self, session_pk: i64, from: &Key) -> Result<OrderedSummaryRun> {
-        self.resume(session_pk, from, None)
+        self.resume(session_pk, from, None, None)
     }
 
     pub(super) fn resume(
@@ -478,13 +511,24 @@ impl OrderedSummaryDriver<'_> {
         session_pk: i64,
         from: &Key,
         resume_at: Option<i64>,
+        unpublished: Option<&str>,
     ) -> Result<OrderedSummaryRun> {
-        match self.run_ordered_summaries(session_pk, from, resume_at, true)? {
+        // A checkpoint covers summary state only. The first transcript
+        // needs the entire ordered stream, including its earliest units.
+        let start = Key::start();
+        let from = if unpublished.is_some() { &start } else { from };
+        match self.run_ordered_summaries(session_pk, from, resume_at, true, unpublished)? {
             Ok(folded) => Ok(folded),
             // A fold could not go on from a stored state: from the start,
             // keeping no state until the end, so nothing settles early.
             Err(run_ordered_summaries) => {
-                match self.run_ordered_summaries(session_pk, &Key::start(), resume_at, false)? {
+                match self.run_ordered_summaries(
+                    session_pk,
+                    &start,
+                    resume_at,
+                    false,
+                    unpublished,
+                )? {
                     Ok(folded) => Ok(OrderedSummaryRun {
                         began: RunStart::First(RecomputeCause::Restart(run_ordered_summaries)),
                         ..folded
@@ -505,6 +549,7 @@ impl OrderedSummaryDriver<'_> {
         from: &Key,
         resume_at: Option<i64>,
         sparse: bool,
+        unpublished: Option<&str>,
     ) -> Result<std::result::Result<OrderedSummaryRun, &'static str>> {
         let resumed: Option<(Key, u64, Vec<u8>)> = if from.is_start() {
             None
@@ -555,6 +600,9 @@ impl OrderedSummaryDriver<'_> {
         let mut last = None;
         let mut read = 0;
         let mut reader = Rows::after(session_pk, &after);
+        reader.transcript = unpublished
+            .map(|id| lines::First::new(self.conn, session_pk, id))
+            .transpose()?;
         // Prefer the open call at the tip. An older call may never get
         // a result, while each new result reaches back to the last message.
         let mut open: Option<ResumeState> = None;
@@ -713,7 +761,13 @@ impl OrderedSummaryDriver<'_> {
             cx: &cx,
             out: &mut output,
         })?;
+        let transcript = reader
+            .transcript
+            .map(|lines| lines.finish(self.conn))
+            .transpose()?
+            .flatten();
         Ok(Ok(OrderedSummaryRun {
+            transcript,
             after,
             output,
             kept,
@@ -775,14 +829,16 @@ pub(crate) fn keep(
 /// message's blocks, calls and parses only when it is reached.
 pub(super) struct Rows {
     session_pk: i64,
-    messages: Suffix<MessageRow>,
+    messages: Suffix<(MessageRow, Option<lines::Header>)>,
     events: Suffix<EventRow>,
+    transcript: Option<lines::First>,
 }
 
 impl Rows {
     pub(super) fn after(session_pk: i64, after: &Key) -> Self {
         Self {
             session_pk,
+            transcript: None,
             messages: Suffix::new(session_pk, after, false),
             events: Suffix::new(session_pk, after, false),
         }
@@ -792,14 +848,23 @@ impl Rows {
         if !self.messages.needs_page() {
             return Ok(());
         }
+        let laying_out = self.transcript.is_some();
+        let (columns, join) = if laying_out {
+            (
+                format!(", {}", lines::Header::COLUMNS),
+                "JOIN message_parse s ON s.pk=m.statement_pk",
+            )
+        } else {
+            (String::new(), "")
+        };
         self.messages.fill(
             conn,
             &format!(
                 "SELECT m.pk, m.id, m.session_order, m.written_by, m.prompt_kind, m.model,
                             m.at, m.words, m.stop_reason, m.duplicate_of IS NOT NULL,
                             {},
-                            m.at_until, m.at_precision
-                     FROM message m INDEXED BY message_session
+                            m.at_until, m.at_precision{columns}
+                     FROM message m INDEXED BY message_session {join}
                      WHERE m.session_pk = ?1",
                 crate::session_sql::own_messages("m", None)
             ),
@@ -808,54 +873,34 @@ impl Rows {
                 let id: String = r.get(1)?;
                 let order: Vec<u8> = r.get(2)?;
                 let key = Key::message(&order, &id);
-                Ok(MessageRow {
-                    key,
-                    pk: r.get(0)?,
-                    id,
-                    order,
-                    written_by: r.get(3)?,
-                    prompt_kind: r.get(4)?,
-                    model: r.get(5)?,
-                    at: r.get(6)?,
-                    words: r.get(7)?,
-                    stop_reason: r.get(8)?,
-                    duplicate: r.get(9)?,
-                    own: r.get(10)?,
-                    at_until: r.get(11)?,
-                    at_precision: r.get(12)?,
-                    blocks: Vec::new(),
-                    calls: Vec::new(),
-                    inputs: Vec::new(),
-                })
-            },
-            |m| &m.key,
-        )
-    }
-
-    fn fill_events(&mut self, conn: &Connection) -> Result<()> {
-        self.events.fill(
-            conn,
-            "SELECT e.id, e.session_order, e.kind, e.at, s.content_group,
-                            s.content_start + s.content_length, s.data_length
-                     FROM event e INDEXED BY event_session_order
-                     JOIN event_parse s ON s.pk = e.statement_pk
-                     WHERE e.session_pk = ?1",
-            "e",
-            |r| {
-                let id: String = r.get(0)?;
-                let order: Vec<u8> = r.get(1)?;
-                Ok(EventRow {
-                    key: Key::event(&order, &id),
-                    kind: r.get(2)?,
-                    at: r.get(3)?,
-                    data: crate::content::ContentRange {
-                        group: r.get(4)?,
-                        start: r.get(5)?,
-                        length: r.get(6)?,
+                let duplicate: bool = r.get(9)?;
+                let header = (laying_out && !duplicate)
+                    .then(|| lines::Header::read(r, 13))
+                    .transpose()?;
+                Ok((
+                    MessageRow {
+                        key,
+                        pk: r.get(0)?,
+                        id,
+                        order,
+                        written_by: r.get(3)?,
+                        prompt_kind: r.get(4)?,
+                        model: r.get(5)?,
+                        at: r.get(6)?,
+                        words: r.get(7)?,
+                        stop_reason: r.get(8)?,
+                        duplicate,
+                        own: r.get(10)?,
+                        at_until: r.get(11)?,
+                        at_precision: r.get(12)?,
+                        blocks: Vec::new(),
+                        calls: Vec::new(),
+                        inputs: Vec::new(),
                     },
-                })
+                    header,
+                ))
             },
-            |e| &e.key,
+            |(m, _)| &m.key,
         )
     }
 
@@ -868,7 +913,7 @@ impl Rows {
 
     fn next(&mut self, conn: &Connection) -> Result<Option<SessionRow>> {
         self.fill_messages(conn)?;
-        self.fill_events(conn)?;
+        self.events.fill_events(conn)?;
         let message_first = match (
             self.messages.rows.as_slice().first(),
             self.events.rows.as_slice().first(),
@@ -876,10 +921,14 @@ impl Rows {
             (None, None) => return Ok(None),
             (Some(_), None) => true,
             (None, Some(_)) => false,
-            (Some(m), Some(e)) => m.key < e.key,
+            (Some((m, _)), Some(e)) => m.key < e.key,
         };
         if !message_first {
-            return Ok(self.events.rows.next().map(SessionRow::Event));
+            let event = self.events.rows.next().expect("event precedes message");
+            if let Some(lines) = &mut self.transcript {
+                lines.event(conn, &event)?;
+            }
+            return Ok(Some(SessionRow::Event(event)));
         }
         Ok(self.next_message(conn)?.map(SessionRow::Message))
     }
@@ -887,18 +936,27 @@ impl Rows {
     /// The next message, whatever events come before it.
     pub(super) fn next_message(&mut self, conn: &Connection) -> Result<Option<Box<MessageRow>>> {
         self.fill_messages(conn)?;
-        let Some(mut message) = self.messages.rows.next() else {
+        let Some((mut message, header)) = self.messages.rows.next() else {
             return Ok(None);
         };
-        message.blocks = conn
-            .prepare_cached("SELECT pk, kind FROM block WHERE message_pk = ?1 ORDER BY position")?
-            .query_map([message.pk], |r| {
-                Ok(BlockRow {
-                    pk: r.get(0)?,
-                    kind: r.get(1)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
+        if let Some(header) = header {
+            self.transcript
+                .as_mut()
+                .expect("requested transcript")
+                .message(conn, &mut message, header)?;
+        } else {
+            message.blocks = conn
+                .prepare_cached(
+                    "SELECT pk, kind FROM block WHERE message_pk = ?1 ORDER BY position",
+                )?
+                .query_map([message.pk], |r| {
+                    Ok(BlockRow {
+                        pk: r.get(0)?,
+                        kind: r.get(1)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+        }
         self.fold_fields(conn, &mut message)?;
         Ok(Some(Box::new(message)))
     }

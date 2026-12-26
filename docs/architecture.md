@@ -597,7 +597,12 @@ rules for what is pending and how sources are read.
   probing it for each ID. On resumption it compares any existing rows.
   The writer writes the resulting rows in several transactions. It then
   builds the remaining indexes and marks every session, and each session's
-  fold publishes its transcript once. The index records how far such a fill
+  fold publishes its transcript once. For this first publication the fold
+  reads messages and events in bounded pages from the start. It uses each
+  message's blocks for both the summary and the transcript, staging lines
+  on disk until the writer validates the session. A later append can resume
+  the summary and lay out only the affected suffix of the transcript.
+  The index records how far such a fill
   has come, so an interrupted one goes on from there; what arrives once
   composing has begun is composed with its batch. The index cannot be
   selected before the fill has ended. The result equals an index that served
