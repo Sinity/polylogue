@@ -530,26 +530,33 @@ const OUTLIER_WINDOW_MS: i64 = 30 * 86_400_000;
 /// Whether the session cost, or lasted, at least three times the median of
 /// its repository's sessions of the preceding thirty days, never of later
 /// ones; of a session that worked in several, in any of them. The set of
-/// outliers is computed once a statement, in one pass over the sessions in
+/// outliers is computed once a read, in one pass over the sessions in
 /// time order: stored, one session's change would rewrite those of the next
 /// thirty days.
-pub fn outlier(s: &str) -> String {
+pub(crate) fn outlier_sessions() -> String {
     format!(
-        "({s}.pk IN (WITH figures AS MATERIALIZED (
+        "WITH repositories AS MATERIALIZED ({repositories}),
+             figures AS MATERIALIZED (
                SELECT o.pk, o.last_active_at AS at, {cost} AS cost, {wall} AS wall
-               FROM session o WHERE o.last_active_at IS NOT NULL)
+               FROM (SELECT DISTINCT pk FROM repositories) members
+               CROSS JOIN session o ON o.pk=members.pk WHERE o.last_active_at IS NOT NULL)
              SELECT pk FROM (
                SELECT f.pk, f.cost, f.wall, pl_median(f.cost) OVER preceding AS usual_cost,
                       pl_median(f.wall) OVER preceding AS usual_wall
-               FROM ({repositories}) r JOIN figures f ON f.pk = r.pk
+               FROM repositories r JOIN figures f ON f.pk = r.pk
                WINDOW preceding AS (PARTITION BY r.value ORDER BY f.at
                                     RANGE BETWEEN {OUTLIER_WINDOW_MS} PRECEDING AND 1 PRECEDING))
-             WHERE (cost>=3*usual_cost AND usual_cost>0) OR (wall>=3*usual_wall AND usual_wall>0)))",
+             WHERE (cost>=3*usual_cost AND usual_cost>0) OR (wall>=3*usual_wall AND usual_wall>0)",
         cost = own_cost("o"),
         wall = span("o", "wall_ms"),
         repositories = crate::places::attribution::sessions_and("key", "worked"),
     )
 }
+
+pub fn outlier(s: &str) -> String {
+    format!("pl_outlier({s}.pk)")
+}
+
 pub fn triage_score(s: &str) -> String {
     format!(
         "CASE WHEN EXISTS(SELECT 1 FROM authored.annotation_link l CROSS JOIN authored.annotation a ON a.id=l.annotation JOIN authored.revision_standing ar ON ar.kind='annotation' AND ar.id=a.id AND ar.state='current' WHERE l.role='about' AND l.ref='session:'||{s}.id AND a.kind='tag' AND a.key='triaged' AND a.created_at>{s}.last_active_at) THEN 0 ELSE {}+({}>=3)+{}+({}>=3)+{} END",

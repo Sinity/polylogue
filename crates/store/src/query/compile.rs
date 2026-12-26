@@ -346,6 +346,8 @@ struct OrderTerm {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OrderRole {
     Value,
+    /// A comparison across the population, with no index order.
+    Comparison,
     /// Whether the next term has no value ([`OrderKey::partition`]).
     Missing,
     /// The ranking, which a ranked row carries as `_rank`.

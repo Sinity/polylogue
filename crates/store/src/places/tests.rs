@@ -937,3 +937,51 @@ fn repository_ranges_check_nested_owners_and_whole_directory_names() {
     assert_eq!(ids(&w, "repo:widget"), ["nested"]);
     assert!(ids(&w, "repo:absent").is_empty());
 }
+
+/// A later turn cannot erase an earlier turn's use of the starting
+/// directory. Within the same turn, a later statement replaces it.
+#[test]
+fn worked_projects_include_the_start_only_when_a_turn_used_it() {
+    let mut w = WriterArchive::new();
+    lookups(
+        &mut w,
+        vec![
+            checkout("/w/start", Some("https://example.org/acme/start"), &[]),
+            checkout("/w/other", Some("https://example.org/acme/other"), &[]),
+        ],
+    );
+    for id in ["same", "later"] {
+        let mut messages = vec![
+            asks("p1", id, 1),
+            says(
+                "a1",
+                id,
+                1,
+                vec![Block::Text {
+                    text: "thinking".into(),
+                }],
+            ),
+        ];
+        if id == "later" {
+            messages.push(asks("p2", id, 2));
+        }
+        messages.push(says(
+            "a2",
+            id,
+            2,
+            vec![file("edit", ToolAction::FileEdit, "/w/other/x.rs")],
+        ));
+        messages.push(asks("p3", id, 3));
+        messages.push(says(
+            "a3",
+            id,
+            3,
+            vec![Block::Text {
+                text: "done".into(),
+            }],
+        ));
+        w.write_session(session(id, "/w/start", 1), messages);
+    }
+    assert_eq!(ids(&w, "project:start"), ["later"]);
+    assert_eq!(ids(&w, "project:other"), ["later", "same"]);
+}

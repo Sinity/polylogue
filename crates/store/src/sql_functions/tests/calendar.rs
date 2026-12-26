@@ -12,7 +12,7 @@ fn clock(zone: &str, start: &str) -> Clock {
 }
 fn connection() -> (Connection, CalendarContext) {
     let conn = Connection::open_in_memory().unwrap();
-    let context = CalendarContext::new();
+    let context = CalendarContext::default();
     register_calendar(&conn, &context).unwrap();
     (conn, context)
 }
