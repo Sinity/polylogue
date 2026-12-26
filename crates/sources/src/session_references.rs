@@ -5,7 +5,7 @@
 //!
 //! Its output is versioned by [`crate::content_ids::PART`].
 
-use crate::origin::{Support, by_name, conversation_session};
+use crate::origin::{Support, by_name, conversation_reference, conversation_session};
 use polylogue_model::delivery::{HandedOver, handed_over};
 use polylogue_model::{
     Author, Block, Link, LinkKind, Message, PromptKind, Reference, ReferenceReason, Role,
@@ -24,7 +24,7 @@ pub fn words(text: &str) -> impl Iterator<Item = &str> {
 /// sessions are read.
 pub fn named(word: &str) -> Option<SessionId> {
     if word.starts_with("https://") {
-        return conversation_session(word.split('#').next()?);
+        return conversation_reference(word);
     }
     let session = if word.starts_with("session:") {
         match Reference::parse(word).ok()? {
@@ -46,7 +46,12 @@ pub fn named(word: &str) -> Option<SessionId> {
 /// `origin:native` counts only with a provider's full UUID; an ID written
 /// with an ellipsis names no session.
 fn mentioned(word: &str) -> Option<SessionId> {
-    let session = named(word).filter(|_| !word.contains('…'))?;
+    let session = if word.starts_with("https://") {
+        conversation_session(word.split('#').next()?)
+    } else {
+        named(word)
+    }
+    .filter(|_| !word.contains('…'))?;
     let explicit = word.starts_with("session:") || word.starts_with("https://");
     (explicit || is_uuid(session.native().as_str())).then_some(session)
 }

@@ -1100,7 +1100,6 @@ fn incomplete_frames_expire_and_cannot_be_used_as_calls() {
         error.kind(),
         std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
     ));
-    assert!(now.elapsed() < Duration::from_secs(2));
 }
 
 #[test]

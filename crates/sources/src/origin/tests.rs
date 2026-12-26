@@ -356,7 +356,7 @@ fn a_conversation_path_is_read_as_declared() {
         ("https://chatgpt.com/c/a%2Fb", "chatgpt:a%2Fb"),
     ] {
         assert_eq!(
-            conversation_query_session(url),
+            conversation_reference(url),
             Some(polylogue_model::SessionId::parse(session).unwrap()),
             "{url}"
         );
@@ -371,7 +371,7 @@ fn a_conversation_path_is_read_as_declared() {
         "https://www.www.chatgpt.com/c/demo",
         "chatgpt.com/c/demo",
     ] {
-        assert_eq!(conversation_query_session(url), None, "{url}");
+        assert_eq!(conversation_reference(url), None, "{url}");
     }
 }
 

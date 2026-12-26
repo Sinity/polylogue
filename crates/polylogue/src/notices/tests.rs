@@ -60,6 +60,15 @@ fn annotation(author: polylogue_model::Author) -> polylogue_model::annotation::A
 }
 
 #[test]
+fn notice_rules_refuse_unsupported_fresh_within_instead_of_silently_interrupting() {
+    let config = signal_delivery::outlets::Outlets::default().configuration();
+    let mut candidate = annotation(polylogue_model::Author::Operator);
+    candidate.fact.value.as_mut().unwrap()["fresh_within"] = json!("15m");
+    let error = definition(&candidate, &config).unwrap_err();
+    assert!(error.contains("unknown field `fresh_within`"), "{error}");
+}
+
+#[test]
 fn signal_annotation_claims_never_supply_an_active_author_or_revision_epoch() {
     use polylogue_model::{Author, Origin};
     let config = signal_delivery::outlets::Outlets::default().configuration();

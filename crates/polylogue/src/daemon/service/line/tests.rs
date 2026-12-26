@@ -662,6 +662,17 @@ fn a_reference_that_names_nothing_answers_not_found() {
 }
 
 #[test]
+fn a_conversation_url_with_an_escaped_id_reads_one_exact_reference() {
+    let d = test_daemon::start("first prompt");
+    let read = steps(
+        &d,
+        "absent-provider-session",
+        json!({"selection": "https://claude.ai/chat/a%2Fb", "steps": [{"verb": "read"}]}),
+    );
+    assert_eq!(read[0]["outcome"]["error"]["code"], "not_found", "{read:?}");
+}
+
+#[test]
 fn listing_wait_caps_long_mcp_requests() {
     use std::time::Duration;
 

@@ -114,7 +114,7 @@ pub(crate) fn execution_options(
             .transpose()?,
         seen_marks_of: Some(ask.context.invocation().authorship.author.to_string()),
         fields: ask.fields.to_vec(),
-        conversation_session: Some(polylogue_sources::origin::conversation_query_session),
+        conversation_session: Some(polylogue_sources::origin::conversation_reference),
     })
 }
 
