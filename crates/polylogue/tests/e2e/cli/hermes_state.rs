@@ -127,16 +127,16 @@ fn hermes_query_read_export_keep_compression_parents() {
     // The recorded continuation point includes the stored parent even
     // though the child file did not copy it.
     let own = reading(&env, child, &[]);
-    for (page, expected) in [
-        (&inherited, polylogue_model::read::ValueState::known(true)),
-        (&own, polylogue_model::read::ValueState::NotApplicable),
-    ] {
+    for page in [&inherited, &own] {
         match &page.document.items[0].kind {
             polylogue_model::read::ItemKind::Card { card } => match card.as_ref() {
                 polylogue_model::read::Card::Session {
                     lineage_complete, ..
                 } => {
-                    assert_eq!(*lineage_complete, expected);
+                    assert_eq!(
+                        *lineage_complete,
+                        polylogue_model::read::ValueState::known(true)
+                    );
                 }
                 other => panic!("first item is a session card, not {other:?}"),
             },

@@ -1284,9 +1284,11 @@ fn competing_note_heads_and_incoming_links_keep_their_identity() {
         ),
         ("embeds", format!("![detail]({target} \"card\")")),
     ] {
+        // A note about the containing session would also be displayed
+        // on its header, independently of this incoming link.
         let linked = note(
             &format!("separate note body\n\n{body}"),
-            &["session:claude-code:s1"],
+            &["annotation:original@original"],
         );
         write(&d.daemon, id, linked);
     }
