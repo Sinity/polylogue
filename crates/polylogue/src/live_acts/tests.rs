@@ -511,7 +511,7 @@ fn a_host_record_never_loads_a_stopped_or_unidentified_thread() {
     let directory = tempfile::tempdir().unwrap();
     let socket = directory.path().join("app.sock");
     let (sent, methods) = crossbeam_channel::unbounded();
-    let _server = FakeCodex::start(&socket, Vec::new(), move |request| {
+    let _server: FakeCodex = FakeCodex::start(&socket, Vec::new(), move |request| {
         let method = request["method"].as_str().unwrap();
         sent.send(method.to_owned()).unwrap();
         match method {
