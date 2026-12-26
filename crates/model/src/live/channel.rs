@@ -601,9 +601,12 @@ pub fn channel(act: SessionAct, state: LiveState, probe: &Probe) -> Result<Chann
                 } else {
                     resume()
                 }
-            } else if probe.running == Running::LiveRecord
-                && !probe.hosted
-                && (in_turn || probe.idle == Some(true) || !probe.hooks)
+            } else if !probe.hosted
+                && ((probe.running == Running::LiveRecord
+                    && (in_turn || probe.idle == Some(true) || !probe.hooks))
+                    || (probe.running == Running::Hook
+                        && harness == "codex"
+                        && probe.idle == Some(true)))
             {
                 Ok(Channel::Inbox)
             } else {
