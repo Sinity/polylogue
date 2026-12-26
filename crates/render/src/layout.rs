@@ -216,9 +216,7 @@ fn visit_message(
                     .and_then(|result| facts.alternates.mark_for(&result.source, options))
                     .cloned();
             }
-            if visible_text(block, options).is_none() {
-                return None;
-            }
+            visible_text(block, options)?;
             facts.alternates.mark_for(&source, options).cloned()
         })
         .or_else(|| {
