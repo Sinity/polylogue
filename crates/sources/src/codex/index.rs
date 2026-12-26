@@ -2,7 +2,7 @@
 //! into any thread (`{session_id, ts, text}`), including threads whose
 //! rollout is gone; each becomes a `prompt` event of its thread.
 //! `session_index.jsonl` names threads (`{id, thread_name, updated_at}`);
-//! a later line renames.
+//! a later nonblank name renames.
 
 use super::session_id;
 use crate::fields::{ExpectedType as T, Fields, Rule};
@@ -87,7 +87,10 @@ impl Parser for SessionIndex {
         _: &mut Output,
         records: &mut Records,
     ) -> RecordOutcome {
-        let (Some(id), Some(name)) = (v.text("id"), v.text("thread_name")) else {
+        let (Some(id), Some(name)) = (
+            v.text("id"),
+            v.text("thread_name").filter(|name| !name.trim().is_empty()),
+        ) else {
             return RecordOutcome::skipped("index line without a thread ID or name");
         };
         if session_id(id).is_none() {
