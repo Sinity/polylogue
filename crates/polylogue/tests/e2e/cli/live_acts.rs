@@ -501,7 +501,10 @@ done
     let log = root.path().join("prompts.jsonl");
     let prompt_count = || std::fs::read_to_string(&log).unwrap().lines().count();
     let wait_for_state = |wanted: &str, prompts: usize| {
-        wait_status(&env, |status| {
+        // The prompt is deliberately held open. Its permission and delivery
+        // state can change without an archive commit or a catch-up boundary.
+        wait_for(&format!("hosted prompt {prompts} to be {wanted}"), || {
+            let status = json(&cli(&env, &["--json", "status"]));
             prompt_count() == prompts
                 && status["pending_writes"]["delivery_outcomes"] == 0
                 && status["running"]["sessions"]

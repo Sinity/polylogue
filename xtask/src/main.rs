@@ -269,17 +269,12 @@ fn run(command: &str, args: &[String], steps: impl FnOnce(&mut Run) -> devkit::R
 }
 
 fn generate(check: bool) -> Result<(), String> {
-    tools::operations("polylogue")?;
-    let data = tools::output(devkit::cargo_command().args([
-        "run",
-        "--locked",
-        "--quiet",
-        "-p",
-        "polylogue-sources",
-        "--example",
-        "extension_providers",
-    ]))?;
-    tools::generated(Path::new("extension/src/providers.js"), &data, check)?;
+    let data = polylogue_sources::origin::extension_providers_module();
+    tools::generated(
+        Path::new("extension/src/providers.js"),
+        data.as_bytes(),
+        check,
+    )?;
     // The configuration names devkit by its Git source, which a linked
     // checkout replaces with a path.
     if let Some(reason) = workspace_hack_skip_reason(Path::new(".")) {

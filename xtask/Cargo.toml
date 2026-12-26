@@ -13,6 +13,7 @@ devkit = { workspace = true, features = ["cli", "bench"] }
 libc.workspace = true
 notify.workspace = true
 polylogue-sandbox.workspace = true
+polylogue-sources.workspace = true
 polylogue-testkit.workspace = true
 rusqlite.workspace = true
 serde_json.workspace = true

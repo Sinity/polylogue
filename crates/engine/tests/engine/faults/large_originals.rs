@@ -14,15 +14,22 @@ use std::sync::Arc;
 /// enough that its encoding is far past the size placed by reference.
 fn large_original() -> Vec<u8> {
     let mut state = 0x2545_f491_4f6c_dd1d_u64;
-    let text: String = (0..(72 << 20) / 16)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            format!("{state:016x}")
-        })
-        .collect();
-    claude_user("large-user", "large-session", &text).into_bytes()
+    // Exercise staging and recovery of the entire original without also
+    // building a full-text index over a single 72 MiB random token.
+    let record = claude_user("large-user", "large-session", "hello");
+    let mut bytes = Vec::with_capacity((72 << 20) + record.len() + 16);
+    bytes.extend_from_slice(br#"{"padding":""#);
+    for _ in 0..(72 << 20) / 16 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        for shift in (0..16).rev() {
+            bytes.push(b"0123456789abcdef"[((state >> (4 * shift)) & 15) as usize]);
+        }
+    }
+    bytes.extend_from_slice(b"\",");
+    bytes.extend_from_slice(&record.as_bytes()[1..]);
+    bytes
 }
 
 fn options() -> polylogue_engine::ImportOptions {

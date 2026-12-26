@@ -46,7 +46,7 @@ cache = "none"
 
 [operations.focused]
 source = "snapshot"
-description = "Run selected tests incrementally. Select -p, a test target and -E"
+description = "Run tests incrementally. Select -p, a target and -E, or --workspace for all tests"
 exec = ["cargo", "xtask", "test"]
 arguments = "required"
 environment = { CARGO_INCREMENTAL = "1", DEVKIT_RUN_RESULT = "json" }
@@ -106,12 +106,6 @@ arguments = "required"
 result = "exit"
 cache = "none"
 
-[operations.test]
-source = "snapshot"
-description = "Run the full test suite"
-exec = ["cargo", "xtask", "test"]
-result = "exit"
-
 [operations.build]
 source = "snapshot"
 description = "Build selected targets"
@@ -127,7 +121,7 @@ exec = ["cargo", "xtask", "doctor"]
 result = "exit"
 
 [operations.gen]
-description = "Refresh generated files"
+description = "Refresh generated files or compare them with --check"
 exec = ["cargo", "xtask", "gen"]
 result = "exit"
 
@@ -163,12 +157,6 @@ source = "snapshot"
 description = "Measure test coverage"
 exec = ["cargo", "xtask", "coverage"]
 arguments = "required"
-result = "exit"
-
-[operations.gen_check]
-source = "snapshot"
-description = "Check generated files without writing"
-exec = ["cargo", "xtask", "gen", "--check"]
 result = "exit"
 
 [operations.run]

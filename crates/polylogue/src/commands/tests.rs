@@ -434,3 +434,16 @@ fn no_flag_name_has_two_units() {
         .collect();
     assert!(twice.is_empty(), "{twice:#?}");
 }
+
+#[test]
+fn serialized_operations_have_distinct_nonempty_names() {
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_str(&crate::operation_table().unwrap()).unwrap();
+    assert!(!rows.is_empty());
+    let mut names = std::collections::BTreeSet::new();
+    for row in &rows {
+        let name = row["name"].as_str().expect("operation name");
+        assert!(!name.trim().is_empty(), "{row}");
+        assert!(names.insert(name), "duplicate operation {name}");
+    }
+}
