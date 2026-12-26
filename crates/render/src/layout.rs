@@ -212,11 +212,11 @@ fn visit_message(
                 return pair
                     .result
                     .as_ref()
-                    .filter(|result| presentation_text_visible(&result.block, options))
+                    .filter(|result| visible_text(&result.block, options).is_some())
                     .and_then(|result| facts.alternates.mark_for(&result.source, options))
                     .cloned();
             }
-            if !presentation_text_visible(block, options) {
+            if visible_text(block, options).is_none() {
                 return None;
             }
             facts.alternates.mark_for(&source, options).cloned()
@@ -536,15 +536,16 @@ fn block_items(
         return Ok(true);
     }
     if !facts.tool_pairs.contains_key(&ordinal)
-        && presentation_text_visible(block, options)
+        && visible_text(block, options).is_some()
         && !alternate_indicator(&source, options, facts, visit)
     {
         return Ok(false);
     }
-    let presented = presentation_block(block, &source, options, facts)?;
-    let block = presented.as_ref();
+    let replacement = alternate_text(block, &source, options, facts)?;
     let kind = match block {
-        Block::Text { text } => ItemKind::Text { text: text.clone() },
+        Block::Text { text } => ItemKind::Text {
+            text: replacement.unwrap_or_else(|| text.clone()),
+        },
         Block::Thinking {
             text,
             summary,
@@ -554,11 +555,17 @@ fn block_items(
             if options.thinking() == Expansion::None {
                 return Ok(true);
             }
+            let words = replacement
+                .as_ref()
+                .or(text.as_ref())
+                .or(summary.as_ref())
+                .map(|text| ValueState::known(text.split_whitespace().count() as u64))
+                .unwrap_or_default();
             // The reasoning when it was kept, else its summary.
             let content = match (text, summary) {
-                (Some(text), _) if options.thinking() == Expansion::Full => {
-                    ThinkingContent::Text { text: text.clone() }
-                }
+                (Some(text), _) if options.thinking() == Expansion::Full => ThinkingContent::Text {
+                    text: replacement.unwrap_or_else(|| text.clone()),
+                },
                 (None, Some(summary)) if options.thinking() == Expansion::Full => {
                     ThinkingContent::Summary {
                         text: summary.clone(),
@@ -570,68 +577,57 @@ fn block_items(
                 (None, None) if signature.is_some() => ThinkingContent::Encrypted,
                 (None, None) => ThinkingContent::Absent { blocks: 1 },
             };
-            ItemKind::Thinking {
-                words: text
-                    .as_ref()
-                    .or(summary.as_ref())
-                    .map(|text| ValueState::known(text.split_whitespace().count() as u64))
-                    .unwrap_or_default(),
-                content,
-            }
+            ItemKind::Thinking { words, content }
         }
         Block::ToolCall { .. } | Block::ToolResult { .. } => {
             if options.tools() == Expansion::None {
                 return Ok(true);
             }
-            if let Some(pair) = facts.tool_pairs.get(&ordinal) {
+            let pair = facts.tool_pairs.get(&ordinal);
+            let (call, result, replacement) = if let Some(pair) = pair {
                 pair.validate()?;
                 if pair.emit_at != source.reference {
                     return Ok(true);
                 }
-                let result = pair
-                    .result
-                    .as_ref()
-                    .map(|result| presentation_block(&result.block, &result.source, options, facts))
-                    .transpose()?;
-                if options.tools() == Expansion::Full
-                    && let Some(result) = &pair.result
-                    && !alternate_indicator(&result.source, options, facts, visit)
-                {
-                    return Ok(false);
-                }
-                let mut call = call_item(Some(&pair.call.block), result.as_deref(), options);
+                let result = pair.result.as_ref().map(|r| (&r.block, &r.source));
+                let replacement = if let Some((block, source)) = result {
+                    let replacement = alternate_text(block, source, options, facts)?;
+                    if options.tools() == Expansion::Full
+                        && !alternate_indicator(source, options, facts, visit)
+                    {
+                        return Ok(false);
+                    }
+                    replacement
+                } else {
+                    None
+                };
+                (Some(&pair.call.block), result, replacement)
+            } else if matches!(block, Block::ToolCall { .. }) {
+                (Some(block), None, None)
+            } else {
+                (None, Some((block, &source)), replacement)
+            };
+            let mut call = call_item(call, result.map(|(block, _)| block), replacement, options);
+            if let Some(pair) = pair {
                 if !matches!(pair.duration_ms, ValueState::Unknown { .. }) {
                     call.duration_ms = pair.duration_ms.clone();
                 }
                 call.error_line = pair.error_line.clone().or(call.error_line);
                 call.output_file = pair.output_file.clone();
                 call.result_source = pair.result.as_ref().map(|r| r.source.clone());
-                if !visit(ReadItem {
-                    source: pair.call.source.clone(),
-                    kind: ItemKind::Call {
-                        call: Box::new(call),
-                    },
-                }) {
-                    return Ok(false);
-                }
-                if let Some(result) = &pair.result {
-                    return result_extras(&result.block, &result.source, options, visit);
-                }
-                return Ok(true);
             }
-            let call = match block {
-                Block::ToolCall { .. } => call_item(Some(block), None, options),
-                _ => call_item(None, Some(block), options),
-            };
             if !visit(ReadItem {
-                source: source.clone(),
+                source: pair.map_or(&source, |p| &p.call.source).clone(),
                 kind: ItemKind::Call {
                     call: Box::new(call),
                 },
             }) {
                 return Ok(false);
             }
-            return result_extras(block, &source, options, visit);
+            return match result {
+                Some((block, source)) => result_extras(block, source, options, visit),
+                None => Ok(true),
+            };
         }
         Block::Image(attachment) | Block::File(attachment) => attachment_item(attachment),
         // The ciphertext stays in the stored record and is no reading.
@@ -693,7 +689,12 @@ fn result_extras(
     }
     Ok(true)
 }
-fn call_item(call: Option<&Block>, result: Option<&Block>, options: &ReadOptions) -> CallItem {
+fn call_item(
+    call: Option<&Block>,
+    result: Option<&Block>,
+    replacement: Option<String>,
+    options: &ReadOptions,
+) -> CallItem {
     let full = options.tools() == Expansion::Full;
     let (call_id, tool, action, input, target) = match call {
         Some(Block::ToolCall {
@@ -767,7 +768,12 @@ fn call_item(call: Option<&Block>, result: Option<&Block>, options: &ReadOptions
             None,
         ),
     };
-    let output_excerpt = output.and_then(|text| excerpt_output(text, options.output_lines()));
+    let output = replacement
+        .map(std::borrow::Cow::Owned)
+        .or_else(|| output.map(std::borrow::Cow::Borrowed));
+    let output_excerpt = output
+        .as_deref()
+        .and_then(|text| excerpt_output(text, options.output_lines()));
     CallItem {
         orphan: call.is_none(),
         call_id: call_id.or_else(|| match result {
@@ -799,7 +805,7 @@ fn call_item(call: Option<&Block>, result: Option<&Block>, options: &ReadOptions
         input,
         output: output
             .filter(|_| output_excerpt.is_none())
-            .map(str::to_owned),
+            .map(std::borrow::Cow::into_owned),
         output_excerpt,
         output_file: None,
         result_source: None,
@@ -886,17 +892,20 @@ fn absent_thinking(source: Source, blocks: u64) -> ReadItem {
 
 /// Whether a text body is visible after the view filter. Record membership,
 /// harness authorship and branch visibility remain decided by the view filter.
-fn presentation_text_visible(block: &Block, options: &ReadOptions) -> bool {
-    options.text_kind_visible(block.kind())
-        && matches!(
-            block,
-            Block::Text { .. }
-                | Block::Thinking { text: Some(_), .. }
-                | Block::ToolResult {
-                    output: Some(_),
-                    ..
-                }
-        )
+fn visible_text<'a>(block: &'a Block, options: &ReadOptions) -> Option<&'a str> {
+    if !options.text_kind_visible(block.kind()) {
+        return None;
+    }
+    match block {
+        Block::Text { text }
+        | Block::Thinking {
+            text: Some(text), ..
+        }
+        | Block::ToolResult {
+            output: Some(text), ..
+        } => Some(text),
+        _ => None,
+    }
 }
 /// Keep a mapped body together in the same text item so the pager still
 /// sees one source and can split an arbitrarily long translation.
@@ -904,10 +913,15 @@ fn beside(original: &str, alternate: &str) -> String {
     let mut table = String::from("| Original | Alternate |\n| --- | --- |");
     let mut left = original.split('\n');
     let mut right = alternate.split('\n');
-    let cell = |text: &str| {
-        text.replace('\\', "\\\\")
-            .replace('|', "\\|")
-            .replace('\r', "&#13;")
+    let cell = |table: &mut String, text: &str| {
+        for c in text.chars() {
+            match c {
+                '\\' => table.push_str("\\\\"),
+                '|' => table.push_str("\\|"),
+                '\r' => table.push_str("&#13;"),
+                _ => table.push(c),
+            }
+        }
     };
     loop {
         let pair = (left.next(), right.next());
@@ -915,56 +929,29 @@ fn beside(original: &str, alternate: &str) -> String {
             break;
         }
         table.push_str("\n| ");
-        table.push_str(&cell(pair.0.unwrap_or_default()));
+        cell(&mut table, pair.0.unwrap_or_default());
         table.push_str(" | ");
-        table.push_str(&cell(pair.1.unwrap_or_default()));
+        cell(&mut table, pair.1.unwrap_or_default());
         table.push_str(" |");
     }
     table
 }
 
-fn presentation_block<'a>(
-    block: &'a Block,
+fn alternate_text(
+    block: &Block,
     source: &Source,
     options: &ReadOptions,
     facts: &LayoutFacts,
-) -> Result<std::borrow::Cow<'a, Block>, ReadError> {
-    use std::borrow::Cow;
-    if !presentation_text_visible(block, options) {
-        return Ok(Cow::Borrowed(block));
-    }
-    let text = match block {
-        Block::Text { text }
-        | Block::Thinking {
-            text: Some(text), ..
-        }
-        | Block::ToolResult {
-            output: Some(text), ..
-        } => text,
-        _ => return Ok(Cow::Borrowed(block)),
+) -> Result<Option<String>, ReadError> {
+    let Some(text) = visible_text(block, options) else {
+        return Ok(None);
     };
     match facts.alternates.apply(source, text, options)? {
-        Cow::Borrowed(_) => Ok(Cow::Borrowed(block)),
-        Cow::Owned(replacement) => {
-            let text = if options.beside {
-                beside(text, &replacement)
-            } else {
-                replacement
-            };
-            let mut presented = block.clone();
-            match &mut presented {
-                Block::Text { text: field }
-                | Block::Thinking {
-                    text: Some(field), ..
-                }
-                | Block::ToolResult {
-                    output: Some(field),
-                    ..
-                } => *field = text,
-                _ => unreachable!("text body kind is unchanged"),
-            }
-            Ok(Cow::Owned(presented))
+        std::borrow::Cow::Borrowed(_) => Ok(None),
+        std::borrow::Cow::Owned(replacement) if options.beside => {
+            Ok(Some(beside(text, &replacement)))
         }
+        std::borrow::Cow::Owned(replacement) => Ok(Some(replacement)),
     }
 }
 fn alternate_indicator(

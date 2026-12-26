@@ -1889,6 +1889,17 @@ fn alternates_replace_thinking_and_remote_tool_output_at_their_sources() {
             .unwrap(),
         original
     );
+    let beside = layout(
+        original.clone(),
+        &ReadOptions {
+            beside: true,
+            ..options.clone()
+        },
+        &facts,
+    );
+    assert!(beside.iter().any(|i| matches!(&i.kind, ItemKind::Call { call }
+        if call.output.as_deref() == Some("| Original | Alternate |\n| --- | --- |\n| original result | translated result |")
+        && call.result_source.as_ref()==Some(&result_source))));
     let items = layout(original, &options, &facts);
     assert!(items.iter().any(|i| matches!(&i.kind, ItemKind::Thinking { content: ThinkingContent::Text { text }, .. } if text == "translated thinking")));
     assert!(items.iter().any(|i| matches!(&i.kind, ItemKind::Call { call } if call.output.as_deref()==Some("translated result") && call.result_source.as_ref()==Some(&result_source))));
