@@ -317,10 +317,15 @@ impl<'a> InputWriter<'a> {
         let body = std::mem::take(&mut self.body);
         let op = match self.head {
             Some(head) if self.bytes == 0 => Op::Seen {
+                compared: false,
                 over: head,
                 point: head,
             },
-            Some(to) => Op::Append { to, body },
+            Some(to) => Op::Append {
+                to,
+                body,
+                end_only: None,
+            },
             None => Op::Replace {
                 over: None,
                 first: true,

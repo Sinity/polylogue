@@ -134,6 +134,21 @@ fn regrowth_after_truncation_within_the_stored_bytes_keeps_the_chain() {
     }
 }
 
+/// Text in which no long range occurs twice, so none of it is stored once
+/// for two places.
+fn distinct(seed: usize, bytes: usize) -> String {
+    use std::fmt::Write as _;
+    let mut random = vec![0; bytes / 2];
+    blake3::Hasher::new()
+        .update(&seed.to_le_bytes())
+        .finalize_xof()
+        .fill(&mut random);
+    random.iter().fold(String::new(), |mut text, byte| {
+        write!(text, "{byte:02x}").unwrap();
+        text
+    })
+}
+
 /// Lines added to a long file compare the end of what is stored, not all of
 /// it each time. All of it is compared again once the file has grown by a
 /// sixteenth, and once more when a walk finds it at rest.
@@ -141,7 +156,7 @@ fn regrowth_after_truncation_within_the_stored_bytes_keeps_the_chain() {
 fn appends_to_a_long_file_compare_it_whole_only_as_it_grows() {
     let w = ClaudeHome::new();
     let (mut engine, _lock) = w.engine(64 << 20);
-    let line = |n: usize, bytes: usize| user(&format!("u{n}"), "long", &"x".repeat(bytes));
+    let line = |n: usize, bytes: usize| user(&format!("u{n}"), "long", &distinct(n, bytes));
     let mut compared = |bytes: &str| {
         w.append("long.jsonl", bytes);
         let report = engine.run_until_idle().unwrap();
@@ -163,19 +178,23 @@ fn appends_to_a_long_file_compare_it_whole_only_as_it_grows() {
     assert_eq!(compared(&line(4, 100)), 4096);
 
     let length = fs::metadata(w.file("long.jsonl")).unwrap().len();
-    let at_rest = engine.run_until_idle().unwrap();
-    assert_eq!(at_rest.file_capture.prefix_bytes, length, "all, at rest");
-    assert_eq!(at_rest.bytes_stored, 0);
+    drop((engine, _lock));
+    let (mut engine, _lock) = w.engine(64 << 20);
+    let restarted = engine.run_until_idle().unwrap();
+    assert_eq!(restarted.file_capture.prefix_bytes, length, "all of it");
+    assert_eq!(restarted.bytes_stored, 0);
+    drop((engine, _lock));
+    let (mut engine, _lock) = w.engine(64 << 20);
     let again = engine.run_until_idle().unwrap();
     assert_eq!(again.file_capture.prefix_bytes, 0, "and only once");
 }
 
 /// A long file changed in its middle and then appended to is taken for an
-/// append at first. The comparison at rest finds the change, also when the
-/// engine stopped in between, and the file is stored as rewritten. The
+/// append at first. The whole comparison after more growth or a restart finds
+/// the change, and the file is stored as rewritten. The
 /// bytes stored before stay in the archive.
 #[test]
-fn a_long_file_changed_in_its_middle_is_found_at_rest() {
+fn a_long_file_changed_in_its_middle_is_found_by_growth_or_a_restart() {
     use std::io::Read as _;
     use std::sync::Arc;
     for restarts in [false, true] {
@@ -196,13 +215,13 @@ fn a_long_file_changed_in_its_middle_is_found_at_rest() {
                 .unwrap();
             (report, known)
         };
-        let long = user("u1", "middle", &"x".repeat(5 << 20));
+        let long = user("u1", "middle", &distinct(1, 5 << 20));
         let before = user("u0", "middle", "the first line") + &long;
         w.append("middle.jsonl", &before);
         let (_, old) = run(&mut running);
 
         let last = assistant("a0", "middle", "the last line");
-        let changed = user("u0", "middle", "the first lime") + &long + &last;
+        let mut changed = user("u0", "middle", "the first lime") + &long + &last;
         fs::write(&path, &changed).unwrap();
         let (report, appended) = run(&mut running);
         assert_eq!(report.bytes_stored, last.len() as u64);
@@ -210,9 +229,17 @@ fn a_long_file_changed_in_its_middle_is_found_at_rest() {
 
         if restarts {
             running = None;
+        } else {
+            let more = user("u2", "middle", &distinct(2, 400 << 10));
+            w.append("middle.jsonl", &more);
+            changed.push_str(&more);
         }
-        let (at_rest, new) = run(&mut running);
-        assert_eq!(at_rest.bytes_stored, changed.len() as u64);
+        let (whole, new) = run(&mut running);
+        assert!(
+            whole.bytes_stored > 0 && whole.bytes_stored < changed.len() as u64 / 4,
+            "only the parts around the change are new: {}",
+            whole.bytes_stored
+        );
         assert_ne!(new.chain, old.chain, "stored as rewritten");
         assert_eq!(w.texts("middle").first().unwrap(), "the first lime");
 

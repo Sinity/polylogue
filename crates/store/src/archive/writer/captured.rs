@@ -402,9 +402,11 @@ fn store_item(
     // and what the observation says.
     let mut new = None;
     let mut bytes = None;
+    let mut compared_length = None;
     let (point, found) = match &item.op {
-        Op::Append { to, body } => {
+        Op::Append { to, body, end_only } => {
             newest_is(latest, Some(*to))?;
+            compared_length = *end_only;
             let point = RevisionPoint {
                 number: seen.map_or(to.number, |_| next),
                 chain: to.chain,
@@ -455,7 +457,11 @@ fn store_item(
             bytes = same.is_none().then_some((0, body));
             (point, Some(Found::Stored(kind, point)))
         }
-        Op::Seen { over, point } => {
+        Op::Seen {
+            over,
+            point,
+            compared,
+        } => {
             newest_is(latest, Some(*over))?;
             let stored: bool = tx.scalar(
                 "SELECT EXISTS(SELECT 1 FROM inputs.revision
@@ -464,6 +470,9 @@ fn store_item(
             )?;
             if !stored {
                 return Err(StoreError::invalid("observed revision point is not stored"));
+            }
+            if *compared {
+                input_rows::compared(tx, input, point.number)?;
             }
             let found = if imported {
                 Found::Stored(RevisionKind::Imported, *point)
@@ -485,7 +494,7 @@ fn store_item(
     };
     if let Some(kind) = new {
         input_rows::input(tx, input, &item.input.format)?;
-        input_rows::revision(tx, input, kind, point, seen, seq)?;
+        input_rows::revision(tx, input, kind, point, compared_length, seen, seq)?;
         if kind != RevisionKind::Appended && point.chain == point.number {
             input_rows::chain(tx, input, point.number, seq)?;
         }

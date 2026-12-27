@@ -1,0 +1,381 @@
+//! Appends to a rollout over 4 MiB: the end alone is compared at each, and
+//! all of the file and of what is stored at the latest five minutes after.
+
+use super::*;
+use polylogue_testkit::ClaudeHome;
+use std::io::Write as _;
+
+const INPUT: &str = "codex:rollout:long@test-machine";
+const END: u64 = read::OWNED_APPEND_TAIL_BYTES;
+
+fn answer(id: &str, text: &str) -> String {
+    format!(
+        "{{\"type\":\"response_item\",\"payload\":{{\"id\":\"{id}\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{text}\"}}]}}}}\n"
+    )
+}
+
+struct Long {
+    home: ClaudeHome,
+    running: Option<(crate::Engine, polylogue_store::ArchiveLock)>,
+    path: PathBuf,
+    /// What the file holds.
+    bytes: String,
+}
+
+impl Long {
+    /// A rollout of about 5 MiB, no part of which occurs twice, stored.
+    fn stored() -> Self {
+        let home = ClaudeHome::new();
+        let sessions = home.home.join(".codex/sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let mut bytes = String::from("{\"type\":\"session_meta\",\"payload\":{\"id\":\"long\"}}\n");
+        let mut n = 0;
+        while bytes.len() < 5 << 20 {
+            let mut random = [0; 2048];
+            blake3::Hasher::new()
+                .update(&u64::to_le_bytes(n))
+                .finalize_xof()
+                .fill(&mut random);
+            let text: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+            bytes.push_str(&answer(&format!("m{n}"), &text));
+            n += 1;
+        }
+        let path = sessions.join("rollout-long.jsonl");
+        std::fs::write(&path, &bytes).unwrap();
+        let mut long = Self {
+            running: Some(engine_of(&home)),
+            home,
+            path,
+            bytes,
+        };
+        assert_eq!(long.pass().bytes_stored, long.length());
+        long
+    }
+
+    fn length(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    fn engine(&mut self) -> &mut crate::Engine {
+        &mut self.running.as_mut().unwrap().0
+    }
+
+    fn look(&mut self) -> Report {
+        self.engine().run_until_idle().unwrap()
+    }
+
+    fn pass(&mut self) -> Report {
+        let report = self.look();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        report
+    }
+
+    fn append(&mut self, more: &str) {
+        self.bytes.push_str(more);
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&self.path)
+            .unwrap()
+            .write_all(more.as_bytes())
+            .unwrap();
+    }
+
+    /// Changes one byte near the start, in place and to the same length.
+    fn edit(&mut self, from: char, to: char) {
+        use std::os::unix::fs::FileExt as _;
+        let at = self.bytes.find(&format!("\"m1{from}")).unwrap() + 3;
+        self.bytes.replace_range(at..=at, &to.to_string());
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&self.path)
+            .unwrap();
+        file.write_all_at(to.to_string().as_bytes(), at as u64)
+            .unwrap();
+    }
+
+    fn restart(&mut self) {
+        self.running = None;
+        self.running = Some(engine_of(&self.home));
+    }
+
+    /// Five minutes pass, and nothing happens to the file.
+    fn time_passes(&mut self) {
+        self.engine()
+            .capture
+            .compare_whole_at(Instant::now() + COMPARED_WITHIN);
+    }
+
+    fn due_at(&mut self) -> Option<Instant> {
+        let path = self.path.clone();
+        self.engine().capture.to_compare.get(&path).copied()
+    }
+
+    fn chains(&self) -> i64 {
+        self.home.count(&format!(
+            "SELECT count(DISTINCT chain) AS n FROM inputs.revision WHERE input = '{INPUT}'"
+        ))
+    }
+
+    /// Whether the archive says of the newest revision that only the end
+    /// before it was compared.
+    fn end_only(&self) -> bool {
+        self.home.count(&format!(
+            "SELECT coalesce(compared_length < length, 0) AS n FROM inputs.revision
+             WHERE input = '{INPUT}' ORDER BY number DESC LIMIT 1"
+        )) == 1
+    }
+
+    /// How many revisions `status --verify` says were not compared whole.
+    fn marked(&mut self) -> u64 {
+        let engine = self.engine();
+        let found =
+            polylogue_store::verify::verify(&engine.reads, &engine.blobs, None, &mut |_| Ok(()))
+                .unwrap();
+        assert!(found.problems.is_empty(), "{:?}", found.problems);
+        found.counts.end_only_revisions
+    }
+
+    /// Whether the newest chain holds what the file does.
+    fn holds_the_file(&mut self) -> bool {
+        let engine = self.engine();
+        let reader = engine.reads.reader().unwrap();
+        let newest = reader.latest_chain(INPUT).unwrap().unwrap();
+        let stored = reader
+            .stored_range(INPUT, newest.chain, 0, newest.stored, &engine.blobs)
+            .unwrap();
+        drop(reader);
+        stored == self.bytes.as_bytes()
+    }
+}
+
+#[test]
+fn continuous_appends_compare_the_end_until_the_first_ones_time_comes() {
+    let mut long = Long::stored();
+    long.append(&answer("a0", "one"));
+    let work = long.pass().file_capture;
+    assert_eq!(work.provider_prefix_bytes, END);
+    assert_eq!(work.prefix_encoded_bytes, 0);
+    assert!(long.end_only());
+    let due = long.due_at().unwrap();
+    assert!(due <= Instant::now() + COMPARED_WITHIN);
+    assert!(long.engine().capture.wakes_at().unwrap() <= due);
+    for n in 1..5 {
+        long.append(&answer(&format!("a{n}"), "more"));
+        assert_eq!(long.pass().file_capture.provider_prefix_bytes, END);
+        assert_eq!(long.due_at(), Some(due), "a later append moves no deadline");
+    }
+
+    // One more append arrives as the time comes.
+    long.time_passes();
+    let stored = long.length();
+    long.append(&answer("a5", "last"));
+    let work = long.pass().file_capture;
+    assert_eq!(work.provider_prefix_bytes, stored);
+    assert!(work.prefix_encoded_bytes > 0, "the archive is checked too");
+    assert_eq!(long.due_at(), None);
+    assert!(!long.end_only());
+    assert_eq!(long.chains(), 1);
+    assert!(long.holds_the_file());
+}
+
+#[test]
+fn a_long_rollout_at_rest_is_compared_whole_without_an_event() {
+    let mut long = Long::stored();
+    long.append(&answer("a0", "one"));
+    long.pass();
+    assert_eq!(long.pass().file_capture.provider_prefix_bytes, 0);
+    assert!(long.engine().capture.quiet());
+    long.time_passes();
+    assert!(!long.engine().capture.quiet());
+    let report = long.pass();
+    assert_eq!(report.file_capture.provider_prefix_bytes, long.length());
+    assert!(report.file_capture.prefix_encoded_bytes > 0);
+    assert_eq!(report.bytes_stored, 0);
+    assert!(!long.end_only());
+    assert_eq!(long.due_at(), None);
+    let again = long.pass().file_capture;
+    assert_eq!(again.provider_prefix_bytes, 0, "and only once");
+}
+
+#[test]
+fn a_quarter_of_growth_compares_a_long_rollout_whole() {
+    let mut long = Long::stored();
+    let whole = long.length();
+    let mut n = 0;
+    loop {
+        let stored = long.length();
+        long.append(&answer(&format!("a{n}"), &format!("{n:x}").repeat(400_000)));
+        let compared = long.pass().file_capture.provider_prefix_bytes;
+        if (long.length() - whole) * 4 >= whole {
+            assert_eq!(compared, stored);
+            break;
+        }
+        assert_eq!(compared, END);
+        n += 1;
+    }
+    assert!(n > 1, "several appends together made the quarter");
+    assert!(!long.end_only());
+}
+
+/// An early edit that comes with an append is taken for an append at first.
+/// The archive says that it was not compared whole, and the whole
+/// comparison stores the file as rewritten.
+#[test]
+fn a_rewrite_before_the_end_is_found_when_time_passes_or_after_a_restart() {
+    for restarts in [false, true] {
+        let mut long = Long::stored();
+        long.edit('1', '9');
+        let more = answer("a0", "one");
+        long.append(&more);
+        assert_eq!(long.pass().bytes_stored, more.len() as u64);
+        assert_eq!(long.chains(), 1);
+        assert!(long.end_only());
+        assert!(!long.holds_the_file());
+        if restarts {
+            long.restart();
+        } else {
+            long.time_passes();
+        }
+        long.pass();
+        assert_eq!(long.chains(), 2, "restarts: {restarts}");
+        assert!(long.holds_the_file());
+        assert!(!long.end_only());
+        assert_eq!(long.marked(), 1, "the mixed version stays marked");
+    }
+}
+
+#[test]
+fn a_rewrite_changed_back_is_compared_with_what_was_stored() {
+    // Before the whole comparison: the file is what the archive holds.
+    let mut long = Long::stored();
+    long.edit('1', '9');
+    long.append(&answer("a0", "one"));
+    long.pass();
+    long.edit('9', '1');
+    long.pass();
+    assert_eq!(long.chains(), 1);
+    assert!(!long.end_only());
+    assert!(long.holds_the_file());
+
+    // After it: the file returns to the version stored first.
+    long.edit('1', '9');
+    long.append(&answer("a1", "two"));
+    long.pass();
+    long.time_passes();
+    long.pass();
+    assert_eq!(long.chains(), 2);
+    long.edit('9', '1');
+    let report = long.pass();
+    assert_eq!(report.bytes_stored, 0);
+    let mixed = "SELECT count(*) AS n FROM inputs.revision WHERE compared_length < length";
+    assert_eq!(
+        long.home.count(mixed),
+        0,
+        "a file held exactly that version"
+    );
+}
+
+#[test]
+fn damage_to_stored_bytes_is_reported_by_the_whole_comparison() {
+    for restarts in [false, true] {
+        let mut long = Long::stored();
+        let engine = long.engine();
+        let chain = engine.archive.stored_chain(INPUT, 1, 5 << 20).unwrap();
+        let first = &chain.extents().unwrap()[0];
+        let segment = engine.blobs.root().join(first.segment());
+        let mut bytes = std::fs::read(&segment).unwrap();
+        bytes[first.stored_end() as usize - 1] ^= 1;
+        std::fs::write(&segment, bytes).unwrap();
+
+        long.append(&answer("a0", "one"));
+        long.pass();
+        if restarts {
+            long.restart();
+        } else {
+            long.time_passes();
+        }
+        let report = long.look();
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert!(long.end_only(), "not taken for compared");
+        // Later appends are not accepted over the damage.
+        long.append(&answer("a1", "two"));
+        let report = long.look();
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert_eq!(report.bytes_stored, 0);
+    }
+}
+
+#[test]
+fn a_rollout_gone_before_its_whole_comparison_stays_marked() {
+    let mut long = Long::stored();
+    long.append(&answer("a0", "one"));
+    long.pass();
+    std::fs::remove_file(&long.path).unwrap();
+    long.time_passes();
+    long.pass();
+    long.restart();
+    let report = long.pass();
+    assert_eq!(report.file_capture.provider_prefix_bytes, 0);
+    assert!(long.end_only());
+
+    std::fs::write(&long.path, &long.bytes).unwrap();
+    let report = long.pass();
+    assert_eq!(report.file_capture.provider_prefix_bytes, long.length());
+    assert!(!long.end_only());
+}
+
+#[test]
+fn a_truncated_replaced_or_copied_long_rollout_is_compared_whole() {
+    let mut long = Long::stored();
+    // Another copy of the input stores more of it than this file had.
+    let copy = long.path.with_file_name("rollout-copy.jsonl");
+    let more = answer("a0", "one");
+    std::fs::write(&copy, long.bytes.clone() + &more).unwrap();
+    let report = long.pass();
+    assert_eq!(report.file_capture.provider_prefix_bytes, long.length());
+    assert_eq!(report.bytes_stored, more.len() as u64);
+    std::fs::remove_file(&copy).unwrap();
+    long.append(&more);
+    long.append(&answer("a1", "two"));
+    let stored = long.length() - answer("a1", "two").len() as u64;
+    assert_eq!(long.pass().file_capture.provider_prefix_bytes, stored);
+
+    // Truncated, then longer than before under another inode.
+    let keep = long.bytes.len() - more.len();
+    long.bytes.truncate(keep);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&long.path)
+        .unwrap()
+        .set_len(keep as u64)
+        .unwrap();
+    assert!(long.pass().file_capture.provider_prefix_bytes >= keep as u64);
+    assert_eq!(long.chains(), 1);
+    long.bytes.push_str(&answer("a1", "two"));
+    let new = long.path.with_file_name("new");
+    std::fs::write(&new, &long.bytes).unwrap();
+    std::fs::rename(&new, &long.path).unwrap();
+    assert!(long.pass().file_capture.provider_prefix_bytes >= long.length() - more.len() as u64);
+    assert!(!long.end_only());
+}
+
+/// The local file a record names is collected although the record came in
+/// two appends, each with only the end before it compared.
+#[test]
+fn a_record_split_between_appends_of_a_long_rollout_keeps_its_local_file() {
+    let mut long = Long::stored();
+    let image = long.home.dir.path().join("kept.png");
+    std::fs::write(&image, b"an image").unwrap();
+    let row = serde_json::json!({"type": "event_msg", "payload": {
+        "type": "user_message", "message": "x".repeat(200_000), "local_images": [image]
+    }});
+    let row = format!("{row}\n");
+    let (head, rest) = row.split_at(row.len() - 10);
+    let files = "SELECT count(*) AS n FROM inputs.input WHERE origin = 'codex-local-file'";
+    long.append(head);
+    assert_eq!(long.pass().file_capture.provider_prefix_bytes, END);
+    assert_eq!(long.home.count(files), 0);
+    long.append(rest);
+    assert_eq!(long.pass().file_capture.provider_prefix_bytes, END);
+    assert_eq!(long.home.count(files), 1);
+}

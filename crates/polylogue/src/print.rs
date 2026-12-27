@@ -985,6 +985,14 @@ pub fn verification(found: &polylogue_store::verify::Verification, _style: TextS
         counts.blobs,
         counts.blob_bytes
     );
+    if counts.end_only_revisions > 0 {
+        writeln!(
+            out,
+            "revisions not yet compared whole with their file: {}",
+            counts.end_only_revisions
+        )
+        .expect("writing to a String");
+    }
     writeln!(
         out,
         "blobs checked: {} ({} bytes, {} stored), {} with problems",

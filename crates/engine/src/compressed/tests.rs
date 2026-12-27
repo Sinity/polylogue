@@ -367,7 +367,7 @@ fn a_zstd_append_and_its_observation_survive_interruption_together() {
             let facts = FileFacts::of(&std::fs::metadata(&path).unwrap());
             let work = e
                 .capture
-                .compare_file(&found, facts, false, false, &mut Report::default())
+                .compare_file(&found, facts, false, &mut Report::default())
                 .unwrap()
                 .expect("the append is seen");
             fault::arm(point, "", Action::Fail, 0, 1);
@@ -784,7 +784,7 @@ fn plain_and_compressed_appends_prove_every_prior_rollout_extent() {
 /// Distinct occurrences still consume every source byte. Deduplicated
 /// segment ranges are checked once per comparison, even on a long file.
 #[test]
-fn growing_provider_rechecks_each_distinct_blob_on_every_append() {
+fn growing_provider_rechecks_each_distinct_blob_on_every_whole_comparison() {
     let w = ClaudeHome::new();
     let dir = w.home.join(".codex/sessions");
     std::fs::create_dir_all(&dir).unwrap();
@@ -812,6 +812,8 @@ fn growing_provider_rechecks_each_distinct_blob_on_every_append() {
             .unwrap()
             .write_all(suffix.as_bytes())
             .unwrap();
+        // As after a restart: it is compared whole, however long it is.
+        e.capture.locations.get_mut(&path).unwrap().compared = None;
         let pass = e.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{:?}", pass.errors);
         let work = pass.file_capture;
@@ -856,6 +858,7 @@ fn growing_provider_rechecks_each_distinct_blob_on_every_append() {
         .unwrap()
         .write_all(answer("after", "damage").as_bytes())
         .unwrap();
+    e.capture.locations.get_mut(&path).unwrap().compared = None;
     let pass = e.run_until_idle().unwrap();
     assert_eq!(pass.errors.len(), 1);
     assert_eq!(pass.bytes_stored, 0);
@@ -1243,7 +1246,7 @@ fn a_rollout_that_moved_while_it_was_read_is_looked_at_again() {
     let mut pass = Report::default();
     let first = engine
         .capture
-        .compare_file(&moving, facts, false, false, &mut pass)
+        .compare_file(&moving, facts, false, &mut pass)
         .unwrap()
         .expect("a new rollout is captured");
     // Invalidate the compared sample without a size increase: the changed
@@ -1341,9 +1344,11 @@ fn repeated_media_across_rollout_extents() {
     assert!(pass.errors.is_empty(), "{pass:?}");
     file.write_all(b"\n").unwrap();
     std::fs::write(dir.join("rollout-fork.jsonl.zst"), &encoded).unwrap();
+    // As after a restart: all of the long prefix is compared.
+    e.capture.locations.get_mut(&path).unwrap().compared = None;
     let pass = e.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
-    // Even the one-byte append proves the whole old prefix. A repeated
+    // The one-byte append then proves the whole old prefix. A repeated
     // media range need only be read from its segment once in this pass.
     let verified = pass.file_capture;
     assert_eq!(

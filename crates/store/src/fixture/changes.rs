@@ -168,6 +168,7 @@ impl crate::archive::writer::ArchiveSender {
                         Op::Append {
                             to,
                             body: body(from)?,
+                            end_only: None,
                         },
                         batch.observation,
                     )
@@ -176,11 +177,25 @@ impl crate::archive::writer::ArchiveSender {
                     let to =
                         head.ok_or_else(|| StoreError::invalid("a continuation needs a revision"))?;
                     let body = body(to.length)?;
-                    (Op::Append { to, body }, None)
+                    (
+                        Op::Append {
+                            to,
+                            body,
+                            end_only: None,
+                        },
+                        None,
+                    )
                 }
                 Change::Unchanged if head.is_some() => {
                     let point = head.expect("matched");
-                    (Op::Seen { over: point, point }, batch.observation)
+                    (
+                        Op::Seen {
+                            over: point,
+                            point,
+                            compared: false,
+                        },
+                        batch.observation,
+                    )
                 }
                 Change::Observed { revision, chain } => {
                     let point = RevisionPoint {
@@ -189,7 +204,14 @@ impl crate::archive::writer::ArchiveSender {
                         length: batch.length,
                     };
                     let over = head.unwrap_or(point);
-                    (Op::Seen { over, point }, batch.observation)
+                    (
+                        Op::Seen {
+                            over,
+                            point,
+                            compared: false,
+                        },
+                        batch.observation,
+                    )
                 }
                 Change::Disappeared => {
                     let over = head
@@ -206,7 +228,7 @@ impl crate::archive::writer::ArchiveSender {
                     (Op::Replace { over, first, body }, batch.observation)
                 }
             };
-            if let Op::Append { to, body } = &op {
+            if let Op::Append { to, body, .. } = &op {
                 heads.insert(
                     batch.input.id.clone(),
                     Some(RevisionPoint {

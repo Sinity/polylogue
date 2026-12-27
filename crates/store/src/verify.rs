@@ -202,6 +202,10 @@ fn elapsed_ms(start: Instant) -> u64 {
 pub struct Counts {
     pub inputs: u64,
     pub revisions: u64,
+    /// Revisions appended with only the end of the bytes before them
+    /// compared with the file, that no later whole comparison confirmed.
+    #[serde(default)]
+    pub end_only_revisions: u64,
     pub extents: u64,
     pub observations: u64,
     pub blobs: u64,
@@ -385,6 +389,12 @@ fn rows(pool: &ReadPool, found: &mut Verification) -> Result<Option<i64>> {
     found.counts = Counts {
         inputs: count(one("SELECT count(*) FROM inputs.input")?),
         revisions: count(one("SELECT count(*) FROM inputs.revision")?),
+        end_only_revisions: count(one(
+            "SELECT count(*) FROM inputs.revision r WHERE r.compared_length < r.length
+             AND NOT EXISTS (SELECT 1 FROM inputs.revision l
+                 WHERE l.input = r.input AND l.chain = r.chain AND l.number > r.number
+                   AND coalesce(l.compared_length, l.length) >= r.length)",
+        )?),
         extents: count(one("SELECT count(*) FROM inputs.extent")?),
         observations: count(one("SELECT count(*) FROM inputs.observation")?),
         blobs: count(one("SELECT count(*) FROM inputs.blob")?),

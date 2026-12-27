@@ -95,6 +95,19 @@ CREATE INDEX hook_carrier_selection_commit_number ON hook_carrier_selection(comm
         // The recovery of original hook files these served was never run.
         "DROP TABLE hook_carrier_selection;
 DROP TABLE hook_original_admission;",
+        // How many bytes of its chain had been compared whole with the file
+        // when the revision was stored after a look at the end alone. A whole
+        // comparison that agrees later sets it to the length. NULL: all of
+        // them were compared, or only Polylogue writes the file.
+        // Earlier formats did not record which long session files they had
+        // appended to that way. Those of the last day are marked for the
+        // comparison that a restart made of them until now.
+        "ALTER TABLE revision ADD COLUMN compared_length INTEGER;
+UPDATE revision SET compared_length = 0
+WHERE kind = 'appended' AND length > 4194304
+  AND seen_at > (SELECT max(seen_at) FROM revision) - 86400000
+  AND number = (SELECT max(n.number) FROM revision n WHERE n.input = revision.input)
+  AND (SELECT i.origin FROM input i WHERE i.id = revision.input) IN ('claude-code', 'claude-code-side', 'gemini-cli');",
     ],
     conversions: &[],
 };
