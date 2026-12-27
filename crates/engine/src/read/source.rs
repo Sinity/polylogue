@@ -90,6 +90,21 @@ impl Source {
         })
     }
 
+    /// Where the bytes after the last newline before `end` start, and how
+    /// many bytes were read to find it.
+    pub(crate) fn after_last_newline(&self, end: u64) -> io::Result<(u64, u64)> {
+        let mut at = end;
+        while at > 0 {
+            let from = at.saturating_sub(1 << 16);
+            let part = self.range(from, at)?;
+            if let Some(last) = part.iter().rposition(|&byte| byte == b'\n') {
+                return Ok((from + last as u64 + 1, end - from));
+            }
+            at = from;
+        }
+        Ok((0, end))
+    }
+
     /// One range of the file's bytes, read from the version opened.
     pub(crate) fn range(&self, from: u64, end: u64) -> io::Result<Vec<u8>> {
         let mut bytes = vec![0; (end - from) as usize];

@@ -126,9 +126,12 @@ pub struct Store {
 pub enum Op {
     /// Bytes after the end of the newest revision. Without an observation
     /// they are a later range of the read that stored it, and it grows.
+    /// `end_only` is given when no more than the end of the stored bytes was
+    /// compared with the file: how many of them were the last time all were.
     Append {
         to: RevisionPoint,
         body: PreparedBody,
+        end_only: Option<u64>,
     },
     /// Everything the input holds. An import is named by its bytes, so one
     /// stored before is only seen again, whatever `over` says. `first` says
@@ -139,10 +142,12 @@ pub enum Op {
         body: PreparedBody,
     },
     /// Found holding exactly the stored revision `point`, the newest or an
-    /// earlier one.
+    /// earlier one. `compared` says that every byte was read and agreed;
+    /// otherwise the file's facts say so.
     Seen {
         over: RevisionPoint,
         point: RevisionPoint,
+        compared: bool,
     },
     /// Found holding only the first `length` bytes of the newest revision.
     Prefix { over: RevisionPoint, length: u64 },

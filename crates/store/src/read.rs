@@ -453,6 +453,9 @@ pub struct KnownInput {
     /// The current revision chain and how many of its bytes are stored.
     pub chain: Option<i64>,
     pub stored: u64,
+    /// Some of the stored bytes were appended with only the end before them
+    /// compared with the file, and no whole comparison agreed since.
+    pub end_only: bool,
     /// The inputs.db commit that recorded the latest of these facts. A
     /// commit is visible before its sync ends; only a position the writer
     /// published after its sync ([`crate::archive::writer::ArchiveSender::committed_position`])

@@ -130,6 +130,53 @@ fn an_archive_file_gains_an_addition_and_keeps_its_rows() {
     assert_eq!(kept, 1);
 }
 
+/// Before format 8 a long session file could be appended to after a look at
+/// its end alone, and nothing said so.
+#[test]
+fn an_upgraded_archive_marks_long_files_appended_to_in_its_last_day() {
+    const BEFORE: ArchiveFile = ArchiveFile {
+        additions: INPUTS.additions.split_at(6).0,
+        ..INPUTS
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let conn = attached(dir.path(), ArchiveSchema::Inputs);
+    archive_file::open(&conn, &BEFORE, None, &id()).unwrap();
+    let day = 24 * 3600 * 1000;
+    for (input, origin, length, at) in [
+        ("recent", "claude-code", 5 << 20, 2 * day),
+        ("short", "claude-code", 1 << 20, 2 * day),
+        ("old", "claude-code", 5 << 20, day / 2),
+        ("rollout", "codex", 5 << 20, 2 * day),
+    ] {
+        conn.execute(
+            "INSERT INTO inputs.input(id, origin) VALUES (?1, ?2)",
+            [input, origin],
+        )
+        .unwrap();
+        for (number, kind) in [(1, "first"), (2, "appended"), (3, "appended")] {
+            conn.execute(
+                "INSERT INTO inputs.revision(input, number, kind, chain, length, seen_at, commit_number)
+                 VALUES (?1, ?2, ?3, 1, ?4, ?5, 1)",
+                rusqlite::params![input, number, kind, length + number, at],
+            )
+            .unwrap();
+        }
+    }
+    assert_eq!(
+        archive_file::open(&conn, &INPUTS, Some(7), &id()).unwrap(),
+        8
+    );
+    let marked: String = conn
+        .query_row(
+            "SELECT group_concat(input || number || '=' || compared_length)
+             FROM inputs.revision WHERE compared_length IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(marked, "recent3=0");
+}
+
 #[test]
 fn an_archive_file_of_another_archive_is_refused() {
     let dir = tempfile::tempdir().unwrap();

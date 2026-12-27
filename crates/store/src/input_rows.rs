@@ -53,20 +53,22 @@ pub(crate) fn input(tx: &Connection, id: &str, origin: &str) -> Result<()> {
 /// A new revision, or a later range of the read that stored it, which gives
 /// it its new length. It carries when its bytes were read and the file's
 /// times then: what the next look at an unchanged location compares with,
-/// since an append there writes no observation.
+/// since an append there writes no observation. `compared_length` is given
+/// when only the end of the bytes before it was compared with the file.
 pub(crate) fn revision(
     tx: &Connection,
     input: &str,
     kind: RevisionKind,
     point: RevisionPoint,
+    compared_length: Option<u64>,
     seen: Option<&Observation>,
     seq: i64,
 ) -> Result<()> {
     let facts = seen.and_then(|seen| seen.facts);
     tx.prepare_cached(
         "INSERT INTO inputs.revision(input, number, kind, chain, length, seen_at,
-             file_mtime_ns, file_ctime_ns, commit_number)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             file_mtime_ns, file_ctime_ns, commit_number, compared_length)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT(input, number) DO UPDATE SET length = excluded.length",
     )?
     .execute(params![
@@ -78,8 +80,19 @@ pub(crate) fn revision(
         seen.map(|seen| seen.seen_at_ms),
         facts.map(|facts| facts.mtime_ns as i64),
         facts.map(|facts| facts.ctime_ns as i64),
-        seq
+        seq,
+        compared_length.map(|length| length as i64),
     ])?;
+    Ok(())
+}
+
+/// A file was read whole and holds exactly revision `number`.
+pub(crate) fn compared(tx: &Connection, input: &str, number: i64) -> Result<()> {
+    tx.prepare_cached(
+        "UPDATE inputs.revision SET compared_length = length
+         WHERE input = ?1 AND number = ?2 AND compared_length < length",
+    )?
+    .execute(params![input, number])?;
     Ok(())
 }
 

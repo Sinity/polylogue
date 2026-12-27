@@ -28,10 +28,6 @@ pub(crate) enum Named {
     Location {
         /// It was seen here before, and not seen gone since.
         seen: bool,
-        /// Grown since it was seen, and either a file only Polylogue
-        /// appends to or a long one all of which was compared lately: the
-        /// end of its stored bytes is compared, not all of them.
-        tail: bool,
         /// Each version is a whole document, which never extends another.
         document: bool,
     },
@@ -40,11 +36,25 @@ pub(crate) enum Named {
     Provider(ProviderId),
 }
 
+/// Why the end of a file's stored bytes is enough to take new bytes for an
+/// append.
+#[derive(Clone, Copy)]
+pub(crate) struct EndOnly {
+    /// The chain this location's bytes were last stored in.
+    pub chain: i64,
+    /// How many of them were compared the last time all were. `None` for a
+    /// file only Polylogue appends to, which owes no whole comparison.
+    pub compared: Option<u64>,
+}
+
 pub(crate) struct FileCapture {
     pub path: PathBuf,
     pub input: InputKey,
     pub origin: &'static OriginSpec,
     pub named: Named,
+    /// The file grew since it was seen, and only the end of what is stored
+    /// of it is to be compared. `None` once all of it is.
+    pub end_only: Option<EndOnly>,
     /// Its bytes are decoded as they are read, and it is recorded as their
     /// container.
     pub compressed: bool,
@@ -96,8 +106,7 @@ impl FileCapture {
     }
 
     fn long_comparison(&self) -> bool {
-        !matches!(self.named, Named::Location { tail: true, .. })
-            && self.held.min(self.facts.size) > LONG_READ_BYTES
+        self.end_only.is_none() && self.held.min(self.facts.size) > LONG_READ_BYTES
     }
 
     /// Whether one of its parts is long: that part cannot be interrupted.
@@ -113,7 +122,11 @@ impl FileCapture {
 
     fn open(&self, archive: &polylogue_store::Archive, again: bool) -> std::io::Result<Source> {
         let staging = archive.staging_dir();
-        let clone = (again || self.facts.size > LONG_READ_BYTES).then_some(staging.as_path());
+        let reads = match self.end_only {
+            Some(_) => self.missing(),
+            None => self.facts.size,
+        };
+        let clone = (again || reads > LONG_READ_BYTES).then_some(staging.as_path());
         Source::open(&self.path, self.facts, self.compressed, clone)
     }
 }
@@ -354,11 +367,19 @@ impl FileWork {
         let op = match held {
             Held::Newest => {
                 let over = self.head.expect("compared");
-                Op::Seen { over, point: over }
+                Op::Seen {
+                    over,
+                    point: over,
+                    compared: true,
+                }
             }
             Held::Earlier(point) => {
                 let over = self.head.expect("compared");
-                Op::Seen { over, point }
+                Op::Seen {
+                    over,
+                    point,
+                    compared: true,
+                }
             }
             Held::Within(length) => {
                 let over = self.head.expect("compared");
@@ -447,7 +468,11 @@ impl FileWork {
     /// The bytes after the newest revision, or in place of it.
     fn op(&self, appended: bool, body: PreparedBody) -> Op {
         match self.head {
-            Some(to) if appended => Op::Append { to, body },
+            Some(to) if appended => Op::Append {
+                to,
+                body,
+                end_only: self.file.end_only.and_then(|end| end.compared),
+            },
             over => {
                 let first = match self.file.named {
                     Named::Location { seen, .. } => !seen,
@@ -530,19 +555,26 @@ impl FileWork {
         stream: &mut Box<dyn BufRead + '_>,
     ) -> Result<Held, EngineError> {
         let blobs = &context.blobs;
-        if matches!(self.file.named, Named::Location { tail: true, .. })
-            && head.length > 0
-            && head.length <= source.length
-            && let Some(equal) = self.compare_tail(context, source, chain)?
+        let known = self
+            .reached
+            .map_or(self.file.held, |reached| reached.length);
+        if let Some(end) = self.file.end_only
+            // Another copy of the input can have stored more of it since.
+            && (head.chain, head.length) == (end.chain, known)
+            && (1..source.length).contains(&head.length)
+            && self.compare_tail(context, source, chain)?
         {
-            return Ok(match equal {
-                false => Held::Nothing,
-                true if head.length == source.length => Held::Newest,
-                true => Held::Beginning {
-                    after_newline: None,
-                },
-            });
+            let after_newline =
+                if self.file.framing == Framing::Stream && self.file.references.is_some() {
+                    let (after, read) = source.after_last_newline(head.length)?;
+                    self.times.prefix_bytes += read;
+                    Some(after)
+                } else {
+                    None
+                };
+            return Ok(Held::Beginning { after_newline });
         }
+        self.file.end_only = None;
         let (compared, document) = match self.file.named {
             Named::Location { document, .. } => {
                 let present = read::check_present(blobs);
@@ -588,14 +620,14 @@ impl FileWork {
         })
     }
 
-    /// Whether the file has the last stored bytes at their place; `None`
-    /// when they cannot be read from the archive.
+    /// Whether the file has the last stored bytes at their place, and the
+    /// archive can read them.
     fn compare_tail(
         &mut self,
         context: &pool::Context,
         source: &Source,
         chain: &StoredChain,
-    ) -> Result<Option<bool>, EngineError> {
+    ) -> Result<bool, EngineError> {
         let length = chain.length.min(read::OWNED_APPEND_TAIL_BYTES);
         let from = chain.length - length;
         let mut stored = Vec::new();
@@ -604,12 +636,15 @@ impl FileWork {
             .map_err(std::io::Error::other)
             .and_then(|mut tail| tail.read_to_end(&mut stored));
         if read.is_err() || stored.len() as u64 != length {
-            return Ok(None);
+            return Ok(false);
         }
         let mut now = Vec::new();
         source.bytes(from).take(length).read_to_end(&mut now)?;
         self.times.prefix_bytes += length;
-        Ok(Some(now == stored))
+        if matches!(self.file.named, Named::Provider(_)) {
+            self.times.provider_prefix_bytes += length;
+        }
+        Ok(now == stored)
     }
 
     /// The compressed file as the container of its decoded bytes, by its
