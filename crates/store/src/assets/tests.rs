@@ -63,8 +63,8 @@ fn segmented_asset_ranges_and_hashes_match_and_old_selections_refuse_rewrites() 
             Batch {
                 input: input.clone(),
                 change: Change::Observed {
-                    revision: newest.revision,
-                    chain: newest.chain,
+                    revision: newest.stored.revision,
+                    chain: newest.stored.chain,
                 },
                 observation: Some(Observation {
                     import: Some(member),
