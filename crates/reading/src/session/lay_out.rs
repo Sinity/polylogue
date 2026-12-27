@@ -54,6 +54,7 @@ pub(super) fn lead_items(
         out.push(ReadItem {
             source: source.clone(),
             kind: ItemKind::Indicator {
+                time: None,
                 indicator: IndicatorKind::Continues,
                 text: "(repeated from a session not in the archive, counted as own)".into(),
                 expand: None,
@@ -67,6 +68,7 @@ pub(super) fn lead_items(
         out.push(ReadItem {
             source: source.clone(),
             kind: ItemKind::Indicator {
+                time: None,
                 indicator: IndicatorKind::Continues,
                 text: format!(
                     "continues {} ({inherited} earlier messages; --show inherited to show)",
@@ -793,6 +795,7 @@ pub(super) fn decorate(
         before.push(ReadItem {
             source: Source::record(entry.key.reference()),
             kind: ItemKind::Indicator {
+                time: None,
                 indicator: IndicatorKind::Turn,
                 text: format!("turn {number} · {calls} calls"),
                 expand: None,

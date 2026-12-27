@@ -377,3 +377,145 @@ fn object_read_pages_past_its_budget() {
     assert!(pages > 1);
     assert_eq!(items.finish(), [expected]);
 }
+
+/// A mixed directory selected by explicit request identities. Unrelated
+/// settings must never travel implicitly with a conversation.
+#[test]
+fn portable_mixed_authored_bundle_keeps_slots_alternates_and_exact_save() {
+    use polylogue_model::{
+        AlternateKind, AlternateRelation, BlobHash, NewAlternate, NewAlternatePart, page,
+        user::Save,
+    };
+    use polylogue_store::{fixture::authored::operator_request, read::authored_read::AuthoredRead};
+    let mut sender = test_daemon::start("source");
+    sender.pause_notices();
+    let send = |id: &str, write| {
+        let mut request = operator_request(id.into(), write);
+        request.at = polylogue_model::Timestamp::from_unix_ns(1_234_567).unwrap();
+        sender
+            .daemon
+            .writer()
+            .archive()
+            .user(polylogue_store::writer::CheckedRequest {
+                request,
+                scope: None,
+                parent: None,
+                preparation: Some(crate::daemon::service::answers::authored_preparation()),
+            })
+            .unwrap();
+    };
+    send(
+        "guide",
+        UserWrite::Assert {
+            annotations: vec![page::default_page("guide")],
+        },
+    );
+    let (_, guide, _) = streamed(&sender, "guide");
+    let Some(Record::Authored(page_record)) = guide.record() else {
+        panic!("missing page")
+    };
+    let root = &page_record.prepared.effect.annotations[0].root;
+    send(
+        "slot",
+        UserWrite::Assert {
+            annotations: vec![page::Display::default().slot(
+                root,
+                None,
+                page::OrderKey::parse("k").unwrap(),
+                None,
+                page::SlotBody::Live("sessions"),
+            )],
+        },
+    );
+    send(
+        "preference",
+        UserWrite::SetSetting {
+            key: "reading.alternates".into(),
+            value: r#"["translation:pl"]"#.into(),
+            machine: None,
+        },
+    );
+    send(
+        "rendering",
+        UserWrite::Alternate {
+            alternate: NewAlternate {
+                base: None,
+                source: "message:codex:source".into(),
+                source_hash: BlobHash::of(b"source"),
+                kind: AlternateKind::Translation,
+                from_lang: Some("en".into()),
+                to_lang: Some("pl".into()),
+                method: None,
+                parts: vec![NewAlternatePart {
+                    of: "block:codex:source#0".into(),
+                    of_hash: BlobHash::of(b"source"),
+                    relation: AlternateRelation::Translates,
+                    body: "źródło\n".into(),
+                }],
+            },
+        },
+    );
+    send(
+        "result",
+        UserWrite::Save(Box::new(Save {
+            origin: None,
+            name: Some("empty".into()),
+            query: "sessions".into(),
+            rows_json: r#"{"unit":"sessions","columns":[],"rows":[]}"#.into(),
+            read_position: r#"{"now":1}"#.into(),
+            denominator: None,
+            watch: None,
+            outcomes: None,
+        })),
+    );
+    let ids = ["guide", "slot", "preference", "rendering", "result"];
+    let records = ids.map(|id| streamed(&sender, id));
+    let mut header = records[0].0.clone();
+    header.snapshot.as_mut().unwrap().selection =
+        BundleSelection::fixed(ids.map(|id| Reference::Request(id.into())).to_vec()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let destination = dir.path().join("transfer");
+    let mut bundle = crate::cli::write_out::bundle::Bundle::new(
+        &destination,
+        header,
+        polylogue_model::bundle::Format::Jsonl,
+    )
+    .unwrap();
+    let mut footer = ReadFooter::default();
+    for (_, record, _) in &records {
+        footer
+            .counts
+            .count_record(record.record().unwrap())
+            .unwrap();
+        bundle.push(record.clone()).unwrap();
+    }
+    bundle.finish(footer).unwrap();
+    let mut receiver = test_daemon::start("independent archive");
+    receiver.pause_notices();
+    for pass in 1..=2 {
+        let limit = polylogue_store::read::limit::ReadLimit::new(
+            crate::daemon::execution::default_read_deadline(),
+            Default::default(),
+        );
+        let reply = test_daemon::Call::new("import", serde_json::json!({"paths":[destination]}))
+            .id(&format!("mixed-{pass}"))
+            .within(&limit)
+            .authorship(actor())
+            .answer(&receiver.daemon);
+        crate::test_answers::ok(reply);
+        let reader = receiver.daemon.reads.reader().unwrap();
+        for (id, (_, expected, _)) in ids.iter().zip(&records) {
+            let Some(AuthoredRead::Local { record, .. }) = reader
+                .authored_record(&Reference::Request((*id).into()))
+                .unwrap()
+            else {
+                panic!("missing {id}")
+            };
+            let Some(Record::Authored(original)) = expected.record() else {
+                panic!("no original {id}")
+            };
+            assert_eq!(record.prepared, original.prepared);
+            assert_eq!(record.prepared.request.at.unix_ns(), 1_234_567);
+        }
+    }
+}

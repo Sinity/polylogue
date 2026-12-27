@@ -409,6 +409,15 @@ fn alternates_change_layout_only_and_stale_is_opt_in() {
     assert!(
         items.iter().any(|item| matches!(item,ReadPart::Item(ReadItem{kind:ItemKind::Text{text},..}) if text=="alternate"))
     );
+    let translated = document(layout(
+        original.clone(),
+        &ReadOptions {
+            alternate: Some("en".into()),
+            ..Default::default()
+        },
+        &facts,
+    ));
+    assert!(encode(&translated, Format::Citation).is_empty());
     assert_eq!(projected, original);
 }
 #[test]
@@ -656,6 +665,7 @@ fn html_message_headers_show_the_context_meter_only_when_given() {
             source: Source::record("message:test:session:message"),
             kind: ItemKind::MessageHeader {
                 header: Box::new(MessageHeader {
+                    role: polylogue_model::Role::Assistant,
                     time: TimeValue {
                         at: None,
                         evidence: polylogue_model::TimeAccuracy {
@@ -1571,7 +1581,9 @@ fn document_attachments_keep_their_block() {
 
 #[test]
 fn format_flags_and_public_json_schema_use_one_closed_vocabulary() {
-    let names = ["terminal", "markdown", "html", "json", "jsonl"];
+    let names = [
+        "terminal", "markdown", "html", "json", "jsonl", "csv", "citation",
+    ];
     assert_eq!(Format::NAMES, names);
     let schema = serde_json::to_value(schemars::schema_for!(Format)).unwrap();
     assert_eq!(schema["enum"], serde_json::json!(names));
@@ -1970,6 +1982,7 @@ fn alternates_replace_thinking_and_remote_tool_output_at_their_sources() {
             source: Source::record("message:test:session:message"),
             kind: ItemKind::MessageHeader {
                 header: Box::new(MessageHeader {
+                    role: polylogue_model::Role::Assistant,
                     time: TimeValue::unknown(),
                     author: ValueState::known("model".into()),
                     model: ValueState::NotRecorded,
@@ -1995,6 +2008,7 @@ fn alternates_replace_thinking_and_remote_tool_output_at_their_sources() {
                 false,
             ),
             kind: ItemKind::Indicator {
+                time: None,
                 indicator: IndicatorKind::Alternate,
                 text: "[alternate en · translates · alternate:synthetic@revision]".into(),
                 expand: None,
@@ -2017,6 +2031,7 @@ fn alternates_replace_thinking_and_remote_tool_output_at_their_sources() {
         ReadItem {
             source: result_source.clone(),
             kind: ItemKind::Indicator {
+                time: None,
                 indicator: IndicatorKind::Alternate,
                 text: "[alternate en · translates · alternate:synthetic@revision]".into(),
                 expand: None,
@@ -2171,8 +2186,8 @@ fn attachment_action_survives_all_encoders() {
         concat!(
             "<section class=\"read-item\" data-row=\"\" tabindex=\"-1\" data-reference=\"block:test:session:message#9\" data-block=\"9\">",
             "<p class=\"attachment\">▣ attachment (media type unknown, size unknown) · unknown ",
-            "<a class=\"ready-call\" href=\"/api/v1/read?operation=read&amp;arguments=%7B%22target%22%3A%22attachment%3Asynthetic%22%7D&amp;request_id=synthetic\">",
-            "polylogue read --request '{&quot;target&quot;:&quot;attachment:synthetic&quot;}' --request-id synthetic</a></p></section>"
+            "<code class=\"ready-call\">",
+            "polylogue read --request '{&quot;target&quot;:&quot;attachment:synthetic&quot;}' --request-id synthetic</code></p></section>"
         ),
     );
     assert!(html::inline_media_type("image/png"));
@@ -2437,6 +2452,7 @@ fn unbounded_reference_fits_lossless_bounded_frames() {
             reference: format!("message:{}", "λ/native:".repeat(4000)),
             message: Some(MessageId::parse(&"natural:".repeat(3000)).unwrap()),
             block: Some(998),
+            text_start: None,
             source_session: Some(SessionId::parse(&"session:".repeat(3000)).unwrap()),
             inherited: true,
         },
@@ -3143,8 +3159,8 @@ fn html_relationship_links_encode_only_recorded_session_references() {
         html,
         concat!(
             "<section class=\"read-item\" data-row=\"\" tabindex=\"-1\" data-reference=\"link:synthetic\"><section class=\"read-card\"><p>",
-            "<a href=\"/s/claude-code%3Aparent\"><code>session:claude-code:parent</code></a> → ",
-            "<a href=\"/s/claude-code%3Achild%22%3C%26\"><code>session:claude-code:child&quot;&lt;&amp;</code></a>",
+            "<a href=\"#session%3Aclaude-code%3Aparent\"><code>session:claude-code:parent</code></a> → ",
+            "<a href=\"#session%3Aclaude-code%3Achild%22%3C%26\"><code>session:claude-code:child&quot;&lt;&amp;</code></a>",
             " · continuation (fork &lt;marker&gt;) · copied prefix · at <code>message:claude-code:&lt;branch&gt;</code> · call <code>call &lt;marker&gt;</code></p></section></section>"
         )
     );
@@ -3346,6 +3362,7 @@ fn every_kind_document() -> ReadDocument {
         source: source.clone(),
         kind: ItemKind::MessageHeader {
             header: Box::new(MessageHeader {
+                role: polylogue_model::Role::Assistant,
                 time: TimeValue::unknown(),
                 author: ValueState::known("model".into()),
                 model: ValueState::NotRecorded,
@@ -3374,6 +3391,7 @@ fn every_kind_document() -> ReadDocument {
         items.push(ReadItem {
             source: source.clone(),
             kind: ItemKind::Indicator {
+                time: None,
                 indicator,
                 text: "as recorded".into(),
                 expand: None,
@@ -3420,6 +3438,7 @@ fn every_kind_document() -> ReadDocument {
         source: Source::record(reference),
         kind: ItemKind::MessageHeader {
             header: Box::new(MessageHeader {
+                role: polylogue_model::Role::Assistant,
                 time: TimeValue {
                     at: Some(polylogue_model::Timestamp::parse_rfc3339(at).unwrap()),
                     evidence: polylogue_model::TimeAccuracy {
@@ -3987,6 +4006,20 @@ fn a_codex_agent_message_shows_its_routing_not_an_empty_frame() {
             },
         ])
     };
+    let quoted = encode(
+        &document(layout(
+            envelope("λ\n仮"),
+            &ReadOptions::default(),
+            &LayoutFacts::default(),
+        )),
+        Format::Citation,
+    );
+    assert_eq!(quoted.lines().count(), 1);
+    assert!(
+        quoted.contains("span:block:test:session:message#1#b=69-75>"),
+        "{quoted}"
+    );
+    assert!(quoted.contains(&polylogue_model::BlobHash::of("λ\n仮".as_bytes()).to_string()));
     let encrypted = encode(
         &document(layout(
             envelope(""),
@@ -4238,4 +4271,77 @@ fn a_note_reads_as_its_words_and_links_without_its_neighbours() {
     assert!(shown.contains("derived from: annotation:n0@n0"), "{shown}");
     assert!(!shown.contains("The tide is late."), "{shown}");
     assert!(!shown.contains("prepared"), "{shown}");
+}
+
+#[test]
+fn portable_csv_cells_keep_type_and_quote_spreadsheet_input() {
+    for (value, time, expected) in [
+        (None, false, r"\U"),
+        (Some(json!(null)), false, r"\N"),
+        (Some(json!("")), false, "\"\""),
+        (Some(json!(r"\N")), false, "\"'\\N\""),
+        (Some(json!(-42)), false, "-42"),
+        (Some(json!(0)), true, "1970-01-01T00:00:00Z"),
+        (Some(json!(["λ", null])), false, "\"[\"\"λ\"\",null]\""),
+    ] {
+        let mut bytes = vec![];
+        csv::cell(&mut bytes, value.as_ref(), time).unwrap();
+        assert_eq!(String::from_utf8(bytes).unwrap(), expected);
+    }
+    for value in [
+        "=1",
+        "+x",
+        "-42",
+        "@SUM",
+        "  =1",
+        "\tformula",
+        "\r@x",
+        "\u{feff}=cmd",
+    ] {
+        let mut bytes = vec![];
+        csv::text(&mut bytes, value).unwrap();
+        assert_eq!(String::from_utf8(bytes).unwrap(), format!("\"'{value}\""));
+    }
+}
+
+#[test]
+fn portable_compaction_preserves_source_clock_and_absence() {
+    use polylogue_model::{
+        Precision, SourceTime, Timestamp,
+        bundle::{ImportedEventIdentity, InputEventRecord, StatedSource},
+    };
+    for at in [Timestamp::from_unix_ms(45_000_000), None] {
+        let mut event: polylogue_model::Event =
+            serde_json::from_value(json!({"kind":"compaction","data":{}})).unwrap();
+        event.set_time(at.map(|t| SourceTime::intrinsic(t, Precision::Instant)));
+        let record = Record::Event(InputEventRecord {
+            reference: "event:boundary".into(),
+            commit: 1,
+            identity: ImportedEventIdentity {
+                id: "boundary".into(),
+                sources: vec![StatedSource {
+                    input: "a".into(),
+                    source: "codex".into(),
+                    source_chain: 1,
+                    source_start: Some(0),
+                    source_end: Some(4),
+                }],
+            },
+            event,
+        });
+        let doc = document(layout(
+            record,
+            &ReadOptions::default(),
+            &LayoutFacts::default(),
+        ));
+        let parsed: ReadDocument = serde_json::from_str(&encode(&doc, Format::Json)).unwrap();
+        assert!(parsed.items.iter().any(|item| matches!(&item.kind,ItemKind::Indicator{indicator:IndicatorKind::Compacted,time:Some(t),..} if t.at==at && t.evidence.quality==if at.is_some(){TimeQuality::Intrinsic}else{TimeQuality::Unknown})));
+        for format in [Format::Html, Format::Terminal, Format::Markdown] {
+            let shown = encode(&doc, format);
+            assert!(
+                shown.contains(if at.is_some() { "12:30" } else { "--:--" }),
+                "{shown}"
+            );
+        }
+    }
 }

@@ -510,6 +510,13 @@ pub fn notes<T>(answer: &Answer<T>) -> impl Iterator<Item = &String> {
     )
 }
 
+pub(crate) fn attachment_selection(text: &str) -> bool {
+    matches!(
+        polylogue_model::Reference::parse(text.trim()),
+        Ok(polylogue_model::Reference::Attachment { .. })
+    )
+}
+
 /// The request as a client that prints its readings sends it: a page read
 /// that names no format names the one printed, so the daemon cuts a large
 /// item along the text a person reads and not in its JSON encoding.
@@ -518,6 +525,17 @@ pub fn printing(
     format: polylogue_render::Format,
 ) -> command_surface::RunnableRequest {
     let mut request = request.clone();
+    // Attachment reads choose byte ranges. A presentation default would
+    // override the byte format before the daemon resolves the reference.
+    if request.arguments["selection"]
+        .as_str()
+        .is_some_and(attachment_selection)
+        || request.arguments["references"].as_array().is_some_and(
+            |refs| matches!(refs.as_slice(),[r] if r.as_str().is_some_and(attachment_selection)),
+        )
+    {
+        return request;
+    }
     let steps = request
         .arguments
         .get_mut("steps")

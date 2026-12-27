@@ -933,3 +933,99 @@ fn page_bundle_carries_its_placed_text() {
         },
     );
 }
+
+#[test]
+fn portable_outputs_preserve_message_bytes_and_local_destinations() {
+    use std::os::unix::fs::PermissionsExt;
+    with_source(
+        &[source_record("u1", "user", json!("=1,\"λ\"\nsecond"))],
+        |fixture, dir| {
+            let run = |args: &[&str]| {
+                let out = command(fixture)
+                    .args(args)
+                    .env("PATH", dir)
+                    .env("OUT", dir.join("received"))
+                    .env("TMPDIR", dir)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{args:?} {out:?}");
+                String::from_utf8(out.stdout).unwrap()
+            };
+            let csv = run(&["messages", "--format", "csv"]);
+            assert_eq!(
+                csv,
+                "session_id,message_id,role,timestamp,text\r\n\"claude-code:stored\",\"claude-code:u1\",user,2026-03-01T10:00:00Z,\"'=1,\"\"λ\"\"\nsecond\"\r\n"
+            );
+            let selected = run(&["messages", "--fields", "role,id", "--format", "csv"]);
+            assert_eq!(
+                selected,
+                "\"role\",\"id\"\r\n\"user\",\"claude-code:u1\"\r\n"
+            );
+            assert_eq!(
+                run(&["messages | fields role,id", "--format", "csv"]),
+                selected
+            );
+            let session = "session:claude-code:stored";
+            let citation = run(&[session, "read", "--format", "citation"]);
+            assert!(
+                citation.contains("<span:block:claude-code:u1#0#b=0-14> b3:"),
+                "{citation}"
+            );
+            for (helper, script) in [
+                (
+                    "wl-copy",
+                    "while IFS= read -r line; do printf '%s\\n' \"$line\"; done > \"$OUT\"",
+                ),
+                ("xdg-open", "printf '%s' \"$1\" > \"$OUT\""),
+            ] {
+                let path = dir.join(helper);
+                std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            run(&[session, "read", "--format", "citation", "--to", "clipboard"]);
+            assert_eq!(
+                std::fs::read_to_string(dir.join("received")).unwrap(),
+                citation
+            );
+            run(&[session, "read", "--to", "browser"]);
+            let opened = std::fs::read_to_string(dir.join("received")).unwrap();
+            let html = std::fs::read_to_string(opened).unwrap();
+            let file = dir.join("report.html");
+            run(&[session, "read", "--to", file.to_str().unwrap()]);
+            assert_eq!(html, std::fs::read_to_string(file).unwrap());
+            assert!(
+                html.starts_with("<!doctype html>")
+                    && html.contains("second")
+                    && html.contains("</body></html>")
+            );
+        },
+    );
+}
+
+#[test]
+fn portable_csv_follows_pages_with_one_header() {
+    with_source(
+        &[
+            source_record("a", "user", json!("alpha")),
+            source_record("b", "assistant", json!("beta")),
+        ],
+        |fixture, dir| {
+            let file = dir.join("rows.csv");
+            let out = cli(
+                fixture,
+                &[
+                    "messages | sort by id | fields role,id",
+                    "--page-size",
+                    "1",
+                    "--to",
+                    file.to_str().unwrap(),
+                ],
+            );
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(
+                std::fs::read_to_string(file).unwrap(),
+                "\"role\",\"id\"\r\n\"user\",\"claude-code:a\"\r\n\"assistant\",\"claude-code:b\"\r\n"
+            );
+        },
+    );
+}

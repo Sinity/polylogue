@@ -596,3 +596,35 @@ fn corrected_call(next: &command_surface::Next) -> String {
         .follow_up(command_surface::Via::Mcp, &next.request)
         .unwrap()
 }
+
+#[test]
+fn portable_mcp_image_attachment_returns_image_content() {
+    let daemon = test_daemon::start("local attachment");
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let record = json!({"type":"user","uuid":"photo","sessionId":"pictures","timestamp":"2026-03-01T10:00:00Z","message":{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":png}}]}});
+    std::fs::write(
+        daemon.home.join(".claude/projects/-p/pictures.jsonl"),
+        format!("{record}\n"),
+    )
+    .unwrap();
+    daemon.wait_for(|status| status["store"]["messages"] == 2);
+    let request = command_surface::RunnableRequest::new(
+        "rows",
+        json!({"selection":"attachment:claude-code:photo#0","steps":[{"verb":"read"}]}),
+        "photo",
+    );
+    let reply = Peer::initialized(daemon.daemon.archive.paths()).request(json!({
+        "jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":crate::commands::declarations().mcp_call(&request).unwrap()
+    }));
+    assert!(
+        reply["result"]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|block| block["type"] == "image"
+                && block["mimeType"] == "image/png"
+                && block["data"] == png),
+        "{reply}"
+    );
+}
