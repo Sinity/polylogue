@@ -520,6 +520,7 @@ impl<'c> Sources<'c> {
                 for entry in entries {
                     match entry {
                         Ok(entry) => self.files(root, &entry.path(), files, scan, enter),
+                        Err(error) if error.kind() == ErrorKind::NotFound => {}
                         Err(error) => scan.unread(root, path, error),
                     }
                 }
@@ -563,6 +564,7 @@ pub(crate) fn scan_with_known(
         let mut rows = BTreeMap::new();
         let mut files = Vec::new();
         let before = scan.unreadable.len();
+        let mut unchecked = Vec::new();
         let status = match fs::metadata(root) {
             Ok(_) => Accessibility::Accessible,
             Err(error) if error.kind() == ErrorKind::NotFound => Accessibility::Absent,
@@ -630,10 +632,13 @@ pub(crate) fn scan_with_known(
                         Err(error) => {
                             // A candidate whose format we cannot establish is
                             // a gap in coverage, not a failed capture.
-                            scan.unreadable.push(path.clone());
+                            unchecked.push(path.clone());
                             (
                                 Class::Declined,
-                                Some(format!("could not check format: {error}")),
+                                Some(format!(
+                                    "{}: could not check format: {error}",
+                                    path.display()
+                                )),
                             )
                         }
                     };
@@ -661,8 +666,10 @@ pub(crate) fn scan_with_known(
             row.newest_mtime_ms = row.newest_mtime_ms.max(mtime);
             activity::progressed();
         }
-        let unavailable = &scan.unreadable[before..];
-        let status = if status == Accessibility::Accessible && !unavailable.is_empty() {
+        let unavailable = scan.unreadable[before..].iter().chain(&unchecked);
+        let status = if status == Accessibility::Accessible
+            && (before != scan.unreadable.len() || !unchecked.is_empty())
+        {
             Accessibility::Incomplete
         } else {
             status
@@ -672,7 +679,6 @@ pub(crate) fn scan_with_known(
             status,
             entries: rows.into_values().collect(),
             unavailable_paths: unavailable
-                .iter()
                 .map(|p| p.as_os_str().as_encoded_bytes().to_vec())
                 .collect(),
         });

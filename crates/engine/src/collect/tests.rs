@@ -1026,7 +1026,11 @@ fn an_unreadable_declared_file_is_isolated_and_a_repaired_one_becomes_collected(
     // Opening a mode-0 file succeeds only for a privileged user.
     let enforced = std::fs::File::open(&locked).is_err();
     let (mut e, _lock) = crate::import::tests::engine(&w, 64);
-    e.run_until_idle().unwrap();
+    let pass = e.run_until_idle().unwrap();
+    assert!(
+        pass.errors.is_empty() && pass.unreadable_roots.is_empty(),
+        "{pass:?}"
+    );
     assert_eq!(w.texts("valid-one"), ["readable neighbour"]);
     let classes = |scan: &Scan| {
         let mut rows: Vec<_> = coverage(scan)
@@ -1039,14 +1043,19 @@ fn an_unreadable_declared_file_is_isolated_and_a_repaired_one_becomes_collected(
     };
     let scan = scan_with_file_counts(&e.config);
     if enforced {
-        assert!(scan.unreadable.contains(&locked), "{:?}", scan.unreadable);
+        assert!(scan.unreadable.is_empty(), "{:?}", scan.unreadable);
+        assert!(scan.roots.iter().any(|root| {
+            root.unavailable_paths
+                .iter()
+                .any(|path| path == locked.as_os_str().as_bytes())
+        }));
         assert!(scan.errors.is_empty(), "{:?}", scan.errors);
         assert!(classes(&scan).iter().any(|(class, reason, files)| {
             *class == Class::Declined
                 && *files == 1
-                && reason
-                    .as_deref()
-                    .is_some_and(|text| text.contains("Permission denied"))
+                && reason.as_deref().is_some_and(|text| {
+                    text.contains("Permission denied") && text.contains(&*locked.to_string_lossy())
+                })
         }));
         // Only the root holding the unreadable file is incomplete.
         let incomplete: Vec<_> = scan
