@@ -53,6 +53,16 @@ each transition in a staged batch. Run it in a checkout with Git history.
 Use `--changed` or `--base REF` to narrow the Rust tests while developing.
 A Nix-only diff under either option skips Clippy and Rust tests.
 
+Shared [devkit run history](https://github.com/Sinity/polylogue-sinex-common/blob/master/crates/devkit/README.md#runs) distinguishes stalled builds from test failures. Check the last Cargo event before retrying.
+
+## Repository security
+
+GitHub lists dependency alerts under Security → Dependabot and secret
+scanning alerts under Security → Secret scanning. Check repository settings
+for Dependabot alerts and secret scanning push protection separately.
+On 27 December 2026 push protection was enabled for Polylogue and common
+and disabled for Sinex. Dependabot alerts were disabled for all three.
+
 ## Landing
 
 Submit finished changes as ready pull requests. Keep unfinished work in

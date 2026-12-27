@@ -27,12 +27,14 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/rust
-      - name: Check the fuzz target inventory
-        run: test "$(nix develop --no-update-lock-file --command cargo xtask fuzz list | wc -l)" = 3
-      - name: Check the workspace, schema history and extension
+      - name: Check fuzz targets, workspace, schema history and extension
+        shell: nix develop --no-update-lock-file --command bash -eo pipefail {0}
         env:
           DEVKIT_JUNIT_DIR: ${{ runner.temp }}/junit
-        run: nix develop --no-update-lock-file --command cargo xtask check
+        run: |
+          targets=$(cargo xtask fuzz list | wc -l)
+          test "$targets" = 3
+          cargo xtask check
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:

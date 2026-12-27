@@ -1152,6 +1152,8 @@ fn the_product_s_own_records_are_read_from_its_output() {
     );
     let perf = "# started on Sun\n\n123456789,,instructions:u,1000,100.00,,\n";
     assert_eq!(unit::perf_instructions(perf), Some(123_456_789.0));
+    let pinned = "<not counted>,,cpu_atom/instructions/u,0,0.00,,\n125,,cpu_core/instructions/u,200,100.00,,";
+    assert_eq!(unit::perf_instructions(pinned), Some(125.0));
     let hybrid = "1270538326560,,cpu_atom/instructions/u,49524610099,16,00,,\n3217773565856,,cpu_core/instructions/u,252518267508,84,00,,\n";
     assert_eq!(unit::perf_instructions(hybrid), Some(4_488_311_892_416.0));
     assert_eq!(
