@@ -2,6 +2,8 @@
 //! its loop reads only the temporary home, and its socket is served on a
 //! thread of its own.
 
+pub(crate) mod archives;
+
 use crate::daemon::{
     server,
     service::{self, Daemon},

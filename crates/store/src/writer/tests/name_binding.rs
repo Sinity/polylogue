@@ -213,3 +213,66 @@ fn replacing_aliases_keeps_only_the_last_target_and_range_of_each_name() {
     replace(&w, reading(vec![]));
     assert!(aliases().is_empty());
 }
+
+#[test]
+fn three_claimants_leave_a_copy_ambiguous_across_batches_and_rebuilds() {
+    for together in [true, false] {
+        for order in [["h", "k", "j"], ["j", "h", "k"]] {
+            let w = test_archive();
+            let mut inputs = vec![batch(
+                "copy",
+                Route::Live,
+                0,
+                copy_rows(IdKind::Content, IdKind::Scoped),
+                &["c"],
+            )];
+            if together {
+                let mut names = batch("names", Route::Live, 0, vec![], &order);
+                for session in &mut names.parse[0].output.sessions {
+                    session.aliases.push(sid("c"));
+                }
+                inputs.push(names);
+            } else {
+                inputs.extend(order.map(|name| claim(name, name, Some("c"))));
+            }
+            inputs.push(claim("unique", "u", Some("d")));
+            inputs.push(batch(
+                "other",
+                Route::Live,
+                0,
+                vec![row(
+                    0,
+                    text_message("other", "d", Role::User, "unique copy", None),
+                )],
+                &["d"],
+            ));
+            let check = |w: &TestArchive| {
+                let mut want = expected("c", NAME, SCOPED);
+                want.push(json!({"id":"claude-code:other","session":"claude-code:u","parent":null,"call":null}));
+                assert_eq!(shown(w), want);
+                let pool = ReadPool::open(&w.archive).unwrap();
+                assert_eq!(pool.reader().unwrap().query(
+                    "SELECT count(DISTINCT claimant) AS claims FROM session_binding WHERE alias='claude-code:c' AND session_id=alias", &[]).unwrap(),
+                    vec![json!({"claims":3})]);
+            };
+            let mut replay = Vec::new();
+            for mut input in inputs {
+                let chain = w
+                    .store_reading(input.clone(), Some(&SOURCE_RECORD))
+                    .unwrap()
+                    .chain;
+                assert!(w.writer.flush().unwrap().errors.is_empty());
+                input.change = Change::Reparse { chain };
+                input.observation = None;
+                replay.push(PreparedBatch::new(input, Vec::new()));
+            }
+            check(&w);
+            let w = w.reopened_without_index();
+            replay.reverse();
+            let results = w.writer.store_group(replay).unwrap();
+            assert!(results.iter().all(Result::is_ok), "{results:?}");
+            w.writer.summarize().unwrap();
+            check(&w);
+        }
+    }
+}

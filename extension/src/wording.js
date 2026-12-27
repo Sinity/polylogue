@@ -25,7 +25,9 @@
     const tries = last?.attempts > 1 ? ` (${last.attempts} attempts in a row)` : "";
     const lastLine = last ? `Last capture ${ago(last.at)}: ${last.text}${tries}` : "";
     const lastOrFailureLine = failed ? `The last capture ${last.outcome === "refused" ? "was refused" : "failed"} ${ago(last.at)}: ${last.text}${tries}` : lastLine;
-    const said = (tone, label, detail) => ({ state, tone, label, detail });
+    const said = (tone, label, detail) => page?.rejected && states.inArchive(state)
+      ? { state, tone: "warn", label, detail: `Latest stored capture rejected by the parser: ${page.rejected}` }
+      : { state, tone, label, detail };
     switch (state) {
       case states.COULD_NOT_CHECK:
         return said("bad", "The extension could not check this page", String(page.error));
@@ -48,6 +50,8 @@
         return said("warn", "Conversation archived; attachment downloads pending", lastOrFailureLine);
       case states.IN_ARCHIVE_FILES_MISSING:
         return said("warn", "Conversation archived; attachment bytes missing", lastOrFailureLine);
+      case states.STORED_REJECTED:
+        return said("bad", "Stored, but rejected by the parser", page.rejected);
       case states.STORED_BEING_READ:
         return said(failed ? "warn" : "ok", "Stored; Polylogue is reading it", lastOrFailureLine);
       case states.STORED_DAEMON_NOT_ANSWERING:

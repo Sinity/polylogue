@@ -54,6 +54,7 @@ pub(super) fn lead_items(
         out.push(ReadItem {
             source: source.clone(),
             kind: ItemKind::Indicator {
+                time: None,
                 indicator: IndicatorKind::Continues,
                 text: "(repeated from a session not in the archive, counted as own)".into(),
                 expand: None,
@@ -67,6 +68,7 @@ pub(super) fn lead_items(
         out.push(ReadItem {
             source: source.clone(),
             kind: ItemKind::Indicator {
+                time: None,
                 indicator: IndicatorKind::Continues,
                 text: format!(
                     "continues {} ({inherited} earlier messages; --show inherited to show)",
@@ -793,6 +795,7 @@ pub(super) fn decorate(
         before.push(ReadItem {
             source: Source::record(entry.key.reference()),
             kind: ItemKind::Indicator {
+                time: None,
                 indicator: IndicatorKind::Turn,
                 text: format!("turn {number} · {calls} calls"),
                 expand: None,
@@ -1093,6 +1096,12 @@ fn project_layout(
             .retain(|item| row.block_ordinals.binary_search(&item.block).is_ok());
     }
     let mut facts = facts;
+    if options.view == View::Transcript
+        && let Record::Message(row) = &record
+        && let Some(card) = submitted_paste(reader, &row.message)?
+    {
+        facts.cards.push(card);
+    }
     if options.view == View::Changes
         && let Record::Event(row) = &record
     {
@@ -1143,6 +1152,65 @@ fn project_layout(
         Ok(true)
     })?;
     Ok(Some(record))
+}
+
+/// Keep the submitted prompt separate from the transcript block. The
+/// latter is exactly what the harness recorded, including its placeholder.
+fn submitted_paste(
+    reader: &Reader<'_>,
+    message: &polylogue_model::Message,
+) -> Result<Option<Card>, Error> {
+    use polylogue_model::{Block, PromptKind, Role};
+    if message.session.origin().as_str() != "claude-code"
+        || message.role != Role::User
+        || message.prompt_kind != Some(PromptKind::Prose)
+        || !message
+            .blocks
+            .iter()
+            .any(|block| matches!(block, Block::Text { text } if text.contains("[Pasted text #")))
+    {
+        return Ok(None);
+    }
+    let Some(id) = message
+        .attrs
+        .get("prompt_id")
+        .and_then(|id| id.as_str())
+        .filter(|id| !id.is_empty())
+    else {
+        return Ok(None);
+    };
+    let Some(hook) = reader.submitted_prompt(&message.session, id)? else {
+        return Ok(None);
+    };
+    let Some(prompt) = hook
+        .event
+        .data
+        .get("prompt")
+        .and_then(|value| value.as_str())
+        .filter(|text| !text.is_empty())
+    else {
+        return Ok(None);
+    };
+    Ok(Some(Card::Fields {
+        title: "Prompt submitted before paste substitution".into(),
+        figures: vec![
+            Figure {
+                name: "prompt".into(),
+                value: ValueState::known(serde_json::json!(prompt)),
+                unit: None,
+            },
+            Figure {
+                name: "hook".into(),
+                value: ValueState::known(serde_json::json!(hook.reference)),
+                unit: None,
+            },
+            Figure {
+                name: "sources".into(),
+                value: ValueState::known(serde_json::json!(hook.identity.sources)),
+                unit: None,
+            },
+        ],
+    }))
 }
 
 #[cfg(test)]

@@ -355,7 +355,7 @@ const COMMAND_TOOLS: &[&str] = &[
 
 fn exit(code: i64) -> ToolOutcome {
     if code == 0 {
-        ToolOutcome::Ok
+        ToolOutcome::ExitZero
     } else {
         ToolOutcome::Error {
             reason: Some(ErrorReason::ExitCode(code)),

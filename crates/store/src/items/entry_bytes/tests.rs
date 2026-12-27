@@ -14,7 +14,7 @@ fn plain(key: EntryKey, kind: EntryKind) -> IndexEntry {
         active_path: Some(true),
         branch_point: false,
         at: Some(1_788_256_800_000),
-        body_bytes: 0,
+        body_bytes: Some(0),
         tokens_line: 0,
         tokens_full: 0,
         output_lines: 0,
@@ -40,7 +40,7 @@ fn header() -> IndexEntry {
 
 fn call() -> IndexEntry {
     IndexEntry {
-        body_bytes: 60,
+        body_bytes: Some(60),
         tokens_line: 12,
         tokens_full: 27,
         action: Some(ToolAction::Shell),
@@ -140,7 +140,7 @@ fn an_event_entry_round_trips_with_its_typed_facts() {
     event.written_by = WrittenBy::Harness;
     event.active_path = None;
     event.at = Some(-5);
-    event.body_bytes = 300;
+    event.body_bytes = Some(300);
     event.tokens_line = 8;
     event.tokens_full = 8;
     event.event_kind = Some("compaction".into());
@@ -243,7 +243,7 @@ prop_compose! {
             entries.push(IndexEntry {
                 key: EntryKey::Message { message: id.clone(), block },
                 kind,
-                body_bytes: body,
+                body_bytes: Some(body),
                 tokens_line: line,
                 tokens_full: full,
                 output_lines: lines,

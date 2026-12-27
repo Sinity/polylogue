@@ -68,7 +68,7 @@ pub struct IndexEntry {
     /// Milliseconds since the epoch, when the source gave a time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<i64>,
-    pub body_bytes: u64,
+    pub body_bytes: Option<u64>,
     /// Estimated tokens of the one-line form.
     pub tokens_line: u64,
     /// Estimated tokens of the full form.
@@ -131,7 +131,7 @@ fn message_base(
         active_path: place.active_path,
         branch_point: place.branch_point,
         at,
-        body_bytes: 0,
+        body_bytes: Some(0),
         tokens_line: 0,
         tokens_full: 0,
         output_lines: 0,
@@ -173,7 +173,7 @@ fn message_header(message: &Message, place: MessagePlace, written_by: WrittenBy)
 #[derive(Debug, Clone)]
 pub struct BlockMetrics {
     kind: EntryKind,
-    body_bytes: u64,
+    body_bytes: Option<u64>,
     tokens_line: u64,
     tokens_full: u64,
     output_lines: u64,
@@ -185,7 +185,7 @@ impl BlockMetrics {
     pub fn of(block: &Block) -> Self {
         let mut entry = Self {
             kind: EntryKind::Other,
-            body_bytes: 0,
+            body_bytes: Some(0),
             tokens_line: 0,
             tokens_full: 0,
             output_lines: 0,
@@ -195,7 +195,7 @@ impl BlockMetrics {
         match block {
             Block::Text { text } => {
                 entry.kind = EntryKind::Text;
-                entry.body_bytes = text.len() as u64;
+                entry.body_bytes = Some(text.len() as u64);
                 entry.tokens_full = estimate(text);
                 entry.tokens_line = entry.tokens_full;
             }
@@ -211,8 +211,8 @@ impl BlockMetrics {
                     } else {
                         EntryKind::Thinking
                     };
+                entry.body_bytes = block.text().map(|text| text.len() as u64);
                 let text = block.text().unwrap_or("");
-                entry.body_bytes = text.len() as u64;
                 entry.tokens_line = THINKING_LINE;
                 entry.tokens_full = estimate(text).max(THINKING_LINE);
             }
@@ -231,7 +231,7 @@ impl BlockMetrics {
                     .unwrap_or_else(|| first_string(input));
                 let target: String = target.chars().take(TARGET_CHARACTERS).collect();
                 let input_text = input.to_string();
-                entry.body_bytes = input_text.len() as u64;
+                entry.body_bytes = Some(input_text.len() as u64);
                 entry.tokens_line =
                     estimate(tool.as_deref().unwrap_or("tool")) + estimate(&target) + CALL_LINE;
                 entry.tokens_full = entry.tokens_line + estimate(&input_text);
@@ -240,15 +240,15 @@ impl BlockMetrics {
             }
             Block::ToolResult { output, .. } => {
                 entry.kind = EntryKind::Result;
+                entry.body_bytes = output.as_ref().map(|text| text.len() as u64);
                 let output = output.as_deref().unwrap_or("");
-                entry.body_bytes = output.len() as u64;
                 entry.output_lines = output.lines().count() as u64;
                 entry.tokens_line = 0;
                 entry.tokens_full = estimate(output);
             }
             Block::Image(attachment) | Block::File(attachment) => {
                 entry.kind = EntryKind::Attachment;
-                entry.body_bytes = attachment.size.unwrap_or(0);
+                entry.body_bytes = attachment.size;
                 entry.tokens_line =
                     estimate(attachment.name.as_deref().unwrap_or("attachment")) + CALL_LINE;
                 entry.tokens_full = entry.tokens_line;
@@ -256,13 +256,14 @@ impl BlockMetrics {
             // The body is never shown, so it takes no reading budget.
             Block::Encrypted { .. } => {
                 entry.kind = EntryKind::Other;
+                entry.body_bytes = None;
                 entry.tokens_line = CALL_LINE;
                 entry.tokens_full = CALL_LINE;
             }
             Block::Other { type_name, data } => {
                 let text = data.to_string();
                 entry.kind = EntryKind::Other;
-                entry.body_bytes = text.len() as u64;
+                entry.body_bytes = Some(text.len() as u64);
                 entry.tokens_line = estimate(type_name) + CALL_LINE;
                 entry.tokens_full = entry.tokens_line + estimate(&text);
             }
@@ -344,7 +345,7 @@ pub fn event_entry(
         active_path: None,
         branch_point: false,
         at,
-        body_bytes: data_bytes,
+        body_bytes: Some(data_bytes),
         tokens_line: tokens,
         tokens_full: tokens,
         output_lines: 0,

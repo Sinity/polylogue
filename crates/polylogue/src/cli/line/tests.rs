@@ -535,17 +535,28 @@ fn a_write_without_rows_suggests_no_line() {
 }
 
 #[test]
+fn stage_counts_are_refused_with_the_reason() {
+    for flag in ["--plan", "--run"] {
+        let error = refused(&["sessions", "--explain", flag]);
+        assert!(
+            error.message.contains("SQLite can merge stages"),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
 fn an_unbuilt_unit_name_is_refused_instead_of_searched() {
     assert_eq!(parsed(&["prices"]).first, FirstWord::Unit);
     for unit in ["pastes", "attachments", "commits"] {
         let error = refused(&[unit]);
         assert_eq!(error.code, Code::NotBuilt, "{unit}");
         assert!(error.candidates.iter().any(|name| name == "sessions"));
-        assert!(
-            error.message.contains(&format!("'\"{unit}\"'")),
-            "{}",
-            error.message
+        assert_eq!(
+            error.message,
+            polylogue_query::parse(unit).unwrap_err().to_string()
         );
+        assert_eq!(error.try_line, Some(format!("polylogue '\"{unit}\"'")));
     }
     assert_eq!(parsed(&["\"pastes\""]).first, FirstWord::QueryText);
 }
@@ -757,4 +768,37 @@ fn an_outside_table_is_read_from_standard_input_with_the_hash_of_its_program() {
             "program": format!("score.py@{hash}"), "input": ["result:orders"],
         })
     );
+}
+
+#[test]
+fn help_examples_run_on_morrow() {
+    let fixture = crate::test_daemon::start_over_morrow(&|_| {});
+    let daemon = &fixture.daemon;
+    for verb in ["read", "note", "tag", "send", "answer", "interrupt"] {
+        for line in crate::protocol::verbs::examples(verb) {
+            let (words, _) = shell_arguments(line);
+            let mut parsed = parse(&words, false).unwrap();
+            let preview = matches!(verb, "send" | "answer" | "interrupt");
+            parsed.request.arguments.dry_run = preview;
+            let request = parsed.sent().unwrap();
+            let answer = crate::test_daemon::Call::from_request(&request)
+                .by_operator()
+                .answer(daemon);
+            let reply = answer
+                .value()
+                .unwrap_or_else(|| panic!("{line}: {answer:?}"));
+            let step = &reply["reply"]["steps"][0]["outcome"];
+            assert_eq!(
+                step["status"],
+                if preview { "would_do" } else { "done" },
+                "{line}: {step}"
+            );
+        }
+    }
+    let notes = crate::test_daemon::Call::new(
+        "rows",
+        serde_json::json!({"selection":"annotations where kind:decision OR kind:finding"}),
+    )
+    .answer(daemon);
+    assert_eq!(notes.value().unwrap()["reply"]["count"], 2, "{notes:?}");
 }

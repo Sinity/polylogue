@@ -135,3 +135,24 @@ fn values_count_sessions_and_current_tags() {
     assert_eq!(values("tag", "rate"), [("rate-limits".into(), 2)]);
     assert!(values("model", "").is_empty());
 }
+
+#[test]
+fn scoped_session_title_fallback_keeps_the_requested_origin() {
+    let mut fixture = WriterArchive::new();
+    for id in ["codex:abc", "claude-code:abc"] {
+        let mut item = session(id);
+        item.title = Some(Title {
+            text: "Blue Kite".into(),
+            source: TitleSource::Custom,
+        });
+        write(&mut fixture, item, Some(100));
+    }
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let found = reader.completion_sessions("codex:bk", &origins()).unwrap();
+    assert_eq!(
+        found.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+        ["codex:abc"]
+    );
+    assert_eq!(reader.completion_sessions("", &origins()).unwrap().len(), 2);
+}

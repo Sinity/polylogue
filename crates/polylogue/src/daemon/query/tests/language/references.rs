@@ -109,17 +109,17 @@ fn a_block_reference_names_its_block_message_and_session() {
     assert_eq!(bad.code(), "invalid_query");
 }
 
-#[test]
-fn an_annotation_reference_names_the_current_revision_or_one_revision() {
-    let w = morrow();
-    let first = q(&w, "annotations where kind:decision");
+pub(super) fn an_annotation_reference_names_the_current_revision_or_one_revision(
+    w: &WriterArchive,
+) {
+    let first = q(w, "annotations where kind:decision");
     let id = first["rows"][0]["id"].as_str().unwrap().to_owned();
     let root = first["rows"][0]["root"].as_str().unwrap().to_owned();
-    let by_root = q(&w, &format!("annotations where annotation:{root}"));
+    let by_root = q(w, &format!("annotations where annotation:{root}"));
     assert_eq!(by_root["rows"][0]["id"], id, "{by_root}");
-    let by_revision = q(&w, &format!("annotations where annotation:{root}@{id}"));
+    let by_revision = q(w, &format!("annotations where annotation:{root}@{id}"));
     assert_eq!(by_revision["count"], 1);
-    let elsewhere = run_q(&w, ask(&format!("annotation:{root}"))).unwrap_err();
+    let elsewhere = run_q(w, ask(&format!("annotation:{root}"))).unwrap_err();
     assert_eq!(elsewhere.code(), "not_built");
     assert_eq!(
         elsewhere.message,
@@ -128,7 +128,7 @@ fn an_annotation_reference_names_the_current_revision_or_one_revision() {
     // Pages and commits are not built: refused by name, never empty.
     for later in ["page:plan", "file:src/a.rs@HEAD"] {
         assert_eq!(
-            run_q(&w, ask(later)).unwrap_err().code(),
+            run_q(w, ask(later)).unwrap_err().code(),
             "not_built",
             "{later}"
         );
@@ -138,7 +138,7 @@ fn an_annotation_reference_names_the_current_revision_or_one_revision() {
 #[test]
 fn reference_fields_take_the_origin_short_form() {
     let w = morrow();
-    const ID: &str = "claude-code:7f3a2c10-0003-4000-8000-000000000003";
+    const ID: &str = "claude-code:agent-a7f3a2c1000000003";
     w.note("note", None, Some("see"), &format!("session:{ID}"));
     let long = q(&w, &format!("links where target:session:{ID}"));
     assert_eq!(long["count"], 1, "{long}");

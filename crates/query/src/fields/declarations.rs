@@ -671,7 +671,7 @@ macro_rules! polylogue_field_declarations {
                     Sessions,
                     "harness",
                     Match,
-                    "claude-code, codex-tui, codex-exec, …",
+                    "Claude Code or the originating client named by this Codex thread, unknown without consistent evidence",
                 )
                 => Rule::NONE.sql("{s}.harness"),
             SessionsModel = sp(Sessions, "model", "a model that wrote at least one message")

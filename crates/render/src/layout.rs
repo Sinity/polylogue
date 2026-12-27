@@ -226,9 +226,14 @@ fn visit_message(
             facts.alternates.mark_for(&source, options).cloned()
         });
     if !visit(ReadItem {
-        source: source.clone(),
+        source: Source {
+            message: Some(message.id.clone()),
+            source_session: Some(message.session.clone()),
+            ..source.clone()
+        },
         kind: ItemKind::MessageHeader {
             header: Box::new(MessageHeader {
+                role: message.role,
                 time: TimeValue {
                     at: message.at,
                     evidence: message.time_accuracy(),
@@ -268,6 +273,7 @@ fn visit_message(
         visit(ReadItem {
             source,
             kind: ItemKind::Indicator {
+                time: None,
                 indicator: IndicatorKind::Harness,
                 text: text
                     .lines()
@@ -291,6 +297,7 @@ fn visit_message(
                 if !visit(ReadItem {
                     source,
                     kind: ItemKind::Indicator {
+                        time: None,
                         indicator: IndicatorKind::Harness,
                         text: envelope.heading(),
                         expand: None,
@@ -306,7 +313,10 @@ fn visit_message(
                         &Block::Text {
                             text: payload.to_owned(),
                         },
-                        source,
+                        Source {
+                            text_start: Some(frame.payload_start),
+                            ..source
+                        },
                         *ordinal,
                         options,
                         facts,
@@ -378,6 +388,7 @@ struct AgentFrame<'a> {
     /// The index of the framing text block.
     at: usize,
     payload: Option<&'a str>,
+    payload_start: u64,
 }
 
 impl<'a> AgentFrame<'a> {
@@ -396,6 +407,7 @@ impl<'a> AgentFrame<'a> {
             task,
             sender,
             at,
+            payload_start: (text.len() - payload.len()) as u64,
             payload: (!payload.trim().is_empty()).then_some(payload),
         })
     }
@@ -472,6 +484,10 @@ fn visit_content(
         Record::Event(row) if options.view != View::Changes => {
             let kind = match event_indicator(&row.event) {
                 Some((indicator, text)) => ItemKind::Indicator {
+                    time: Some(TimeValue {
+                        at: row.event.at,
+                        evidence: row.event.time_accuracy(),
+                    }),
                     indicator,
                     text,
                     expand: None,
@@ -524,7 +540,7 @@ fn link_edge(row: &polylogue_model::bundle::LinkRecord, source: Source) -> ReadI
 }
 fn block_items(
     block: &Block,
-    source: Source,
+    mut source: Source,
     ordinal: u64,
     options: &ReadOptions,
     facts: &LayoutFacts,
@@ -561,9 +577,13 @@ fn block_items(
     }
     let replacement = alternate_text(block, &source, options, facts)?;
     let kind = match block {
-        Block::Text { text } => ItemKind::Text {
-            text: replacement.unwrap_or_else(|| text.clone()),
-        },
+        Block::Text { text } => {
+            source.text_start = (source.message.is_some() && replacement.is_none())
+                .then_some(source.text_start.unwrap_or(0));
+            ItemKind::Text {
+                text: replacement.unwrap_or_else(|| text.clone()),
+            }
+        }
         Block::Thinking {
             text,
             summary,
@@ -748,6 +768,7 @@ fn call_item(
         }) => {
             let (state, exit) = match outcome {
                 ToolOutcome::Ok => (ValueState::known("ok".into()), None),
+                ToolOutcome::ExitZero => (ValueState::known("ok".into()), Some(0)),
                 ToolOutcome::Error { reason } => (
                     ValueState::known("error".into()),
                     match reason {
@@ -986,6 +1007,7 @@ fn alternate_indicator(
         if !visit(ReadItem {
             source: source.clone(),
             kind: ItemKind::Indicator {
+                time: None,
                 indicator: IndicatorKind::Alternate,
                 text: format!(
                     "[alternate {} · {} · {}{}{}]",

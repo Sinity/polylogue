@@ -100,23 +100,23 @@ macro_rules! verbs {
 
 verbs! {
     Read(ReadStep, boxed) => "read", Read, &[
-        "polylogue latest read --view dialogue",
-        "polylogue 'tool_calls where outcome:error since:1d' read --around 2",
+        "polylogue session:codex:01a20000-0005-7000-8000-000000000005 read --view dialogue",
+        "polylogue 'tool_calls where outcome:error' read --around 2",
     ];
     Pick(PickStep) => "pick", Read [needs_a_person], &["polylogue 'repo:morrow' pick read"];
     Brief(BriefStep) => "brief", Read, &[
         "polylogue brief",
-        "polylogue session:codex:019d0f2a brief",
+        "polylogue session:codex:01a20000-0005-7000-8000-000000000005 brief",
         "polylogue 'rate limit' brief",
     ];
     Note(NoteStep, boxed) => "note", Write, &[
-        "polylogue self note 'Catalog stays SQLite' --as decision",
-        "polylogue session:codex:019d0f2a note 'flaky because the clock is real' --as finding --evidence tool:codex:019d0f2a#call_7",
+        "polylogue session:codex:01a20000-0005-7000-8000-000000000005 note 'Use strict weekday offsets' --as decision",
+        "polylogue session:codex:01a20000-0005-7000-8000-000000000005 note 'Check the Friday boundary' --as finding --evidence message:codex:msg_01a20000u2",
     ];
     ImportLines(ImportLinesStep) => "import-lines", Write, &[
         r#"polylogue import-lines '{"kind":"note","value":"Check the totals","links":[{"role":"about","reference":"session:codex:example"}]}'"#,
     ];
-    Tag(TagStep) => "tag", Write, &["polylogue 'sessions where repo:morrow since:7d' tag reviewed --all"];
+    Tag(TagStep) => "tag", Write, &["polylogue 'sessions where repo:morrow' tag reviewed --all"];
     Field(FieldStep, boxed) => "field", Write, &[
         "polylogue field order/end 'How did the order end?' --type enum --values report,stopped,none --on orders",
         "polylogue field order/end 'How did the order end, read to its last message?' --meaning same",
@@ -140,9 +140,9 @@ verbs! {
         "polylogue 'sessions where repo:morrow since:7d' save page:morrow-week --section Sessions --as card",
         "polylogue 'sessions where repo:morrow since:7d' save page:morrow-week --live --as table",
     ];
-    Send(SendStep) => "send", Act, &["polylogue session:codex:019d0f2a send 'rebase on master first'"];
-    Answer(AnswerStep) => "answer", Act, &["polylogue session:codex:019d0f2a answer allow"];
-    Interrupt(InterruptStep) => "interrupt", Act, &["polylogue session:codex:019d0f2a interrupt"];
+    Send(SendStep) => "send", Act, &["polylogue session:codex:01a20000-0005-7000-8000-000000000005 send 'rebase on master first'"];
+    Answer(AnswerStep) => "answer", Act, &["polylogue session:codex:01a20000-0005-7000-8000-000000000005 answer allow"];
+    Interrupt(InterruptStep) => "interrupt", Act, &["polylogue session:codex:01a20000-0005-7000-8000-000000000005 interrupt"];
     Resume(ResumeStep) => "resume", Act, &[
         "polylogue resume",
         "polylogue self resume --in codex",

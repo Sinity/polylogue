@@ -301,6 +301,17 @@ fn a_waiting_listing_keeps_its_deadline_while_the_index_catches_up() {
         let reply = received.recv_timeout(Duration::from_secs(6));
         drop(held);
         let reply = reply.expect("the listing must finish while the reader slots are held");
+        let records = crate::daemon::execution::slow_reads();
+        let record = records
+            .iter()
+            .find(|r| {
+                r.failed
+                    && r.operation == "rows"
+                    && r.stages.iter().any(|s| s.stage == "listing wait")
+            })
+            .expect("deadline recorded with the wait");
+        assert!(record.stages.iter().any(|s| s.stage == "sending reply"));
+        assert!(record.summary().contains("failed in"));
         assert_eq!(
             test_answers::refusal(reply).code.as_deref(),
             Some("deadline_exceeded")

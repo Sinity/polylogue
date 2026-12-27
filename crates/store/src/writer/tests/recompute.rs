@@ -34,7 +34,7 @@ fn filled() -> TestArchive {
         reported_duration_ms: None,
         call_id: Some("c1".into()),
         outcome: ToolOutcome::Ok,
-        output: Some("needle in the output".into()),
+        output: Some("needle in the output Straße Łódź".into()),
         data: None,
         attachments: Vec::new(),
         output_file: None,
@@ -377,6 +377,59 @@ fn a_capture_facts_recompute_equals_a_fresh_fill() {
 }
 
 #[test]
+fn an_older_search_rule_refolds_existing_output() {
+    let w = filled();
+    let files = |w: &TestArchive| {
+        let conn = crate::archive::open_read(&w.archive.index_db()).unwrap();
+        crate::search::files::paths(&conn).unwrap().unwrap()
+    };
+    let old = files(&w);
+    for path in &old {
+        let file = rusqlite::Connection::open(path).unwrap();
+        file.execute("DELETE FROM output_fts WHERE rowid > 0", [])
+            .unwrap();
+    }
+    let (w, groups) = recomputed(w, "search");
+    assert_eq!(groups, ["search"]);
+    let new = files(&w);
+    assert_ne!(old, new);
+    let matches: i64 = new
+        .iter()
+        .map(|path| {
+            let file = rusqlite::Connection::open(path).unwrap();
+            file.query_row(
+                "SELECT count(*) FROM output_fts WHERE output_fts MATCH 'strasse lodz'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+        })
+        .sum();
+    assert_eq!(matches, 1);
+}
+
+#[test]
+fn runtime_search_recompute_replaces_stale_files_and_refills_both_indexes() {
+    let w = filled();
+    let fresh = rows(&w, &["search"]);
+    let conn = crate::archive::open_read(&w.archive.index_db()).unwrap();
+    let paths = crate::search::files::paths(&conn).unwrap().unwrap();
+    rusqlite::Connection::open(&paths[0])
+        .unwrap()
+        .execute(
+            "INSERT INTO output_fts(rowid,body) VALUES(999996,'orphan')",
+            [],
+        )
+        .unwrap();
+    assert_ne!(rows(&w, &["search"]), fresh);
+    w.writer.again(Again::Group("search".into())).unwrap();
+    assert_ne!(crate::search::files::paths(&conn).unwrap().unwrap(), paths);
+    assert_eq!(w.writer.recompute_step(1).unwrap().unwrap().group, "search");
+    settled(&w);
+    assert_eq!(rows(&w, &["search"]), fresh);
+}
+
+#[test]
 fn a_search_rule_change_selects_the_new_files_on_the_open_writer() {
     let _archive: TestArchive = filled().reopen_after(|index| {
         let conn = crate::archive::open_write(index, 8).unwrap();
@@ -506,6 +559,7 @@ fn rebuilding_work_indexes_keeps_summaries_without_queueing_a_refill() {
     let expected = rows(&fresh, &["summary"]);
     assert!(!expected.is_empty());
     let reopened = reopen_with_changed_rule(fresh, "work_indexes");
+    let reopened = reopen_with_changed_rule(reopened, "spawn_cards");
     assert_eq!(rows(&reopened, &["summary"]), expected);
     assert!(reopened.writer.recompute_step(1).unwrap().is_none());
 }

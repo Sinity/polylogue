@@ -192,6 +192,22 @@ impl Compiler<'_> {
         let base = self.base_from(scope.unit, a);
         let wh = and_all(where_sql);
         let selected = format!("{base} WHERE {wh}");
+        let mut near = near.clone();
+        if let Some(other) = &self.similar_text {
+            near.text_ranked &= other.text_ranked;
+        }
+        self.similar_text = Some(near);
+        if unit == Unit::Annotations {
+            let hash = format!("pl_annotation_hash({}.value)", a.row);
+            let expression = format!("-pl_similarity({hash})");
+            return ranking::Similarity {
+                member_score: expression.clone(),
+                expression,
+                has_vector: format!("coalesce(pl_has_vector({hash}),0)"),
+                join: None,
+                prefix: None,
+            };
+        }
         // A message's similarity is its best text's.
         let best = |messages: &str| {
             format!(
@@ -294,11 +310,6 @@ impl Compiler<'_> {
             }
             _ => unreachable!("near units are checked when requested"),
         };
-        let mut near = near.clone();
-        if let Some(other) = &self.similar_text {
-            near.text_ranked &= other.text_ranked;
-        }
-        self.similar_text = Some(near);
         ranking::Similarity {
             expression,
             join,

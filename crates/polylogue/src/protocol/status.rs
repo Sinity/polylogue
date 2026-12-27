@@ -207,6 +207,9 @@ pub struct Answer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<polylogue_store::verify::Verification>,
     pub pending_writes: PendingWrites,
+    /// Last import poll per browser profile since this daemon started.
+    #[serde(default)]
+    pub extensions: BTreeMap<String, ExtensionContact>,
     /// Session starts without context after the latest successful start.
     pub session_starts_without_context: Option<MissingContext>,
     #[serde(flatten)]
@@ -252,7 +255,7 @@ pub struct Memory {
     pub process: polylogue_engine::resources::ProcessMemory,
 }
 
-/// A finite read slower than every class budget, as its journal record
+/// A finite read that missed its budget or deadline, as its journal record
 /// gives it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -263,6 +266,7 @@ pub struct SlowRead {
     /// The request identifier, or a short hash of a caller-supplied one.
     pub request: String,
     pub degraded: bool,
+    pub failed: bool,
     pub milliseconds: f64,
     pub sqlite_steps: u64,
     pub stages: Vec<StageTime>,
@@ -278,7 +282,9 @@ pub struct StageTime {
 impl SlowRead {
     /// `rows (request) answered in 1234.5 ms, 10 SQLite steps | page 1000.0 ms, …`
     pub fn summary(&self) -> String {
-        let outcome = if self.degraded {
+        let outcome = if self.failed {
+            "failed"
+        } else if self.degraded {
             "degraded"
         } else {
             "answered"
@@ -372,6 +378,13 @@ pub struct Version {
     /// only, as the view's READERS section.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub parsers: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ExtensionContact {
+    pub at_ms: i64,
+    pub revision: Option<String>,
+    pub problems: Option<u64>,
 }
 
 impl Version {
@@ -474,6 +487,9 @@ pub struct HeldNotice {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NoticeRule {
+    /// A known rule stays identifiable when its inputs are unavailable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held: Option<Box<HeldNotice>>,
     pub id: String,
     pub name: String,
     pub query: String,

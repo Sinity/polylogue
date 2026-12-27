@@ -170,6 +170,7 @@ fn typed_lineage_issues_keep_unknowns_and_evidence_in_html_and_terminal() {
         ReadItem {
             source: Source::record("session:codex:c"),
             kind: ItemKind::Indicator {
+                time: None,
                 indicator: IndicatorKind::LinkIssue,
                 text:
                     "missing_branch_point · parent codex:p · child codex:c · native.<field> · <unknown>"

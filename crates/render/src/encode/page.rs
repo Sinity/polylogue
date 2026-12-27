@@ -257,6 +257,8 @@ impl<W: Write> Encoder<'_, W> {
             },
             other => {
                 let mut shown = Encoder {
+                    messages: Default::default(),
+                    citations: 0,
                     out: Vec::new(),
                     format: Format::Markdown,
                     options: self.options,

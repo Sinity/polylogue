@@ -62,6 +62,9 @@ impl<'a> Compiler<'a> {
     }
 
     pub(super) fn has_aggregate_evidence(unit: Unit, field: &str) -> bool {
+        if unit.response_token_total(field) {
+            return true;
+        }
         match unit {
             Unit::Sessions => {
                 session_derivation(field).is_some() || matches!(field, "cost" | "tree_cost")
@@ -109,6 +112,13 @@ impl<'a> Compiler<'a> {
             let s = &scope.a.s;
             let unpriced = |sessions: &str| crate::measure::unpriced_in(sessions);
             let partial = match (scope.unit, field) {
+                (Unit::Turns, field) if scope.unit.response_token_total(field) => {
+                    Some(format!("{}.missing_{field}", scope.a.row))
+                }
+                (Unit::Sessions, field) if scope.unit.response_token_total(field) => Some(format!(
+                    "EXISTS (SELECT 1 FROM message m WHERE m.session_pk={s}.pk AND {} AND m.{field} IS NULL)",
+                    crate::session_sql::own_responses()
+                )),
                 (Unit::Turns, "cost") => Some(scope.a.expand("NOT {r}.cost_complete")),
                 (Unit::Orders, "cost") => Some(format!(
                     "NOT {}",

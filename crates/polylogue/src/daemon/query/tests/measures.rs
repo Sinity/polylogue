@@ -100,13 +100,10 @@ fn shell_stages_count_occurrences_calls_and_sessions_in_the_query_population() {
     );
 }
 
-#[test]
-fn catalog_measures_use_selected_sessions_and_typed_fields() {
-    let archive = morrow();
-    archive.writer.summarize().unwrap();
-    let all = q(&archive, "sessions | measure facets:deep");
+pub(super) fn catalog_measures_use_selected_sessions_and_typed_fields(archive: &WriterArchive) {
+    let all = q(archive, "sessions | measure facets:deep");
     let selected = q(
-        &archive,
+        archive,
         "sessions where origin:claude-code | measure facets:deep",
     );
     assert!(
@@ -124,7 +121,7 @@ fn catalog_measures_use_selected_sessions_and_typed_fields() {
             .iter()
             .all(|v| v["idf"].is_null() || v["idf"].is_number())
     );
-    let time = q(&archive, "sessions where origin:claude-code | measure time");
+    let time = q(archive, "sessions where origin:claude-code | measure time");
     assert!(
         time["data"]["sessions"]
             .as_array()
@@ -133,12 +130,12 @@ fn catalog_measures_use_selected_sessions_and_typed_fields() {
             .all(|s| s["session"].as_str().unwrap().starts_with("claude-code:"))
     );
     assert!(
-        q(&archive, "sessions | measure \"contrast:origin,words\"")["data"]["sessions"].is_array()
+        q(archive, "sessions | measure \"contrast:origin,words\"")["data"]["sessions"].is_array()
     );
-    let time = run_q(&archive, ask("sessions | measure time:unsupported")).unwrap_err();
+    let time = run_q(archive, ask("sessions | measure time:unsupported")).unwrap_err();
     assert_eq!(time.code(), "bad_value");
     assert!(time.message.contains("unsupported"));
-    let comparison = run_q(&archive, ask("sessions | measure contrast:unsupported")).unwrap_err();
+    let comparison = run_q(archive, ask("sessions | measure contrast:unsupported")).unwrap_err();
     assert_eq!(comparison.code(), "bad_value");
     let reason = comparison.reason().unwrap();
     assert_eq!(reason.name, "unknown_choice");
@@ -171,10 +168,7 @@ fn outlook_setting_method_and_integer_money_reach_the_public_query() {
     );
 }
 
-#[test]
-fn time_comparison_and_facets_page_with_the_query_cursor() {
-    let archive = morrow();
-    archive.writer.summarize().unwrap();
+pub(super) fn time_comparison_and_facets_page_with_the_query_cursor(archive: &WriterArchive) {
     for (text, field) in [
         ("sessions | sort by id | measure time", "sessions"),
         ("sessions | sort by id | measure contrast", "sessions"),
@@ -186,7 +180,7 @@ fn time_comparison_and_facets_page_with_the_query_cursor() {
             let mut request = ask(text);
             request.page_size = Some(1);
             request.cursor = cursor.as_deref();
-            let page = run_q(&archive, request).unwrap();
+            let page = run_q(archive, request).unwrap();
             let rows = page["data"][field].as_array().unwrap();
             assert!(rows.len() <= 1);
             for row in rows {
@@ -209,12 +203,9 @@ fn time_comparison_and_facets_page_with_the_query_cursor() {
     }
 }
 
-#[test]
-fn facets_use_the_selection_units_default_population() {
-    let archive = morrow();
-    archive.writer.summarize().unwrap();
-    let ordinary = q(&archive, "sessions");
-    let facets = q(&archive, "sessions | measure facets");
+pub(super) fn facets_use_the_selection_units_default_population(archive: &WriterArchive) {
+    let ordinary = q(archive, "sessions");
+    let facets = q(archive, "sessions | measure facets");
     assert_eq!(
         facets["data"]["summary"]["selected_sessions"],
         ordinary["count"]
@@ -223,14 +214,14 @@ fn facets_use_the_selection_units_default_population() {
         facets["data"]["summary"]["global_sessions"],
         ordinary["count"]
     );
-    let subagents = q(&archive, "sessions where kind:subagent | measure facets");
+    let subagents = q(archive, "sessions where kind:subagent | measure facets");
     assert!(
         subagents["data"]["summary"]["global_sessions"]
             .as_u64()
             .unwrap()
             > ordinary["count"].as_u64().unwrap()
     );
-    let empty = q(&archive, "sessions where id:absent | measure facets");
+    let empty = q(archive, "sessions where id:absent | measure facets");
     assert_eq!(empty["data"]["summary"]["outcome"], "empty");
     assert!(
         empty["data"]["values"]
@@ -242,13 +233,10 @@ fn facets_use_the_selection_units_default_population() {
 }
 
 /// The archive's logical sessions are #1, #2 with its subagent #3 and
-/// resumed #4, #5 with its fork #6, #7 and #8 (examples/morrow/FACTS.md).
-#[test]
-fn facet_counts_count_logical_sessions() {
-    let archive = morrow();
-    archive.writer.summarize().unwrap();
+/// independent #4, #5 with its fork #6, #7 and #8 (examples/morrow/FACTS.md).
+pub(super) fn facet_counts_count_logical_sessions(archive: &WriterArchive) {
     let count = |query: &str, family: &str, value: &str| {
-        let facets = q(&archive, query);
+        let facets = q(archive, query);
         let row = facets["data"]["values"]
             .as_array()
             .unwrap()
@@ -258,14 +246,14 @@ fn facet_counts_count_logical_sessions() {
             .clone();
         (row["selected_count"].clone(), row["global_count"].clone())
     };
-    // #1 and the work of #2, #3 and #4 are two claude-code logical sessions.
+    // #1 and the work of #2, #3 and #4 are three claude-code logical sessions.
     assert_eq!(
         count(
             "sessions | measure facets:origins",
             "origins",
             "claude-code"
         ),
-        (2.into(), 2.into())
+        (3.into(), 3.into())
     );
     assert_eq!(
         count("sessions | measure facets:origins", "origins", "codex"),
@@ -281,7 +269,7 @@ fn facet_counts_count_logical_sessions() {
         (1.into(), 1.into())
     );
     // A physical listing counts each physical session itself.
-    let physical = q(&archive, "sessions where physical:true origin:claude-code");
+    let physical = q(archive, "sessions where physical:true origin:claude-code");
     assert!(physical["count"].as_u64().unwrap() > 2);
     assert_eq!(
         count(
@@ -294,13 +282,12 @@ fn facet_counts_count_logical_sessions() {
     );
 }
 
-#[test]
-fn paged_measures_preserve_query_order_when_display_fields_omit_the_id() {
-    let archive = morrow();
-    archive.writer.summarize().unwrap();
+pub(super) fn paged_measures_preserve_query_order_when_display_fields_omit_the_id(
+    archive: &WriterArchive,
+) {
     let mut request = ask("sessions | sort by id desc");
     request.page_size = Some(2);
-    let ordinary = run_q(&archive, request).unwrap();
+    let ordinary = run_q(archive, request).unwrap();
     let expected: Vec<_> = ordinary["rows"]
         .as_array()
         .unwrap()
@@ -313,7 +300,7 @@ fn paged_measures_preserve_query_order_when_display_fields_omit_the_id() {
         let mut request = ask(&text);
         request.page_size = Some(2);
         request.fields = &fields;
-        let measured = run_q(&archive, request).unwrap();
+        let measured = run_q(archive, request).unwrap();
         let ids: Vec<_> = measured["data"]["sessions"]
             .as_array()
             .unwrap()
@@ -324,14 +311,11 @@ fn paged_measures_preserve_query_order_when_display_fields_omit_the_id() {
     }
 }
 
-#[test]
-fn comparisons_keep_whole_selection_differences_on_every_page() {
-    let archive = morrow();
-    archive.writer.summarize().unwrap();
+pub(super) fn comparisons_keep_whole_selection_differences_on_every_page(archive: &WriterArchive) {
     let text = "sessions | sort by id | measure \"contrast:origin,words,wall_span\"";
     let mut request = ask(text);
     request.page_size = Some(1);
-    let first = run_q(&archive, request).unwrap();
+    let first = run_q(archive, request).unwrap();
     assert!(
         first["data"]["varies"]
             .as_array()
@@ -341,7 +325,7 @@ fn comparisons_keep_whole_selection_differences_on_every_page() {
     let mut request = ask(text);
     request.page_size = Some(1);
     request.cursor = first["next"].as_str();
-    let next = run_q(&archive, request).unwrap();
+    let next = run_q(archive, request).unwrap();
     assert_eq!(first["data"]["varies"], next["data"]["varies"]);
     assert_eq!(first["data"]["unknown"], next["data"]["unknown"]);
 }
@@ -376,10 +360,7 @@ fn measures_over_near_ranked_sessions_keep_page_counts() {
     }
 }
 
-#[test]
-fn stored_time_matches_morrow_after_the_real_loop() {
-    let archive = polylogue_testkit::Morrow::build(polylogue_testkit::MorrowSet::Main);
-    let pool = archive.reads();
+pub(super) fn stored_time_matches_morrow_after_the_real_loop(pool: &polylogue_store::ReadPool) {
     let reader = pool.reader().unwrap();
     let query =
         r#"sessions where id:"claude-code:7f3a2c10-0002-4000-8000-000000000002" | measure time"#;
@@ -408,11 +389,8 @@ fn stored_time_matches_morrow_after_the_real_loop() {
     );
 }
 
-#[test]
-fn clustered_fields_print_the_parameter_in_query_output() {
-    let archive = morrow();
-    archive.writer.summarize().unwrap();
-    let result = q(&archive, "sessions | agg p50(clustered_time)");
+pub(super) fn clustered_fields_print_the_parameter_in_query_output(archive: &WriterArchive) {
+    let result = q(archive, "sessions | agg p50(clustered_time)");
     assert!(
         result["notes"]
             .as_array()
@@ -422,7 +400,7 @@ fn clustered_fields_print_the_parameter_in_query_output() {
     );
     let printed = crate::print::query(
         &serde_json::from_value(super::document(
-            &archive,
+            archive,
             "sessions | agg p50(clustered_time)",
         ))
         .unwrap(),
@@ -433,7 +411,7 @@ fn clustered_fields_print_the_parameter_in_query_output() {
 
 #[test]
 fn default_comparisons_report_unmeasured_calls() {
-    use polylogue_store::fixture::writer::{WriterArchive, bash};
+    use crate::test_daemon::archives::{WriterArchive, bash};
     let mut archive = WriterArchive::new();
     let mut measured = bash("tool-times", 1, 0, "cargo test", true, "ok");
     measured[1].at = polylogue_model::Timestamp::from_unix_ms(120);
@@ -447,13 +425,11 @@ fn default_comparisons_report_unmeasured_calls() {
     assert_eq!(answer["data"]["sessions"][0]["values"]["tool_untimed"], 1);
 }
 
-#[test]
-fn sessions_day_includes_subagent_usage() {
-    let archive = morrow();
+pub(super) fn sessions_day_includes_subagent_usage(archive: &WriterArchive) {
     // #2 on Oct 2 spawned subagent #3, the only session that used
     // claude-opus-5-5: the day's usage over main sessions includes it.
     let v = q(
-        &archive,
+        archive,
         "sessions where since:2026-10-02 until:2026-10-02 | measure usage",
     );
     let models: Vec<&str> = v["data"]["by_model"]
@@ -464,7 +440,7 @@ fn sessions_day_includes_subagent_usage() {
         .collect();
     assert!(models.contains(&"claude-opus-5-5"), "{v}");
     assert_eq!(
-        ids(&q(&archive, "since:2026-10-02 until:2026-10-02")),
+        ids(&q(archive, "since:2026-10-02 until:2026-10-02")),
         ["#2"]
     );
 }
@@ -524,7 +500,7 @@ fn usage_equals_sum_across_surfaces() {
         one,
         "active_leaf",
         at(1, 14).unwrap(),
-        Some(&scoped(one, "m1a2")),
+        Some(&scoped(one, "c1000000-0000-4000-8000-000000000012")),
     ));
     let response = priced(
         msg(one, &branch, Role::Assistant, "another answer", at(1, 13)),
@@ -547,7 +523,7 @@ fn usage_equals_sum_across_surfaces() {
         session_with(copy, SessionKind::Main, None, None, at(1, 13)),
         vec![response],
     );
-    // Measures write money as `{"nusd": N, "usd": D}`, `compare` as
+    // Measures write money as `{"nusd": N, "usd": D}`, `contrast` as
     // nano-dollars and query columns as dollars; all compared in nano-dollars.
     // One day's sessions, #1 alone, which spawned no subagent: usage adds
     // spawned sessions' responses to the sessions that spawned them.
@@ -568,7 +544,8 @@ fn usage_equals_sum_across_surfaces() {
             .iter()
             .filter_map(|s| s["values"]["cost_nusd"].as_i64())
             .sum();
-    assert_eq!(summed["rows"][0]["sum_cost"], 1.33, "{summed}");
+    // #1 at catalog rates: 12 + 450 + 75 + 500 milli-dollars, plus 70.
+    assert_eq!(field, 1_107_000_000, "{summed}");
     assert_eq!((field, compared), (usage, usage));
 }
 
@@ -616,8 +593,25 @@ fn usage_includes_continuation_once() {
 
 #[test]
 fn failing_measure_keeps_array_data_and_prints_in_the_resolved_day_zone() {
-    let w = morrow();
-    w.writer.summarize().unwrap();
+    let mut w = morrow();
+    let session_id = "claude-code:unresolved";
+    w.write_session(
+        session_with(
+            session_id,
+            SessionKind::Main,
+            Some("/home/op/morrow"),
+            Some("https://github.com/op/morrow"),
+            at(6, 16),
+        ),
+        call_turn(
+            session_id,
+            "claude-code:unresolved-call",
+            at(6, 16),
+            ("Bash", Some("cargo test -p unresolved"), None),
+            Some(1),
+            "FAILED",
+        ),
+    );
     let pool = w.reads().unwrap();
     let reader = pool.reader().unwrap();
     let mut request = ask("sessions | measure failing");
@@ -635,16 +629,14 @@ fn failing_measure_keeps_array_data_and_prints_in_the_resolved_day_zone() {
 
 /// The responses `| measure responses` lists are the ones `usage` sums:
 /// the same count and known cost, in time order, inside the day's bounds.
-#[test]
-fn responses_are_the_rows_behind_usage() {
-    let archive = morrow();
+pub(super) fn responses_are_the_rows_behind_usage(archive: &WriterArchive) {
     for selection in [
         "sessions",
         "sessions where since:2026-10-02 until:2026-10-02",
         "origin:claude-code",
     ] {
-        let usage = q(&archive, &format!("{selection} | measure usage"));
-        let listed = q(&archive, &format!("{selection} | measure responses"));
+        let usage = q(archive, &format!("{selection} | measure usage"));
+        let listed = q(archive, &format!("{selection} | measure responses"));
         assert!(listed["next"].is_null(), "{listed}");
         let rows = listed["data"]["responses"].as_array().unwrap();
         assert_eq!(
@@ -668,19 +660,17 @@ fn responses_are_the_rows_behind_usage() {
     // claude-opus-5-5.
     let day = "sessions where since:2026-10-02 until:2026-10-02";
     let opus = q(
-        &archive,
+        archive,
         &format!("{day} | measure responses:claude-opus-5-5"),
     );
     let rows = opus["data"]["responses"].as_array().unwrap();
     assert!(!rows.is_empty());
-    assert!(
-        rows.iter().all(|r| r["model"] == "claude-opus-5-5"
-            && r["session"].as_str().unwrap().contains("0003-4000"))
-    );
-    // Oct 5 is #5, whose one response records no model.
+    assert!(rows.iter().all(|r| r["model"] == "claude-opus-5-5"
+        && r["session"].as_str().unwrap().contains("agent-a7f3")));
+    // Oct 7 is #8, whose two responses record no model.
     let unknown = q(
-        &archive,
-        "sessions where since:2026-10-05 until:2026-10-05 | measure responses:unknown",
+        archive,
+        "sessions where since:2026-10-07 until:2026-10-07 | measure responses:unknown",
     );
     let unknown = unknown["data"]["responses"].as_array().unwrap();
     assert_eq!(
@@ -688,7 +678,10 @@ fn responses_are_the_rows_behind_usage() {
             .iter()
             .map(|r| (r["id"].as_str().unwrap(), r["model"].is_null()))
             .collect::<Vec<_>>(),
-        [("codex:m5a0", true)]
+        [
+            ("claude-ai:0b9d4e6c-0008-4000-8000-000000000002", true),
+            ("claude-ai:0b9d4e6c-0008-4000-8000-000000000004", true)
+        ]
     );
 }
 
@@ -815,10 +808,10 @@ fn measured_windows_include_hidden_roots_and_expand_descendants_once() {
 /// session with one timed message is untimed, not zero.
 #[test]
 fn concurrent_members_count_their_shared_time_once() {
+    use crate::test_daemon::archives::{at, msg, session_with};
     use polylogue_model::{LinkKind, Role, SessionKind};
-    use polylogue_store::fixture::query_archives::{at, msg, session_with};
-    let mut w = polylogue_store::fixture::writer::WriterArchive::new();
-    w.links.push(polylogue_store::fixture::writer::link(
+    let mut w = crate::test_daemon::archives::WriterArchive::new();
+    w.links.push(crate::test_daemon::archives::link(
         LinkKind::Spawn,
         "codex:busy-root",
         "codex:busy-child",

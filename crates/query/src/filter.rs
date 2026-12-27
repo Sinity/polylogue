@@ -321,10 +321,7 @@ impl Binder<'_> {
                 )?)),
                 ConditionKind::Text { text, mode } => {
                     if crate::defaults::is_reference(c, unit, self.origins) {
-                        Filter::SessionWord {
-                            word: text.clone(),
-                            span: c.span,
-                        }
+                        self.reference(text, unit, c.span)?
                     } else {
                         Filter::Word(Word {
                             text: search_word(text, *mode)?,
@@ -344,6 +341,14 @@ impl Binder<'_> {
                 }
                 ConditionKind::Until { value, .. } => {
                     self.field(unit, "until", Comparison::Match(value.clone()), c.span)?
+                }
+                ConditionKind::Rank {
+                    list: RankList::Related,
+                    ..
+                } => {
+                    return Err(not_built(
+                        "related: ranking (held-out recall at 10 for continuation and same-task pairs is unmeasured)",
+                    ));
                 }
                 ConditionKind::Rank {
                     list: RankList::Similar,

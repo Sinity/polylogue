@@ -181,6 +181,8 @@ pub struct OutputFile {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ToolOutcome {
     Ok,
+    /// The process explicitly reported exit status zero. Generic success has no code.
+    ExitZero,
     Error {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<ErrorReason>,
@@ -209,7 +211,7 @@ impl ToolOutcome {
     /// The stored outcome; never `pending`, which only a read decides.
     pub fn stored(&self) -> CallOutcome {
         match self {
-            ToolOutcome::Ok => CallOutcome::Ok,
+            ToolOutcome::Ok | ToolOutcome::ExitZero => CallOutcome::Ok,
             ToolOutcome::Error { .. } => CallOutcome::Error,
             ToolOutcome::NoResult | ToolOutcome::Unknown { .. } => CallOutcome::Unknown,
         }

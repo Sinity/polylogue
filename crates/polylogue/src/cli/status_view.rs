@@ -938,6 +938,14 @@ fn rules(status: &Answer, view: &View<'_>) -> Vec<String> {
     let mut lines: Vec<String> = rules
         .iter()
         .map(|rule| {
+            if let Some(hold) = &rule.held {
+                return view.warning(&format!(
+                    "{} · by {} · held: {}",
+                    clean(&rule.name),
+                    clean(&rule.author),
+                    clean(&hold.reason)
+                ));
+            }
             let fired = rule.last_fired.map_or_else(
                 || "never fired".to_owned(),
                 |at| {
@@ -963,10 +971,13 @@ fn rules(status: &Answer, view: &View<'_>) -> Vec<String> {
             .iter()
             .map(|rule| view.warning(&format!("rule {} not used: {}", rule.id, rule.reason))),
     );
-    lines.extend(
-        held.iter()
-            .map(|signal| view.warning(&format!("notices held: {}", signal.reason))),
-    );
+    lines.extend(held.iter().map(|signal| {
+        view.warning(&format!(
+            "{} held: {}",
+            clean(signal.id.as_deref().unwrap_or("notices")),
+            clean(&signal.reason)
+        ))
+    }));
     lines
 }
 
@@ -991,6 +1002,68 @@ fn pending(status: &Answer) -> Vec<String> {
     } else {
         vec![format!("{} awaiting a write", parts.join(" · "))]
     }
+}
+
+/// Observation time is on the capture clock. Indexed activity is a
+/// transcript time, not the commit time or a measure of processing delay.
+fn origin_activity(status: &Answer, view: &View<'_>) -> Vec<String> {
+    let observed = &status.loop_status.since_start.file_observations_ms;
+    let mut names: std::collections::BTreeSet<&str> = observed.keys().map(String::as_str).collect();
+    let mut counts = std::collections::BTreeMap::<&str, Vec<String>>::new();
+    if let Some(files) = &status.files {
+        for row in &files.counts {
+            let label = match row.state {
+                FileState::Read => "parsed",
+                FileState::Side => "side",
+                FileState::Growing => "partial",
+                FileState::NoReader => "no reader",
+                FileState::Failed => "failed",
+                FileState::Refused => "refused",
+                FileState::UnknownOrigin => "unknown origin",
+                FileState::NotRead => "pending",
+                FileState::ReadAgain => "pending reparse",
+                FileState::NewLines => "pending new lines",
+            };
+            if view.details || !matches!(row.state, FileState::Read | FileState::Side) {
+                names.insert(&row.origin);
+            }
+            counts
+                .entry(&row.origin)
+                .or_default()
+                .push(format!("{} {label}", count_words(row.count)));
+        }
+    }
+    if view.details {
+        names.extend(status.origins.iter().map(|row| row.origin.as_str()));
+    }
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![
+        "File observations this run and indexed activity · provider history may be incomplete"
+            .into(),
+    ];
+    for name in names {
+        let seen = observed
+            .get(name)
+            .map(|ms| view.time(*ms))
+            .unwrap_or_else(|| "unknown".into());
+        let indexed = status
+            .origins
+            .iter()
+            .find(|row| row.origin == name)
+            .and_then(|row| row.newest_active)
+            .map(|at| view.time(at.unix_ms()))
+            .unwrap_or_else(|| "unknown".into());
+        lines.push(format!(
+            "  {} · observed {seen} · indexed activity {indexed}",
+            clean(name)
+        ));
+        if let Some(parts) = counts.get(name) {
+            lines.push(view.dim(&format!("    {}", parts.join(" · "))));
+        }
+    }
+    lines
 }
 
 /// The sources the daemon watches, from each machine's last full walk: a
@@ -1020,6 +1093,37 @@ fn sources(status: &Answer, view: &View<'_>) -> Vec<String> {
                     view.dim(&format!("  {} s {stage}", decimal(*seconds)))
                 }),
             );
+        }
+    }
+    for (instance, contact) in &status.extensions {
+        let mut line = format!(
+            "{} · checked for imports {}",
+            clean(instance),
+            view.time(contact.at_ms)
+        );
+        if let Some(revision) = &contact.revision {
+            line.push_str(&format!(" · build {}", clean(revision)));
+            if status
+                .version
+                .revision
+                .as_ref()
+                .is_some_and(|ours| ours != revision)
+            {
+                line.push_str(" (differs from daemon)");
+            }
+        }
+        if let Some(count) = contact.problems {
+            line.push_str(&format!(" · recent problems: {count}"));
+        }
+        lines.push(line);
+    }
+    if let Some(source) = &status.sources {
+        if !source.watching {
+            lines.push("Live source capture disabled".into());
+        }
+        lines.extend(origin_activity(status, view));
+        if matches!(source.walks, SourceWalks::NotObserved) {
+            lines.push("No source walk recorded".into());
         }
     }
     if let Some(note) = status

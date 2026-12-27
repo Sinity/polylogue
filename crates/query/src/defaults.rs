@@ -248,9 +248,7 @@ fn names_a_session(c: &Condition, unit: Unit, origins: &[String]) -> bool {
             f == "session" || origins.contains(&f)
         }
         ConditionKind::Reference { reference } => {
-            Reference::written_kind(reference, |prefix| {
-                origins.iter().any(|origin| origin == prefix)
-            }) == Some(ReferenceKind::Session)
+            written_kind(reference, origins) == Some(ReferenceKind::Session)
                 || matches!(reference.as_str(), "latest" | "self")
                 || reference.starts_with("http://")
                 || reference.starts_with("https://")
@@ -258,9 +256,18 @@ fn names_a_session(c: &Condition, unit: Unit, origins: &[String]) -> bool {
         ConditionKind::Text {
             text,
             mode: TextMode::Word,
-        } => matches!(text.as_str(), "latest" | "self"),
+        } => {
+            matches!(text.as_str(), "latest" | "self")
+                || written_kind(text, origins) == Some(ReferenceKind::Session)
+        }
         _ => false,
     }
+}
+
+// A saved parameter in word position is substituted after lexing. Use
+// the same declared addresses for binding and for lifting defaults.
+fn written_kind(text: &str, origins: &[String]) -> Option<ReferenceKind> {
+    Reference::written_kind(text, |prefix| origins.iter().any(|origin| origin == prefix))
 }
 
 /// A condition that names rows by reference rather than describing them.
@@ -287,7 +294,11 @@ pub fn is_reference(c: &Condition, unit: Unit, origins: &[String]) -> bool {
         ConditionKind::Text {
             text,
             mode: TextMode::Word,
-        } => crate::catalog::REFERENCE_WORDS.contains(&text.as_str()) || id_shaped(text),
+        } => {
+            crate::catalog::REFERENCE_WORDS.contains(&text.as_str())
+                || id_shaped(text)
+                || written_kind(text, origins).is_some()
+        }
         _ => false,
     }
 }

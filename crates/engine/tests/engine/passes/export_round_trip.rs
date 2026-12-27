@@ -335,6 +335,16 @@ fn an_export_imported_into_a_fresh_archive_gives_the_same_sessions_ids_and_user_
         watch: None,
         outcomes: None,
     })));
+    write(UserWrite::Save(Box::new(polylogue_model::user::Save {
+        origin: None,
+        name: Some("partial".into()),
+        query: "sessions | fields id".into(),
+        rows_json: serde_json::json!({"unit":"sessions","shape":"rows","columns":[{"name":"id","kind":"text"}],"rows":[{"id":"claude-code:s1"}],"identities":[["claude-code:s1"]],"incomplete":["search_text"]}).to_string(),
+        read_position: "{}".into(),
+        denominator: None,
+        watch: None,
+        outcomes: None,
+    })));
     let delivery = write(UserWrite::Deliver(Delivery {
         recipient_kind: "session".into(),
         recipient_id: Some("claude-code:s1".into()),
@@ -432,6 +442,8 @@ fn an_export_imported_into_a_fresh_archive_gives_the_same_sessions_ids_and_user_
         None,
     );
     let original = w.export("claude-code:s1");
+    assert_eq!(w.count(r#"SELECT count(*) AS n FROM authored.saved_result WHERE name='partial' AND row_count=1 AND coverage_json='["search_text"]'"#),1);
+    assert_eq!(w.count("SELECT count(*) AS n FROM authored.saved_result WHERE name='kept' AND row_count=0 AND coverage_json='[]'"),1);
     let source_state = user_state(&w);
     let source_authored = stored_authored(&w);
     let file = export_file(&w, &["claude-code:s1"]);

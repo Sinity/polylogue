@@ -716,11 +716,14 @@ pub fn turns() -> String {
            (g.answer IS NULL AND g.turn=max(g.turn) OVER (PARTITION BY g.session_pk)) AS abandoned,
            sum({input_tokens}) AS input_tokens,sum({output_tokens}) AS output_tokens,
            sum({reasoning_tokens}) AS reasoning_tokens,
-           sum(CASE WHEN m.written_by='model' AND coalesce(m.on_active_path,1) AND json_type(m.attrs_json,'$.production.thinking_ms')='integer' THEN json_extract(m.attrs_json,'$.production.thinking_ms') END) AS thinking_ms,
+           sum(CASE WHEN {own_response} AND json_type(m.attrs_json,'$.production.thinking_ms')='integer' THEN json_extract(m.attrs_json,'$.production.thinking_ms') END) AS thinking_ms,
            sum(CASE WHEN m.written_by IN ('human','model') AND coalesce(m.on_active_path,1) THEN
                (SELECT coalesce(sum(pl_text_length(pl_text_at(pl_group_body(cg.body,cg.at,cg.length),t.start,t.length))),0)
                 FROM block b JOIN text t ON t.id=b.text_id JOIN content_group cg ON cg.id=t.group_id
                 WHERE b.message_pk=m.pk AND b.kind='text') END) AS chars,
+           max({own_response} AND m.input_tokens IS NULL) AS missing_input_tokens,
+           max({own_response} AND m.output_tokens IS NULL) AS missing_output_tokens,
+           max({own_response} AND m.reasoning_tokens IS NULL) AS missing_reasoning_tokens,
            sum({cost}) AS cost_nusd,sum({unpriced}) AS unpriced_responses,NOT max({unknown_cost}) AS cost_complete
          FROM bounds g JOIN message m ON m.session_pk=g.session_pk AND m.duplicate_of IS NULL
            AND (m.session_order,m.id)>=(CASE WHEN g.first_turn THEN X'' ELSE g.first_order END,CASE WHEN g.first_turn THEN '' ELSE g.first_id END)
@@ -728,6 +731,7 @@ pub fn turns() -> String {
          GROUP BY g.session_pk,g.turn)",
         own_messages = fields::own_messages("m", None),
         unpriced = crate::session_sql::response_unpriced(),
+        own_response = crate::session_sql::own_responses(),
         input_tokens = crate::session_sql::response_value("m.input_tokens"),
         output_tokens = crate::session_sql::response_value("m.output_tokens"),
         reasoning_tokens = crate::session_sql::response_value("m.reasoning_tokens"),

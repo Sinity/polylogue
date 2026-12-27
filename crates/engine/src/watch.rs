@@ -54,6 +54,10 @@ pub(super) struct Roots {
     /// The files that changed, for the check that capture stores them.
     pub(super) growth: Arc<crate::growth::Growth>,
     retry: bool,
+    /// Watches that could not be installed. Revisit their paths once
+    /// after a successful watch to cover writes made in the gap.
+    missing: BTreeSet<PathBuf>,
+    recovered: BTreeSet<PathBuf>,
     /// What a test does each time the watches have been made.
     #[cfg(test)]
     watched: Option<Box<dyn FnMut() + Send>>,
@@ -107,6 +111,8 @@ impl Roots {
             changes,
             growth,
             retry: false,
+            missing: BTreeSet::new(),
+            recovered: BTreeSet::new(),
             #[cfg(test)]
             watched: None,
             #[cfg(test)]
@@ -167,7 +173,7 @@ impl Roots {
     }
 
     pub fn has_changes(&self) -> bool {
-        self.changes.locked().pending()
+        !self.recovered.is_empty() || self.changes.locked().pending()
     }
 
     fn read_changes(&mut self) -> Changes {
@@ -181,11 +187,10 @@ impl Roots {
         // A watched directory that was deleted loses its watch inside notify,
         // and a recreated one is not watched again unless the next refresh
         // watches it afresh.
-        self.retry |= changes.full
-            || changes
-                .paths
-                .iter()
-                .any(|path| self.active.contains_key(path));
+        self.retry |= changes.full;
+        // A recovery needs a look under that directory only. It is not
+        // a notification that the root itself moved again.
+        changes.paths.append(&mut self.recovered);
         changes
     }
 
@@ -218,32 +223,11 @@ impl Roots {
                 .map(|root| (root.path, root.recursive))
                 .collect();
             if !self.retry && wanted == self.active {
+                self.missing.clear();
                 return Ok(true);
             }
             polylogue_store::fault::check("watch.roots", "").expect("watch root synchronization");
-            for (path, recursive) in &wanted {
-                if !self.retry && self.active.get(path) == Some(recursive) {
-                    continue;
-                }
-                let mode = if *recursive {
-                    RecursiveMode::Recursive
-                } else {
-                    RecursiveMode::NonRecursive
-                };
-                self.watcher.watch(path, mode)?;
-            }
-            for path in self.active.keys() {
-                // A deleted root has already lost its watch, so only an
-                // unwatch failure on a path that still exists is an error.
-                if !wanted.contains_key(path)
-                    && let Err(error) = self.watcher.unwatch(path)
-                    && path.exists()
-                {
-                    return Err(error);
-                }
-            }
-            self.active = wanted;
-            self.retry = false;
+            self.install(wanted)?;
             #[cfg(test)]
             if let Some(watched) = &mut self.watched {
                 watched();
@@ -251,6 +235,48 @@ impl Roots {
         }
         self.retry = true;
         Ok(false)
+    }
+
+    /// Try every root even if an earlier watch failed.
+    fn install(&mut self, wanted: BTreeMap<PathBuf, bool>) -> notify::Result<()> {
+        let mut failed = BTreeSet::new();
+        let mut failure = None;
+        for (path, recursive) in &wanted {
+            if !self.retry && self.active.get(path) == Some(recursive) {
+                continue;
+            }
+            let mode = if *recursive {
+                RecursiveMode::Recursive
+            } else {
+                RecursiveMode::NonRecursive
+            };
+            if let Err(error) = self.watcher.watch(path, mode) {
+                failed.insert(path.clone());
+                failure.get_or_insert_with(|| error.add_path(path.clone()));
+            } else if self.missing.contains(path) {
+                self.recovered.insert(path.clone());
+            }
+        }
+        for path in self.active.keys() {
+            // A deleted root has already lost its watch, so only an
+            // unwatch failure on a path that still exists is an error.
+            if !wanted.contains_key(path)
+                && let Err(error) = self.watcher.unwatch(path)
+                && path.exists()
+            {
+                return Err(error);
+            }
+        }
+        self.missing = failed;
+        self.active = wanted;
+        for path in &self.missing {
+            self.active.remove(path);
+        }
+        self.retry = false;
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        Ok(())
     }
 }
 

@@ -372,7 +372,7 @@ fn a_session_outcome_accepts_the_note_values_and_absence() {
 }
 
 #[test]
-fn similar_to_a_reference_answers_not_built() {
+fn similar_accepts_stored_item_references() {
     let mut options = opts();
     options.embeddings = true;
     for text in [
@@ -380,10 +380,7 @@ fn similar_to_a_reference_answers_not_built() {
         "similar:claude-code:abc",
         "messages where similar:message:codex:m1",
     ] {
-        assert!(
-            matches!(compile(text, &options), Err(QueryError::NotBuilt { .. })),
-            "{text}"
-        );
+        assert!(compile(text, &options).unwrap().near.is_some(), "{text}");
     }
     compile("similar:dates", &options).unwrap();
     compile("similar:\"timeout: retry later\"", &options).unwrap();

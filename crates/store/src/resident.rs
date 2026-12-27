@@ -382,8 +382,14 @@ impl Reader<'_> {
 impl ReadPool {
     /// The sessions the resident set would hold now, in fill order: those
     /// with live events at `now`, those active since `since`, and those named
-    /// by query runs started since `since`.
-    pub fn resident_order(&self, now: i64, since: i64, limit: &ReadLimit) -> Result<ResidentOrder> {
+    /// by query runs started since `since`. With no cutoff only live
+    /// sessions are wanted. Do not visit query history during replay.
+    pub fn resident_order(
+        &self,
+        now: i64,
+        since: Option<i64>,
+        limit: &ReadLimit,
+    ) -> Result<ResidentOrder> {
         use polylogue_model::live::{LIVE_WINDOW_MS, STALE_FOR_MS};
         let reader = self.checkout(ConnectionClass::Background, limit)?;
         let conn = reader.conn()?;
@@ -393,6 +399,12 @@ impl ReadPool {
              ORDER BY live_last_at DESC, id DESC",
             [now.saturating_sub(STALE_FOR_MS + LIVE_WINDOW_MS)],
         )?;
+        let Some(since) = since else {
+            return Ok(ResidentOrder {
+                live,
+                ..Default::default()
+            });
+        };
         let recent = conn.values(
             "SELECT pk FROM session INDEXED BY session_last_active
              WHERE last_active_at >= ?1 AND has_transcript = 1
@@ -559,6 +571,7 @@ impl<'r> Filling<'r> {
         let mut lines = match resumed
             .or_else(|| held.as_ref().map(|held| (held.version, held.lines.share())))
         {
+            Some((from, lines)) if from == version => lines,
             Some((from, mut lines))
                 if from.versions.rewrite_version == version.versions.rewrite_version =>
             {
@@ -584,14 +597,27 @@ impl<'r> Filling<'r> {
                 });
                 return Ok(Prepared::Stopped);
             }
-            let read = read_entries(
+            let read = match read_entries(
                 conn,
                 session,
                 from..from + LINES_PER_STRETCH,
                 true,
                 usize::MAX,
                 |_| true,
-            )?;
+            ) {
+                Ok(read) => read,
+                // SQLite can interrupt a stretch too. Only complete
+                // stretches have been appended to the private prefix.
+                Err(crate::StoreError::ReadDeadlineExceeded) => {
+                    *self.set.loading.lock().unwrap_or_else(|e| e.into_inner()) = Some(Loading {
+                        session,
+                        version,
+                        lines,
+                    });
+                    return Ok(Prepared::Stopped);
+                }
+                Err(error) => return Err(error),
+            };
             if read.is_empty() {
                 break;
             }

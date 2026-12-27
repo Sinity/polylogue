@@ -277,6 +277,12 @@ pub(crate) fn register_with_prices(
         FLAGS,
         Percentile::<i64> { order: i64::cmp },
     )?;
+    conn.create_scalar_function("pl_annotation_hash", 1, FLAGS, |ctx| {
+        let value = ctx.get::<Option<String>>(0)?;
+        Ok(value
+            .and_then(|json| serde_json::from_str::<String>(&json).ok())
+            .map(|body| blake3::hash(body.as_bytes()).as_bytes().to_vec()))
+    })?;
     conn.create_scalar_function("pl_has_vector", 1, FunctionFlags::SQLITE_UTF8, |ctx| {
         let Some(hash) = ctx.get::<Option<Vec<u8>>>(0)? else {
             return Ok(None);
@@ -445,9 +451,11 @@ pub(crate) struct ReadFunctions {
 }
 
 struct Comparison {
+    stop: crate::cancellation::Cancellation,
+    limit: Option<crate::read::limit::ReadLimit>,
     scope: crate::read::scope::ReadScopeToken,
     cache: Arc<crate::read::outliers::Cache>,
-    winners: Option<std::collections::HashSet<i64>>,
+    winners: Option<Arc<std::collections::HashSet<i64>>>,
 }
 
 impl ReadFunctions {
@@ -455,12 +463,20 @@ impl ReadFunctions {
         &self,
         scope: crate::read::scope::ReadScopeToken,
         cache: Arc<crate::read::outliers::Cache>,
+        stop: crate::cancellation::Cancellation,
+        limit: Option<crate::read::limit::ReadLimit>,
     ) {
         *self.outliers.locked() = Some(Comparison {
+            stop,
+            limit,
             scope,
             cache,
             winners: None,
         });
+    }
+
+    pub(crate) fn checkin(&self) {
+        self.outliers.locked().take();
     }
 
     pub(crate) fn end_snapshot(&self) {
@@ -476,13 +492,24 @@ impl ReadFunctions {
             let pk = ctx.get::<Option<i64>>(0)?;
             let mut slot = held.locked();
             let Comparison {
+                stop,
+                limit,
                 scope,
                 cache,
                 winners,
             } = slot.as_mut().expect("checked out reader");
             let set = match winners {
                 Some(set) => set,
-                empty @ None => empty.insert(outlier_sessions(ctx, scope, cache)?),
+                empty @ None => {
+                    // A direct checkout need not run inside a request scope.
+                    // SQL progress callbacks cannot interrupt a condvar wait.
+                    let compare = || outlier_sessions(ctx, scope, cache);
+                    let read = || match limit.as_ref() {
+                        Some(limit) => limit.scope(compare),
+                        None => compare(),
+                    };
+                    empty.insert(crate::cancellation::under(stop, read)?)
+                }
             };
             // Preserve SQL IN for a missing owner, including an empty set.
             Ok(match pk {
@@ -499,7 +526,7 @@ fn outlier_sessions(
     ctx: &Context<'_>,
     scope: &crate::read::scope::ReadScopeToken,
     cache: &crate::read::outliers::Cache,
-) -> rusqlite::Result<std::collections::HashSet<i64>> {
+) -> rusqlite::Result<Arc<std::collections::HashSet<i64>>> {
     // SAFETY: this synchronous SELECT stays on the calling thread, inside
     // this callback, using the reader's transaction and price functions.
     let conn = unsafe { ctx.get_connection()? };

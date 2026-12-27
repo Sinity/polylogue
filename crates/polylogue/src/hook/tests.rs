@@ -292,6 +292,40 @@ fn torn_last_line_is_preserved_and_next_event_recovers_in_archive() {
 }
 
 #[test]
+fn hermes_turn_and_tool_events_follow_the_probed_version() {
+    let events = |version: &str| {
+        let config = hermes_config(
+            &json!({"command":"polylogue","args":[]}),
+            HarnessVersion::parse(version).as_ref(),
+        );
+        config
+            .lines()
+            .filter_map(|line| {
+                line.split_once("polylogue internal hook ")?
+                    .1
+                    .split_whitespace()
+                    .next()
+                    .map(str::to_owned)
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(events("unavailable"), ["pre_llm_call"]);
+    assert_eq!(events("Hermes Agent v0.18.1"), ["pre_llm_call"]);
+    assert_eq!(
+        events("Hermes Agent v0.18.2 (2026.7.7.2)"),
+        [
+            "pre_llm_call",
+            "on_session_start",
+            "on_session_end",
+            "pre_tool_call",
+            "post_tool_call",
+            "subagent_start",
+            "subagent_stop"
+        ]
+    );
+}
+
+#[test]
 fn a_hermes_turn_keeps_its_event_without_the_conversation() {
     let dir = tempfile::tempdir().unwrap();
     let payload = json!({

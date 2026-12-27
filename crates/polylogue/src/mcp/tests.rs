@@ -119,6 +119,13 @@ pub(crate) fn call_with_limit(
             &Default::default(),
         ))
         .map(|(text, answer)| {
+            let declarations = crate::commands::declarations();
+            for next in &answer.envelope.next {
+                let call = declarations.mcp_call(&next.request).unwrap();
+                declarations
+                    .parse_mcp_call(call["name"].as_str().unwrap(), call["arguments"].clone())
+                    .unwrap_or_else(|e| panic!("{call}: {e:?}"));
+            }
             let failed = answer.is_error();
             (
                 text,

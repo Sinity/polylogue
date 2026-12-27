@@ -43,14 +43,8 @@ pub(crate) fn budget(daemon: &Daemon, catching_up: bool) -> u64 {
 pub(crate) fn order(daemon: &Daemon, catching_up: bool) -> polylogue_store::Result<ResidentOrder> {
     let now = daemon.clock.now_ms();
     let limit = ReadLimit::new(Duration::from_secs(5), daemon.archive.stop().clone());
-    let mut order = daemon
-        .reads
-        .resident_order(now, now.saturating_sub(RECENT_MS), &limit)?;
-    if catching_up {
-        order.recent.clear();
-        order.named.clear();
-    }
-    Ok(order)
+    let since = (!catching_up).then(|| now.saturating_sub(RECENT_MS));
+    limit.scope(|| daemon.reads.resident_order(now, since, &limit))
 }
 
 /// One turn toward `order` within `budget` bytes.
@@ -96,10 +90,13 @@ pub(crate) fn run(daemon: &Daemon) {
         if plan.as_ref().is_none_or(|(_, _, read_for, at)| {
             *read_for != (catching_up, shrunk) || at.elapsed() > ORDER_KEPT
         }) {
-            plan = order(daemon, catching_up).ok().map(|order| {
-                let budget = budget(daemon, shrunk);
-                (order, budget, (catching_up, shrunk), Instant::now())
-            });
+            let budget = budget(daemon, shrunk);
+            let wanted = if budget == 0 {
+                Some(ResidentOrder::default())
+            } else {
+                order(daemon, catching_up).ok()
+            };
+            plan = wanted.map(|order| (order, budget, (catching_up, shrunk), Instant::now()));
         }
         let outcome = plan
             .as_ref()

@@ -1,13 +1,11 @@
 //! What the daemon adds around a query's answer: cursors and `next`, run
 //! history, kept results, measures, `why` explanations and the answer
-//! document, over the small archives of
-//! `polylogue_store::fixture::query_archives`. What query texts mean is
+//! document, over the ingested Morrow archive and focused writer cases. What query texts mean is
 //! tested in `language`, through the same handler.
 
 use super::*;
+use crate::test_daemon::archives::*;
 use polylogue_model::{Block, LinkKind, Message, Role, Session, SessionKind, ToolAction};
-use polylogue_store::fixture::query_archives::*;
-use polylogue_store::fixture::writer::{WriterArchive, event, link};
 use query_language::time::Clock;
 
 /// Exercise the same resolution and Keep producer used by a Save step.
@@ -81,7 +79,7 @@ fn accepted_keyed_rows_hydrate_after_their_prefix_becomes_ambiguous() {
     const SECOND: &str = "claude-code:7ea43222-0000-4000-8000-000000000002";
     let mut archive = WriterArchive::new();
     let write = |archive: &mut WriterArchive, session: &str| {
-        let message = polylogue_store::fixture::writer::message_in(
+        let message = crate::test_daemon::archives::message_in(
             session,
             &format!("{session}-message"),
             Role::User,
@@ -345,7 +343,7 @@ fn kept_results_read_back_as_they_were_kept() {
         &w,
         "sessions where exists tool_calls(action:shell AND outcome:error)",
     );
-    assert_eq!(ids(&saved_result), ["#2"]);
+    assert_eq!(ids(&saved_result), ["#4", "#2"]);
     assert!(
         saved_result["match_columns"].is_array(),
         "match rows kept too"
@@ -357,10 +355,10 @@ fn kept_results_read_back_as_they_were_kept() {
     );
     let v = q(&w, "result:0199-kept");
     assert_eq!(v["unit"], "sessions");
-    assert_eq!(ids(&v), ["#2"]);
+    assert_eq!(ids(&v), ["#4", "#2"]);
     let v = q(&w, "result:0199-kept | count");
-    assert_eq!(v["rows"][0]["count"], 1);
-    let empty = q(&w, "result:0199-kept | offset 1 | count");
+    assert_eq!(v["rows"][0]["count"], 2);
+    let empty = q(&w, "result:0199-kept | offset 2 | count");
     assert_eq!(empty["rows"][0]["count"], 0);
     let v = q(&w, "result:0199-kept.matches | agg count");
     assert_eq!(
@@ -415,11 +413,9 @@ fn assert_same_query(actual: &str, expected: &str) {
     assert_eq!(identity(actual), identity(expected));
 }
 
-#[test]
-fn errors_point_at_the_problem_and_offer_a_fix() {
-    let w = morrow();
+fn errors_point_at_the_problem_and_offer_a_fix(w: &WriterArchive) {
     // 35. A correction preserves the intended query and runs as given.
-    let f = run_q(&w, ask("reop:morrow")).unwrap_err();
+    let f = run_q(w, ask("reop:morrow")).unwrap_err();
     let detail = query_failure_detail(&f, query_language::ErrorKind::UnknownField, 0);
     assert!(
         detail["message"]
@@ -431,9 +427,9 @@ fn errors_point_at_the_problem_and_offer_a_fix() {
     assert!(f.candidates().contains(&"repo".to_owned()), "{f:?}");
     let suggestion = detail["suggestion"].as_str().unwrap();
     assert_same_query(suggestion, "repo:morrow");
-    assert_eq!(ids(&q(&w, suggestion)), ids(&q(&w, "repo:morrow")));
+    assert_eq!(ids(&q(w, suggestion)), ids(&q(w, "repo:morrow")));
     // A closed set names the complete declaration and every qualifying field.
-    let f = run_q(&w, ask("sessions where outcome:error")).unwrap_err();
+    let f = run_q(w, ask("sessions where outcome:error")).unwrap_err();
     let detail = query_failure_detail(
         &f,
         query_language::ErrorKind::BadValue,
@@ -457,27 +453,42 @@ fn errors_point_at_the_problem_and_offer_a_fix() {
     );
     // Unit typos carry runnable corrections; quoted words remain literal searches.
     for text in ["messges where cargo", "messges cargo"] {
-        let f = run_q(&w, ask(text)).unwrap_err();
+        let f = run_q(w, ask(text)).unwrap_err();
         let detail = query_failure_detail(&f, query_language::ErrorKind::NotAQuery, 0);
         let correction = detail["suggestion"].as_str().unwrap();
         assert_same_query(correction, "messages where cargo");
-        assert_eq!(q(&w, correction)["unit"], "messages");
+        assert_eq!(q(w, correction)["unit"], "messages");
     }
     // A quoted word is searched as written, never corrected to "messages".
-    assert_eq!(q(&w, "\"messges\" cargo")["outcome"], "empty");
+    assert_eq!(q(w, "\"messges\" cargo")["outcome"], "empty");
     for words in ["brief yesterday", "bug fix", "date parsing"] {
-        assert_eq!(q(&w, words)["unit"], "sessions", "{words}");
+        assert_eq!(q(w, words)["unit"], "sessions", "{words}");
     }
 }
 
-#[test]
-fn why_names_default_kind() {
-    let w = morrow();
+fn read_as_matches_the_selection_and_declared_field_phrase(w: &WriterArchive) {
+    for (text, expected) in [
+        ("chrono", r#"sessions containing the word "chrono""#),
+        ("7f3a2c10-0002", "sessions where 7f3a2c10-0002"),
+        (
+            "repo:morrow",
+            "sessions matching repo:morrow (the repository: name, owner/name or URL)",
+        ),
+    ] {
+        assert_eq!(q(w, text)["read_as"], expected);
+        let pool = w.reads().unwrap();
+        let r = pool.reader().unwrap();
+        let plan = explain(&r, ask(text)).unwrap();
+        assert_eq!(plan["explanation"]["program"]["read_as"], expected);
+    }
+}
+
+fn why_names_default_kind(w: &WriterArchive) {
     // `--why` on an answer with rows still names each default it applied.
     let mut a = ask("origin:claude-code");
     a.why = true;
-    let v = run_q(&w, a).unwrap();
-    assert_eq!(ids(&v), ["#2", "#1"]);
+    let v = run_q(w, a).unwrap();
+    assert_eq!(ids(&v), ["#4", "#2", "#1"]);
     let logical = v["why"]
         .as_array()
         .unwrap()
@@ -488,17 +499,15 @@ fn why_names_default_kind() {
         logical["clause"].as_str().unwrap().contains("id:"),
         "{logical}"
     );
-    assert_eq!(logical["matches"], 5);
+    assert_eq!(logical["matches"], 6);
     assert_eq!(logical["of"], 8);
 }
 
-#[test]
-fn an_empty_result_explains_itself() {
-    let w = morrow();
+fn an_empty_result_explains_itself(w: &WriterArchive) {
     // 34.
     let mut a = ask("repo:other");
     a.why = true;
-    let v = run_q(&w, a).unwrap();
+    let v = run_q(w, a).unwrap();
     assert_eq!(v["outcome"], "empty");
     let why = v["why"].as_array().unwrap();
     let (defaults, clauses): (Vec<_>, Vec<_>) = why
@@ -507,16 +516,16 @@ fn an_empty_result_explains_itself() {
     assert_same_query(clauses[0]["clause"].as_str().unwrap(), "repo:other");
     assert_eq!(clauses[0]["matches"], 0);
     assert_eq!(clauses[0]["of"], 8);
-    // The defaults name the five logical roots of eight physical sessions:
-    // #3 and resume #4 fold into #2, and fork #6 folds into #5.
+    // The defaults name the six logical roots of eight physical sessions:
+    // #3 folds into #2, and fork #6 folds into #5.
     assert!(why[0]["clause"].as_str().unwrap().starts_with("default"));
     let logical = defaults
         .iter()
         .find(|w| w["clause"].as_str().unwrap().contains("kind:"))
         .expect("the logical-session default is named");
-    assert_eq!(logical["matches"], 5);
+    assert_eq!(logical["matches"], 6);
     assert_eq!(logical["of"], 8);
-    let failure = run_q(&w, ask("similar:\"ambiguous date formats\"")).unwrap_err();
+    let failure = run_q(w, ask("similar:\"ambiguous date formats\"")).unwrap_err();
     assert_eq!(failure.code(), "embeddings_off");
     assert_eq!(
         failure.message,
@@ -524,12 +533,10 @@ fn an_empty_result_explains_itself() {
     );
 }
 
-#[test]
-fn pages_continue_with_a_cursor_and_keep_their_now() {
-    let w = morrow();
+fn pages_continue_with_a_cursor_and_keep_their_now(w: &WriterArchive) {
     let mut a = ask("kind:*");
     a.page_size = Some(3);
-    let first = run_q(&w, a).unwrap();
+    let first = run_q(w, a).unwrap();
     assert_eq!(first["count"], 8);
     assert_eq!(first["rows"].as_array().unwrap().len(), 3);
     assert!(first["resolved"]["context"]["clock"].is_object());
@@ -547,7 +554,7 @@ fn pages_continue_with_a_cursor_and_keep_their_now() {
             .now
             .checked_add(jiff::SignedDuration::from_millis(DAY))
             .unwrap();
-        let page = run_q(&w, a).unwrap();
+        let page = run_q(w, a).unwrap();
         assert_eq!(
             page["resolved"]["context"]["clock"],
             first["resolved"]["context"]["clock"]
@@ -563,7 +570,7 @@ fn pages_continue_with_a_cursor_and_keep_their_now() {
     let mut a = ask("origin:codex");
     let c = first["next"].as_str().unwrap().to_owned();
     a.cursor = Some(&c);
-    let failure = run_q(&w, a).unwrap_err();
+    let failure = run_q(w, a).unwrap_err();
     let detail = query_failure_detail(&failure, query_language::ErrorKind::InvalidQuery, 0);
     assert_eq!(detail["message"], "the cursor belongs to a different query");
 }
@@ -638,6 +645,9 @@ fn fixture_context(
 
 #[test]
 fn shared_query_diagnostics_keep_correction_and_byte_position_at_the_operation_boundary() {
+    let invalid = polylogue_query::parse("café boguz:value").unwrap_err();
+    let span = crate::protocol::query_failure(&invalid).position.unwrap();
+    assert_eq!((span.offset, span.length), (6, 5));
     let error = polylogue_query::parse(r#"repo:"morrow"#).unwrap_err();
     let failure = Failure::from(error);
     assert_eq!(failure.code(), "invalid_query");
@@ -656,14 +666,11 @@ fn shared_query_diagnostics_keep_correction_and_byte_position_at_the_operation_b
     assert_eq!(unit, "sessions");
 }
 
-#[test]
-fn a_query_document_carries_its_kind_in_its_fields() {
-    let w = morrow();
-    w.writer.summarize().unwrap();
-    let empty = document(&w, "id:absent");
+fn a_query_document_carries_its_kind_in_its_fields(w: &WriterArchive) {
+    let empty = document(w, "id:absent");
     let typed: crate::protocol::query::Answer = serde_json::from_value(empty).unwrap();
     assert_eq!(typed.rows().unwrap().len(), 0);
-    let measured = document(&w, "sessions | measure time");
+    let measured = document(w, "sessions | measure time");
     assert!(matches!(
         serde_json::from_value(measured).unwrap(),
         crate::protocol::query::Answer::Measure(_)
@@ -895,9 +902,7 @@ fn accepted_rank_and_attached_hits_survive_native_hydration() {
     assert_eq!(kept["rows"], listed["rows"]);
 }
 
-#[test]
-fn browser_requires_one_occurrence_even_for_the_same_message() {
-    let archive = morrow();
+fn browser_requires_one_occurrence_even_for_the_same_message(archive: &WriterArchive) {
     let pool = archive.reads().unwrap();
     let reader = pool.reader().unwrap();
     let message = polylogue_model::Reference::parse("message:claude-code:repeated").unwrap();
@@ -923,4 +928,42 @@ fn a_continuation_goes_on_only_under_the_price_catalog_it_began_with() {
         pricing_changed(&under(None), &under(Some("b"))),
         Some("the index generation changed")
     );
+}
+
+/// All read-only daemon cases share the same ingested week. Tests that
+/// change notes, vectors or input revisions own their writer separately.
+#[test]
+fn morrow_query_meaning() {
+    let owned = morrow();
+    let archive = &owned;
+    let pool = archive.reads().unwrap();
+    measures::stored_time_matches_morrow_after_the_real_loop(&pool);
+    language::morrow_cases(archive, &pool);
+    combine::fused_pages_concatenate_to_the_whole_answer(archive);
+    day::executions_keep_their_explicit_day_in_the_resolved_context(archive);
+    measures::catalog_measures_use_selected_sessions_and_typed_fields(archive);
+    measures::time_comparison_and_facets_page_with_the_query_cursor(archive);
+    measures::facets_use_the_selection_units_default_population(archive);
+    measures::facet_counts_count_logical_sessions(archive);
+    measures::paged_measures_preserve_query_order_when_display_fields_omit_the_id(archive);
+    measures::comparisons_keep_whole_selection_differences_on_every_page(archive);
+    measures::clustered_fields_print_the_parameter_in_query_output(archive);
+    measures::sessions_day_includes_subagent_usage(archive);
+    measures::responses_are_the_rows_behind_usage(archive);
+    pages::continuation_refuses_the_pre_logical_session_compiler(archive);
+    pages::count_execution_plans_do_not_change_page_cursor_binding(archive);
+    pages::pages_cover_every_shape_and_allow_new_page_sizes_and_the_original_clock(archive);
+    pages::continuation_binds_fields_zone_day_and_options(archive);
+    pages::random_selection_count_rows_and_pages_use_one_resolved_seed(archive);
+    pages::page_cursor_carries_no_query_or_caller_text_and_rejects_other_shapes(archive);
+    pages::pages_of_relative_times_keep_the_first_pages_clock(archive);
+    pages::continuation_refuses_changed_captured_ranking_inputs(archive);
+    pages::an_empty_answer_names_the_condition_that_emptied_it(archive);
+    errors_point_at_the_problem_and_offer_a_fix(archive);
+    read_as_matches_the_selection_and_declared_field_phrase(archive);
+    why_names_default_kind(archive);
+    an_empty_result_explains_itself(archive);
+    pages_continue_with_a_cursor_and_keep_their_now(archive);
+    a_query_document_carries_its_kind_in_its_fields(archive);
+    browser_requires_one_occurrence_even_for_the_same_message(archive);
 }

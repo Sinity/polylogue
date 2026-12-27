@@ -8,6 +8,8 @@ stored_names! {
         Html => "html",
         Json => "json",
         Jsonl => "jsonl",
+        Csv => "csv",
+        Citation => "citation",
     }
 }
 
@@ -30,6 +32,7 @@ impl Format {
         {
             Some("html" | "htm") => Format::Html,
             Some("json") => Format::Json,
+            Some("csv") => Format::Csv,
             Some("jsonl") => Format::Jsonl,
             _ => Format::Markdown,
         }

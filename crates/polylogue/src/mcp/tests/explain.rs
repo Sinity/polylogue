@@ -62,3 +62,60 @@ fn explain_preserves_query_error_kinds_and_correction_hints() {
         "{error}"
     );
 }
+
+#[test]
+fn published_mcp_calls_parse_with_the_serving_declarations() {
+    let check = |text: &str| {
+        for line in text.lines() {
+            for tool in ToolAccess::ALL {
+                for (i, name) in line.match_indices(tool.name()) {
+                    let tail = &line[i + name.len()..];
+                    let body = tail.trim_start();
+                    if !body.starts_with('{') {
+                        continue;
+                    }
+                    let mut stream = serde_json::Deserializer::from_str(body).into_iter::<Value>();
+                    let args = stream
+                        .next()
+                        .unwrap()
+                        .unwrap_or_else(|e| panic!("{line}: {e}"));
+                    crate::commands::declarations()
+                        .parse_mcp_call(tool.name(), args)
+                        .unwrap_or_else(|e| panic!("{line}: {e:?}"));
+                }
+            }
+        }
+    };
+    check(&crate::explain::text());
+    let docs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs");
+    for entry in std::fs::read_dir(docs).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "md") && !path.ends_with("unbuilt.md") {
+            check(&std::fs::read_to_string(path).unwrap());
+        }
+    }
+    let tools = tools();
+    let bytes = serde_json::to_vec(&tools).unwrap().len();
+    assert!(bytes <= 10000, "compact tool list: {bytes} bytes");
+    for tool in tools {
+        check(tool["description"].as_str().unwrap());
+    }
+    for tool in ToolAccess::ALL {
+        let example = tool.text().example;
+        let args = serde_json::from_str(&example).unwrap();
+        crate::commands::declarations()
+            .parse_mcp_call(tool.name(), args)
+            .unwrap_or_else(|e| panic!("{example}: {e:?}"));
+    }
+    let card = crate::explain::card();
+    for (i, _) in card.match_indices(r#"{"arguments":"#) {
+        let args = serde_json::Deserializer::from_str(&card[i..])
+            .into_iter::<Value>()
+            .next()
+            .unwrap()
+            .unwrap();
+        crate::commands::declarations()
+            .parse_mcp_call("polylogue_read", args)
+            .unwrap();
+    }
+}

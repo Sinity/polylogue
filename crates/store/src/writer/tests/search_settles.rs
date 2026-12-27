@@ -284,7 +284,7 @@ fn a_search_wait_during_a_long_prose_walk_settles_each_row_once() {
         let mut settled = Vec::new();
         for request in requests {
             if let IndexWriterMessage::SearchSettle(entries, _) = &request
-                && let crate::text_rows::WrittenEntries::Prose(rows) = entries.as_ref()
+                && let crate::text_rows::WrittenEntries::Prose(rows) = &entries.1
             {
                 settled.extend(rows.iter().map(|(key, _)| *key));
             }
@@ -353,7 +353,7 @@ fn answer(index: &rusqlite::Connection, request: IndexWriterMessage) {
         panic!("expected a settle");
     };
     answer_settle(
-        crate::text_rows::settle_entries(index, &entries),
+        crate::text_rows::settle_entries(index, &entries.1),
         reply,
         None,
     );
@@ -594,7 +594,7 @@ fn a_settle_in_an_open_batch_is_answered_at_its_commit(member_at_end: bool) {
     // cannot consume an early answer before we check for it.
     let (tx, answer) = sync_channel(1);
     answer_settle(
-        crate::text_rows::settle_entries(&s.index, &entries),
+        crate::text_rows::settle_entries(&s.index, &entries.1),
         tx,
         Some(&mut owed),
     );
@@ -773,6 +773,8 @@ impl HeldSettles {
         fault::arm("search.before_queue", "", Action::Record, 0, u32::MAX);
         let first = GatedParse::queue(w, first);
         first.wait();
+        let index = crate::archive::open_read(&w.archive.index_db()).unwrap();
+        let set = crate::search::files::named(&index).unwrap().unwrap();
         let answers = [
             written,
             duplicate,
@@ -783,7 +785,10 @@ impl HeldSettles {
             w.writer
                 .index
                 .queue
-                .send(IndexWriterMessage::SearchSettle(Box::new(entries), reply))
+                .send(IndexWriterMessage::SearchSettle(
+                    Box::new((set.clone(), entries)),
+                    reply,
+                ))
                 .unwrap();
             answer
         });
@@ -998,4 +1003,34 @@ fn stopping_the_writer_answers_owed_settles_according_to_commit_without_deadlock
         assert_eq!(pending_count(&w, text), i64::from(cancel));
         fault::clear();
     }
+}
+
+#[test]
+fn a_commit_to_retired_files_cannot_settle_the_replacement_queue() {
+    let w = seeded_archive("old", "walrus");
+    let index = crate::archive::open_read(&w.archive.index_db()).unwrap();
+    let old = crate::search::files::named(&index).unwrap().unwrap();
+    let (text, written) = prepare_written_entry(&w);
+    w.writer.again(Again::Group("search".into())).unwrap();
+    assert_eq!(w.writer.recompute_step(1).unwrap().unwrap().group, "search");
+    let (reply, answer) = sync_channel(1);
+    w.writer
+        .index
+        .queue
+        .send(IndexWriterMessage::SearchSettle(
+            Box::new((old, written)),
+            reply,
+        ))
+        .unwrap();
+    assert_eq!(
+        answer
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    assert_eq!(pending_count(&w, text), 1);
+    fault::clear();
+    w.writer.finish_search().unwrap();
+    assert_eq!(pending_count(&w, text), 0);
 }

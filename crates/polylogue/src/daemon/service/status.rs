@@ -652,6 +652,7 @@ fn compose(
         embedding: d.warm.embedding(),
         verification: None,
         pending_writes,
+        extensions: d.extensions.locked().clone(),
         session_starts_without_context: None,
         loop_status,
         notice_rules,

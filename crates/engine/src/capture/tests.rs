@@ -660,3 +660,19 @@ fn an_append_stored_before_a_crash_adds_nothing_after_the_restart() {
         whole
     );
 }
+
+#[test]
+fn source_observations_survive_idle_and_out_of_order_reports() {
+    let home = polylogue_testkit::ClaudeHome::new();
+    home.append(
+        "observed.jsonl",
+        &polylogue_testkit::claude_user("u", "observed", "hello"),
+    );
+    let (mut engine, _lock) = engine_of(&home);
+    let mut report = engine.run_until_idle().unwrap();
+    let seen = report.file_observations_ms["claude-code"];
+    let mut later = engine.run_until_idle().unwrap();
+    later.observed_file("claude-code", seen - 10);
+    report.add(later);
+    assert_eq!(report.file_observations_ms["claude-code"], seen);
+}

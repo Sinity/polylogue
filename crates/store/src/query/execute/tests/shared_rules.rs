@@ -130,6 +130,37 @@ fn response(id: &str, parent: &str, model: &str, input: u64, output: u64) -> Mes
 }
 
 #[test]
+fn token_totals_distinguish_partial_complete_and_absent_responses() {
+    let mut f = WriterArchive::new();
+    let mut missing = response("codex:missing", "codex:known", "test", 9, 2);
+    missing.usage.input = None;
+    f.write_session(
+        Session::new(SessionId::parse("codex:cost").unwrap(), SessionKind::Main),
+        vec![
+            prompt("codex:cost", "codex:prompt", 1_000),
+            response("codex:known", "codex:prompt", "test", 0, 5),
+            missing,
+        ],
+    );
+    let pool = f.reads().unwrap();
+    let r = pool.reader().unwrap();
+    for unit in ["sessions", "turns"] {
+        let total = &group_rows(
+            &r,
+            &format!("{unit} | agg sum(input_tokens), sum(output_tokens), sum(reasoning_tokens)"),
+        )[0];
+        assert_eq!(total["sum_input_tokens"], 0, "{total}");
+        assert_eq!(total["partial_input_tokens"], 1);
+        assert_eq!(total["unknown_input_tokens"], 0);
+        assert_eq!(total["sum_output_tokens"], 7);
+        assert_eq!(total["partial_output_tokens"], 0);
+        assert!(total["sum_reasoning_tokens"].is_null());
+        assert_eq!(total["unknown_reasoning_tokens"], 1);
+        assert_eq!(total["partial_reasoning_tokens"], 0);
+    }
+}
+
+#[test]
 fn a_one_turn_session_costs_what_its_turn_costs() {
     // The built-in price of this model: 250 nano-USD an input token, 1 250
     // an output token.
@@ -627,6 +658,41 @@ fn substring_units_read_prefixes_and_phrases_by_words() {
     assert_eq!(ids(r#"annotations where "deploy*""#), ["deployment"]);
     assert_eq!(ids("annotations where zone"), ["ozone", "zone"]);
     assert_eq!(ids(r#"annotations where "zone change""#), ["zone"]);
+}
+
+#[test]
+fn a_tool_call_without_a_name_has_no_tool() {
+    let calls = [None, Some("unknown")]
+        .into_iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let mut call = crate::fixture::writer::shell_block(&format!("call-{i}"), "pwd");
+            if let Block::ToolCall { tool, .. } = &mut call {
+                *tool = name.map(Into::into);
+            }
+            message_in(
+                "test:tools",
+                &format!("test:m{i}"),
+                Role::Assistant,
+                i as i64,
+                vec![call],
+            )
+        })
+        .collect();
+    let w = archive_of(vec![("test:tools", calls)]);
+    let pool = w.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    for (condition, expected) in [
+        ("unknown", serde_json::Value::Null),
+        ("\"unknown\"", serde_json::json!("unknown")),
+    ] {
+        let rows = group_rows(
+            &reader,
+            &format!("tool_calls where tool:{condition} | fields tool"),
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("tool"), Some(&expected));
+    }
 }
 
 #[test]

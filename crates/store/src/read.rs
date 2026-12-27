@@ -926,7 +926,12 @@ impl ReadPool {
             Some((connection, functions)) => (Some(connection), functions),
             None => (None, crate::sql_functions::ReadFunctions::default()),
         };
-        functions.checkout(scope.clone(), Arc::clone(&self.outliers));
+        functions.checkout(
+            scope.clone(),
+            Arc::clone(&self.outliers),
+            stop.clone(),
+            limit.clone(),
+        );
         // Hold the slot before the open and BEGIN, which can fail. Every
         // failure releases the slot and wakes a waiter, including a racing close.
         let reader = Reader {
@@ -1008,7 +1013,7 @@ fn pool_poisoned<T>(error: std::sync::PoisonError<T>) -> StoreError {
 
 impl Drop for Reader<'_> {
     fn drop(&mut self) {
-        self.functions.end_snapshot();
+        self.functions.checkin();
         self.vectors.borrow_mut().take();
         let mut started = self.started.take();
         let mut latest = None;
@@ -1392,7 +1397,20 @@ impl Reader<'_> {
         if let Some(started) = self.started.get()
             && !self.ended.get()
         {
-            started.latest().conn.execute_batch("ROLLBACK; BEGIN")?;
+            // An outstanding guard must keep its original view. Refuse
+            // before rolling back any part of the read.
+            let mut vectors = self.vectors.try_borrow_mut().map_err(|error| {
+                StoreError::internal(format!(
+                    "cannot restart a read with a borrowed vector snapshot: {error}"
+                ))
+            })?;
+            let conn = &started.latest().conn;
+            // Release inspects the attached databases. Running that query
+            // after BEGIN would pin the next snapshot before the writer
+            // we are about to wait for has committed.
+            crate::search::publication::release(conn)?;
+            conn.execute_batch("ROLLBACK; BEGIN")?;
+            vectors.take();
             self.functions.end_snapshot();
             self.ended.set(true);
             self.open_read.replace(None);

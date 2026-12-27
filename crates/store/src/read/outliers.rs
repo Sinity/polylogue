@@ -1,17 +1,37 @@
 //! The repository comparison depends on every member of each rolling
-//! window. Reuse only its inputs, in one pool (one price catalog). The
-//! winners belong to one read and never follow a connection to another.
+//! window. One pool (one price catalog) keeps the last comparison. Share
+//! its winners only after checking every input against the pinned read.
 
+use super::limit::ReadLimit;
 use super::{scope::ReadScopeToken, snapshot_cache::SnapshotCache};
 use crate::{ConnExt as _, Result, cancellation::check_current, places, session_sql};
+use polylogue_model::LockExt as _;
 use rusqlite::Connection;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 
 #[derive(Default)]
-pub(crate) struct Cache(SnapshotCache<Arc<Inputs>>);
+pub(crate) struct Cache {
+    inputs: SnapshotCache<Arc<Inputs>>,
+    gate: Arc<Gate>,
+}
+
+#[derive(Default)]
+struct Gate {
+    computing: Mutex<bool>,
+    ready: Condvar,
+}
+
+struct Computing<'a>(&'a Gate);
+impl Drop for Computing<'_> {
+    fn drop(&mut self) {
+        *self.0.computing.locked() = false;
+        self.0.ready.notify_one();
+    }
+}
 
 struct Inputs {
+    winners: Option<Arc<HashSet<i64>>>,
     commit: i64,
     places: Option<String>,
     sessions: HashMap<i64, Member>,
@@ -35,11 +55,61 @@ struct Member {
 }
 
 impl Cache {
+    // A cold comparison can visit every session. Do not have a second
+    // reader repeat that work or allocate a second population in parallel.
+    fn acquire(&self, scope: &ReadScopeToken) -> Result<Computing<'_>> {
+        let gate = &self.gate;
+        {
+            let mut busy = gate.computing.locked();
+            if !*busy {
+                *busy = true;
+                return Ok(Computing(gate));
+            }
+        }
+        let wake: Arc<super::scope::ResetWake> = {
+            let gate = Arc::clone(gate);
+            Arc::new(move || {
+                let _guard: std::sync::MutexGuard<'_, bool> = gate.computing.locked();
+                gate.ready.notify_all();
+            })
+        };
+        scope.on_reset(&wake);
+        let limit = ReadLimit::current();
+        let _stop: Option<crate::cancellation::CancellationWake> =
+            crate::cancellation::thread_stop().map(|stop| {
+                stop.on_cancel({
+                    let wake = Arc::clone(&wake);
+                    move || wake()
+                })
+            });
+        let _cancel: Option<crate::cancellation::CancellationWake> = limit.as_ref().map(|limit| {
+            limit.cancellation.on_cancel({
+                let wake = Arc::clone(&wake);
+                move || wake()
+            })
+        });
+        let mut busy = gate.computing.locked();
+        while *busy {
+            scope.check()?;
+            check_current()?;
+            busy = match limit.as_ref().and_then(ReadLimit::remaining) {
+                Some(left) => polylogue_model::unpoisoned(gate.ready.wait_timeout(busy, left)).0,
+                None => polylogue_model::unpoisoned(gate.ready.wait(busy)),
+            };
+        }
+        *busy = true;
+        Ok(Computing(gate))
+    }
+
     pub(crate) fn compare(
         &self,
         conn: &Connection,
         scope: &ReadScopeToken,
-    ) -> Result<HashSet<i64>> {
+    ) -> Result<Arc<HashSet<i64>>> {
+        let _turn =
+            ReadLimit::during_stage("waiting for repository comparison", || self.acquire(scope))?;
+        scope.check()?;
+        check_current()?;
         let instance: String =
             conn.scalar("SELECT value FROM main.meta WHERE key='index_instance'", [])?;
         let commit: i64 = conn.scalar(
@@ -47,7 +117,7 @@ impl Cache {
             [],
         )?;
         let places = crate::meta_get(conn, places::REVISION)?;
-        let mut previous = self.0.with(scope, &instance, |held| {
+        let mut previous = self.inputs.with(scope, &instance, |held| {
             held.filter(|old| old.commit <= commit && old.places == places)
                 .map(|old| Arc::clone(old))
         });
@@ -98,8 +168,10 @@ impl Cache {
             for pk in changed.query_map([old.commit], |row| row.get::<_, i64>(0))? {
                 keys.push(pk?);
             }
-            if keys.is_empty() {
-                return winners(&old.sessions);
+            if keys.is_empty()
+                && let Some(found) = &old.winners
+            {
+                return Ok(Arc::clone(found));
             }
             (old.sessions.clone(), Arc::clone(&old.checkouts), keys)
         } else {
@@ -117,6 +189,7 @@ impl Cache {
         remaining.sort_unstable_by(|a, b| b.cmp(a));
         remaining.dedup();
         let mut inputs = Inputs {
+            winners: None,
             commit,
             places,
             sessions,
@@ -126,16 +199,19 @@ impl Cache {
         };
         // A deadline may interrupt even the first comparison. Keep only
         // complete per-session inputs. Never rank an incomplete population.
-        let result = inputs.refresh(conn);
+        let result = inputs.refresh(conn).and_then(|()| {
+            ReadLimit::during_stage("ranking repository peers", || winners(&inputs.sessions))
+                .map(Arc::new)
+        });
+        inputs.winners = result.as_ref().ok().cloned();
         scope.check()?;
         let inputs = Arc::new(inputs);
-        self.0
+        self.inputs
             .store(scope.clone(), instance, Arc::clone(&inputs), |old| {
                 old.commit > commit
                     || (old.commit == commit && old.remaining.len() < inputs.remaining.len())
             });
-        result?;
-        winners(&inputs.sessions)
+        result
     }
 }
 
@@ -152,30 +228,35 @@ impl Inputs {
             // Bound the membership work lost to interruption. Price in
             // session order, retiring a key only after its whole read.
             let start = self.remaining.len().saturating_sub(256);
-            let mut repositories = places::attribution::worked_repositories(
-                conn,
-                &self.checkouts,
-                &self.remaining[start..],
-            )?;
-            while self.remaining.len() > start {
-                let pk = self.remaining[self.remaining.len() - 1];
-                self.sessions.remove(&pk);
-                if let Some(repositories) = repositories.remove(&pk) {
-                    let mut rows = figures.query([pk])?;
-                    if let Some(row) = rows.next()? {
-                        self.sessions.insert(
-                            pk,
-                            Member {
-                                repositories: repositories.into(),
-                                at: row.get(0)?,
-                                cost: row.get(1)?,
-                                wall: row.get(2)?,
-                            },
-                        );
+            let mut repositories = ReadLimit::during_stage("attributing repository work", || {
+                places::attribution::worked_repositories(
+                    conn,
+                    &self.checkouts,
+                    &self.remaining[start..],
+                )
+            })?;
+            ReadLimit::during_stage("pricing repository peers", || -> Result<()> {
+                while self.remaining.len() > start {
+                    let pk = self.remaining[self.remaining.len() - 1];
+                    self.sessions.remove(&pk);
+                    if let Some(repositories) = repositories.remove(&pk) {
+                        let mut rows = figures.query([pk])?;
+                        if let Some(row) = rows.next()? {
+                            self.sessions.insert(
+                                pk,
+                                Member {
+                                    repositories: repositories.into(),
+                                    at: row.get(0)?,
+                                    cost: row.get(1)?,
+                                    wall: row.get(2)?,
+                                },
+                            );
+                        }
                     }
+                    self.remaining.pop();
                 }
-                self.remaining.pop();
-            }
+                Ok(())
+            })?;
         }
         Ok(())
     }

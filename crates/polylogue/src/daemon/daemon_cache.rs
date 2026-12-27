@@ -280,6 +280,9 @@ impl DaemonCache {
             }
             .into());
         };
+        if let Some(seed) = polylogue_query::selection::stored_seed(text) {
+            return loaded.similar_to_item(reader, &seed, through).map(Arc::new);
+        }
         let query = self.query_vector(provider, text);
         reader.check()?;
         let query = query.map_err(|problem| {

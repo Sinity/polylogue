@@ -527,7 +527,7 @@ fn lift_similar<'a>(
 /// and meaning): its own when it declares `similar`, a block's message's,
 /// else its session's.
 fn similar_unit(unit: Unit) -> Option<Unit> {
-    if crate::fields::lookup(unit, "similar").is_some() {
+    if unit == Unit::Annotations || crate::fields::lookup(unit, "similar").is_some() {
         Some(unit)
     } else if unit == Unit::Blocks {
         Some(Unit::Messages)
@@ -547,22 +547,38 @@ fn similar_text(value: &Value, origins: &[String], span: Span) -> Result<String,
             position: span.start,
         });
     };
-    // Ranking by a reference's own stored vectors is designed and not built;
-    // embedding the reference's spelling as text would be a wrong, paid answer.
-    // Quoted words with spaces are prose, even when they begin like an
-    // origin's reference (`"codex: rate limit exceeded"`).
     if *quoted && text.contains(char::is_whitespace) {
         return Ok(text.clone());
     }
-    let origin_reference = text.split_once(':').is_some_and(|(origin, rest)| {
-        !rest.is_empty() && origins.iter().any(|known| known == origin)
-    });
-    if origin_reference || polylogue_model::Reference::parse(text).is_ok() {
-        return Err(QueryError::NotBuilt {
-            what: "similar: by a reference".into(),
-        });
+    use polylogue_model::Reference;
+    match Reference::parse_with_origins(text, |origin| origins.iter().any(|known| known == origin))
+    {
+        Ok(seed @ (Reference::Session(_) | Reference::Message(_) | Reference::Annotation(_))) => {
+            Ok(seed.to_string())
+        }
+        Ok(_) => Err(QueryError::Invalid {
+            message: "similar takes a session, message or annotation reference".into(),
+            position: span.start,
+        }),
+        Err(_)
+            if text.split_once(':').is_some_and(|(kind, _)| {
+                matches!(kind, "session" | "message" | "annotation")
+                    || origins.iter().any(|origin| origin == kind)
+            }) =>
+        {
+            Err(QueryError::Invalid {
+                message: "invalid similarity seed".into(),
+                position: span.start,
+            })
+        }
+        Err(_) => Ok(text.clone()),
     }
-    Ok(text.clone())
+}
+
+/// Binding expands origin shorthand. Never send a stored item's address
+/// through the provider's text embedding path.
+pub fn stored_seed(text: &str) -> Option<polylogue_model::Reference> {
+    polylogue_model::Reference::parse(text).ok()
 }
 
 /// The conditions joined to the rest of the `where` by AND, with

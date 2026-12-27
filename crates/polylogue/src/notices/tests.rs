@@ -470,10 +470,11 @@ fn completion_commit_wakes_rules_while_operation_clock_is_stopped() {
     )
     .unwrap();
     assert!(
-        !status["notice_rules"]["held"]
+        status["notice_rules"]["rules"]
             .as_array()
             .unwrap()
-            .is_empty()
+            .iter()
+            .any(|rule| rule["name"] == "completion-wake" && rule["held"]["reason"].is_string())
     );
     assert!(
         load(&fixture.daemon).unwrap().is_none(),
@@ -610,12 +611,10 @@ fn unavailable_dependencies_keep_the_annotation_pending() {
     let Some(NoticeRules::Observed { rules, held, .. }) = status.as_ref() else {
         panic!("{status:?}")
     };
-    assert!(
-        rules
-            .iter()
-            .any(|rule| rule.name == "waiting" && rule.author != "unavailable")
-    );
-    assert!(!held.is_empty());
+    let rule = rules.iter().find(|r| r.name == "waiting").unwrap();
+    assert_ne!(rule.author, "unavailable");
+    assert!(rule.held.is_some());
+    assert!(!held.iter().any(|h| h.id.as_ref() == Some(&rule.id)));
 }
 
 /// A rule's last firing is the latest time of any of its stored
@@ -737,8 +736,15 @@ fn waiting_session_notifies_after_five_minutes_once() {
 }
 
 #[test]
-fn rows_seen_before_adoption_do_not_fire() {
-    let mut fixture = crate::test_daemon::start("existing session");
+fn watch_ignores_baseline_and_fires_once_per_logical_session() {
+    let mut fixture = crate::test_daemon::start_with_sources_and_workers(
+        "existing session",
+        &|home| {
+            std::fs::create_dir_all(home.join(".codex/sessions")).unwrap();
+        },
+        0,
+        2,
+    );
     fixture.pause_notices();
     let d = &fixture.daemon;
     let response = crate::test_daemon::Call::new(
@@ -771,6 +777,43 @@ fn rows_seen_before_adoption_do_not_fire() {
             .is_empty()
     );
     assert!(d.reads.reader().unwrap().last_firings().unwrap().is_empty());
+    // Morrow #6 is a fork of #5. Both are captured after adoption.
+    let morrow = polylogue_testkit::Morrow::lay_out(polylogue_testkit::MorrowSet::Main);
+    let source = morrow.home.join(".codex/sessions");
+    let target = fixture.home.join(".codex/sessions");
+    for (day, time, suffix) in [("05", "16-00-00", "0005"), ("06", "09-30-00", "0006")] {
+        let path = format!(
+            "2026/10/{day}/rollout-2026-10-{day}T{time}-01a20000-{suffix}-7000-8000-00000000{suffix}.jsonl"
+        );
+        let file = target.join(&path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::copy(source.join(path), file).unwrap();
+    }
+    fixture.wait_for(|_| {
+        let answer = crate::test_daemon::Call::new(
+            "rows",
+            json!({"selection":"sessions where physical:true origin:codex"}),
+        )
+        .answer(d);
+        answer.value().is_some_and(|v| {
+            v["reply"]["rows"]
+                .as_array()
+                .is_some_and(|rows| rows.len() == 2)
+        })
+    });
+    let (_, fired) = restored.refresh(d, operation(d).unwrap()).unwrap();
+    assert_eq!(fired.len(), 1);
+    assert_eq!(
+        fired[0].record.text,
+        "new-sessions · session:codex:01a20000-0005-7000-8000-000000000005"
+    );
+    assert!(
+        evaluate::Worker::default()
+            .refresh(d, operation(d).unwrap())
+            .unwrap()
+            .1
+            .is_empty()
+    );
 }
 
 #[tokio::test]

@@ -111,14 +111,34 @@ pub fn first_failure(reader: &Reader<'_>, selection: &Selection, turns: bool) ->
     let mut obs = vec![];
     let mut unmeasured = 0;
     let (facts, pending) = super::time::selected_spans(reader, selection)?;
-    for f in facts {
+    // The span records the earliest *timed* failure. A failed call with
+    // neither a clock nor a timed message could precede it, and cannot
+    // establish a failure-free interval on either axis.
+    let mut untimed = reader.conn()?.prepare_cached(&format!(
+        "SELECT EXISTS(SELECT 1 FROM tool_call t JOIN block b ON b.pk=t.call_block_pk
+         JOIN message m ON m.pk=b.message_pk WHERE t.session_pk=?1
+         AND t.at IS NULL AND m.at IS NULL AND {})",
+        crate::session_sql::failed_calls("t", "m")
+    ))?;
+    for (pk, f) in facts {
+        if f.untimed_messages > 0
+            && f.tool_untimed > 0
+            && untimed.query_row([pk], |r| r.get::<_, bool>(0))?
+        {
+            unmeasured += 1;
+            continue;
+        }
         let (Some(first), Some(last)) = (f.first_at, f.last_at) else {
             unmeasured += 1;
             continue;
         };
         let (end, event) = match f.first_failure_at {
             Some(at) if at >= first => (at, true),
-            _ => (last, false),
+            Some(_) => {
+                unmeasured += 1;
+                continue;
+            }
+            None => (last, false),
         };
         let x = if turns {
             f.prompts_to_failure as f64
@@ -162,7 +182,7 @@ pub fn unanswered_end(reader: &Reader<'_>, selection: &Selection, now: i64) -> R
     let mut obs = vec![];
     let mut unmeasured = 0;
     let (facts, pending) = super::time::selected_spans(reader, selection)?;
-    for f in facts {
+    for (_, f) in facts {
         let (Some(first), Some(last)) = (f.first_at, f.last_at) else {
             unmeasured += 1;
             continue;

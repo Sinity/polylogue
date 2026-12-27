@@ -272,7 +272,7 @@ fn insert_session(tx: &Connection, session: &str, counter: i64) -> Result<i64> {
     tx.prepare_cached("INSERT INTO session(id,origin,native_id,kind,cwd_json,commit_number,harness,has_transcript,
         message_count,human_prompt_count,human_command_count,word_count,human_word_count,model_word_count,
         thinking_count,compaction_count,tool_call_count,error_count)
-        VALUES (?1,?2,?3,'main','[]',?4,?2,0,0,0,0,0,0,0,0,0,0,0)")?
+        VALUES (?1,?2,?3,'main','[]',?4,NULL,0,0,0,0,0,0,0,0,0,0,0)")?
         .execute(params![session, id.origin().as_str(), id.native().as_str(), counter])?;
     let pk = tx.last_insert_rowid();
     crate::lineage::mark_pending(tx, session)?;
@@ -1581,6 +1581,7 @@ pub(super) fn message_row(values: Vec<Value>, row: &RowPlace<'_>) -> Vec<Value> 
 pub(crate) fn outcome_columns(o: &ToolOutcome) -> (&'static str, Option<String>, Option<i64>) {
     let (reason, exit) = match o {
         ToolOutcome::Ok | ToolOutcome::Error { reason: None } => (None, None),
+        ToolOutcome::ExitZero => (None, Some(0)),
         ToolOutcome::Error {
             reason: Some(reason),
         } => match reason {

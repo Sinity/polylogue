@@ -1325,3 +1325,22 @@ fn competing_note_heads_and_incoming_links_keep_their_identity() {
             .is_empty()
     );
 }
+
+#[test]
+fn portable_historical_transcript_does_not_add_a_read_run() {
+    let mut d = test_daemon::start("historical sample");
+    d.pause_notices();
+    let position = || d.daemon.reads.reader().unwrap().read_position().unwrap();
+    let before = position();
+    let page = crate::test_answers::read(
+        historical_call("session:claude-code:s1", &before, 100000, View::Transcript)
+            .answer(&d.daemon),
+    );
+    assert!(
+        page.document
+            .items
+            .iter()
+            .any(|item| matches!(&item.kind,ItemKind::Text{text} if text=="historical sample"))
+    );
+    assert_eq!(position(), before);
+}

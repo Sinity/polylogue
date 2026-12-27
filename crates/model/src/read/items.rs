@@ -57,6 +57,9 @@ pub struct Source {
     pub block: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_session: Option<SessionId>,
+    /// Byte offset in the original block for verbatim text only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_start: Option<u64>,
     #[serde(default)]
     pub inherited: bool,
 }
@@ -66,6 +69,7 @@ impl Source {
             reference: reference.into(),
             message: None,
             block: None,
+            text_start: None,
             source_session: None,
             inherited: false,
         }
@@ -75,6 +79,7 @@ impl Source {
             reference: format!("block:{message}#{ordinal}"),
             message: Some(message.clone()),
             block: Some(ordinal),
+            text_start: None,
             source_session: Some(session.clone()),
             inherited,
         }
@@ -200,6 +205,7 @@ pub struct AlternateMark {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MessageHeader {
+    pub role: crate::Role,
     pub time: TimeValue,
     pub author: ValueState<String>,
     pub model: ValueState<String>,
@@ -277,6 +283,8 @@ pub enum ItemKind {
         data: serde_json::Value,
     },
     Indicator {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        time: Option<TimeValue>,
         indicator: IndicatorKind,
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]

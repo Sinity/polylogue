@@ -12,6 +12,7 @@ fn query(rows: usize, incomplete: &[&str], notes: &[&str]) -> QueryAnswer {
     QueryAnswer {
         logical_sessions: Vec::new(),
         value: Answer::Rows(Box::new(crate::protocol::query::Rows {
+            read_as: "sessions".into(),
             read_position: crate::protocol::query::Position {
                 index_instance: "synthetic".into(),
                 index: 1,

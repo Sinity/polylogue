@@ -80,6 +80,7 @@ impl Reader<'_> {
                         session_pk: r.get(2)?,
                         session: r.get(3)?,
                         message: r.get(4)?,
+                        subagent: r.get(5)?,
                     },
                 ))
             })?;
@@ -179,7 +180,7 @@ fn scope_ctes(materialize: bool) -> String {
 
 fn selected() -> String {
     format!(
-        "ranked AS ({}) SELECT r.ordinal,r.block,r.session_pk,s.id,m.id FROM ranked r \
+        "ranked AS ({}) SELECT r.ordinal,r.block,r.session_pk,s.id,m.id,s.kind='subagent' FROM ranked r \
          CROSS JOIN session s ON s.pk=r.session_pk CROSS JOIN message m ON m.pk=r.message",
         super::best_source("candidates", "ordinal")
     )
