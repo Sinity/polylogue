@@ -12,13 +12,23 @@ fn trace(flight: &Value) -> Result<Value, String> {
         let wall = s["wall_us"].as_u64().ok_or("missing wall time")?;
         let cpu = s["cpu_us"].as_u64();
         // One lane per request: synchronous spans from different threads can overlap.
-        // Stage totals are not a timeline. Do not invent phase start times.
-        events.push(json!({"ph":"X","pid":1,"tid":id,"ts":s["start_us"].as_u64().ok_or("missing start")?,
+        let start = s["start_us"].as_u64().ok_or("missing start")?;
+        events.push(json!({"ph":"X","pid":1,"tid":id,"ts":start,
             "dur":wall,"name":s["operation"].as_str().ok_or("missing operation")?,
             "cat":"request","args":{"id":id,"outcome":s["outcome"].as_str(),
                 "cpu_us":cpu,"off_cpu_us":cpu.map(|n|wall.saturating_sub(n)),
                 "sqlite_steps":s["sqlite_steps"].as_u64(),"busy_us":s["busy_us"].as_u64(),
                 "stages_us":s["stages_us"].as_object().map(|m|m.iter().filter_map(|(k,v)|Some((k,v.as_u64()?))).collect::<std::collections::BTreeMap<_,_>>())}}));
+        for phase in s["intervals_us"].as_array().into_iter().flatten() {
+            let name = phase[0].as_str().ok_or("missing phase")?;
+            let from = phase[1].as_u64().ok_or("missing phase start")?;
+            let to = phase[2].as_u64().ok_or("missing phase end")?;
+            if from > to || to > wall {
+                return Err("phase outside request".into());
+            }
+            events.push(json!({"ph":"X","pid":1,"tid":id,"ts":start.checked_add(from).ok_or("invalid start")?,
+                "dur":to-from,"name":name,"cat":"stage","args":{"id":id}}));
+        }
     }
     Ok(json!({"traceEvents":events}))
 }

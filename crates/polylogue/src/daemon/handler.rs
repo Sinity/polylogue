@@ -454,7 +454,13 @@ pub(crate) fn answer(
     let permit = match daemon.requests.enter() {
         Ok(permit) => permit,
         Err(failure) => {
-            if let Err(error) = output.answer(failure.answer(), None) {
+            let sent = output.answer(failure.answer(), None);
+            flight.finish(
+                operation_name,
+                if sent.is_err() { "unsent" } else { "failed" },
+                None,
+            );
+            if let Err(error) = sent {
                 log_unsent(request, &error);
             }
             return Default::default();
@@ -662,6 +668,7 @@ fn respond<O: Operation>(
                 _ => 1000,
             })
         });
+        limit.record_timeline();
         timing.get_or_init(|| (limit.clone(), budget));
     }
     send_until.set(limit.deadline());

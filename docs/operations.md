@@ -151,7 +151,9 @@ baseline request in sixteen. Use the histogram for distributions, since the
 sample deliberately overrepresents exceptions.
 
 A sample's process-local ID links its elapsed time, dispatcher thread CPU,
-SQLite progress, busy-handler sleeps and stage totals. Thread CPU excludes
+SQLite progress, busy-handler sleeps and stage totals. The last 32 named
+read intervals retain their order and offsets from dispatch. Totals include
+earlier stages even after their intervals have been evicted. Thread CPU excludes
 work on other threads. Subtracting it from wall time estimates time off CPU,
 including preemption. Connection checkout includes waiting for a reader.
 Busy time includes scheduling delay and overlaps the active stage. A missing

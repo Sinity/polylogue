@@ -168,7 +168,7 @@ uploads available JUnit reports as `junit-test`. Use
 
 Pipe `polylogue status --details --json | cargo xtask bench flight --out DIR`
 to a fresh private directory. Open `perfetto.json` in a local Perfetto UI.
-Each lane holds one sampled request. Inspect its arguments for stage totals,
+Each lane holds a request with up to 32 recent read intervals. Inspect its arguments for stage totals,
 CPU, time off CPU and SQLite waits. `latency.json` contains all outcome
 histograms. The source status also contains private material. Keep it local.
 

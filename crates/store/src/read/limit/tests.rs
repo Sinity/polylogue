@@ -394,6 +394,8 @@ fn short_cached_statements_charge_only_their_own_request() {
 #[test]
 fn reserved_read_reports_work_without_spending_the_reply_deadline() {
     let parent = ReadLimit::new(Duration::from_secs(30), Default::default()).with_statement_costs();
+    let start = Instant::now();
+    parent.record_timeline();
     let child = parent.child_until(Instant::now() + Duration::from_secs(10));
     let conn = Connection::open_in_memory().unwrap();
     child.scope(|| {
@@ -412,4 +414,16 @@ fn reserved_read_reports_work_without_spending_the_reply_deadline() {
     assert!(parent.sqlite_steps() > 0);
     assert!(parent.statement_steps() > 0);
     assert_eq!(parent.stage_timings()[0].0, "brief details");
+    let spans = parent.stage_intervals(start, Instant::now());
+    assert_eq!(spans[0].0, "brief details");
+    assert!(spans[0].2 > spans[0].1);
+    parent.scope(|| {
+        for _ in 0..40 {
+            ReadLimit::set_stage("read");
+            ReadLimit::set_stage("send");
+        }
+    });
+    let spans = parent.stage_intervals(start, Instant::now());
+    assert!(spans.len() <= 32);
+    assert!(spans.windows(2).all(|pair| pair[0].2 <= pair[1].1));
 }

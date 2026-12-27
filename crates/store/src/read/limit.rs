@@ -103,6 +103,7 @@ fn statement_key(statement: &rusqlite::trace::StmtRef<'_>) -> Option<usize> {
 
 #[derive(Clone, Debug, Default)]
 struct ReadStages {
+    timeline: Option<std::collections::VecDeque<(&'static str, Instant, Instant)>>,
     current: Option<(&'static str, Instant)>,
     totals: Vec<(&'static str, Duration)>,
 }
@@ -110,6 +111,12 @@ struct ReadStages {
 impl ReadStages {
     fn close(&mut self, now: Instant) {
         if let Some((name, began)) = self.current.take() {
+            if let Some(timeline) = &mut self.timeline {
+                if timeline.len() == 32 {
+                    timeline.pop_front();
+                }
+                timeline.push_back((name, began, now));
+            }
             let spent = now.saturating_duration_since(began);
             match self.totals.iter_mut().find(|(total, _)| *total == name) {
                 Some((_, total)) => *total += spent,
@@ -314,6 +321,34 @@ impl ReadLimit {
         let mut stages = self.stages.locked().clone();
         stages.close(Instant::now());
         stages.totals
+    }
+
+    /// Retain the last 32 stage intervals, including work under a child deadline.
+    pub fn record_timeline(&self) {
+        self.stages
+            .locked()
+            .timeline
+            .get_or_insert_with(Default::default);
+    }
+
+    /// Intervals clipped to this dispatch. An enclosing read can predate it.
+    pub fn stage_intervals(
+        &self,
+        start: Instant,
+        end: Instant,
+    ) -> Vec<(&'static str, Duration, Duration)> {
+        let mut stages = self.stages.locked().clone();
+        stages.close(end);
+        stages
+            .timeline
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, from, to)| {
+                let from = from.max(start);
+                let to = to.min(end);
+                (from < to).then(|| (name, from.duration_since(start), to.duration_since(start)))
+            })
+            .collect()
     }
 
     /// Progress callbacks in thousand-step units, for interrupting running

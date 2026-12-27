@@ -276,6 +276,8 @@ pub struct Sample {
     pub sqlite_steps: Option<u64>,
     pub busy_us: Option<u64>,
     pub stages_us: BTreeMap<String, u64>,
+    /// Stage name, start and end in microseconds since dispatch.
+    pub intervals_us: Vec<(String, u64, u64)>,
 }
 
 /// Memory against its fixed sizes (docs/operations.md, Memory).

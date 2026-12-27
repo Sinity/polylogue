@@ -11,12 +11,16 @@ fn one_new_delivery_has_bounded_work_while_the_scan_grows() {
 
 #[test]
 fn trace_omits_status_content_and_unknown_cpu_stays_unknown() {
-    let t=trace(&json!({"samples":[{"id":7,"operation":"rows","wall_us":42,"start_us":12,"sql":"secret","request":"secret","stages_us":{"page":35}}]})).unwrap();
+    let t=trace(&json!({"samples":[{"id":7,"operation":"rows","wall_us":42,"start_us":12,"sql":"secret","request":"secret","stages_us":{"page":35},"intervals_us":[["page",2,37]]}]})).unwrap();
     assert!(!t.to_string().contains("secret"));
     let event = &t["traceEvents"][0];
     assert_eq!(event["args"]["stages_us"]["page"], 35);
     assert!(event["args"]["off_cpu_us"].is_null());
     assert_eq!(event["dur"], 42);
+    let phase = &t["traceEvents"][1];
+    assert_eq!(phase["ts"], 14);
+    assert_eq!(phase["dur"], 35);
+    assert_eq!(phase["tid"], event["tid"]);
 }
 
 #[test]

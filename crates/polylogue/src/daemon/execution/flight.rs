@@ -69,6 +69,21 @@ impl Request {
             cpu_us,
             sqlite_steps: timed.map(|(limit, _)| limit.sqlite_steps()),
             busy_us: timed.map(|(limit, _)| limit.busy_time().as_micros() as u64),
+            intervals_us: timed
+                .map(|(limit, _)| {
+                    limit
+                        .stage_intervals(self.start, self.start + wall)
+                        .into_iter()
+                        .map(|(name, from, to)| {
+                            (
+                                name.to_owned(),
+                                from.as_micros() as u64,
+                                to.as_micros() as u64,
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
             stages_us: timed
                 .map(|(limit, _)| {
                     limit
