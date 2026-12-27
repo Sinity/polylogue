@@ -15,7 +15,9 @@
 //! written where each tool writes them, with neutral generated text. Every
 //! other origin of the census is listed in the manifest's `not_generated`
 //! with what it would have contributed, and the manifest's `calibration`
-//! puts the quantiles of what was drawn beside the census's.
+//! puts the quantiles of what was drawn beside the census's. Where the
+//! census has the steps of an origin's sessions, their order, timing and
+//! sizes follow it (`sequence.rs`).
 use super::{
     inventory,
     sample::{self, Part},
@@ -31,7 +33,8 @@ mod chatgpt;
 mod claude_code;
 mod codex;
 mod hooks;
-mod text;
+mod sequence;
+pub(crate) mod text;
 
 pub const CENSUS_SCHEMA: &str = "polylogue-bench-census/1";
 /// The origin hook spool events are indexed under. Its lines attach events
@@ -81,6 +84,9 @@ pub struct SynthArgs {
     /// origin whose longest session is longest.
     #[arg(long)]
     pub keep_largest: bool,
+    /// Refuse to write more logical bytes than this.
+    #[arg(long, default_value = "20G", value_parser = sample::parse_size)]
+    pub max_bytes: u64,
 }
 
 /// An origin's or the census's totals.
@@ -149,7 +155,9 @@ impl Quantiles {
             return v1;
         }
         let t = (u - p0) / (p1 - p0);
-        if v0 > 0.0 && v1 > 0.0 {
+        if v0 == v1 {
+            v0
+        } else if v0 > 0.0 && v1 > 0.0 {
             (v0.ln() + t * (v1.ln() - v0.ln())).exp()
         } else {
             v0 + t * (v1 - v0)
@@ -165,7 +173,7 @@ impl Quantiles {
         self.knots.last().map_or(0.0, |k| k.1)
     }
 
-    fn parse(value: &Value) -> Result<Self, String> {
+    pub fn parse(value: &Value) -> Result<Self, String> {
         let knots = value["quantiles"]
             .as_array()
             .ok_or("a distribution without quantiles")?
@@ -395,6 +403,15 @@ pub struct Plan {
     /// The chance a Codex rollout is written compressed, so compressed
     /// bytes take the census's `input.compression` share.
     pub codex_zstd: f64,
+    /// The order, timing and sizes of steps, per origin the census has
+    /// them for.
+    pub sequences: BTreeMap<Origin, sequence::Sequence>,
+}
+
+impl Plan {
+    fn steps(&self, origin: Origin) -> sequence::Steps<'_> {
+        sequence::Steps(self.sequences.get(&origin))
+    }
 }
 
 /// A seeded generator: SplitMix64 from a BLAKE3 of the seed and a stream
@@ -490,8 +507,13 @@ pub fn plan(census: &Census, sessions: u64, seed: u64, keep_largest: bool) -> Pl
     let links: Vec<(String, f64)> = census
         .shares
         .get("link.kind")
-        .filter(|s| !s.is_empty())
-        .map(|s| s.iter().map(|(k, v)| (k.clone(), *v)).collect())
+        .map(|s| {
+            s.iter()
+                .filter(|(kind, _)| *kind != super::archive_sample::FOLDED)
+                .map(|(k, v)| (k.clone(), *v))
+                .collect::<Vec<_>>()
+        })
+        .filter(|links| !links.is_empty())
         .unwrap_or_else(|| vec![("spawn".into(), 1.0), ("resume".into(), 1.0)]);
     let mut components = Vec::new();
     for origin in Origin::ALL {
@@ -557,6 +579,10 @@ pub fn plan(census: &Census, sessions: u64, seed: u64, keep_largest: bool) -> Pl
         components,
         tool_output_mean,
         codex_zstd,
+        sequences: Origin::ALL
+            .into_iter()
+            .filter_map(|o| Some((o, sequence::Sequence::of(census, o)?)))
+            .collect(),
     }
 }
 
@@ -722,6 +748,10 @@ pub(crate) struct Out {
     inputs: BTreeMap<String, Vec<u64>>,
     /// Logical bytes written compressed and plain.
     compression: BTreeMap<&'static str, u64>,
+    /// Messages planned but not written, because no result answers a call.
+    unanswered: BTreeMap<&'static str, u64>,
+    /// Logical bytes it may still write.
+    left: u64,
 }
 
 /// Where an input belongs.
@@ -735,6 +765,29 @@ pub(crate) struct Input<'a> {
 }
 
 impl Out {
+    pub(crate) fn new(dir: &Path, limit: u64) -> Self {
+        Self {
+            dir: dir.to_owned(),
+            entries: Vec::new(),
+            inputs: BTreeMap::new(),
+            compression: BTreeMap::new(),
+            unanswered: BTreeMap::new(),
+            left: limit,
+        }
+    }
+
+    fn unanswered(&mut self, origin: Origin, messages: u64) {
+        *self.unanswered.entry(origin.name()).or_default() += messages;
+    }
+
+    /// Takes `bytes` of what may still be written.
+    pub(crate) fn take(&mut self, bytes: u64) -> Result<(), String> {
+        self.left = self.left.checked_sub(bytes).ok_or(
+            "the population is larger than --max-bytes; give a larger limit or a smaller size",
+        )?;
+        Ok(())
+    }
+
     /// Writes `bytes` to `rel` under the population, zstd-compressed when
     /// `compress`, and records it.
     pub(crate) fn put(
@@ -744,6 +797,7 @@ impl Out {
         compress: bool,
         input: Input<'_>,
     ) -> Result<(), String> {
+        self.take(bytes.len() as u64)?;
         let path = self.path(rel)?;
         let written = if compress {
             zstd::encode_all(bytes, 3).map_err(|e| format!("{}: {e}", path.display()))?
@@ -793,18 +847,11 @@ impl Out {
     }
 }
 
-/// Generates a population into `out/name` and returns what it wrote.
-pub fn create(
-    census_path: &Path,
-    sessions: Option<u64>,
-    scale: Option<f64>,
-    seed: u64,
-    out: &Path,
-    name: Option<&str>,
-    keep_largest: bool,
-) -> Result<Value, String> {
-    let (census, census_blake3) = Census::read(census_path)?;
-    let sessions = match (sessions, scale) {
+/// Generates a population into `OUT/NAME` and returns what it wrote. A
+/// population that cannot be finished leaves nothing behind.
+pub fn run(args: &SynthArgs) -> Result<Value, String> {
+    let (census, census_blake3) = Census::read(&args.census)?;
+    let sessions = match (args.sessions, args.scale) {
         (Some(n), None) => n,
         (None, Some(f)) if f > 0.0 && f.is_finite() => {
             (f * census.totals.sessions as f64).round() as u64
@@ -814,31 +861,95 @@ pub fn create(
     if sessions == 0 {
         return Err("no sessions to generate".into());
     }
-    let name = name.map_or_else(|| format!("synth-seed{seed}-{sessions}"), str::to_owned);
-    let dir = out.join(&name);
-    if dir.exists() {
-        return Err(format!(
+    let seed = args.seed;
+    let name = args
+        .name
+        .clone()
+        .unwrap_or_else(|| format!("synth-seed{seed}-{sessions}"));
+    let plan = plan(&census, sessions, seed, args.keep_largest);
+    into_new_dir(&args.out.join(&name), args.max_bytes, |written| {
+        write(&plan, written)?;
+        Ok(json!({
+            "name": name, "seed": seed,
+            "generator": {"command": "bench synth", "census_schema": CENSUS_SCHEMA,
+                          "version": env!("CARGO_PKG_VERSION"),
+                          "census_blake3": census_blake3, "sessions": sessions, "scale": plan.scale,
+                          "keep_largest": args.keep_largest,
+                          "step_sequences": plan.sequences.keys().map(|o| o.name()).collect::<Vec<_>>(),
+                          "tool_output_mean_bytes":
+                              plan.tool_output_mean.iter().map(|(o, m)| (o.name().to_owned(), json!(m))).collect::<Map<_, _>>(),
+                          "codex_zstd_chance": plan.codex_zstd},
+            "generated": generated(&census, &plan, written),
+            "not_generated": not_generated(&census, plan.scale, written),
+            "calibration": calibration(&census, &plan, written),
+        }))
+    })
+}
+
+/// Fills the new directory `dir` with `fill`, whose value becomes the
+/// manifest beside the files it wrote; removes the directory if it fails.
+pub(crate) fn into_new_dir(
+    dir: &Path,
+    max_bytes: u64,
+    fill: impl FnOnce(&mut Out) -> Result<Value, String>,
+) -> Result<Value, String> {
+    let failed = |e: std::io::Error| format!("{}: {e}", dir.display());
+    if let Some(parent) = dir.parent() {
+        fs::create_dir_all(parent).map_err(failed)?;
+    }
+    fs::create_dir(dir).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => format!(
             "{} exists; a population is generated once into a new directory",
             dir.display()
-        ));
+        ),
+        _ => failed(e),
+    })?;
+    let result = (|| {
+        fs::create_dir(dir.join("home")).map_err(failed)?;
+        let mut written = Out::new(dir, max_bytes);
+        let mut manifest = fill(&mut written)?;
+        manifest["schema"] = json!(sample::SCHEMA);
+        manifest["target_bytes"] = json!(
+            written
+                .entries
+                .iter()
+                .filter_map(|e| e["bytes"].as_u64())
+                .sum::<u64>()
+        );
+        manifest["manifest_hash"] = json!(sample::manifest_hash(&written.entries));
+        manifest["entries"] = json!(written.entries);
+        let text = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
+        fs::write(dir.join("manifest.json"), text).map_err(failed)?;
+        let mut report = json!({"sample": dir});
+        for key in [
+            "manifest_hash",
+            "target_bytes",
+            "generated",
+            "not_generated",
+            "case",
+        ] {
+            if let Some(value) = manifest.get(key) {
+                report[key] = value.clone();
+            }
+        }
+        Ok(report)
+    })();
+    if result.is_err() {
+        fs::remove_dir_all(dir).map_err(failed)?;
     }
-    let plan = plan(&census, sessions, seed, keep_largest);
-    let mut written = Out {
-        dir: dir.clone(),
-        entries: Vec::new(),
-        inputs: BTreeMap::new(),
-        compression: BTreeMap::new(),
-    };
-    fs::create_dir_all(dir.join("home")).map_err(|e| format!("{}: {e}", dir.display()))?;
+    result
+}
+
+fn write(plan: &Plan, written: &mut Out) -> Result<(), String> {
     let mut pids = 0u64;
     for component in &plan.components {
         match component.origin {
-            Origin::ClaudeCode => claude_code::write(&plan, component, &mut written)?,
-            Origin::Codex => codex::write(&plan, component, &mut written)?,
+            Origin::ClaudeCode => claude_code::write(plan, component, written)?,
+            Origin::Codex => codex::write(plan, component, written)?,
             Origin::ChatGpt => continue,
         }
         for session in &component.sessions {
-            hooks::write(&plan, component.origin, session, &mut pids, &mut written)?;
+            hooks::write(plan, component.origin, session, &mut pids, written)?;
         }
     }
     let chats: Vec<&Component> = plan
@@ -847,48 +958,9 @@ pub fn create(
         .filter(|c| c.origin == Origin::ChatGpt)
         .collect();
     if !chats.is_empty() {
-        chatgpt::write(&plan, &chats, &mut written)?;
+        chatgpt::write(plan, &chats, written)?;
     }
-    let hash = sample::manifest_hash(&written.entries);
-    let generated = generated(&census, &plan, &written);
-    let not_generated = not_generated(&census, plan.scale, &written);
-    let manifest = json!({
-        "schema": sample::SCHEMA, "name": name,
-        "target_bytes": written.entries.iter().filter_map(|e| e["bytes"].as_u64()).sum::<u64>(),
-        "seed": seed,
-        "generator": {"command": "bench synth", "census_schema": CENSUS_SCHEMA,
-                      "census_blake3": census_blake3, "sessions": sessions, "scale": plan.scale,
-                      "keep_largest": keep_largest, "tool_output_mean_bytes":
-                          plan.tool_output_mean.iter().map(|(o, m)| (o.name().to_owned(), json!(m))).collect::<Map<_, _>>(),
-                      "codex_zstd_chance": plan.codex_zstd},
-        "manifest_hash": hash,
-        "generated": generated,
-        "not_generated": not_generated,
-        "calibration": calibration(&census, &plan, &written),
-        "entries": written.entries,
-    });
-    let path = dir.join("manifest.json");
-    fs::write(
-        &path,
-        serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(json!({
-        "sample": dir, "manifest_hash": manifest["manifest_hash"],
-        "generated": manifest["generated"], "not_generated": manifest["not_generated"],
-    }))
-}
-
-pub fn run(args: &SynthArgs) -> Result<Value, String> {
-    create(
-        &args.census,
-        args.sessions,
-        args.scale,
-        args.seed,
-        &args.out,
-        args.name.as_deref(),
-        args.keep_largest,
-    )
+    Ok(())
 }
 
 /// Per census origin: what was generated beside the census's figures at
@@ -909,6 +981,11 @@ fn generated(census: &Census, plan: &Plan, out: &Out) -> Value {
                 .or_default()
                 .entry(s.kind.session_kind())
                 .or_default() += 1;
+        }
+    }
+    for (origin, missing) in &out.unanswered {
+        if let Some(f) = figures.get_mut(origin) {
+            f.messages -= missing;
         }
     }
     for (origin, inputs) in &out.inputs {
@@ -1054,6 +1131,8 @@ fn calibration(census: &Census, plan: &Plan, out: &Out) -> Value {
         "not_drawn": {
             "session.attachments": "no attachments are generated; drawn values are zero",
             "input.revisions": "every input is written once",
+            "step, call, message and media measures":
+                "compare them with `bench fit --against` on a census of the population's index",
         },
     })
 }

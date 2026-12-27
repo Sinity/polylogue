@@ -1,10 +1,12 @@
 //! A census of an archive and a settled index of it: every session's size
 //! and shape, which inputs state which sessions, the lineage links, and
-//! every input's bytes, history and compression. Only counts and
+//! every input's bytes, history and compression, and what happens inside
+//! each session (`steps.rs`). Only counts and
 //! identifiers, never content. `census.db` holds the rows the draw needs;
 //! `census.json` holds the distributions, which compare samples and
 //! calibrate synthetic data.
 use super::copy::read_only;
+use super::steps;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::{
@@ -15,9 +17,15 @@ use std::{
 
 pub const SCHEMA: &str = "polylogue-bench-census/1";
 
-fn sql(error: rusqlite::Error) -> String {
+pub(super) fn sql(error: rusqlite::Error) -> String {
     error.to_string()
 }
+
+/// What a block `b` with its `text` row `t` says, in bytes. A block's own
+/// piece holds only what its text row and its data leave out, so it counts
+/// where there is neither.
+pub(super) const BLOCK_BYTES: &str = "CASE WHEN b.text_id IS NULL AND b.data_length IS NULL
+     THEN b.content_length ELSE coalesce(t.length,0)+coalesce(b.data_length,0) END";
 
 /// One session as its index shows it.
 #[derive(Debug, Clone, Default)]
@@ -34,6 +42,8 @@ pub struct Session {
     pub events: u64,
     pub text_bytes: u64,
     pub attachments: u64,
+    /// What happens inside it (`steps.rs`).
+    pub steps: steps::Cells,
 }
 
 /// One input of the archive.
@@ -138,12 +148,12 @@ pub fn read(index: &Path, inputs: &Path) -> Result<Census, String> {
         }
     }
     for row in conn
-        .prepare(
-            "SELECT session_pk,
-                    sum(CASE WHEN kind IN ('text','thinking') THEN content_length ELSE 0 END),
-                    sum(kind IN ('file','image'))
-             FROM block GROUP BY session_pk",
-        )
+        .prepare(&format!(
+            "SELECT b.session_pk,
+                    sum(CASE WHEN b.kind IN ('text','thinking') THEN {BLOCK_BYTES} ELSE 0 END),
+                    sum(b.kind IN ('file','image'))
+             FROM block b LEFT JOIN text t ON t.id=b.text_id GROUP BY b.session_pk"
+        ))
         .map_err(sql)?
         .query_map([], |r| {
             Ok((
@@ -158,6 +168,11 @@ pub fn read(index: &Path, inputs: &Path) -> Result<Census, String> {
         if let Some(session) = by_pk.get_mut(&pk) {
             session.text_bytes = text;
             session.attachments = attachments;
+        }
+    }
+    for (pk, cells) in steps::read(&conn)? {
+        if let Some(session) = by_pk.get_mut(&pk) {
+            session.steps = cells;
         }
     }
     let mut edges: BTreeMap<(String, String), (u64, u64)> = BTreeMap::new();
@@ -300,7 +315,7 @@ impl Census {
         let mut conn = Connection::open(&path).map_err(sql)?;
         conn.execute_batch(
             "CREATE TABLE session(id TEXT PRIMARY KEY, origin TEXT, kind TEXT, messages INT, tool_calls INT,
-               words INT, compactions INT, started_at INT, depth INT, events INT, text_bytes INT, attachments INT);
+               words INT, compactions INT, started_at INT, depth INT, events INT, text_bytes INT, attachments INT, steps TEXT NOT NULL);
              CREATE TABLE input(id TEXT PRIMARY KEY, origin TEXT, logical_bytes INT, revisions INT, chains INT, compressed INT);
              CREATE TABLE input_container(input TEXT, container BLOB);
              CREATE TABLE edge(input TEXT, session TEXT, messages INT, events INT);
@@ -310,7 +325,7 @@ impl Census {
         let tx = conn.transaction().map_err(sql)?;
         {
             let mut s = tx
-                .prepare("INSERT INTO session VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)")
+                .prepare("INSERT INTO session VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)")
                 .map_err(sql)?;
             for x in &self.sessions {
                 s.execute(params![
@@ -325,7 +340,8 @@ impl Census {
                     x.depth,
                     x.events,
                     x.text_bytes,
-                    x.attachments
+                    x.attachments,
+                    steps::to_text(&x.steps)
                 ])
                 .map_err(sql)?;
             }
@@ -370,16 +386,21 @@ impl Census {
     pub fn load(dir: &Path) -> Result<Census, String> {
         let conn = read_only(&dir.join("census.db"))?;
         let sessions = conn
-            .prepare("SELECT id,origin,kind,messages,tool_calls,words,compactions,started_at,depth,events,text_bytes,attachments FROM session ORDER BY id")
-            .map_err(sql)?
-            .query_map([], |r| Ok(Session {
+            .prepare("SELECT id,origin,kind,messages,tool_calls,words,compactions,started_at,depth,events,text_bytes,attachments,steps FROM session ORDER BY id")
+            .map_err(|e| format!("{e}; an older build took this census, take it again with `bench census`"))?
+            .query_map([], |r| Ok((r.get::<_, String>(12)?, Session {
                 id: r.get(0)?, origin: r.get(1)?, kind: r.get(2)?, messages: r.get(3)?, tool_calls: r.get(4)?,
                 words: r.get(5)?, compactions: r.get(6)?, started_at: r.get(7)?, depth: r.get(8)?,
                 events: r.get(9)?, text_bytes: r.get(10)?, attachments: r.get(11)?,
-            }))
+                steps: Vec::new(),
+            })))
             .map_err(sql)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql)?;
+            .map(|row| {
+                let (cells, mut session) = row.map_err(sql)?;
+                session.steps = steps::from_text(&cells)?;
+                Ok(session)
+            })
+            .collect::<Result<Vec<_>, String>>()?;
         let mut inputs: BTreeMap<String, Input> = BTreeMap::new();
         for row in conn
             .prepare("SELECT id,origin,logical_bytes,revisions,chains,compressed FROM input")
@@ -453,7 +474,9 @@ impl Census {
 pub fn summary(census: &Census, hub: usize) -> Value {
     let units = super::draw::Units::of(census, hub);
     let all = super::draw::Selection::everything(census, &units);
-    let mut summary = super::draw::distributions(census, &units, &all, &units.split).to_json();
+    let mut summary = super::draw::distributions(census, &units, &all, &units.split)
+        .with_steps(census, &units, &all)
+        .to_json();
     summary["schema"] = json!(SCHEMA);
     summary
 }

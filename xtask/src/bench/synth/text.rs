@@ -50,30 +50,41 @@ pub fn command(rng: &mut Rng) -> String {
     }
 }
 
-/// Splits `total` among `parts` in random proportions, giving each part a
-/// byte first while the total allows.
-pub fn split(rng: &mut Rng, total: u64, parts: usize) -> Vec<u64> {
-    if parts == 0 {
+/// A positive number drawn from an exponential distribution with mean one.
+pub fn exponential(rng: &mut Rng) -> f64 {
+    -(1.0 - rng.unit()).ln()
+}
+
+/// Splits `total` among parts in proportion to their weights, giving each
+/// part with a weight a byte first while the total allows. Parts without a
+/// weight get nothing unless none has one.
+pub fn split(total: u64, weights: &[f64]) -> Vec<u64> {
+    if weights.is_empty() {
         return Vec::new();
     }
-    let floor = u64::from(total >= parts as u64);
-    let mut shares = vec![floor; parts];
-    let mut rest = total - floor * parts as u64;
-    if floor == 0 {
-        for share in shares.iter_mut().take(rest as usize) {
-            *share = 1;
-        }
-        return shares;
+    let all: f64 = weights.iter().sum();
+    let even = vec![1.0; weights.len()];
+    let (weights, sum) = if all > 0.0 {
+        (weights, all)
+    } else {
+        (even.as_slice(), even.len() as f64)
+    };
+    let parts = weights.iter().filter(|w| **w > 0.0).count() as u64;
+    let mut rest = total;
+    let mut shares = vec![0u64; weights.len()];
+    for (share, _) in shares.iter_mut().zip(weights).filter(|(_, w)| **w > 0.0) {
+        *share = rest.min(1);
+        rest -= *share;
     }
-    let weights: Vec<f64> = (0..parts).map(|_| -(1.0 - rng.unit()).ln()).collect();
-    let sum: f64 = weights.iter().sum();
-    for (share, w) in shares.iter_mut().zip(&weights) {
-        let add = ((rest as f64) * w / sum) as u64;
-        let add = add.min(rest);
-        *share += add;
+    let spread = total.saturating_sub(parts);
+    let mut last = 0;
+    for (i, w) in weights.iter().enumerate().filter(|(_, w)| **w > 0.0) {
+        let add = ((spread as f64 * w / sum) as u64).min(rest);
+        shares[i] += add;
         rest -= add;
+        last = i;
     }
-    shares[parts - 1] += rest;
+    shares[last] += rest;
     shares
 }
 
@@ -81,5 +92,5 @@ pub fn split(rng: &mut Rng, total: u64, parts: usize) -> Vec<u64> {
 /// least one byte and at most eight means.
 pub fn output_size(rng: &mut Rng, mean: u64) -> usize {
     let mean = mean.max(1) as f64;
-    (-(1.0 - rng.unit()).ln() * mean).clamp(1.0, 8.0 * mean) as usize
+    (exponential(rng) * mean).clamp(1.0, 8.0 * mean) as usize
 }

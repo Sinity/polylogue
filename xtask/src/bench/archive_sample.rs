@@ -10,19 +10,25 @@
 //! `bench reindex` and `bench reparse` verify. `bench census --against`
 //! measures the same distributions on the index a run built from the
 //! slice, the check that what the daemon made of it matches.
+//! `bench fit` makes a profile that can leave the machine out of a census
+//! (see `fit.rs`).
 mod census;
 mod copy;
 pub(super) mod distribution;
 mod draw;
+mod fit;
+mod steps;
 
 use census::Census;
 pub(super) use copy::read_only;
+pub(super) use fit::{FOLDED, FitArgs, run as fit};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::{
     fs,
     path::{Path, PathBuf},
 };
+pub(super) use steps::STEPS;
 
 pub const SCHEMA: &str = "polylogue-bench-slice/1";
 
