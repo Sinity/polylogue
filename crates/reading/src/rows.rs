@@ -549,6 +549,46 @@ impl<'a, 'pool> Walk<'a, 'pool, '_, '_> {
         };
         let mixed = self.selection.direct_target().is_none();
         let messages = std::cell::OnceCell::new();
+        if options.view == View::Time {
+            let ReadTarget::Session(id) = target else {
+                return Err(Error::invalid_query("the time view reads sessions"));
+            };
+            let mut intervals =
+                polylogue_store::measure::time::session_intervals(self.reader, &id.to_string())?;
+            intervals.sort_by_key(|v| std::cmp::Reverse(v.duration_ms()));
+            if place.is_some_and(|p| p.selection != at || p.item >= intervals.len() as u64) {
+                return Err(missing_row(self.rendering.target));
+            }
+            let mut items = intervals.into_iter().enumerate();
+            while let Some((index, interval)) = if self.backwards {
+                items.next_back()
+            } else {
+                items.next()
+            } {
+                let item = index as u64;
+                if place.is_some_and(|p| {
+                    if self.backwards {
+                        item > p.item
+                    } else {
+                        item < p.item
+                    }
+                }) {
+                    continue;
+                }
+                let row = ReadItem {
+                    source: Source::record(target.to_string()),
+                    kind: ItemKind::Card {
+                        card: Box::new(Card::Interval {
+                            interval: Box::new(interval),
+                        }),
+                    },
+                };
+                if !(self.emit)(Emission::Item(at, item, row))? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
         if options.view == View::Live
             && let ReadTarget::Session(id) = target
         {

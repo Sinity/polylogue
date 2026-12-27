@@ -130,16 +130,16 @@ pub(super) fn catalog_measures_use_selected_sessions_and_typed_fields(archive: &
             .all(|s| s["session"].as_str().unwrap().starts_with("claude-code:"))
     );
     assert!(
-        q(archive, "sessions | measure \"compare:origin,words\"")["data"]["sessions"].is_array()
+        q(archive, "sessions | measure \"contrast:origin,words\"")["data"]["sessions"].is_array()
     );
     let time = run_q(archive, ask("sessions | measure time:unsupported")).unwrap_err();
-    assert_eq!(time.code(), "bad_request");
-    assert_eq!(time.message, "time takes no arguments");
-    let comparison = run_q(archive, ask("sessions | measure compare:unsupported")).unwrap_err();
+    assert_eq!(time.code(), "bad_value");
+    assert!(time.message.contains("unsupported"));
+    let comparison = run_q(archive, ask("sessions | measure contrast:unsupported")).unwrap_err();
     assert_eq!(comparison.code(), "bad_value");
     let reason = comparison.reason().unwrap();
     assert_eq!(reason.name, "unknown_choice");
-    assert_eq!(reason.fields["field"], "compare");
+    assert_eq!(reason.fields["field"], "contrast");
     assert_eq!(reason.fields["value"], "unsupported");
 }
 
@@ -171,7 +171,7 @@ fn outlook_setting_method_and_integer_money_reach_the_public_query() {
 pub(super) fn time_comparison_and_facets_page_with_the_query_cursor(archive: &WriterArchive) {
     for (text, field) in [
         ("sessions | sort by id | measure time", "sessions"),
-        ("sessions | sort by id | measure compare", "sessions"),
+        ("sessions | sort by id | measure contrast", "sessions"),
         ("sessions | measure facets:deep", "values"),
     ] {
         let mut cursor = None::<String>;
@@ -295,7 +295,7 @@ pub(super) fn paged_measures_preserve_query_order_when_display_fields_omit_the_i
         .map(|r| r["id"].as_str().unwrap())
         .collect();
     let fields = vec!["title".into()];
-    for name in ["time", "compare"] {
+    for name in ["time", "contrast"] {
         let text = format!("sessions | sort by id desc | measure {name}");
         let mut request = ask(&text);
         request.page_size = Some(2);
@@ -312,7 +312,7 @@ pub(super) fn paged_measures_preserve_query_order_when_display_fields_omit_the_i
 }
 
 pub(super) fn comparisons_keep_whole_selection_differences_on_every_page(archive: &WriterArchive) {
-    let text = "sessions | sort by id | measure \"compare:origin,words,wall_span\"";
+    let text = "sessions | sort by id | measure \"contrast:origin,words,wall_span\"";
     let mut request = ask(text);
     request.page_size = Some(1);
     let first = run_q(archive, request).unwrap();
@@ -338,7 +338,7 @@ fn measures_over_near_ranked_sessions_keep_page_counts() {
     let near = |_: &str| Ok(std::sync::Arc::clone(&vectors));
     for (name, field) in [
         ("time", "sessions"),
-        ("compare", "sessions"),
+        ("contrast", "sessions"),
         ("facets", "values"),
     ] {
         let text = format!("sessions where similar:\"synthetic ranking\" | measure {name}");
@@ -421,7 +421,7 @@ fn default_comparisons_report_unmeasured_calls() {
     archive.write("tool-times", measured);
     let pool = polylogue_store::ReadPool::open(&archive.archive).unwrap();
     let reader = pool.reader().unwrap();
-    let answer = run(&reader, ask("sessions | measure compare")).unwrap();
+    let answer = run(&reader, ask("sessions | measure contrast")).unwrap();
     assert_eq!(answer["data"]["sessions"][0]["values"]["tool_untimed"], 1);
 }
 
@@ -523,7 +523,7 @@ fn usage_equals_sum_across_surfaces() {
         session_with(copy, SessionKind::Main, None, None, at(1, 13)),
         vec![response],
     );
-    // Measures write money as `{"nusd": N, "usd": D}`, `compare` as
+    // Measures write money as `{"nusd": N, "usd": D}`, `contrast` as
     // nano-dollars and query columns as dollars; all compared in nano-dollars.
     // One day's sessions, #1 alone, which spawned no subagent: usage adds
     // spawned sessions' responses to the sessions that spawned them.
@@ -538,7 +538,7 @@ fn usage_equals_sum_across_surfaces() {
         .map(|usd| (usd * 1e9).round() as i64)
         .unwrap_or_else(|| panic!("{summed}"));
     let compared: i64 =
-        q(&archive, &format!("{day} | measure compare:cost_nusd"))["data"]["sessions"]
+        q(&archive, &format!("{day} | measure contrast:cost_nusd"))["data"]["sessions"]
             .as_array()
             .unwrap()
             .iter()
@@ -709,7 +709,7 @@ fn pending_measures_use_distinct_selected_sessions_before_paging() {
         );
     }
     pause.wait().unwrap();
-    for measure in [r#""compare:words,wall_span""#, "time"] {
+    for measure in [r#""contrast:words,wall_span""#, "time"] {
         let text = format!(
             "sessions | fields id as label,origin as id | sort by label desc | measure {measure}"
         );
@@ -1031,4 +1031,50 @@ fn agreement_counts_denominator_and_exclusions() {
     assert_eq!(overall["excluded"], 3);
     assert_eq!(overall["agreement"], 0.5);
     assert_eq!(result["data"]["fields"]["review/clear"]["excluded"], 3);
+}
+
+#[test]
+fn survival_options_match_previous_measures() {
+    let archive = morrow();
+    archive.writer.summarize().unwrap();
+    let turns = q(&archive, "sessions | measure survival:turns");
+    let minutes = q(&archive, "sessions | measure survival");
+    assert_eq!(turns["data"]["unit"], "human prompts");
+    assert_eq!(minutes["data"]["unit"], "minutes");
+    assert_eq!(turns["data"]["events"], minutes["data"]["events"]);
+    assert_eq!(turns["data"]["censored"], minutes["data"]["censored"]);
+    assert!(run_q(&archive, ask("sessions | measure survival:unknown")).is_err());
+}
+
+#[test]
+fn window_summary_buckets_runs_and_dense_bands() {
+    let archive = polylogue_testkit::Morrow::build(polylogue_testkit::MorrowSet::Main);
+    let pool = archive.reads();
+    let reader = pool.reader().unwrap();
+    let answer=run(&reader,ask(r#"sessions where id:"claude-code:7f3a2c10-0002-4000-8000-000000000002" | measure time:hour"#)).unwrap();
+    let window = &answer["data"]["window"];
+    let buckets = window["buckets"].as_array().unwrap();
+    assert!(buckets.len() >= 2);
+    assert!(
+        buckets
+            .windows(2)
+            .all(|pair| pair[0]["end"] == pair[1]["start"])
+    );
+    assert_eq!(
+        buckets
+            .iter()
+            .flat_map(|b| b["milliseconds"].as_object().unwrap().values())
+            .map(|v| v.as_i64().unwrap())
+            .sum::<i64>(),
+        4500000
+    );
+    assert!(!window["runs"].as_array().unwrap().is_empty());
+    assert!(!window["densest"].as_array().unwrap().is_empty());
+    let tools = window["lanes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["party"] == "tool")
+        .unwrap();
+    assert_eq!(tools["overlap_ms"], 1730000);
 }

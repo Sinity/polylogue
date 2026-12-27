@@ -245,6 +245,10 @@ fn view_help(view: polylogue_model::read::View) -> (&'static str, &'static str) 
             "sessions",
             "per file, the edits in order; commands run with outcomes",
         ),
+        View::Time => (
+            "sessions",
+            "recorded intervals, longest waits first, with endpoint evidence",
+        ),
         View::Live => (
             "sessions",
             "live state, what it waits on, the open call, the task and the process tree",
@@ -583,7 +587,7 @@ fn entries(subject: &str, unit: Option<Unit>) -> Result<Vec<Value>, String> {
             .map(|t| json!({"name": t.name, "completion": t.completion}))
             .chain(crate::daemon::measure::MEASURES.iter().map(|m| json!({
                 "name": format!("measure {}", m.name), "help": m.help, "argument": m.argument,
-                "metrics": m.metrics, "whole_archive": m.whole_archive,
+                "metrics": m.metrics, "whole_archive": m.whole_archive,"reply_schema":m.schema(),
             })))
             .collect(),
         "views" => polylogue_model::read::View::ALL
@@ -627,6 +631,7 @@ fn entries(subject: &str, unit: Option<Unit>) -> Result<Vec<Value>, String> {
                     "arguments": verb.input_schema(), "unlisted": unlisted(verb.arguments()),
                 })
             }));
+            entries.extend(crate::daemon::measure::MEASURES.iter().map(|m|json!({"kind":"measure","name":m.name,"reply_schema":m.schema()})));
             entries.push(json!({"kind": "answer", "schema": schemars::schema_for!(command_surface::Answer<Value>).to_value()}));
             entries.extend(polylogue_model::read::View::NAMES.iter().map(|name| json!({"kind": "read_view", "name": name})));
             entries.extend(polylogue_render::Format::NAMES.iter().map(|name| json!({"kind": "format", "name": name})));

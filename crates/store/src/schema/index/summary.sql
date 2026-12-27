@@ -205,3 +205,25 @@ CREATE TABLE session_place (
   PRIMARY KEY (session_pk, directory)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX session_place_directory ON session_place(directory, session_pk);
+
+-- A call and a gap may overlap. The message and block position identify
+-- the source, independently of rowids assigned on rebuild.
+CREATE TABLE session_interval (
+  session_pk INTEGER NOT NULL REFERENCES session(pk) ON DELETE CASCADE,
+  ordinal INTEGER NOT NULL,
+  message TEXT NOT NULL,
+  position INTEGER,
+  call TEXT,
+  party TEXT NOT NULL,
+  activity TEXT NOT NULL,
+  mode TEXT,
+  started_at INTEGER,
+  ended_at INTEGER,
+  evidence TEXT NOT NULL,
+  cause TEXT,
+  tokens INTEGER,
+  coverage TEXT NOT NULL,
+  next_check TEXT,
+  UNIQUE(session_pk,ordinal)
+) STRICT;
+CREATE INDEX interval_start ON session_interval(started_at,session_pk);

@@ -102,7 +102,6 @@ fn a_turn_with_a_tool_call_and_its_result() {
             ("gemini.toolCalls[].description".into(), 1),
             ("gemini.toolCalls[].displayName".into(), 1),
             ("gemini.toolCalls[].renderOutputAsMarkdown".into(), 1),
-            ("gemini.toolCalls[].timestamp".into(), 1),
         ])
     );
     assert_eq!(step.counts.records, 5);
@@ -384,4 +383,28 @@ fn a_checkpoint_can_hold_the_only_copy_of_the_typed_prompt() {
     let raw: Json =
         serde_json::from_slice(&bytes[rows[0].offset as usize..rows[0].end as usize]).unwrap();
     assert_eq!(raw["displayContent"], "Read @draft");
+}
+
+#[test]
+fn tool_call_keeps_its_own_clock_endpoints() {
+    let bytes = session(vec![
+        json!({"id":"g1","timestamp":"2026-03-14T18:01:50Z","type":"gemini",
+ "toolCalls":[{"id":"c1","name":"run_shell_command","timestamp":"2026-03-14T18:01:51.100Z","endTimestamp":"2026-03-14T18:01:53.625Z","status":"success","args":{"command":"ls"}}]}),
+    ]);
+    let step =
+        crate::export::fixture::parse(&mut Parse::Export(Box::new(GeminiCli::default())), &bytes)
+            .unwrap();
+    let event = &step
+        .output
+        .events
+        .iter()
+        .find(|row| row.event.kind == "item_time")
+        .unwrap()
+        .event;
+    assert_eq!(event.data["item_id"], "c1");
+    assert_eq!(
+        event.data["completed_at_ms"].as_i64().unwrap()
+            - event.data["started_at_ms"].as_i64().unwrap(),
+        2525
+    );
 }

@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ops::ControlFlow;
 
 /// Tool outcomes kept apart: they never collapse into one success figure.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Outcomes {
     pub ok: u64,
     pub error: u64,
@@ -53,14 +53,14 @@ pub fn outcomes(reader: &Reader<'_>, selection: &Selection) -> Result<Outcomes> 
 }
 
 /// Normalized stages extracted from the submitted text of recorded shell calls.
-#[derive(Debug, Default, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Default, Serialize)]
 pub struct PipelineCommands {
     pub shell_calls: u64,
     pub calls_without_recognized_stages: u64,
     pub stages: BTreeMap<String, PipelineCommandCount>,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Default, Serialize)]
 pub struct PipelineCommandCount {
     pub occurrences: u64,
     pub calls: u64,
@@ -114,7 +114,7 @@ pub fn pipeline_commands(reader: &Reader<'_>, selection: &Selection) -> Result<P
     Ok(report)
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize)]
 pub struct Transition {
     pub from: String,
     pub to: String,
@@ -125,15 +125,15 @@ pub struct Transition {
 
 /// A failed call and the call that came next in the same session, as both
 /// tools recorded them.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize)]
 pub struct FailureExample {
     pub session: String,
     pub failed: String,
     pub next: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct Process {
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize)]
+pub struct Transitions {
     pub sessions: u64,
     pub calls: u64,
     /// Calls with no time; order still comes from their place in the
@@ -150,7 +150,7 @@ pub struct Process {
 /// transcript order (message order key, then block position): two calls
 /// with the same time keep their transcript order and nothing is inferred
 /// from timestamps. Calls are named by action and command or tool.
-pub fn process(reader: &Reader<'_>, selection: &Selection, top: usize) -> Result<Process> {
+pub fn transitions(reader: &Reader<'_>, selection: &Selection, top: usize) -> Result<Transitions> {
     let (cond, params) = selection.condition();
     let mut stmt = reader.conn()?.prepare(&format!(
         "SELECT s.id, t.action, coalesce(t.command_norm, t.tool), t.outcome, t.at
@@ -218,7 +218,7 @@ pub fn process(reader: &Reader<'_>, selection: &Selection, top: usize) -> Result
     let mut common_sequences: Vec<(String, u64)> = triples.into_iter().collect();
     common_sequences.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     common_sequences.truncate(top);
-    Ok(Process {
+    Ok(Transitions {
         sessions,
         calls,
         calls_without_time: untimed,
@@ -233,7 +233,7 @@ pub fn process(reader: &Reader<'_>, selection: &Selection, top: usize) -> Result
 /// fix there. A run counts by its
 /// decided outcome (ok or error); a run with an unknown outcome decides
 /// nothing.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize)]
 pub struct FailingCommand {
     /// The repository's key (its normalised remote, else `root:` and its
     /// root commit), or `cwd:<dir>` for sessions in no known repository.
@@ -317,7 +317,7 @@ row! {
 }
 
 row! {
-    #[derive(Serialize)]
+    #[derive(schemars::JsonSchema, Serialize)]
     pub struct Edit {
         pub message: String,
         pub position: i64,
@@ -340,7 +340,7 @@ row! {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Serialize)]
 pub struct RunRef {
     pub message: String,
     pub position: i64,
@@ -348,7 +348,7 @@ pub struct RunRef {
     pub at: Option<i64>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Serialize)]
 pub struct Rerun {
     pub session: String,
     pub cwd: Option<String>,

@@ -311,6 +311,8 @@ pub(in crate::writer) fn write_messages(
             int(pairing.exit),
             int(pairing.result_at),
             int(pairing.duration),
+            Value::Integer(i64::from(pairing.background)),
+            Value::Integer(i64::from(facts.poll)),
         ]);
     };
     for (session_pk, block_pk, facts, at) in unnamed_calls {
@@ -368,8 +370,8 @@ pub(in crate::writer) fn write_messages(
         tx,
         "INSERT INTO tool_call(session_pk, call_block_pk, call_id, at, tool, action,
              directory, command, path, outcome, outcome_reason, run_by_script, command_norm,
-             result_message_id, result_position, exit_code, result_at, reported_duration_ms)",
-        18,
+             result_message_id, result_position, exit_code, result_at, reported_duration_ms,background,poll)",
+        20,
         &call_rows,
     )?;
     if alone {

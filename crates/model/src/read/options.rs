@@ -62,6 +62,7 @@ stored_names! {
         Tree => "tree",
         Changes => "changes",
         Live => "live",
+        Time => "time",
         Raw => "raw",
         Trace => "trace",
         Compare => "compare",
@@ -85,6 +86,7 @@ impl View {
             Self::Changes => &[ToolCall, ToolResult],
             Self::Overview
             | Self::Tree
+            | Self::Time
             | Self::Live
             | Self::Trace
             | Self::Compare
@@ -100,6 +102,7 @@ impl View {
             Self::Transcript | Self::Context | Self::Changes | Self::Raw => true,
             Self::Overview
             | Self::Tree
+            | Self::Time
             | Self::Live
             | Self::Trace
             | Self::Compare

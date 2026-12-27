@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 /// One kind of token: the sum over the messages that reported it, and how
 /// many model messages did not.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct TokenCount {
     pub tokens: u64,
     pub unknown_messages: u64,
@@ -21,7 +21,7 @@ pub struct TokenCount {
 }
 
 /// The four tokens plus cache writes, which some tools bill apart.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct TokensByKind {
     /// Input not served from a cache.
     pub input: TokenCount,
@@ -34,7 +34,7 @@ pub struct TokensByKind {
 
 /// Money: the known part, and how many messages it could not price.
 /// A total with unpriced messages is partial and never ranked as complete.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Money {
     /// `None` when nothing in selection is priced.
     pub known: Option<Amount>,
@@ -49,7 +49,7 @@ impl Money {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Default, PartialEq, Serialize)]
 pub struct ModelUsage {
     /// `None` for messages that name no model.
     pub model: Option<String>,
@@ -60,7 +60,7 @@ pub struct ModelUsage {
 
 /// Visible text only. No hidden instructions, repeated context or tool
 /// overhead are inferred from an exported conversation.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize)]
 pub struct EstimatedUsage {
     pub validity: &'static str,
     pub method: &'static str,
@@ -74,7 +74,7 @@ pub struct EstimatedUsage {
     pub cost_complete: bool,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Default, PartialEq, Serialize)]
 pub struct UsageMeasure {
     /// Recorded usage records, with known response rows and independent observations apart.
     pub grain: &'static str,
@@ -502,14 +502,14 @@ pub fn unpriced_models_since(reader: &Reader<'_>, since: i64) -> Result<Vec<Unpr
 /// counts what the session shows, the responses it inherited through fork
 /// and resume included, so a resumed session's figures with parents repeat its
 /// parent's.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Default, PartialEq, Serialize)]
 pub struct SessionUsage {
     pub session: String,
     pub own: Totals,
     pub with_parents: Totals,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Totals {
     /// Response total, unknown when source items lack response boundaries.
     pub messages: Option<u64>,
@@ -590,7 +590,7 @@ fn totals(reader: &Reader<'_>, cond: &str, value: rusqlite::types::Value) -> Res
 
 /// Independent parses have their own denominator. Known sums cover only
 /// validated fresh measured reports; unconfirmed parses remain in Events.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Default, PartialEq, Serialize)]
 pub struct RecordedUsage {
     pub observations: u64,
     pub measured_completion_observations: u64,

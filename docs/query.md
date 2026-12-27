@@ -281,3 +281,12 @@ The JSON row reader rejects non-finite real numbers and text that is
 not UTF-8. To inspect arbitrary bytes, select their hexadecimal encoding.
 
 `polylogue dev sql STATEMENT` runs one read-only statement against the index with the archive files attached (`inputs`, `authored`, `queries`), through versioned views (`v1_sessions`, `v1_messages`, `v1_tool_calls`, `v1_links` and `v1_annotations`, whose `about` is a JSON array of the references in order): `polylogue dev sql 'select count(*) from v1_sessions'`. It is an escape hatch outside the language: a need met repeatedly only through `dev sql` is a gap in the language. Over MCP it is the `dev sql` operation of every tool ([agents.md](agents.md#mcp-server)).
+
+`intervals where party:tool` selects individual calls. Use `session`,
+`start` and `end` to narrow the results, and `coverage` to distinguish
+completed intervals from missing or reversed clocks. An edit's `next_check`
+names the next check starting after it finishes, as message ID and position.
+Turns expose recorded `thinking_ms` and text length in Unicode characters
+as `chars`. Unrecorded thinking time stays unknown.
+
+On `turns`, request `source_errors` for the recorded error payloads. An explicit provider turn ID takes precedence over transcript position. Without it, the event follows its recorded message. The `errors` count covers failed tool calls only.

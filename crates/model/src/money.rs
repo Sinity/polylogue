@@ -56,6 +56,15 @@ fn round_to_unit(magnitude: u64, unit: u64) -> u64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Amount(pub i64);
 
+impl schemars::JsonSchema for Amount {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Amount".into()
+    }
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({"type":"object","required":["nusd","usd"],"properties":{"nusd":{"type":"integer"},"usd":{"type":"number"}}})
+    }
+}
+
 impl Amount {
     pub fn nusd(self) -> i64 {
         self.0

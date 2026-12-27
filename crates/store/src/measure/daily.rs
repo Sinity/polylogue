@@ -8,7 +8,7 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 
 /// A change in the level of a daily series.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize)]
 pub struct Change {
     /// The first day of the new level.
     pub day: String,
@@ -16,7 +16,7 @@ pub struct Change {
     pub mean_after: f64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize)]
 pub struct Series {
     pub metric: String,
     /// `recorded`, or `recorded_known_values` when rows without a value
@@ -323,7 +323,7 @@ pub fn daily(
 }
 
 /// Human prompts by logical weekday (Monday first) and civil clock hour.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize)]
 pub struct Rhythm {
     pub zone: String,
     pub prompts: u64,

@@ -46,7 +46,8 @@ impl StoredNode {
     /// The query in its present form. Its recorded source columns are needed
     /// once more, to read its tree.
     fn object(self, id: identity::QueryId) -> std::result::Result<QueryObject, Unreadable> {
-        let recorded = identity::query_id_from_normal_form(&self.normal_form, &self.parameters);
+        let normal_form = depth::NormalForm(self.normal_form);
+        let recorded = identity::query_id_from_normal_form(&normal_form, &self.parameters);
         if recorded.ok() != Some(id) {
             return Err(Unreadable::Damaged);
         }
@@ -65,7 +66,7 @@ impl StoredNode {
         let Ok(now) = identity::normal_form(&self.query, &catalog) else {
             return Err(Unreadable::NoText);
         };
-        if now != self.normal_form {
+        if depth::NormalForm(now) != normal_form {
             return Err(Unreadable::OtherMeaning);
         }
         let Ok(edges) = plan::edges(&self.query, &catalog, &asked) else {
@@ -74,7 +75,7 @@ impl StoredNode {
         Ok(QueryObject {
             id,
             text,
-            normal_form: self.normal_form,
+            normal_form,
             parameters: self.parameters,
             edges,
         })
@@ -176,7 +177,10 @@ fn convert_query(
     let Ok(id) = plan::query_id_from_reference(&format!("query:{hash}")) else {
         return Ok(Err(Unreadable::Damaged));
     };
-    let Ok(StoredQuery { root, definitions }) = crate::encoding::unpack_json(definition) else {
+    let Some(StoredQuery { root, definitions }) = crate::encoding::unpack_bytes(definition)
+        .ok()
+        .and_then(|bytes| depth::decode(&bytes).ok())
+    else {
         return Ok(Err(Unreadable::Damaged));
     };
     let mut named = plan::referenced_query_ids(&root.query);

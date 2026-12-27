@@ -14,7 +14,7 @@ pub struct QueryObject {
     /// The canonical text, which names saved queries by their identity. It is
     /// the only stored form of the query: running it again reads this text.
     pub text: String,
-    pub normal_form: serde_json::Value,
+    pub normal_form: query_language::depth::NormalForm,
     pub parameters: BTreeMap<String, String>,
     pub edges: Vec<QueryEdge>,
 }

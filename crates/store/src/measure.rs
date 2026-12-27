@@ -18,6 +18,7 @@ pub enum Paging {
 pub mod comparison;
 pub mod daily;
 pub mod facets;
+pub mod hooks;
 pub mod judging;
 pub mod outlook;
 pub mod quota;

@@ -1,0 +1,315 @@
+//! One row per call or adjacent message gap, before wall-time allocation.
+use super::*;
+use crate::content::ContentRange;
+use serde_json::Value;
+
+use crate::summary::ordered::CallRow;
+#[derive(Default)]
+pub(crate) struct Events {
+    items: BTreeMap<(Option<String>, String), Vec<Value>>,
+    pub(crate) completed: BTreeMap<String, i64>,
+}
+impl Events {
+    pub(crate) fn read(conn: &Connection, pk: i64) -> Result<Self> {
+        let mut events = Self::default();
+        let mut content = crate::content::Reader::with_group_cache();
+        let mut statement=conn.prepare_cached("SELECT e.kind,e.after_message_id,e.at,p.content_group,p.content_start+p.content_length,p.data_length,json_extract(m.attrs_json,'$.attrs.turn_id')
+            FROM event e JOIN event_parse p ON p.pk=e.statement_pk LEFT JOIN message m ON m.id=e.after_message_id AND m.session_pk=e.session_pk WHERE e.session_pk=?1 AND e.kind IN ('item_time','task_complete') ORDER BY e.session_order,e.id")?;
+        let mut rows = statement.query([pk])?;
+        while let Some(row) = rows.next()? {
+            let data: Value = content.json(
+                conn,
+                ContentRange {
+                    group: row.get(3)?,
+                    start: row.get(4)?,
+                    length: row.get(5)?,
+                },
+            )?;
+            if row.get::<_, String>(0)? == "task_complete" {
+                if let (Some(stated), Some(after)) =
+                    (data["turn_id"].as_str(), row.get::<_, Option<String>>(6)?)
+                    && stated != after
+                {
+                    continue;
+                }
+                let completed = match data.get("completed_at") {
+                    Some(raw) if !raw.is_null() => query_language::time::epoch_seconds(raw)
+                        .map(|time| time.at.as_millisecond()),
+                    _ => row.get(2)?,
+                };
+                if let (Some(message), Some(at)) = (row.get(1)?, completed) {
+                    events.completed.insert(message, at);
+                }
+                continue;
+            }
+            if let Some(id) = data["item_id"].as_str() {
+                let turn = data["turn_id"].as_str().map(str::to_owned);
+                events
+                    .items
+                    .entry((turn, id.into()))
+                    .or_default()
+                    .push(data);
+            }
+        }
+        Ok(events)
+    }
+
+    pub(crate) fn item(
+        &self,
+        turn: Option<String>,
+        call: &CallRow,
+        message: &str,
+    ) -> Option<&Value> {
+        let items = self.items.get(&(turn, call.call_id.clone()?))?;
+        let mut matching = items
+            .iter()
+            .filter(|v| v["message_id"].as_str().is_none_or(|id| id == message));
+        let item = matching.next()?;
+        matching.all(|v| v == item).then_some(item)
+    }
+}
+
+pub(crate) struct Rows {
+    pub(crate) messages: Vec<Message>,
+    pub(crate) tools: Vec<Tool>,
+    pub(crate) facts: Vec<Interval>,
+    pub(crate) completed: bool,
+}
+
+pub(crate) fn check(command: &str) -> bool {
+    polylogue_model::command::effective_commands(command)
+        .iter()
+        .any(|stage| match stage.program.as_str() {
+            "cargo" | "go" | "npm" | "pnpm" | "yarn" | "nix" => matches!(
+                stage.subcommand(),
+                Some("test" | "check" | "clippy" | "nextest" | "lint")
+            ),
+            "pytest" | "ruff" | "mypy" | "shellcheck" => true,
+            _ => false,
+        })
+}
+
+pub(crate) fn gap(
+    previous: &Message,
+    next: &Message,
+    tokens: Option<i64>,
+    completed: Option<i64>,
+) -> Interval {
+    let explicit = completed.filter(|at| {
+        next.human_prompt()
+            && previous.at.is_some_and(|start| start <= *at)
+            && next.at.is_some_and(|end| *at <= end)
+    });
+    let party = if explicit.is_some() {
+        Party::Human
+    } else {
+        previous.waiting_party()
+    };
+    Interval {
+        message: previous.id.clone(),
+        mode: None,
+        position: None,
+        call: None,
+        party,
+        activity: match party {
+            Party::Human => "awaiting_input",
+            Party::Model => "awaiting_model",
+            _ => "unobserved",
+        }
+        .into(),
+        start: explicit.or(previous.at),
+        end: next.at,
+        evidence: if explicit.is_some() {
+            "task_complete"
+        } else {
+            "message_gap"
+        }
+        .into(),
+        cause: Some(next.id.clone()),
+        tokens: if party == Party::Model { tokens } else { None },
+        censored: false,
+        next_check: None,
+    }
+}
+
+pub(crate) fn call_fact(
+    message: &Message,
+    tool: &mut Tool,
+    call: &CallRow,
+    item: Option<&Value>,
+) -> Interval {
+    let evidence = if call.background {
+        if let Some(start) = item.and_then(|v| v["started_at_ms"].as_i64()) {
+            tool.start = Some(start);
+        }
+        "background_outcome"
+    } else if let Some(item) = item {
+        tool.start = item["started_at_ms"].as_i64();
+        tool.end = item["completed_at_ms"].as_i64();
+        tool.paired |= tool.end.is_some();
+        "item_time"
+    } else if call.result_at.is_some() && tool.end.is_some() {
+        "result_at"
+    } else {
+        "message_pair"
+    };
+    Interval {
+        message: message.id.clone(),
+        position: Some(call.position),
+        call: call.call_id.clone(),
+        party: Party::Tool,
+        activity: tool.key.clone(),
+        mode: Some(
+            if call.background {
+                "background"
+            } else if call.poll {
+                "poll"
+            } else {
+                "foreground"
+            }
+            .into(),
+        ),
+        start: tool.start,
+        end: tool.end,
+        evidence: evidence.into(),
+        cause: call.result.as_ref().map(|r| r.id.clone()),
+        tokens: None,
+        censored: !tool.paired,
+        next_check: None,
+    }
+}
+impl Rows {
+    pub(super) fn timeline(&self) -> Timeline {
+        let mut timeline = Timeline {
+            tools: vec![],
+            waiting: vec![],
+            stop_reported: self.completed
+                || self
+                    .messages
+                    .iter()
+                    .any(|m| m.author == "model" && m.stop.is_some()),
+        };
+        for fact in &self.facts {
+            if let (Some(a), Some(b)) = (fact.start, fact.end)
+                && fact.duration_ms().is_some()
+            {
+                if fact.party == Party::Tool {
+                    timeline.tools.push((a, b, fact.activity.clone()));
+                } else {
+                    timeline.waiting.push((a, b, fact.party));
+                }
+            }
+        }
+        timeline
+    }
+}
+
+pub(crate) type Derived = ((Span, Vec<PartyTime>), Vec<Interval>);
+pub(crate) fn derive(conn: &Connection, pk: i64, gap_ms: i64) -> Result<Derived> {
+    let rows = read_rows(conn, pk)?;
+    let (span, parties) = if rows.messages.is_empty() {
+        from_events(conn, pk)?.finish()
+    } else {
+        calculate_with(&rows.messages, &rows.tools, gap_ms, Some(&rows.facts))
+    };
+    Ok(((span, parties), rows.facts))
+}
+
+pub(crate) fn write_intervals(
+    conn: &Connection,
+    pk: i64,
+    first: usize,
+    facts: &[Interval],
+    links: &[(usize, Option<String>)],
+) -> Result<()> {
+    conn.prepare_cached("DELETE FROM session_interval WHERE session_pk=?1 AND ordinal>=?2")?
+        .execute(params![pk, first + facts.len()])?;
+    let mut statement=conn.prepare_cached("INSERT INTO session_interval(session_pk,ordinal,message,position,call,party,activity,started_at,ended_at,evidence,cause,tokens,coverage,next_check,mode)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(session_pk,ordinal) DO UPDATE SET
+        (message,position,call,party,activity,started_at,ended_at,evidence,cause,tokens,coverage,next_check,mode)=
+        (excluded.message,excluded.position,excluded.call,excluded.party,excluded.activity,excluded.started_at,excluded.ended_at,excluded.evidence,excluded.cause,excluded.tokens,excluded.coverage,excluded.next_check,excluded.mode)
+        WHERE (message,position,call,party,activity,started_at,ended_at,evidence,cause,tokens,coverage,next_check,mode) IS NOT
+        (excluded.message,excluded.position,excluded.call,excluded.party,excluded.activity,excluded.started_at,excluded.ended_at,excluded.evidence,excluded.cause,excluded.tokens,excluded.coverage,excluded.next_check,excluded.mode)")?;
+    for (i, v) in facts.iter().enumerate() {
+        statement.execute(params![
+            pk,
+            first + i,
+            v.message,
+            v.position,
+            v.call,
+            v.party.as_str(),
+            v.activity,
+            v.start,
+            v.end,
+            v.evidence,
+            v.cause,
+            v.tokens,
+            v.coverage(),
+            v.next_check,
+            v.mode
+        ])?;
+    }
+    let mut link=conn.prepare_cached("UPDATE session_interval SET next_check=?3 WHERE session_pk=?1 AND ordinal=?2 AND next_check IS NOT ?3")?;
+    for (ordinal, target) in links {
+        link.execute(params![pk, ordinal, target])?;
+    }
+    Ok(())
+}
+
+pub fn session_intervals(reader: &Reader<'_>, session: &str) -> Result<Vec<Interval>> {
+    load(reader, session, None)
+}
+pub(super) fn load(
+    reader: &Reader<'_>,
+    session: &str,
+    latest: Option<usize>,
+) -> Result<Vec<Interval>> {
+    let conn = reader.conn()?;
+    let Some(pk) = conn
+        .prepare_cached("SELECT pk FROM session WHERE id=?")?
+        .query_row([session], |r| r.get::<_, i64>(0))
+        .optional()?
+    else {
+        return Ok(vec![]);
+    };
+    if !crate::summary::is_current(conn, "session_span", pk)? {
+        let facts = read_rows(conn, pk)?.facts;
+        return Ok(match latest {
+            None => facts,
+            Some(n) => facts
+                .into_iter()
+                .rev()
+                .filter(|v| v.party == Party::Tool)
+                .take(n)
+                .collect(),
+        });
+    }
+    let order = if latest.is_some() {
+        "AND party='tool' ORDER BY ordinal DESC"
+    } else {
+        "ORDER BY ordinal"
+    };
+    let mut query=conn.prepare_cached(&format!("SELECT message,position,call,party,activity,started_at,ended_at,evidence,cause,tokens,coverage='censored',next_check,mode FROM session_interval WHERE session_pk=? {order} LIMIT ?"))?;
+    Ok(query
+        .query_map(
+            [pk, latest.and_then(|n| i64::try_from(n).ok()).unwrap_or(-1)],
+            |r| {
+                Ok(Interval {
+                    message: r.get(0)?,
+                    position: r.get(1)?,
+                    call: r.get(2)?,
+                    party: r.name(3)?,
+                    activity: r.get(4)?,
+                    start: r.get(5)?,
+                    end: r.get(6)?,
+                    evidence: r.get(7)?,
+                    cause: r.get(8)?,
+                    tokens: r.get(9)?,
+                    censored: r.get(10)?,
+                    next_check: r.get(11)?,
+                    mode: r.get(12)?,
+                })
+            },
+        )?
+        .collect::<rusqlite::Result<_>>()?)
+}

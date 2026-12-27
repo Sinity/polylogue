@@ -757,3 +757,28 @@ fn question_saved_before_first_run_is_pre_registered() {
             .pre_registered()
     );
 }
+
+#[test]
+fn deep_normal_form_on_small_stack() {
+    let archive = WriterArchive::new();
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute(
+        "ATTACH ? AS queries",
+        [archive.archive.paths().queries_db().to_str().unwrap()],
+    )
+    .unwrap();
+    std::thread::Builder::new()
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            let text = format!("sessions where {}origin:codex", "NOT ".repeat(1000));
+            let object = sample_object(&text);
+            apply_object(&conn, &object, 1).unwrap();
+            let reread = query_object_on(&conn, &object.id.to_string())
+                .unwrap()
+                .unwrap();
+            assert_eq!(reread, object);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

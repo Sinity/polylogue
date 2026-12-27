@@ -49,6 +49,14 @@ pub const CATALOG: &[Declaration] = &[
         operator_only: Some(ACTS_IN_WEB_CHATS),
     },
     Declaration {
+        key: "command.classes",
+        kind: Kind::Text,
+        default: Some("{}"),
+        scope: Scope::Archive,
+        standalone_only: false,
+        operator_only: Some("it assigns activity labels to recorded commands"),
+    },
+    Declaration {
         key: "drive.client_id",
         kind: Kind::Text,
         default: None,
@@ -443,6 +451,20 @@ pub fn parse(key: &str, text: &str, mode: SettingMode) -> Result<Value, Error> {
         Kind::EmbeddingProvider => Value::EmbeddingProvider(
             EmbeddingProvider::from_name(text).ok_or_else(|| invalid("off, local or voyage"))?,
         ),
+        Kind::Text if key == "command.classes" => {
+            let Ok(rules) =
+                serde_json::from_str::<std::collections::BTreeMap<String, String>>(text)
+            else {
+                return Err(invalid("a JSON object of command keys and class names"));
+            };
+            if rules
+                .iter()
+                .any(|(key, value)| key.trim().is_empty() || value.trim().is_empty())
+            {
+                return Err(invalid("nonempty command keys and class names"));
+            }
+            Value::Text(text.to_string())
+        }
         Kind::Text => Value::Text(text.to_string()),
         Kind::Endpoint => {
             if !(text.starts_with("http://") || text.starts_with("https://"))

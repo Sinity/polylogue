@@ -6,7 +6,7 @@ use crate::{Block, bundle::Record, is_harness_message};
 pub fn document_view(view: View, reference: &str) -> Result<(), ReadError> {
     if matches!(
         view,
-        View::Dialogue | View::Overview | View::Tree | View::Changes | View::Live
+        View::Dialogue | View::Overview | View::Tree | View::Changes | View::Time | View::Live
     ) {
         return Err(ReadError::UnsupportedTarget {
             view,
@@ -83,7 +83,7 @@ pub fn project_record(
         Record::Event(_) => {
             if matches!(
                 options.view,
-                View::Dialogue | View::Overview | View::Tree | View::Live
+                View::Dialogue | View::Overview | View::Tree | View::Time | View::Live
             ) {
                 return Ok(None);
             }

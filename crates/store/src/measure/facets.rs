@@ -108,7 +108,7 @@ pub(crate) fn query(options: &str) -> Result<String> {
         GROUP BY f.family,f.value",parts.join(" UNION ALL ")))
 }
 
-#[derive(Debug, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Serialize)]
 pub struct Summary {
     pub outcome: &'static str,
     pub selected_sessions: u64,
