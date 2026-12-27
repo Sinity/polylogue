@@ -924,11 +924,21 @@ impl<'c> CompositionWork<'_, 'c> {
         })?)
     }
 
-    fn update_message(&self, sql: &str, pk: i64, row: &[Value]) -> Result<()> {
+    /// Writes the `changed` columns of `row`. SQLite writes the entry of
+    /// every index on a column that is set, though its value stays.
+    fn update_message(&self, pk: i64, row: &[Value], changed: &[usize]) -> Result<()> {
+        let assignments: Vec<String> = changed
+            .iter()
+            .map(|&n| format!("{}=?", MESSAGE_COLUMNS[n]))
+            .collect();
+        let sql = format!("UPDATE message SET {} WHERE pk=?", assignments.join(","));
         self.tx()
-            .prepare_cached(sql)?
+            .prepare_cached(&sql)?
             .execute(rusqlite::params_from_iter(
-                row.iter().chain(std::iter::once(&Value::Integer(pk))),
+                changed
+                    .iter()
+                    .map(|&n| &row[n])
+                    .chain(std::iter::once(&Value::Integer(pk))),
             ))?;
         Ok(())
     }
@@ -1481,17 +1491,21 @@ static MESSAGE_COLUMNS: std::sync::LazyLock<Vec<&'static str>> = std::sync::Lazy
     columns.extend(["session_order", "in_progress", "statement_pk"]);
     columns
 });
-// Changes to display fields can also affect the block and call rows.
-const CONTENT_COLUMNS: usize = 2 + VALUE_COLUMNS.len();
-
-static UPDATE_MESSAGE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-    let assignments = MESSAGE_COLUMNS
-        .iter()
-        .map(|name| format!("{name}=?"))
-        .collect::<Vec<_>>()
-        .join(",");
-    format!("UPDATE message SET {assignments} WHERE pk=?")
-});
+/// The message columns its block, call and marker rows are written from,
+/// beside the blocks themselves. A message that changes in others keeps
+/// those rows. The pairing of its calls reads the message's attributes, and
+/// is always composed again.
+const HELD_BY_BLOCKS: &[&str] = &[
+    "session_pk",
+    "original_blocks",
+    "role",
+    "written_by",
+    "prompt_kind",
+    "at",
+    "at_until",
+    "at_precision",
+    "at_time",
+];
 
 /// The columns of a message row its value decides ([`VALUE_COLUMNS`]).
 /// `time` is its time with its accuracy and `words` the words of its text
