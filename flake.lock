@@ -4,10 +4,10 @@
       "flake": false,
       "locked": {
         "lastModified": 1798338755,
-        "narHash": "sha256-JBM03hp55UHnH/xC0bXFv2uUicH0N7fR4X6f+y58uo4=",
+        "narHash": "sha256-EWO4Ad2lT6c70B/n5/zwrxWCBW0iSPndSHGHY2EC7OQ=",
         "owner": "Sinity",
         "repo": "polylogue-sinex-common",
-        "rev": "b4c45367bbab7292481817b5650b555ab624db41",
+        "rev": "3e95f4f18b39984f70ae5a71a5f2cd6e286eff28",
         "type": "github"
       },
       "original": {
