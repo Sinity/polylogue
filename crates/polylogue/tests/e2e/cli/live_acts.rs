@@ -546,22 +546,22 @@ done
     // A new process event may unsettle the session between preview and
     // submission. Each known refusal belongs to its own request ID. Keep
     // the busy refusal's ID for the replay across restart below.
-    let mut attempt = 0;
-    wait_for(
-        "the held prompt to refuse immediate delivery as busy",
-        || {
+    let settled_refusal = |request: &str, target: &str, expected: &Value| {
+        let mut attempt = 0;
+        wait_for(&format!("a settled refusal for {target}"), || {
             attempt += 1;
-            let id = format!("busy-immediate-{attempt}");
-            let reason = no_send(hosted(&id, exact, &before, 5));
+            let id = format!("{request}-{attempt}");
+            let reason = no_send(hosted(&id, target, &before, 5));
             assert_eq!(prompt_count(), 1);
             if reason == json!({"kind": "session_unsettled"}) {
                 return false;
             }
-            assert_eq!(reason, busy);
+            assert_eq!(&reason, expected);
             true
-        },
-    );
-    let busy_id = format!("busy-immediate-{attempt}");
+        });
+        format!("{request}-{attempt}")
+    };
+    let busy_id = settled_refusal("busy-immediate", exact, &busy);
     assert_eq!(
         no_send(hosted(
             "expired-immediate",
@@ -571,14 +571,10 @@ done
         ))["message"],
         "hosted send deadline expired"
     );
-    assert_eq!(
-        no_send(hosted(
-            "prefix-immediate",
-            "session:gemini-cli:morr",
-            &before,
-            5
-        ))["kind"],
-        "session_missing"
+    settled_refusal(
+        "prefix-immediate",
+        "session:gemini-cli:morr",
+        &json!({"kind": "session_missing"}),
     );
 
     let queued = sent("queued", 0);

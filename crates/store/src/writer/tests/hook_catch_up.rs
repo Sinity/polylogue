@@ -83,6 +83,12 @@ fn write_summary(
 }
 
 fn summaries(w: &TestArchive, waiting: bool) -> u64 {
+    summary_pass(w, waiting, None)
+}
+
+/// Mark the selected session after the pass fixes its quiet-window cutoff
+/// and before it reads the first page. A future mark means clock rollback.
+fn summary_pass(w: &TestArchive, waiting: bool, mut settling: Option<&str>) -> u64 {
     let read = crate::archive::open_read(&w.archive.index_db()).unwrap();
     let sender = w.writer.sender();
     let done = crate::summary::Pass::for_archive(&w.archive)
@@ -91,7 +97,12 @@ fn summaries(w: &TestArchive, waiting: bool) -> u64 {
             &mut |write| write_summary(&sender, write),
             &|| false,
             waiting,
-            &mut || Ok(()),
+            &mut || {
+                if let Some(session) = settling.take() {
+                    set_waiting_since(w, session, jiff::Timestamp::now().as_millisecond());
+                }
+                Ok(())
+            },
         )
         .unwrap();
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
@@ -170,11 +181,7 @@ fn historical_hook_files_share_a_summary_after_their_last_change() {
             waiting_since(&many).is_some_and(|at| at >= 0),
             "a complete event-only file waits from its latest background write"
         );
-        // The background worker leaves the session pending while that
-        // write is still inside the settling window. A future boundary
-        // makes this independent of how long the test machine takes.
-        set_waiting_since(&many, "claude-code:s", i64::MAX);
-        assert_eq!(summaries(&many, false), 0);
+        assert_eq!(summary_pass(&many, false, Some("claude-code:s")), 0);
     }
     // A caller waiting for the result does not wait for the quiet window.
     assert_eq!(summaries(&many, true), 1);
@@ -240,13 +247,11 @@ fn requested_summaries_and_live_hooks_do_not_wait_for_background_hooks() {
 
     let old = [background(&w, hooks("old-hook", [0]))];
     assert!(waiting_since(&w).is_some());
-    set_waiting_since(&w, "claude-code:s", i64::MAX);
-    assert_eq!(summaries(&w, false), 0);
+    assert_eq!(summary_pass(&w, false, Some("claude-code:s")), 0);
 
     let mut unrelated = hooks("unrelated-hook", [3]);
     unrelated.parse[0].output.events[0].event.session = Some(sid("blocker"));
     let unrelated = [background(&w, unrelated)];
-    set_waiting_since(&w, "claude-code:blocker", i64::MAX);
 
     let reads = ReadPool::open(&w.archive).unwrap();
     let read = reads.reader().unwrap();
@@ -291,7 +296,6 @@ fn requested_summaries_and_live_hooks_do_not_wait_for_background_hooks() {
 
     background(&w, hooks("another-old-hook", [1]));
     assert!(waiting_since(&w).is_some());
-    set_waiting_since(&w, "claude-code:s", i64::MAX);
     let mut live = hooks("live-hook", [2]);
     live.input.route = Route::Recorded;
     w.store_reading(live, Some(&SOURCE_RECORD)).unwrap();
@@ -300,7 +304,7 @@ fn requested_summaries_and_live_hooks_do_not_wait_for_background_hooks() {
         None,
         "a live completion makes the whole session eligible immediately"
     );
-    assert_eq!(summaries(&w, false), 1);
+    assert_eq!(summary_pass(&w, false, Some("claude-code:blocker")), 1);
     assert_counts(&w, 4, 3);
     assert_eq!(
         entries(&w)
@@ -548,8 +552,7 @@ fn a_finished_foreground_summary_releases_its_priority_for_background_hooks() {
         waiting_since(&w).is_some_and(|at| at >= 0),
         "a successful final summary releases foreground priority for the next pending cycle"
     );
-    set_waiting_since(&w, "claude-code:s", i64::MAX);
-    assert_eq!(summaries(&w, false), 0);
+    assert_eq!(summary_pass(&w, false, Some("claude-code:s")), 0);
     assert_eq!(summaries(&w, true), 1);
     assert_counts(&w, 4, 3);
     pause.release();
