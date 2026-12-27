@@ -539,6 +539,15 @@ impl crate::read::Reader<'_> {
         links_where(conn, End::Parent, &id.to_string())
     }
 
+    /// Whether pricing this session's subagents would visit a spawn tree.
+    pub fn has_spawns(&self, id: &SessionId) -> Result<bool> {
+        use crate::ConnExt as _;
+        self.conn()?.exists(
+            "SELECT EXISTS(SELECT 1 FROM spawn_card WHERE parent_id=?1)",
+            [id.to_string()],
+        )
+    }
+
     /// Include missing-call issues and every spawn inside the window,
     /// even if its call is hidden by the view.
     pub fn reading_links(
