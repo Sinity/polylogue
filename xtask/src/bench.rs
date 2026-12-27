@@ -283,8 +283,7 @@ pub enum BenchCommand {
         /// then the build compared.
         #[arg(long = "side", value_parser = readers::side)]
         sides: Vec<readers::Side>,
-        /// Where the archive copies, daemon logs and the report go; on the
-        /// archives' filesystem, so the copies share their blocks.
+        /// Where the reports go. Use TMPDIR on the archives' filesystem.
         #[arg(long)]
         out: PathBuf,
         /// Keep each private index copy on this filesystem when it differs

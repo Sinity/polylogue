@@ -77,7 +77,7 @@ pub struct ColdArgs {
     /// The `polylogue` executable to measure.
     #[arg(long)]
     pub binary: Option<PathBuf>,
-    /// Where run directories and results files go (default: SAMPLE/runs).
+    /// Where results and explicitly retained files go (default: SAMPLE/runs).
     #[arg(long)]
     pub out: Option<PathBuf>,
     /// Place each run's private derived index below this existing directory.
@@ -99,8 +99,7 @@ pub struct ColdArgs {
     pub reads_per_minute: u32,
     #[arg(long, default_value_t = 86_400)]
     pub timeout_seconds: u64,
-    /// Keep the run's archive and home copy (by default only the logs,
-    /// progress record and results stay).
+    /// Keep the finished archive and home beside the results.
     #[arg(long)]
     pub keep_archive: bool,
 }
@@ -617,29 +616,26 @@ pub struct Run {
     pub limits: Limits,
     pub wrapper: Wrapper,
     pub segments: usize,
-    copies: RunCopies,
+    _scratch: tempfile::TempDir,
+    retained: Option<tempfile::TempDir>,
 }
 
-/// The disposable part of a run, apart from its report and logs.
-struct RunCopies {
-    dir: PathBuf,
-    retained: bool,
+/// A job owns TMPDIR. Never fall back to writing live databases beside reports.
+pub(super) fn scratch(id: &str) -> Result<tempfile::TempDir, String> {
+    tempfile::Builder::new()
+        .prefix(&format!("polylogue-{id}-"))
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir()
+        .map_err(|e| format!("creating benchmark scratch: {e}"))
 }
 
-impl Drop for RunCopies {
-    fn drop(&mut self) {
-        if self.retained {
-            return;
-        }
-        for name in ["archive", "home", "exports", "imports", "env"] {
-            let path = self.dir.join(name);
-            if let Err(error) = fs::remove_dir_all(&path)
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                eprintln!("removing benchmark copy {}: {error}", path.display());
-            }
-        }
-    }
+fn artifact_directory(out: &Path, id: &str) -> Result<tempfile::TempDir, String> {
+    tempfile::Builder::new()
+        .prefix(id)
+        .rand_bytes(0)
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir_in(out)
+        .map_err(|e| format!("creating {id}: {e}"))
 }
 
 fn reflink(source: &Path, destination: &Path) -> Result<(), String> {
@@ -651,7 +647,7 @@ fn reflink(source: &Path, destination: &Path) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     if !output.status.success() {
         return Err(format!(
-            "reflink copy of {} into {} failed (the run directory must be on the sample's filesystem): {}",
+            "reflink copy of {} into {} failed (choose TMPDIR and retained output on the sample's filesystem): {}",
             source.display(),
             destination.display(),
             String::from_utf8_lossy(&output.stderr).trim()
@@ -773,10 +769,12 @@ pub(super) fn place_index(
 }
 
 impl Run {
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         workload: &str,
         sample: Option<&Sample>,
         in_place: bool,
+        keep: bool,
         out: &Path,
         binary: &Path,
         limits: Limits,
@@ -784,19 +782,15 @@ impl Run {
     ) -> Result<Run, String> {
         let id = super::run_id(workload);
         let out = std::path::absolute(out).map_err(|e| e.to_string())?;
-        let dir = out.join(&id);
-        // Copies of private inputs and their archive: readable by their
-        // owner only.
+        let scratch = scratch(&id)?;
+        let dir = scratch.path().to_owned();
         fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-        fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let copies = RunCopies {
-            dir: dir.clone(),
-            retained: false,
-        };
-        for private in [&out, &dir] {
-            fs::set_permissions(private, std::os::unix::fs::PermissionsExt::from_mode(0o700))
-                .map_err(|e| format!("{}: {e}", private.display()))?;
-        }
+        fs::set_permissions(&out, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .map_err(|e| format!("{}: {e}", out.display()))?;
+        // A kept base records the paths and inodes of its inputs. Give them
+        // their final names from the start, even across Btrfs subvolumes.
+        let retained = keep.then(|| artifact_directory(&out, &id)).transpose()?;
+        let inputs = retained.as_ref().map_or(dir.as_path(), |d| d.path());
         let source_home = sample.map(|sample| sample.dir.join("home"));
         let (home, state) = match (in_place, source_home) {
             (true, Some(source_home)) => {
@@ -832,7 +826,7 @@ impl Run {
                 (home, dir.join("state"))
             }
             (_, source_home) => {
-                let home = dir.join("home");
+                let home = inputs.join("home");
                 if let Some(source_home) = source_home.filter(|path| path.is_dir()) {
                     reflink(&source_home, &home)?;
                 } else {
@@ -844,7 +838,7 @@ impl Run {
         };
         if let Some(sample) = sample.filter(|_| !in_place) {
             for rel in &sample.exports {
-                let destination = dir.join(rel);
+                let destination = inputs.join(rel);
                 fs::create_dir_all(destination.parent().expect("an export has a directory"))
                     .map_err(|e| e.to_string())?;
                 reflink(&sample.dir.join(rel), &destination)?;
@@ -852,7 +846,7 @@ impl Run {
         }
         let exports_root = match sample {
             Some(sample) if in_place => sample.dir.clone(),
-            _ => dir.clone(),
+            _ => inputs.to_owned(),
         };
         let archive = dir.join("archive");
         let mut environment = daemon::environment(&dir, &home, &state)?;
@@ -875,7 +869,8 @@ impl Run {
             limits,
             wrapper,
             segments: 0,
-            copies,
+            _scratch: scratch,
+            retained,
         })
     }
 
@@ -945,8 +940,8 @@ impl Run {
             last = Some(reply);
             if !unit.running() {
                 return Err(format!(
-                    "the daemon exited at startup; see {}",
-                    self.log.display()
+                    "the daemon exited at startup during run {}",
+                    self.id
                 ));
             }
             thread::sleep(Duration::from_millis(100));
@@ -966,12 +961,44 @@ impl Run {
         ))
     }
 
-    /// Keeps the archive for another benchmark after this run reports.
-    pub fn keep_archive(&mut self, external_index: Option<tempfile::TempDir>) {
-        if let Some(index) = external_index {
-            drop(index.keep());
+    pub fn retained_path(&self) -> Option<&Path> {
+        self.retained.as_ref().map(|d| d.path())
+    }
+
+    /// Publish only requested artifacts, after the daemon and profiler stop.
+    pub fn finish(self, external_index: Option<tempfile::TempDir>) -> Result<(), String> {
+        let keep_archive = self.retained.is_some();
+        let mut artifacts = self.retained;
+        for entry in fs::read_dir(&self.dir).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let name = entry.file_name();
+            let text = name.to_string_lossy();
+            if text == "writer.json"
+                || text.starts_with("perf.data-")
+                || text.starts_with("profile.json.gz-")
+            {
+                let target = match artifacts.as_ref() {
+                    Some(dir) => dir,
+                    None => artifacts.insert(artifact_directory(&self.out, &self.id)?),
+                };
+                fs::copy(entry.path(), target.path().join(&name))
+                    .map_err(|e| format!("saving {text}: {e}"))?;
+            }
         }
-        self.copies.retained = true;
+        if let Some(retained) = artifacts {
+            // An in-place archive already belongs to its caller. Copying
+            // archive/. preserves a separate index symlink without following it.
+            if keep_archive && self.archive == self.dir.join("archive") {
+                let destination = retained.path().join("archive");
+                create_archive(&destination)?;
+                reflink(&self.archive.join("."), &destination)?;
+            }
+            if keep_archive && let Some(index) = external_index {
+                drop(index.keep());
+            }
+            drop(retained.keep());
+        }
+        Ok(())
     }
 
     pub fn conditions(&self, extra: Value) -> Value {
@@ -1448,6 +1475,7 @@ pub fn run(
         workload,
         capture_sample,
         args.population,
+        args.keep_archive,
         &out,
         binary,
         limits,
@@ -2006,10 +2034,10 @@ pub fn run(
         quiet,
         figures,
         detail: json!({
-            "run_directory": run.dir,
+            "run_directory": run.retained_path(),
             "effective_cpus": affinity,
             "index_removed": removed_index,
-            "external_index": external_index.as_ref().map(|index| index.path()),
+            "external_index": external_index.as_ref().filter(|_| args.keep_archive).map(|index| index.path()),
             "input_bytes": input_bytes,
             "input_basis": if from_sample { "sample files" } else { "stored originals" },
             "imports": imports,
@@ -2053,9 +2081,6 @@ pub fn run(
             ));
         }
     }
-    if args.keep_archive {
-        run.keep_archive(external_index);
-    }
     if !matches!(outcome, "completed" | "window") || !covered {
         return Err(format!(
             "{workload} {outcome}: {} (report {})",
@@ -2063,5 +2088,6 @@ pub fn run(
             path.display()
         ));
     }
+    run.finish(external_index)?;
     Ok(path)
 }

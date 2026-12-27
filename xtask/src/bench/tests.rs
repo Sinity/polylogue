@@ -2381,3 +2381,78 @@ fn compare_requires_equal_measurement_windows() {
     assert!(compare_pair(before.clone(), after).is_err());
     assert!(compare_pair(before, recorded(2., 15.)).is_err());
 }
+
+fn scratch_run(out: &Path, keep: bool) -> cold::Run {
+    cold::Run::prepare(
+        "cold",
+        None,
+        false,
+        keep,
+        out,
+        Path::new("polylogue"),
+        unit::Limits::default(),
+        unit::Wrapper::Plain,
+    )
+    .unwrap()
+}
+
+#[test]
+fn benchmark_scratch_is_private_and_released_on_success_and_failure() {
+    use std::os::unix::fs::PermissionsExt;
+    let reports = tempfile::tempdir().unwrap();
+    for fail in [false, true] {
+        let run = scratch_run(reports.path(), fail);
+        let work = run.dir.clone();
+        assert!(!work.starts_with(reports.path()));
+        assert_eq!(fs::metadata(&work).unwrap().permissions().mode() & 0o077, 0);
+        fs::create_dir_all(run.archive.join("index")).unwrap();
+        fs::write(run.archive.join("index/index.db-wal"), "pages").unwrap();
+        fs::write(work.join("progress.jsonl"), "{}").unwrap();
+        fs::write(&run.log, "daemon").unwrap();
+        if fail {
+            // A retained run cannot publish a missing archive.
+            fs::remove_dir_all(&run.archive).unwrap();
+            assert!(run.finish(None).is_err());
+        } else {
+            assert!(run.retained_path().is_none());
+            assert_eq!(fs::read_dir(reports.path()).unwrap().count(), 0);
+            run.finish(None).unwrap();
+        }
+        assert!(!work.exists());
+        assert_eq!(fs::read_dir(reports.path()).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn benchmark_scratch_publishes_only_requested_profiles() {
+    let reports = tempfile::tempdir().unwrap();
+    let run = scratch_run(reports.path(), false);
+    let target = reports.path().join(&run.id);
+    fs::write(run.dir.join("writer.json"), "{}").unwrap();
+    fs::write(run.dir.join("perf.data-0"), "samples").unwrap();
+    fs::write(run.dir.join("resources.jsonl"), "{}").unwrap();
+    assert!(!target.exists());
+    run.finish(None).unwrap();
+    assert_eq!(fs::read(target.join("writer.json")).unwrap(), b"{}");
+    assert_eq!(fs::read(target.join("perf.data-0")).unwrap(), b"samples");
+    assert_eq!(fs::read_dir(target).unwrap().count(), 2);
+}
+
+#[test]
+fn benchmark_scratch_keeps_base_paths_and_split_index_after_shutdown() {
+    use std::os::unix::fs::MetadataExt;
+    let reports = tempfile::tempdir().unwrap();
+    let indexes = tempfile::tempdir().unwrap();
+    let run = scratch_run(reports.path(), true);
+    let work = run.dir.clone();
+    let base = reports.path().join(&run.id);
+    let home_inode = fs::metadata(&run.home).unwrap().ino();
+    let index = cold::place_index(&run.archive, indexes.path(), &run.id).unwrap();
+    fs::write(index.path().join("index.db"), "index").unwrap();
+    assert!(!base.join("archive").exists());
+    run.finish(Some(index)).unwrap();
+    assert!(!work.exists());
+    let (archive, home) = appends::base_parts(&base).unwrap();
+    assert_eq!(fs::metadata(home).unwrap().ino(), home_inode);
+    assert_eq!(fs::read(archive.join("index/index.db")).unwrap(), b"index");
+}
