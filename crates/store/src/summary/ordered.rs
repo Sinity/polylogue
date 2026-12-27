@@ -426,6 +426,14 @@ pub(crate) struct ResumeState {
     pub state: Vec<u8>,
 }
 
+impl ResumeState {
+    /// The session's intervals this state stands for, which a run resumed
+    /// from it does not emit again.
+    pub(super) fn intervals(&self) -> Result<super::span::Emitted> {
+        Ok(read_state(&self.state)?.span.emitted())
+    }
+}
+
 fn read_state(bytes: &[u8]) -> Result<States> {
     if bytes.first() == Some(&b'{') {
         // The in-memory state and checkpoints stored before row compression.
@@ -767,6 +775,9 @@ impl OrderedSummaryDriver<'_> {
                 );
             }
             if let Some(end_states) = self.end_states {
+                // As with stored states: intervals written whole replace
+                // those of the states before the row that asked for it.
+                let whole_from = states.span.whole_from();
                 end = Some(
                     polylogue_model::LockExt::locked(end_states).put(
                         session_pk,
@@ -778,6 +789,7 @@ impl OrderedSummaryDriver<'_> {
                                 rows,
                                 state,
                             }])
+                            .filter(|state| whole_from.is_none_or(|from| state.after >= *from))
                             .collect(),
                     ),
                 );

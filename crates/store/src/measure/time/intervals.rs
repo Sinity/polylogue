@@ -215,6 +215,7 @@ pub(crate) fn derive(conn: &Connection, pk: i64, gap_ms: i64) -> Result<Derived>
     Ok(((span, parties), rows.facts))
 }
 
+/// Replaces the session's intervals from ordinal `first` on.
 pub(crate) fn write_intervals(
     conn: &Connection,
     pk: i64,
@@ -224,6 +225,17 @@ pub(crate) fn write_intervals(
 ) -> Result<()> {
     conn.prepare_cached("DELETE FROM session_interval WHERE session_pk=?1 AND ordinal>=?2")?
         .execute(params![pk, first + facts.len()])?;
+    put_intervals(conn, pk, first, facts, links)
+}
+
+/// Writes these intervals and leaves the session's others as they are.
+pub(crate) fn put_intervals(
+    conn: &Connection,
+    pk: i64,
+    first: usize,
+    facts: &[Interval],
+    links: &[(usize, Option<String>)],
+) -> Result<()> {
     let mut statement=conn.prepare_cached("INSERT INTO session_interval(session_pk,ordinal,message,position,call,party,activity,started_at,ended_at,evidence,cause,tokens,coverage,next_check,mode)
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(session_pk,ordinal) DO UPDATE SET
         (message,position,call,party,activity,started_at,ended_at,evidence,cause,tokens,coverage,next_check,mode)=

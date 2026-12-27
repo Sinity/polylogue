@@ -1274,6 +1274,105 @@ fn rejected_fold_keeps_the_first_issue_evidence() {
     assert_eq!(clean.rows(links), expected);
 }
 
+const INTERVALS: &str =
+    "SELECT ordinal, message, position, call, party, activity, mode, started_at,
+    ended_at, evidence, cause, tokens, coverage, next_check FROM session_interval ORDER BY ordinal";
+
+/// The next fold resumes after the rows a rejected one read, so the
+/// intervals of those rows are kept from the rejected fold, with the check
+/// that followed each edit whether it came before or after the rejection,
+/// also when a later call a script ran has the session's intervals read whole.
+#[test]
+fn a_rejected_fold_keeps_the_intervals_before_the_append() {
+    let edit = || {
+        let mut edit = call(
+            "s",
+            1,
+            1_000,
+            "Edit",
+            None,
+            serde_json::Value::Null,
+            Ok("done"),
+        );
+        for block in &mut edit[0].blocks {
+            if let polylogue_model::Block::ToolCall { action, .. } = block {
+                *action = polylogue_model::ToolAction::FileEdit;
+            }
+        }
+        edit
+    };
+    let check = |n, at| bash("s", n, at, "cargo test", true, "passed");
+    for (checked_before, script) in [(true, false), (false, false), (true, true), (false, true)] {
+        let mut outrun = edit();
+        let mut later = prose("s", 4, 4_000, "later");
+        if checked_before {
+            outrun.extend(check(2, 2_000));
+        } else {
+            later.extend(check(5, 5_000));
+        }
+        if script {
+            let mut ran = bash("s", 3, 3_000, "ls", true, "listed");
+            for block in &mut ran[0].blocks {
+                if let polylogue_model::Block::ToolCall { run_by_script, .. } = block {
+                    *run_by_script = true;
+                }
+            }
+            outrun.extend(ran);
+        }
+        let mut w = WriterArchive::new();
+        w.write("s", prose("s", 0, 100, "change it"));
+        let pause = w.writer.sender().pause_summary_for_test();
+        w.write_underived("s", outrun.clone());
+        pause.wait().unwrap();
+        w.write_underived("s", later.clone());
+        pause.release();
+        w.writer.summarize().unwrap();
+
+        let mut clean = WriterArchive::new();
+        let mut rows = prose("s", 0, 100, "change it");
+        rows.extend(outrun);
+        rows.extend(later);
+        clean.write("s", rows);
+        let expected = clean.rows(INTERVALS);
+        assert_eq!(
+            expected
+                .iter()
+                .filter(|row| !row["next_check"].is_null())
+                .count(),
+            1,
+            "{expected:?}"
+        );
+        assert_eq!(w.rows(INTERVALS), expected, "{checked_before} {script}");
+    }
+}
+
+/// A recorded clock changes the interval of a call before it; withdrawing
+/// the record gives the call its own times again.
+#[test]
+fn a_withdrawn_clock_leaves_no_interval_it_timed() {
+    let session = || Session::new(sid("s"), SessionKind::Main);
+    let mut w = WriterArchive::new();
+    w.write("s", prose("s", 0, 100, "check it"));
+    w.write("s", bash("s", 1, 1_000, "cargo test", true, "passed"));
+    let expected = w.rows(INTERVALS);
+    let mut clock = event(
+        "claude-code:s",
+        "item_time",
+        1_500,
+        Some("claude-code:s-r1"),
+    );
+    clock.data = json!({"item_id":"t1", "started_at_ms":1_200, "completed_at_ms":1_400});
+    w.events.push(clock);
+    w.write_from("clock", session(), vec![]);
+    let timed = w.rows(INTERVALS);
+    assert!(
+        timed.iter().any(|row| row["evidence"] == "item_time"),
+        "{timed:?}"
+    );
+    w.reparse_session("clock", session(), vec![]);
+    assert_eq!(w.rows(INTERVALS), expected);
+}
+
 #[test]
 fn rejected_fold_withdraws_issue_evidence_when_only_the_result_changes() {
     let mut w = WriterArchive::new();

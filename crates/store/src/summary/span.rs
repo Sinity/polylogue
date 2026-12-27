@@ -13,7 +13,7 @@
 //! fold is the answer; otherwise the end reads the session whole by that
 //! rule, as the counts summary does.
 use super::Output;
-use super::ordered::{CallRow, Context, MessageRow, OrderedSummary, ResumeCheck, SessionRow};
+use super::ordered::{CallRow, Context, Key, MessageRow, OrderedSummary, ResumeCheck, SessionRow};
 use crate::Result;
 use crate::measure::time::{Message, OrderKey, Prefix, TimeRow, Tool, UntimedRows, tool_time_key};
 use polylogue_model::derived::CLUSTER_GAP_MS;
@@ -37,9 +37,10 @@ const UNSETTLED_TAIL: usize = 32;
 pub(crate) struct State {
     /// Every call counted: the answer while no script ran a call.
     with_code: SpanCalculation,
-    /// A call of the session, shown or not, was run by a script.
-    script: bool,
-    recorded_clocks: bool,
+    /// The first row after which the intervals are read whole: it has a call
+    /// a script ran, shown or not, or a recorded or coarse clock, and those
+    /// can change the intervals of earlier rows.
+    whole_from: Option<Key>,
     stream: Stream,
     /// The earliest and latest event time, the clocks of a session
     /// without messages of its own.
@@ -298,7 +299,30 @@ pub(super) fn timed_call(call: &CallRow, message_index: usize) -> Tool {
     }
 }
 
+/// The intervals emitted up to a state.
+pub(super) struct Emitted {
+    pub count: usize,
+    /// Edits still waiting for a check, which a later row decides.
+    pub open: Vec<usize>,
+}
+
 impl State {
+    pub(super) fn emitted(&self) -> Emitted {
+        Emitted {
+            count: self.stream.ordinal,
+            open: self
+                .stream
+                .edits
+                .iter()
+                .map(|&(ordinal, _)| ordinal)
+                .collect(),
+        }
+    }
+
+    pub(super) fn whole_from(&self) -> Option<&Key> {
+        self.whole_from.as_ref()
+    }
+
     pub(super) fn can_resume(&self, at: i64) -> bool {
         self.with_code.can_resume(at)
     }
@@ -447,7 +471,7 @@ impl SpanCalculation {
 impl OrderedSummary for SessionSpan {
     type State = State;
     const NAME: &'static str = "session_span";
-    const VERSION: i64 = 6;
+    const VERSION: i64 = 7;
 
     fn step(
         state: &mut State,
@@ -457,7 +481,9 @@ impl OrderedSummary for SessionSpan {
     ) -> Result<ResumeCheck> {
         match row {
             SessionRow::Event(e) => {
-                state.recorded_clocks |= matches!(e.kind.as_str(), "item_time" | "task_complete");
+                if matches!(e.kind.as_str(), "item_time" | "task_complete") {
+                    state.whole_from.get_or_insert_with(|| e.key.clone());
+                }
                 if let Some(at) = e.at {
                     state.events = Some(match state.events {
                         Some((a, b)) => (a.min(at), b.max(at)),
@@ -466,10 +492,11 @@ impl OrderedSummary for SessionSpan {
                 }
             }
             SessionRow::Message(m) => {
-                state.script |= m.calls.iter().any(|c| c.run_by_script);
+                if m.calls.iter().any(|c| c.run_by_script) || (m.own && coarse_clock(m)) {
+                    state.whole_from.get_or_insert_with(|| m.key.clone());
+                }
                 if m.own {
-                    state.recorded_clocks |= coarse_clock(m);
-                    if !state.script && !state.recorded_clocks {
+                    if state.whole_from.is_none() {
                         state.stream.push(m, None, out);
                     }
                     return Ok(state.with_code.add(m, |_| true));
@@ -484,15 +511,14 @@ impl OrderedSummary for SessionSpan {
     }
 
     fn end(state: &State, cx: &Context<'_>, out: &mut Output) -> Result<()> {
-        if state.script || state.recorded_clocks {
+        out.interval_first = state.stream.ordinal - out.intervals.len();
+        if let Some(from) = &state.whole_from {
             let (span, facts) =
                 crate::measure::time::derive(cx.conn, cx.session_pk, CLUSTER_GAP_MS)?;
-            out.intervals = facts;
-            out.check_links.clear();
+            out.whole_intervals = Some((from.clone(), facts));
             out.span = Some(Box::new(span));
             return Ok(());
         }
-        out.interval_first = state.stream.ordinal - out.intervals.len();
         out.check_links.extend(
             state
                 .stream
