@@ -1904,3 +1904,138 @@ fn reads_without_a_row_limit_give_the_whole_listing_on_both_plans() {
         }
     }
 }
+
+#[test]
+fn stored_seeds_rank_each_grain_without_a_provider() {
+    use crate::fixture::writer::{link, message, sid};
+    use polylogue_model::{Block, LinkKind, Role, Session, SessionKind};
+    let mut f = WriterArchive::new();
+    f.links.push(link(
+        LinkKind::Spawn,
+        "claude-code:parent",
+        "claude-code:child",
+    ));
+    for (n, name) in ["seed", "parent", "child", "other", "unknown"]
+        .into_iter()
+        .enumerate()
+    {
+        let kind = if name == "child" {
+            SessionKind::Subagent
+        } else {
+            SessionKind::Main
+        };
+        f.write_session(
+            Session::new(sid(name), kind),
+            vec![message(
+                "m",
+                name,
+                Role::Assistant,
+                1000 + n as i64,
+                vec![Block::Text { text: name.into() }],
+            )],
+        );
+    }
+    let note = |text| f.note("note", None, Some(text), "session:claude-code:unknown");
+    let seed = note("anchor");
+    let good = note("good");
+    let bad = note("bad");
+    let missing = note("missing");
+    let pool = f.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let key = "local/test/2/document/unit";
+    let purchases = [
+        ("seed", [1., 0.]),
+        ("parent", [-1., 0.]),
+        ("child", [0.8, 0.6]),
+        ("other", [0., 1.]),
+        ("anchor", [1., 0.]),
+        ("good", [0.6, 0.8]),
+        ("bad", [-0.8, 0.6]),
+    ]
+    .map(|(text, vector)| Vector {
+        text_hash: blake3::hash(text.as_bytes()).as_bytes().to_vec(),
+        chunk: 0,
+        values: vector.to_vec(),
+    });
+    reader
+        .vectors_writer()
+        .unwrap()
+        .put(
+            key,
+            &purchases,
+            &polylogue_model::WallClock::fixed(jiff::Timestamp::UNIX_EPOCH),
+        )
+        .unwrap();
+    drop(reader);
+    let reader = pool.reader().unwrap();
+    let loaded = Arc::new(reader.vectors().unwrap().load(key).unwrap());
+    // All three seeds point along x. The cosine of each candidate is its
+    // first coordinate, including negative values before unknown scores.
+    for (unit, address, expected) in [
+        (
+            "sessions",
+            "session:claude-code:seed".to_owned(),
+            vec![
+                "claude-code:parent",
+                "claude-code:other",
+                "claude-code:unknown",
+            ],
+        ),
+        (
+            "messages",
+            "message:claude-code:seed-m".to_owned(),
+            vec![
+                "claude-code:child-m",
+                "claude-code:other-m",
+                "claude-code:parent-m",
+                "claude-code:unknown-m",
+            ],
+        ),
+        (
+            "annotations",
+            format!("annotation:{seed}"),
+            vec![good.as_str(), bad.as_str(), missing.as_str()],
+        ),
+        (
+            "blocks",
+            "session:claude-code:seed".to_owned(),
+            vec![
+                "claude-code:seed-m",
+                "claude-code:child-m",
+                "claude-code:other-m",
+                "claude-code:parent-m",
+                "claude-code:unknown-m",
+            ],
+        ),
+    ] {
+        let mut opts = ranked_options();
+        let column = if unit == "blocks" { "message" } else { "id" };
+        opts.fields = vec![column.to_owned()];
+        let query = format!("{unit} where similar:{address}");
+        let mut program = crate::query::compile(&query, &opts).unwrap();
+        let near = |text: &str| {
+            let item = polylogue_query::selection::stored_seed(text).unwrap();
+            loaded
+                .similar_to_item(&reader, &item, loaded.through())
+                .map(Arc::new)
+        };
+        program.ranking(&reader, Some(&near)).unwrap();
+        let counts = reader
+            .with_similarity(program.similarity.clone(), || {
+                reader.query_counts(
+                    &program.statements.count(program.counts_near),
+                    &crate::selection::values(&program.params),
+                )
+            })
+            .unwrap();
+        assert_eq!(counts, (expected.len() as u64, 1), "{query}");
+        let mut found = Vec::new();
+        reader
+            .visit_query_values(&program, |row| {
+                found.push(row[column].as_str().unwrap().to_owned());
+                Ok::<_, StoreError>(std::ops::ControlFlow::Continue(()))
+            })
+            .unwrap();
+        assert_eq!(found, expected, "{query}");
+    }
+}

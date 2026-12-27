@@ -166,7 +166,7 @@ enum IndexWriterMessage {
     /// Search entries a search thread wrote and committed, whose queue
     /// rows the writer settles; answered with the number settled.
     SearchSettle(
-        Box<crate::text_rows::WrittenEntries>,
+        Box<(String, crate::text_rows::WrittenEntries)>,
         SyncSender<Result<u64>>,
     ),
 }
@@ -1968,7 +1968,14 @@ impl IndexWriterThread {
             for (entries, reply) in search_writes.drain(..) {
                 let _doing: crate::activity::ActivityGuard =
                     crate::activity::doing("settling search entries");
-                let result = crate::text_rows::settle_entries(&self.index, &entries);
+                let (set, written) = *entries;
+                let result = crate::search::files::named(&self.index).and_then(|current| {
+                    if current.as_ref() == Some(&set) {
+                        crate::text_rows::settle_entries(&self.index, &written)
+                    } else {
+                        Ok(0)
+                    }
+                });
                 // Settled search text is a commit its readers see: status
                 // stops saying search text is pending.
                 match &result {

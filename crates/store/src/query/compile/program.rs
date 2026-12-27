@@ -195,6 +195,36 @@ impl<'a> Compiler<'a> {
             .map(|&id| (id, units::default_sql(id, &scope.a)))
             .collect();
         let mut where_sql: Vec<String> = applied.iter().map(|(_, sql)| sql.clone()).collect();
+        // A seed is outside its own population, including count-only plans.
+        if let Some(seed) = selection
+            .semantic
+            .as_ref()
+            .and_then(|near| polylogue_query::selection::stored_seed(&near.text))
+        {
+            use polylogue_model::Reference;
+            let a = &scope.a;
+            match (scope.unit, seed) {
+                (Unit::Sessions, Reference::Session(id)) => where_sql.push(format!(
+                    "{}.id <> {}",
+                    a.s,
+                    self.bind(Param::Text(id.to_string()))
+                )),
+                (Unit::Messages, Reference::Message(id)) => where_sql.push(format!(
+                    "{}.id <> {}",
+                    a.m,
+                    self.bind(Param::Text(id.to_string()))
+                )),
+                (Unit::Annotations, Reference::Annotation(id)) => {
+                    let root = self.bind(Param::Text(id.root));
+                    let revision = id.revision.map_or_else(
+                        || fields::current_annotation(&a.row),
+                        |id| format!("{}.id = {}", a.row, self.bind(Param::Text(id))),
+                    );
+                    where_sql.push(format!("NOT ({}.root = {root} AND {revision})", a.row));
+                }
+                _ => {}
+            }
+        }
         if let Methods::Condition(target) = self.methods {
             where_sql.push(custom_fields::method_scope(self, &scope, target)?);
         }

@@ -346,6 +346,14 @@ impl Binder<'_> {
                     self.field(unit, "until", Comparison::Match(value.clone()), c.span)?
                 }
                 ConditionKind::Rank {
+                    list: RankList::Related,
+                    ..
+                } => {
+                    return Err(not_built(
+                        "related: ranking (held-out recall at 10 for continuation and same-task pairs is unmeasured)",
+                    ));
+                }
+                ConditionKind::Rank {
                     list: RankList::Similar,
                     value,
                 } => self.field(unit, "similar", Comparison::Match(value.clone()), c.span)?,

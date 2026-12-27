@@ -26,7 +26,7 @@ The prose and tool output indexes store at most 32,768 bytes of each word. When 
 
 ## Hits and ranking
 
-- A word matches in every message that holds it, also where several share one stored text. A hit is one block of a message; then the defaults and the rest of the query apply. A subagent's hit makes its logical session match and names the subagent (`via: subagent`).
+- A word matches in every message that holds it, also where several share one stored text. A hit is one block of a message; then the defaults and the rest of the query apply. A subagent's hit makes its logical session match and names the source in `snippet.session` with `snippet.via` set to `subagent`. This label comes from the source session’s recorded kind. A continuation alone does not establish delegation.
 - Session rows of a text query carry `hits`, their best matching messages. `snippet` is about 12 words around the first match (a phrase matches where its words follow one another, folded as the index folds them), shown as stored and cut to at most 400 characters, ellipses included (a word longer than that is cut itself); `marks` are character offsets of the matched words. When a query combines others, a snippet comes from text that holds the words of all of them, else from the first whose words the row holds; the words of an `except` do not count. A row without such text has `snippet: null`. Which query found the row is not considered, so a session's snippet can come from a message that holds another query's words.
 - Every other condition restricts first; ranking orders only the survivors. The words that rank are the top-level prose words when the query has any, else its top-level `output:` terms; words under OR or NOT, `thinking:` and substring terms filter without ranking. Relevance is bm25 with no column weights; a session ranks by its best message; ties go to the more recent message, then identity. Relevance is the default order when a term that ranks is present (a top-level prose word, else a top-level `output:` term); a query whose words are all under OR or NOT is ordered by recency; `sort by` replaces it. A plain word is the exception: it fuses this relevance order with recency ([Fusion](#fusion)). The chosen source also supplies the snippet when it searches the same terms; a different snippet term set selects its own best source.
 
@@ -62,6 +62,13 @@ Full-text filters that supply no rank, including terms under `OR` and `NOT`, rea
 
 ## Index maintenance
 
+Changes to the shared fold, prose tokenizer or SQLite output tokenizer raise
+`SEARCH_VERSION`. On open the writer replaces the search group and refills
+it from stored rows. A running `dev recompute search` also selects fresh
+prose and output files. Workers reopen on a set change. Only commits to the
+selected set can clear pending entries. Readers already using the previous
+set can finish, and the next open removes retired files.
+
 - **Tool commands and paths change with their rows.** The same transaction maintains the trigram index over the lowercase fields. When the search rules change, schema replacement builds the postings from the existing calls before catch-up can update or remove any call.
 - **Prose is in a Tantivy index, tool output in SQLite full-text files.** Both lie under `search/<id>/` beside the selected index catalog, and the set ID commits with the index. Prose is the text and thinking of messages and the text of documents, in one index that tells them apart by kind: a kind is one integer comparison per hit, and one queue, writer and commit keep all three current. Word relevance therefore counts thinking and documents among the entries. Substring tests and tool output stay in SQLite.
 - **Prose has one entry for each block.** It holds the words with their positions, and the message, session, time, kind, length, whether the message's session shows it and whether plain words find it; not the text itself. An entry follows its rows: adding or removing the block, or changing one of those facts of its message, queues the block, and the search thread writes the entry again from the rows as they then are. A document is queued as a whole. A search leaves out a hit whose block is queued, unless only the message's facts were touched and they still are what the entry says, so it cannot name a row that is gone or find a message by a text it no longer has.
@@ -78,13 +85,13 @@ Full-text filters that supply no rank, including terms under `OR` and `NOT`, rea
 
 ### Forms and meaning
 
-- `similar:"text"` ranks by similarity to a text and needs a vector for that text. The vector of each quoted text is asked for before the request takes a reader, so waiting for the provider holds no reader slot; concurrent reads of one text share one provider call, and the returned vector is stored, so later reads, after a restart too, use the stored vector. `similar:REF` (a session, message or annotation reference) ranks by a stored item's vector and needs no provider call; the seed itself is excluded.
+- `similar:"text"` ranks by similarity to a text and needs a vector for that text. The vector of each quoted text is asked for before the request takes a reader, so waiting for the provider holds no reader slot; concurrent reads of one text share one provider call, and the returned vector is stored, so later reads, after a restart too, use the stored vector. `similar:REF` (a session, message or annotation reference) ranks by a stored item's vector and needs no provider call; a seed at the result grain is excluded before counting or paging. A stored seed uses the normalized sum of the available vectors for distinct text chunks in the selected space. A session includes its structural descendants. A seed with no usable vector cannot rank the query.
 - `similar:` ranks the whole query and appears once, among the top-level AND terms; anywhere else it is `invalid_query`.
 - **A ranking, never a filter.** Conditions select; `similar:` orders the selection. Vectors are scanned exactly over the selected rows, with no approximate index and no global top-K cut-off.
-- **Grain:** a message ranks by its vector, a block by its message's, a session by its best message (subagents included), an annotation by its own.
+- **Grain:** a message scores by its best stored text chunk, a block by its message, a session by its best message (subagents included), an annotation by its own string value. Annotations can use an existing vector for identical text. A non-text value or a missing vector leaves its score unknown. The search never embeds a note or its target to fill this gap.
 - Rows without a vector are never dropped: they follow the ranked rows, unranked, counted in `unknown.similar`; `count` stays exact.
 - A reply that needs only membership (`| agg count`, `| group by …`) computes no similarity and makes no call; after a ranked selection (`| limit`), the ranking is computed.
-- `related:REF` is a different ranking, derived from session structure ([measures.md](measures.md)); `fuse` combines the two.
+- [Related sessions](unbuilt.md) is a proposed structural ranking. `related:REF` is unavailable pending held-out recall at 10 for continuation and same-task pairs. The main Morrow fixture has eight sessions, including a recorded fork, and no explicit same-task pairs. A shared repository or a task name in prose cannot supply that label.
 
 ### Unavailable semantic ranking
 
@@ -146,7 +153,7 @@ and purchase use the same selected prose.
 
 ## Fusion
 
-A plain word fuses its relevance order with a recency order the same way. A query with text terms and `similar:` fuses its rankings by reciprocal rank: each row scores Σ 1/(60 + rank) over the lists that rank it; ties go to recency, then identity. Fusion never changes membership or `count`. Each row carries `found_in`; `--why` adds each list's rank and contribution. A list that could not run is omitted and named, and the reply is `incomplete`. Combining queries with `| union` and `| fuse` uses the same fusion ([query.md](query.md#related-rows-and-transforms)).
+A plain word fuses relevance with descending last activity over the matching sessions. The footer names both orders. An explicit `sessions where WORD` keeps relevance order. A query with text terms and `similar:` fuses its rankings by reciprocal rank: each row scores Σ 1/(60 + rank) over the lists that rank it; ties go to recency, then identity. Fusion never changes membership or `count`. Each row carries `found_in`; `--why` adds each list's rank and contribution. A list that could not run is omitted and named, and the reply is `incomplete`. Combining queries with `| union` and `| fuse` uses the same fusion ([query.md](query.md#related-rows-and-transforms)).
 
 ## Recall
 

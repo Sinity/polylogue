@@ -92,3 +92,64 @@ fn run(term: &str, earlier: bool, output: bool) {
         }
     });
 }
+
+#[test]
+fn morrow_plain_search_fuses_relevance_and_recency_and_names_the_subagent() {
+    let morrow = polylogue_testkit::Morrow::build(polylogue_testkit::MorrowSet::Main);
+    let env = crate::Fixture::new(
+        &morrow.root,
+        &morrow.home,
+        &morrow.dir.path().join("config"),
+    );
+    let _daemon = start_daemon(&env);
+    let run = |selection: &str| {
+        let out = cli(&env, &["--json", selection]);
+        assert!(out.status.success(), "{out:?}");
+        json(&out)["reply"].clone()
+    };
+    let child = run("leaner");
+    let hit = child["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["snippet"]["session"] == "claude-code:agent-a7f3a2c1000000003")
+        .unwrap();
+    assert_eq!(hit["snippet"]["via"], "subagent");
+    assert_eq!(
+        hit["snippet"]["message"],
+        "claude-code:c3000000-0000-4000-8000-000000000006"
+    );
+    for word in ["chrono", "date", "morrow"] {
+        let ids = |answer: &serde_json::Value| {
+            answer["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["id"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let relevance = ids(&run(&format!("sessions where {word}")));
+        let recent = ids(&run(&format!(
+            "sessions where {word} | sort by last_active desc, id desc"
+        )));
+        assert!(recent.len() >= 2, "{word}: {recent:?}");
+        let mut expected = recent.clone();
+        let score = |id: &String| {
+            [&relevance, &recent]
+                .into_iter()
+                .map(|list| 1.0 / (61 + list.iter().position(|v| v == id).unwrap()) as f64)
+                .sum::<f64>()
+        };
+        expected.sort_by(|a, b| score(b).total_cmp(&score(a)));
+        let reply = run(word);
+        assert_eq!(ids(&reply), expected, "{word}");
+        assert_eq!(reply["count"], recent.len());
+        assert!(
+            reply["notes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|n| n.as_str().unwrap().contains("relevance and recency"))
+        );
+    }
+}
