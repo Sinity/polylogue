@@ -78,7 +78,7 @@ pub(crate) fn start_with_deployment(
 
 /// Waits until the daemon's loop has finished a pass and is idle.
 pub(crate) fn wait_until_idle(daemon: &Daemon) {
-    wait_summarizing(daemon, || {
+    wait_summarizing(daemon, &|| {
         let state = daemon.status.get();
         state.times_idle > 0 && !state.busy
     });
@@ -91,7 +91,7 @@ pub(crate) fn wait_until_idle(daemon: &Daemon) {
 /// together); otherwise background changes wait for a quiet interval before
 /// they are summarized, and every wait takes that long. A state that never
 /// comes is ended by the test runner's timeout.
-fn wait_summarizing(daemon: &Daemon, done: impl Fn() -> bool) {
+fn wait_summarizing(daemon: &Daemon, done: &dyn Fn() -> bool) {
     let mut summarized_after = 0;
     loop {
         let seen = daemon.status.changes();
@@ -297,7 +297,12 @@ impl TestDaemon {
     /// Waits until a caught-up `status` satisfies `ok` and the sessions
     /// stored by then are summarized.
     pub(crate) fn wait_for(&self, ok: impl Fn(&serde_json::Value) -> bool) {
-        wait_summarizing(&self.daemon, || {
+        self.wait_for_status(&ok);
+    }
+
+    // Share the status request and summary loop across all test predicates.
+    fn wait_for_status(&self, ok: &dyn Fn(&serde_json::Value) -> bool) {
+        wait_summarizing(&self.daemon, &|| {
             let mut request = Call::new("status", serde_json::json!({}));
             request.request.deadline = command_surface::Deadline::None;
             let status = crate::protocol::into_value(request.answer(&self.daemon))

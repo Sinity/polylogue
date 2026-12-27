@@ -2533,7 +2533,6 @@ dependencies = [
  "polylogue-query",
  "polylogue-sandbox",
  "polylogue-sources",
- "polylogue-store",
  "proptest",
  "query-language",
  "quick_cache",
@@ -2550,6 +2549,20 @@ dependencies = [
  "uuid",
  "workspace-hack",
  "zstd",
+]
+
+[[package]]
+name = "polylogue-store-contract"
+version = "0.1.0"
+dependencies = [
+ "polylogue-model",
+ "polylogue-query",
+ "polylogue-store",
+ "query-language",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "workspace-hack",
 ]
 
 [[package]]
