@@ -208,6 +208,51 @@ fn a_replacement_writes_only_what_it_changes() {
     assert_eq!(blocks(), so_far);
 }
 
+/// A field no block or call row holds changes the message's row alone: the
+/// blocks point at the content's new place and stay, with their calls and
+/// search entries, and the rows are those of a first build.
+#[test]
+fn a_message_changed_outside_its_blocks_keeps_their_rows() {
+    let model = |model: &str| {
+        let mut messages = with_call();
+        for message in &mut messages {
+            message.model = Some(model.into());
+        }
+        stating("chain", Route::Live, messages)
+    };
+    const ROWS: &str = "SELECT m.id,m.model,b.position,b.kind,hex(t.hash) AS text,c.command,
+            c.outcome,c.result_message_id FROM message m JOIN block b ON b.message_pk=m.pk
+         LEFT JOIN text t ON t.id=b.text_id LEFT JOIN tool_call c ON c.call_block_pk=b.pk
+         ORDER BY m.id,b.position";
+    let w = test_archive();
+    w.store_reading(model("before"), Some(&SOURCE_RECORD))
+        .unwrap();
+    w.writer.summarize().unwrap();
+    let shown = texts(&w);
+    record_row_writes(&w);
+    replace(&w, model("after"));
+    w.writer.summarize().unwrap();
+    let writes = row_writes(&w);
+    assert!(
+        writes.iter().any(|write| write.starts_with("UPDATE block")),
+        "the content did not move: {writes:?}"
+    );
+    assert!(
+        writes.iter().all(|write| write.starts_with("UPDATE")),
+        "{writes:?}"
+    );
+    assert_eq!(texts(&w), shown);
+
+    let first = test_archive();
+    first
+        .store_reading(model("after"), Some(&SOURCE_RECORD))
+        .unwrap();
+    first.writer.summarize().unwrap();
+    let after = rows(&w, ROWS);
+    assert_eq!(after, rows(&first, ROWS));
+    assert!(after.iter().all(|row| row["model"] == "after"));
+}
+
 /// A capture log restating whole conversations, in two records: the first
 /// states `a` and `b`, the second states them again with `c` after them.
 fn restating_records() -> Batch {

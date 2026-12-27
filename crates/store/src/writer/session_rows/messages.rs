@@ -3172,10 +3172,15 @@ impl CompositionWork<'_, '_> {
             message.pk = Some(pk);
             self.context.changes.message(tx, pk)?;
             let before = self.stored_message_columns(pk)?;
-            replace_blocks = before[..CONTENT_COLUMNS] != message.row[..CONTENT_COLUMNS]
-                || !self.shows_blocks(pk, &message.blocks)?;
-            if before != message.row {
-                self.update_message(&UPDATE_MESSAGE, pk, &message.row)?;
+            let changed: Vec<usize> = (0..MESSAGE_COLUMNS.len())
+                .filter(|&n| before[n] != message.row[n])
+                .collect();
+            replace_blocks = changed
+                .iter()
+                .any(|&n| HELD_BY_BLOCKS.contains(&MESSAGE_COLUMNS[n]))
+                || !self.shows_blocks(pk, &message.blocks)? && !self.moves_blocks(pk, &message)?;
+            if !changed.is_empty() {
+                self.update_message(pk, &message.row, &changed)?;
                 written = true;
             }
             if replace_blocks {
@@ -3250,6 +3255,77 @@ impl CompositionWork<'_, '_> {
             self.calls.insert((session_pk, call?));
         }
         Ok(())
+    }
+
+    /// Points the message's block rows at `message`'s content where that is
+    /// all that differs. A group holds what a parse states of a message
+    /// beside its blocks, so any other change of it stores the same blocks
+    /// at another place. Every value the block and call rows hold is
+    /// compared; what they do not hold is read from the content.
+    fn moves_blocks(&mut self, message_pk: i64, message: &NewMessage) -> Result<bool> {
+        let tx = self.context.tx;
+        let mut statement = tx.prepare_cached(
+            "SELECT b.pk,b.position,b.text_id,b.call_id,b.source_position,b.kind,
+                    b.blob_hash,b.media_type,b.file_name,b.size,b.url,b.direction,b.encrypted,
+                    b.other_type,t.pk IS NOT NULL,t.poll,t.tool,t.action,t.directory,t.command,
+                    t.path,t.run_by_script,t.command_norm
+             FROM block b LEFT JOIN tool_call t ON t.call_block_pk=b.pk
+             WHERE b.message_pk=?1 ORDER BY b.position",
+        )?;
+        let mut stored = statement.query([message_pk])?;
+        let mut pks = Vec::with_capacity(message.blocks.len());
+        while let Some(row) = stored.next()? {
+            let Some(block) = message.blocks.get(pks.len()) else {
+                return Ok(false);
+            };
+            let text = |n: usize| row.get::<_, Option<String>>(n);
+            let mut same = row.get::<_, i64>(1)? == pks.len() as i64
+                && row.get::<_, Option<i64>>(2)? == block.text_id
+                && text(3)? == block.facts.call_id
+                && text(4)? == block.source_position
+                && text(5)?.as_deref() == Some(block.facts.kind)
+                && row.get::<_, bool>(14)? == block.call.is_some();
+            for (n, value) in block.facts.tail.iter().enumerate() {
+                same = same && row.get::<_, Value>(6 + n)? == *value;
+            }
+            if let (true, Some(call)) = (same, &block.call) {
+                same = row.get::<_, bool>(15)? == call.poll
+                    && text(16)? == call.tool
+                    && text(17)?.as_deref() == Some(call.action)
+                    && text(18)? == call.directory
+                    && text(19)? == call.command
+                    && text(20)? == call.path
+                    && row.get::<_, bool>(21)? == call.run_by_script
+                    && text(22)? == call.command_norm;
+            }
+            if !same {
+                return Ok(false);
+            }
+            pks.push(row.get::<_, i64>(0)?);
+        }
+        if pks.len() != message.blocks.len() {
+            return Ok(false);
+        }
+        for (pk, block) in pks.into_iter().zip(&message.blocks) {
+            tx.prepare_cached(
+                "UPDATE block SET content_group=?2,content_start=?3,content_length=?4,
+                        data_length=?5 WHERE pk=?1",
+            )?
+            .execute(params![
+                pk,
+                block.piece.group,
+                block.piece.start,
+                block.piece.length,
+                block.piece.data_length
+            ])?;
+        }
+        tx.prepare_cached("DELETE FROM message_marker WHERE message_pk=?1")?
+            .execute([message_pk])?;
+        for marker in &message.markers {
+            super::insert::insert_marker(tx, message_pk, marker)?;
+        }
+        self.written += 1;
+        Ok(true)
     }
 
     /// The piece, text and resolved call together identify the block
