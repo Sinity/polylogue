@@ -414,7 +414,12 @@ store's module documentation, not of this page.
   thing, the writer keeps the newest chain's statement as that parse
   commits. See [parses](archive.md#parses).
 - **Readers see committed prefixes.** A first parse can publish in parts.
-  Each part commits whole records together with its checkpoint. A replacement
+  Each part commits whole records together with its checkpoint. Between
+  parts an extending record parser budgets its estimated name state against
+  an equal share of the parse pool’s byte allowance. At that threshold it
+  releases its names and reader.
+  Catch-up waits for publication before resolving earlier references from
+  committed rows. An individual part can exceed the budget. A replacement
   publishes all its parts in one transaction. Readers cannot see statements
   from a partially replaced parse.
 - **Appends and replacements follow the same dependencies.** A replacement
@@ -612,7 +617,9 @@ rules for what is pending and how sources are read.
   fold publishes its transcript once. For this first publication the fold
   reads messages and events in bounded pages from the start. It uses each
   message's blocks for both the summary and the transcript, staging lines
-  on disk until the writer validates the session. A later append can resume
+  on disk until the writer validates the session. For a timed message with
+  one statement the same read supplies its input. With several statements
+  the fold counts every distinct contributing input. A later append can resume
   the summary and lay out only the affected suffix of the transcript.
   The index records how far such a fill
   has come, so an interrupted one goes on from there; what arrives once

@@ -903,12 +903,18 @@ fn evicted_names(force: bool) {
     let mut pending = engine.pending(&input).unwrap().unwrap();
     assert!(pending.go_on_from(&engine.reads).unwrap());
     let mut parse = ChainParse::new(pending, engine.writer.sender(), None);
-    let context = engine.worker_context();
+    let mut context = engine.worker_context();
+    if !force {
+        // Exhaust the worker's allowance on the first completed row.
+        context.name_bytes = 1;
+    }
     let hand = Hand::new(engine.pool.shared(), 0);
     fault::arm("write.batch_commit", "", Action::Hold, 0, 1);
     let release = fault::ReleaseOnDrop;
-    assert!(parse.part(&context, &hand));
-    parse.set_aside(false);
+    assert_eq!(parse.part(&context, &hand), force);
+    if force {
+        parse.set_aside(false);
+    }
     assert_eq!(parse.kept_aside(), 0);
     assert!(!parse.part(&context, &hand));
     let mut result = parse.finish(None);

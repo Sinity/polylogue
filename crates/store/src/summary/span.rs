@@ -6,7 +6,7 @@
 //! them when its state is kept, leaving the latest [`UNSETTLED_TAIL`] rows
 //! unsettled. Consecutive rows with no start clock contribute counts and
 //! ordering constraints. If a message or call starts before the settled
-//! message, the run starts again from the first row.
+//! message, the run needs an earlier prefix.
 //! Which code cells count depends on the calls a script ran between a cell
 //! and its result (`session_sql::counts_as_action`), which later rows
 //! decide. In a session no script ran a call in, every cell counts and the
@@ -22,8 +22,8 @@ use serde::{Deserialize, Serialize};
 pub(crate) struct SessionSpan;
 
 /// How many of the latest rows a kept state leaves unsettled. A message
-/// that starts before the settled message makes the fold start over from
-/// the session's first row, and harness lines, prompts and parallel calls
+/// that starts before the settled message requires an earlier checkpoint.
+/// Harness lines, prompts and parallel calls
 /// are often stamped a little before the message stored before them (by
 /// one or two rows, a few dozen at most); a message reaching back no
 /// further than these rows joins them instead. The state grows by these
@@ -155,7 +155,17 @@ pub(super) fn timed_call(call: &CallRow, message_index: usize) -> Tool {
     }
 }
 
+impl State {
+    pub(super) fn can_resume(&self, at: i64) -> bool {
+        self.with_code.can_resume(at)
+    }
+}
+
 impl SpanCalculation {
+    fn can_resume(&self, start: i64) -> bool {
+        self.prefix.end.as_ref().is_none_or(|(_, at)| start >= *at)
+    }
+
     /// Adds a message, with the calls `counted` keeps; whether its rows
     /// start before what is settled.
     fn add(&mut self, m: &MessageRow, counted: impl Fn(&CallRow) -> bool) -> ResumeCheck {
@@ -187,13 +197,8 @@ impl SpanCalculation {
             }
             return ResumeCheck::Continue;
         };
-        if self
-            .prefix
-            .end
-            .as_ref()
-            .is_some_and(|(_, at)| earliest_start < *at)
-        {
-            return ResumeCheck::Restart;
+        if !self.can_resume(earliest_start) {
+            return ResumeCheck::Restart(earliest_start);
         }
         let mut placement = CallPlacement::default();
         let tools = m
@@ -318,10 +323,8 @@ impl OrderedSummary for SessionSpan {
             }
             SessionRow::Message(m) => {
                 state.script |= m.calls.iter().any(|c| c.run_by_script);
-                if m.own
-                    && let ResumeCheck::Restart = state.with_code.add(m, |_| true)
-                {
-                    return Ok(ResumeCheck::Restart);
+                if m.own {
+                    return Ok(state.with_code.add(m, |_| true));
                 }
             }
         }
