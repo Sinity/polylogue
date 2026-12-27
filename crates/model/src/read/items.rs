@@ -200,6 +200,7 @@ pub struct AlternateMark {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MessageHeader {
+    pub role: crate::Role,
     pub time: TimeValue,
     pub author: ValueState<String>,
     pub model: ValueState<String>,
@@ -277,6 +278,8 @@ pub enum ItemKind {
         data: serde_json::Value,
     },
     Indicator {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        time: Option<TimeValue>,
         indicator: IndicatorKind,
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]

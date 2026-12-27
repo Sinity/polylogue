@@ -494,6 +494,7 @@ fn children(
                     .push(ReadItem {
                         source: Source::record(format!("session:{child}")),
                         kind: ItemKind::Indicator {
+                            time: None,
                             indicator: IndicatorKind::Continues,
                             text: format!("continues {session} ({kind})"),
                             expand: None,

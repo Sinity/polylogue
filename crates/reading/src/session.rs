@@ -841,6 +841,7 @@ fn selected_item(
                     ..source.clone()
                 },
                 kind: ItemKind::Indicator {
+                    time: None,
                     indicator: IndicatorKind::Selected,
                     text: format!("selected {}", source.reference),
                     expand: None,

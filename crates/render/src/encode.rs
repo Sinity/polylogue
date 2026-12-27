@@ -53,6 +53,8 @@ pub struct Encoder<'a, W: Write> {
     format: Format,
     options: EncodeOptions<'a>,
     first: bool,
+    messages: crate::csv::Messages,
+    citations: u64,
     /// Clock times print in this zone; UTC when the header names none.
     zone: jiff::tz::TimeZone,
     days: Days,
@@ -75,6 +77,8 @@ impl<'a, W: Write> Encoder<'a, W> {
             format,
             options,
             first: true,
+            messages: Default::default(),
+            citations: 0,
             zone: header_zone(header),
             days: Days::default(),
             // Model-facing reads keep the archive notice and the reading
@@ -112,6 +116,10 @@ impl<'a, W: Write> Encoder<'a, W> {
                 json(&mut encoder.out, header)?;
                 encoder.out.write_all(b",\"items\":[")?;
             }
+            Format::Csv => encoder
+                .out
+                .write_all(b"session_id,message_id,role,timestamp,text\r\n")?,
+            Format::Citation => {}
             Format::Jsonl => {
                 json(&mut encoder.out, &ReadPart::Header(header.clone()))?;
                 writeln!(encoder.out)?;
@@ -204,6 +212,24 @@ impl<'a, W: Write> Encoder<'a, W> {
                 }
                 json(&mut self.out, item)?;
             }
+            Format::Csv => self.messages.push(&mut self.out, item)?,
+            Format::Citation => {
+                if let ItemKind::Text { text } = &item.kind
+                    && !text.is_empty()
+                    && item.source.block.is_some()
+                {
+                    self.citations += 1;
+                    writeln!(
+                        self.out,
+                        "[^{}]: {} <span:{}#b=0-{}> b3:{}",
+                        self.citations,
+                        serde_json::to_string(text)?,
+                        item.source.reference,
+                        text.len(),
+                        polylogue_model::BlobHash::of(text.as_bytes())
+                    )?;
+                }
+            }
             Format::Jsonl => {
                 json(&mut self.out, &ReadPart::Item(item.clone()))?;
                 writeln!(self.out)?;
@@ -246,6 +272,8 @@ impl<'a, W: Write> Encoder<'a, W> {
                 json(&mut self.out, footer)?;
                 self.out.write_all(b"}\n")
             }
+            Format::Csv => self.messages.finish(&mut self.out),
+            Format::Citation => Ok(()),
             Format::Jsonl => {
                 json(&mut self.out, &ReadPart::Footer(Box::new(footer.clone())))?;
                 writeln!(self.out)
@@ -470,11 +498,20 @@ impl<'a, W: Write> Encoder<'a, W> {
                 }
             }
             ItemKind::Indicator {
+                time,
                 indicator,
                 text,
                 expand,
             } => {
-                self.line(&indicator_line(*indicator, text))?;
+                let line = indicator_line(*indicator, text);
+                if let Some(time) = time {
+                    self.line(&format!(
+                        "{} {line}",
+                        message_time(time, &self.zone, self.options.model_facing)
+                    ))?;
+                } else {
+                    self.line(&line)?;
+                }
                 if let Some(call) = expand {
                     self.line(&self.call_text(call)?)?;
                 }

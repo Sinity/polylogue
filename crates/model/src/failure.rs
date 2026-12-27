@@ -189,7 +189,7 @@ reasons! {
     PhysicalNeedsRoot "physical_needs_root" => BadRequest {}
         "--physical applies to root:REF; a session reference is already one physical session";
     UnknownReadFormat "unknown_read_format" => BadValue { format: String }
-        "unknown format `{format}`; formats are terminal, markdown, html, json and jsonl";
+        "unknown format `{format}`; formats are terminal, markdown, html, json, jsonl, csv and citation";
     FromSeenNeedsContentView "from_seen_needs_content_view" => BadRequest {}
         "read --from seen needs a session content view";
     FromSeenNeedsOneSession "from_seen_needs_one_session" => BadRequest {}

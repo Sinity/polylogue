@@ -226,9 +226,14 @@ fn visit_message(
             facts.alternates.mark_for(&source, options).cloned()
         });
     if !visit(ReadItem {
-        source: source.clone(),
+        source: Source {
+            message: Some(message.id.clone()),
+            source_session: Some(message.session.clone()),
+            ..source.clone()
+        },
         kind: ItemKind::MessageHeader {
             header: Box::new(MessageHeader {
+                role: message.role,
                 time: TimeValue {
                     at: message.at,
                     evidence: message.time_accuracy(),
@@ -268,6 +273,7 @@ fn visit_message(
         visit(ReadItem {
             source,
             kind: ItemKind::Indicator {
+                time: None,
                 indicator: IndicatorKind::Harness,
                 text: text
                     .lines()
@@ -291,6 +297,7 @@ fn visit_message(
                 if !visit(ReadItem {
                     source,
                     kind: ItemKind::Indicator {
+                        time: None,
                         indicator: IndicatorKind::Harness,
                         text: envelope.heading(),
                         expand: None,
@@ -472,6 +479,10 @@ fn visit_content(
         Record::Event(row) if options.view != View::Changes => {
             let kind = match event_indicator(&row.event) {
                 Some((indicator, text)) => ItemKind::Indicator {
+                    time: Some(TimeValue {
+                        at: row.event.at,
+                        evidence: row.event.time_accuracy(),
+                    }),
                     indicator,
                     text,
                     expand: None,
@@ -986,6 +997,7 @@ fn alternate_indicator(
         if !visit(ReadItem {
             source: source.clone(),
             kind: ItemKind::Indicator {
+                time: None,
                 indicator: IndicatorKind::Alternate,
                 text: format!(
                     "[alternate {} · {} · {}{}{}]",

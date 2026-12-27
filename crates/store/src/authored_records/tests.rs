@@ -363,7 +363,10 @@ fn saved_rows_settings_seen_marks_alternates_and_delivery_replay_once() {
         ),
     ];
     for (id, write) in writes {
-        let request = operator_request(id.into(), write);
+        let mut request = operator_request(id.into(), write);
+        if id == "kept" {
+            request.at = polylogue_model::Timestamp::from_unix_ns(1_234_567).unwrap();
+        }
         let original = w
             .writer
             .archive()
@@ -419,6 +422,18 @@ fn saved_rows_settings_seen_marks_alternates_and_delivery_replay_once() {
         assert!(retry.repeat);
         assert_eq!(retry.id, p.outcome.id);
         tx.commit().unwrap();
+    }
+    let saved = records.iter().find(|p| p.request.id == "kept").unwrap();
+    assert_eq!(saved.request.at.unix_ns(), 1_234_567);
+    for change_time in [true, false] {
+        let mut changed = saved.clone();
+        if change_time {
+            changed.request.at = polylogue_model::Timestamp::from_unix_ns(1_234_568).unwrap();
+        } else {
+            changed.effect.saved_rows[0].query = "messages".into();
+        }
+        let tx = conn.transaction().unwrap();
+        assert!(matches!(restore(&tx,&changed,200),Err(StoreError::Conflict(id)) if id=="kept"));
     }
     assert_eq!(authored_rows(&conn), once);
 }
