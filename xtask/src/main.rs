@@ -66,7 +66,7 @@ enum Cli {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Check that schema numbers move forward from `--base` to HEAD,
+    /// Check that stored layouts only move forward from `--base` to HEAD,
     /// or at every first-parent transition of a landing queue batch.
     SchemaHistory {
         #[arg(long, required_unless_present = "staging", conflicts_with = "staging")]
@@ -197,13 +197,12 @@ fn base_arguments(reference: Option<&str>) -> Vec<String> {
 
 // Quick Nix checks package the extension with the current revision. A
 // revision change alone does not affect its checks. Keep unknown inputs,
-// flake/toolchain changes and release format snapshots on the full path.
+// flake/toolchain changes and the numbered SQL files on the full path.
 fn needs_nix_and_extension(files: &[String]) -> bool {
     files.is_empty()
         || files.iter().any(|file| {
             !((file.ends_with(".rs")
-                && (file.starts_with("crates/") || file.starts_with("xtask/"))
-                && !file.starts_with("crates/store/src/schema/snapshots/"))
+                && (file.starts_with("crates/") || file.starts_with("xtask/")))
                 || (file.starts_with("docs/") && file.ends_with(".md")))
         })
 }

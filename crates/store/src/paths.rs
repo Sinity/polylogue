@@ -158,21 +158,6 @@ impl HomePaths {
     pub fn staging_dir(&self) -> PathBuf {
         self.scratch_dir().join("staging")
     }
-
-    /// A file of the earlier layout at the top of the home, which the open
-    /// path refuses: there is no reader for it.
-    pub fn earlier_layout(&self) -> Option<PathBuf> {
-        [
-            "archive.db",
-            "embeddings.db",
-            "index.db",
-            "meta.json",
-            "segments",
-        ]
-        .into_iter()
-        .map(|name| self.home.join(name))
-        .find(|path| path.exists())
-    }
 }
 
 /// A segment's name as stored in `segment_file.name` and in each blob's

@@ -1,102 +1,96 @@
-//! `schema-history --base REV`: the recorded schema history only moves
-//! forward. Snapshots record each released stored layout
-//! (docs/archive.md, "How the stored layout changes"); an old one may be
-//! retired, but the newest recorded snapshot never goes back, and no archive
-//! file's format number or index group's rule version goes down. A tree
-//! committed onto a newer parent can undo both while every test passes,
-//! since the evolution test only sees the snapshots that exist.
+//! `schema-history --base REV`: a stored layout only moves forward
+//! (docs/archive.md, "How the stored layout changes"). A numbered SQL file
+//! that the base has stays as it is, and no index group's rule goes down. A
+//! group whose rule went up may have other files, since its tables are made
+//! again. A tree committed onto a newer parent can undo a step while every
+//! test passes, since no test sees the parent.
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 
-const SNAPSHOTS: &str = "crates/store/src/schema/snapshots";
+const SCHEMA: &str = "crates/store/src/schema";
+const RULES: &str = "index/rules.json";
 // The author set by devkit's landing queue for each staged squash.
 const QUEUE_AUTHOR: &str = "landing-queue@users.noreply.github.com";
 
-/// The newest recorded snapshot of one tree: its number, the archive files'
-/// format numbers and the index groups' rule versions.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Newest {
-    pub number: u64,
-    pub formats: BTreeMap<String, u64>,
+/// The stored layouts one tree declares: every SQL file under [`SCHEMA`]
+/// without its comments and spacing, and the index groups' rules.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Layouts {
+    pub files: BTreeMap<String, String>,
     pub rules: BTreeMap<String, u64>,
 }
 
-impl Newest {
-    /// Reads `numbers.json` of snapshot `number`.
-    pub(crate) fn parse(number: u64, numbers: &str) -> Result<Self, String> {
-        let value: serde_json::Value = serde_json::from_str(numbers)
-            .map_err(|error| format!("snapshot {number}'s numbers.json: {error}"))?;
-        let invalid = || format!("snapshot {number}'s numbers.json has an unexpected shape");
-        let formats = value["formats"]
-            .as_object()
-            .ok_or_else(invalid)?
-            .iter()
-            .map(|(name, n)| Ok((name.clone(), n.as_u64().ok_or_else(invalid)?)))
-            .collect::<Result<_, String>>()?;
-        let rules = value["rules"]
-            .as_array()
-            .ok_or_else(invalid)?
-            .iter()
-            .map(|pair| {
-                let name = pair[0].as_str().ok_or_else(invalid)?;
-                Ok((name.to_owned(), pair[1].as_u64().ok_or_else(invalid)?))
-            })
-            .collect::<Result<_, String>>()?;
-        Ok(Self {
-            number,
-            formats,
-            rules,
-        })
-    }
+/// SQL without its comments, words separated by one space.
+fn words(sql: &str) -> String {
+    sql.lines()
+        .map(|line| line.split("--").next().unwrap_or(""))
+        .flat_map(str::split_whitespace)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// What in `head` goes back from `base`, one line each; empty when nothing
-/// does. A file or group that only one side has is a design change, not a
-/// step back.
-pub(crate) fn steps_back(base: &Newest, head: &Newest) -> Vec<String> {
+/// does.
+pub(crate) fn steps_back(base: &Layouts, head: &Layouts) -> Vec<String> {
     let mut found = Vec::new();
-    if head.number < base.number {
-        found.push(format!(
-            "the newest recorded schema snapshot went from {} to {}",
-            base.number, head.number
-        ));
+    for (group, &was) in &base.rules {
+        if let Some(&now) = head.rules.get(group)
+            && now < was
+        {
+            found.push(format!(
+                "the rule of index group `{group}` went from {was} to {now}"
+            ));
+        }
     }
-    for (kind, before, after) in [
-        (
-            "format number of archive file",
-            &base.formats,
-            &head.formats,
-        ),
-        ("rule version of index group", &base.rules, &head.rules),
-    ] {
-        for (name, &was) in before {
-            if let Some(&now) = after.get(name)
-                && now < was
-            {
-                found.push(format!("the {kind} `{name}` went from {was} to {now}"));
-            }
+    for (path, sql) in &base.files {
+        if let Some((group, _)) = path
+            .strip_prefix("index/")
+            .and_then(|path| path.split_once('/'))
+            && head.rules.get(group) != base.rules.get(group)
+        {
+            continue;
+        }
+        match head.files.get(path) {
+            Some(now) if now == sql => {}
+            Some(_) => found.push(format!("{path} was edited: add the next numbered file")),
+            None => found.push(format!("{path} was removed")),
         }
     }
     found
 }
 
-/// The newest recorded snapshot in the tree of `rev`.
-fn newest_at(root: &Path, rev: &str) -> Result<Newest, String> {
+/// The layouts in the tree of `rev`. A tree without [`RULES`] is from before
+/// numbered files and declares nothing.
+fn layouts_at(root: &Path, rev: &str) -> Result<Layouts, String> {
     let listing = git(
         root,
-        &["ls-tree", "--name-only", &format!("{rev}:{SNAPSHOTS}")],
+        &[
+            "ls-tree",
+            "-r",
+            "--name-only",
+            rev,
+            "--",
+            &format!("{SCHEMA}/"),
+        ],
     )?;
-    let number = listing
+    let show = |path: &str| git(root, &["show", &format!("{rev}:{SCHEMA}/{path}")]);
+    let paths: Vec<&str> = listing
         .lines()
-        .filter_map(|name| name.parse::<u64>().ok())
-        .max()
-        .ok_or_else(|| format!("{rev} records no schema snapshot under {SNAPSHOTS}"))?;
-    let numbers = git(
-        root,
-        &["show", &format!("{rev}:{SNAPSHOTS}/{number}/numbers.json")],
-    )?;
-    Newest::parse(number, &numbers)
+        .filter_map(|path| path.strip_prefix(SCHEMA)?.strip_prefix('/'))
+        .collect();
+    if !paths.contains(&RULES) {
+        return Ok(Layouts::default());
+    }
+    Ok(Layouts {
+        rules: serde_json::from_str(&show(RULES)?)
+            .map_err(|error| format!("{RULES} of {rev}: {error}"))?,
+        files: paths
+            .into_iter()
+            .filter(|path| path.ends_with(".sql"))
+            .map(|path| Ok((path.to_owned(), words(&show(path)?))))
+            .collect::<Result<_, String>>()?,
+    })
 }
 
 fn git(root: &Path, args: &[&str]) -> Result<String, String> {
@@ -148,12 +142,13 @@ pub(crate) fn check_staging(root: &Path) -> Result<(), String> {
 }
 
 fn check_transition(root: &Path, base: &str, head: &str) -> Result<(), String> {
-    let (before, after) = (newest_at(root, base)?, newest_at(root, head)?);
+    let (before, after) = (layouts_at(root, base)?, layouts_at(root, head)?);
     let found = steps_back(&before, &after);
     if found.is_empty() {
         println!(
-            "schema history: snapshot {} on {head}, {} on {base}; no number goes back",
-            after.number, before.number
+            "schema history: {} SQL files on {head}, {} on {base}; nothing goes back",
+            after.files.len(),
+            before.files.len()
         );
         return Ok(());
     }
@@ -161,7 +156,7 @@ fn check_transition(root: &Path, base: &str, head: &str) -> Result<(), String> {
         eprintln!("schema history: {line}");
     }
     Err(format!(
-        "recorded schema on {head} goes back from {base}: a snapshot or a number of an earlier release was restored"
+        "the stored layouts on {head} go back from {base}: an archive or index made by {base} would not open"
     ))
 }
 

@@ -113,8 +113,9 @@ fn tables(group: &str) -> Vec<&'static str> {
         .find(|g| g.name == group)
         .unwrap();
     group
-        .sql
-        .lines()
+        .steps
+        .iter()
+        .flat_map(|sql| sql.lines())
         .filter_map(|line| line.strip_prefix("CREATE TABLE "))
         .map(|rest| rest.split([' ', '(']).next().unwrap())
         .collect()
@@ -434,7 +435,7 @@ fn a_search_rule_change_selects_the_new_files_on_the_open_writer() {
     let _archive: TestArchive = filled().reopen_after(|index| {
         let conn = crate::archive::open_write(index, 8).unwrap();
         conn.execute(
-            "UPDATE meta SET value = json_set(value, '$.search.rule', 1)
+            "UPDATE meta SET value = json_set(value, '$.search.rule', 0)
              WHERE key = 'group_versions'",
             [],
         )

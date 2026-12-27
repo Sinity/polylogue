@@ -3,7 +3,7 @@
 //! removed text had is never given to another text while an entry may still
 //! name it. Whether a text has an entry among tool output follows the blocks
 //! that name it (`block.role`): the index schema's triggers
-//! (`schema/index/search.sql`) queue the wanted membership when the first
+//! (`schema/index/search/0001.sql`) queue the wanted membership when the first
 //! such block arrives or the last one leaves. After the writer
 //! commits, one search thread per full-text file computes the queued changes
 //! to its file's entries and writes them there on its own connection, and

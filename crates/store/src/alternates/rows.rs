@@ -102,11 +102,7 @@ pub(super) fn get_part(conn: &Connection, id: &str, n: u64) -> Result<Option<Alt
 /// An alternate has a single predecessor. Both lookup directions matter:
 /// the arriving row may itself be a missing base. A missing endpoint
 /// carries no evidence about its binding yet.
-pub(super) fn check_links(
-    conn: &Connection,
-    v: &Alternate,
-    checked: &mut BTreeSet<String>,
-) -> Result<()> {
+fn check_links(conn: &Connection, v: &Alternate) -> Result<()> {
     if conn
         .prepare_cached(
             "SELECT 1 FROM authored.alternate WHERE (id=?1 OR base=?2)
@@ -140,9 +136,6 @@ pub(super) fn check_links(
     let mut path = BTreeSet::from([v.id.clone()]);
     let mut next = Some(base.clone());
     while let Some(id) = next {
-        if checked.contains(&id) {
-            break;
-        }
         if !path.insert(id.clone()) {
             return Err(StoreError::stored_data(format!(
                 "alternate revision cycle at {}",
@@ -154,7 +147,6 @@ pub(super) fn check_links(
             .optional()?
             .flatten();
     }
-    checked.extend(path);
     Ok(())
 }
 
@@ -172,7 +164,7 @@ pub(super) fn insert(conn: &Connection, v: &Alternate, counter: i64) -> Result<b
             )))
         };
     }
-    check_links(conn, v, &mut BTreeSet::new())?;
+    check_links(conn, v)?;
     conn.execute("INSERT INTO authored.alternate(id,root,base,source,source_hash,kind,from_lang,to_lang,author,via,method,machine,created_at,commit_number) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",params![v.id,v.root,v.base,v.source,&v.source_hash.0[..],v.kind.as_str(),v.from_lang,v.to_lang,v.author.to_string(),v.via,v.method,v.machine,v.created_at.unix_ms(),counter])?;
     Ok(true)
 }

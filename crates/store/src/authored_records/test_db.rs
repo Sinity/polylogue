@@ -1,7 +1,6 @@
 //! Test connections laid out as the authored and query writers' are: main
 //! `:memory:`, with in-memory archive files attached under their schema names
 //! (`inputs`, `authored`, `queries`) and created from the shipped schema.
-use crate::schema::qualified;
 use rusqlite::Connection;
 
 /// Attaches an empty in-memory file as `schema` and creates `sql` in it.
@@ -22,12 +21,46 @@ pub(crate) fn archive() -> Connection {
     conn
 }
 
-/// A file's schema at this build's format: its base and every addition.
+/// The SQL of a file at this build's version.
 fn current(file: &crate::schema::ArchiveFile) -> String {
-    std::iter::once(file.base)
-        .chain(file.additions.iter().copied())
-        .collect::<Vec<_>>()
-        .join("\n")
+    file.steps.join("\n")
+}
+
+/// SQL written unqualified, made to create its objects in `schema`: each
+/// `CREATE TABLE|INDEX|UNIQUE INDEX|VIEW|TRIGGER` and `ALTER TABLE` at the
+/// start of a line names `schema`. The schema files start each statement on
+/// its own line.
+fn qualified(sql: &str, schema: &str) -> String {
+    let mut out = String::with_capacity(sql.len() + 64);
+    for line in sql.lines() {
+        let mut done = false;
+        for head in [
+            "CREATE TABLE ",
+            "CREATE UNIQUE INDEX ",
+            "CREATE INDEX ",
+            "CREATE VIEW ",
+            "CREATE TRIGGER ",
+            "CREATE VIRTUAL TABLE ",
+            "ALTER TABLE ",
+            "DROP TABLE ",
+            "INSERT INTO ",
+            "UPDATE ",
+        ] {
+            if let Some(rest) = line.strip_prefix(head) {
+                out.push_str(head);
+                out.push_str(schema);
+                out.push('.');
+                out.push_str(rest);
+                done = true;
+                break;
+            }
+        }
+        if !done {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
 }
 
 /// A connection with `authored` attached from the file at `path`, created

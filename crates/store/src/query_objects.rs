@@ -3,7 +3,7 @@
 use crate::row::{Rows as _, row};
 use crate::{Reader, Result, StoreError};
 use polylogue_model::query_objects::{
-    ExecutionBinding, QueryEdge, QueryObject, QueryRun, QueryRunOutcome, RunBinding, Unreadable,
+    ExecutionBinding, QueryEdge, QueryObject, QueryRun, QueryRunOutcome, RunBinding,
 };
 use query_language::identity::QueryId;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -110,8 +110,7 @@ pub(crate) fn store_object(
     let id = object.id.to_string();
     conn.execute(
         "INSERT INTO queries.query(hash,normal_form,commit_number,text,parameters) VALUES (?1,?2,?3,?4,?5)
-         ON CONFLICT(hash) DO UPDATE SET text=excluded.text,parameters=excluded.parameters,unreadable=NULL
-         WHERE text IS NULL",
+         ON CONFLICT(hash) DO NOTHING",
         params![
             id,
             serde_json::to_string(&object.normal_form)?,
@@ -267,19 +266,15 @@ row! {
         run_hash: String,
         begin_record: Option<Vec<u8>>,
         outcome_record: Option<Vec<u8>>,
-        unreadable: Option<Unreadable>,
     }
     statements {
-        const OF = "SELECT binding_hash,run_hash,begin_record,outcome_record,unreadable
+        const OF = "SELECT binding_hash,run_hash,begin_record,outcome_record
             FROM queries.query_run WHERE id=?1";
     }
 }
 
 impl RunRow {
-    fn begun(&self, id: &polylogue_model::RunId) -> Result<Option<QueryRun>> {
-        if let Some(why) = self.unreadable {
-            return Err(cannot_read(format!("run:{id}"), why));
-        }
+    fn begun(&self) -> Result<Option<QueryRun>> {
         self.begin_record
             .as_deref()
             .map(crate::encoding::unpack_json)
@@ -305,19 +300,12 @@ impl RunRow {
     }
 }
 
-fn cannot_read(reference: String, why: Unreadable) -> StoreError {
-    StoreError::ReferenceUnavailable {
-        reference,
-        reason: format!("it cannot be read again: {why}"),
-    }
-}
-
 pub(crate) fn lookup_run(
     conn: &Connection,
     id: &polylogue_model::RunId,
 ) -> Result<Option<QueryRun>> {
     match conn.maybe(&RunRow::OF, [id.as_str()])? {
-        Some(row) => row.begun(id),
+        Some(row) => row.begun(),
         None => Ok(None),
     }
 }
@@ -325,13 +313,12 @@ pub(crate) fn lookup_run(
 row! {
     struct QueryRow {
         hash: String,
-        text: Option<String>,
+        text: String,
         normal_form: String,
-        parameters: Option<String>,
-        unreadable: Option<Unreadable>,
+        parameters: String,
     }
     statements {
-        const BY_PREFIX = "SELECT hash,text,normal_form,parameters,unreadable
+        const BY_PREFIX = "SELECT hash,text,normal_form,parameters
             FROM queries.query WHERE hash LIKE ?1 || '%' ORDER BY hash LIMIT 2";
     }
 }
@@ -352,12 +339,6 @@ pub(crate) fn query_object_on(conn: &Connection, key: &str) -> Result<Option<Que
     let Some(row) = found.pop() else {
         return Ok(None);
     };
-    if let Some(why) = row.unreadable {
-        return Err(cannot_read(format!("query:{}", row.hash), why));
-    }
-    let (Some(text), Some(parameters)) = (row.text, row.parameters) else {
-        return Err(StoreError::stored_data("a stored query has no text"));
-    };
     let mut edges = conn.prepare_cached(
         "SELECT detail FROM queries.query_dependency WHERE query=?1 ORDER BY kind,depends_on",
     )?;
@@ -367,11 +348,11 @@ pub(crate) fn query_object_on(conn: &Connection, key: &str) -> Result<Option<Que
         .collect::<Result<_>>()?;
     Ok(Some(QueryObject {
         id: polylogue_query::plan::query_id_from_reference(&format!("query:{}", row.hash))?,
-        text,
+        text: row.text,
         normal_form: query_language::depth::NormalForm(query_language::depth::decode(
             row.normal_form.as_bytes(),
         )?),
-        parameters: serde_json::from_str(&parameters)?,
+        parameters: serde_json::from_str(&row.parameters)?,
         edges,
     }))
 }
@@ -411,7 +392,7 @@ impl Reader<'_> {
              FROM queries.query_run recent INDEXED BY query_run_query
              CROSS JOIN queries.query_run r ON r.id=recent.id
              LEFT JOIN queries.query q ON q.hash=recent.query
-             WHERE recent.started_at >= ?1 AND r.query_reference IS NULL AND r.unreadable IS NULL
+             WHERE recent.started_at >= ?1 AND r.query_reference IS NULL
              ORDER BY recent.query DESC, recent.started_at DESC",
         )?;
         let mut rows = runs.query([since])?;
@@ -518,7 +499,7 @@ impl Reader<'_> {
     ) -> Result<(Option<QueryRun>, Option<QueryRunOutcome>)> {
         let row = self.conn()?.maybe(&RunRow::OF, [id.as_str()])?;
         self.check()?;
-        row.map_or(Ok((None, None)), |row| Ok((row.begun(id)?, row.ended()?)))
+        row.map_or(Ok((None, None)), |row| Ok((row.begun()?, row.ended()?)))
     }
 }
 

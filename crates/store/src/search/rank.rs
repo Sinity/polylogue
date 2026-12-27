@@ -6,7 +6,7 @@
 //! several files those are each file's, so the same text would rank
 //! differently depending on which file holds it and what lies beside it.
 //! Here a search first reads every file's statistics through its statistics
-//! row (key 0, `search.sql`) with `pl_search_stats`, sums them with
+//! row (key 0, `schema/index/search/files.sql`) with `pl_search_stats`, sums them with
 //! `pl_search_total`, and ranks each hit with `pl_bm25`, the same formula
 //! and arithmetic as FTS5's `bm25()` with the sums in place of one table's
 //! figures. A file where nothing matches still counts its rows, since the

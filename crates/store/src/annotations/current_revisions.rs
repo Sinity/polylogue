@@ -56,42 +56,6 @@ pub(crate) fn recompute(conn: &Connection, roots: BTreeSet<String>) -> Result<()
     super::fields::refresh(conn, &annotations)
 }
 
-/// Format 6 copied the previous annotation answers in the same transaction.
-/// Prove equality in both directions before indexing the alternate families.
-/// A contradiction rolls back the whole opening transaction, including DDL.
-pub(crate) fn convert(conn: &Connection, _schema: &str) -> Result<()> {
-    let roots = conn
-        .prepare("SELECT DISTINCT root FROM authored.annotation")?
-        .query_map([], |row| row.get::<_, String>(0))?
-        .map(|root| root.map(|root| Entity::Annotation.key(&root)))
-        .collect::<rusqlite::Result<_>>()?;
-    let mut previous = conn.prepare(
-        "SELECT 1 FROM authored.revision_standing
-         WHERE kind='annotation' AND id=?1 AND root=?2 AND state=?3",
-    )?;
-    let mut remaining: i64 = conn.query_row(
-        "SELECT count(*) FROM authored.revision_standing WHERE kind='annotation'",
-        [],
-        |row| row.get(0),
-    )?;
-    standings(conn, roots, |entity, root, id, state| {
-        if !previous.exists(params![id, root, state.as_str()])? {
-            return Err(crate::StoreError::stored_data(format!(
-                "stored standing disagrees for {}",
-                entity.reference(root, Some(id))
-            )));
-        }
-        remaining -= 1;
-        Ok(())
-    })?;
-    if remaining != 0 {
-        return Err(crate::StoreError::stored_data(
-            "standing without an annotation",
-        ));
-    }
-    crate::alternates::index_existing(conn)
-}
-
 pub(crate) fn head_ids(conn: &Connection, entity: Entity, root: &str) -> Result<Vec<String>> {
     let mut heads = conn.prepare_cached(
         "SELECT id FROM authored.revision_standing WHERE kind=?1 AND root=?2 AND state='current' ORDER BY id",

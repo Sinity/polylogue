@@ -595,9 +595,8 @@ pub(crate) fn classify(
                         StoreError::NewerSchema { .. }
                             | StoreError::OtherFormat { .. }
                             | StoreError::SchemaDiffers { .. }
-                            | StoreError::ConversionRefused { .. }
                             | StoreError::OtherArchive { .. }
-                            | StoreError::EarlierLayout { .. }
+                            | StoreError::OtherLayout { .. }
                     )
                 )
             {

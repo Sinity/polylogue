@@ -168,26 +168,6 @@ pub(crate) fn insert_facts(
     Ok(roots)
 }
 
-/// Check every historical edge before publishing the converted index.
-/// Only the conversion sees a complete static population, so it can reuse
-/// checked paths even across families with missing predecessors.
-pub(crate) fn index_existing(conn: &Connection) -> Result<()> {
-    let mut roots = BTreeSet::new();
-    let mut checked = BTreeSet::new();
-    rows::visit(conn, "", None, |v| {
-        rows::check_links(conn, &v, &mut checked).map_err(|error| match error {
-            StoreError::Refused(reason) => StoreError::stored_data(format!(
-                "inconsistent alternate edge at {}: {reason}",
-                reference_string(&v.root, &v.id)
-            )),
-            error => error,
-        })?;
-        roots.insert(Entity::Alternate.key(&v.root));
-        Ok(())
-    })?;
-    current_revisions::recompute(conn, roots)
-}
-
 impl Reader<'_> {
     pub fn alternate(&self, id: &str) -> Result<Option<Alternate>> {
         rows::get(self.conn()?, id)

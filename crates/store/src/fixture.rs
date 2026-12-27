@@ -7,7 +7,6 @@ pub mod arrivals;
 pub mod authored;
 pub mod changes;
 pub mod notices;
-pub mod old_deliveries;
 pub mod options;
 pub mod query_archives;
 

@@ -13,12 +13,12 @@ Polylogue runs as one resident daemon per archive, `polylogue daemon [--until-id
 **Start.** `polylogue daemon` runs in the foreground under a service manager (a systemd user unit on Linux). In order, it:
 1. raises the open-file limit;
 2. takes the archive lock, an exclusive `flock` on `<archive>/lock` opened through the resolved directory path, and writes its pid into it; a second daemon on the same archive, by any path, exits 1 naming the pid of the daemon that has the lock;
-3. reads `archive/archive.json` and opens `inputs.db`, `authored.db`, `queries.db` and `vectors.db`, adding to each the tables added since its format number, or refuses with exit 78 when a file is newer than this build or differs from every declared schema, naming the file and what differs; the refused file is left exactly as it was, and a home in an earlier layout is refused the same way ([archive.md#evolution](archive.md#evolution));
-4. opens `index/index.db` at its saved commit numbers, emptying the table groups whose tables or rules changed, or creates the empty current index when there is none ([the index file](architecture.md#durability));
+3. reads `archive/archive.json` and opens `inputs.db`, `authored.db`, `queries.db` and `vectors.db`, running in each the numbered steps it lacks, or refuses with exit 78 when a file is newer than this build or has other tables than its version declares, naming the file and what differs; every file is inspected first, so a refusal leaves all of them as they were, and an `archive.json` of another layout is refused the same way ([archive.md#evolution](archive.md#evolution));
+4. opens `index/index.db` at its saved commit numbers, adding the tables its groups lack and emptying those whose rules changed, or creates the empty current index when there is none ([the index file](architecture.md#durability));
 5. opens the newest segment at its last recorded blob, or stops when the segment holds more than an unfinished store past it ([restoring one archive file](#restoring-one-archive-file));
 6. binds the socket, serves requests, then starts its work.
 
-Format checks leave every archive file intact; the only changes an open makes to an archive file are declared additions.
+The checks change no archive file; the only changes an open makes to one are its later numbered steps.
 
 **Readiness.** With `Type=notify` the daemon signals readiness once the socket responds to a liveness request, before catching up. The connection's thread responds without a reader or any cache, so a vector load or a full reader pool never delays readiness or the watchdog. Catching up is shown as work in `status`, never as unavailability.
 

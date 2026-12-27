@@ -8,13 +8,6 @@ use crate::source::ArchiveSchema;
 use crate::{Result, StoreError};
 use rusqlite::Connection;
 
-pub(crate) const SCHEMA: &str = "CREATE TABLE commit_identity (
-    commit_number INTEGER PRIMARY KEY,
-    identity BLOB NOT NULL CHECK(length(identity) = 16)
-) STRICT;
-INSERT INTO commit_identity(commit_number, identity)
-VALUES (coalesce((SELECT CAST(value AS INTEGER) FROM meta WHERE key='commit_number'), 0), randomblob(16));";
-
 const INPUTS: &str = "inputs_commit_identity";
 const AUTHORED: &str = "authored_commit_identity";
 const EMPTY: &str = "empty";

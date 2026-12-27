@@ -17,7 +17,7 @@ fn only_known_unrelated_changes_skip_nix_and_extension_checks() {
     assert!(needs_nix_and_extension(&[]));
     for input in [
         "flake.lock",
-        "crates/store/src/schema/snapshots/44/numbers.json",
+        "crates/store/src/schema/inputs/0002.sql",
         "extension/src/providers.js",
         "docs/example.nix",
         "Cargo.toml",

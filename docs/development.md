@@ -71,7 +71,7 @@ host runs `cargo xtask check` in a clean checkout in the locked Nix shell.
 It supplies `DEVKIT_TEST_BASE` for the merge check. Polylogue checks for ignored errors first, before formatting, generated files,
 workspace-hack, schema history and any package checks. It skips
 quick Nix and extension checks only for nonempty diffs confined to Rust
-files under `crates/` and `xtask/` (excluding store schema snapshots) and
+files under `crates/` and `xtask/` and
 Markdown under `docs/`. It builds the affected test targets and runs the affected safety
 cases selected by `MERGE_TESTS` in `xtask/src/main.rs`. These cover archive
 integrity, faults, schema changes, activation and recovery. Keep new safety

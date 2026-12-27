@@ -353,12 +353,13 @@ fn the_service_manager_sees_each_phase_and_its_steps() {
         opening,
         [
             "checking archive startup settings",
+            "checking the archive files",
             "clearing scratch",
             // inputs.db, authored.db, queries.db and vectors.db
-            "opening and checking an archive file",
-            "opening and checking an archive file",
-            "opening and checking an archive file",
-            "opening and checking an archive file",
+            "opening an archive file",
+            "opening an archive file",
+            "opening an archive file",
+            "opening an archive file",
             "reading the archive position",
             "opening and checking the installed index reader",
             "opening and checking the installed search files",

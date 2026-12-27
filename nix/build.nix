@@ -36,21 +36,21 @@ let
       doCheck = false;
     }
   );
-  # The store tests require the latest numbered snapshot to match the
-  # compiled declarations. Publish exactly those numbers for release tools.
-  snapshots = ../crates/store/src/schema/snapshots;
-  latest = lib.last (
-    lib.naturalSort (
-      lib.filter (s: builtins.match "[0-9]+" s != null) (builtins.attrNames (builtins.readDir snapshots))
-    )
-  );
-  numbers = builtins.fromJSON (builtins.readFile (snapshots + "/${latest}/numbers.json"));
+  # What a release says of the layouts it opens: each archive file's version,
+  # which is how many numbered SQL files it has, and each index group's rule.
+  # A store test holds both to what the binary does.
+  schema = ../crates/store/src/schema;
+  numbered =
+    directory:
+    lib.count (name: builtins.match "[0-9]{4}.*\\.sql" name != null) (
+      builtins.attrNames (builtins.readDir directory)
+    );
   formats = pkgs.writeText "polylogue-formats.json" (
     builtins.toJSON {
-      durable = numbers.formats;
-      rebuild = builtins.listToAttrs (
-        map (pair: lib.nameValuePair (builtins.head pair) (builtins.elemAt pair 1)) numbers.rules
+      durable = lib.genAttrs [ "inputs" "authored" "queries" "vectors" ] (
+        name: numbered (schema + "/${name}")
       );
+      rebuild = builtins.fromJSON (builtins.readFile (schema + "/index/rules.json"));
     }
   );
   # The binary runs the git it finds on PATH. The system-service wrapper
@@ -101,9 +101,8 @@ let
   checks = {
     settings = import ./checks/settings.nix { inherit pkgs; };
     formats = pkgs.runCommand "polylogue-release-formats" { } ''
-      ${pkgs.jq}/bin/jq -e --slurpfile snapshot ${snapshots}/${latest}/numbers.json '
-        (.durable == $snapshot[0].formats) and
-        (.rebuild == ($snapshot[0].rules | map({key: .[0], value: .[1]}) | from_entries)) and
+      ${pkgs.jq}/bin/jq -e '
+        (.durable | length == 4) and (.rebuild | length > 0) and
         (all(.durable[], .rebuild[]; type == "number" and . > 0))
       ' ${formats}
       cp ${formats} "$out"

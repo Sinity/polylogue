@@ -63,8 +63,8 @@ fn a_new_home_keeps_checksums_for_what_people_wrote() {
     assert_eq!(off(&archive.paths.authored_db()), Some(false));
 }
 
-/// A new home: `archive.json` names every archive file at this build's
-/// format, and every file and the index record the archive's identity.
+/// A new home: `archive.json` names every archive file, and every file and
+/// the index record the archive's identity.
 #[test]
 fn a_new_home_creates_every_archive_file_under_one_identity() {
     let dir = tempfile::tempdir().unwrap();
@@ -73,7 +73,7 @@ fn a_new_home_creates_every_archive_file_under_one_identity() {
     let json = metadata::read(&archive.paths).unwrap().unwrap();
     assert_eq!(json.mode, Mode::Standalone);
     for file in schema::ARCHIVE_FILES {
-        assert_eq!(json.formats.get(file.schema), file.format());
+        assert!(json.files.contains(&file.schema));
         let conn = Connection::open_in_memory().unwrap();
         crate::source::attach(&conn, &archive.paths, &[file.schema]).unwrap();
         let id: String = conn
@@ -123,7 +123,6 @@ fn a_new_home_creates_every_archive_file_under_one_identity() {
 fn each_archive_file_absent_is_refused_unless_never_recorded() {
     for file in schema::ARCHIVE_FILES {
         let schema = file.schema;
-        let format = file.format();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("home");
         let paths = crate::paths::HomePaths::of(&root);
@@ -143,7 +142,7 @@ fn each_archive_file_absent_is_refused_unless_never_recorded() {
         let refused = Archive::open_or_create(&root).unwrap_err().to_string();
         assert!(
             refused.contains(&format!(
-                "{}.db at format {format}, but the file is missing",
+                "archive.json names {}.db, but the file is missing",
                 schema.name()
             )),
             "{refused}"
@@ -151,51 +150,13 @@ fn each_archive_file_absent_is_refused_unless_never_recorded() {
         assert!(!schema.path(&paths).exists());
 
         let mut json = metadata::read(&paths).unwrap().unwrap();
-        json.formats.set(schema, 0);
+        json.files.remove(&schema);
         metadata::write(&paths, &json).unwrap();
         drop(Archive::open_or_create(&root).unwrap());
         assert!(schema.path(&paths).exists());
-        assert_eq!(
-            metadata::read(&paths).unwrap().unwrap().formats.get(schema),
-            format
-        );
+        let json = metadata::read(&paths).unwrap().unwrap();
+        assert!(json.files.contains(&schema));
     }
-}
-
-#[test]
-fn a_committed_addition_with_an_older_manifest_reopens() {
-    let dir = tempfile::tempdir().unwrap();
-    let (archive, lock) = Archive::open_or_create(dir.path()).unwrap();
-    let paths = archive.paths.clone();
-    drop(lock);
-    let mut json = metadata::read(&paths).unwrap().unwrap();
-    let current = json.formats.get(ArchiveSchema::Inputs);
-    json.formats.set(ArchiveSchema::Inputs, current - 1);
-    metadata::write(&paths, &json).unwrap();
-
-    drop(Archive::open_or_create(dir.path()).unwrap());
-    let reopened = metadata::read(&paths).unwrap().unwrap();
-    assert_eq!(reopened.formats.get(ArchiveSchema::Inputs), current);
-}
-
-#[test]
-fn a_home_in_the_earlier_layout_is_refused_and_left_as_it_is() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("home");
-    fs::create_dir_all(&root).unwrap();
-    fs::write(root.join("archive.db"), b"synthetic earlier archive").unwrap();
-    let error = Archive::open_or_create(&root).unwrap_err();
-    assert!(matches!(error, StoreError::EarlierLayout { .. }), "{error}");
-    let mut names: Vec<_> = fs::read_dir(&root)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name())
-        .collect();
-    names.sort();
-    assert_eq!(names, ["archive.db"]);
-    assert_eq!(
-        fs::read(root.join("archive.db")).unwrap(),
-        b"synthetic earlier archive"
-    );
 }
 
 #[test]
@@ -219,8 +180,8 @@ fn open_refuses_mode_mismatch_before_creating_files() {
     fs::create_dir_all(root.join("archive")).unwrap();
     fs::write(
         root.join("archive/archive.json"),
-        "{\"mode\":\"primary\",\"archive_id\":\"0123456789abcdef0123456789abcdef\",\
-         \"formats\":{\"inputs\":0,\"authored\":0,\"queries\":0,\"vectors\":0}}\n",
+        "{\"polylogue_archive\":1,\"mode\":\"primary\",\
+         \"archive_id\":\"0123456789abcdef0123456789abcdef\",\"files\":[]}\n",
     )
     .unwrap();
     let before = files(&root);
@@ -276,7 +237,7 @@ fn a_segment_log_without_its_record_is_refused_and_left_as_it_is() {
     // before any bytes were stored opens.
     fs::remove_file(&segment).unwrap();
     let mut json = metadata::read(&paths).unwrap().unwrap();
-    json.formats.set(ArchiveSchema::Inputs, 0);
+    json.files.remove(&ArchiveSchema::Inputs);
     metadata::write(&paths, &json).unwrap();
     Archive::open_or_create(&root).unwrap();
 }
@@ -325,14 +286,14 @@ fn a_refused_open_names_the_pid_of_the_holder() {
 }
 
 /// A refused archive file is left byte for byte as it was, in its own
-/// journal mode: the format is checked before the file is switched to WAL.
+/// journal mode: the file is inspected before it is switched to WAL.
 #[test]
 fn an_archive_file_newer_or_of_another_format_or_shape_is_refused_and_left_as_it_is() {
     let mut cases = Vec::new();
     for file in schema::ARCHIVE_FILES {
         cases.push((
             file,
-            format!("PRAGMA user_version = {}", file.format() + 1),
+            format!("PRAGMA user_version = {}", file.version() + 1),
             "newer",
         ));
         cases.push((file, "PRAGMA application_id = 7".to_owned(), "other"));
@@ -360,7 +321,7 @@ fn an_archive_file_newer_or_of_another_format_or_shape_is_refused_and_left_as_it
             "newer" => matches!(
                 error,
                 StoreError::NewerSchema { database, found, current }
-                    if database == name && current == file.format() && found == current + 1
+                    if database == name && current == file.version() && found == current + 1
             ),
             "other" => {
                 matches!(error, StoreError::OtherFormat { database, .. } if database == name)

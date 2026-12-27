@@ -11,7 +11,10 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 /// One archive file, by the schema name it is attached under.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum ArchiveSchema {
     Inputs,
     Authored,
@@ -73,24 +76,7 @@ pub(crate) fn attach_readonly(conn: &Connection, path: &Path, schema: ArchiveSch
 /// every commit synced. A writer's connection is an in-memory main plus this,
 /// so its SQL names the file's tables as every reader does.
 pub fn attach_writable(conn: &Connection, paths: &HomePaths, schema: ArchiveSchema) -> Result<()> {
-    attach_unopened(conn, paths, schema)?;
-    use_log(conn, schema.name())
-}
-
-/// Attaches one archive file writable with its journal mode untouched, so
-/// [`crate::schema::archive_file::open`] checks its format before anything
-/// changes the file; that open switches it to WAL once it is accepted.
-pub(crate) fn attach_unopened(
-    conn: &Connection,
-    paths: &HomePaths,
-    schema: ArchiveSchema,
-) -> Result<()> {
-    // Request a device-cache flush for synced commits and before SQLite
-    // recycles a synced WAL frame. NORMAL writers sync after publishing.
-    if cfg!(target_os = "macos") {
-        conn.pragma_update(None, "fullfsync", true)?;
-        conn.pragma_update(None, "checkpoint_fullfsync", true)?;
-    }
+    flush_devices(conn)?;
     let path = schema.path(paths);
     let path = path
         .to_str()
@@ -100,10 +86,20 @@ pub(crate) fn attach_unopened(
         rusqlite::params![path, schema.name()],
     )?;
     conn.pragma_update(None, "foreign_keys", true)?;
+    use_log(conn, schema.name())
+}
+
+/// Request a device-cache flush for synced commits and before SQLite recycles
+/// a synced WAL frame. NORMAL writers sync after publishing.
+pub(crate) fn flush_devices(conn: &Connection) -> Result<()> {
+    if cfg!(target_os = "macos") {
+        conn.pragma_update(None, "fullfsync", true)?;
+        conn.pragma_update(None, "checkpoint_fullfsync", true)?;
+    }
     Ok(())
 }
 
-/// Puts the attached file `name` in WAL with every commit synced.
+/// Puts the database `name` in WAL with every commit synced.
 pub(crate) fn use_log(conn: &Connection, name: &str) -> Result<()> {
     conn.execute_batch(&format!(
         "PRAGMA {name}.journal_mode=WAL; PRAGMA {name}.synchronous=FULL;"

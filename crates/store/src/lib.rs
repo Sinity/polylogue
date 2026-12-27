@@ -154,45 +154,35 @@ pub enum StoreError {
         found: u32,
         current: u32,
     },
-    /// A database at an older version, or at this version with other tables.
-    /// Nothing converts it.
+    /// A file that is not this database of this Polylogue. Nothing converts it.
     #[error(
         "{database}.db at version {found} is not in this Polylogue build's format; \
          it is left as it was"
     )]
     OtherFormat { database: &'static str, found: u32 },
     /// An archive file holds what cannot be rebuilt, so it is never set
-    /// aside: a schema that its additions cannot bring to this build's is refused.
+    /// aside: other tables than its version declares are refused.
     #[error(
-        "{database}.db has a schema this Polylogue build cannot reach by adding tables \
-         ({difference}); it is left as it was"
+        "{database}.db does not have the tables of its version {found} ({difference}); \
+         it is left as it was"
     )]
     SchemaDiffers {
         database: &'static str,
+        found: u32,
         difference: String,
-    },
-    /// A row an addition's conversion cannot read; the whole open rolls
-    /// back and the file stays at its format.
-    #[error(
-        "{database}.db: {row} cannot be converted to this Polylogue build's format ({problem}); \
-         it is left as it was"
-    )]
-    ConversionRefused {
-        database: &'static str,
-        row: String,
-        problem: String,
     },
     /// An archive file of another archive than `archive.json` names.
     #[error(
         "{database}.db belongs to another archive than archive.json names; it is left as it was"
     )]
     OtherArchive { database: &'static str },
-    /// A home in the layout before `archive/`, `index/` and `scratch/`.
+    /// An `archive.json` of another layout than this build's.
     #[error(
-        "{path} is an archive in an earlier layout, which this build does not read; \
-         it is left as it was; start a new home and let it capture the source files"
+        "{} does not describe an archive of this Polylogue version; it is left as it was; \
+         choose another home for a new archive",
+        .path.display()
     )]
-    EarlierLayout { path: String },
+    OtherLayout { path: std::path::PathBuf },
     /// The index's `base` or `parse` group differs from this build's: it
     /// starts empty.
     #[error(
@@ -404,9 +394,8 @@ impl StoreError {
             Self::NewerSchema { .. } => Code::Refused,
             Self::OtherFormat { .. } => Code::Refused,
             Self::SchemaDiffers { .. } => Code::Refused,
-            Self::ConversionRefused { .. } => Code::Refused,
             Self::OtherArchive { .. } => Code::Refused,
-            Self::EarlierLayout { .. } => Code::Refused,
+            Self::OtherLayout { .. } => Code::Refused,
             Self::IndexStartsEmpty => Code::IndexBuilding,
             Self::BlobCorrupt(_) => Code::BlobCorrupt,
             Self::Counts(_) => Code::Internal,
@@ -461,9 +450,8 @@ impl polylogue_model::HasCause for StoreError {
             Self::NewerSchema { .. } => Cause::StoredData,
             Self::OtherFormat { .. } => Cause::StoredData,
             Self::SchemaDiffers { .. } => Cause::StoredData,
-            Self::ConversionRefused { .. } => Cause::StoredData,
             Self::OtherArchive { .. } => Cause::StoredData,
-            Self::EarlierLayout { .. } => Cause::StoredData,
+            Self::OtherLayout { .. } => Cause::StoredData,
             Self::IndexStartsEmpty => Cause::Transient,
             Self::BlobCorrupt(_) => Cause::StoredData,
             Self::Counts(_) => Cause::Content,

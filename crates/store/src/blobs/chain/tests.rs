@@ -20,7 +20,9 @@ impl Fixture {
         let catalog = dir.path().join("inputs.db");
         let created = Connection::open(&catalog).unwrap();
         created.pragma_update(None, "journal_mode", "wal").unwrap();
-        created.execute_batch(crate::schema::INPUTS.base).unwrap();
+        created
+            .execute_batch(&crate::schema::INPUTS.steps.concat())
+            .unwrap();
         drop(created);
         let conn = Connection::open_in_memory().unwrap();
         conn.execute("ATTACH DATABASE ?1 AS inputs", [catalog.to_str().unwrap()])
