@@ -1123,6 +1123,7 @@ pub static ORIGINS: &[OriginSpec] = &[
     OriginSpec {
         name: crate::hook_spool::ORIGIN,
         parts: parts!(crate::hook_spool::PART, crate::hook_spool::ENVELOPE_PART),
+        narrow_change: Some(crate::hook_spool::ENVELOPE_CHANGE),
         arrival: Arrival::Spool,
         route: Route::Recorded,
         root: Root::STATE,
@@ -1565,6 +1566,7 @@ pub static ORIGINS: &[OriginSpec] = &[
             crate::claude_code::PART,
             crate::codex::PART,
             crate::hook_spool::PART,
+            crate::hook_spool::ENVELOPE_PART,
             crate::inline_bytes::PART
         ),
         recognize_lines: Some(crate::harness_stream::recognize_lines),
@@ -1578,6 +1580,7 @@ pub static ORIGINS: &[OriginSpec] = &[
             crate::claude_code::PART,
             crate::codex::PART,
             crate::hook_spool::PART,
+            crate::hook_spool::ENVELOPE_PART,
             crate::inline_bytes::PART
         ),
         arrival: Arrival::Spool,

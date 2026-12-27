@@ -126,7 +126,8 @@ fn fit_describes_unseen_sessions_and_regenerates_them_and_notices_another_worklo
     // path makes them shorter. A short shell command would hold 200.
     assert!((350.0..600.0).contains(&half), "{half}");
     assert!(share("step.after_call", "call") > 0.65);
-    assert!(share("step.after_response", "prompt") > 0.4);
+    // Steps in no order would follow a response as often as they occur.
+    assert!(share("step.after_response", "prompt") > 2.0 * share("step.kind", "prompt"));
 
     let again = dir.path().join("again");
     population(&profile, 200, 9, &again);

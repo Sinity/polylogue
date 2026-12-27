@@ -407,3 +407,59 @@ fn both_prompt_payload_spellings_preserve_the_same_session_and_paste_evidence() 
         }
     }
 }
+
+/// What version 2 stored of a line's fields says what version 3 would, so
+/// the lines written before it are not read again. Version 2's declaration
+/// was this one without the harness's counters.
+#[test]
+fn lines_without_harness_counters_take_the_new_version_unread() {
+    let line = |extra: Json| {
+        let mut line = json!({"event_id":"one","event":"Stop","provider":"codex",
+            "session_id":"session","at_ns":1,"boot_id":"boot","later":"unknown",
+            "payload":{"harness_usage":1}});
+        for (key, value) in extra.as_object().unwrap() {
+            line[key.as_str()] = value.clone();
+        }
+        let step = run(
+            &HookSpool::default(),
+            &mut NoState::default(),
+            &lines(&[line]),
+            0,
+        )
+        .unwrap();
+        (
+            step.counts.held_fields[0].clone(),
+            step.counts.unexpected_fields,
+        )
+    };
+    let version_2 = |now: &polylogue_model::HeldFields| {
+        let mut places: Vec<(String, Json)> = serde_json::from_str(&now.declaration).unwrap();
+        let mut held: Vec<bool> = (0..places.len())
+            .map(|bit| now.held[bit / 8] & (1 << (bit % 8)) != 0)
+            .collect();
+        let added = places
+            .iter()
+            .position(|(path, _)| path == "/harness_usage")
+            .unwrap();
+        places.remove(added);
+        held.remove(added);
+        let mut bits = vec![0_u8; held.len().div_ceil(8)];
+        for (bit, _) in held.iter().enumerate().filter(|(_, held)| **held) {
+            bits[bit / 8] |= 1 << (bit % 8);
+        }
+        polylogue_model::HeldFields {
+            declaration: serde_json::to_string(&places).unwrap(),
+            held: bits,
+            ..now.clone()
+        }
+    };
+    let [(kind, fields)] = ENVELOPE_CHANGE.fields else {
+        panic!("one declaration changed");
+    };
+    let (held, unexpected) = line(json!({}));
+    assert_eq!(held.record_kind, *kind);
+    assert_eq!(
+        fields.restate(&version_2(&held), unexpected.clone()),
+        Some((held, unexpected))
+    );
+}

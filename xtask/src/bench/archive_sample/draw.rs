@@ -249,16 +249,14 @@ impl Units {
                         .map(|&s| census.sessions[s].origin.clone())
                 })
                 .unwrap_or_default();
-            unit.key = unit
-                .inputs
-                .iter()
-                .map(|&i| census.inputs[i].id.as_str())
-                .chain(
-                    unit.sessions
-                        .iter()
-                        .map(|&s| census.sessions[s].id.as_str()),
-                )
+            // An input's ID follows the path it was stored from, so the
+            // same sessions at another path would be drawn otherwise.
+            let sessions = unit.sessions.iter();
+            let inputs = unit.inputs.iter();
+            unit.key = sessions
+                .map(|&s| census.sessions[s].id.as_str())
                 .min()
+                .or_else(|| inputs.map(|&i| census.inputs[i].id.as_str()).min())
                 .unwrap_or_default()
                 .to_owned();
         }

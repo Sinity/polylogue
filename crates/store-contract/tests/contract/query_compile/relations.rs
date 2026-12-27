@@ -241,7 +241,7 @@ fn groups_aggregate_original_rows_after_field_selection() {
             &fixture,
             "sessions | fields repo as region, input_tokens as n | group by region | agg sum(n) as total | where count > 1"
         ),
-        [json!({"region":"east", "count":2, "total":4, "unknown_n":0})]
+        [json!({"region":"east", "count":2, "total":4, "unknown_n":0, "partial_n":0})]
     );
 }
 
@@ -282,7 +282,7 @@ fn aggregate_outputs_reject_collisions_and_keep_shared_evidence_once() {
     );
     assert_eq!(
         rows(&fixture(), query),
-        vec![json!({"sum_n":9,"count_n":3,"unknown_n":0})]
+        vec![json!({"sum_n":9,"count_n":3,"unknown_n":0,"partial_n":0})]
     );
 }
 
