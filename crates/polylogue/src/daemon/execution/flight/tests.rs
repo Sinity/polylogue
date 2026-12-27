@@ -66,3 +66,31 @@ fn dispatcher_accounting_cost() {
     assert!(final_state.completed >= before + 20_000);
     assert_eq!(final_state.samples.len(), KEEP);
 }
+
+#[test]
+fn detailed_status_links_completed_reads_without_their_arguments() {
+    use crate::test_daemon::Call;
+    use serde_json::json;
+    let service = crate::test_daemon::start("synthetic capture");
+    let daemon = &service.daemon;
+    let plain = Call::new("status", json!({})).answer(daemon);
+    assert!(plain.value().unwrap()["flight"].is_null());
+    let before = snapshot().completed;
+    for _ in 0..16 {
+        let reply = Call::new("rows", json!({"selection":"syntheticneedle"})).answer(daemon);
+        assert!(reply.value().is_some(), "{reply:?}");
+    }
+    let detailed = Call::new("status", json!({"details":true})).answer(daemon);
+    let flight = &detailed.value().unwrap()["flight"];
+    assert!(!flight.to_string().contains("syntheticneedle"));
+    let observed: Flight = serde_json::from_value(flight.clone()).unwrap();
+    assert!(observed.completed >= before + 16);
+    assert!(observed.latency.iter().any(|row| row.operation == "rows"));
+    assert!(
+        observed
+            .samples
+            .iter()
+            .any(|s| s.operation == "rows" && !s.intervals_us.is_empty())
+    );
+    eprintln!("synthetic flight={flight}");
+}
