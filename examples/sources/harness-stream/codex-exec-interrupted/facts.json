@@ -1,0 +1,23 @@
+{
+  "sessions": [
+    {
+      "id": "codex:0199a1b2-0000-7000-8000-000000000001",
+      "kind": "main",
+      "messages": []
+    }
+  ],
+  "counts": {
+    "records": 7,
+    "used": {
+      "thread.started": 1,
+      "turn.started": 1,
+      "item.completed": 2
+    },
+    "skipped": {
+      "item.started: its completion, or the stream's end, carries the item": 2
+    },
+    "unreadable": {
+      "?: malformed JSON: expected value at line 1 column 1": 1
+    }
+  }
+}

@@ -279,6 +279,9 @@ pub const HOOK_PREFIX: &str = "hook_";
 pub const PROCESS_PREFIX: &str = "process_";
 pub const REGISTRY_PREFIX: &str = "registry_";
 pub const GIT_PREFIX: &str = "git_";
+/// Events of a harness's native event stream. They record what the harness
+/// said and set no live state: the registry route states a hosted session's.
+pub const STREAM_PREFIX: &str = "stream_";
 
 /// The checkout observation recorded by a hook. Older captures put the
 /// reason among all missing observations instead of on the observation.

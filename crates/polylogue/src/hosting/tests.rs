@@ -389,6 +389,106 @@ fn status_lines(spool: &Path) -> Vec<(String, Option<String>)> {
     out
 }
 
+/// The lines of the `stream` route, in writing order.
+fn stream_lines(spool: &Path) -> Vec<Value> {
+    let Ok(entries) = std::fs::read_dir(spool.join("stream")) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .flat_map(|entry| {
+            let text = std::fs::read_to_string(entry.path()).unwrap();
+            text.lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect::<Vec<Value>>()
+        })
+        .collect()
+}
+
+/// The agent's stream is spooled with its turn and process: finished
+/// messages whole, ticks as counts, a line that is no message as a stated
+/// gap, and the end with the turn it left open.
+#[test]
+fn a_hosted_stream_records_its_own_facts_once_and_states_its_gaps() {
+    let agent = r#"#!/bin/sh
+n=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"user"'*)
+      n=$((n+1))
+      printf '{"type":"system","subtype":"init","uuid":"i%s","model":"synthetic"}\n' "$n"
+      printf 'not a message\n'
+      printf '{"type":"stream_event","uuid":"t%s","event":{"delta":"spo"}}\n' "$n"
+      printf '{"type":"assistant","uuid":"a%s","message":{"content":"spoken text"}}\n' "$n"
+      [ "$n" -eq 2 ] || printf '{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"c1","input":{"command":"ls"}}}\n' ;;
+    *'"behavior":"allow"'*) printf '{"type":"result","subtype":"success","uuid":"e1","result":"spoken text","num_turns":1}\n' ;;
+  esac
+done
+"#;
+    let protocol = StdioProtocol::ClaudeStreamJson;
+    let mut hosting = Hosting::start("claude-code", protocol, agent, Some("s1"));
+    let (client, hello) = hosting.connect();
+    client.send_before("private words", "d1", None).unwrap();
+    wait_until("the permission", || client.request().unwrap().is_some());
+    client.answer(&question(&client), true, None).unwrap();
+    let recorded = |event: &str| {
+        let lines = stream_lines(hosting.spool());
+        lines.iter().filter(|line| line["event"] == event).count()
+    };
+    wait_until("the first turn's result", || recorded("result") == 1);
+    client.send_before("more", "d2", None).unwrap();
+    wait_until("the second turn's output", || recorded("message") == 2);
+    hosting.quit();
+
+    let lines = stream_lines(hosting.spool());
+    let said: Vec<_> = lines
+        .iter()
+        .map(|line| {
+            let turn = line["payload"]["turn_ref"].as_str().unwrap_or("-");
+            let turn = turn.rsplit('.').next().unwrap();
+            (line["event"].as_str().unwrap(), turn)
+        })
+        .collect();
+    assert_eq!(
+        said,
+        [
+            ("prompt", "1"),
+            ("init", "1"),
+            ("unreadable_output", "1"),
+            ("message", "1"),
+            ("control_request", "1"),
+            ("answer", "1"),
+            ("result", "1"),
+            ("prompt", "2"),
+            ("unreadable_output", "2"),
+            ("message", "2"),
+            ("closed", "2"),
+        ]
+    );
+    assert_eq!(lines[0]["payload"]["delivery"], "d1");
+    assert_eq!(lines[0]["payload"]["text"], "private words");
+    assert_eq!(lines[2]["payload"]["bytes"], 13);
+    assert_eq!(lines[3]["event_id"], "a1");
+    let said = &lines[3]["payload"]["message"]["message"]["content"];
+    assert_eq!(said, "spoken text");
+    assert_eq!(lines[6]["event_id"], "e1");
+    let counted = &lines[6]["payload"]["not_recorded"];
+    assert_eq!(*counted, json!({"stream_event": 1}));
+    assert_eq!(lines[10]["payload"]["turn_open"], true);
+    assert_eq!(
+        lines[10]["payload"]["not_recorded"],
+        json!({"init_unchanged": 1, "stream_event": 1})
+    );
+    let process = crate::live_events::boot_id();
+    for line in &lines {
+        assert_eq!(line["route"], "stream");
+        assert_eq!(line["session_id"], "s1");
+        assert_eq!(line["payload"]["connection"], json!(hello.incarnation));
+        assert_eq!(line["payload"]["boot_id"], json!(process));
+        assert!(line["payload"]["pid"].is_u64());
+    }
+}
+
 struct Hosting {
     dir: tempfile::TempDir,
     config: HostConfig,

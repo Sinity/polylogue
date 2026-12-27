@@ -35,6 +35,7 @@ mod codex;
 mod commits;
 mod pending;
 mod platform;
+mod stream;
 mod usage;
 pub(crate) use codex::{
     CodexConnection, CodexReach, CodexRefusal, CodexStatus, CodexUnsure, WaitOutcome,
@@ -42,6 +43,7 @@ pub(crate) use codex::{
 pub(crate) use commits::CommitWatcher;
 pub(crate) use pending::{PendingLines, SharedStatus};
 pub(crate) use platform::pidfd;
+pub(crate) use stream::StreamFacts;
 pub(crate) use usage::read_usage;
 
 #[cfg(test)]
@@ -229,7 +231,7 @@ fn arguments(proc_root: &Path, pid: u32) -> Option<Vec<String>> {
     )
 }
 
-/// One line for the spool: `route` is `process` or `registry`.
+/// One line for the spool, whose directory `route` names.
 pub(crate) fn line(
     route: &str,
     event: &str,
@@ -926,6 +928,11 @@ pub(crate) fn run(
         std::sync::Arc::clone(&daemon.live_spool),
     );
     let mut git_lines = PendingLines::new("git", "git", std::sync::Arc::clone(&daemon.live_spool));
+    let mut stream_lines = PendingLines::new(
+        "stream",
+        "codex-stream",
+        std::sync::Arc::clone(&daemon.live_spool),
+    );
     let mut live_clock = LiveClock::default();
     let mut commit_watcher = CommitWatcher::default();
     let commits = daemon.writer().content_and_authored_commits();
@@ -968,7 +975,11 @@ pub(crate) fn run(
                 Err(error) => polylogue_store::log!(warning, "live clock update failed: {error}"),
             }
         }
+        // Taken in even when nothing is recorded: a hosted thread's messages
+        // would otherwise pile up until its next act.
+        let hosted_lines = daemon.acts.stream_lines();
         if record {
+            stream_lines.append(&paths.spool, &boot, &hosted_lines).ok();
             let mut process_lines = watcher.update_roots(&roots, now);
             if refresh_due || !process_lines.is_empty() {
                 let instructions = watcher.instructions();
@@ -1024,6 +1035,7 @@ pub(crate) fn run(
                     result,
                     registry_lines.append(&paths.spool, &boot, &[]),
                     git_lines.append(&paths.spool, &boot, &[]),
+                    stream_lines.append(&paths.spool, &boot, &daemon.acts.stream_lines()),
                 ] {
                     if let Err(error) = result {
                         failure.get_or_insert(error);
