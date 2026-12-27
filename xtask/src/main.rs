@@ -333,12 +333,15 @@ fn main() -> ExitCode {
         }),
         Cli::Check { base } => run("check", &base_arguments(base.reference()), |run| {
             let changes = affected_changes(run, &base)?;
-            fmt_check(run)?;
-            run.step("generated files", |_| Ok(generate(true)?))?;
-            workspace_hack(run)?;
             let merge_base = std::env::var("DEVKIT_TEST_BASE")
                 .ok()
                 .filter(|base| !base.is_empty());
+            if merge_base.is_some() {
+                run.ignored_errors()?;
+            }
+            fmt_check(run)?;
+            run.step("generated files", |_| Ok(generate(true)?))?;
+            workspace_hack(run)?;
             let check_packages = match &merge_base {
                 Some(reference) => {
                     let diff = Changes::capture(&run.root, reference, &run.tree)?;
@@ -374,7 +377,6 @@ fn main() -> ExitCode {
                 // Only the host supplies this base. Devkit intersects it with
                 // our filter and clears it for children and isolated retries.
                 if merge_base.is_some() {
-                    run.ignored_errors()?;
                     eprintln!(
                         "Pre-release merge check: building affected tests, running {MERGE_TESTS}. Clippy and ordinary Rust tests deferred to scheduled master CI."
                     );

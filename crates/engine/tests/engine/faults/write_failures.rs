@@ -281,10 +281,17 @@ fn import_and_settle(engine: &mut polylogue_engine::Engine, export: &std::path::
 
 /// What a reader sees of the scenario's sessions.
 fn kill_scenario_view(w: &ClaudeHome) -> Vec<Vec<polylogue_model::bundle::Record>> {
-    std::iter::once("claude-code:watched".to_owned())
-        .chain((0..6).map(|n| format!("chatgpt:c{n}")))
-        .map(|id| w.export(&id))
-        .collect()
+    w.read(|reader| {
+        std::iter::once("claude-code:watched".to_owned())
+            .chain((0..6).map(|n| format!("chatgpt:c{n}")))
+            .map(|id| {
+                polylogue_testkit::session_bundle(
+                    reader,
+                    &polylogue_model::SessionId::parse(&id).unwrap(),
+                )
+            })
+            .collect()
+    })
 }
 
 /// What the archive holds after the scenario, apart from times and the
@@ -354,7 +361,12 @@ fn scenario_record(w: &ClaudeHome) -> ScenarioRecord {
             polylogue_store::blobs::read(&catalog, &store, &hash).unwrap()
         })
         .collect();
-    let status = w.read(|reader| reader.status());
+    let (status, files) = w.read(|reader| {
+        Ok((
+            reader.status()?,
+            reader.file_counts(&polylogue_engine::parser_contracts())?,
+        ))
+    });
     ScenarioRecord {
         commit_numbers,
         revisions,
@@ -365,7 +377,7 @@ fn scenario_record(w: &ClaudeHome) -> ScenarioRecord {
             status.documents,
             status.totals.unwrap().tool_calls,
         ),
-        files: w.read(|reader| reader.file_counts(&polylogue_engine::parser_contracts())),
+        files,
     }
 }
 
@@ -394,24 +406,40 @@ fn killed_child() {
     std::process::exit(87);
 }
 
-// The three tests share the declared inventory: two take the points of their
-// areas, and the last every other one. Each restart has its own durable
-// directory, so the harness can schedule them independently.
-fn write_point(point: &str) -> bool {
-    matches!(point.split('.').next(), Some("index" | "write"))
+// Partition every declared point, including new ones, so nextest can
+// schedule the durable restart scenarios independently.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Area {
+    Capture,
+    Write,
+    Commit,
+    Search,
+    Read,
+    Other,
 }
 
-fn capture_point(point: &str) -> bool {
-    matches!(
-        point.split('.').next(),
-        Some("capture" | "segment" | "summary")
-    )
+fn area(point: &str) -> Option<Area> {
+    Some(match point.split_once('.').unwrap_or((point, "")) {
+        // This wait races with shard publication. search_publication.rs
+        // drives the contention deterministically.
+        ("search", "waiting_for_snapshot") => return None,
+        ("search", _) => Area::Search,
+        ("capture" | "segment" | "summary", _) => Area::Capture,
+        ("write", name)
+            if name.ends_with("commit") || name.ends_with("sync") || name.ends_with("answered") =>
+        {
+            Area::Commit
+        }
+        ("write" | "index", _) => Area::Write,
+        ("bytes" | "catch_up" | "parse" | "parser" | "read", _) => Area::Read,
+        _ => Area::Other,
+    })
 }
 
 #[test]
 fn restart_after_kill_at_capture_points() {
     check_restarts(
-        capture_point,
+        Area::Capture,
         &[
             "capture.after_commit",
             "capture.between_put_and_commit",
@@ -428,50 +456,69 @@ fn restart_after_kill_at_capture_points() {
 #[test]
 fn restart_after_kill_at_write_points() {
     check_restarts(
-        write_point,
+        Area::Write,
         &[
-            "write.archive_commit",
-            "write.archive_sync",
-            "write.batch_answered",
-            "write.batch_commit",
             "write.catch_up_rows",
             "write.coverage",
             "write.enqueued",
-            "write.index_commit",
             "write.input",
             "write.unit_rows",
         ],
     );
 }
 
-/// Points reached only when another thread holds a lock at that instant.
-/// The scenario's own snapshot captures race with its shard publication, so
-/// whether a run reaches one depends on scheduling; the wait itself is
-/// driven deterministically in `search_publication.rs`.
-fn contended_point(point: &str) -> bool {
-    point == "search.waiting_for_snapshot"
+#[test]
+fn restart_after_kill_at_commit_points() {
+    check_restarts(
+        Area::Commit,
+        &[
+            "write.archive_commit",
+            "write.archive_sync",
+            "write.batch_answered",
+            "write.batch_commit",
+            "write.index_commit",
+        ],
+    );
 }
 
 #[test]
-fn restart_after_kill_at_other_points() {
+fn restart_after_kill_at_search_points() {
     check_restarts(
-        |point| !write_point(point) && !capture_point(point) && !contended_point(point),
+        Area::Search,
         &[
-            "bytes.rows",
-            "catch_up.list",
-            "export.delivery",
-            "import.rows",
-            "parse",
-            "parser.checkpoint",
-            "read.source_range",
-            "read.watched_inputs",
-            "repo_lookup.refresh",
             "search.before_apply",
             "search.before_pin",
             "search.before_queue",
             "search.read_queue",
             "search.sync",
             "search.wait_settle",
+        ],
+    );
+}
+
+#[test]
+fn restart_after_kill_at_read_points() {
+    check_restarts(
+        Area::Read,
+        &[
+            "bytes.rows",
+            "catch_up.list",
+            "parse",
+            "parser.checkpoint",
+            "read.source_range",
+            "read.watched_inputs",
+        ],
+    );
+}
+
+#[test]
+fn restart_after_kill_at_other_points() {
+    check_restarts(
+        Area::Other,
+        &[
+            "export.delivery",
+            "import.rows",
+            "repo_lookup.refresh",
             "source.walk",
             "watch.event",
             "watch.roots",
@@ -483,7 +530,7 @@ fn restart_after_kill_at_other_points() {
 /// archive and index the next start continues from: running the scenario
 /// again gives what an uninterrupted run gives.
 #[allow(unsafe_code)]
-fn check_restarts(include: fn(&str) -> bool, expected: &[&str]) {
+fn check_restarts(group: Area, expected: &[&str]) {
     let clean = ClaudeHome::new();
     let export = kill_scenario(&clean);
     // The uninterrupted run records which points the scenario reaches. A
@@ -491,7 +538,7 @@ fn check_restarts(include: fn(&str) -> bool, expected: &[&str]) {
     let included: Vec<&str> = fault::DECLARED_POINTS
         .iter()
         .copied()
-        .filter(|point| include(point))
+        .filter(|point| area(point) == Some(group))
         .collect();
     for &point in &included {
         fault::arm(point, "", Action::Record, 0, 1);
@@ -507,7 +554,7 @@ fn check_restarts(include: fn(&str) -> bool, expected: &[&str]) {
     fault::clear();
     let view = kill_scenario_view(&clean);
     assert!(view.iter().all(|records| !records.is_empty()));
-    let polylogue_model::bundle::Record::Session(row) = &clean.export("chatgpt:c2")[0] else {
+    let polylogue_model::bundle::Record::Session(row) = &view[3][0] else {
         panic!("missing session");
     };
     assert_eq!(row.session.title.as_ref().unwrap().text, "T");
