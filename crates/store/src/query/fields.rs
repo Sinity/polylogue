@@ -725,20 +725,104 @@ pub(crate) fn process_io_unavailable(a: &Aliases) -> String {
     )
 }
 
-/// The measured call a tool call row is. A subagent's hooks name the session
-/// that spawned it, so its calls are looked for there as well.
+/// The measured call a tool call row is.
 fn measured_call(a: &Aliases, value: &str) -> String {
     format!(
-        "(SELECT {value} FROM live_call c WHERE c.call_id = {t}.call_id \
-          AND (c.session_pk = {t}.session_pk OR c.session_pk IN (\
+        "(SELECT {value} FROM live_call c WHERE {of} \
+          ORDER BY c.session_pk <> {t}.session_pk, c.session_pk LIMIT 1)",
+        of = hook_rows_of("c", &a.t),
+        t = a.t
+    )
+}
+
+/// The rows `r` of a table of hook readings that are of the tool call `t`. A
+/// subagent's hooks name the session that spawned it, so its calls are looked
+/// for there as well.
+pub(crate) fn hook_rows_of(r: &str, t: &str) -> String {
+    format!(
+        "{r}.call_id = {t}.call_id \
+          AND ({r}.session_pk = {t}.session_pk OR {r}.session_pk IN (\
             WITH RECURSIVE spawner(id) AS (\
               SELECT l.parent_id FROM session_link l WHERE l.kind = 'spawn' \
                 AND l.child_id = (SELECT cs.id FROM session cs WHERE cs.pk = {t}.session_pk) \
               UNION SELECT l.parent_id FROM spawner JOIN session_link l \
                 ON l.child_id = spawner.id AND l.kind = 'spawn') \
-            SELECT ps.pk FROM spawner JOIN session ps ON ps.id = spawner.id)) \
-          ORDER BY c.session_pk <> {t}.session_pk, c.session_pk LIMIT 1)",
-        t = a.t
+            SELECT ps.pk FROM spawner JOIN session ps ON ps.id = spawner.id))"
+    )
+}
+
+/// Another call holds the entry `h` too, or may: it ran at the same time and
+/// its own window on that log, or on one it did not name, is not known.
+fn head_move_overlapped(h: &str) -> String {
+    let other =
+        |r: &str| format!("({r}.session_pk <> {h}.session_pk OR {r}.call_id <> {h}.call_id)");
+    // A short call that ended after the window began ended at most an hour
+    // after the window did, which bounds the search; long ones are few.
+    let unread = |when: &str| {
+        format!(
+            "EXISTS (SELECT 1 FROM live_head_window hw JOIN live_head_window u \
+              ON u.log IN (hw.log, '') AND u.unavailable IS NOT NULL AND {when} \
+              AND u.ended_at >= hw.started_at AND coalesce(u.started_at, u.ended_at) <= hw.ended_at \
+              WHERE hw.session_pk = {h}.session_pk AND hw.call_id = {h}.call_id \
+              AND hw.log = {h}.log AND {})",
+            other("u")
+        )
+    };
+    format!(
+        "(EXISTS (SELECT 1 FROM live_head_move o WHERE o.log = {h}.log \
+            AND o.position = {h}.position AND o.after_id = {h}.after_id AND {}) \
+          OR {} OR {})",
+        other("o"),
+        unread("u.ended_at <= hw.ended_at + 3600000"),
+        unread("u.ended_at - u.started_at >= 3600000"),
+    )
+}
+
+/// The commits the call's own output reported, among those that appeared.
+fn head_move_reported(h: &str, t: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM commit_link cl WHERE cl.session_pk = {t}.session_pk \
+          AND cl.evidence_block_pk = {t}.call_block_pk \
+          AND substr({h}.after_id, 1, length(cl.commit_hash)) = cl.commit_hash)"
+    )
+}
+
+/// The commits that appeared in a HEAD log during a call, in the log's order.
+fn tool_call_head_commits(a: &Aliases) -> String {
+    format!(
+        "(SELECT group_concat(id, ' ') FROM (SELECT h.after_id AS id FROM live_head_move h \
+          WHERE {} AND h.creates ORDER BY h.log, h.position))",
+        hook_rows_of("h", &a.t)
+    )
+}
+
+/// What is known of who made them. The weakest answer of several stands.
+fn tool_call_head_attribution(a: &Aliases) -> String {
+    let t = &a.t;
+    let moves = format!(
+        "FROM live_head_move h WHERE {} AND h.creates",
+        hook_rows_of("h", t)
+    );
+    let windows = format!("FROM live_head_window w WHERE {}", hook_rows_of("w", t));
+    let reported = head_move_reported("h", t);
+    let overlapped = head_move_overlapped("h");
+    format!(
+        "(CASE WHEN EXISTS (SELECT 1 {moves}) THEN \
+            CASE WHEN EXISTS (SELECT 1 {moves} AND NOT {reported} AND {overlapped}) THEN 'overlapped' \
+                 WHEN EXISTS (SELECT 1 {moves} AND NOT {reported}) THEN 'during' \
+                 ELSE 'reported' END \
+          WHEN NOT EXISTS (SELECT 1 {windows}) \
+            OR EXISTS (SELECT 1 {windows} AND w.unavailable IS NOT NULL) THEN 'unmeasured' \
+          ELSE 'none' END)"
+    )
+}
+
+/// Why it is not known what happened to HEAD during a call.
+fn tool_call_head_unavailable(a: &Aliases) -> String {
+    let windows = format!("FROM live_head_window w WHERE {}", hook_rows_of("w", &a.t));
+    format!(
+        "(CASE WHEN NOT EXISTS (SELECT 1 {windows}) THEN 'no hook read a HEAD log around it' \
+          ELSE (SELECT w.unavailable {windows} AND w.unavailable IS NOT NULL ORDER BY w.log LIMIT 1) END)"
     )
 }
 

@@ -213,5 +213,19 @@ impl Session {
     }
 }
 
+/// The event kind of a harness's statement that its session has a page of its
+/// own at a provider: `{"url": …}`.
+pub const SESSION_URL_EVENT: &str = "session_url";
+
+/// The page of a Claude Code session, `https://claude.ai/code/session_ID`, in
+/// the one form it is stored in. The ID is the page's own: which session has
+/// the page is for that session's transcript to say.
+pub fn session_url(text: &str) -> Option<String> {
+    let address = text.split(['?', '#']).next()?;
+    let address = address.strip_suffix('/').unwrap_or(address);
+    let id = address.strip_prefix("https://claude.ai/code/session_")?;
+    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric())).then(|| address.to_owned())
+}
+
 #[cfg(test)]
 mod tests;

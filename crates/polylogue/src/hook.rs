@@ -1116,13 +1116,23 @@ fn run_event(
     until: Instant,
     output: impl FnOnce(Harness, &str, &str) -> bool,
 ) -> ExitCode {
-    let observed = environment::snapshot(
+    let mut observed = environment::snapshot(
         role(harness, event),
         &payload,
         &environment::Environment::observe(&startup.config.identity.host, &startup.hook),
         &startup.config.paths,
         until,
     );
+    let when = match role(harness, event) {
+        Some(HookRole::ToolStart) => Some(head_log::When::Before),
+        Some(HookRole::ToolEnd | HookRole::ToolFailure) => Some(head_log::When::After {
+            now: startup.client.clock.now().as_second(),
+        }),
+        _ => None,
+    };
+    if let Some(logs) = when.and_then(|when| head_log::read(&payload, when, until)) {
+        observed[polylogue_model::live::head_log::HEAD_LOG] = json!(logs);
+    }
     let spool = startup
         .engine
         .spool_dir(polylogue_sources::hook_spool::ORIGIN);
@@ -1387,6 +1397,7 @@ fn permission_output(data: &Value) -> Option<Value> {
 
 pub(crate) mod environment;
 pub(crate) mod event_session;
+mod head_log;
 use event_session::EventUse;
 pub(crate) mod handed_over;
 mod settings;

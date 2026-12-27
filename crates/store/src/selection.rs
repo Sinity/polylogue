@@ -1059,10 +1059,11 @@ impl Reader<'_> {
                 0 => {
                     return Err(StoreError::Selection {
                         code: polylogue_model::Code::NotFound,
-                        message: format!(
-                            "no session or message has an ID starting {:?}",
-                            check.word
-                        ),
+                        message: if check.word.starts_with("https://") {
+                            format!("no recorded session says that {} is its page", check.word)
+                        } else {
+                            format!("no session or message has an ID starting {:?}", check.word)
+                        },
                     });
                 }
                 _ => {

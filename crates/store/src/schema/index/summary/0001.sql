@@ -155,11 +155,21 @@ CREATE TABLE commit_link (
   session_pk        INTEGER NOT NULL REFERENCES session(pk),
   commit_hash       TEXT NOT NULL,
   evidence_block_pk INTEGER REFERENCES block(pk) ON DELETE CASCADE,
-  evidence          TEXT NOT NULL,           -- commit-output | trailer | codex-git
+  evidence          TEXT NOT NULL,           -- commit-output
   row_key           BLOB,
   PRIMARY KEY (session_pk, commit_hash)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX commit_link_block ON commit_link(evidence_block_pk) WHERE evidence_block_pk IS NOT NULL;
+
+-- One page a session's own transcript says it has at the provider. Not an
+-- alias: a session can change its page, and a resumed copy can state the same.
+CREATE TABLE session_url (
+  session_pk        INTEGER NOT NULL REFERENCES session(pk),
+  url               TEXT NOT NULL,
+  row_key           BLOB NOT NULL,
+  PRIMARY KEY (session_pk, url)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX session_url_url ON session_url(url);
 
 -- One pull request a session's records link it to.
 CREATE TABLE pull_request_link (

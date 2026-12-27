@@ -127,3 +127,48 @@ fn a_file_tool_works_in_the_files_directory_only_when_it_writes() {
     let read = call_directories(ToolAction::FileRead, None, path, None);
     assert!(read.mentioned.contains("/home/op/morrow") && read.worked.is_empty());
 }
+
+#[test]
+fn git_directories_are_the_start_and_what_cd_and_git_name() {
+    let of = |command: &str| {
+        let found = git_directories(Some("/start"), command);
+        (found.named, found.unresolved)
+    };
+    let named = |rest: &[&str]| {
+        let all = std::iter::once(&"/start").chain(rest);
+        all.map(|d| (*d).to_owned()).collect::<Vec<_>>()
+    };
+    assert_eq!(of("git commit -qm x"), (named(&[]), false));
+    assert_eq!(
+        of("cd /w/a && git add . && git commit -q"),
+        (named(&["/w/a"]), false)
+    );
+    assert_eq!(
+        of("cd sub; git -C ../../b log"),
+        (named(&["/start/sub", "/b"]), false)
+    );
+    assert_eq!(
+        of("(cd /w/a && git commit -qm x)"),
+        (named(&["/w/a"]), false)
+    );
+    // The message is data, whatever it says; what follows it is not.
+    assert_eq!(
+        of("cd /w/a; git commit -q -F - <<'E'\ncd /no && git x\nE\ngit -C /w/b status"),
+        (named(&["/w/a", "/w/b"]), false)
+    );
+}
+
+#[test]
+fn git_where_the_text_does_not_say_is_unresolved() {
+    let unresolved = |command: &str| git_directories(Some("/start"), command).unresolved;
+    assert!(unresolved("cd $W && git commit -qm x"));
+    assert!(unresolved("git -C \"$W\" commit -qm x"));
+    assert!(unresolved(
+        "for d in a b; do\ncd $d; git commit -qm x\ndone"
+    ));
+    assert!(unresolved("git --git-dir=/x/.git commit-tree"));
+    assert!(git_directories(None, "git status").unresolved);
+    // Without Git there, where it is does not matter.
+    assert!(!unresolved("cd $W && ls"));
+    assert!(!unresolved("cd $W; cd /w/a; git status"));
+}
