@@ -323,6 +323,7 @@ fn feed_refuses_query_page_and_field_flags_instead_of_ignoring_global_arguments(
                 startup.client.output,
                 || Ok(startup.client.clone()),
                 || panic!("dev feed needs no deployment"),
+                || panic!("dev feed is no hook"),
             ),
             ExitCode::from(2),
             "{argv:?}"

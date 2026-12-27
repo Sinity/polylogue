@@ -474,6 +474,7 @@ pub(crate) fn run_command(
     output: crate::config::OutputConfig,
     client: impl Fn() -> Result<crate::config::Client, ExitCode>,
     startup: impl Fn() -> Result<crate::config::Startup, ExitCode>,
+    hook: impl Fn() -> Result<crate::hook::Setup, ExitCode>,
 ) -> ExitCode {
     let (command, mut values) = match command_values(words, matches, output) {
         Ok(values) => values,
@@ -492,6 +493,7 @@ pub(crate) fn run_command(
             output,
             client: &client,
             startup: &startup,
+            hook: &hook,
         };
         return local.run(&call).unwrap_or_else(|exit| exit);
     }

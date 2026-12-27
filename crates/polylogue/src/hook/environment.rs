@@ -3,8 +3,8 @@ use crate::config::Paths;
 use polylogue_model::JsonExt as _;
 use polylogue_model::live::channel::HookRole;
 use serde_json::{Value, json};
-use std::path::Path;
-use std::time::Instant;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 pub(super) struct Environment {
     host: String,
@@ -22,6 +22,29 @@ impl Environment {
             kitty_window: inputs.kitty_window.clone(),
         }
     }
+}
+
+/// How long past its deadline a reading may take to say itself that the
+/// deadline passed.
+const LATE: Duration = Duration::from_millis(50);
+
+/// What `read` returns, or `None` when it has not returned soon after
+/// `deadline`. It runs on a thread, so a disk or a process that does not
+/// answer cannot hold up the line the hook has to write.
+pub(super) fn within<T: Send + 'static>(
+    deadline: Instant,
+    read: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (done, wait) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("observation".into())
+        .spawn(move || {
+            // The hook may have stopped waiting.
+            done.send(read()).ok();
+        })
+        .ok()?;
+    wait.recv_timeout(deadline.saturating_duration_since(Instant::now()) + LATE)
+        .ok()
 }
 
 pub(super) fn snapshot(
@@ -50,10 +73,45 @@ pub(super) fn snapshot(
                 .pointer("/extra/is_first_turn")
                 .and_then(Value::as_bool)
                 == Some(true));
+    let states = matches!(role, Some(HookRole::Prompt | HookRole::TurnEnd));
+    if !starting && !states {
+        return result;
+    }
+    let (cwd, paths) = (payload.str("cwd").map(PathBuf::from), paths.clone());
+    let read = within(deadline, move || {
+        repository(cwd.as_deref(), starting, states, &paths, deadline)
+    })
+    .unwrap_or_else(|| {
+        let mut missing = json!({});
+        if starting {
+            missing["unstated"] = json!(["git identity: not read before the deadline"]);
+        }
+        if states {
+            missing["repo_state"] =
+                json!({"unavailable": "repository state: not read before the deadline"});
+        }
+        missing
+    });
+    for (key, value) in read.as_object().expect("a repository reading is an object") {
+        result[key] = value.clone();
+    }
+    result
+}
+
+/// What Git says of `cwd`: its identity where a session starts, its state at
+/// a prompt and at the end of a turn.
+fn repository(
+    cwd: Option<&Path>,
+    starting: bool,
+    states: bool,
+    paths: &Paths,
+    deadline: Instant,
+) -> Value {
+    let mut result = json!({});
     let mut unstated: Vec<String> = Vec::new();
     if starting {
-        if let Some(cwd) = payload.str("cwd") {
-            match git_identity(Path::new(cwd), paths, deadline) {
+        if let Some(cwd) = cwd {
+            match git_identity(cwd, paths, deadline) {
                 Ok((identity, repository, unavailable)) => {
                     result["git_identity"] = identity;
                     unstated.extend(unavailable);
@@ -67,11 +125,10 @@ pub(super) fn snapshot(
             unstated.push("git identity: no source cwd".into());
         }
     }
-    if matches!(role, Some(HookRole::Prompt | HookRole::TurnEnd)) {
-        let observation = payload
-            .str("cwd")
+    if states {
+        let observation = cwd
             .ok_or_else(|| "repository state: no source cwd".to_owned())
-            .and_then(|cwd| repo_state(Path::new(cwd), deadline));
+            .and_then(|cwd| repo_state(cwd, deadline));
         result["repo_state"] = observation.unwrap_or_else(|reason| json!({"unavailable":reason}));
     }
     if !unstated.is_empty() {

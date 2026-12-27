@@ -22,7 +22,7 @@ fn first_key(line: &str) -> &str {
 #[test]
 fn the_hook_writes_exactly_the_line_shapes_the_rollback_fixture_holds() {
     let dir = tempfile::tempdir().unwrap();
-    let startup = startup();
+    let setup = setup();
     let observed = json!({
         "boot_id": "synthetic-boot",
         "git_identity": {
@@ -40,7 +40,7 @@ fn the_hook_writes_exactly_the_line_shapes_the_rollback_fixture_holds() {
     });
     let start = json!({
         "cwd": "/home/op/project", "hook_event_name": "SessionStart",
-        "session_id": "rollback-claude", "source": "startup",
+        "session_id": "rollback-claude", "source": "setup",
     });
     let invocation = append_to_spool(
         dir.path(),
@@ -48,7 +48,7 @@ fn the_hook_writes_exactly_the_line_shapes_the_rollback_fixture_holds() {
         "SessionStart",
         &start,
         &observed,
-        &startup,
+        &setup,
     )
     .unwrap();
     for (harness, event, payload, observed) in [
@@ -79,16 +79,16 @@ fn the_hook_writes_exactly_the_line_shapes_the_rollback_fixture_holds() {
             json!({}),
         ),
     ] {
-        append_to_spool(dir.path(), harness, event, &payload, &observed, &startup).unwrap();
+        append_to_spool(dir.path(), harness, event, &payload, &observed, &setup).unwrap();
     }
     let recorder = EmissionRecorder {
         dir: dir.path(),
         harness: Harness::ClaudeCode,
         event: "SessionStart",
         invocation: Some(&invocation),
-        session: session_of(Harness::ClaudeCode, &start, &startup),
+        session: session_of(Harness::ClaudeCode, &start, &setup),
         observed: &observed,
-        startup: &startup,
+        setup: &setup,
     };
     assert!(recorder.emit(&["rollback-delivery".into()], "context", |_, _, _| true));
 
