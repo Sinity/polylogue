@@ -52,9 +52,27 @@ A subagent's live state is its parent's process plus its own `SubagentStart`/`Su
 
 **The process watcher.**
 - Its **roots** are the root processes that sessions' events say are alive. On Linux a pidfd where available lets an exit write `RootGone` at once. On macOS the watcher checks roots periodically and writes `RootGone` for a replaced pid, a zombie or confirmed absence. A root from a different boot is known gone, with the current boot's start time used when available.
-- **Descendants** are observed on Linux. The watcher reads `/proc/<pid>/task/*/children` every second while the session has an open tool call and every 15 seconds otherwise. It writes only changes to the process spool (`process/*.ndjson`), including `Started` (pid, parent pid, start, `comm`, `argv`, `cwd`, role), `Ended` and `RootGone`.
+- **Descendants** are observed on Linux. The watcher reads `/proc/<pid>/task/*/children` every second while the session has an open tool call and every 15 seconds otherwise, and at once when a call opens or ends. It writes only changes to the process spool (`process/*.ndjson`): `Started` (pid, parent pid, start, `comm`, `argv`, `cwd`, role; again when the process becomes another program), `Usage` (below), `Ended`, `RootGone`, and `Unwatched` for a child that still ran when the harness exited. A child whose parent exits is still followed after the kernel gives it another parent.
 - With no roots nothing under `/proc` is read; a sample with no change writes nothing; `environ` is never read.
-- **`processes` rows:** session, identity, parent pid, `comm`, `argv`, `cwd`, `started_at`, `ended_at`, `role` (`harness` or `child`), and `tool_call`, the call that was open when the child was first seen, by time only. A session's end closes the rows of its processes.
+- **`processes` rows:** session, identity, parent pid, `comm`, `argv`, `cwd`, `started_at`, `ended_at`, `role` (`harness` or `child`), and `tool_call`, the call that was open when the child was first seen, by time only. A session's end closes the rows of its processes. `ended_by` says whether the process was seen gone (`exit`) or is only watched no longer (`harness_exited`, `session_ended`).
+
+**Process and I/O use.** On Linux the watcher and the hook command read a process's counters from `/proc/<pid>/io` and `/proc/<pid>/stat`. Nothing is traced, stopped or changed, and no file name, file content or environment variable is read. `processes` and `tool_calls` rows have these fields, and `read --view live` shows them beside each process:
+
+| Field | Meaning |
+|---|---|
+| `logical_read_bytes`, `logical_write_bytes` | bytes moved by read and write calls: files already in the page cache, pipes and terminals count, memory-mapped files and `recv`/`send` do not |
+| `storage_read_bytes`, `storage_write_bytes` | bytes the kernel fetched from storage for the process, or that it caused to be written there. A file served from the page cache reads zero here. Writes are counted when a cached page is changed, so `cancelled_write_bytes` (on `processes`) says how many never reached storage |
+| `cpu_time` | processor time, user and system |
+| `io_attribution` | `exclusive`; `overlapped` (another call of the session ran during this one; calls only); `shared` (another session ran in the same process); `unmeasured` |
+| `io_unavailable` | why there are no figures. An absent figure is empty, never zero |
+
+`processes` also has `read_calls`, `write_calls`, `resident_bytes` (the most seen at any reading, not the true peak) and `counters_at`.
+
+- **Counters include finished children.** The kernel adds a child's counters to the process that waits for it. A command that starts and exits between two samples has no row of its own but is counted in its parent, so a parent's figures and its finished children's must not be added.
+- **A tool call** is measured from the counters of the harness process that its pre and post hook lines carry (`harness_usage`). It covers the harness's own work in that time and every child it waited for, including the hooks themselves. A child that still runs when the call ends has its own `processes` row, with `tool_call`. A subagent's calls are measured in its parent's process. Calls of a harness whose hooks give no call ID are `unmeasured`.
+- **A process** is measured by the watcher: when first seen, when its use has grown by a quarter and at least 1 MiB or 1 s of processor time (at most once a minute), and at its end from the last sample, up to 1 s old during a tool call and 15 s otherwise. A harness's figures run from the session's first reading of it, since it can have served other sessions before; a child's run from its start. A pid used again has another start time and is another process.
+- **Not counted**: work a command hands to another service (a job queue, a container daemon, a remote host), which is no child of the harness; what a child used after its last reading, when it was adopted by another parent; a background command whose parent exits before any sample sees it, which has no row either; and exits while the daemon was down. The call's recorded output is the evidence of such a job.
+- **Other platforms** record processes without counters, and `io_unavailable` says so.
 
 **Peers** are other sessions whose live state is `working`, `waiting` or `idle` in the same repository (by its identity) or, when either has no repository identity, the same working directory. Peers are a query, symmetric at any `now`.
 

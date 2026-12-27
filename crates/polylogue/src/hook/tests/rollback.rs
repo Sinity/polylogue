@@ -2,7 +2,7 @@
 //! build reads after a rollback: hooks keep appending while the daemon is
 //! replaced, and the build rolled back to reads what the new one wrote.
 //! `rollback-lines.ndjson` holds one line of each shape this build writes,
-//! with the per-invocation fields (`event_id`, `harness_pid`) fixed. The
+//! with the per-invocation fields (`event_id`, `harness_pid`, `harness_usage`) fixed. The
 //! deployed build's reader is checked against that file; a change to what
 //! the hook writes changes the file, and needs that check again.
 
@@ -123,6 +123,12 @@ fn the_hook_writes_exactly_the_line_shapes_the_rollback_fixture_holds() {
             assert!(value["harness_start"].is_null() || value["harness_start"].is_u64());
             value["harness_start"] = fixture["harness_start"].clone();
         }
+        let usage = value["harness_usage"].take();
+        if cfg!(target_os = "linux") {
+            assert!(usage["logical_read_bytes"].is_u64(), "{usage}");
+            assert!(usage["cpu_ms"].is_u64(), "{usage}");
+        }
+        value["harness_usage"] = fixture["harness_usage"].clone();
         if let Some(invocation_value) = value["payload"].get_mut("invocation") {
             assert_eq!(invocation_value.as_str(), Some(invocation.as_str()));
             *invocation_value = fixture["payload"]["invocation"].clone();

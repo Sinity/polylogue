@@ -62,6 +62,7 @@ const WRAPPER_FIELDS: &[&str] = &[
     "repository",
     "boot_id",
     "unstated",
+    polylogue_model::live::usage::HARNESS_READING,
 ];
 
 pub(crate) const LOCATIONS: &[&str] = &[
@@ -155,6 +156,10 @@ static FIELDS: Fields = Fields::new(
         ),
         ("repository", Rule::Read(T::String)),
         ("boot_id", Rule::Kept("the source boot identity")),
+        (
+            polylogue_model::live::usage::HARNESS_READING,
+            Rule::Kept("the harness process's resource counters when the hook ran"),
+        ),
         (
             "unstated",
             Rule::Kept("optional observations that were unavailable"),

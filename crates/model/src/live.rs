@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 pub mod channel;
+pub mod usage;
 
 #[cfg(test)]
 mod tests;

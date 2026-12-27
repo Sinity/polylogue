@@ -158,6 +158,10 @@ fn append_record(
         "harness_start": proc_identity.as_ref().map(|i| i.start),
         "provider": harness.origin(),
     });
+    if let Some(identity) = &proc_identity {
+        line[polylogue_model::live::usage::HARNESS_READING] =
+            json!(crate::live_events::read_usage(identity));
+    }
     match payload {
         RecordedPayload::Json(payload) => {
             let mut payload = payload.clone();

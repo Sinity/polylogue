@@ -4,8 +4,9 @@
 
 use super::{Cell, Connection, Key, Result, Rows};
 use crate::content::{ContentRange, Reader};
-use crate::summary::live::SESSION_END;
+use crate::summary::live::{SESSION_END, SESSION_ENDED, UsageRow, ended_by, usage_rows};
 use polylogue_model::Json;
+use polylogue_model::live::usage::RunningCalls;
 use polylogue_model::live::{self, LiveFacts};
 use rusqlite::params;
 use std::collections::BTreeMap;
@@ -15,6 +16,8 @@ pub(super) struct Live {
     pub facts: [Cell; 2],
     pub intervals: Rows,
     pub processes: Rows,
+    pub readings: Rows,
+    pub calls: Rows,
 }
 
 /// One process, named by its boot, its PID and its start.
@@ -26,14 +29,17 @@ struct Process {
     role: String,
     started_at: i64,
     opened: Vec<u8>,
-    /// When it ended, and the event that says so.
-    ended: Option<(i64, Vec<u8>)>,
+    /// When it ended, why, and the event that says so.
+    ended: Option<(i64, &'static str, Vec<u8>)>,
 }
 
 pub(super) fn live(conn: &Connection, pk: i64) -> Result<Live> {
     let mut facts = LiveFacts::default();
     let mut intervals = Rows::new();
     let mut processes = BTreeMap::new();
+    let mut running = RunningCalls::default();
+    let mut readings = Rows::new();
+    let mut calls = Rows::new();
     let mut content = Reader::default();
     let mut statement = conn.prepare_cached(&format!(
         "SELECT e.id, e.session_order, e.kind, e.at, s.content_group,
@@ -72,6 +78,15 @@ pub(super) fn live(conn: &Connection, pk: i64) -> Result<Live> {
                 ],
             );
         }
+        for row in usage_rows(&mut running, &kind, at, &data, &key) {
+            let rows = match row {
+                UsageRow::Reading { .. } => &mut readings,
+                UsageRow::Call { .. } => &mut calls,
+            };
+            let mut cells = row.cells();
+            let values = cells.split_off(1);
+            rows.entry(cells).or_insert(values);
+        }
         process(&mut processes, &kind, at, &data, key);
     }
     let text = (facts != LiveFacts::default())
@@ -80,10 +95,15 @@ pub(super) fn live(conn: &Connection, pk: i64) -> Result<Live> {
     Ok(Live {
         facts: [text.into(), facts.last_at.into()],
         intervals,
+        readings,
+        calls,
         processes: processes
             .into_iter()
             .map(|((boot, pid, start), p)| {
-                let (ended_at, ended) = p.ended.unzip();
+                let (ended_at, ended_by, ended) = match p.ended {
+                    Some((at, by, key)) => (Some(at), Some(by.to_owned()), Some(key)),
+                    None => (None, None, None),
+                };
                 (
                     vec![boot.into(), pid.into(), start.into()],
                     vec![
@@ -93,6 +113,7 @@ pub(super) fn live(conn: &Connection, pk: i64) -> Result<Live> {
                         p.cwd.into(),
                         p.started_at.into(),
                         ended_at.into(),
+                        ended_by.into(),
                         p.role.into(),
                         p.opened.into(),
                         ended.into(),
@@ -115,7 +136,9 @@ fn process(
 ) {
     if kind == SESSION_END {
         for process in processes.values_mut() {
-            process.ended.get_or_insert_with(|| (at, key.0.clone()));
+            process
+                .ended
+                .get_or_insert_with(|| (at, SESSION_ENDED, key.0.clone()));
         }
         return;
     }
@@ -151,11 +174,12 @@ fn process(
                 },
             );
         }
-        "ended" | "root_gone" => {
-            if let Some(process) = processes.get_mut(&identity) {
-                process.ended.get_or_insert((at, key.0));
+        _ => {
+            if let Some(by) = ended_by(event)
+                && let Some(process) = processes.get_mut(&identity)
+            {
+                process.ended.get_or_insert((at, by, key.0));
             }
         }
-        _ => {}
     }
 }

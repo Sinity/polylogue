@@ -132,10 +132,24 @@ const PROCESSES: Table = Table {
         "cwd",
         "started_at",
         "ended_at",
+        "ended_by",
         "role",
         "opened",
         "ended",
     ],
+};
+
+const READINGS: Table = Table {
+    name: "live_reading",
+    session: "session_pk",
+    key: super::live::READING_COLUMNS.split_at(1).0,
+    values: super::live::READING_COLUMNS.split_at(1).1,
+};
+const CALLS: Table = Table {
+    name: "live_call",
+    session: "session_pk",
+    key: super::live::CALL_COLUMNS.split_at(1).0,
+    values: super::live::CALL_COLUMNS.split_at(1).1,
 };
 
 /// The figures of one session, by table.
@@ -278,6 +292,8 @@ pub(crate) fn figures(conn: &Connection, pk: i64) -> Result<Figures> {
         ),
         (&INTERVALS, live.intervals),
         (&PROCESSES, live.processes),
+        (&READINGS, live.readings),
+        (&CALLS, live.calls),
     ])
 }
 

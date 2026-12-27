@@ -70,6 +70,8 @@ fn stat_lines_with_spaces_and_parentheses_in_the_name_parse() {
             start: 98765,
             comm: "tmux: server (1)".into(),
             zombie: false,
+            cpu_ticks: Some(0),
+            resident_pages: Some(0),
         })
     );
 }
@@ -196,6 +198,33 @@ fn descendants_are_sampled_each_second_during_a_tool_call_and_each_fifteen_secon
         events(&watcher.sample(now(), instant + Duration::from_secs(32))),
         [("Started".into(), 12)]
     );
+}
+
+#[test]
+fn a_call_that_opens_or_ends_is_sampled_without_waiting_for_the_quiet_interval() {
+    let dir = tempfile::tempdir().unwrap();
+    let proc_root = dir.path().join("proc");
+    fake_proc(&proc_root, &[(10, 1, 500, "claude")]);
+    let mut watcher = Watcher::new(
+        Some(proc_root.clone()),
+        "b1".into(),
+        None,
+        Default::default(),
+    );
+    let mut live_root = root("s", 10, 500, "b1");
+    live_root.open_call = false;
+    watcher.update_roots(&[live_root.clone()], now());
+    watcher.sample(now(), Instant::now());
+    for (open, pid) in [(true, 11), (false, 12)] {
+        fake_proc(&proc_root, &[(10, 1, 500, "claude"), (pid, 10, 600, "cat")]);
+        live_root.open_call = open;
+        watcher.update_roots(&[live_root.clone()], now());
+        let lines = watcher.sample(now(), Instant::now());
+        assert!(
+            events(&lines).contains(&("Started".into(), u64::from(pid))),
+            "{lines:?}"
+        );
+    }
 }
 
 #[test]
@@ -614,4 +643,215 @@ fn failed_clock_write_survives_a_fresh_snapshot() {
     // already stopped reporting the expired session.
     clock.remember(&[]);
     assert_eq!(clock.take_due(12), ["expired"]);
+}
+
+fn reading(proc_root: &Path, pid: u32, rchar: u64, read_bytes: u64) {
+    std::fs::write(
+        proc_root.join(pid.to_string()).join("io"),
+        format!(
+            "rchar: {rchar}\nwchar: 2\nsyscr: 3\nsyscw: 4\nread_bytes: {read_bytes}\n\
+             write_bytes: 6\ncancelled_write_bytes: 7\n"
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_reused_pid_is_another_process_and_its_reading_never_joins_the_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let proc_root = dir.path().join("proc");
+    fake_proc(&proc_root, &[(10, 1, 500, "claude"), (11, 10, 600, "cat")]);
+    reading(&proc_root, 11, 100, 4096);
+    let mut w = Watcher::new(
+        Some(proc_root.clone()),
+        "b1".into(),
+        None,
+        Default::default(),
+    );
+    w.update_roots(&[root("s", 10, 500, "b1")], now());
+    let instant = Instant::now();
+    let first = w.sample(now(), instant);
+    assert_eq!(
+        first[0]["payload"]["usage"],
+        json!({"logical_read_bytes": 100, "logical_write_bytes": 2, "read_calls": 3,
+               "write_calls": 4, "storage_read_bytes": 4096, "storage_write_bytes": 6,
+               "cancelled_write_bytes": 7, "cpu_ms": 0})
+    );
+    fake_proc(&proc_root, &[(10, 1, 500, "claude"), (11, 10, 900, "cp")]);
+    reading(&proc_root, 11, 5, 0);
+    let later = jiff::Timestamp::from_second(now().as_second() + 1).unwrap();
+    let next = w.sample(later, instant + Duration::from_secs(1));
+    assert_eq!(
+        events(&next),
+        [("Started".into(), 11), ("Ended".into(), 11)]
+    );
+    assert_eq!(next[0]["payload"]["start"], 900);
+    assert_eq!(next[0]["payload"]["usage"]["logical_read_bytes"], 5);
+    // The end carries the last reading of the process that ended, and when.
+    assert_eq!(next[1]["payload"]["start"], 600);
+    assert_eq!(next[1]["payload"]["usage"]["logical_read_bytes"], 100);
+    assert_eq!(
+        next[1]["payload"]["usage"]["read_at_ms"],
+        now().as_millisecond()
+    );
+    // Its counters asked for by the first identity are not the second's.
+    let (gone, status) = usage::read(&proc_root, 11, 600);
+    assert!(gone.unavailable.is_some() && status.is_none());
+    assert_eq!(gone.counters.logical_read_bytes, None);
+}
+
+#[test]
+fn a_process_that_became_another_program_is_written_with_its_new_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    let proc_root = dir.path().join("proc");
+    fake_proc(&proc_root, &[(10, 1, 500, "claude"), (11, 10, 600, "bash")]);
+    let mut w = Watcher::new(
+        Some(proc_root.clone()),
+        "b1".into(),
+        None,
+        Default::default(),
+    );
+    w.update_roots(&[root("s", 10, 500, "b1")], now());
+    let instant = Instant::now();
+    w.sample(now(), instant);
+    fake_proc(
+        &proc_root,
+        &[(10, 1, 500, "claude"), (11, 10, 600, "cargo")],
+    );
+    let lines = w.sample(now(), instant + Duration::from_secs(1));
+    assert_eq!(events(&lines), [("Started".into(), 11)]);
+    assert_eq!(lines[0]["payload"]["argv"], json!(["cargo", "--flag"]));
+    assert!(
+        w.sample(now(), instant + Duration::from_secs(2)).is_empty(),
+        "written once"
+    );
+}
+
+#[test]
+fn a_running_process_is_written_again_only_after_it_used_much_more() {
+    let dir = tempfile::tempdir().unwrap();
+    let proc_root = dir.path().join("proc");
+    fake_proc(&proc_root, &[(10, 1, 500, "claude"), (11, 10, 600, "cat")]);
+    let mut w = Watcher::new(
+        Some(proc_root.clone()),
+        "b1".into(),
+        None,
+        Default::default(),
+    );
+    reading(&proc_root, 10, 0, 0);
+    reading(&proc_root, 11, 100 << 20, 0);
+    w.update_roots(&[root("s", 10, 500, "b1")], now());
+    let instant = Instant::now();
+    w.sample(now(), instant);
+    let mut at = |seconds: u64, rchar: u64| {
+        reading(&proc_root, 11, rchar, 0);
+        events(&w.sample(now(), instant + Duration::from_secs(seconds)))
+    };
+    assert_eq!(at(30, 200 << 20), [], "too soon");
+    assert_eq!(at(60, 110 << 20), [], "a tenth more");
+    assert_eq!(at(61, 125 << 20), [("Usage".into(), 11)]);
+    assert_eq!(at(130, 126 << 20), []);
+}
+
+/// Real processes, read from the kernel.
+#[cfg(target_os = "linux")]
+mod kernel {
+    use super::*;
+    use std::process::{Child, Command, Stdio};
+
+    struct Shell(Child, std::io::BufReader<std::process::ChildStdout>);
+
+    impl Shell {
+        /// A shell standing in for a harness, taking commands on its input.
+        fn start() -> Self {
+            let mut child = Command::new("sh")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let output = std::io::BufReader::new(child.stdout.take().unwrap());
+            Self(child, output)
+        }
+
+        /// Runs `command` and gives the line it prints.
+        fn run(&mut self, command: &str) -> String {
+            use std::io::BufRead as _;
+            writeln!(self.0.stdin.as_mut().unwrap(), "{command}").unwrap();
+            let mut line = String::new();
+            self.1.read_line(&mut line).unwrap();
+            line.trim_end().to_owned()
+        }
+
+        fn identity(&self) -> ProcessIdentity {
+            identity(self.0.id()).unwrap()
+        }
+    }
+
+    impl Drop for Shell {
+        fn drop(&mut self) {
+            self.0.kill().ok();
+            self.0.wait().ok();
+        }
+    }
+
+    #[test]
+    fn a_command_that_came_and_went_is_counted_in_the_process_that_waited_for_it() {
+        const MOVED: u64 = 5 << 20;
+        let mut shell = Shell::start();
+        let harness = shell.identity();
+        let before = read_usage(&harness);
+        shell.run("dd if=/dev/zero of=/dev/null bs=1048576 count=5 2>/dev/null; echo done");
+        let used = read_usage(&harness).counters.since(&before.counters);
+        let (read, written) = (used.logical_read_bytes, used.logical_write_bytes);
+        assert!(read.is_some_and(|n| n >= MOVED), "{used:?}");
+        assert!(written.is_some_and(|n| n >= MOVED), "{used:?}");
+        // Neither device is storage: only what loading `dd` took can show.
+        assert!(used.storage_write_bytes.is_some_and(|n| n < MOVED));
+    }
+
+    #[test]
+    fn a_background_command_is_followed_past_its_parent_and_left_running_with_the_harness_gone() {
+        let mut shell = Shell::start();
+        let harness = shell.identity();
+        let boot = harness.boot.clone();
+        let mut w = Watcher::new(Some("/proc".into()), boot, None, Default::default());
+        w.update_roots(
+            &[LiveRoot {
+                session: "claude-code:s".into(),
+                root: harness.clone(),
+                open_call: true,
+            }],
+            now(),
+        );
+        // A second shell starts the command and waits to be told to leave.
+        let pid: u32 = shell
+            .run("(sleep 600 >/dev/null & echo $!; read go) <&0")
+            .parse()
+            .unwrap();
+        let instant = Instant::now();
+        let of = |lines: Vec<Value>| -> Vec<Value> {
+            lines
+                .into_iter()
+                .filter(|line| line["payload"]["pid"] == pid)
+                .collect()
+        };
+        let found = of(w.sample(now(), instant));
+        let kill = || {
+            let pid = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+            rustix::process::kill_process(pid, rustix::process::Signal::KILL).unwrap();
+        };
+        assert_eq!(events(&found), [("Started".into(), u64::from(pid))]);
+        assert!(found[0]["payload"]["usage"]["logical_read_bytes"].is_u64());
+        assert!(found[0]["payload"].get("environ").is_none());
+        // The second shell leaves: the kernel gives the command another
+        // parent, outside the harness.
+        assert_eq!(shell.run("go\necho left"), "left");
+        assert!(!descendants(Path::new("/proc"), harness.pid).contains_key(&pid));
+        let after = of(w.sample(now(), instant + Duration::from_secs(1)));
+        assert_eq!(events(&after), []);
+        drop(shell);
+        let left = of(w.exited(&BTreeSet::from(["claude-code:s".into()]), now()));
+        kill();
+        assert_eq!(events(&left), [("Unwatched".into(), u64::from(pid))]);
+    }
 }
