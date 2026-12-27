@@ -4712,6 +4712,7 @@ dependencies = [
  "getrandom 0.2.17",
  "getrandom 0.4.3",
  "hashbrown 0.17.1",
+ "hashed-blobs",
  "hyper",
  "hyper-util",
  "indexmap",
