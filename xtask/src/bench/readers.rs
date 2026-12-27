@@ -77,7 +77,7 @@ impl Served {
             return Err(format!("{} already exists", run.display()));
         }
         fs::create_dir_all(&run).map_err(|e| format!("{}: {e}", run.display()))?;
-        let copy = tempfile::tempdir_in(&run).map_err(|e| e.to_string())?;
+        let copy = super::cold::scratch("readers")?;
         let archive = copy.path().join("archive");
         let index = super::cold::copy_archive(
             &side.archive,
@@ -95,7 +95,7 @@ impl Served {
                 archive,
                 environment,
             },
-            log: run.join("daemon.log"),
+            log: copy.path().join("daemon.log"),
             daemon: None,
             _runtime: runtime,
             _copy: copy,
@@ -115,9 +115,9 @@ impl Served {
             let left = limit.saturating_sub(started.elapsed());
             if left.is_zero() {
                 return Err(format!(
-                    "the daemon of {} did not catch up within {limit:?}; see {}",
+                    "the daemon of {} did not catch up within {limit:?}: {}",
                     self.client.archive.display(),
-                    self.log.display()
+                    unit::log_after(&self.log, 0)
                 ));
             }
             let status = self
@@ -1048,7 +1048,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reader_comparison_releases_its_copies_and_keeps_the_log() {
+    fn reader_comparison_releases_its_copies_and_log() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let source = root.join("source");
@@ -1073,12 +1073,14 @@ mod tests {
             fs::read(copied_index.join("index.db")).unwrap(),
             b"source pages"
         );
+        assert!(!log.starts_with(&out));
+        assert!(!copied_archive.starts_with(&out));
         fs::write(&log, "daemon log").unwrap();
         drop(served);
         assert!(!copied_archive.exists());
         assert!(!copied_index.exists());
         assert!(source.join("index/index.db").is_file());
-        assert!(log.is_file());
+        assert!(!log.exists());
     }
 
     #[test]

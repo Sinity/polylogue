@@ -23,7 +23,7 @@ pub struct StartArgs {
     pub archive: PathBuf,
     #[arg(long)]
     pub binary: Option<PathBuf>,
-    /// Where the run directory and results file go.
+    /// Where the results and requested profiles go.
     #[arg(long)]
     pub out: PathBuf,
     /// Place the private copy of the index below this existing directory.
@@ -56,12 +56,13 @@ pub fn run(
         "start",
         None,
         false,
+        false,
         out.unwrap_or(&args.out),
         binary,
         limits,
         wrapper,
     )?;
-    let _external_index = cold::copy_archive(
+    let external_index = cold::copy_archive(
         &args.archive,
         &run.archive,
         args.index_root
@@ -87,8 +88,8 @@ pub fn run(
             }
             if !unit.running() {
                 return Err(format!(
-                    "the daemon exited before its first read; see {}",
-                    run.log.display()
+                    "the daemon exited before its first read: {}",
+                    unit::log_after(&run.log, 0)
                 ));
             }
             if started.elapsed() > Duration::from_secs(600) {
@@ -135,5 +136,7 @@ pub fn run(
         figures,
         detail: serde_json::Value::Object(detail),
     };
-    results.write(&run.out)
+    let path = results.write(&run.out)?;
+    run.finish(external_index)?;
+    Ok(path)
 }
