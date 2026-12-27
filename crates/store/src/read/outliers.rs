@@ -69,19 +69,20 @@ impl Cache {
         let wake: Arc<super::scope::ResetWake> = {
             let gate = Arc::clone(gate);
             Arc::new(move || {
-                let _guard = gate.computing.locked();
+                let _guard: std::sync::MutexGuard<'_, bool> = gate.computing.locked();
                 gate.ready.notify_all();
             })
         };
         scope.on_reset(&wake);
         let limit = ReadLimit::current();
-        let _stop = crate::cancellation::thread_stop().map(|stop| {
-            stop.on_cancel({
-                let wake = Arc::clone(&wake);
-                move || wake()
-            })
-        });
-        let _cancel = limit.as_ref().map(|limit| {
+        let _stop: Option<crate::cancellation::CancellationWake> =
+            crate::cancellation::thread_stop().map(|stop| {
+                stop.on_cancel({
+                    let wake = Arc::clone(&wake);
+                    move || wake()
+                })
+            });
+        let _cancel: Option<crate::cancellation::CancellationWake> = limit.as_ref().map(|limit| {
             limit.cancellation.on_cancel({
                 let wake = Arc::clone(&wake);
                 move || wake()
