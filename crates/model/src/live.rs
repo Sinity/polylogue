@@ -228,7 +228,7 @@ pub struct LiveFacts {
     pub queued: Option<u32>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub open_subagents: u32,
-    /// Files changed through structured edit tools and not yet committed.
+    /// Structured edit paths since the last observed commit touching each path.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub edited_files: BTreeSet<String>,
     /// The live task, from explicit task events only.
@@ -552,7 +552,7 @@ impl LiveFacts {
     }
 
     /// A commit in the session's worktree, with the files it contains:
-    /// those leave the edited files, since they are no longer uncommitted.
+    /// this ends path tracking without proving content inclusion or authorship.
     fn apply_git(&mut self, event: &str, data: &Json) {
         if event != "commit" {
             return;

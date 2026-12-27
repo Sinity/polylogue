@@ -706,7 +706,7 @@ fn a_brief_reports_what_recent_sessions_did_and_what_is_open() {
             "\n",
             "- 2026-10-01 12:00 +00:00  parser work  session:claude-code:s1\n",
             "    3 messages\n",
-            "    did: 1 commit (abc1234f); issues mentioned example/morrow#42; changed 1 file: a.rs; claimed pl-1; no close or release observed\n",
+            "    did: 1 reported commit ID (abc1234f); issues mentioned example/morrow#42; changed 1 file: a.rs; claimed pl-1; no close or release observed\n",
             "    latest prompt  2026-10-01 12:00 +00:00  message:claude-code:p1:\n",
             "fix the parser\n",
             "    last answer  message:claude-code:a2:\n",

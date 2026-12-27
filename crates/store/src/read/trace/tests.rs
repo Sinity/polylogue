@@ -452,3 +452,256 @@ fn trace_file_line_names_read_commit() {
             .is_none()
     );
 }
+
+#[test]
+fn trace_quote_of_earlier_message_checks_original_bytes() {
+    let mut archive = WriterArchive::new();
+    archive.write("later", prose("later", 1, 500, "«blue fern»"));
+    archive.write("variant", prose("variant", 1, 100, "BLUE FERN"));
+    archive.write("first", prose("first", 1, 200, "a blue fern grows"));
+    let pool = archive.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let trace = reader
+        .record_chain(&Reference::parse("span:message:claude-code:later-p1#c=1-10").unwrap())
+        .unwrap()
+        .unwrap();
+    let matches: Vec<_> = trace
+        .chain
+        .iter()
+        .filter_map(|step| match step {
+            TraceStep::Occurrence { span, at_ms } => Some((span.to_string(), *at_ms)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        matches,
+        [(
+            "span:block:claude-code:first-p1#0#b=2-11".to_owned(),
+            Some(200)
+        )]
+    );
+}
+
+#[test]
+fn trace_distinguishes_queue_from_writers_and_partial_staging() {
+    use polylogue_model::{BlobHash, ToolAction};
+    let mut archive = WriterArchive::new();
+    let revision = "0123456789abcdef0123456789abcdef01234567";
+    for (session, content, ok) in [
+        ("writer", "one\nstaged\nother\n", true),
+        ("duplicate", "one\nstaged\n", true),
+        ("overwritten", "one\nold\n", true),
+        ("failed", "one\nstaged\n", false),
+    ] {
+        let mut messages = crate::fixture::writer::call(
+            session,
+            1,
+            1,
+            "Write",
+            None,
+            serde_json::Value::Null,
+            if ok { Ok("written") } else { Err("failed") },
+        );
+        let Block::ToolCall {
+            action,
+            path,
+            written_text,
+            ..
+        } = &mut messages[0].blocks[0]
+        else {
+            panic!()
+        };
+        *action = ToolAction::FileWrite;
+        *path = Some("/shared/src/lib.rs".into());
+        *written_text = Some(content.into());
+        archive.write(session, messages);
+    }
+    archive.write(
+        "resolver",
+        bash("resolver", 1, 2, "git add -p src/lib.rs", true, ""),
+    );
+    archive.write(
+        "queue",
+        bash(
+            "queue",
+            1,
+            3,
+            "git commit -m combined",
+            true,
+            "[main 0123456] combined",
+        ),
+    );
+    archive.write(
+        "observer",
+        bash(
+            "observer",
+            1,
+            4,
+            &format!("git show {revision}:src/lib.rs"),
+            true,
+            "one\nstaged\nunchanged\n",
+        ),
+    );
+    let pool = archive.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let file = reader
+        .file_line_trace("src/lib.rs", Some(revision), 2)
+        .unwrap()
+        .unwrap();
+    let writers: Vec<_> = file
+        .chain
+        .iter()
+        .filter_map(|step| match step {
+            TraceStep::MatchingWrite {
+                session, line_hash, ..
+            } => {
+                assert_eq!(*line_hash, BlobHash::of(b"staged"));
+                Some(session.to_string())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(writers, ["claude-code:duplicate", "claude-code:writer"]);
+    let unstaged = reader
+        .file_line_trace("src/lib.rs", Some(revision), 3)
+        .unwrap()
+        .unwrap();
+    assert!(
+        !unstaged
+            .chain
+            .iter()
+            .any(|s| matches!(s, TraceStep::MatchingWrite { .. }))
+    );
+    let queue = reader
+        .record_chain(&Reference::parse("tool:claude-code:queue#t1").unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(queue.chain.iter().any(|s|matches!(s,TraceStep::Invocation{session,result:Some(_),reported_commits,..} if session.to_string()=="claude-code:queue" && reported_commits==&["0123456"])));
+}
+
+#[test]
+fn trace_git_stage_does_not_imply_a_commit() {
+    let mut archive = WriterArchive::new();
+    for (n, command, ok, reported) in [
+        (1, "git cherry-pick deadbee", true, true),
+        (2, "git merge side", true, false),
+        (3, "git commit -m failed", false, false),
+        (
+            4,
+            "git commit -m skipped || echo '[main 1234567] spoof'",
+            true,
+            false,
+        ),
+        (5, "git add -- file", true, false),
+        (6, "git commit -m missing", true, false),
+    ] {
+        let mut messages = bash("git", n, n as i64, command, ok, "[main 1234567] example");
+        if n == 6 {
+            messages.pop();
+        }
+        archive.write("git", messages);
+        let pool = archive.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let card = reader
+            .record_chain(&Reference::parse(&format!("tool:claude-code:git#t{n}")).unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(card.chain.iter().any(|step|matches!(step,TraceStep::Invocation{git,result,reported_commits,..} if !git.is_empty() && result.is_some()==(n!=6) && reported_commits.is_empty()!=reported)),"{command}: {card:?}");
+    }
+}
+
+#[test]
+fn trace_checks_merge_identity_and_both_parents() {
+    let mut archive = WriterArchive::new();
+    let (id, left, right) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+    let command = format!("git show -s --format=%H%x20%P {id}");
+    for (n, result) in [
+        (1, format!("{id} {left} {right}\n")),
+        (2, format!("{left} {right}")),
+        (3, format!("{id} deadbee")),
+    ] {
+        archive.write(
+            "inspect",
+            bash("inspect", n, n as i64, &command, true, &result),
+        );
+    }
+    let pool = archive.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    for n in 1..=3 {
+        let card = reader
+            .record_chain(&Reference::parse(&format!("tool:claude-code:inspect#t{n}")).unwrap())
+            .unwrap()
+            .unwrap();
+        let objects: Vec<_> = card
+            .chain
+            .iter()
+            .filter_map(|s| match s {
+                TraceStep::CommitObject {
+                    commit, parents, ..
+                } => Some((commit, parents)),
+                _ => None,
+            })
+            .collect();
+        if n == 1 {
+            assert_eq!(objects, vec![(&id, &vec![left.clone(), right.clone()])])
+        } else {
+            assert!(objects.is_empty())
+        }
+    }
+}
+
+#[test]
+fn trace_edit_counts_only_added_lines_and_separates_directory_mentions() {
+    use polylogue_model::ToolAction;
+    let mut archive = WriterArchive::new();
+    let mut messages = crate::fixture::writer::call(
+        "edit",
+        1,
+        1,
+        "Edit",
+        None,
+        serde_json::Value::Null,
+        Ok("done"),
+    );
+    let Block::ToolCall { action, path, .. } = &mut messages[0].blocks[0] else {
+        panic!()
+    };
+    *action = ToolAction::FileEdit;
+    *path = Some("/tree/project/file".into());
+    let Block::ToolResult { data, .. } = &mut messages[1].blocks[0] else {
+        panic!()
+    };
+    *data = Some(
+        serde_json::json!({"structuredPatch":[{"newStart":1,"lines":[" common","-old","+new"]}]}),
+    );
+    archive.write("edit", messages);
+    archive.write(
+        "look",
+        bash(
+            "look",
+            1,
+            4,
+            &format!("git show {}:file", "a".repeat(40)),
+            true,
+            "common\nnew\n",
+        ),
+    );
+    let pool = archive.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    for line in 1..=2 {
+        let card = reader.file_line_trace("file", None, line).unwrap().unwrap();
+        assert_eq!(
+            card.chain
+                .iter()
+                .any(|s| matches!(s, TraceStep::MatchingWrite { .. })),
+            line == 2
+        );
+    }
+    let edit = reader
+        .record_chain(&Reference::parse("tool:claude-code:edit#t1").unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(edit.chain.iter().any(
+        |s| matches!(s,TraceStep::Directory{path,repository:None,..} if path=="/tree/project")
+    ));
+}

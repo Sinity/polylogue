@@ -13,6 +13,54 @@ pub struct TraceCard {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TraceStep {
+    /// The caller is the recorded message author. A successful shell is
+    /// not a receipt for each stage, nor evidence of Git authorship.
+    Invocation {
+        call: Reference,
+        session: SessionId,
+        written_by: String,
+        action: String,
+        git: Vec<String>,
+        result: Option<Reference>,
+        outcome: String,
+        exit_code: Option<i64>,
+        reported_commits: Vec<String>,
+        session_cwd: Option<String>,
+    },
+    /// A literal, successful object inspection, independent of any
+    /// command that produced or published the commit.
+    CommitObject {
+        call: Reference,
+        result: Reference,
+        commit: String,
+        parents: Vec<String>,
+    },
+    /// A place named by the call, never an inferred topic.
+    Directory {
+        path: String,
+        basis: String,
+        repository: Option<String>,
+        checkout: Option<String>,
+        main: Option<String>,
+        covered_by_records: bool,
+    },
+    /// Equal bytes at the same line in a reported write. Repeated and
+    /// overwritten writes can match. No causal edge follows from equality.
+    MatchingWrite {
+        call: Reference,
+        result: Reference,
+        session: SessionId,
+        written_by: String,
+        path: String,
+        line: usize,
+        line_hash: BlobHash,
+        patch_hash: BlobHash,
+    },
+    /// A verbatim occurrence in another indexed prose block.
+    Occurrence {
+        span: Reference,
+        at_ms: Option<i64>,
+    },
     /// The file revision named by a recorded read and the requested one-based line.
     FileRead {
         path: String,

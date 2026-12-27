@@ -526,7 +526,7 @@ macro_rules! polylogue_field_declarations {
             SessionsCommit = sp(
                     Sessions,
                     "commit",
-                    "a commit recorded or linked (prefix, 7+ hex digits)",
+                    "reported Git commit ID (prefix comparison, 7+ hex digits, not authorship)",
                 )
                 => Rule::NONE.custom(custom::commit),
             SessionsIssue = sp(Sessions,"issue","a GitHub issue URL witnessed in tool output")
@@ -615,7 +615,7 @@ macro_rules! polylogue_field_declarations {
                     Sessions,
                     "edited_files",
                     Substring,
-                    "files the live session changed through edit tools and has not committed",
+                    "structured edit paths since the last observed commit touching each path",
                 )
                 => Rule::NONE.sql("(SELECT group_concat(fp.value, char(10)) FROM json_each({s}.live_facts, '$.edited_files') fp)"),
             SessionsTask = f(

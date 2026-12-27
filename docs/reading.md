@@ -262,6 +262,14 @@ Record traces show the stored input chain and record byte range, every overlappi
 
 Unknown record ends and unavailable checkpoint evidence are stated explicitly. These are source-byte coordinates. Span coordinates continue to address the parsed text. A file-line trace names the commit only when a recorded read identifies the revision and covers that line. A prompt's HEAD does not prove the revision of a later read. If more than one revision matches, select one with `file:PATH@COMMIT#Ln`. A missing read is not evidence that a line never existed.
 
+A message, tool or call-block trace gives the source session and the message’s recorded author, the Git stages named in the command, and the paired result and exit code when present. The stage list describes syntax. A successful compound shell does not establish that each stage ran. A successful single commit, revert or cherry-pick can report abbreviated IDs. These remain output evidence. To inspect an object independently, a recorded Bash call of the form `git show -s --format=%H%x20%P FULL_ID` must succeed and return that ID followed by full parent IDs. A merge can have several parents. The trace never joins a short ID to an object by prefix alone.
+
+Directory entries keep the call’s working or write locations, read or search locations and argument mentions separate from the starting cwd. Each can have its own repository key, observed directory and main checkout. Nearest observations outside a recorded interval are labelled. None of these identifies an inferred topic, a person, or the initiator behind a queue.
+
+A file trace compares the selected line with successful Write bodies and added lines in structured Edit and MultiEdit result hunks at the same one-based position. It reports every matching call and result for that path or absolute path suffix, with hashes of the line excluding LF and the write body or serialized hunk. Even identical patches in two sessions can come from independent work. A shared path, overwrite, split staging, cherry-pick or queue resolution can break the connection to the surviving bytes. The last writer and the origin of staged content remain unknown.
+
+For a selected message or block span, trace looks for the same text in other visible indexed prose blocks and checks exact bytes after phrase search. It gives the first matching byte range per block in recorded time order, unknown times last. Token boundaries, incomplete search coverage and cross-block quotes limit recall. The earliest observed occurrence alone cannot identify a paste source.
+
 A span trace checks both bounds in the available prefix and points to the original block at the start. A start inside the separator belongs to the preceding block. A span that crosses an unavailable block is refused. A span addressed directly to an available block uses that block's own text.
 
 Matching input bytes identify the other stored chains that hold the cited range
