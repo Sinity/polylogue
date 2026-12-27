@@ -75,6 +75,7 @@ workspace-hack = { version = "0.1", path = "../workspace-hack" }
 
 [dev-dependencies]
 hex.workspace = true
+polylogue-growth.workspace = true
 polylogue-model = { workspace = true, features = ["fixture"] }
 polylogue-query = { workspace = true, features = ["fixture"] }
 zip.workspace = true

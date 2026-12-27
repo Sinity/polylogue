@@ -177,7 +177,7 @@ pub(crate) struct Relation {
 /// statement it agrees with, its evidence from the least of them all, and
 /// copies the prefix when any statement says so.
 pub(crate) fn relations(statements: &[LinkStatement]) -> Vec<Relation> {
-    use std::collections::{BTreeSet, HashSet};
+    use std::collections::{BTreeSet, HashMap, HashSet};
     let Some(evidence) = statements.iter().map(|s| s.evidence.as_str()).min() else {
         return Vec::new();
     };
@@ -225,19 +225,23 @@ pub(crate) fn relations(statements: &[LinkStatement]) -> Vec<Relation> {
                 kept.into_iter().collect()
             }
         };
+    // Where each pair of coordinates is stated first.
+    let mut stated: HashMap<(Option<&str>, Option<&str>), usize> = HashMap::new();
+    for (at, s) in statements.iter().enumerate() {
+        stated
+            .entry((s.branch_point.as_deref(), s.spawning_call.as_deref()))
+            .or_insert(at);
+    }
     coordinates
         .into_iter()
         .map(|(branch_point, spawning_call)| {
-            let agrees = |value: &Option<String>, coordinate: &Option<String>| {
-                value.is_none() || value == coordinate
-            };
-            let first = statements
+            // A statement agrees with a coordinate it leaves open.
+            let (point, call) = (branch_point.as_deref(), spawning_call.as_deref());
+            let first = [(point, call), (point, None), (None, call), (None, None)]
                 .iter()
-                .find(|s| {
-                    agrees(&s.branch_point, &branch_point)
-                        && agrees(&s.spawning_call, &spawning_call)
-                })
-                .unwrap_or(&statements[0]);
+                .filter_map(|pair| stated.get(pair))
+                .min()
+                .map_or(&statements[0], |at| &statements[*at]);
             Relation {
                 branch_point,
                 spawning_call,

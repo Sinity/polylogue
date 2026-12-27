@@ -65,6 +65,8 @@ pub struct WriterProfile {
     pub busy_retries: u64,
     /// Frames in the log at the last commit, not cumulative bytes.
     pub wal_frames: u64,
+    /// Pages read from the database files up to the writer's latest request.
+    pub pages_read: u64,
     pub statements: Vec<WriterStatement>,
 }
 #[derive(Default)]
@@ -80,6 +82,7 @@ struct BySql {
     busy_wait_us: u64,
     busy_retries: u64,
     wal_frames: u64,
+    pages_read: u64,
 }
 // Retain the writer's ordinary activity record through thread shutdown,
 // so the caller can read the final transaction as well as intermediate ones.
@@ -110,8 +113,8 @@ pub fn writer_profile() -> WriterProfile {
     let mut statements: Vec<_> = detail.sql.values().cloned().collect();
     let vm_steps = writer.totals.vm_steps;
     let write_starts = detail.write_starts;
-    let (busy_wait_us, busy_retries, wal_frames) =
-        (detail.busy_wait_us, detail.busy_retries, detail.wal_frames);
+    let (busy_wait_us, busy_retries) = (detail.busy_wait_us, detail.busy_retries);
+    let (wal_frames, pages_read) = (detail.wal_frames, detail.pages_read);
     drop(state);
     statements.sort_by(|a, b| b.vm_steps.cmp(&a.vm_steps).then_with(|| a.sql.cmp(&b.sql)));
     WriterProfile {
@@ -121,6 +124,7 @@ pub fn writer_profile() -> WriterProfile {
         busy_wait_us,
         busy_retries,
         wal_frames,
+        pages_read,
         statements,
     }
 }
@@ -178,6 +182,7 @@ pub(crate) fn explain_pending(conn: &Connection) {
             let Some(detail) = &mut state.writer_statements.by_sql else {
                 return;
             };
+            detail.pages_read += crate::memory::take_page_reads(conn).unwrap_or(0);
             std::mem::take(&mut detail.pending)
         };
         for sql in pending {

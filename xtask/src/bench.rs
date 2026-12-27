@@ -6,7 +6,9 @@
 //! part of it from a read-only snapshot (`archive_sample.rs`), and `synth`
 //! writes a synthetic population shaped like a census (`synth.rs`), or like
 //! the profile `fit` makes of one. `case` writes one pathology at a chosen
-//! size and `exponent` tells how costs grow with it (`case.rs`). The workloads (`cold`,
+//! size and `exponent` tells how costs grow with it (`case.rs`). `growth`
+//! does so for single operations, which their crates' tests declare. The
+//! workloads (`cold`,
 //! `restart`, `reindex`, `reparse`, `appends`, `start`) drive the shipped `polylogue`
 //! binary as a black box through its command line and `status --json`, its
 //! daemon in a transient systemd unit under the run's limits. Each run
@@ -22,6 +24,7 @@ mod archive_sample;
 mod case;
 mod cold;
 mod compare;
+mod growth;
 mod hook;
 mod inventory;
 mod profile;
@@ -257,6 +260,10 @@ pub enum BenchCommand {
     /// How a workload's costs grow with its sample, from runs at two or
     /// more sizes. Fails when one grows faster than `--limit` allows.
     Exponent(case::ExponentArgs),
+    /// Measure the operations the crates check for growth in their tests,
+    /// at larger sizes. Fails when an answer is wrong, a cost grows faster
+    /// than its family says or a slow variant passes.
+    Growth(growth::GrowthArgs),
     Cold(cold::ColdArgs),
     Restart(cold::RestartArgs),
     /// Record how the files under a home grow, sizes and times only.
@@ -519,6 +526,7 @@ pub fn execute(options: Bench) -> ExitCode {
                 Err(format!("grows faster than the limit: {}", above.join(", ")))
             }
         }),
+        BenchCommand::Growth(a) => growth::run(&a).map(|report| print(&report)),
         BenchCommand::Synth(a) => synth::run(&a).map(|v| print(&v)),
         BenchCommand::Cold(a) => Workload::Cold(a)
             .run(None, None, None)

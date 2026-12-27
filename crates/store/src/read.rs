@@ -1105,27 +1105,9 @@ impl Reader<'_> {
     /// (`SQLITE_DBSTATUS_CACHE_MISS`, every attached database) since the last
     /// call, which resets the count. Tests bound a request's reads with it.
     #[cfg(any(test, feature = "fixture"))]
-    #[allow(unsafe_code)]
     pub fn take_page_reads(&self) -> Result<u64> {
-        let conn = self.conn()?;
-        let (mut current, mut highest) = (0, 0);
-        // SAFETY: the handle belongs to this reader's open connection, which
-        // outlives the call; the status call only reads counters and resets one.
-        let code = unsafe {
-            rusqlite::ffi::sqlite3_db_status(
-                conn.handle(),
-                rusqlite::ffi::SQLITE_DBSTATUS_CACHE_MISS,
-                &mut current,
-                &mut highest,
-                1,
-            )
-        };
-        if code != rusqlite::ffi::SQLITE_OK {
-            return Err(StoreError::internal(format!(
-                "page read count is unavailable (SQLite code {code})"
-            )));
-        }
-        Ok(u64::try_from(current).unwrap_or(0))
+        crate::memory::take_page_reads(self.conn()?)
+            .ok_or_else(|| StoreError::internal("page read count is unavailable"))
     }
 
     /// As-of annotation reads need the current revisions among the records written

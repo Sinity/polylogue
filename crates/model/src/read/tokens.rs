@@ -21,3 +21,6 @@ pub fn estimate_tokens(text: &str) -> usize {
         .div_ceil(BYTES_PER_TOKEN)
         .max(words.saturating_mul(13).div_ceil(10))
 }
+
+#[cfg(test)]
+mod growth;

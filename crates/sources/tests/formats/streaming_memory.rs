@@ -2,66 +2,13 @@
 //! live on its thread stays near one record, however many records the
 //! input has.
 
+use polylogue_growth::{Allocations, held, peak};
 use polylogue_sources::export::ExportParser;
 use polylogue_sources::openrouter::OpenRouter;
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
 use std::io::{Read, Seek, SeekFrom};
 
-/// Counts the bytes each thread holds live and the most it has held since
-/// the last reset, so one test's figure is not mixed with other threads'.
-struct ThreadCounting;
-
-thread_local! {
-    static LIVE: Cell<isize> = const { Cell::new(0) };
-    static PEAK: Cell<isize> = const { Cell::new(0) };
-}
-
-fn add(bytes: isize) {
-    // The allocator still runs after TLS teardown. It must never panic or allocate
-    // while looking up counters the finished thread can no longer observe.
-    LIVE.try_with(|live| {
-        let now = live.get() + bytes;
-        live.set(now);
-        PEAK.try_with(|peak| peak.set(peak.get().max(now))).ok();
-    })
-    .ok();
-}
-
-// SAFETY: every call is forwarded to `System`; the counters only observe.
-#[allow(unsafe_code)]
-unsafe impl GlobalAlloc for ThreadCounting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let ptr = unsafe { System.alloc(layout) };
-        if !ptr.is_null() {
-            add(layout.size() as isize);
-        }
-        ptr
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) };
-        add(-(layout.size() as isize));
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        let new = unsafe { System.realloc(ptr, layout, new_size) };
-        if !new.is_null() {
-            add(new_size as isize - layout.size() as isize);
-        }
-        new
-    }
-}
-
 #[global_allocator]
-static ALLOCATOR: ThreadCounting = ThreadCounting;
-
-/// Peak live bytes on this thread while `work` runs, above what was live
-/// when it started.
-fn peak_growth(work: impl FnOnce()) -> isize {
-    let start = LIVE.with(Cell::get);
-    PEAK.with(|peak| peak.set(start));
-    work();
-    PEAK.with(Cell::get) - start
-}
+static ALLOCATIONS: Allocations = Allocations;
 
 /// Generate one record per read so the fixture's own memory stays bounded.
 struct Stream {
@@ -98,7 +45,7 @@ impl Seek for Stream {
 
 fn scan_stream(parser: &mut dyn ExportParser, record: fn(usize) -> Vec<u8>, metadata: u64) {
     let mut sink = super::support::array_fixture::Counter::default();
-    let growth = peak_growth(|| {
+    let ((), growth) = peak(|| {
         let mut input = std::io::BufReader::new(Stream {
             part: std::io::Cursor::new(vec![]),
             next: 0,
@@ -205,9 +152,9 @@ fn the_rows_a_chain_s_names_keep_are_counted_as_what_they_hold() {
     }
     let counted = names.held_bytes();
     // What dropping the names gives back is what they held.
-    let with_names = LIVE.with(Cell::get);
+    let with_names = held();
     drop(names);
-    let held = (with_names - LIVE.with(Cell::get)) as u64;
+    let held = (with_names - held()) as u64;
     assert!(
         counted >= held && counted <= 2 * held,
         "{counted} bytes counted for {held} held"

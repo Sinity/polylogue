@@ -213,6 +213,14 @@ VM work, scans, sorts and plans. These files stay private. A remote
 OpenTelemetry collector would add an export boundary without supplying
 the SQLite counters or the thread clocks.
 
+**Growth of single operations.** A crate shows that the cost of an operation grows as its size does in tests in a module `growth`, with `polylogue_growth::Family`: the sizes, how each counted cost may grow (not at all, or in proportion), an answer computed another way at every size, and slow or wrong variants the check must reject, each for the reason it names. The suite takes sizes 10, 100 and 1,000. A cost whose exponent between the two largest sizes is more than 0.25 above the declared one fails, as does a size without an answer or a cost. Costs are counts (user instructions of the measuring thread where the host counts them, bytes allocated, SQLite steps, bytes decoded); times are only reported.
+
+```sh
+cargo xtask bench growth --largest 100000 --out DIR [NAME...]
+```
+
+runs the same tests at sizes up to `--largest` and writes `DIR/RUN/FAMILY.json` for each family in the results schema. `bench compare` takes the files of one family from two builds.
+
 `cargo xtask bench scale --out DIR` compares a full delivery history read
 with incremental firings and latest side-file paths on in-memory histories of 256 to
 16,384 rows. The path cases include the newest window and a superseded

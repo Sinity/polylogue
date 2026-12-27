@@ -1,3 +1,5 @@
+mod growth;
+
 use super::directory::{repository_dirs, scope_dirs};
 use super::fit::{Fitter, Item, Quote};
 use super::notes::note_item;

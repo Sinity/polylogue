@@ -4,6 +4,8 @@ use super::*;
 use proptest::prelude::*;
 use rusqlite::Connection;
 
+mod growth;
+
 const WORDS: &[&str] = &[
     "amber", "birch", "cedar", "delta", "ember", "fjord", "grove", "harbor", "Łódź", "straße",
     "ambient", "cedars",

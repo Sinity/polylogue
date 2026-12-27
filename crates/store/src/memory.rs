@@ -204,18 +204,30 @@ impl crate::Archive {
 
 /// `SQLITE_DBSTATUS_CACHE_USED`: the page cache `conn` holds, every attached
 /// database included.
-#[allow(unsafe_code)]
 fn cache_used(conn: &Connection) -> Option<u64> {
+    db_status(conn, rusqlite::ffi::SQLITE_DBSTATUS_CACHE_USED, false)
+}
+
+/// `SQLITE_DBSTATUS_CACHE_MISS`: the pages `conn` read from its database
+/// files, every attached one included, since this was last asked.
+pub(crate) fn take_page_reads(conn: &Connection) -> Option<u64> {
+    db_status(conn, rusqlite::ffi::SQLITE_DBSTATUS_CACHE_MISS, true)
+}
+
+/// One counter of `conn`, set back to 0 when `reset`.
+#[allow(unsafe_code)]
+fn db_status(conn: &Connection, counter: i32, reset: bool) -> Option<u64> {
     let (mut current, mut highest) = (0, 0);
     // SAFETY: the handle belongs to `conn`, which outlives the call, and the
-    // calling thread owns the connection; the call only reads counters.
+    // calling thread owns the connection; the call only reads and resets
+    // counters.
     let code = unsafe {
         rusqlite::ffi::sqlite3_db_status(
             conn.handle(),
-            rusqlite::ffi::SQLITE_DBSTATUS_CACHE_USED,
+            counter,
             &mut current,
             &mut highest,
-            0,
+            i32::from(reset),
         )
     };
     (code == rusqlite::ffi::SQLITE_OK)
