@@ -9,7 +9,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+/// Optional pointers must fit inside the hook response budget.
 pub const BUDGET: Duration = Duration::from_millis(20);
+/// Avoid repeating context on every tool call during one burst of work.
 const COOLDOWN_MS: i64 = 600_000;
 
 /// Each recipient session's advisory cooldown, and the sessions an advisory

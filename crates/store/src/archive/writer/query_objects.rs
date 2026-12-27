@@ -137,17 +137,18 @@ impl WriterThread {
         if let Some(asked) = objects.last()
             && run.query_id != Some(asked.id)
         {
-            return Err(StoreError::Invalid(
+            return Err(StoreError::Internal(
                 "query run names another question".into(),
             ));
         }
         if let Some(outcome) = outcome {
             crate::query_objects::validate_run_outcome(outcome)?;
             if outcome.run != run.id
-                || outcome.binding_hash != run.binding_hash().map_err(crate::StoreError::invalid)?
-                || outcome.run_hash != run.record_hash().map_err(crate::StoreError::invalid)?
+                || outcome.binding_hash
+                    != run.binding_hash().map_err(crate::StoreError::internal)?
+                || outcome.run_hash != run.record_hash().map_err(crate::StoreError::internal)?
             {
-                return Err(StoreError::Invalid(
+                return Err(StoreError::Internal(
                     "query history has inconsistent execution identities".into(),
                 ));
             }

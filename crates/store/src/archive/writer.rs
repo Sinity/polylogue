@@ -642,7 +642,7 @@ impl ArchiveSender {
     ) -> Result<Receiver<WriteOutcome>> {
         let submission = submission.into();
         if !is_delivery(&submission.request.write) {
-            return Err(StoreError::Invalid(
+            return Err(StoreError::Internal(
                 "only delivery records are accepted without a reservation".into(),
             ));
         }

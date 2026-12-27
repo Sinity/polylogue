@@ -90,8 +90,15 @@ pub(super) async fn render(
                 crate::protocol::query::Answer::Rows(_) => String::new(),
                 measure => crate::print::query(measure, command_surface::TextStyle::Plain),
             };
-            return pages::search(asked, &value["reply"], &answer.envelope.next, &report, &cli)
-                .with_tool_call(polylogue_render::web::tool_call(declarations, &request));
+            return pages::search(
+                asked,
+                &value["reply"],
+                &answer.envelope.next,
+                &answer.envelope.notes,
+                &report,
+                &cli,
+            )
+            .with_tool_call(polylogue_render::web::tool_call(declarations, &request));
         }
         let text = line
             .as_ref()

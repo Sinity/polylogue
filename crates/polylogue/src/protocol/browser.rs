@@ -237,3 +237,19 @@ pub struct ConversationState {
     /// When the latest stored capture of it was taken (ms).
     pub last_captured_at: Option<i64>,
 }
+
+/// The hosted request visible at read time. An unreachable host and a
+/// host without request details are both read-only in the browser.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PendingRequest {
+    pub asks_for_text: bool,
+    pub session: String,
+    pub id: Option<String>,
+    pub request: Option<serde_json::Value>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct Pending {
+    pub requests: Vec<PendingRequest>,
+}

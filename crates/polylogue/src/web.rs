@@ -9,6 +9,8 @@ pub mod access;
 mod api;
 mod connection;
 pub mod pages;
+mod panels;
+use panels::{cost, day, home, today, waiting};
 mod reader;
 pub(crate) mod tls;
 
@@ -504,6 +506,9 @@ pub fn router(web: Arc<Web>) -> Router {
         .fallback(unknown_page)
         .route("/search", get(search))
         .route("/cost", get(cost))
+        .route("/day", get(today))
+        .route("/waiting", get(waiting))
+        .route("/assets/reader.js", get(reader_js))
         .route("/day/{date}", get(day))
         .route("/rows", get(reader::rows))
         .route("/s/{id}", get(reader::session))
@@ -803,12 +808,18 @@ fn read_caller(web: &Web, lifetime: &Lifetime) -> crate::operation::Caller {
 }
 
 enum ViewRequest {
+    Pending,
     Status,
     Listing(Rows),
 }
 
 async fn ask(web: &Arc<Web>, lifetime: &Lifetime, view: ViewRequest) -> Asked {
     let (row, arguments) = match view {
+        ViewRequest::Pending => (
+            crate::daemon::handler::row_of::<crate::daemon::service::browser::Pending>()
+                .expect("pending has a row"),
+            serde_json::to_value(crate::protocol::NoArguments {}),
+        ),
         ViewRequest::Status => (
             crate::daemon::handler::row_of::<crate::daemon::service::handlers::Status>()
                 .expect("status has a row"),
@@ -905,6 +916,16 @@ async fn status(web: &Arc<Web>, lifetime: &Lifetime) -> Asked {
     ask(web, lifetime, ViewRequest::Status).await
 }
 
+fn answer_status<T>(answer: &Answer<T>) -> StatusCode {
+    if !answer.is_error() {
+        return StatusCode::OK;
+    }
+    answer
+        .http_status()
+        .and_then(|code| StatusCode::from_u16(code).ok())
+        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+}
+
 /// All answer details appear together before the view's content.
 fn answer_page<T>(
     strip: &maud::Markup,
@@ -933,12 +954,7 @@ fn answer_page_keeping<T>(
     let status = answers
         .iter()
         .find(|(answer, _)| answer.is_error())
-        .map(|(answer, _)| {
-            answer
-                .http_status()
-                .and_then(|code| StatusCode::from_u16(code).ok())
-                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
-        })
+        .map(|(answer, _)| answer_status(answer))
         .unwrap_or(StatusCode::OK);
     let content = pages::answer_content(answers);
     let page = if let Some((_, cli)) = failure {
@@ -969,34 +985,6 @@ async fn unknown_page(
 
 fn failed(strip: &maud::Markup, status: StatusCode, kind: &str, message: &str) -> HttpResponse {
     (status, Html(pages::error_page(kind, message).render(strip))).into_response()
-}
-
-/// Home asks the status and its three built-in queries together; a query
-/// that fails says so in its own section.
-async fn home(
-    State(web): State<Arc<Web>>,
-    Extension(lifetime): Extension<Lifetime>,
-) -> HttpResponse {
-    let page = Some(pages::RECENT_SESSIONS);
-    let one = |query| ask(&web, &lifetime, listing(query, page, &[]));
-    let (status, waiting, running, recent) = tokio::join!(
-        status(&web, &lifetime),
-        one(pages::WAITING),
-        one(pages::RUNNING),
-        one(pages::RECENT)
-    );
-    answer_page(
-        &pages::status_strip(&status.answer),
-        &[(&status.answer, &status.command)],
-        || {
-            pages::home(
-                status.answer.value().unwrap(),
-                &waiting.listed(),
-                &running.listed(),
-                &recent.listed(),
-            )
-        },
-    )
 }
 
 /// The cost measure is not paged, so the form sends only the selection.
@@ -1044,82 +1032,6 @@ async fn search(
         values.extend(SEARCH_FIELDS.map(|field| ("fields".to_owned(), field.to_owned())));
     }
     reader::render(&web, &lifetime, api::get_request(line_row(), &values)).await
-}
-
-/// Cost asks its three queries over one session scope together: usage,
-/// known cost by day and the sessions by cost. A query that fails says so
-/// in its own part.
-async fn cost(
-    State(web): State<Arc<Web>>,
-    Extension(lifetime): Extension<Lifetime>,
-    Query(p): Query<CostQuery>,
-) -> HttpResponse {
-    let scope = if p.q.trim().is_empty() {
-        pages::DEFAULT_SCOPE
-    } else {
-        p.q.trim()
-    };
-    let [usage, daily, expensive] = pages::cost_queries(scope);
-    let one = |view| ask(&web, &lifetime, view);
-    let (strip, usage, daily, expensive) = tokio::join!(
-        status_strip(&web, &lifetime),
-        one(listing(usage, None, &[])),
-        one(listing(daily, None, &[])),
-        one(listing(
-            expensive,
-            Some(pages::MOST_EXPENSIVE),
-            &pages::EXPENSIVE_FIELDS
-        ))
-    );
-    let scope = access::scrub(scope, &web.daemon.archive.root);
-    let scope = scope.as_str();
-    answer_page_keeping(
-        &strip,
-        &[(&usage.answer, &usage.command)],
-        "",
-        &pages::cost_form(scope),
-        || {
-            pages::cost(scope, &usage.listed(), &daily.listed(), &expensive.listed())
-                .with_tool_call(usage.tool_call.clone())
-        },
-    )
-}
-
-/// One logical day as queries: its sessions, their usage during the day,
-/// its month by day and the same day in other years, asked together.
-async fn day(
-    State(web): State<Arc<Web>>,
-    Extension(lifetime): Extension<Lifetime>,
-    UrlPath(date): UrlPath<String>,
-) -> HttpResponse {
-    let Ok(date) = date.parse::<jiff::civil::Date>() else {
-        return failed(
-            &status_strip(&web, &lifetime).await,
-            StatusCode::BAD_REQUEST,
-            "bad_request",
-            "a day is written YYYY-MM-DD",
-        );
-    };
-    let [sessions, usage, month, years] = pages::day_queries(date);
-    let one = |query| ask(&web, &lifetime, listing(query, None, &[]));
-    let (strip, sessions, usage, month, years) = tokio::join!(
-        status_strip(&web, &lifetime),
-        one(sessions),
-        one(usage),
-        one(month),
-        one(years)
-    );
-    let asked = [sessions, usage, month, years];
-    let details = asked
-        .iter()
-        .map(|asked| (&asked.answer, asked.command.as_str()))
-        .collect::<Vec<_>>();
-    answer_page(&strip, &details, || {
-        let replies = std::array::from_fn(|i| &asked[i].answer.value().unwrap()["reply"]);
-        let commands = std::array::from_fn(|i| asked[i].command.as_str());
-        let next = std::array::from_fn(|i| asked[i].answer.envelope.next.as_slice());
-        pages::day(date, &replies, &next, &commands).with_tool_call(asked[0].tool_call.clone())
-    })
 }
 
 /// Sign-in is answered before any credential: its frame says nothing of
@@ -1209,6 +1121,16 @@ async fn asset(request: HttpRequest) -> HttpResponse {
         fallback_reason: None,
     };
     web_shell::assets::serve_with_theme(&request, Some(&theme)).map(axum::body::Body::from)
+}
+async fn reader_js() -> HttpResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        include_str!("web/assets/reader.js"),
+    )
+        .into_response()
 }
 async fn auth_js() -> HttpResponse {
     (

@@ -152,7 +152,7 @@ impl ParsePart {
             ));
         }
         if !output.blobs.is_empty() {
-            return Err(StoreError::invalid(
+            return Err(StoreError::internal(
                 "decoded bytes must be stored before their chain parse",
             ));
         }
@@ -162,17 +162,19 @@ impl ParsePart {
                 .order
                 .is_some_and(|order| i64::try_from(order).is_err())
             {
-                return Err(StoreError::Invalid("invalid imported message order".into()));
+                return Err(StoreError::Internal(
+                    "invalid imported message order".into(),
+                ));
             }
         }
         for row in &output.events {
             if let Some(identity) = &row.imported {
                 if row.event.session.is_none() && row.event.after.is_some() {
-                    return Err(StoreError::Invalid(
+                    return Err(StoreError::Internal(
                         "an imported input event cannot follow a message".into(),
                     ));
                 }
-                identity.validate().map_err(crate::StoreError::invalid)?;
+                identity.validate().map_err(crate::StoreError::internal)?;
             }
             if let Some(id) = &row.id
                 && (id.is_empty()
@@ -181,7 +183,7 @@ impl ParsePart {
                         .as_ref()
                         .is_some_and(|identity| &identity.id != id))
             {
-                return Err(StoreError::Invalid(
+                return Err(StoreError::Internal(
                     "event identity does not match its imported identity".into(),
                 ));
             }
@@ -196,7 +198,7 @@ impl ParsePart {
                     ..
                 } => {
                     if agreeing_blocks.is_some() && run.mode != CopyMode::Restated {
-                        return Err(StoreError::Invalid(
+                        return Err(StoreError::Internal(
                             "only a restatement carries block agreement".into(),
                         ));
                     }
@@ -206,7 +208,7 @@ impl ParsePart {
             if run.source.as_ref().is_some_and(|source| {
                 source.input.is_empty() || source.chain < 1 || source.parse_version.is_empty()
             }) {
-                return Err(StoreError::Invalid(
+                return Err(StoreError::Internal(
                     "copy observation names no source parse".into(),
                 ));
             }
@@ -333,19 +335,18 @@ impl ParsePart {
 
 impl PreparedPart {
     pub(in crate::writer) fn message_position(&self, index: usize) -> Result<Option<i64>> {
-        let order =
-            match self.rows.messages[index].0.attributes.order {
-                Some(order) => Some(order),
-                None => match self.order_from {
-                    Some(from) => Some(from.checked_add(index as u64).ok_or_else(|| {
-                        StoreError::Invalid("message reading order overflow".into())
-                    })?),
-                    None => self.repeats_whole_conversations.then_some(index as u64),
-                },
-            };
+        let order = match self.rows.messages[index].0.attributes.order {
+            Some(order) => Some(order),
+            None => match self.order_from {
+                Some(from) => Some(from.checked_add(index as u64).ok_or_else(|| {
+                    StoreError::Internal("message reading order overflow".into())
+                })?),
+                None => self.repeats_whole_conversations.then_some(index as u64),
+            },
+        };
         order
             .map(|order| {
-                crate::ResultExt::or_invalid(
+                crate::ResultExt::or_internal(
                     i64::try_from(order),
                     "message reading order is outside the stored integer range",
                 )
@@ -372,12 +373,12 @@ impl InputEvents {
 
     pub(crate) fn check(self, input: &str) -> Result<()> {
         if self.any && input.is_empty() {
-            return Err(StoreError::Invalid(
+            return Err(StoreError::Internal(
                 "an input event needs its input identity".into(),
             ));
         }
         if self.misplaced {
-            return Err(StoreError::Invalid(
+            return Err(StoreError::Internal(
                 "an input event needs its record range and cannot follow a message".into(),
             ));
         }
@@ -426,7 +427,7 @@ impl PreparedPart {
                         .or_default();
                     let current = *next;
                     *next = next.checked_add(1).ok_or_else(|| {
-                        StoreError::Invalid(
+                        StoreError::Internal(
                             "event occurrence is outside the stored integer range".into(),
                         )
                     })?;

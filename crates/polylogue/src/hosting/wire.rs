@@ -17,6 +17,9 @@ pub(super) struct Join {
 pub(crate) struct Question {
     pub incarnation: String,
     pub ordinal: u64,
+    /// An already running host may not have supplied the native question.
+    #[serde(default)]
+    pub request: Option<Value>,
 }
 
 #[derive(Serialize, Deserialize)]

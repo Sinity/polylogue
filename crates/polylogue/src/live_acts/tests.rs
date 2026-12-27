@@ -467,7 +467,7 @@ fn shown_for(hosted: &HostedCodex, at: usize) -> ShownRequest {
     let (id, method, params) = &hosted.requests[at];
     ShownRequest::Codex(SeenRequest {
         id: shown_id(id),
-        connection: hosted.connection_number,
+        connection: hosted.connection_id.clone(),
         method: method.clone(),
         params: params.clone(),
     })

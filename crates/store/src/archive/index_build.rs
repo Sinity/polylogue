@@ -230,7 +230,7 @@ impl Archive {
         let index = super::open_read(&files.path)?;
         let checked = IndexState::check(&self.paths, Some(&index))?;
         let InstalledIndex::Current { position, .. } = &checked.installed else {
-            return Err(StoreError::invalid(
+            return Err(StoreError::stored_data(
                 "the candidate has unverified archive history",
             ));
         };
@@ -238,7 +238,7 @@ impl Archive {
             return Ok(None);
         }
         if !crate::summary::unread_fill::finished(&index)? {
-            return Err(StoreError::invalid(
+            return Err(StoreError::internal(
                 "the candidate's first fill has not ended",
             ));
         }
@@ -268,7 +268,7 @@ impl Archive {
         on_selected: impl FnOnce(),
     ) -> Result<Selection> {
         if !Arc::ptr_eq(files, &ready.files) {
-            return Err(StoreError::invalid(
+            return Err(StoreError::internal(
                 "another index was prepared for selection",
             ));
         }
@@ -342,7 +342,7 @@ impl Archive {
                 limit.check()?;
             }
             if start.elapsed() >= super::BUSY_TIMEOUT {
-                return Err(StoreError::Invalid("the index is being installed".into()));
+                return Err(StoreError::Conflict("the index is being installed".into()));
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
             Ok(())
@@ -716,7 +716,7 @@ fn to_wal(path: &Path) -> Result<()> {
         let conn = open_setup(path)?;
         let mode: String = conn.scalar("PRAGMA main.journal_mode = wal", [])?;
         if mode != "wal" {
-            return Err(StoreError::Invalid(format!(
+            return Err(StoreError::Internal(format!(
                 "the new index stayed in journal mode {mode}"
             )));
         }
@@ -727,7 +727,7 @@ fn to_wal(path: &Path) -> Result<()> {
         let log = file::with_suffix(path, suffix);
         match std::fs::metadata(&log) {
             Ok(metadata) if suffix == "-wal" && metadata.len() > 0 => {
-                return Err(StoreError::Invalid(format!(
+                return Err(StoreError::Internal(format!(
                     "the new index left {} bytes in its write-ahead log",
                     metadata.len()
                 )));

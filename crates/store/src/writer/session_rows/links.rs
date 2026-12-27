@@ -99,16 +99,16 @@ impl CompositionWork<'_, '_> {
     /// as their sessions and messages are shown.
     fn shown_link(&mut self, mut link: Link) -> Result<Link> {
         link.parent = SessionId::parse(&self.reducer.ids.session(&link.parent.to_string())?)
-            .map_err(StoreError::invalid)?;
+            .map_err(StoreError::internal)?;
         link.child = SessionId::parse(&self.reducer.ids.session(&link.child.to_string())?)
-            .map_err(StoreError::invalid)?;
+            .map_err(StoreError::internal)?;
         // The branch point is a message of the parent.
         let parent = link.parent.to_string();
         link.branch_point = link
             .branch_point
             .map(|at| {
                 MessageId::parse(&self.reducer.ids.named_in(&parent, &at.to_string())?)
-                    .map_err(StoreError::invalid)
+                    .map_err(StoreError::internal)
             })
             .transpose()?;
         Ok(link)

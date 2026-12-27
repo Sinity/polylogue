@@ -6,6 +6,7 @@ The web UI serves these views in the [frame](web.md#frame) of [web.md](web.md). 
 |---|---|---|
 | [Home](#home-) | `/` | `polylogue status`, `polylogue waiting`, `polylogue running`, `polylogue recent` |
 | [Search](#search-searchq) | `/search?q=QUERY` | the listing `polylogue 'QUERY'` |
+| Waiting | `/waiting` | `deliveries where chat_state:awaiting_approval`, `internal pending`, `query:waiting` |
 | [Cost](#cost) | `/cost?q=QUERY` | `\| measure usage`, `\| measure daily:api_cost` |
 | [Day](#day-daydate) | `/day/DATE` | time conditions and `\| group by day(at)` |
 | [Session reader](#session-reading) | `/s/SESSION` | `polylogue SESSION read` |
@@ -14,10 +15,14 @@ The web UI serves these views in the [frame](web.md#frame) of [web.md](web.md). 
 
 ## Home `/`
 
+Sources separates the latest transcript activity from the last file observation
+since daemon startup. Extension profiles show their last contact, revision and
+reported problem count. A missing report leaves contact unknown.
+
+- **Recent sessions:** the newest 30.
 - **Status line:** the status reply's `headline` ([operations.md](operations.md#what-it-shows)) and when it was checked.
 - **Cards:** sessions, messages, documents, and how many sessions wait on you and how many run.
 - **Waiting on you** (the rows of `waiting`) and **Running** (the rows of `running`), each shown when it has rows.
-- **Recent sessions:** the newest 30.
 - **Sources:** each origin with its sessions and latest activity, and **Browse documents**.
 
 ## Search `/search?q=…`
@@ -43,7 +48,7 @@ Lines: `polylogue 'sessions since:2026-10-01 | measure usage'`, `polylogue 'sess
 
 ## Day `/day/DATE`
 
-The logical day's sessions, its usage, the messages of each day of the month, and **This day in other years**, with links to the previous and next day. Each part has its line, for `/day/2026-10-08`: `polylogue 'sessions where since:2026-10-08 until:2026-10-08'`, `polylogue 'sessions where since:2026-10-08 until:2026-10-08 | measure usage'`, `polylogue 'messages where since:2026-10-01 until:2026-10-31 active:* | group by day(at) | count'` and `polylogue 'sessions where month_day:10-08'`.
+Open `/day` for Today in the configured logical day or choose a date. The logical day's sessions, its usage, the messages of each day of the month, and **This day in other years**, with links to the previous and next day. Each part has its line, for `/day/2026-10-08`: `polylogue 'sessions where since:2026-10-08 until:2026-10-08'`, `polylogue 'sessions where since:2026-10-08 until:2026-10-08 | measure usage'`, `polylogue 'messages where since:2026-10-01 until:2026-10-31 active:* | group by day(at) | count'` and `polylogue 'sessions where month_day:10-08 NOT (since:2026-10-08 until:2026-10-08)'`.
 
 ## Session reading
 

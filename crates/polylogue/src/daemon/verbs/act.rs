@@ -313,6 +313,11 @@ impl Verb for Answer {
     fn run(step: AnswerStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
         each_session(Self::Step::NAME, selection, call, |session, call| {
             if acts::web_chat::conversation(&session).is_some() {
+                if step.pending.is_some() {
+                    return Err(Failure::bad_request(
+                        "a hosted request cannot answer a web turn",
+                    ));
+                }
                 return Ok(acts::web_chat::answer(
                     call,
                     &session,
@@ -336,6 +341,9 @@ impl Verb for Answer {
             .iter()
             .map(|session| {
                 if acts::web_chat::conversation(session).is_some() {
+                    if step.pending.is_some() {
+                        return Err(Failure::bad_request("a hosted request cannot answer a web turn"));
+                    }
                     let result = match acts::web_chat::preview_answer(call, session, &step.value) {
                         Ok(()) => "its held web chat turn".to_owned(),
                         Err(error) => format!("refused: {}: {}", error.code(), error.message),

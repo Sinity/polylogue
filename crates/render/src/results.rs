@@ -18,6 +18,7 @@ pub fn terminal_with_color(data: &Value, color: bool, out: &mut dyn Write) -> io
         false,
         color,
         RowLabels::Numbers,
+        &[],
     )
 }
 
@@ -32,6 +33,7 @@ pub fn referenced(data: &Value, out: &mut dyn Write) -> io::Result<()> {
         false,
         false,
         RowLabels::References,
+        &[],
     )
 }
 
@@ -49,8 +51,22 @@ enum RowLabels {
 /// other rows are a table. A cell of a column that holds references links
 /// to the web reader's page for it. `counted` leaves the count line out,
 /// for a page whose heading gives [`summary`].
-pub fn linked_html(data: &Value, out: &mut dyn Write, counted: bool) -> io::Result<()> {
-    render_table(data, Format::Html, out, counted, false, RowLabels::Numbers)
+/// The view has already rendered the envelope's notes above the table.
+pub fn linked_html(
+    data: &Value,
+    out: &mut dyn Write,
+    counted: bool,
+    shown_notes: &[String],
+) -> io::Result<()> {
+    render_table(
+        data,
+        Format::Html,
+        out,
+        counted,
+        false,
+        RowLabels::Numbers,
+        shown_notes,
+    )
 }
 
 /// What a listing shows of what matched, in its unit's name: `4 sessions`,
@@ -120,6 +136,7 @@ fn render_table(
     counted: bool,
     color: bool,
     labels: RowLabels,
+    shown_notes: &[String],
 ) -> io::Result<()> {
     let described: Vec<(String, &str)> = data["columns"]
         .as_array()
@@ -203,7 +220,9 @@ fn render_table(
         }
     }
     if format == Format::Html {
-        html(data, &columns, &cells, &rows, out)?;
+        if !rows.is_empty() {
+            html(data, &columns, &cells, &rows, out)?;
+        }
     } else {
         let labels = match labels {
             RowLabels::Numbers => references
@@ -213,7 +232,7 @@ fn render_table(
         };
         terminal(&columns, &cells, &rows, out, color, labels.as_deref())?;
     }
-    footer(data, format, out, counted)
+    footer(data, format, out, counted, shown_notes)
 }
 
 /// Each row's reference as a later call writes it (a session's short
@@ -732,7 +751,13 @@ fn nested_rows(summary: &str, items: &[Value]) -> String {
     out
 }
 
-fn footer(data: &Value, format: Format, out: &mut dyn Write, counted: bool) -> io::Result<()> {
+fn footer(
+    data: &Value,
+    format: Format,
+    out: &mut dyn Write,
+    counted: bool,
+    shown_notes: &[String],
+) -> io::Result<()> {
     let mut lines = vec![];
     // How much was shown and the calls that page on are the answer's own
     // footer; a web page without a heading that counts gives the count here.
@@ -747,10 +772,15 @@ fn footer(data: &Value, format: Format, out: &mut dyn Write, counted: bool) -> i
     } else if data["count"] == 0 && !incomplete {
         lines.push("no rows".to_owned());
     }
+    let mut registration_detail = None;
     if let Some(registration) = data["resolved"].get("registration") {
         let evidence: polylogue_model::saved_queries::Registration =
             serde_json::from_value(registration.clone())?;
-        lines.push(evidence.to_string());
+        if format == Format::Html {
+            registration_detail = Some(evidence);
+        } else {
+            lines.push(evidence.to_string());
+        }
     }
     for n in data["incomplete"]
         .as_array()
@@ -758,7 +788,9 @@ fn footer(data: &Value, format: Format, out: &mut dyn Write, counted: bool) -> i
         .flatten()
         .chain(data["notes"].as_array().into_iter().flatten())
     {
-        if let Some(n) = n.as_str() {
+        if let Some(n) = n.as_str()
+            && !shown_notes.iter().any(|shown| shown == n)
+        {
             lines.push(n.to_owned());
         }
     }
@@ -782,6 +814,13 @@ fn footer(data: &Value, format: Format, out: &mut dyn Write, counted: bool) -> i
             Format::Terminal => crate::terminal::line(out, format_args!("{l}"))?,
             _ => writeln!(out, "{l}")?,
         }
+    }
+    if let Some(evidence) = registration_detail {
+        writeln!(
+            out,
+            "<details class=\"meta\"><summary>Query registration</summary><code>{}</code></details>",
+            escape(&evidence.to_string())
+        )?;
     }
     Ok(())
 }
