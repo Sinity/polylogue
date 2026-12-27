@@ -731,6 +731,26 @@ pub(crate) fn trace_lines(card: &polylogue_model::read::TraceCard) -> Vec<String
     let mut lines = vec![format!("Trace: {}", card.item)];
     for step in &card.chain {
         lines.push(match step {
+            TraceStep::CommitObject {call,result,commit,parents} => format!("Inspected commit {commit} at {call}, result {result}, parents [{}]",parents.join(", ")),
+            TraceStep::Invocation {call,session,written_by,action,git,result,outcome,exit_code,reported_commits,session_cwd} => {
+                let mut text = format!("Call {call} in {session} ({written_by}), {action}");
+                if !git.is_empty(){text.push_str(&format!(", Git stages {}",git.join(", ")))}
+                if let Some(cwd)=session_cwd{text.push_str(&format!(", session cwd {cwd}"))}
+                if let Some(r)=result{text.push_str(&format!(", result {r} ({outcome})"))}else{text.push_str(", no paired result")}
+                if let Some(code)=exit_code{text.push_str(&format!(", exit {code}"))}
+                if !reported_commits.is_empty(){text.push_str(&format!(", reported commit IDs {} (authorship unknown)",reported_commits.join(", ")))}
+                text
+            }
+            TraceStep::Directory {path,basis,repository,checkout,main,covered_by_records} => {
+                let mut text = format!("{basis} {path}");
+                if let (Some(repo),Some(root),Some(home))=(repository,checkout,main){
+                    let evidence=if *covered_by_records {"recorded interval"} else {"nearest observation"};
+                    text.push_str(&format!(", repository {repo}, directory {root}, main {home} ({evidence})"));
+                }
+                text
+            }
+            TraceStep::MatchingWrite {call,result,session,written_by,path,line,line_hash,patch_hash} => format!("Matching write {call} in {session} ({written_by}), result {result}, {path} line {line}, line hash {line_hash}, patch hash {patch_hash} (origin unknown)"),
+            TraceStep::Occurrence {span,at_ms} => format!("Same text at {span}, recorded time {} (copy direction unknown)",at_ms.map_or_else(||"unknown".into(),|t|format!("{t} ms"))),
             TraceStep::FileRead {path,commit,line} => format!("Read {path} line {line} at commit {commit}"),
             TraceStep::Record{reference}=>format!("Record: {reference}"),
             TraceStep::InputRecord {

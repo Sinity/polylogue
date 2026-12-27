@@ -788,7 +788,11 @@ fn live_item(
     let files = s.edited_files();
     if files > 0 {
         let noun = if files == 1 { "file" } else { "files" };
-        write!(line, ", uncommitted edits to {files} {noun}").expect("writing to a String");
+        write!(
+            line,
+            ", edits to {files} {noun} since last observed path overlap"
+        )
+        .expect("writing to a String");
     }
     if let Some(todo) = s.todo() {
         write!(line, ", doing \"{todo}\"").expect("writing to a String");
@@ -847,7 +851,7 @@ fn session_item(
     if let Some(work) = &summary {
         if !work.commits.is_empty() {
             did.push(format!(
-                "{} commit{} ({})",
+                "{} reported commit ID{} ({})",
                 work.commits.len(),
                 if work.commits.len() == 1 { "" } else { "s" },
                 work.commits.join(", ")

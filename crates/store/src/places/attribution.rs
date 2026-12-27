@@ -227,6 +227,23 @@ impl Checkouts {
         Ok(checkouts)
     }
 
+    pub(crate) fn trace_directory(
+        &self,
+        path: String,
+        basis: &str,
+        at: Option<i64>,
+    ) -> polylogue_model::read::TraceStep {
+        let place = at.and_then(|time| self.repository(&path, Some(time)));
+        polylogue_model::read::TraceStep::Directory {
+            repository: place.as_ref().map(|p| p.key.to_owned()),
+            checkout: place.as_ref().map(|p| p.at.to_owned()),
+            main: place.as_ref().map(|p| p.home.to_owned()),
+            covered_by_records: place.is_some_and(|p| p.recorded),
+            path,
+            basis: basis.into(),
+        }
+    }
+
     /// Without a time the latest answer stands.
     fn repository(&self, directory: &str, at: Option<i64>) -> Option<InRepository<'_>> {
         let at = at.unwrap_or(i64::MAX - 1);

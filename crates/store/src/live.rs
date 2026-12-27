@@ -90,7 +90,7 @@ pub struct FollowedCall {
     pub at: Option<i64>,
 }
 
-/// A running session's uncommitted files, for the commit watcher.
+/// A running session's tracked edit paths, for the commit watcher.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveEditedFiles {
     pub session: String,
@@ -119,7 +119,7 @@ pub struct RunningSession {
     pub open_tool: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<String>,
-    /// How many files it changed and has not committed.
+    /// Count of edit paths still tracked after observed commit overlaps.
     pub edited_files: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
