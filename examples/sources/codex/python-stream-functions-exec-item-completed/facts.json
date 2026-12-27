@@ -80,7 +80,7 @@
               "name": "exec_command",
               "command": "build.sh",
               "result": {
-                "outcome": "ok",
+                "outcome": "exit_zero",
                 "text": "built 2 targets\n"
               }
             }
@@ -114,7 +114,7 @@
               "name": "exec_command",
               "command": "wc -l alpha.py",
               "result": {
-                "outcome": "ok",
+                "outcome": "exit_zero",
                 "text": "12 alpha.py\n"
               }
             }

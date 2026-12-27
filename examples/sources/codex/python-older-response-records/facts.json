@@ -30,7 +30,7 @@
               "name": "shell",
               "command": "ls sample",
               "result": {
-                "outcome": "ok",
+                "outcome": "exit_zero",
                 "text": "{\"output\":\"alpha.txt\\nbeta.txt\\n\",\"metadata\":{\"exit_code\":0,\"duration_seconds\":0.1}}"
               }
             }

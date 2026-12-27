@@ -22,7 +22,7 @@
               "name": "exec_command",
               "command": "ls sample",
               "result": {
-                "outcome": "ok",
+                "outcome": "exit_zero",
                 "text": "Command: /bin/sh -lc 'ls sample'\nChunk ID: 1a2b3c\nWall time: 0.1000 seconds\nProcess exited with code 0\nOriginal token count: 4\nOutput:\nalpha.txt\nbeta.txt\n"
               }
             }
@@ -70,7 +70,7 @@
               "name": "exec_command",
               "command": "printf 'a\nb'",
               "result": {
-                "outcome": "ok",
+                "outcome": "exit_zero",
                 "text": "Command: /bin/sh -lc 'printf 'a\nb''\nChunk ID: 4d5e6f\nWall time: 0.0200 seconds\nProcess exited with code 0\nOutput:\na\nb\n"
               }
             }
@@ -140,7 +140,7 @@
               "name": "shell_command",
               "command": "wc -l sample/alpha.txt",
               "result": {
-                "outcome": "ok",
+                "outcome": "exit_zero",
                 "text": "Exit code: 0\nWall time: 0.2 seconds\nTotal output lines: 1\nOutput:\n3 sample/alpha.txt\n"
               }
             }
