@@ -1979,7 +1979,11 @@ fn alternates_replace_thinking_and_remote_tool_output_at_their_sources() {
     let doc = document(items);
     let expected = document(vec![
         ReadItem {
-            source: Source::record("message:test:session:message"),
+            source: Source {
+                message: Some(MessageId::parse("test:session:message").unwrap()),
+                source_session: Some(SessionId::parse("test:session").unwrap()),
+                ..Source::record("message:test:session:message")
+            },
             kind: ItemKind::MessageHeader {
                 header: Box::new(MessageHeader {
                     role: polylogue_model::Role::Assistant,

@@ -88,6 +88,9 @@ fn column_expression(table: &str, column: &str) -> Option<String> {
                        p.source_input,p.source_chain,p.source_version)
                FROM shared_prefix p JOIN input_key i ON i.pk=p.input_pk WHERE p.pk=t.{c})",
         ),
+        ("spawn_card", "link") => named(
+            "(SELECT json_array(l.parent_id,l.child_id,l.kind) FROM session_link l WHERE l.pk=t.{c})",
+        ),
         (_, "input_pk") => named("(SELECT id FROM input_key WHERE pk = t.{c})"),
         (_, "session_pk") => named("(SELECT id FROM session WHERE pk = t.{c})"),
         (_, "message_pk") => named("(SELECT id FROM message WHERE pk = t.{c})"),

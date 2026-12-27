@@ -169,9 +169,14 @@ pub(crate) struct Output {
     pub command_norm: Vec<(i64, Option<String>)>,
     pub counts: Option<counts::Projection>,
     pub inputs: Option<session::Spans>,
+    /// The intervals the span fold emitted, from this ordinal on.
     pub interval_first: usize,
     pub check_links: Vec<(usize, Option<String>)>,
     pub intervals: Vec<polylogue_model::read::Interval>,
+    /// Every interval of the session, when rows from this key on can change
+    /// earlier ones. The emitted ones are still those a state kept before
+    /// the key stands for.
+    pub whole_intervals: Option<(Key, Vec<polylogue_model::read::Interval>)>,
     pub span: Option<
         Box<(
             crate::measure::time::Span,
@@ -1334,6 +1339,13 @@ fn apply_in(tx: &Connection, write: &Write, versions: &Versions) -> Result<Appli
                 work::apply_places(tx, session.pk, found)?;
             }
             ordered::keep(tx, session.pk, &folded.after, &folded.kept)?;
+            if let Some((from, _)) = &session.output.whole_intervals {
+                // The stored intervals are no longer those these states emitted.
+                tx.prepare_cached(
+                    "DELETE FROM summary_resume WHERE session_pk = ?1 AND after < ?2",
+                )?
+                .execute(params![session.pk, from.0])?;
+            }
         }
         for &i in &session.computed {
             state.execute(params![name_of(i), session.pk, versions[name_of(i)]])?;
@@ -1382,7 +1394,7 @@ fn keep_before_recent(tx: &Connection, session: &SessionWrite) -> Result<()> {
     let Some(recent) = recent.map(Key) else {
         return Ok(());
     };
-    // Aggregate values resume from the checkpoint. Intervals, process
+    // Aggregate values resume from the checkpoint. Live intervals, process
     // lines and links do not: only the rows the next fold reads can write
     // them. It must reach both newly emitted rows and old rows to remove.
     let before = session
@@ -1433,6 +1445,26 @@ fn keep_before_recent(tx: &Connection, session: &SessionWrite) -> Result<()> {
         let resumes = &folded.kept[count - 1].after;
         work::apply_spans(tx, session.pk, &folded.after, Some(resumes), found)?;
     }
+    if session.output.span.is_some() {
+        // Nearly every message has an interval, so they too are written now:
+        // the next fold emits only those after the state it resumes from.
+        let emitted = folded.kept[count - 1].intervals()?;
+        let output = &session.output;
+        let rows = emitted
+            .count
+            .checked_sub(output.interval_first)
+            .and_then(|rows| output.intervals.get(..rows))
+            .ok_or_else(|| {
+                StoreError::Internal("a kept state counts intervals its fold did not emit".into())
+            })?;
+        let links: Vec<_> = output
+            .check_links
+            .iter()
+            .filter(|(ordinal, _)| *ordinal < emitted.count && !emitted.open.contains(ordinal))
+            .cloned()
+            .collect();
+        crate::measure::time::put_intervals(tx, session.pk, output.interval_first, rows, &links)?;
+    }
     // Every tool call of a live session gives a counter row. Were they to
     // hold the state back like the rows above, a busy session would keep
     // folding the same rows again.
@@ -1469,13 +1501,15 @@ fn apply_output(tx: &Connection, pk: i64, output: &Output) -> Result<()> {
     }
     if let Some(span) = &output.span {
         crate::measure::time::write(tx, pk, &span.0, &span.1)?;
-        crate::measure::time::write_intervals(
-            tx,
-            pk,
-            output.interval_first,
-            &output.intervals,
-            &output.check_links,
-        )?;
+        let (first, intervals, links) = match &output.whole_intervals {
+            Some((_, whole)) => (0, whole, &[][..]),
+            None => (
+                output.interval_first,
+                &output.intervals,
+                &output.check_links[..],
+            ),
+        };
+        crate::measure::time::write_intervals(tx, pk, first, intervals, links)?;
     }
     if let Some(value) = &output.values {
         values::apply(tx, pk, value)?;
