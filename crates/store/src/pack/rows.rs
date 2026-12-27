@@ -392,7 +392,19 @@ impl Admission<'_> {
             Record::Member(member) => self.member(member)?,
             Record::Body(_) | Record::External(_) => return self.keep(record, false),
             Record::Conflict(conflict) => return self.keep(&conflict.record, true),
-            Record::Blob(_) => return Err(StoreError::internal("a catalog is not admitted")),
+            Record::Blob(_)
+            | Record::Request(_)
+            | Record::Annotation(_)
+            | Record::Query(_)
+            | Record::Run(_)
+            | Record::Vector(_)
+            | Record::QueryVector(_)
+            | Record::VectorFailure(_)
+            | Record::ProviderCall(_) => {
+                return Err(StoreError::internal(
+                    "a record of another file was given to the inputs",
+                ));
+            }
         };
         if outcome == Outcome::Conflicting {
             return self.keep(record, true);

@@ -114,7 +114,7 @@ impl Archive {
         let omissions = export.omissions(&self.blobs()?)?;
         let counts = export.writer.counts().clone();
         let exporter = Exporter {
-            archive,
+            archive: archive.0,
             build: build.to_owned(),
             at,
         };

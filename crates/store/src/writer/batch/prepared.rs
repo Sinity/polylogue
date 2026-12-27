@@ -276,7 +276,7 @@ impl ParsePart {
         if !output.documents.is_empty() {
             let mut packer = crate::encoding::RowPacker::new()?;
             for row in output.documents {
-                let mut doc = row.document;
+                let doc = row.document;
                 let packed = packer.pack_document(&doc)?;
                 documents.push((
                     DocumentFacts {

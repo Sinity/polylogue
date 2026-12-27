@@ -10,11 +10,13 @@ use crate::{ConnExt as _, Result, StoreError};
 use polylogue_model::Reference;
 use polylogue_model::annotation::{AnnotationFact, LinkRole};
 use polylogue_model::authored::{ImportAttribution, PreparedRequest};
-use polylogue_model::query_objects::{QueryObject, QueryRun, QueryRunOutcome};
+use polylogue_model::query_objects::{QueryEdge, QueryObject, QueryRun, QueryRunOutcome};
+use query_language::depth;
 use rusqlite::Connection;
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 fn typed<T: DeserializeOwned>(value: &Value, name: &str) -> Result<T> {
     serde_json::from_value(value.clone()).map_err(|error| malformed(name, error))
@@ -68,19 +70,43 @@ impl Annotation {
     }
 }
 
+/// What a query record's object holds. Its normal form can nest without
+/// limit, so it is read by the decoder that bounds its depth.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QueryStated {
+    text: String,
+    normal_form: Value,
+    parameters: BTreeMap<String, String>,
+    edges: Vec<QueryEdge>,
+}
+
 impl Query {
     pub(super) fn of(object: &QueryObject) -> Result<Self> {
         Ok(Self {
             id: object.id.to_string(),
-            object: stated(object)?,
+            object: stated(&QueryStated {
+                text: object.text.clone(),
+                normal_form: stated(&object.normal_form)?,
+                parameters: object.parameters.clone(),
+                edges: object.edges.clone(),
+            })?,
         })
     }
 
     pub(super) fn object(&self, name: &str) -> Result<QueryObject> {
-        let object: QueryObject = typed(&self.object, name)?;
-        if object.id.to_string() != self.id {
-            return Err(malformed(name, "it holds another query"));
-        }
+        let stated: QueryStated = typed(&self.object, name)?;
+        let id = polylogue_query::plan::query_id_from_reference(&format!("query:{}", self.id))
+            .map_err(|error| malformed(name, error))?;
+        let normal_form = depth::decode(stated.normal_form.to_string().as_bytes())
+            .map_err(|error| malformed(name, error))?;
+        let object = QueryObject {
+            id,
+            text: stated.text,
+            normal_form: depth::NormalForm(normal_form),
+            parameters: stated.parameters,
+            edges: stated.edges,
+        };
         sound(crate::query_objects::check_identity(&object), name)?;
         Ok(object)
     }

@@ -7,7 +7,7 @@ use super::records::{Extent, ProviderCall, QueryVector, Record, Vector, VectorFa
 use super::{Outcome, malformed};
 use crate::row::{Rows as _, row};
 use crate::vectors::{Vectors, raise_revision};
-use crate::{ConnExt as _, Result, StoreError};
+use crate::{Result, StoreError};
 use polylogue_model::BlobHash;
 use rusqlite::{Connection, params};
 use std::ops::ControlFlow;
