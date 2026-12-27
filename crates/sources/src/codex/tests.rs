@@ -2234,3 +2234,69 @@ fn hazard_absent_prompt_text_is_not_an_empty_prompt() {
     assert!(step.output.messages.is_empty());
     assert_eq!(step.counts.unreadable.values().sum::<u64>(), 1);
 }
+
+#[test]
+fn codex_delivery_requires_the_native_recipient_turn_client_and_whole_text() {
+    let text = "Message from agent:codex:peer (delivery:note-0, annotation:note):\nReview";
+    let mut prompt = user(2, text);
+    prompt["payload"]["turn_id"] = json!("turn");
+    let completed = env(
+        3,
+        "event_msg",
+        json!({"type":"item_completed","thread_id":THREAD,"turn_id":"turn",
+        "item":{"type":"UserMessage","client_id":"note-0","content":[{"type":"text","text":text}]}}),
+    );
+    for (field, value) in [
+        ("/thread_id", json!(PARENT)),
+        ("/turn_id", json!("other")),
+        ("/item/client_id", Json::Null),
+        ("/item/content/0/text", json!("different")),
+        ("/item/type", json!("AgentMessage")),
+        (
+            "/item/content",
+            json!([{"type":"text","text":text},{"type":"text","text":"quoted"}]),
+        ),
+    ] {
+        let mut other = completed.clone();
+        *other["payload"].pointer_mut(field).unwrap() = value;
+        let bytes = jsonl(&[meta(json!({})), prompt.clone(), other]);
+        let step = run(&rollout(), &mut ParserState::default(), &bytes, 0).unwrap();
+        assert_eq!(
+            final_messages(&[step])[0].prompt_kind,
+            Some(PromptKind::Prose),
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn trace_git_codex_exec_reads_only_a_direct_success() {
+    let output =
+        "Chunk ID: 1\nWall time: 0.1 seconds\nProcess exited with code 0\nOutput:\nobject\n";
+    let bytes = jsonl(&[
+        meta(json!({})),
+        env(
+            2,
+            "response_item",
+            json!({"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"git write-tree\"}","call_id":"c"}),
+        ),
+        env(
+            3,
+            "response_item",
+            json!({"type":"function_call_output","call_id":"c","output":output}),
+        ),
+    ]);
+    let step = run(&rollout(), &mut ParserState::default(), &bytes, 0).unwrap();
+    let mut messages = final_messages(&[step]);
+    let (left, right) = messages.split_at_mut(1);
+    let call = &mut left[0].blocks[0];
+    let result = &right[0].blocks[0];
+    assert_eq!(
+        exec_output(call, result),
+        Some(("git write-tree", "object\n"))
+    );
+    if let Block::ToolCall { run_by_script, .. } = call {
+        *run_by_script = true;
+    }
+    assert_eq!(exec_output(call, result), None);
+}

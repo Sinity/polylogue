@@ -705,3 +705,78 @@ fn trace_edit_counts_only_added_lines_and_separates_directory_mentions() {
         |s| matches!(s,TraceStep::Directory{path,repository:None,..} if path=="/tree/project")
     ));
 }
+
+#[test]
+fn trace_git_selection_index_transformation_and_remote_are_independent() {
+    use polylogue_model::read::GitObservation::*;
+    let mut archive = WriterArchive::new();
+    let (a, b, tree, old, staged, landed) = (
+        "a".repeat(40),
+        "b".repeat(40),
+        "c".repeat(40),
+        "1".repeat(40),
+        "2".repeat(40),
+        "3".repeat(40),
+    );
+    let raw = format!("git diff --cached --raw --no-abbrev {a} -- src/lib.rs");
+    let delta = format!(":100644 100644 {old} {staged} M\tsrc/lib.rs");
+    let mut trace = |n: u32, command: &str, output: &str, ok| {
+        archive.write(
+            "inspect",
+            bash("inspect", n, i64::from(n), command, ok, output),
+        );
+        let pool = archive.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        reader
+            .record_chain(&Reference::parse(&format!("tool:claude-code:inspect#t{n}")).unwrap())
+            .unwrap()
+            .unwrap()
+            .chain
+            .into_iter()
+            .find(|step| {
+                matches!(
+                    step,
+                    TraceStep::GitObservation { .. } | TraceStep::CommitObject { .. }
+                )
+            })
+    };
+    assert!(
+        matches!(trace(1,"git add -p -- src/lib.rs","",true),Some(TraceStep::GitObservation{observation:Selection{operation,operands},..}) if operation=="add -p" && operands==["src/lib.rs"])
+    );
+    assert!(
+        matches!(trace(2,&raw,&delta,true),Some(TraceStep::GitObservation{observation:BlobChange{base,target:None,before:Some(left),after:Some(right),..},..}) if base==a && left==old && right==staged)
+    );
+    assert!(
+        matches!(trace(3,&format!("git diff-tree -r --raw --no-abbrev --no-commit-id {a} {b} -- src/lib.rs"),&delta.replace(&staged,&landed),true),Some(TraceStep::GitObservation{observation:BlobChange{target:Some(target),after:Some(right),..},..}) if target==b && right==landed)
+    );
+    assert!(
+        matches!(trace(4,&format!("git show -s --format=%H%x20%T%x20%P {b}"),&format!("{b} {tree} {a}"),true),Some(TraceStep::CommitObject{tree:Some(t),..}) if t==tree)
+    );
+    assert!(
+        matches!(trace(5,&format!("git ls-tree {b} -- src/lib.rs"),&format!("100644 blob {landed}\tsrc/lib.rs"),true),Some(TraceStep::GitObservation{observation:TreeEntry{revision,blob,..},..}) if revision==b && blob==landed)
+    );
+    let remote = "git ls-remote --refs origin refs/heads/main";
+    assert!(
+        matches!(trace(6,remote,&format!("{b}\trefs/heads/main"),true),Some(TraceStep::GitObservation{observation:RemoteHead{commit,..},..}) if commit==b)
+    );
+    assert!(trace(7, remote, &format!("{b}\trefs/heads/other"), true).is_none());
+    assert!(trace(8, &raw, &delta, false).is_none());
+    assert!(trace(9, &raw, &delta.replace(&staged, "1234567"), true).is_none());
+    assert!(trace(10, &raw, &delta.replace("lib.rs", "other.rs"), true).is_none());
+    assert!(trace(11, &format!("{raw} || true"), &delta, true).is_none());
+    assert!(
+        matches!(trace(12,"git apply --cached -- change.patch","",true),Some(TraceStep::GitObservation{observation:Selection{operands,..},..}) if operands==["change.patch"])
+    );
+    assert!(
+        matches!(trace(13,&format!("git cherry-pick {a}"),"[main abcdef1] picked",true),Some(TraceStep::GitObservation{observation:Selection{operands,..},..}) if operands==[a.clone()])
+    );
+    assert!(
+        matches!(trace(14,"git write-tree",&tree,true),Some(TraceStep::GitObservation{observation:IndexTree{tree:t},..}) if t==tree)
+    );
+    let create = format!("git commit-tree {tree} -p {a} -F message.txt");
+    assert!(
+        matches!(trace(15,&create,&b,true),Some(TraceStep::GitObservation{observation:CommitTree{tree:t,parents,commit},..}) if t==tree && parents==[a.clone()] && commit==b)
+    );
+    assert!(trace(16, &create, "deadbee", true).is_none());
+    assert!(trace(17, &create.replace(&a, "HEAD"), &b, true).is_none());
+}

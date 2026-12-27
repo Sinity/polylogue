@@ -32,7 +32,7 @@
               "name": "exec_command",
               "command": "git status --short",
               "result": {
-                "outcome": "ok",
+                "outcome": "exit_zero",
                 "text": " M src/main.rs"
               }
             }

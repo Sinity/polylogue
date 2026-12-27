@@ -29,7 +29,7 @@
               "name": "shell",
               "command": "ls",
               "result": {
-                "outcome": "ok",
+                "outcome": "exit_zero",
                 "text": "{\"output\": \"Cargo.toml\\nsrc\\n\", \"metadata\": {\"exit_code\": 0, \"duration_seconds\": 0.1}}"
               }
             }
