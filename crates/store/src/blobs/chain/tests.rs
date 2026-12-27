@@ -2,6 +2,8 @@ use super::*;
 use rusqlite::params;
 use std::io::{Read, Seek, SeekFrom};
 
+mod kept_segment;
+
 struct Fixture {
     conn: Connection,
     store: Arc<crate::blobs::Blobs>,
