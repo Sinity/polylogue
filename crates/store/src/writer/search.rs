@@ -327,6 +327,8 @@ pub(super) struct Worker {
     batch_bytes: usize,
     /// The index read connection and where the entries go.
     opened: Option<(Connection, Target)>,
+    /// A late commit to retired files cannot answer the new set's queue.
+    set: String,
     /// Answers to settle requests sent and not yet received, oldest first.
     settling: std::collections::VecDeque<Receiver<Result<u64>>>,
 }
@@ -348,6 +350,7 @@ impl Worker {
             cache_mib,
             batch_bytes,
             opened: None,
+            set: String::new(),
             settling: std::collections::VecDeque::new(),
         }
     }
@@ -443,19 +446,26 @@ impl Worker {
     }
 
     fn open(&mut self) -> Result<()> {
-        if self.opened.is_some() {
-            return Ok(());
+        if let Some((index, _)) = &self.opened {
+            if crate::search::files::named(index)?.as_ref() == Some(&self.set) {
+                return Ok(());
+            }
+            self.opened = None;
         }
         let index = self.queue.location.open_index_connection(&self.index_db)?;
         index.pragma_update(None, "cache_size", -(self.cache_mib * 1024))?;
         let stop = self.stop.clone();
         crate::cancellation::interrupt_on(&index, move || stop.check())?;
+        let snapshot = index.unchecked_transaction()?;
+        self.set = crate::search::files::named(&snapshot)?
+            .ok_or_else(|| StoreError::internal("the index names no search set"))?;
         let number = match self.part {
             Part::Output(number) => number,
             Part::Prose => {
                 let prose = crate::search::files::prose(&index)?
                     .ok_or_else(|| StoreError::internal("the index names no prose index"))?;
                 let writer = Box::new(crate::search::prose::Writer::new(prose)?);
+                snapshot.finish()?;
                 self.opened = Some((index, Target::Prose(writer, Default::default())));
                 return Ok(());
             }
@@ -463,6 +473,7 @@ impl Worker {
         let path = crate::search::files::paths(&index)?
             .and_then(|paths| paths.into_iter().nth(number))
             .ok_or_else(|| StoreError::internal("the index names no full-text file on disk"))?;
+        snapshot.finish()?;
         let file = crate::archive::open_write(&path, self.cache_mib)?;
         file.busy_timeout(crate::archive::BUSY_TIMEOUT)?;
         crate::search::publication::prepare(&file, self.queue.location.paths())?;
@@ -574,8 +585,10 @@ impl Worker {
     fn settle(&mut self, written: crate::text_rows::WrittenEntries) -> Result<()> {
         if !written.is_empty() {
             let (reply, answer) = sync_channel(1);
-            self.queue
-                .send(IndexWriterMessage::SearchSettle(Box::new(written), reply))?;
+            self.queue.send(IndexWriterMessage::SearchSettle(
+                Box::new((self.set.clone(), written)),
+                reply,
+            ))?;
             self.settling.push_back(answer);
         }
         Ok(())

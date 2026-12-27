@@ -61,6 +61,9 @@ pub struct Snippet {
     /// session matched through one).
     pub session: String,
     pub message: String,
+    /// Recorded source kind, independent of whether the result folds sessions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via: Option<&'static str>,
 }
 
 /// Where a query result's hit is looked for.
@@ -278,6 +281,7 @@ struct Hit {
     session_pk: i64,
     session: String,
     message: String,
+    subagent: bool,
 }
 
 impl Reader<'_> {
@@ -301,7 +305,7 @@ impl Reader<'_> {
         let wanted = serde_json::to_string(blocks)?;
         let conn = self.conn()?;
         let mut statement = conn.prepare_cached(
-            "SELECT b.pk,m.session_pk,s.id,m.id FROM json_each(?1) wanted \
+            "SELECT b.pk,m.session_pk,s.id,m.id,s.kind='subagent' FROM json_each(?1) wanted \
              CROSS JOIN block b ON b.pk=wanted.value CROSS JOIN message m ON m.pk=b.message_pk \
              CROSS JOIN session s ON s.pk=m.session_pk",
         )?;
@@ -315,6 +319,7 @@ impl Reader<'_> {
                         session_pk: row.get(1)?,
                         session: row.get(2)?,
                         message: row.get(3)?,
+                        subagent: row.get(4)?,
                     },
                 ))
             })?
@@ -376,6 +381,7 @@ impl Reader<'_> {
                         marks: marks.clone(),
                         session: hit.session.clone(),
                         message: hit.message.clone(),
+                        via: hit.subagent.then_some("subagent"),
                     });
                 }
             }

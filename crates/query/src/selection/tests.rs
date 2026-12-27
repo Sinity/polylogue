@@ -183,10 +183,17 @@ fn quoted_prose_that_starts_like_a_reference_ranks_as_text() {
 }
 
 #[test]
-fn similar_by_a_reference_is_not_built() {
+fn similar_expands_session_shorthand_and_refuses_other_reference_kinds() {
     assert_eq!(
-        error("sessions where similar:claude-code:abc").kind(),
-        polylogue_model::Code::NotBuilt
+        selection("sessions where similar:claude-code:abc")
+            .semantic
+            .unwrap()
+            .text,
+        "session:claude-code:abc"
+    );
+    assert_eq!(
+        error("sessions where similar:repo:example").kind(),
+        polylogue_model::Code::InvalidQuery
     );
 }
 
@@ -311,4 +318,11 @@ fn stages_after_the_selection_split_at_the_first_relation() {
     // A window changes the measured relation, while its input still includes hidden sessions.
     let s = selection("sessions where repo:x | limit 3 | measure cost");
     assert_eq!((s.relations_from, s.measured), (Some(0), true));
+}
+
+#[test]
+fn related_requires_held_out_recall_before_ranking() {
+    let refusal = error("sessions where related:session:claude-code:abc");
+    assert_eq!(refusal.kind(), polylogue_model::Code::NotBuilt);
+    assert!(refusal.to_string().contains("held-out recall at 10"));
 }

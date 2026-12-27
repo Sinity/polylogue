@@ -628,3 +628,84 @@ impl Reader<'_> {
         }
     }
 }
+
+impl LoadedVectors {
+    /// Seed with the normalized sum of the item's distinct stored text chunks.
+    /// Read exact components from this reader's snapshot, never the bounds.
+    pub fn similar_to_item(
+        self: &Arc<Self>,
+        reader: &Reader<'_>,
+        seed: &polylogue_model::Reference,
+        through: i64,
+    ) -> Result<Similarity> {
+        use polylogue_model::Reference;
+        let conn = reader.conn()?;
+        let vectors = reader.vectors()?;
+        let mut sum = vec![0.0f64; self.dims];
+        let mut components = vectors
+            .conn
+            .prepare_cached("SELECT vector FROM vectors.vector WHERE id=?1 AND text_hash=?2")?;
+        let mut include = |hash: &[u8]| -> Result<()> {
+            for at in self.records_of(hash) {
+                let id = self.id(at);
+                if id > through {
+                    continue;
+                }
+                reader.check()?;
+                let bytes: Vec<u8> =
+                    components.query_row(rusqlite::params![id, hash], |row| row.get(0))?;
+                if bytes.len() != self.dims * 4 {
+                    return Err(StoreError::stored_data(
+                        "stored vector has the wrong length",
+                    ));
+                }
+                for (value, chunk) in sum.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                    *value += f64::from(f32::from_le_bytes(*chunk));
+                }
+            }
+            Ok(())
+        };
+        match seed {
+            Reference::Annotation(id) => {
+                if let Some(serde_json::Value::String(text)) =
+                    reader.annotation(id)?.and_then(|a| a.fact.value)
+                {
+                    include(blake3::hash(text.as_bytes()).as_bytes())?;
+                }
+            }
+            Reference::Message(_) | Reference::Session(_) => {
+                let (from, id) = match seed {
+                    Reference::Message(id) => (
+                        "message m JOIN block b ON b.message_pk=m.pk".to_owned(),
+                        id.to_string(),
+                    ),
+                    Reference::Session(id) => (
+                        format!(
+                            "session m JOIN block b ON b.session_pk IN ({})",
+                            crate::query::fields::descendants("m")
+                        ),
+                        id.to_string(),
+                    ),
+                    _ => unreachable!(),
+                };
+                let mut statement = conn.prepare(&format!("SELECT DISTINCT t.hash FROM {from} JOIN text t ON t.id=b.text_id WHERE m.id=?1 ORDER BY t.hash"))?;
+                let mut rows = statement.query([id])?;
+                while let Some(row) = rows.next()? {
+                    include(&row.get::<_, Vec<u8>>(0)?)?;
+                }
+            }
+            _ => return Err(StoreError::invalid("unsupported similarity seed")),
+        }
+        let norm = sum.iter().map(|x| x * x).sum::<f64>().sqrt();
+        if norm == 0.0 || !norm.is_finite() {
+            return Err(StoreError::invalid(
+                "the seed has no usable stored vector in this embedding space",
+            ));
+        }
+        let query = sum
+            .into_iter()
+            .map(|v| (v / norm) as f32)
+            .collect::<Vec<_>>();
+        self.similarity_through(&query, through)
+    }
+}

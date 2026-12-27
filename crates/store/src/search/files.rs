@@ -55,7 +55,7 @@ fn main_path(conn: &Connection) -> Option<PathBuf> {
 
 /// The set named in the index meta of `conn`, when its main database is an
 /// index.
-fn named(conn: &Connection) -> Result<Option<String>> {
+pub(crate) fn named(conn: &Connection) -> Result<Option<String>> {
     if !conn.exists(
         "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='meta')",
         [],

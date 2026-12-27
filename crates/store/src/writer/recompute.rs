@@ -56,6 +56,13 @@ impl IndexWriterThread {
                 |row| row.get::<_, i64>(0),
             )? as u64);
         }
+        if matches!(again, Again::Group(group) if group == "search") {
+            crate::search::files::replace(&self.index)?;
+            self.commits
+                .locked()
+                .committed(crate::completion::CommittedParts::CONTENT);
+            return Ok(0);
+        }
         let tx = self
             .index
             .transaction_with_behavior(TransactionBehavior::Immediate)?;

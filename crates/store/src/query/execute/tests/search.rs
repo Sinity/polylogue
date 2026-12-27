@@ -1864,6 +1864,22 @@ fn assert_hit_sources(fixture: &WriterArchive, expected: &[(&str, &str)]) {
     program.page_size = 1;
     let mut rows = pages(&reader, &program);
     crate::query::execute::snippets(&reader, &program, &mut rows).unwrap();
+    let mut fallback = rows.clone();
+    for row in &mut fallback {
+        row.as_object_mut().unwrap().remove("_hit_block");
+        row.as_object_mut().unwrap().remove("snippet");
+    }
+    crate::query::execute::snippets(&reader, &program, &mut fallback).unwrap();
+    for (row, other) in rows.iter().zip(fallback) {
+        let snippet = &row["snippet"];
+        assert_eq!(*snippet, other["snippet"]);
+        if snippet["message"] == "test:child-hit" {
+            assert_eq!(snippet["session"], "test:child");
+            assert_eq!(snippet["via"], "subagent");
+        } else {
+            assert!(snippet.get("via").is_none());
+        }
+    }
     let actual = rows
         .iter()
         .map(|row| {
