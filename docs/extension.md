@@ -32,6 +32,8 @@ The extension captures the provider's data, not its rendered page; a DOM route e
 
 ## Importing a provider
 
+A browser profile checks for jobs even when none are queued. The daemon keeps its most recent poll time, build revision if supplied and count of recent popup problems in memory until restart. `status` names a build that differs from the daemon. A provider import reports when no profile has polled since startup. A poll establishes contact only, not a signed-in account or a complete provider listing.
+
 `polylogue import PROVIDER` brings in a web chat's whole history in the background, independent of open tabs: every conversation the archive lacks or holds in an older form.
 - `PROVIDER` is `chatgpt`, `claude-ai`, `gemini` or `grok` ([interfaces.md#commands](interfaces.md#commands)); `--since TIME` takes only conversations changed since then (`polylogue import chatgpt --since 2026-01-01`). Each provider has one **import job** (an archive row): starting the import again while its job runs shows that job, and `polylogue import chatgpt --cancel` stops it. `polylogue import_jobs` lists the jobs with their progress (the unit `import_jobs`). A file literally named like a provider is written `./chatgpt`.
 - **Waiting for it.** `polylogue import chatgpt --wait 10m` starts or resumes the job and returns its progress when the job ends, pauses, or the wait runs out. A timeout replies `empty` with a continuation carrying the accepted job ID. `polylogue import chatgpt --job ID --wait 10m` observes exactly that job, including after it ends or pauses. Without `--wait` it returns immediately. The observation can time out or disconnect while the accepted job keeps running. Add `--cancel` with the ID to stop only that job. An explicit `--since` different from the current job's cutoff is refused.
@@ -78,6 +80,7 @@ The panel, the popup and the toolbar badge show one state, computed in one place
 | *Rendered turns archived* | stored from the page's own text, which lacks structure | `…` |
 | *In the archive, but without any message* | read, and no message found in it | `…` |
 | *Conversation archived; attachment downloads pending*, *attachment bytes missing* | some named files are not in yet | `…` |
+| *Stored, but rejected by the parser* | the host read the acknowledged observation and the parser refused it. The receipt keeps the reason across restarts. An older indexed conversation remains visible with the warning. | `!` |
 | *Stored; Polylogue is reading it* | in the spool; the daemon reads it next | none |
 | *Stored; Polylogue reads it when its daemon answers* | in the spool, and the daemon does not answer | `…` |
 | *Capturing…* | a capture is running, and Capture now waits for it | none |

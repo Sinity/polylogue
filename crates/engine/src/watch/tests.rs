@@ -276,3 +276,32 @@ fn browser_file_shares_capture_watch_but_is_only_a_side_file() {
     assert_eq!(changed[0].path, file);
     assert_eq!(changed[0].origin.name, browser_file::ORIGIN);
 }
+
+#[test]
+fn a_failed_watch_leaves_other_roots_live_and_rescans_only_the_recovered_path() {
+    let home = tempfile::tempdir().unwrap();
+    let mut config = crate::test_config();
+    config.roots = crate::Roots::new(home.path().to_path_buf());
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let mut roots = Roots::new(&config, tx, &Default::default()).unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let failed = other.path().join("a");
+    let working = other.path().join("b");
+    fs::create_dir(&working).unwrap();
+    let wanted = BTreeMap::from([(failed.clone(), true), (working.clone(), true)]);
+    assert!(roots.install(wanted.clone()).is_err());
+    let file = working.join("active");
+    fs::write(&file, "live").unwrap();
+    rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let changes = roots.take();
+    assert!(changes.paths.contains(&file));
+    assert!(!changes.full);
+    fs::create_dir(&failed).unwrap();
+    fs::write(failed.join("before"), "gap").unwrap();
+    roots.install(wanted.clone()).unwrap();
+    let changes = roots.take();
+    assert!(changes.paths.contains(&failed));
+    assert!(!changes.paths.contains(&working) && !changes.full);
+    roots.install(wanted).unwrap();
+    assert!(!roots.take().paths.contains(&failed));
+}

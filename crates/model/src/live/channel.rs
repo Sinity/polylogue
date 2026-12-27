@@ -417,7 +417,17 @@ pub const HARNESSES: &[Harness] = &[
     Harness {
         name: "hermes",
         // Hermes reads its hooks from its own `config.yaml`.
-        hook_events: &[event("pre_llm_call", Prompt)],
+        hook_events: &[
+            event("pre_llm_call", Prompt),
+            // These are observations only. In particular on_session_end
+            // runs after a turn, even when the session remains open.
+            since("0.18.2", "on_session_start", Record),
+            since("0.18.2", "on_session_end", Record),
+            since("0.18.2", "pre_tool_call", Record),
+            since("0.18.2", "post_tool_call", Record),
+            since("0.18.2", "subagent_start", Record),
+            since("0.18.2", "subagent_stop", Record),
+        ],
         program: "hermes",
         resume: None,
         headless_resume: None,

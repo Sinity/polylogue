@@ -163,7 +163,9 @@ fn append_record(
             let mut payload = payload.clone();
             // Hermes sends the whole conversation with every turn; its transcript
             // is read from its own database.
-            if let Some(extra) = payload.get_mut("extra").and_then(Value::as_object_mut) {
+            if harness == Harness::Hermes
+                && let Some(extra) = payload.get_mut("extra").and_then(Value::as_object_mut)
+            {
                 extra.remove("conversation_history");
             }
             line["payload"] = payload;

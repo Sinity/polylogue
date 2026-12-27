@@ -16,7 +16,7 @@ use command_surface::{Answer, TextStyle};
 use polylogue_model::authored::RunsHere;
 use polylogue_model::chat::{self, ChatClaim as Claim, ChatUpdate};
 use polylogue_model::user::{ImportJobStatus, UserOutcome, UserWrite};
-use polylogue_model::{MessageId, Reference};
+use polylogue_model::{LockExt as _, MessageId, Reference};
 use polylogue_reading::operation::Invocation;
 use polylogue_store::{Reader, StoreError, user_writes};
 
@@ -209,6 +209,23 @@ fn import_job_then_view(
 /// that has not ended; `cancel` stops that one; `wait` returns once the job
 /// finishes, fails, is cancelled or paused, or the time passes.
 pub(super) fn import_provider(
+    call: &Call<'_>,
+    arguments: &crate::protocol::import::Arguments,
+    provider: &str,
+) -> Result<Answer<protocol::ImportJobAnswer>, Failure> {
+    let answer = provider_job(call, arguments, provider)?;
+    Ok(
+        if !arguments.cancel && call.daemon.extensions.locked().is_empty() {
+            answer.with_note(
+                "No browser extension has checked for imports since the daemon started.".to_owned(),
+            )
+        } else {
+            answer
+        },
+    )
+}
+
+fn provider_job(
     call: &Call<'_>,
     arguments: &crate::protocol::import::Arguments,
     provider: &str,
@@ -522,6 +539,14 @@ browser!(
     print::json,
     Policy::WRITE,
     |a, call| {
+        call.daemon.extensions.locked().insert(
+            a.by.clone(),
+            crate::protocol::status::ExtensionContact {
+                at_ms: call.daemon.clock.now_ms(),
+                revision: a.revision,
+                problems: a.problems,
+            },
+        );
         import_job_then_view(
             call.daemon,
             call.invocation,

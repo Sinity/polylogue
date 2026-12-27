@@ -524,6 +524,7 @@ impl<'c> Sources<'c> {
                     }
                 }
             }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => scan.unread(root, path, error),
         }
     }
@@ -578,7 +579,9 @@ pub(crate) fn scan_with_known(
             let place = match sources.classify(root, *tool, &path, &meta) {
                 Ok(place) => place,
                 Err(error) => {
-                    scan.unidentified(&path, error, "resolving instruction alias");
+                    if error.kind() != ErrorKind::NotFound {
+                        scan.unidentified(&path, error, "resolving instruction alias");
+                    }
                     continue;
                 }
             };
@@ -623,11 +626,14 @@ pub(crate) fn scan_with_known(
                             Class::Declined,
                             Some(format!("content does not match the {} format", origin.name)),
                         ),
+                        Err(error) if error.kind() == ErrorKind::NotFound => continue,
                         Err(error) => {
-                            scan.unidentified(&path, error, "checking its format");
+                            // A candidate whose format we cannot establish is
+                            // a gap in coverage, not a failed capture.
+                            scan.unreadable.push(path.clone());
                             (
                                 Class::Declined,
-                                Some("could not read the input to identify its format".to_owned()),
+                                Some(format!("could not check format: {error}")),
                             )
                         }
                     };

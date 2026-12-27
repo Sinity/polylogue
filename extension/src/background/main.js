@@ -198,6 +198,7 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
     return {
       provider, conversation, title: tab.title, panel, hidden_site: hidden ? site : null, host: hostState,
       temporary: page?.info?.temporary === true, capturing: capturing.has(tab.id),
+      rejected: conversation ? await capturer.rejection(provider, conversation) : null,
       last: conversation ? results[`${provider}:${conversation}`] || null : null,
       session: held?.session || null,
       state: held?.state || "unknown", messages: held?.messages ?? null, daemon: held?.daemon || "no_answer",
@@ -243,7 +244,9 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
       if (rows.length && status.host === "ok") {
         try {
           const answer = await captureState.conversations(host, provider, rows.map((row) => row.conversation));
-          rows.forEach((row, i) => Object.assign(row, answer.conversations[i], { daemon: answer.daemon }));
+          await Promise.all(rows.map(async (row, i) => Object.assign(row, answer.conversations[i], {
+            daemon: answer.daemon, rejected: await capturer.rejection(provider, row.conversation),
+          })));
         } catch (error) {
           for (const row of rows) row.error = error.message;
         }

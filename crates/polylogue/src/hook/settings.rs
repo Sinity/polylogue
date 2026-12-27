@@ -47,6 +47,7 @@ impl HarnessVersion {
     /// Code)`, `codex-cli 0.164.0`).
     pub fn parse(text: &str) -> Option<Self> {
         text.split_whitespace().find_map(|word| {
+            let word = word.strip_prefix('v').unwrap_or(word);
             let parts: Option<Vec<u64>> = word.split('.').map(|p| p.parse().ok()).collect();
             parts.filter(|p| p.len() >= 2).map(Self)
         })
@@ -381,9 +382,9 @@ pub fn hermes_config_path(roots: &polylogue_engine::Roots) -> PathBuf {
 
 /// The part of Hermes's `config.yaml` that Polylogue declares: its hook
 /// entries and its MCP server, to merge into the file's own keys.
-pub fn hermes_config(mcp: &Value) -> String {
+pub fn hermes_config(mcp: &Value, version: Option<&HarnessVersion>) -> String {
     let mut text = String::from("hooks:\n");
-    for event in harness_events(Harness::Hermes, None) {
+    for event in harness_events(Harness::Hermes, version) {
         let hook = &entry(Harness::Hermes, event)["hooks"][0];
         text.push_str(&format!(
             "  {event}:\n    - command: {}\n      timeout: {}\n",

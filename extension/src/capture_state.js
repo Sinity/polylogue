@@ -22,6 +22,7 @@
   const IN_ARCHIVE_FILES_DOWNLOADING = "in_archive_files_downloading";
   const IN_ARCHIVE_FILES_MISSING = "in_archive_files_missing";
   // A capture is in the spool and the daemon, which answers, has not read it.
+  const STORED_REJECTED = "stored_rejected";
   const STORED_BEING_READ = "stored_being_read";
   // A capture is in the spool and the daemon does not answer.
   const STORED_DAEMON_NOT_ANSWERING = "stored_daemon_not_answering";
@@ -37,7 +38,7 @@
   const STATES = Object.freeze([
     COULD_NOT_CHECK, NOT_A_CHAT_PAGE, NO_CONVERSATION_OPEN, CAPTURING, HOST_NOT_INSTALLED, HOST_DID_NOT_ANSWER,
     IN_ARCHIVE, IN_ARCHIVE_EMPTY, IN_ARCHIVE_FILES_DOWNLOADING, IN_ARCHIVE_FILES_MISSING, STORED_BEING_READ,
-    STORED_DAEMON_NOT_ANSWERING, LAST_CAPTURE_FAILED, LAST_CAPTURE_REFUSED, NOT_CAPTURED, DAEMON_DID_NOT_ANSWER,
+    STORED_DAEMON_NOT_ANSWERING, STORED_REJECTED, LAST_CAPTURE_FAILED, LAST_CAPTURE_REFUSED, NOT_CAPTURED, DAEMON_DID_NOT_ANSWER,
   ]);
 
   /**
@@ -60,6 +61,7 @@
       if (page.downloading) return IN_ARCHIVE_FILES_DOWNLOADING;
       return page.files_missing ? IN_ARCHIVE_FILES_MISSING : IN_ARCHIVE;
     }
+    if (page.rejected) return STORED_REJECTED;
     if (page.state === "spooled") return page.daemon === "running" ? STORED_BEING_READ : STORED_DAEMON_NOT_ANSWERING;
     if (page.last?.outcome === "failed") return LAST_CAPTURE_FAILED;
     if (page.last?.outcome === "refused") return LAST_CAPTURE_REFUSED;
@@ -122,7 +124,7 @@
   root.polylogueCaptureState = Object.freeze({
     COULD_NOT_CHECK, NOT_A_CHAT_PAGE, NO_CONVERSATION_OPEN, CAPTURING, HOST_NOT_INSTALLED, HOST_DID_NOT_ANSWER,
     IN_ARCHIVE, IN_ARCHIVE_EMPTY, IN_ARCHIVE_FILES_DOWNLOADING, IN_ARCHIVE_FILES_MISSING, STORED_BEING_READ,
-    STORED_DAEMON_NOT_ANSWERING, LAST_CAPTURE_FAILED, LAST_CAPTURE_REFUSED, NOT_CAPTURED, DAEMON_DID_NOT_ANSWER,
+    STORED_DAEMON_NOT_ANSWERING, STORED_REJECTED, LAST_CAPTURE_FAILED, LAST_CAPTURE_REFUSED, NOT_CAPTURED, DAEMON_DID_NOT_ANSWER,
     STATES, of, ofArchiveAnswer, inArchive, holdsCapture, conversations, status,
   });
 })(globalThis);

@@ -142,7 +142,8 @@ describe("a capture", () => {
     chrome.calls.length = 0;
     await extension.tick();
     expect(chrome.runtime.reload).toHaveBeenCalledTimes(1);
-    expect(chrome.calls).toContainEqual(expect.objectContaining({ operation: "internal import claim" }));
+    const poll = chrome.calls.find((call) => call.operation === "internal import claim");
+    expect(poll.arguments).toMatchObject({ revision: "extension-build", problems: expect.any(Number) });
   });
 
   it.each([0, 700001])("streams %i bytes to a separate result without changing the observation", async (size) => {
@@ -155,6 +156,7 @@ describe("a capture", () => {
     await extension.capturer.downloads();
     expect(host.stored).toHaveLength(1);
     const frame = JSON.parse(host.stored[0]);
+    expect(frame.polylogue_capture_kind).toBe("browser_observation");
     expect(frame.raw_provider_payload).toEqual(CONVERSATION);
     expect(frame.session.attachments).toBeUndefined();
     expect(frame.capture_id).toBe(capture.receipt.observation_id);
@@ -426,6 +428,31 @@ describe("a capture", () => {
     expect(globalThis.polylogueWording.conversation(state)).toMatchObject({
       state: "host_did_not_answer", tone: "bad", label: "Polylogue did not answer",
     });
+  });
+
+  it("keeps a parser rejection on the exact stored receipt across restarts", async () => {
+    const host = storingHost();
+    const inspect = host.operations.inspect;
+    host.operations.inspect = () => ({ status: 400, json: { error: "bad_request", message: "wrong provider identity",
+      reason: { name: "capture_unreadable" } } });
+    const tab = { id: 1, url: "https://chatgpt.com/c/c1" };
+    const chrome = fakeChrome({ operations: host.operations, pages: { 1: chatgptPage().answer }, tabs: [tab] });
+    const indexedDB = new IDBFactory();
+    const first = start(chrome, { indexedDB });
+    expect((await first.captureTab(1, "changed")).outcome).toBe("stored");
+    await first.capturer.downloads();
+    const again = start(chrome, { indexedDB });
+    const state = await again.pageState(tab);
+    expect(globalThis.polylogueWording.conversation(state)).toMatchObject({
+      state: "in_archive", tone: "warn", detail: "Latest stored capture rejected by the parser: wrong provider identity",
+    });
+    expect(globalThis.polylogueWording.conversation({ ...state, state: "spooled" })).toMatchObject({
+      state: "stored_rejected", tone: "bad", detail: "wrong provider identity",
+    });
+    host.operations.inspect = inspect;
+    await again.captureTab(1, "changed", true);
+    await again.capturer.downloads();
+    expect((await again.pageState(tab)).rejected).toBeNull();
   });
 
   it("is still shown as in the archive after a later capture of it fails", async () => {

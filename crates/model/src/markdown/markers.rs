@@ -10,6 +10,18 @@ pub struct MarkerLine<'a> {
     pub occurrence: usize,
 }
 
+// Decide before taking continuation lines. An unrelated directive must
+// not consume an indented marker on the next line.
+fn directive(head: &str) -> bool {
+    if let Some(text) = head.strip_prefix("::") {
+        let name = text.split(['(', ':']).next().unwrap_or_default();
+        matches!(name, "heading" | "slot")
+            || crate::annotation::AnnotationKind::from_name(name).is_some()
+    } else {
+        head.starts_with("@[")
+    }
+}
+
 pub fn marker_lines(source: &str) -> Vec<MarkerLine<'_>> {
     if !source.contains("::") && !source.contains("@[") {
         return vec![];
@@ -38,7 +50,7 @@ pub fn marker_lines(source: &str) -> Vec<MarkerLine<'_>> {
         let indent = raw.len() - raw.trim_start_matches(' ').len();
         let offset = start + indent;
         start += raw.len();
-        if indent > 3 || !(head.starts_with("::") || head.starts_with("@[")) {
+        if indent > 3 || !directive(head) {
             continue;
         }
         while prose.peek().is_some_and(|span| span.end <= offset) {

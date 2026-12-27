@@ -158,7 +158,8 @@ fn parts<'a>(
                 path: crate::hook::hermes_config_path(roots),
                 role: "hooks and MCP server to merge",
                 content: Box::new(Whole {
-                    bytes: crate::hook::hermes_config(&mcp_entry(harness)).into_bytes(),
+                    bytes: crate::hook::hermes_config(&mcp_entry(harness), version().as_ref())
+                        .into_bytes(),
                     ours: Box::new(|_| false),
                 }),
             };
@@ -187,6 +188,13 @@ pub(super) fn install(
     json: bool,
     output: &mut dyn io::Write,
 ) -> io::Result<()> {
+    if harness == Harness::Hermes && (arguments.remove || !arguments.dry_run) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            crate::hook::settings_path(harness, &client.roots)
+                .expect_err("Hermes has no settings file Polylogue edits"),
+        ));
+    }
     // The harness runs at most once, and only for settings that are valid.
     let probed = std::cell::OnceCell::new();
     let version = || {
@@ -208,13 +216,6 @@ pub(super) fn install(
         preview: format!("polylogue install {} --dry-run", arguments.target),
     };
     if arguments.remove || !arguments.dry_run {
-        if harness == Harness::Hermes {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                crate::hook::settings_path(harness, &client.roots)
-                    .expect_err("Hermes has no settings file Polylogue edits"),
-            ));
-        }
         for part in parts.iter().filter(|part| part.role == SKILL) {
             refuse_managed_directory(&part.path)?;
         }

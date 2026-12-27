@@ -86,6 +86,7 @@ fn answer() -> Answer {
         embedding: None,
         verification: None,
         session_starts_without_context: None,
+        extensions: Default::default(),
         pending_writes: PendingWrites {
             delivery_write_failures: 0,
             mailbox_failures: 0,
@@ -920,4 +921,40 @@ fn historical_drive_gaps_are_visible_even_without_a_local_walk() {
     status.sources.as_mut().unwrap().drive_revisions =
         DriveRevisions::Observed { undownloadable: 0 };
     assert!(!plain(&status, &[]).contains("Drive declined"));
+}
+
+#[test]
+fn status_separates_file_observations_from_indexed_activity() {
+    use crate::protocol::status::{DriveRevisions, SourceCoverage, SourceWalks};
+    let mut status = answer();
+    status.sources = Some(SourceCoverage {
+        watching: true,
+        walks: SourceWalks::NotObserved,
+        drive_authorization_needed: false,
+        drive_revisions: DriveRevisions::NotObserved,
+    });
+    status
+        .loop_status
+        .since_start
+        .file_observations_ms
+        .insert("codex".into(), today(13, 59, 1));
+    status.origins.push(polylogue_store::read::OriginSessions {
+        origin: "codex".into(),
+        sessions: 1,
+        newest_active: Some(at(today(13, 50, 2))),
+    });
+    status.files = Some(files(&[
+        ("codex", FileState::NewLines, 3),
+        ("claude-code", FileState::Growing, 1),
+    ]));
+    let text = plain(&status, &[]);
+    for expected in [
+        "codex · observed 13:59:01 · indexed activity 13:50:02",
+        "3 pending new lines",
+        "claude-code · observed unknown · indexed activity unknown",
+        "1 partial",
+        "No source walk recorded",
+    ] {
+        assert!(text.contains(expected), "{expected} in {text}");
+    }
 }

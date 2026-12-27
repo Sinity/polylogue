@@ -502,14 +502,18 @@ impl Capture {
     ) -> Result<bool, EngineError> {
         self.take_results(report);
         self.load(phases)?;
-        self.take_watched(report);
+        let mut retry_watch = false;
         // A file whose read failed for a cause that may pass is looked at
         // again when its time has come.
         for about in self.retries.due(Instant::now()) {
-            if let About::File(path) = about {
-                self.changed.insert(path);
+            match about {
+                About::File(path) => {
+                    self.changed.insert(path);
+                }
+                About::Step(step) => retry_watch |= step == "source watch",
             }
         }
+        self.take_watched(report, retry_watch);
         if self
             .again
             .as_ref()
@@ -612,7 +616,7 @@ impl Capture {
     }
 
     /// Moves what the watcher saw into the paths to look at.
-    fn take_watched(&mut self, report: &mut Report) {
+    fn take_watched(&mut self, report: &mut Report, retry_watch: bool) {
         let due = self
             .last_walk
             .is_some_and(|walk| walk.elapsed() >= WALK_EVERY);
@@ -623,7 +627,7 @@ impl Capture {
         let changes = watcher.take();
         self.walk_wanted |= changes.full;
         let mut errors = changes.errors;
-        let refreshed = due || changes.full || !changes.paths.is_empty();
+        let refreshed = retry_watch || due || changes.full || !changes.paths.is_empty();
         if refreshed {
             match watcher.refresh(&self.config, self.archive.stop()) {
                 Ok(true) => {}
@@ -632,7 +636,6 @@ impl Capture {
                 Ok(false) => self.walk_wanted = true,
                 Err(error) => {
                     errors.push(Failure::new("source watch", &EngineError::from(error)));
-                    self.walk_wanted = true;
                 }
             }
         }
@@ -640,7 +643,12 @@ impl Capture {
             self.works("source watch");
         }
         for error in errors {
-            self.failed("source watch", error, report);
+            report.errors.push(error.clone());
+            self.retries.failed(
+                "source watch".into(),
+                error,
+                Some(Instant::now() + crate::retry::RETRY_AFTER),
+            );
         }
         self.changed.extend(
             changes
@@ -1350,6 +1358,9 @@ impl Capture {
         report.bytes_read += read + times.prefix_bytes;
         report.bytes_stored += stored;
         report.file_capture.add(times);
+        if reached.is_some() {
+            report.observed_file(file.origin.name, file.observation.seen_at_ms);
+        }
         // A file named by its provider's ID is known at its place once the
         // archive holds it there.
         if result.is_ok()

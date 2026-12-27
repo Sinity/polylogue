@@ -140,3 +140,106 @@ fn hook_items(
     }
     items.finish()
 }
+
+#[test]
+fn transcript_shows_the_matching_submitted_paste_and_its_spool_bytes() {
+    for hooks_first in [true, false] {
+        check_submitted_paste(hooks_first);
+    }
+}
+
+fn check_submitted_paste(hooks_first: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let env = crate::Fixture::under(dir.path());
+    let state = command(&env)
+        .get_envs()
+        .find_map(|(key, value)| {
+            (key == "XDG_STATE_HOME").then(|| std::path::PathBuf::from(value.unwrap()))
+        })
+        .unwrap();
+    let spool = state.join("polylogue/hooks");
+    let project = dir.path().join("home/.claude/projects/-hooks");
+    std::fs::create_dir_all(&spool).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    let line = r#"{"event_id":"submit","event":"UserPromptSubmit","provider":"claude-code","session_id":"hooks","payload":{"prompt_id":"p1","prompt":"Read these pasted words"}}"#;
+    let other = r#"{"event_id":"other","event":"UserPromptSubmit","provider":"claude-code","session_id":"hooks","payload":{"prompt_id":"p2","prompt":"unrelated"}}"#;
+    let compact = r#"{"event_id":"before","event":"PreCompact","at_ns":"1767225601000000000","provider":"claude-code","session_id":"hooks","payload":{"trigger":"auto","custom_instructions":"keep the result"}}"#;
+    let user = json!({"type":"user","uuid":"u1","sessionId":"hooks","promptId":"p1","timestamp":"2026-01-01T00:00:00Z",
+        "message":{"role":"user","content":"Read [Pasted text #1 +2 lines]"}});
+    let boundary = json!({"type":"system","subtype":"compact_boundary","uuid":"boundary","sessionId":"hooks","logicalParentUuid":"u1","timestamp":"2026-01-01T00:00:02Z","compactMetadata":{"trigger":"auto","preTokens":100}});
+    let summary = json!({"type":"user","uuid":"summary","parentUuid":"boundary","sessionId":"hooks","isCompactSummary":true,"timestamp":"2026-01-01T00:00:03Z","message":{"role":"user","content":"Summary of the prompt."}});
+    let write = |hooks: bool| {
+        if hooks {
+            std::fs::write(
+                spool.join("synthetic.ndjson"),
+                format!("{line}\n{other}\n{compact}\n"),
+            )
+            .unwrap();
+        } else {
+            std::fs::write(
+                project.join("hooks.jsonl"),
+                format!("{user}\n{boundary}\n{summary}\n"),
+            )
+            .unwrap();
+        }
+    };
+    write(hooks_first);
+    let captured = cli(&env, &["daemon", "--until-idle"]);
+    assert!(captured.status.success(), "{captured:?}");
+    write(!hooks_first);
+    let _daemon = start_daemon(&env);
+    let items = hook_items(&env, "json", "10000");
+    use polylogue_model::read::{Card, ItemKind};
+    let cards: Vec<_> = items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            ItemKind::Card { card } => match card.as_ref() {
+                Card::Fields { figures, .. } if figures.iter().any(|f| f.name == "prompt") => {
+                    Some(figures)
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cards.len(), 1, "{items:?}");
+    let field = |name: &str| match &cards[0].iter().find(|f| f.name == name).unwrap().value {
+        polylogue_model::read::ValueState::Value { value } => value,
+        other => panic!("missing {name}: {other:?}"),
+    };
+    assert_eq!(field("prompt"), "Read these pasted words");
+    assert_eq!(field("sources")[0]["source_start"], 0);
+    assert_eq!(field("sources")[0]["source_end"], line.len());
+    assert!(field("hook").as_str().unwrap().starts_with("event:"));
+    let evidence: Vec<_> = items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            ItemKind::Other { type_name, data } if type_name == "hook_pre_compact" => Some(data),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(evidence.len(), 1, "{items:?}");
+    assert_eq!(
+        evidence[0]["event"]["data"]["custom_instructions"],
+        "keep the result"
+    );
+    assert_eq!(
+        evidence[0]["identity"]["sources"][0]["source_start"],
+        line.len() + other.len() + 2
+    );
+    assert!(items.windows(2).any(|pair| matches!(&pair[0].kind, ItemKind::Other {type_name, ..} if type_name == "hook_pre_compact") &&
+        matches!(&pair[1].kind, ItemKind::Indicator {text, ..} if text.starts_with("compacted"))), "{items:?}");
+}
+
+#[test]
+fn unrelated_directives_do_not_fail_a_daemon_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = crate::Fixture::under(dir.path());
+    let project = dir.path().join("home/.claude/projects/-sample");
+    std::fs::create_dir_all(&project).unwrap();
+    let message = json!({"type":"assistant","uuid":"a","sessionId":"sample",
+        "message":{"role":"assistant","content":[{"type":"text","text":":: Processing package changes...\n:::writing{id=42}\n::browser-complete{title=\"ok\"}"}]}});
+    std::fs::write(project.join("sample.jsonl"), format!("{message}\n")).unwrap();
+    let out = cli(&env, &["daemon", "--until-idle"]);
+    assert!(out.status.success(), "{out:?}");
+}

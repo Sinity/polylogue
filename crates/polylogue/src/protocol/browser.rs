@@ -70,6 +70,12 @@ pub struct ReaderAddress {
 pub struct ImportJobClaim {
     /// The extension instance taking the job
     pub by: String,
+    /// Build of the extension checking for work, when packaged.
+    #[serde(default)]
+    pub revision: Option<String>,
+    /// Entries in the popup's recent problems list. No page text.
+    #[serde(default)]
+    pub problems: Option<u64>,
     /// Providers whose request budget or cooldown prevents a request now.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deferred: Vec<String>,

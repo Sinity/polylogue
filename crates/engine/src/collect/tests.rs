@@ -1040,18 +1040,14 @@ fn an_unreadable_declared_file_is_isolated_and_a_repaired_one_becomes_collected(
     let scan = scan_with_file_counts(&e.config);
     if enforced {
         assert!(scan.unreadable.contains(&locked), "{:?}", scan.unreadable);
-        assert!(
-            scan.errors
-                .iter()
-                .any(|failure| failure.subject == locked.display().to_string()),
-            "{:?}",
-            scan.errors
-        );
-        assert!(classes(&scan).contains(&(
-            Class::Declined,
-            Some("could not read the input to identify its format".to_owned()),
-            1
-        )));
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        assert!(classes(&scan).iter().any(|(class, reason, files)| {
+            *class == Class::Declined
+                && *files == 1
+                && reason
+                    .as_deref()
+                    .is_some_and(|text| text.contains("Permission denied"))
+        }));
         // Only the root holding the unreadable file is incomplete.
         let incomplete: Vec<_> = scan
             .roots
@@ -1199,4 +1195,26 @@ fn discovery_json_preserves_non_utf8_paths() {
     let value = serde_json::to_value(file).unwrap();
     assert_eq!(value["path_hex"], "2f702fff");
     assert!(value["path"].is_null());
+}
+
+#[test]
+fn a_file_removed_between_listing_and_recognition_is_not_a_gap() {
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    let root = home.path().join(".claude");
+    let file = root.join("projects/-sample/temporary.jsonl");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(
+        &file,
+        polylogue_testkit::claude_user("u", "temporary", "test"),
+    )
+    .unwrap();
+    let pause = polylogue_store::fault::pause("source.walk", root.to_string_lossy());
+    let walk = std::thread::spawn(move || scan_with_file_counts(&config));
+    pause.wait().unwrap();
+    fs::remove_file(file).unwrap();
+    pause.release();
+    let scan = walk.join().unwrap();
+    assert!(scan.errors.is_empty() && scan.unreadable.is_empty());
+    assert!(coverage(&scan).iter().all(|row| row.root != root));
 }

@@ -207,6 +207,9 @@ pub struct Answer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<polylogue_store::verify::Verification>,
     pub pending_writes: PendingWrites,
+    /// Last import poll per browser profile since this daemon started.
+    #[serde(default)]
+    pub extensions: BTreeMap<String, ExtensionContact>,
     /// Session starts without context after the latest successful start.
     pub session_starts_without_context: Option<MissingContext>,
     #[serde(flatten)]
@@ -372,6 +375,13 @@ pub struct Version {
     /// only, as the view's READERS section.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub parsers: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ExtensionContact {
+    pub at_ms: i64,
+    pub revision: Option<String>,
+    pub problems: Option<u64>,
 }
 
 impl Version {
