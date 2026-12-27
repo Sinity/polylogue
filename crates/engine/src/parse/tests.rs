@@ -892,7 +892,14 @@ fn evicted_names(force: bool) {
     use std::time::Duration;
 
     let home = ClaudeHome::new();
-    let prefix = claude_user("first", "evicted", "first");
+    // A small part fills its name budget without competition. A large
+    // part still fits until the scheduler evicts it.
+    let first = if force {
+        "x".repeat(1024)
+    } else {
+        "first".into()
+    };
+    let prefix = claude_user("first", "evicted", &first);
     home.append("evicted.jsonl", &prefix);
     let (mut engine, _lock) =
         crate::import::tests::engine_with_workers(&home, prefix.len() as u64, 1);
@@ -907,8 +914,10 @@ fn evicted_names(force: bool) {
     let hand = Hand::new(engine.pool.shared(), 0);
     fault::arm("write.batch_commit", "", Action::Hold, 0, 1);
     let release = fault::ReleaseOnDrop;
-    assert!(parse.part(&context, &hand));
-    parse.set_aside(false);
+    assert_eq!(parse.part(&context, &hand), force);
+    if force {
+        parse.set_aside(false);
+    }
     assert_eq!(parse.kept_aside(), 0);
     assert!(!parse.part(&context, &hand));
     let mut result = parse.finish(None);
@@ -957,7 +966,7 @@ fn evicted_names(force: bool) {
     engine
         .finish_catch_up(&mut crate::Report::default())
         .unwrap();
-    assert_eq!(home.texts("evicted"), ["first", "second"]);
+    assert_eq!(home.texts("evicted"), [first.as_str(), "second"]);
 }
 
 #[test]

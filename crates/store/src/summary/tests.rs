@@ -1805,3 +1805,85 @@ fn clock_rollback_does_not_strand_pending_summaries() {
         .unwrap();
     assert_eq!(done, 1);
 }
+
+#[test]
+fn late_clocks_resume_from_the_nearest_compatible_prefix() {
+    let mut w = WriterArchive::new();
+    w.write(
+        "s",
+        (0..2561)
+            .flat_map(|n| prose("s", n, 1000 + i64::from(n) * 20, "prompt"))
+            .collect(),
+    );
+    let mut index = rusqlite::Connection::open(w.archive.index_db()).unwrap();
+    crate::sql_functions::register(&index).unwrap();
+    // Keep the source's row order fixed while varying its final clock.
+    let tx = index.transaction().unwrap();
+    let (pk, from) = tx
+        .query_row(
+            "SELECT session_pk, session_order, id FROM message ORDER BY session_order DESC LIMIT 1",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    super::Key::message(&r.get::<_, Vec<u8>>(1)?, &r.get::<_, String>(2)?),
+                ))
+            },
+        )
+        .unwrap();
+    let driver = super::ordered::OrderedSummaryDriver {
+        conn: &tx,
+        end_states: None,
+    };
+    for (clock, prefix) in [(2560, 2560), (2200, 2048), (1100, 1024), (0, 0)] {
+        assert_eq!(
+            tx.execute(
+                "UPDATE message SET at = ?1 WHERE id = 'claude-code:s-p2560'",
+                [1000 + clock * 20]
+            )
+            .unwrap(),
+            1
+        );
+        let resumed = driver.session(pk, &from).unwrap();
+        assert_eq!(resumed.read, 2561 - prefix);
+        let whole = driver.session(pk, &super::Key::start()).unwrap();
+        assert_eq!(resumed.output.counts, whole.output.counts);
+        assert_eq!(resumed.output.values, whole.output.values);
+        assert_eq!(
+            serde_json::to_value(resumed.output.span).unwrap(),
+            serde_json::to_value(whole.output.span).unwrap()
+        );
+    }
+}
+
+#[test]
+fn first_transcript_counts_each_input_that_states_a_message() {
+    let mut w = WriterArchive::new();
+    for (input, n) in [("left", 1), ("right", 2)] {
+        let mut rows = prose("s", 0, 1000, "shared");
+        rows.extend(prose("s", n, 1000 + i64::from(n) * 1000, "own"));
+        w.write_from(input, Session::new(sid("s"), SessionKind::Main), rows);
+    }
+    let index = crate::archive::open_read(&w.archive.index_db()).unwrap();
+    crate::sql_functions::register(&index).unwrap();
+    let pk = w.session_pk("claude-code:s");
+    let driver = super::ordered::OrderedSummaryDriver {
+        conn: &index,
+        end_states: None,
+    };
+    let start = super::Key::start();
+    let first = driver
+        .resume(pk, &start, None, Some("claude-code:s"))
+        .unwrap();
+    let rebuilt = driver.session(pk, &start).unwrap();
+    assert_eq!(first.output.inputs, rebuilt.output.inputs);
+    let spans = serde_json::to_value(first.output.inputs).unwrap();
+    let mut actual: Vec<_> = spans["inputs"]
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|span| (span[0].as_i64().unwrap(), span[1].as_i64().unwrap()))
+        .collect();
+    actual.sort_unstable();
+    assert_eq!(actual, [(1000, 2000), (1000, 3000)]);
+}

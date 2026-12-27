@@ -4,10 +4,10 @@
 use super::*;
 use crate::blobs::FileFacts;
 
-/// The input a batch belongs to, as `archive.db` names it.
+/// The input a batch belongs to, as `inputs.db` names it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct InputKey {
-    /// `archive.db` input id: a location's stable id, or the BLAKE3 of an
+    /// `inputs.db` input id: a location's stable id, or the BLAKE3 of an
     /// imported file's bytes.
     pub id: String,
     /// The origin that parses it (`claude-code`).
