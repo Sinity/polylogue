@@ -8,6 +8,11 @@ on:
     - cron: "41 2,14 * * *"
   workflow_dispatch:
     inputs:
+      target:
+        description: Target to exercise
+        type: choice
+        options: [all, import_bytes, reference, line]
+        default: all
       seconds:
         description: Seconds per target
         default: "1200"
@@ -19,7 +24,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [import_bytes, reference, line]
+        target: >-
+          ${{ fromJSON(inputs.target && inputs.target != 'all' &&
+              format('["{0}"]', inputs.target) || '["import_bytes","reference","line"]') }}
     steps:
       - uses: actions/checkout@v4
       # The shared setup, without the GitHub Actions cache proxy, whose rate
@@ -31,11 +38,16 @@ jobs:
         # Keep source locations for sanitizer reports without linking full
         # type information for the entire instrumented application.
         env:
-          DEVKIT_FUZZ_RUSTFLAGS: "-Cdebuginfo=line-tables-only"
+          # The line target pulls in the CLI. Limit LLVM optimization work
+          # in that sanitizer build without changing the execution budget.
+          DEVKIT_FUZZ_RUSTFLAGS: >-
+            -Cdebuginfo=line-tables-only ${{ matrix.target == 'line' && '-Copt-level=1' || '' }}
+          TARGET: ${{ matrix.target }}
+          SECONDS_PER_TARGET: ${{ inputs.seconds || '1200' }}
         run: >-
-          nix develop --no-update-lock-file --command cargo xtask fuzz run ${{ matrix.target }}
-          --seconds ${{ inputs.seconds || '1200' }} --memory-mb 4096
-          --output ${{ runner.temp }}/fuzz-output/${{ matrix.target }}
+          nix develop --no-update-lock-file --command cargo xtask fuzz run "$TARGET"
+          --seconds "$SECONDS_PER_TARGET" --memory-mb 4096
+          --output "$RUNNER_TEMP/fuzz-output/$TARGET"
       - name: Keep any crashing input
         if: failure()
         uses: actions/upload-artifact@v4
