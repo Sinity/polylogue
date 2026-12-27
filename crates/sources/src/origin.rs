@@ -418,6 +418,23 @@ impl ParserPart {
     }
 }
 
+/// What a new version of one part reads otherwise than the version before
+/// it, where that is little: chains it does not touch keep their parse and
+/// take the new version, and only the others are read again. It is declared
+/// beside the part and removed when the part changes again.
+pub struct NarrowChange {
+    pub part: ParserPart,
+    /// The version before it.
+    pub from: u32,
+    /// Whether a prompt of this text may be read otherwise. A chain that
+    /// states such a prompt is read again.
+    pub prompt: fn(&str) -> bool,
+    /// The declarations that only read more than before, each with the kind
+    /// of the records it is compared with. What a chain's records held is
+    /// restated under them ([`crate::fields::Fields::restate`]).
+    pub fields: &'static [(&'static str, &'static crate::fields::Fields)],
+}
+
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
 pub const PART: ParserPart = ParserPart::new("origin-table", 1);
@@ -452,6 +469,8 @@ pub struct OriginSpec {
     /// The parts of the parsers that read this origin's inputs, each with
     /// its version: together they are the parser version of its chains.
     pub parts: &'static [ParserPart],
+    /// What the latest change of one part changed, where it was little.
+    pub narrow_change: Option<NarrowChange>,
     pub name: &'static str,
     pub support: Support,
     pub arrival: Arrival,
@@ -689,6 +708,24 @@ impl OriginSpec {
     /// The parser version of this origin's chains: its parts' names and
     /// numbers in declaration order (`record-readers=1,…,codex=4`).
     pub fn parse_version(&self) -> String {
+        self.version_with(|part| part.version)
+    }
+
+    /// The parser version before this origin's narrow change, with the
+    /// change: chains parsed under it need not all be read again.
+    pub fn before_narrow_change(&self) -> Option<(String, &NarrowChange)> {
+        let change = self.narrow_change.as_ref()?;
+        let before = self.version_with(|part| {
+            if part.name == change.part.name {
+                change.from
+            } else {
+                part.version
+            }
+        });
+        Some((before, change))
+    }
+
+    fn version_with(&self, version: impl Fn(&ParserPart) -> u32) -> String {
         let parts: &[ParserPart] =
             if self.support == Support::NoParser && self.capture.is_row_dump() {
                 parts!(@no_parser crate::row_dump::PART)
@@ -697,7 +734,7 @@ impl OriginSpec {
             };
         parts
             .iter()
-            .map(|part| format!("{}={}", part.name, part.version))
+            .map(|part| format!("{}={}", part.name, version(part)))
             .collect::<Vec<_>>()
             .join(",")
     }
@@ -852,6 +889,7 @@ fn opens_nothing(_: &Path) -> Option<Parse> {
 /// The fields most live origins share; each declaration names what differs.
 const LIVE: OriginSpec = OriginSpec {
     parts: &[],
+    narrow_change: None,
     name: "",
     support: Support::Parsed,
     arrival: Arrival::Live,
@@ -957,6 +995,7 @@ pub static ORIGINS: &[OriginSpec] = &[
             crate::hook_spool::PART,
             crate::inline_bytes::PART
         ),
+        narrow_change: Some(crate::codex::ROLLOUT_CHANGE),
         input_identity: InputIdentity::ProviderId(crate::codex::ROLLOUT_ID),
         root: crate::codex::ROOT,
         locations: crate::codex::LOCATIONS,

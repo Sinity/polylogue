@@ -100,6 +100,86 @@ impl Fields {
     pub fn declarations(&self) -> &'static [(&'static str, Rule)] {
         self.rules
     }
+    /// What this declaration finds in records already compared with an
+    /// earlier one, from what that comparison stored: `held` and the
+    /// `unexpected` values of the same record kind. The earlier walk kept
+    /// every value its declaration did not name, so a declaration that only
+    /// reads more needs no record again. None where the stored facts do not
+    /// say: the earlier one names a path this one does not or expects other
+    /// types there, or a value it left unread was a container.
+    pub fn restate(
+        &self,
+        held: &HeldFields,
+        unexpected: Vec<UnexpectedField>,
+    ) -> Option<(HeldFields, Vec<UnexpectedField>)> {
+        let Declaration { places, stated } = self.compiled();
+        let places = &places[RECORD..];
+        let before: Vec<(String, Vec<JsonType>)> = serde_json::from_str(&held.declaration).ok()?;
+        let mut had = HashMap::new();
+        for (bit, (path, expected)) in before.iter().enumerate() {
+            let place = places.iter().find(|place| place.path == *path)?;
+            let read_now = matches!(place.rule, Some(Rule::Read(_)));
+            let was_held = held.held.get(bit / 8)? & (1 << (bit % 8)) != 0;
+            if expected != place.expected {
+                let below = format!("{path}/");
+                let said = |field: &UnexpectedField| field.path == *path;
+                if expected != JsonType::ALL
+                    || !read_now
+                    || was_held && !unexpected.iter().any(said)
+                    || unexpected
+                        .iter()
+                        .any(|field| field.path.starts_with(&below))
+                {
+                    return None;
+                }
+            }
+            had.insert(path.as_str(), was_held);
+        }
+        let mut bits = vec![0_u8; places.len().div_ceil(8)];
+        for (bit, place) in places.iter().enumerate() {
+            let holds = match had.get(place.path.as_str()) {
+                Some(holds) => *holds,
+                // Nothing below a value kept whole was looked at.
+                None if place.kept || place.dynamic => return None,
+                None => unexpected.iter().any(|field| field.path == place.path),
+            };
+            if holds {
+                bits[bit / 8] |= 1 << (bit % 8);
+            }
+        }
+        let unexpected = unexpected
+            .into_iter()
+            .filter_map(|mut field| {
+                let place = places.iter().find(|place| place.path == field.path);
+                if let Some(place) = place
+                    && matches!(place.rule, Some(Rule::Read(_)))
+                {
+                    field.unused = 0;
+                    field.expected = place.expected.to_vec();
+                    if place.expected.contains(&field.json_type) && field.unknown_kinds == 0 {
+                        return None;
+                    }
+                }
+                Some(field)
+            })
+            .collect();
+        let held = HeldFields {
+            declaration: stated.clone(),
+            held: bits,
+            ..held.clone()
+        };
+        Some((held, unexpected))
+    }
+
+    /// The dotted paths of the values this declaration reads: their leaves
+    /// are never counted as unread.
+    pub fn read_paths(&self) -> impl Iterator<Item = &'static str> {
+        self.rules
+            .iter()
+            .filter(|(_, rule)| matches!(rule, Rule::Read(_)))
+            .map(|(path, _)| *path)
+    }
+
     fn compiled(&self) -> &Declaration {
         self.compiled.get_or_init(|| Declaration::new(self))
     }
