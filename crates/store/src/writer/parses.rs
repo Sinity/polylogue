@@ -37,6 +37,13 @@ pub(crate) struct ChangedNames {
     /// Written statements grouped by the session whose aliases could
     /// rename them. Previously renamed statements always need resolution.
     pub event_rows: BTreeMap<Option<String>, Vec<i64>>,
+    /// Keys of the names without an ID (`event_parse.without_id_key`) that
+    /// a statement began or ceased to give.
+    pub names_without_id: BTreeSet<i64>,
+    /// Hook statements written, with the key of the ID each states: one
+    /// that another statement gives as its name without an ID is shown as
+    /// that statement's event.
+    pub hook_rows: Vec<(i64, i64)>,
     /// Stated sessions that gained or lost a statement of a content or
     /// scoped message: a reference made in the session such a name is
     /// shown in can follow it, whichever arrived first.
@@ -103,6 +110,8 @@ impl ChangedNames {
         for (session, rows) in unit.event_rows {
             self.event_rows.entry(session).or_default().extend(rows);
         }
+        self.names_without_id.extend(unit.names_without_id);
+        self.hook_rows.extend(unit.hook_rows);
         self.links.extend(unit.links);
         self.origin_links.extend(unit.origin_links);
         self.documents.extend(unit.documents);

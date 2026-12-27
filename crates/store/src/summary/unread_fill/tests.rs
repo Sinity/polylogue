@@ -228,6 +228,54 @@ fn repeated_sources_in_a_fill_share_their_rows_and_keep_their_order() {
     );
 }
 
+/// The hook lines two recorders wrote of one event, with an ID and without,
+/// are one event however the index was made.
+#[test]
+fn a_fill_shows_an_event_two_recorders_wrote_once() {
+    let write = |archive: &mut WriterArchive| {
+        for (source, id) in [("without", None), ("with", Some("a"))] {
+            archive.events = ["again", "other"]
+                .map(|prompt| {
+                    let mut line = crate::fixture::writer::event(
+                        "claude-code:s",
+                        "hook_user_prompt_submit",
+                        1_000,
+                        None,
+                    );
+                    line.data = serde_json::json!({ "prompt": prompt });
+                    if let Some(id) = id {
+                        line.data["event_id"] = format!("{id}-{prompt}").into();
+                    }
+                    line
+                })
+                .into();
+            let session = polylogue_model::Session::new(
+                crate::fixture::writer::sid("s"),
+                polylogue_model::SessionKind::Main,
+            );
+            archive.write_from_underived(source, session, vec![said("s", "one", 500)]);
+        }
+        archive.writer.flush().unwrap();
+    };
+    let mut filled = WriterArchive::preparing();
+    write(&mut filled);
+    filled.writer.index_filled();
+    filled.writer.summarize().unwrap();
+    assert_eq!(count(&filled, "SELECT count(*) FROM event_parse"), 4);
+    assert_eq!(count(&filled, "SELECT count(*) FROM event"), 2);
+    let mut served = WriterArchive::new();
+    write(&mut served);
+    served.writer.summarize().unwrap();
+    let compared =
+        crate::index_rows::compare(&served.archive.index_db(), &filled.archive.index_db(), 5)
+            .unwrap();
+    assert!(
+        compared.differences.is_empty(),
+        "{:?}",
+        compared.differences
+    );
+}
+
 /// Whichever range owns an event, it must see both the direct statement
 /// and the one renamed by a session binding in the other range.
 #[test]

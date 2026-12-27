@@ -73,6 +73,14 @@ impl IndexWriterThread {
             return Ok(());
         }
         if steps.step("fill", unread_fill::storing(&self.index))? {
+            let mut after = Some(0);
+            while let Some(last) = after {
+                self.fill_step(|context| {
+                    after = fill::name_events_without_id(context, last)?;
+                    Ok(0)
+                })?;
+                self.between_fill_steps(rx, held_back);
+            }
             self.fill_step(|context| {
                 fill::name_events(context)?;
                 unread_fill::begin_composing(context.tx)?;

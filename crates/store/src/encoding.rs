@@ -485,6 +485,8 @@ pub(crate) struct PreparedEvent {
     /// Its fields then its data.
     pub(crate) content: crate::content::PieceLocation,
     pub(crate) fields_length: u64,
+    /// The key of its [`name_without_id`].
+    pub(crate) without_id: Option<i64>,
 }
 
 impl PreparedEvent {
@@ -500,6 +502,8 @@ impl PreparedEvent {
             source_event_id(event).unwrap_or_else(|| hash_event_content(event, &canonical));
         let hash = *blake3::hash(&canonical).as_bytes();
         drop(canonical);
+        let without_id =
+            name_without_id(event)?.map(|name| crate::row_keys::event_parse_key(&name));
 
         let mut piece = event_fields(event)?;
         let fields_length = piece.len() as u64;
@@ -517,6 +521,7 @@ impl PreparedEvent {
             hash,
             content: packer.add(&piece)?,
             fields_length,
+            without_id,
         })
     }
 
@@ -834,10 +839,7 @@ fn reading_id(e: &Event) -> Option<String> {
 /// spools, or re-serialized) are one event. Only the hook reader's routed
 /// kinds and a harness's native stream carry one.
 fn hook_event_id(e: &Event) -> Option<String> {
-    if !["hook_", "process_", "registry_", "git_", "stream_"]
-        .iter()
-        .any(|prefix| e.kind.starts_with(prefix))
-    {
+    if !is_hook_kind(&e.kind) && !e.kind.starts_with("stream_") {
         return None;
     }
     let event = e
@@ -850,6 +852,32 @@ fn hook_event_id(e: &Event) -> Option<String> {
         &HOOK_EVENT_ID,
         &[session.as_str(), event],
     ))
+}
+
+/// Whether the hook reader gives events of this kind.
+pub(crate) fn is_hook_kind(kind: &str) -> bool {
+    ["hook_", "process_", "registry_", "git_"]
+        .iter()
+        .any(|prefix| kind.starts_with(prefix))
+}
+
+/// The name a hook event would have without its `event_id`. An earlier hook
+/// recorder wrote each event to two files, one line with an ID and one
+/// without, and named the harness process in neither. A line that names its
+/// process was written once and has no such name.
+pub(crate) fn name_without_id(e: &Event) -> Result<Option<String>> {
+    if !is_hook_kind(&e.kind)
+        || hook_event_id(e).is_none()
+        || e.data.get("harness_pid").is_some_and(|pid| !pid.is_null())
+    {
+        return Ok(None);
+    }
+    let mut data = e.data.clone();
+    if let Some(fields) = data.as_object_mut() {
+        fields.remove("event_id");
+    }
+    let canonical = canonical_json::canonical_json(&data).map_err(identity_encoding)?;
+    Ok(Some(hash_event_content(e, &canonical)))
 }
 
 fn hash_source_event(hasher: &blake3::Hasher, parts: &[&str]) -> String {

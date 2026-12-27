@@ -619,6 +619,8 @@ impl<'c> CompositionWork<'_, 'c> {
             message_facts,
             events,
             event_rows: _,
+            names_without_id: _,
+            hook_rows: _,
             named_sessions: _,
             newly_stated,
             links,

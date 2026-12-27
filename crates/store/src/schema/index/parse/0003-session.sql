@@ -438,7 +438,8 @@ CREATE TABLE event_parse (
   input_pk          INTEGER NOT NULL REFERENCES input_key(pk),
   chain             INTEGER NOT NULL,
   event_id          TEXT NOT NULL,
-  shown_as          TEXT CHECK (shown_as <> event_id), -- only when an alias changes the name
+  shown_as          TEXT CHECK (shown_as <> event_id), -- only when another name is shown
+  without_id_key    INTEGER,                 -- the key (row_keys.rs) of the name a hook line that names no process would have without its event_id
   session_id        TEXT,
   route             TEXT NOT NULL,
   position          INTEGER NOT NULL,
@@ -460,6 +461,7 @@ CREATE TABLE event_parse (
 -- A statement is found by the event ID it states through event_parse_key
 -- (row_keys.rs), and by another name it is shown as here.
 CREATE INDEX event_parse_shown_as ON event_parse(shown_as) WHERE shown_as IS NOT NULL;
+CREATE INDEX event_parse_without_id ON event_parse(without_id_key) WHERE without_id_key IS NOT NULL;
 CREATE INDEX event_parse_session ON event_parse(session_id) WHERE session_id IS NOT NULL;
 CREATE INDEX event_parse_source ON event_parse(input_pk, chain, source_start);
 CREATE INDEX event_parse_group ON event_parse(content_group);
