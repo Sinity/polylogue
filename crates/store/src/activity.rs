@@ -653,7 +653,9 @@ fn report_slow_statement(
 
 pub mod follow;
 pub(crate) mod statements;
-pub use statements::{WriterProfile, WriterStatement, enable_writer_profile, writer_profile};
+pub use statements::{
+    WriteStarts, WriterProfile, WriterStatement, enable_writer_profile, writer_profile,
+};
 pub mod pace;
 mod stages;
 pub use stages::{STALLED_AFTER, Stage, StageHandle, Unit, names, stages};

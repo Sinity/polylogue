@@ -102,6 +102,12 @@ fn segment_crash_child() {
     };
     let point = std::env::var("POLYLOGUE_SEGMENT_CRASH_POINT").unwrap();
     let (archive, _lock) = Archive::open_or_create(std::path::Path::new(&root)).unwrap();
+    if point == "index.after_suffix" {
+        crate::fault::arm(&point, "", crate::fault::Action::StopProcess, 0, 1);
+        let writer = Writer::start(&archive).unwrap();
+        writer.flush_rows().unwrap();
+        panic!("the suffix publication boundary was not reached");
+    }
     let writer = Writer::start(&archive).unwrap();
     crate::fault::arm(&point, "", crate::fault::Action::StopProcess, 0, 1);
     append(&archive, &writer, "second", b"second immutable source\n").unwrap();
@@ -172,28 +178,7 @@ fn crash_leaves_only_a_tail_at_each_product_commit_boundary() {
                 .extent(&hashed_blobs::Hash::of(first))
                 .unwrap()
         };
-        let mut child = polylogue_sandbox::die_with_parent(&mut std::process::Command::new(
-            std::env::current_exe().unwrap(),
-        ))
-        .args([
-            "--exact",
-            "writer::tests::segments::segment_crash_child",
-            "--nocapture",
-        ])
-        .env("POLYLOGUE_SEGMENT_CRASH_ROOT", directory.path())
-        .env("POLYLOGUE_SEGMENT_CRASH_POINT", point)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-        let pid = child.id() as libc::pid_t;
-        let status = wait_stopped(pid);
-        assert!(
-            libc::WIFSTOPPED(status),
-            "child exited before {point}: {status}"
-        );
-        child.kill().unwrap();
-        assert!(!child.wait().unwrap().success());
+        kill_at(directory.path(), point);
         let (archive, _lock) = Archive::open_or_create(directory.path()).unwrap();
         let writer = Writer::start(&archive).unwrap();
         let blobs = archive.blobs().unwrap();
@@ -263,4 +248,65 @@ fn wait_stopped(pid: libc::pid_t) -> i32 {
             "waitpid: {error}"
         );
     }
+}
+
+fn kill_at(root: &std::path::Path, point: &str) {
+    let mut child = polylogue_sandbox::die_with_parent(&mut std::process::Command::new(
+        std::env::current_exe().unwrap(),
+    ))
+    .args([
+        "--exact",
+        "writer::tests::segments::segment_crash_child",
+        "--nocapture",
+    ])
+    .env("POLYLOGUE_SEGMENT_CRASH_ROOT", root)
+    .env("POLYLOGUE_SEGMENT_CRASH_POINT", point)
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null())
+    .spawn()
+    .unwrap();
+    let pid = child.id() as libc::pid_t;
+    let status = wait_stopped(pid);
+    assert!(
+        libc::WIFSTOPPED(status),
+        "child exited before {point}: {status}"
+    );
+    child.kill().unwrap();
+    assert!(!child.wait().unwrap().success());
+}
+
+/// The first serving index commits its newest suffix before taking in
+/// earlier inputs. A kill there must preserve the advertised suffix and
+/// leave the other input due, even when no writer shutdown ran.
+#[test]
+fn first_fill_resumes_after_kill_at_suffix_publication() {
+    let dir = tempfile::tempdir_in(polylogue_sandbox::disk_scratch()).unwrap();
+    let paths = crate::paths::HomePaths::of(dir.path());
+    {
+        let mut w = TestArchive::at(dir.path());
+        for id in ["old", "new"] {
+            w.write(id, crate::fixture::writer::prose(id, 1, 1000, id));
+        }
+    }
+    std::fs::remove_file(paths.index_db()).unwrap();
+    kill_at(dir.path(), "index.after_suffix");
+    let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+    let index = archive.open_index_read().unwrap();
+    let inputs = || {
+        index
+            .prepare("SELECT input FROM catch_up_order ORDER BY input")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    let (through, below) = crate::writer::taking_in(&index).unwrap().unwrap();
+    assert_eq!(through, below + 1);
+    assert!(below > 0);
+    assert_eq!(inputs(), ["input-new"]);
+    let writer = Writer::start(&archive).unwrap();
+    assert!(writer.flush_rows().unwrap().errors.is_empty());
+    assert_eq!(crate::writer::taking_in(&index).unwrap(), None);
+    assert_eq!(inputs(), ["input-new", "input-old"]);
 }

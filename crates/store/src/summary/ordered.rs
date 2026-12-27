@@ -12,7 +12,7 @@
 
 use super::lines;
 use super::suffix::Suffix;
-use crate::{Result, StoreError};
+use crate::Result;
 pub(crate) use polylogue_model::session_order::Key;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -281,9 +281,8 @@ impl<'c> Context<'c> {
 /// Whether a fold can go on from its state.
 pub(crate) enum ResumeCheck {
     Continue,
-    /// The row comes before what the state already settled: every fold
-    /// starts again from the session's first row.
-    Restart,
+    /// A clock precedes the settled prefix. Resume before that clock.
+    Restart(i64),
 }
 
 /// A summary computed by folding a session's rows in order.
@@ -381,13 +380,13 @@ struct Step<'r, 'c, 'o> {
     row: &'r SessionRow,
     cx: &'r Context<'c>,
     out: &'o mut super::Output,
-    restart: Option<&'static str>,
+    restart: Option<(&'static str, i64)>,
 }
 
 impl Visit for Step<'_, '_, '_> {
     fn visit<F: OrderedSummary>(&mut self, state: &mut F::State) -> Result<()> {
-        if let ResumeCheck::Restart = F::step(state, self.row, self.cx, self.out)? {
-            self.restart = self.restart.or(Some(F::NAME));
+        if let ResumeCheck::Restart(at) = F::step(state, self.row, self.cx, self.out)? {
+            self.restart = Some((F::NAME, at));
         }
         Ok(())
     }
@@ -432,6 +431,14 @@ fn read_state(bytes: &[u8]) -> Result<States> {
     } else {
         crate::encoding::unpack_json(bytes)
     }
+}
+
+struct RunInput {
+    states: States,
+    after: Key,
+    rows: u64,
+    began: RunStart,
+    sparse: bool,
 }
 
 /// Where a run started, as its log line says.
@@ -517,41 +524,51 @@ impl OrderedSummaryDriver<'_> {
         // needs the entire ordered stream, including its earliest units.
         let start = Key::start();
         let from = if unpublished.is_some() { &start } else { from };
-        match self.run_ordered_summaries(session_pk, from, resume_at, true, unpublished)? {
-            Ok(folded) => Ok(folded),
-            // A fold could not go on from a stored state: from the start,
-            // keeping no state until the end, so nothing settles early.
-            Err(run_ordered_summaries) => {
-                match self.run_ordered_summaries(
-                    session_pk,
-                    &start,
-                    resume_at,
-                    false,
-                    unpublished,
-                )? {
-                    Ok(folded) => Ok(OrderedSummaryRun {
-                        began: RunStart::First(RecomputeCause::Restart(run_ordered_summaries)),
-                        ..folded
-                    }),
-                    Err(_) => Err(StoreError::internal(
-                        "a fold restarted a run from the start",
-                    )),
+        let mut retry = None;
+        loop {
+            let mut limit = from.clone();
+            let (states, after, rows) = loop {
+                let Some(ResumeState { after, rows, state }) =
+                    self.before(session_pk, resume_at, &limit)?
+                else {
+                    break (States::default(), Key::start(), 0);
+                };
+                let states = read_state(&state)?;
+                if retry.is_none_or(|(_, at)| states.span.can_resume(at)) {
+                    break (states, after, rows);
                 }
+                limit = after;
+            };
+            let began = match retry {
+                _ if !after.is_start() => RunStart::Kept { rows },
+                Some((name, _)) => RunStart::First(RecomputeCause::Restart(name)),
+                None if from.is_start() => RunStart::First(RecomputeCause::Change),
+                None => RunStart::First(RecomputeCause::NoState),
+            };
+            // A retry must not settle a new prefix across the offending
+            // clock. Another rejection therefore strictly lowers the clock
+            // bound and rules out at least the state we just tried.
+            let initial = RunInput {
+                states,
+                after,
+                rows,
+                began,
+                sparse: retry.is_none(),
+            };
+            match self.run_ordered_summaries(session_pk, initial, unpublished)? {
+                Ok(folded) => return Ok(folded),
+                Err(restart) => retry = Some(restart),
             }
         }
     }
 
-    /// Folds from the nearest state before `from`; `Err` with the name of a
-    /// fold that could not continue from it.
-    fn run_ordered_summaries(
+    fn before(
         &self,
         session_pk: i64,
-        from: &Key,
         resume_at: Option<i64>,
-        sparse: bool,
-        unpublished: Option<&str>,
-    ) -> Result<std::result::Result<OrderedSummaryRun, &'static str>> {
-        let resumed: Option<(Key, u64, Vec<u8>)> = if from.is_start() {
+        from: &Key,
+    ) -> Result<Option<ResumeState>> {
+        let resumed: Option<ResumeState> = if from.is_start() {
             None
         } else {
             self.conn
@@ -560,7 +577,11 @@ impl OrderedSummaryDriver<'_> {
                      WHERE session_pk = ?1 AND after < ?2 ORDER BY after DESC LIMIT 1",
                 )?
                 .query_row(params![session_pk, from.0], |r| {
-                    Ok((Key(r.get(0)?), r.get::<_, i64>(1)? as u64, r.get(2)?))
+                    Ok(ResumeState {
+                        after: Key(r.get(0)?),
+                        rows: r.get(1)?,
+                        state: r.get(2)?,
+                    })
                 })
                 .optional()?
         };
@@ -572,27 +593,30 @@ impl OrderedSummaryDriver<'_> {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 match end_states.before(session_pk, resume_at, from) {
-                    Some(end)
-                        if resumed
-                            .as_ref()
-                            .is_none_or(|(after, ..)| *after < end.after) =>
-                    {
-                        Some((end.after.clone(), end.rows, end.state.clone()))
+                    Some(end) if resumed.as_ref().is_none_or(|saved| saved.after < end.after) => {
+                        Some(end.clone())
                     }
                     _ => resumed,
                 }
             }
             _ => resumed,
         };
-        let began = match &resumed {
-            Some((_, rows, _)) => RunStart::Kept { rows: *rows },
-            None if from.is_start() => RunStart::First(RecomputeCause::Change),
-            None => RunStart::First(RecomputeCause::NoState),
-        };
-        let (mut states, after, mut rows) = match resumed {
-            Some((after, rows, state)) => (read_state(&state)?, after, rows),
-            None => (States::default(), Key::start(), 0),
-        };
+        Ok(resumed)
+    }
+
+    fn run_ordered_summaries(
+        &self,
+        session_pk: i64,
+        initial: RunInput,
+        unpublished: Option<&str>,
+    ) -> Result<std::result::Result<OrderedSummaryRun, (&'static str, i64)>> {
+        let RunInput {
+            mut states,
+            after,
+            mut rows,
+            began,
+            sparse,
+        } = initial;
         let cx = Context::new(self.conn, session_pk);
         let mut output = super::Output::default();
         let mut kept = Vec::new();
@@ -674,8 +698,8 @@ impl OrderedSummaryDriver<'_> {
                 restart: None,
             };
             states.each(&mut step)?;
-            if let Some(run_ordered_summaries) = step.restart {
-                return Ok(Err(run_ordered_summaries));
+            if let Some(restart) = step.restart {
+                return Ok(Err(restart));
             }
             rows += 1;
             read += 1;
@@ -851,7 +875,16 @@ impl Rows {
         let laying_out = self.transcript.is_some();
         let (columns, join) = if laying_out {
             (
-                format!(", {}", lines::Header::COLUMNS),
+                // The chosen statement already supplies the input when it
+                // is the only one. The covering index can prove that
+                // without fetching any statement payload a second time.
+                format!(
+                    ", CASE WHEN m.at IS NOT NULL AND NOT EXISTS (
+                         SELECT 1 FROM message_parse p WHERE p.message_pk = m.pk
+                         LIMIT 1 OFFSET 1
+                     ) THEN s.input_pk END, {}",
+                    lines::Header::COLUMNS
+                ),
                 "JOIN message_parse s ON s.pk=m.statement_pk",
             )
         } else {
@@ -875,7 +908,7 @@ impl Rows {
                 let key = Key::message(&order, &id);
                 let duplicate: bool = r.get(9)?;
                 let header = (laying_out && !duplicate)
-                    .then(|| lines::Header::read(r, 13))
+                    .then(|| lines::Header::read(r, 14))
                     .transpose()?;
                 Ok((
                     MessageRow {
@@ -895,7 +928,11 @@ impl Rows {
                         at_precision: r.get(12)?,
                         blocks: Vec::new(),
                         calls: Vec::new(),
-                        inputs: Vec::new(),
+                        inputs: if laying_out {
+                            r.get::<_, Option<i64>>(13)?.into_iter().collect()
+                        } else {
+                            Vec::new()
+                        },
                     },
                     header,
                 ))
@@ -1008,7 +1045,7 @@ impl Rows {
                 })?
                 .collect::<rusqlite::Result<_>>()?;
         }
-        if m.at.is_some() {
+        if m.at.is_some() && m.inputs.is_empty() {
             m.inputs = conn
                 .prepare_cached(
                     "SELECT DISTINCT input_pk FROM message_parse WHERE message_pk = ?1 ORDER BY input_pk",

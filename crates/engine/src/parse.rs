@@ -674,6 +674,14 @@ impl<'p> ChainParse<'p> {
             return false;
         }
         match polylogue_model::caught(|| self.next_part(context, hand)) {
+            // Even a worker that never yields to another task must not
+            // carry all the names of a long chain. Use its share of parse
+            // memory between parts. After publication, the ordinary continuation
+            // reads older names from the exact committed prefix.
+            Ok(Ok(true)) if self.kept_aside() >= context.name_bytes => {
+                self.set_aside(false);
+                self.ended.is_none()
+            }
             Ok(Ok(more)) => more,
             Ok(Err(Ended(end))) => {
                 self.ended = Some(end);

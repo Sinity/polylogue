@@ -269,6 +269,12 @@ impl Config {
     const CHAIN_BYTES_PER_WORKER: u64 = 2 * polylogue_store::blobs::CHAIN_CACHE_KIB * 1024;
     const MIN_READER_BYTES: u64 = 3 * 1024;
 
+    // Independent of the input range: a tiny range may name a large
+    // response. Workers have already been checked when sizing readers.
+    fn name_bytes(&self) -> u64 {
+        (self.bytes_in_flight / self.workers as u64).max(1)
+    }
+
     /// Caps the workers at the read pool's slots: each worker reads its
     /// chains through a slot of [`Self::reader_memory_bytes`].
     pub fn fit_workers_to_readers(mut self) -> Self {
@@ -899,6 +905,7 @@ impl Engine {
                 archive: archive.clone(),
                 blobs: Arc::clone(&blobs),
                 chunk: config.chunk,
+                name_bytes: config.name_bytes(),
                 read_memory,
                 originals: writer.archive().clone(),
             },
@@ -962,6 +969,7 @@ impl Engine {
             archive: self.archive.clone(),
             blobs: Arc::clone(&self.blobs),
             chunk: self.config.chunk,
+            name_bytes: self.config.name_bytes(),
             read_memory: self.config.reader_memory_per_connection().unwrap(),
             originals: self.writer.archive().clone(),
         }

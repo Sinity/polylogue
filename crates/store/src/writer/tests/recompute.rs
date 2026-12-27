@@ -509,3 +509,41 @@ fn rebuilding_work_indexes_keeps_summaries_without_queueing_a_refill() {
     assert_eq!(rows(&reopened, &["summary"]), expected);
     assert!(reopened.writer.recompute_step(1).unwrap().is_none());
 }
+
+#[test]
+fn corrected_future_file_time_keeps_its_place_after_rebuild() {
+    let w = test_archive();
+    for (input, start, seen, modified) in [
+        ("corrected", 0, 1000, 4_070_908_800_000_i64),
+        ("newer", 0, 3000, 2500),
+        ("corrected", 100, 4000, 2000),
+    ] {
+        let mut reading = batch(input, Route::Live, start, vec![], &[]);
+        reading.parse.clear();
+        let observation = reading.observation.as_mut().unwrap();
+        observation.seen_at_ms = seen;
+        observation.facts = Some(crate::FileFacts {
+            device: 1,
+            inode: if input == "newer" { 2 } else { 1 },
+            size: start + 100,
+            mtime_ns: i128::from(modified) * 1_000_000,
+            ctime_ns: i128::from(seen) * 1_000_000,
+        });
+        w.store_reading(reading, Some(&SOURCE_RECORD)).unwrap();
+    }
+    settled(&w);
+    let check = |w: &TestArchive| {
+        assert_eq!(
+            w.rows(
+                "SELECT input, observed_at FROM catch_up_order ORDER BY observed_at DESC, input"
+            ),
+            vec![
+                serde_json::json!({"input":"newer","observed_at":2500}),
+                serde_json::json!({"input":"corrected","observed_at":2000})
+            ]
+        );
+    };
+    check(&w);
+    let (rebuilt, _) = recomputed(w, "capture_facts");
+    check(&rebuilt);
+}

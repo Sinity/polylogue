@@ -18,8 +18,47 @@ pub struct WriterStatement {
     pub plan: Option<Vec<String>>,
     pub plan_error: Option<String>,
 }
+/// Wall time to begin a main-database write, including lock acquisition
+/// and scheduling delays. Bins are disjoint, with exclusive upper bounds.
+#[derive(Clone, Copy, Default, Debug, Serialize)]
+pub struct WriteStarts {
+    pub under_1_ms: u64,
+    pub from_1_to_10_ms: u64,
+    pub from_10_to_100_ms: u64,
+    pub from_100_to_1000_ms: u64,
+    pub at_least_1_s: u64,
+    pub max_us: u64,
+    pub failed: u64,
+}
+
+pub(crate) fn profile_start<T>(begin: impl FnOnce() -> crate::Result<T>) -> crate::Result<T> {
+    if WRITER.get().is_none() {
+        return begin();
+    }
+    let start = Instant::now();
+    let result = begin();
+    let elapsed = micros(start.elapsed());
+    RECORD.with(|record| {
+        if let Some(detail) = &mut record.state.locked().writer_statements.by_sql {
+            let starts = &mut detail.write_starts;
+            starts.failed += u64::from(result.is_err());
+            starts.max_us = starts.max_us.max(elapsed);
+            let bin = match elapsed {
+                0..1000 => &mut starts.under_1_ms,
+                1000..10_000 => &mut starts.from_1_to_10_ms,
+                10_000..100_000 => &mut starts.from_10_to_100_ms,
+                100_000..1_000_000 => &mut starts.from_100_to_1000_ms,
+                _ => &mut starts.at_least_1_s,
+            };
+            *bin += 1;
+        }
+    });
+    result
+}
+
 #[derive(Default, Debug, Serialize)]
 pub struct WriterProfile {
+    pub write_starts: WriteStarts,
     pub vm_steps: u64,
     pub full_scan_steps: u64,
     pub busy_wait_us: u64,
@@ -35,6 +74,7 @@ pub(super) struct WriterStatements {
 }
 #[derive(Default)]
 struct BySql {
+    write_starts: WriteStarts,
     sql: HashMap<Arc<str>, WriterStatement>,
     pending: Vec<Arc<str>>,
     busy_wait_us: u64,
@@ -69,11 +109,13 @@ pub fn writer_profile() -> WriterProfile {
     };
     let mut statements: Vec<_> = detail.sql.values().cloned().collect();
     let vm_steps = writer.totals.vm_steps;
+    let write_starts = detail.write_starts;
     let (busy_wait_us, busy_retries, wal_frames) =
         (detail.busy_wait_us, detail.busy_retries, detail.wal_frames);
     drop(state);
     statements.sort_by(|a, b| b.vm_steps.cmp(&a.vm_steps).then_with(|| a.sql.cmp(&b.sql)));
     WriterProfile {
+        write_starts,
         vm_steps,
         full_scan_steps: statements.iter().map(|s| s.full_scan_steps).sum(),
         busy_wait_us,
