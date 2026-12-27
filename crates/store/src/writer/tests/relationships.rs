@@ -244,16 +244,16 @@ fn status_session_totals_follow_transcripts_links_and_hidden_notes() {
     w.writer.flush().unwrap();
     assert_ne!(revision(), before);
     assert_eq!(current(), (1, 2));
-    assert_eq!(
+    let messages = || {
         pool.reader()
             .unwrap()
             .status()
             .unwrap()
             .totals
             .unwrap()
-            .messages,
-        1
-    );
+            .messages
+    };
+    assert_eq!(messages(), 1);
     assert_eq!(totals(&pinned), (1, 1), "the older read stays pinned");
     drop(pinned);
 
@@ -265,6 +265,10 @@ fn status_session_totals_follow_transcripts_links_and_hidden_notes() {
         .unwrap();
     assert_eq!(current(), (2, 2));
 
+    // Chain replacement commits the links before the worker publishes counts.
+    // Settle those counts before testing the immediate effect of hiding a session.
+    w.writer.summarize().unwrap();
+    assert_eq!(messages(), 1);
     let before = revision();
     w.writer
         .archive()
@@ -292,16 +296,7 @@ fn status_session_totals_follow_transcripts_links_and_hidden_notes() {
         .unwrap();
     assert_eq!(revision(), before, "visibility is read from authored rows");
     assert_eq!(current(), (1, 1));
-    assert_eq!(
-        pool.reader()
-            .unwrap()
-            .status()
-            .unwrap()
-            .totals
-            .unwrap()
-            .messages,
-        0
-    );
+    assert_eq!(messages(), 0);
 
     let unlinked = batch("unlinked", Route::Live, 0, vec![], &["unlinked"]);
     w.store_reading(unlinked, Some(&SOURCE_RECORD)).unwrap();
