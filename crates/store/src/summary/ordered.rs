@@ -898,7 +898,7 @@ impl Rows {
                 "SELECT m.pk, m.id, m.session_order, m.written_by, m.prompt_kind, m.model,
                             m.at, m.words, m.stop_reason, m.duplicate_of IS NOT NULL,
                             {},
-                            m.at_until, m.at_precision,m.output_tokens{columns}
+                            m.at_until, m.at_precision, m.output_tokens{columns}
                      FROM message m INDEXED BY message_session {join}
                      WHERE m.session_pk = ?1",
                 crate::session_sql::own_messages("m", None)
@@ -909,8 +909,9 @@ impl Rows {
                 let order: Vec<u8> = r.get(2)?;
                 let key = Key::message(&order, &id);
                 let duplicate: bool = r.get(9)?;
+                const INPUT_PK: usize = 14;
                 let header = (laying_out && !duplicate)
-                    .then(|| lines::Header::read(r, 14))
+                    .then(|| lines::Header::read(r, INPUT_PK + 1))
                     .transpose()?;
                 Ok((
                     MessageRow {
@@ -932,7 +933,7 @@ impl Rows {
                         blocks: Vec::new(),
                         calls: Vec::new(),
                         inputs: if laying_out {
-                            r.get::<_, Option<i64>>(13)?.into_iter().collect()
+                            r.get::<_, Option<i64>>(INPUT_PK)?.into_iter().collect()
                         } else {
                             Vec::new()
                         },
