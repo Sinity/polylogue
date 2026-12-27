@@ -148,6 +148,7 @@ fn export(w: &WriterArchive, name: &str, since: &[&PathBuf]) -> PathBuf {
     let path = w.archive.paths().home().join(name);
     let selection = Selection {
         since: since.iter().map(|path| (*path).clone()).collect(),
+        ..Selection::default()
     };
     w.archive
         .export_pack(&path, &selection, "test", 1, &|| Ok(()))
@@ -217,6 +218,31 @@ fn an_export_states_the_bodies_nothing_names() {
             .unwrap(),
         b"kept by its hash"
     );
+}
+
+/// What an export left out stays known in every archive its pack reaches.
+#[test]
+fn what_was_left_out_is_stated_by_every_later_pack() {
+    let left_out = Omission {
+        what: "loose event files".into(),
+        count: 3,
+        reason: "the day files hold the same lines".into(),
+    };
+    let w = WriterArchive::new();
+    let path = w.archive.paths().home().join("first.pack");
+    let selection = Selection {
+        omissions: vec![left_out.clone()],
+        ..Selection::default()
+    };
+    let first = w
+        .archive
+        .export_pack(&path, &selection, "test", 1, &|| Ok(()))
+        .unwrap();
+    assert_eq!(first.omissions, [left_out.clone()]);
+    let next = WriterArchive::new();
+    import_at(&next, &path).unwrap();
+    let second = Pack::open(&export(&next, "second.pack", &[])).unwrap();
+    assert_eq!(second.manifest.omissions, [left_out]);
 }
 
 /// An import stopped at any point leaves a part that importing again

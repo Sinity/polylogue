@@ -18,6 +18,9 @@ pub struct Selection {
     /// Packs the reader already has. What they carry is left out, and the
     /// new pack builds on them. Each comes with the packs it builds on.
     pub since: Vec<PathBuf>,
+    /// Evidence the caller knows of that is not in this archive. The pack
+    /// states it, and so does every later pack of an archive that imports it.
+    pub omissions: Vec<Omission>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,7 +30,8 @@ pub struct Exported {
     pub counts: BTreeMap<String, u64>,
     /// The size of the file.
     pub bytes: u64,
-    /// What earlier packs left out, which this archive never held.
+    /// What the caller or an earlier pack left out, which this archive never
+    /// held.
     pub omissions: Vec<Omission>,
 }
 
@@ -111,7 +115,7 @@ impl Archive {
         export.authored(check)?;
         export.vectors(check)?;
         export.blobs(self.blobs()?.root(), check)?;
-        let omissions = export.omissions(&self.blobs()?)?;
+        let omissions = export.omissions(&selection.omissions, &self.blobs()?)?;
         let counts = export.writer.counts().clone();
         let exporter = Exporter {
             archive: archive.0,
@@ -488,14 +492,14 @@ impl Export<'_> {
     }
 
     /// What the packs imported here state that they left out.
-    fn omissions(&self, blobs: &crate::blobs::Blobs) -> Result<Vec<Omission>> {
+    fn omissions(&self, stated: &[Omission], blobs: &crate::blobs::Blobs) -> Result<Vec<Omission>> {
         let mut packs = self
             .inputs
             .prepare("SELECT id FROM inputs.pack ORDER BY id")?;
         let packs = packs
             .query_map([], |row| row.get(0).map(BlobHash))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut omissions = Vec::new();
+        let mut omissions = stated.to_vec();
         for id in packs {
             let manifest = crate::blobs::read(self.inputs, blobs, &id)?;
             let manifest: super::Manifest = canonical(&manifest, "manifest")?;

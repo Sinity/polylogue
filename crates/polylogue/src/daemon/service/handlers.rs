@@ -568,6 +568,7 @@ impl Operation for Pack {
                 .iter()
                 .map(|path| call.path(path, "pack path"))
                 .collect::<Result<_, _>>()?,
+            ..polylogue_store::pack::Selection::default()
         };
         let d = call.daemon;
         let written = d.requests.background().and_then(|_turn| {

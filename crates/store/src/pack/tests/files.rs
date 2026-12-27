@@ -206,6 +206,7 @@ fn a_later_pack_carries_only_what_is_new_and_either_can_come_first() {
     let rest = w.archive.paths().home().join("rest.pack");
     let selection = Selection {
         since: vec![base.clone()],
+        ..Selection::default()
     };
     let written = w
         .archive
