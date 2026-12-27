@@ -103,6 +103,7 @@ fn statement_key(statement: &rusqlite::trace::StmtRef<'_>) -> Option<usize> {
 
 #[derive(Clone, Debug, Default)]
 struct ReadStages {
+    timeline: Option<std::collections::VecDeque<(&'static str, Instant, Instant)>>,
     current: Option<(&'static str, Instant)>,
     totals: Vec<(&'static str, Duration)>,
 }
@@ -110,6 +111,12 @@ struct ReadStages {
 impl ReadStages {
     fn close(&mut self, now: Instant) {
         if let Some((name, began)) = self.current.take() {
+            if let Some(timeline) = &mut self.timeline {
+                if timeline.len() == 32 {
+                    timeline.pop_front();
+                }
+                timeline.push_back((name, began, now));
+            }
             let spent = now.saturating_duration_since(began);
             match self.totals.iter_mut().find(|(total, _)| *total == name) {
                 Some((_, total)) => *total += spent,
@@ -131,6 +138,7 @@ pub struct ReadLimit {
     /// When work the answer can go without must end: see [`Self::optional_until`].
     optional_until: Option<Instant>,
     steps: Arc<AtomicU64>,
+    busy_ns: Arc<AtomicU64>,
     /// The step count at which work run by [`Self::within_steps`] stops;
     /// `u64::MAX` while none runs.
     step_stop: Arc<AtomicU64>,
@@ -155,6 +163,21 @@ impl ReadLimit {
         Self::with_deadline(Some(deadline), cancellation)
     }
 
+    /// A separately cancellable part of this request, possibly on a different
+    /// index snapshot. Its work belongs to the same diagnostic record, but
+    /// neither its deadline nor its snapshot pins may escape into the reply.
+    pub fn child_until(&self, until: Instant) -> Self {
+        Self {
+            deadline: Some(self.deadline().map_or(until, |at| at.min(until))),
+            steps: self.steps.clone(),
+            busy_ns: self.busy_ns.clone(),
+            stages: self.stages.clone(),
+            stage_changed: self.stage_changed.clone(),
+            statements: self.statements.clone(),
+            ..Self::without_deadline(self.cancellation.child())
+        }
+    }
+
     /// Export has cancellation even when its caller has asked for no deadline.
     pub fn without_deadline(cancellation: Cancellation) -> Self {
         Self::with_deadline(None, cancellation)
@@ -167,6 +190,7 @@ impl ReadLimit {
             optional_until: None,
             cancellation,
             steps: Arc::new(AtomicU64::new(0)),
+            busy_ns: Default::default(),
             step_stop: Arc::new(AtomicU64::new(u64::MAX)),
             stages: Default::default(),
             stage_changed: Default::default(),
@@ -297,6 +321,34 @@ impl ReadLimit {
         let mut stages = self.stages.locked().clone();
         stages.close(Instant::now());
         stages.totals
+    }
+
+    /// Retain the last 32 stage intervals, including work under a child deadline.
+    pub fn record_timeline(&self) {
+        self.stages
+            .locked()
+            .timeline
+            .get_or_insert_with(Default::default);
+    }
+
+    /// Intervals clipped to this dispatch. An enclosing read can predate it.
+    pub fn stage_intervals(
+        &self,
+        start: Instant,
+        end: Instant,
+    ) -> Vec<(&'static str, Duration, Duration)> {
+        let mut stages = self.stages.locked().clone();
+        stages.close(end);
+        stages
+            .timeline
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, from, to)| {
+                let from = from.max(start);
+                let to = to.min(end);
+                (from < to).then(|| (name, from.duration_since(start), to.duration_since(start)))
+            })
+            .collect()
     }
 
     /// Progress callbacks in thousand-step units, for interrupting running
@@ -502,13 +554,24 @@ impl ReadLimit {
         crate::cancellation::interrupt_on(conn, move || limit.count_and_check())
     }
 
+    /// Wall time sleeping in SQLite's busy handler, including wakeup delay.
+    pub fn busy_time(&self) -> Duration {
+        Duration::from_nanos(self.busy_ns.load(Ordering::Relaxed))
+    }
+
     /// Fails when the limit is already exceeded, and makes a busy database
     /// wait only while it stays within the limit.
     fn wait_while_within(&self, conn: &Connection) -> Result<()> {
         self.check()?;
         conn.busy_handler(Some(|attempt| {
+            let start = Instant::now();
             std::thread::sleep(Duration::from_millis(5));
-            Self::current().map_or(attempt < 6000, |limit| limit.check().is_ok())
+            Self::current().map_or(attempt < 6000, |limit| {
+                limit
+                    .busy_ns
+                    .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                limit.check().is_ok()
+            })
         }))?;
         Ok(())
     }

@@ -17,9 +17,17 @@ pub fn card() -> &'static str {
 /// The card, the guide, and every tool operation with its CLI spelling,
 /// help and arguments, unlisted ones included, and every verb the tool adds
 /// with its signature.
-pub fn text() -> String {
+pub fn text() -> &'static str {
+    // All inputs are compiled declarations. Startup briefs, skill installs
+    // and the manual resource share the same rendering.
+    static MANUAL: std::sync::LazyLock<String> = std::sync::LazyLock::new(render_manual);
+    &MANUAL
+}
+
+fn render_manual() -> String {
     let mut text = format!("{}\n{}", card(), include_str!("explain/guide.md"));
     let verbs = crate::protocol::verbs::declarations();
+    let mut summarized = std::collections::BTreeSet::new();
     for &tool in crate::commands::ToolAccess::ALL {
         writeln!(text, "\n### `{}`\n", tool.name()).expect("writing to a String cannot fail");
         for verb in verbs.verbs() {
@@ -29,6 +37,7 @@ pub fn text() -> String {
             }
         }
         for command in crate::mcp::operations(tool) {
+            summarized.insert(command.name);
             let arguments: Vec<&str> = crate::commands::declarations()
                 .spec_named(command.name)
                 .map(|spec| spec.arguments.as_slice())
@@ -62,10 +71,16 @@ pub fn text() -> String {
         .iter()
         .filter(|row| row.cli == commands::Cli::Subcommand)
     {
-        if let Some(page) = command_help(command.name) {
-            text.push('\n');
-            text.push_str(&print(&page, command_surface::TextStyle::Plain));
-        }
+        // The tool index already carries the operation's full description.
+        // Repeating it here takes room from session entries in every brief.
+        let mut section = String::new();
+        command_details(
+            &mut section,
+            &command_row(command),
+            !summarized.contains(command.name),
+        );
+        text.push('\n');
+        text.push_str(&polylogue_render::terminal::escape(&section));
     }
     for verb in verbs.verbs() {
         text.push('\n');
@@ -129,7 +144,7 @@ pub(crate) fn page(
     if arguments.all {
         let capabilities = entries("capabilities", None).map_err(Failure::internal)?;
         return Ok(HelpPage::Reference {
-            manual: text(),
+            manual: text().to_owned(),
             capabilities,
         });
     }
@@ -190,6 +205,19 @@ fn verb_help(verb: &command_surface::StepDeclaration) -> HelpPage {
     }
 }
 
+fn command_row(row: &'static commands::Command) -> CommandHelp {
+    CommandHelp {
+        name: row.name.into(),
+        help: row.help.into(),
+        reason: row.reason.into(),
+        arguments: crate::cli::arguments_of(row)
+            .into_iter()
+            .map(|a| a.spec)
+            .collect(),
+        examples: row.examples.iter().map(|e| e.to_string()).collect(),
+    }
+}
+
 /// `help COMMAND`: each row of the command (`dev` has several) with its
 /// sentence, why it is a command, its options and its examples.
 fn command_help(command: &str) -> Option<HelpPage> {
@@ -199,16 +227,7 @@ fn command_help(command: &str) -> Option<HelpPage> {
             matches!(row.cli, commands::Cli::Subcommand | commands::Cli::Hidden)
                 && (row.name == command || row.name.starts_with(&format!("{command} ")))
         })
-        .map(|row| CommandHelp {
-            name: row.name.into(),
-            help: row.help.into(),
-            reason: row.reason.into(),
-            arguments: crate::cli::arguments_of(row)
-                .into_iter()
-                .map(|a| a.spec)
-                .collect(),
-            examples: row.examples.iter().map(|e| e.to_string()).collect(),
-        })
+        .map(command_row)
         .collect();
     (!rows.is_empty()).then(|| HelpPage::Command {
         command: command.into(),
@@ -431,6 +450,17 @@ fn details(
     }
 }
 
+fn command_details(text: &mut String, row: &CommandHelp, summary: bool) {
+    writeln!(text, "polylogue {}", row.name).expect("writing to a String");
+    if summary {
+        writeln!(text, "  {}", row.help).expect("writing to a String");
+    }
+    if !row.reason.is_empty() {
+        writeln!(text, "  why a command: {}", row.reason).expect("writing to a String");
+    }
+    details(text, &row.arguments, &row.examples, true);
+}
+
 pub(crate) fn print(value: &HelpPage, style: command_surface::TextStyle) -> String {
     let mut text = String::new();
     match value {
@@ -446,11 +476,7 @@ pub(crate) fn print(value: &HelpPage, style: command_surface::TextStyle) -> Stri
         }
         HelpPage::Command { rows, .. } => {
             for row in rows {
-                text.push_str(&format!("polylogue {}\n  {}\n", row.name, row.help));
-                if !row.reason.is_empty() {
-                    text.push_str(&format!("  why a command: {}\n", row.reason));
-                }
-                details(&mut text, &row.arguments, &row.examples, true);
+                command_details(&mut text, row, true);
             }
         }
         HelpPage::Catalog {

@@ -387,6 +387,12 @@ impl Config {
 pub struct CaptureTimes {
     /// Source bytes read to establish equality with the archived prefix.
     pub prefix_bytes: u64,
+    /// Of prefix_bytes, decoded bytes of provider-named files.
+    #[serde(default)]
+    pub provider_prefix_bytes: u64,
+    /// Encoded bytes already checked within this same comparison.
+    #[serde(default)]
+    pub prefix_encoded_reused_bytes: u64,
     /// Of those, the bytes compared with stored bytes read back from the
     /// archive; the others were proved by the hash of a whole stored blob.
     #[serde(default)]
@@ -409,6 +415,8 @@ pub struct CaptureTimes {
 impl CaptureTimes {
     fn add(&mut self, other: Self) {
         self.prefix_bytes += other.prefix_bytes;
+        self.provider_prefix_bytes += other.provider_prefix_bytes;
+        self.prefix_encoded_reused_bytes += other.prefix_encoded_reused_bytes;
         self.prefix_stored_bytes += other.prefix_stored_bytes;
         self.prefix_encoded_bytes += other.prefix_encoded_bytes;
         self.prefix_seconds += other.prefix_seconds;

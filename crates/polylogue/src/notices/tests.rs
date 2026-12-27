@@ -631,7 +631,8 @@ fn signal_rules_report_when_they_last_fired() {
     let context = operation(&fixture.daemon).unwrap();
     let reader = fixture.daemon.reads.reader().unwrap();
     let attention = local_attention(&reader, &context).unwrap();
-    assert!(reader.last_firings().unwrap().is_empty());
+    let mut history = polylogue_store::read::LastFirings::default();
+    assert!(history.read(&reader).unwrap().is_empty());
     drop(reader);
     let checkpoint = load(&fixture.daemon)
         .unwrap()
@@ -656,13 +657,15 @@ fn signal_rules_report_when_they_last_fired() {
         vec![],
     )
     .unwrap();
-    let firings = fixture
-        .daemon
-        .reads
-        .reader()
-        .unwrap()
-        .last_firings()
-        .unwrap();
+    let reader = fixture.daemon.reads.reader().unwrap();
+    let firings = history.read(&reader).unwrap().clone();
+    assert_eq!(&firings, history.read(&reader).unwrap());
+    assert_eq!(
+        &firings,
+        polylogue_store::read::LastFirings::default()
+            .read(&reader)
+            .unwrap()
+    );
     assert_eq!(
         firings.into_iter().collect::<Vec<_>>(),
         [("stalled".to_owned(), 2_000), ("waiting".to_owned(), 9_000)]
@@ -776,7 +779,12 @@ fn watch_ignores_baseline_and_fires_once_per_logical_session() {
             .1
             .is_empty()
     );
-    assert!(d.reads.reader().unwrap().last_firings().unwrap().is_empty());
+    assert!(
+        polylogue_store::read::LastFirings::default()
+            .read(&d.reads.reader().unwrap())
+            .unwrap()
+            .is_empty()
+    );
     // Morrow #6 is a fork of #5. Both are captured after adoption.
     let morrow = polylogue_testkit::Morrow::lay_out(polylogue_testkit::MorrowSet::Main);
     let source = morrow.home.join(".codex/sessions");

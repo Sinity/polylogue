@@ -700,12 +700,11 @@ fn observe_file_import(
     mut import: polylogue_engine::AcceptedImport,
     call: &Call<'_>,
 ) -> polylogue_engine::ImportReport {
-    use polylogue_store::read::limit::ReadLimit;
     use std::time::{Duration, Instant};
 
     if import.has_members() {
         let until = super::wait::until(Duration::from_secs(2), Some(call.limit));
-        let limit = ReadLimit::at(until, call.limit.cancellation.child());
+        let limit = call.limit.child_until(until);
         limit.scope(|| {
             let commits = super::wait::Commits::every(call.daemon);
             loop {
@@ -919,12 +918,13 @@ pub(crate) fn prepare_context(
     .and_then(|limit| {
         let deadline = limit.deadline()?;
         let left = deadline.saturating_duration_since(std::time::Instant::now());
-        Some(ReadLimit::at(
-            deadline
-                .checked_sub(super::answer_reserve(left))
-                .unwrap_or(deadline),
-            limit.cancellation.child(),
-        ))
+        Some(
+            limit.child_until(
+                deadline
+                    .checked_sub(super::answer_reserve(left))
+                    .unwrap_or(deadline),
+            ),
+        )
     });
     // These forms have an explicit directory, and their internal queries
     // never use `here`. In particular, advisory must make no Git probes.

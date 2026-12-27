@@ -1,5 +1,6 @@
 //! Deadlines as callers name them, and the refusal of a read that ran out.
 //! Only read work is interrupted; a committed write keeps its result.
+pub(crate) mod flight;
 use command_surface::Answer;
 use polylogue_store::read::limit::ReadLimit;
 use std::time::Duration;

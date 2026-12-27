@@ -79,11 +79,14 @@ impl Snapshot {
         };
         let scope = reader.scope_token();
         let store = reader.status().map_err(text);
-        let missing = match &store {
-            Ok(store) => reader.status_missing(&contracts, store.summaries_pending),
-            Err(_) => reader.missing(&contracts, None),
+        let (files, missing) = match reader.file_counts(&contracts) {
+            Ok(files) => {
+                let pending = store.as_ref().ok().map(|s| s.summaries_pending);
+                let missing = reader.status_missing(&files, pending);
+                (Ok(files), missing)
+            }
+            Err(error) => (Err(error.to_string()), Err(error)),
         };
-        let files = reader.file_counts(&contracts).map_err(text);
         restart();
         let missing_context =
             crate::hook::missing_context(reader).map_err(|error| error.to_string());
@@ -664,6 +667,7 @@ fn compose(
         threads: Vec::new(),
         slow_statements: Vec::new(),
         slow_reads: Vec::new(),
+        flight: None,
         memory: memory_use,
     };
     if let Some(snapshot) = snapshot {
@@ -805,6 +809,7 @@ fn finish(
     mut problems: Vec<String>,
 ) -> command_surface::Answer<crate::protocol::status::Answer> {
     status.threads = polylogue_store::activity::threads(crate::protocol::status::STATEMENTS_AFTER);
+    status.flight = details.then(crate::daemon::execution::flight::snapshot);
     status.slow_reads = crate::daemon::execution::slow_reads();
     if whole_log {
         status.slow_statements = polylogue_store::activity::slow_statements();
@@ -873,7 +878,7 @@ pub(super) fn wait(
     // Read under a limit of its own: the request is not bound to the index
     // it first looked at, which can be replaced while it waits.
     let holds = || -> Result<bool, super::Failure> {
-        ReadLimit::at(until, call.limit.cancellation.child()).scope(|| {
+        call.limit.child_until(until).scope(|| {
             Ok(call
                 .daemon
                 .reads

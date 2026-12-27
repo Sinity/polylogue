@@ -91,7 +91,14 @@ pub fn facts() -> WriterFacts {
 
 impl std::fmt::Display for WriterFacts {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let per = |n: u64| n as f64 / self.messages.max(1) as f64;
+        if self.messages == 0 {
+            return write!(
+                f,
+                "0 messages, {} statements, {} VM steps, {} pages written",
+                self.statements, self.vm_steps, self.pages_written
+            );
+        }
+        let per = |n: u64| n as f64 / self.messages as f64;
         write!(
             f,
             "{} messages, {} statements ({:.1} per message), {} VM steps ({:.0} per message), \
