@@ -225,3 +225,39 @@ fn piped_status_keeps_the_whole_archive_path() {
         "{text}"
     );
 }
+
+#[test]
+fn first_five_minutes_on_morrow() {
+    let morrow = polylogue_testkit::Morrow::build(polylogue_testkit::MorrowSet::Main);
+    let env = crate::Fixture::new(
+        &morrow.root,
+        &morrow.home,
+        &morrow.dir.path().join("config"),
+    );
+    let _daemon = start_daemon(&env);
+    let run = |args: &[&str]| terminal(&env, args, true);
+    let help = run(&["help"]);
+    assert!(
+        help.contains("read") && help.contains("brief") && help.contains("status"),
+        "{help}"
+    );
+    let status = run(&["help", "status"]);
+    for line in status
+        .lines()
+        .map(str::trim)
+        .filter(|line| matches!(*line, "polylogue status" | "polylogue status --vectors"))
+    {
+        let reply = run(&line.split_whitespace().skip(1).collect::<Vec<_>>());
+        assert!(reply.contains("polylogue"), "{reply}");
+    }
+    assert!(status.contains("polylogue status --vectors"));
+    let list = run(&["sessions where origin:codex"]);
+    assert!(list.contains("Review parser"), "{list}");
+    let review = run(&[
+        "session:codex:01a20000-0005-7000-8000-000000000005",
+        "read",
+        "--view",
+        "dialogue",
+    ]);
+    assert!(review.contains("Review src/parse.rs"), "{review}");
+}

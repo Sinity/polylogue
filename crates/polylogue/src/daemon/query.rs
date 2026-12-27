@@ -361,12 +361,12 @@ fn prepare<'read, 'pool>(
     reader: &'read Reader<'pool>,
     ask: QueryRequest<'_>,
 ) -> Result<PreparedQuery<'read, 'pool>, Failure> {
-    prepare_internal(reader, ask, Purpose::Listing)
+    prepare_internal(reader, ask, Purpose::Listing(None))
 }
 
 #[derive(Clone, Copy)]
 enum Purpose {
-    Listing,
+    Listing(Option<usize>),
     Preview(u64),
     Recall,
 }
@@ -413,7 +413,15 @@ pub(super) fn listing<'read, 'pool, 'daemon, T>(
         fixed.is_none().then_some(call),
         fixed,
         started,
-        Purpose::Listing,
+        Purpose::Listing(match call.budget {
+            command_surface::TokenBudget::Tokens(n) => Some(n as usize),
+            command_surface::TokenBudget::Default
+                if call.caller.channel() == polylogue_model::authorship::Channel::Mcp =>
+            {
+                Some(4000)
+            }
+            _ => None,
+        }),
         finish,
     )
 }
@@ -637,6 +645,10 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
                 &paging,
                 resolved,
                 fixed.map(|references| (references, &opts)),
+                match purpose {
+                    Purpose::Listing(tokens) => tokens,
+                    _ => None,
+                },
             )
         })?;
         if ask.cursor.is_some() && call.is_some() {
@@ -702,6 +714,43 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
     execute()
 }
 
+/// Charge projected fields, excluding hidden sort keys and the transport
+/// envelope. Keep a single oversized row intact so every cursor advances.
+fn row_range(
+    rows: &[Value],
+    program: Option<&Program>,
+    tokens: Option<usize>,
+    before: bool,
+) -> Result<std::ops::Range<usize>, Failure> {
+    let Some(mut left) = tokens else {
+        return Ok(0..rows.len());
+    };
+    let mut shown = 0;
+    for i in 0..rows.len() {
+        let row = &rows[if before { rows.len() - 1 - i } else { i }];
+        let projected;
+        let value = if let Some(program) = program {
+            let mut fields = row.clone();
+            present(program, &mut fields)?;
+            projected = fields;
+            &projected
+        } else {
+            row
+        };
+        let cost = polylogue_model::read::estimate_tokens(&value.to_string());
+        if shown > 0 && cost > left {
+            break;
+        }
+        shown += 1;
+        left = left.saturating_sub(cost);
+    }
+    Ok(if before {
+        rows.len() - shown..rows.len()
+    } else {
+        0..shown
+    })
+}
+
 /// Prepare the page at `place`, before its optional population count.
 fn answer(
     reader: &Reader<'_>,
@@ -710,6 +759,7 @@ fn answer(
     paging: &page::Paging<'_>,
     resolved: crate::protocol::query::ResolvedQuery,
     fixed: Option<(&[polylogue_model::Reference], &Options)>,
+    tokens: Option<usize>,
 ) -> Result<QueryAnswer, Failure> {
     use crate::protocol::query::{Answer, Measure, PagedMeasure, Rows};
     let read_position = read_position(reader)?;
@@ -790,6 +840,12 @@ fn answer(
                 Ok(())
             },
         )?;
+        let keep = row_range(&rows, None, tokens, place.before)?;
+        let end = start + keep.end as u64;
+        let start = start + keep.start as u64;
+        let selected = &selected[keep.clone()];
+        rows.truncate(keep.end);
+        rows.drain(..keep.start);
         let previous = (start > 0)
             .then(|| page::beside(vec![json!(start)], paging, true, start))
             .transpose()?;
@@ -811,7 +867,36 @@ fn answer(
         let mut page = read_page(reader, program, place, paging)?;
         moved_note = moved_before(reader, program, place, paging, &read_position);
         polylogue_store::read::limit::ReadLimit::set_stage("attached rows");
-        let hits = enrich(reader, program, &mut page.rows)?;
+        let mut hits = enrich(reader, program, &mut page.rows)?;
+        let keep = row_range(&page.rows, Some(program), tokens, place.before)?;
+        if keep.len() < page.rows.len() {
+            page.offset += keep.start as u64;
+            page.rows.truncate(keep.end);
+            page.rows.drain(..keep.start);
+            hits = hits
+                .into_iter()
+                .filter(|(i, _)| keep.contains(i))
+                .map(|(i, hit)| (i - keep.start, hit))
+                .collect();
+            // The retained edge, not the fetched edge, resumes the query.
+            if place.before {
+                page.previous = Some(page::beside_row(
+                    program,
+                    &page.rows[0],
+                    paging,
+                    true,
+                    page.offset,
+                )?);
+            } else {
+                page.next = Some(page::beside_row(
+                    program,
+                    &page.rows[keep.len() - 1],
+                    paging,
+                    false,
+                    page.offset + keep.len() as u64,
+                )?);
+            }
+        }
         let references = if matches!(program.row_kind, RowKind::UnitRows { .. }) {
             page.rows
                 .iter()

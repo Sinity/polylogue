@@ -1564,6 +1564,7 @@ pub(super) fn message_row(values: Vec<Value>, row: &RowPlace<'_>) -> Vec<Value> 
 pub(crate) fn outcome_columns(o: &ToolOutcome) -> (&'static str, Option<String>, Option<i64>) {
     let (reason, exit) = match o {
         ToolOutcome::Ok | ToolOutcome::Error { reason: None } => (None, None),
+        ToolOutcome::ExitZero => (None, Some(0)),
         ToolOutcome::Error {
             reason: Some(reason),
         } => match reason {

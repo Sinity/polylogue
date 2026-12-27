@@ -362,6 +362,7 @@ impl Worker {
         let mut overridden = BTreeSet::new();
         let mut shown = |id: String, author: String, rule: &shared_signals::Rule| {
             rules.push(NoticeRule {
+                held: None,
                 id,
                 author,
                 name: rule.name.clone(),
@@ -478,6 +479,16 @@ impl Worker {
                     rows: vec![],
                     value: None,
                 });
+            }
+        }
+        // A hold qualifies the known rule. Only holds whose definition is
+        // unavailable need a separate entry (e.g. a retained checkpoint).
+        held.retain(|hold| !unusable.iter().any(|bad| hold.id.as_ref() == Some(&bad.id)));
+        for rule in &mut rules {
+            if let Some(i) = held.iter().position(|h| h.id.as_ref() == Some(&rule.id)) {
+                let mut reason = held.remove(i);
+                reason.id = None;
+                rule.held = Some(Box::new(reason));
             }
         }
         *d.notice_rules.locked() = Some(NoticeRules::Observed {

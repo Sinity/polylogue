@@ -357,9 +357,11 @@ fn an_answer_needs_a_pending_request() {
         &invocation(&d),
         &new_request_id(),
         &s1(),
-        true,
-        None,
-        true,
+        &crate::protocol::steps::AnswerStep {
+            value: "allow".into(),
+            standing: true,
+            reason: None,
+        },
     )
     .unwrap();
     let value = serde_json::to_value(&answer).unwrap();
@@ -3585,9 +3587,11 @@ fn a_surviving_host_is_reached_and_answered_exactly_across_restart() {
             &invocation(&d),
             "answer-1",
             &host.session,
-            false,
-            None,
-            false,
+            &crate::protocol::steps::AnswerStep {
+                value: "deny".into(),
+                standing: false,
+                reason: None,
+            },
         )
         .unwrap(),
     );
@@ -3599,9 +3603,11 @@ fn a_surviving_host_is_reached_and_answered_exactly_across_restart() {
             &invocation(&d),
             "answer-1",
             &host.session,
-            false,
-            None,
-            false,
+            &crate::protocol::steps::AnswerStep {
+                value: "deny".into(),
+                standing: false,
+                reason: None,
+            },
         )
         .unwrap(),
     );
@@ -3980,9 +3986,11 @@ fn a_dry_run_refuses_an_allow_as_the_answer_does() {
         &agent,
         "allow-agent",
         &host.session,
-        true,
-        None,
-        false,
+        &crate::protocol::steps::AnswerStep {
+            value: "allow".into(),
+            standing: false,
+            reason: None,
+        },
     )
     .expect_err("only the operator or the starter allows")
     .error;
@@ -4301,5 +4309,76 @@ fn a_codex_send_that_stopped_before_its_attempt_is_not_sent_again() {
             .unwrap()
             .iter()
             .any(|method| method == "thread/queue/add")
+    );
+}
+
+/// A cancelled turn's question cannot steal the live turn's answer. Inspect
+/// the actual JSON-RPC write, including the native question and request IDs.
+#[test]
+fn answer_text_reaches_only_the_live_codex_question() {
+    use crate::live_acts::{HostedCodex, HostedSession};
+    use crate::live_events::fake_codex::{Script, ScriptedServer};
+    let d = test_daemon::start("hosted questions");
+    let socket = d.dir.path().join("questions.sock");
+    let question = |id, turn| json!({"jsonrpc":"2.0","id":id,"method":"item/tool/requestUserInput","params":{"threadId":"t1","turnId":turn,"questions":[{"id":"branch"}]}});
+    let server = ScriptedServer::start(
+        &socket,
+        vec![Script {
+            notifications: vec![
+                question(41, "old"),
+                json!({"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"t1","turn":{"id":"old","status":"interrupted"}}}),
+                question(42, "current"),
+                json!({"jsonrpc":"2.0","id":43,"method":"item/fileChange/requestApproval","params":{"threadId":"t1","turnId":"current"}}),
+            ],
+            ..Default::default()
+        }],
+        |_| json!({"thread":{"id":"t1"}}),
+    );
+    let hosted = HostedCodex::create(&socket, "/home/op").unwrap();
+    let acts = &d.daemon.acts;
+    let session = acts
+        .record_codex(
+            &hosted,
+            &polylogue_model::Author::Operator,
+            "start-question",
+        )
+        .unwrap();
+    acts.hold(&session, HostedSession::Codex(Box::new(hosted)));
+    until_asked(&d, &session);
+    let answer = |id: &str, dry: bool| {
+        test_daemon::Call::new(
+            "rows",
+            json!({
+                "references":["session:codex:t1"],"dry_run":dry,
+                "steps":[{"verb":"answer","value":"use main"}]
+            }),
+        )
+        .id(id)
+        .by_operator()
+        .answer(&d.daemon)
+    };
+    let preview = crate::test_answers::ok(answer("preview", true));
+    assert!(
+        preview.to_string().contains("waiting on a question"),
+        "{preview}"
+    );
+    let sent = answer("answer-text", false);
+    assert!(!sent.is_error(), "{sent:?}");
+    let late = answer("late-text", false);
+    assert!(late.is_error(), "{late:?}");
+    assert!(acts.host_request(&session).unwrap().is_some());
+    let wire = loop {
+        let (_, message) = server
+            .received
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        if message.get("method").is_none() {
+            break message;
+        }
+    };
+    assert_eq!(wire["id"], 42);
+    assert_eq!(
+        wire["result"],
+        json!({"answers":{"branch":{"answers":["use main"]}}})
     );
 }

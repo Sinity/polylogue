@@ -10,7 +10,7 @@ fn exit_codes_in_each_output_style() {
             "exec_command",
             "Chunk ID: 1\nWall time: 0.1 seconds\nProcess exited with code 0\nOutput:\nx"
         ),
-        ToolOutcome::Ok
+        ToolOutcome::ExitZero
     );
     assert_eq!(
         ok(

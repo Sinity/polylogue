@@ -21,7 +21,7 @@ pub fn bash_stdout<'a>(call: &'a Block, result: &'a Block) -> Option<(&'a str, &
         return None;
     };
     let Block::ToolResult {
-        outcome: ToolOutcome::Ok,
+        outcome: ToolOutcome::Ok | ToolOutcome::ExitZero,
         output: Some(text),
         data,
         attachments,

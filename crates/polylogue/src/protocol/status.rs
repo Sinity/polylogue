@@ -474,6 +474,9 @@ pub struct HeldNotice {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NoticeRule {
+    /// A known rule stays identifiable when its inputs are unavailable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held: Option<Box<HeldNotice>>,
     pub id: String,
     pub name: String,
     pub query: String,

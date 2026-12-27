@@ -758,3 +758,36 @@ fn an_outside_table_is_read_from_standard_input_with_the_hash_of_its_program() {
         })
     );
 }
+
+#[test]
+fn help_examples_run_on_morrow() {
+    let fixture = crate::test_daemon::start_over_morrow(&|_| {});
+    let daemon = &fixture.daemon;
+    for verb in ["read", "note", "tag", "send", "answer", "interrupt"] {
+        for line in crate::protocol::verbs::examples(verb) {
+            let (words, _) = shell_arguments(line);
+            let mut parsed = parse(&words, false).unwrap();
+            let preview = matches!(verb, "send" | "answer" | "interrupt");
+            parsed.request.arguments.dry_run = preview;
+            let request = parsed.sent().unwrap();
+            let answer = crate::test_daemon::Call::from_request(&request)
+                .by_operator()
+                .answer(daemon);
+            let reply = answer
+                .value()
+                .unwrap_or_else(|| panic!("{line}: {answer:?}"));
+            let step = &reply["reply"]["steps"][0]["outcome"];
+            assert_eq!(
+                step["status"],
+                if preview { "would_do" } else { "done" },
+                "{line}: {step}"
+            );
+        }
+    }
+    let notes = crate::test_daemon::Call::new(
+        "rows",
+        serde_json::json!({"selection":"annotations where kind:decision OR kind:finding"}),
+    )
+    .answer(daemon);
+    assert_eq!(notes.value().unwrap()["reply"]["count"], 2, "{notes:?}");
+}

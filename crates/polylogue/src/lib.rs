@@ -166,6 +166,13 @@ fn run() -> ExitCode {
             // `--help` and `-h` as the first word are `help`.
             if matches!(invocation.shape, Shape::Help) {
                 argv[1] = "help".into();
+            } else if let Shape::Command(Some(row)) = invocation.shape
+                && let [command @ .., flag] = words.as_slice()
+                && matches!(flag.as_str(), "--help" | "-h")
+                && command.iter().map(String::as_str).eq(row.name.split(' '))
+            {
+                argv.truncate(1);
+                argv.extend(["help".to_owned(), row.name.to_owned()]);
             }
             let matches = match cli::command().try_get_matches_from(&argv) {
                 Ok(matches) => matches,

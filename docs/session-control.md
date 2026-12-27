@@ -74,7 +74,7 @@ Any other caller (a request over HTTP, from the browser extension or the desktop
 
 ## Answer
 
-`answer VALUE` responds to what a session is waiting for, and only that. `VALUE` is `allow` or `deny` for a permission request (the harnesses' own words); any other text is refused. `--standing` answers the same tool and input whenever the session asks next; `--reason TEXT` gives a reason with a denial.
+`answer VALUE` responds to what a session is waiting for, and only that. `VALUE` is `allow` or `deny` for a permission request (the harnesses' own words); a permission never accepts free text. For a hosted Codex user-input request, the operator or the author who started the session can give a text answer. Each question in that request receives the same literal value, including the words `allow` and `deny`. A text answer accepts neither `--standing` nor `--reason`. `--standing` answers the same tool and input whenever the session asks next; `--reason TEXT` gives a reason with a denial.
 
 ```console
 $ polylogue waiting

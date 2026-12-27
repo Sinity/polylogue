@@ -291,6 +291,8 @@ Status refreshes the pending counts after commits and samples the rate at most e
 
 ## Notices
 
+In `status`, a known rule with unavailable inputs carries its own `held` reason beside its name and author. The separate `held` list covers worker failures and retained rules whose definition is unavailable.
+
 Polylogue's notices use the common [signals](https://github.com/Sinity/polylogue-sinex-common/blob/master/crates/signals/README.md) rule schema, evaluator, interrupt budget and desktop notifications.
 
 What is Polylogue's:
