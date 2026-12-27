@@ -117,7 +117,7 @@ An experiment is a study in which a rule put the rows into arms, so that nobody 
 ```bash
 polylogue study:morrow/briefs note 'Does the history in a brief help?' --as study
 polylogue study:morrow/briefs note 'Fix the tide parser' --as question
-polylogue 'annotations where scope:study:morrow/briefs kind:question' --fields id,text save briefs-dealt --arms brief,history --seed 7 --all
+polylogue 'annotations where scope:study:morrow/briefs kind:question' --fields id,value save briefs-dealt --arms brief,history --seed 7 --all
 polylogue field trial/session 'Which session did the task?' --type ref --on annotations
 polylogue field trial/landed 'Did the change land?' --type bool --on annotations
 polylogue study:morrow/briefs note 'Do each task with the brief of its arm' --as run --population result:briefs-dealt --fields trial/session,trial/landed

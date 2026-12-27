@@ -822,7 +822,11 @@ daemon refuses to start; paths are absolute.
 
 The process entry point starts thread accounting unconditionally. It also
 reads [development logging switches](development.md), including
-`POLYLOGUE_LOG_PERFORMANCE`, once before starting workers.
+`POLYLOGUE_LOG_PERFORMANCE`, once before starting workers. That switch and the
+times stamped on log records, stages and slow statements are the exception to
+passing configuration and a `Clock`: they belong to process-wide diagnostics
+that only `status` and the journal show, and nothing stored or queried depends
+on them.
 
 - **The logical day** is one `DaySetting`, a named zone and a start time
   (default 04:00), with one implementation in the common
