@@ -280,12 +280,9 @@ fn a_files_failure_ends_when_a_look_no_longer_finds_the_file() {
     engine.run_until_idle().unwrap();
     let mut left = failing(&engine);
     left.sort();
-    // The walk also says that it could not read the file that stays.
-    let mut expected = vec![
-        About::File(stays),
-        About::Step("a step".into()),
-        About::Step("source walk".into()),
-    ];
+    // The walk itself succeeded: a file whose format it could not check is
+    // a gap in coverage.
+    let mut expected = vec![About::File(stays), About::Step("a step".into())];
     expected.sort();
     assert_eq!(left, expected);
 }

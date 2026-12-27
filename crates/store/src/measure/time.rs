@@ -46,7 +46,7 @@ pub use polylogue_model::read::{Interval, Party};
 pub(crate) mod intervals;
 mod window;
 pub use intervals::session_intervals;
-pub(crate) use intervals::{derive, write_intervals};
+pub(crate) use intervals::{derive, put_intervals, write_intervals};
 pub use window::{Window, window};
 
 #[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]

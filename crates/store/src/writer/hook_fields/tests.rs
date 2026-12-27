@@ -42,6 +42,11 @@ fn step_with_second_block(second: Block) -> ParsePart {
     ParsePart::new(output, RecordCounts::default(), 0..100, true)
 }
 
+/// How a broken invariant with this cause reads.
+fn internal(cause: &str) -> String {
+    crate::StoreError::Internal(cause.into()).to_string()
+}
+
 #[test]
 fn stated_hook_fields_bind_record_and_text_block() {
     let step = step();
@@ -76,7 +81,7 @@ fn stated_hook_fields_bind_record_and_text_block() {
             "stated hook field pointer is not a hook context index",
             "stated hook field pointer is not a hook context index",
         ][case];
-        assert_eq!(error, cause, "case {case}");
+        assert_eq!(error, internal(cause), "case {case}");
     }
 }
 
@@ -92,7 +97,10 @@ fn a_stated_hook_field_must_name_a_text_block() {
         .prepare(|_| Ok(None))
         .expect_err("a claim on a non-text block is refused")
         .to_string();
-    assert_eq!(error, "stated hook field names a block that is not text");
+    assert_eq!(
+        error,
+        internal("stated hook field names a block that is not text")
+    );
 }
 
 #[test]
@@ -139,6 +147,6 @@ fn sparse_hook_fields_keep_original_ordinals() {
     part.output.messages[0].attributes.hook_fields[0].block = 0;
     assert_eq!(
         part.prepare(|_| Ok(None)).unwrap_err().to_string(),
-        "stated hook field names a block its message did not select"
+        internal("stated hook field names a block its message did not select")
     );
 }

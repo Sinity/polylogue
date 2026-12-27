@@ -92,7 +92,7 @@ fn codex_session_metadata_phase_encrypted_reasoning_and_reported_duration_surviv
         .find(|block| block["type"] == "tool_result")
         .unwrap();
     assert_eq!(result["reported_duration_ms"], 125);
-    assert_eq!(result["outcome"], json!({"kind":"ok"}));
+    assert_eq!(result["outcome"], json!({"kind":"exit_zero"}));
     assert_eq!(
         events(&parsed, "session_meta")[0]["data"]["workspace_roots"],
         json!(["/home/op/morrow"])

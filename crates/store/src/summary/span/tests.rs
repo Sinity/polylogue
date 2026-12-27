@@ -158,7 +158,6 @@ fn rows(generated: &[Generated]) -> Vec<MessageRow> {
 
 /// Adds one message as the fold's step does; whether it could continue.
 fn add(state: &mut State, m: &MessageRow) -> bool {
-    state.script |= m.calls.iter().any(|c| c.run_by_script);
     matches!(state.with_code.add(m, |_| true), ResumeCheck::Continue)
 }
 
