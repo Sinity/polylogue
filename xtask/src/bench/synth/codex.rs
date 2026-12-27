@@ -131,7 +131,8 @@ fn rollout(
             }
             Step::Call => {
                 let call = format!("call_{}", rng.hex(24));
-                let arguments = json!({"cmd": text::command(rng)}).to_string();
+                let bytes = draws.input_bytes(rng);
+                let arguments = json!({"cmd": text::command(rng, bytes)}).to_string();
                 line(
                     at,
                     "response_item",

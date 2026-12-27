@@ -242,13 +242,19 @@ fn drawn_from(table: &Quantiles) -> Weighted {
     }))
 }
 
+/// The Kolmogorov-Smirnov test's critical value at a level.
+fn critical(level: f64) -> f64 {
+    ((2.0 / level).ln() / 2.0).sqrt()
+}
+
 fn verdict(distance: f64, limit: f64) -> &'static str {
-    if limit > BLIND {
-        "too_few"
-    } else if distance <= limit.max(FLOOR) {
-        "matches"
-    } else {
+    // Few units can still show a large difference, but not agreement.
+    if distance > limit.max(FLOOR) {
         "differs"
+    } else if limit > BLIND {
+        "too_few"
+    } else {
+        "matches"
     }
 }
 
@@ -262,6 +268,16 @@ fn compare(profile: &Value, sessions: &Distributions) -> Result<Vec<Value>, Stri
                 "link.kind" | "session.children" | "component.messages"
             )
     };
+    let measures = ["distributions", "shares"]
+        .iter()
+        .filter_map(|part| profile[part].as_object())
+        .flat_map(|part| part.keys())
+        .filter(|name| compared(name))
+        .count();
+    // One chance in a hundred that a report of sessions like the profile's
+    // names any difference, not one for each measure.
+    let limit =
+        |a: f64, b: f64| ks_limit(a, b) * critical(0.01 / measures.max(1) as f64) / critical(0.01);
     let mut rows = Vec::new();
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     for (name, table) in profile["distributions"].as_object().into_iter().flatten() {
@@ -287,7 +303,7 @@ fn compare(profile: &Value, sessions: &Distributions) -> Result<Vec<Value>, Stri
                 .collect(),
         );
         let distance = ks_distance(&drawn_from(&expected), &found);
-        let limit = ks_limit(found.effective_size(), units);
+        let limit = limit(found.effective_size(), units);
         let ends = |q: f64| json!([round2(expected.at(q)), found.quantile(q)]);
         rows.push(json!({
             "measure": name, "verdict": verdict(distance, limit), "distance": round2(distance),
@@ -328,7 +344,7 @@ fn compare(profile: &Value, sessions: &Distributions) -> Result<Vec<Value>, Stri
             "not a profile: write one with `bench fit --census DIR --kind KIND --out FILE`",
         )?;
         let own = draw::effective(sessions.share_units.get(name));
-        let limit = ks_limit(own, units);
+        let limit = limit(own, units);
         let widest = keys
             .iter()
             .max_by(|a, b| gap(a).abs().total_cmp(&gap(b).abs()));
@@ -377,13 +393,23 @@ const QUESTIONS: &[(&str, &[&str])] = &[
             "step.gap_ms.output",
         ],
     ),
+    (
+        "sizes of prompts, responses and call inputs",
+        &[
+            "step.text_bytes.prompt",
+            "step.text_bytes.response",
+            "step.text_bytes.call",
+            "step.input_bytes",
+        ],
+    ),
     ("sizes of tool outputs", &["step.output_bytes"]),
+    ("sizes of files", &["input.logical_bytes"]),
     ("failed and unanswered calls", &["call.outcome"]),
 ];
 /// What the generator does not model, whatever the profile says.
 const NEVER: &[&str] = &[
     "search relevance, vocabulary, compression and shared text: the words come from a fixed list",
-    "which tools are called: every generated call runs a shell command",
+    "web, subagent, MCP and sandbox calls, and any Codex call but a shell command: they run a shell command",
     "how one step's size depends on the step before it",
     "sessions running at the same time, and times of day or year",
     "resume links: a generated resume copies its parent's records without naming the parent",

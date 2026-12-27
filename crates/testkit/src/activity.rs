@@ -121,6 +121,12 @@ pub enum ActivityPart {
         id: String,
         command: String,
     },
+    /// A call of any other tool.
+    Tool {
+        id: String,
+        name: String,
+        input: serde_json::Value,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]

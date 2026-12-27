@@ -40,10 +40,11 @@ pub struct Sequence {
     /// `lift[a][b]`: how much likelier `b` is after `a` than anywhere.
     lift: [[f64; 4]; 4],
     outcomes: BTreeMap<String, f64>,
+    actions: BTreeMap<String, f64>,
     tables: BTreeMap<&'static str, Quantiles>,
 }
 
-const TABLES: [&str; 9] = [
+const TABLES: [&str; 10] = [
     "step.gap_ms.prompt",
     "step.gap_ms.response",
     "step.gap_ms.call",
@@ -51,6 +52,7 @@ const TABLES: [&str; 9] = [
     "step.text_bytes.prompt",
     "step.text_bytes.response",
     "step.text_bytes.call",
+    "step.input_bytes",
     "step.output_bytes",
     "step.calls",
 ];
@@ -84,6 +86,7 @@ impl Sequence {
             kinds,
             lift,
             outcomes: share("call.outcome").cloned().unwrap_or_default(),
+            actions: share("call.action").cloned().unwrap_or_default(),
             tables: TABLES
                 .into_iter()
                 .filter_map(|name| {
@@ -96,17 +99,31 @@ impl Sequence {
         })
     }
 
+    /// The prose a session's steps hold on average, given how many are
+    /// `texts` (prompts and responses) and how many are `calling`.
+    pub fn expected_text(&self, texts: u64, calling: u64) -> u64 {
+        let mean = |name| self.mean(name).unwrap_or(0.0);
+        let [prompt, response, ..] = self.kinds;
+        let spoken = (prompt * mean("step.text_bytes.prompt")
+            + response * mean("step.text_bytes.response"))
+            / (prompt + response).max(f64::MIN_POSITIVE);
+        (texts as f64 * spoken + calling as f64 * mean("step.text_bytes.call")) as u64
+    }
+
     fn mean(&self, name: &str) -> Option<f64> {
         let table = self.tables.get(name).filter(|t| t.count > 0)?;
         Some(table.sum / table.count as f64)
     }
 }
 
+/// Bytes of a stored call without its text.
+const CALL_RECORD: u64 = 170;
+
 /// Draws of one origin's steps, from its sequence when the census has one.
 #[derive(Clone, Copy)]
 pub struct Steps<'a>(pub Option<&'a Sequence>);
 
-impl Steps<'_> {
+impl<'a> Steps<'a> {
     fn draw(&self, rng: &mut Rng, name: &str) -> Option<u64> {
         let table = self.0?.tables.get(name)?;
         Some(table.count_at(rng.unit()))
@@ -185,6 +202,25 @@ impl Steps<'_> {
     pub fn output_bytes(&self, rng: &mut Rng, mean: u64) -> usize {
         self.draw(rng, "step.output_bytes")
             .map_or_else(|| text::output_size(rng, mean), |bytes| bytes as usize)
+    }
+
+    /// Bytes of a call's own text: what its stored record holds beyond the
+    /// tool's name, the call's ID and the field names.
+    pub fn input_bytes(&self, rng: &mut Rng) -> usize {
+        self.draw(rng, "step.input_bytes")
+            .map_or(0, |bytes| bytes.saturating_sub(CALL_RECORD) as usize)
+    }
+
+    /// What a call does; a shell command where the census does not say.
+    pub fn action(&self, rng: &mut Rng) -> &'a str {
+        let Some(actions) = self.0.map(|s| &s.actions).filter(|a| !a.is_empty()) else {
+            return "shell";
+        };
+        let weights: Vec<f64> = actions.values().copied().collect();
+        actions
+            .keys()
+            .nth(rng.pick(&weights))
+            .map_or("shell", String::as_str)
     }
 
     pub fn outcome(&self, rng: &mut Rng) -> Outcome {

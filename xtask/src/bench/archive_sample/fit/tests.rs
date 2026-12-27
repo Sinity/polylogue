@@ -14,11 +14,12 @@ fn looping() -> Value {
         "origins": {"claude-code": {"sessions": 1000, "messages": 40_000, "tool_calls": 16_000}},
         "distributions": {
             "claude-code:session.messages": table(json!([[0.0, 20], [0.5, 40], [1.0, 80]])),
-            "claude-code:session.tool_calls": table(json!([[0.0, 7], [0.5, 14], [1.0, 28]])),
+            "claude-code:session.tool_calls": table(json!([[0.0, 8], [0.5, 16], [1.0, 32]])),
             "claude-code:session.text_bytes": table(json!([[0.0, 4000], [1.0, 40_000]])),
             "claude-code:component.sessions": table(json!([[0.0, 1], [1.0, 1]])),
             "claude-code:step.gap_ms.prompt": table(json!([[0.0, 60_000], [1.0, 6_000_000]])),
             "claude-code:step.gap_ms.output": table(json!([[0.0, 100], [1.0, 3_000]])),
+            "claude-code:step.input_bytes": table(json!([[0.0, 300], [0.9, 900], [1.0, 9_000]])),
             "claude-code:step.output_bytes": table(json!([[0.0, 100], [0.9, 2_000], [1.0, 60_000]])),
         },
         "shares": {
@@ -26,6 +27,7 @@ fn looping() -> Value {
             "claude-code:step.after_prompt": after(0.0, 0.1, 0.9, 0.0),
             "claude-code:step.after_response": after(0.6, 0.2, 0.1, 0.1),
             "claude-code:step.after_call": after(0.0, 0.2, 0.8, 0.0),
+            "claude-code:call.action": {"shell": 0.5, "file_read": 0.2, "file_edit": 0.3},
             "claude-code:call.outcome": {"ok": 0.8, "error": 0.1, "no_result": 0.1},
         },
     })
@@ -73,7 +75,7 @@ fn fit(census: &Path, out: &Path) -> Result<(Value, Vec<String>), String> {
         dataset: None,
         revision: None,
         license: None,
-        holdout: 0.3,
+        holdout: 0.5,
         seed: 1,
     })
 }
@@ -87,7 +89,7 @@ fn against(census: &Path, profile: &Path) -> (Value, Vec<String>) {
         dataset: None,
         revision: None,
         license: None,
-        holdout: 0.3,
+        holdout: 0.5,
         seed: 1,
     })
     .expect("a comparison")
@@ -117,6 +119,12 @@ fn fit_describes_unseen_sessions_and_regenerates_them_and_notices_another_worklo
     };
     assert!((share("call.outcome", "error") - 0.1).abs() < 0.03);
     assert!((share("call.outcome", "no_result") - 0.1).abs() < 0.03);
+    assert!((share("call.action", "file_edit") - 0.3).abs() < 0.05);
+    let inputs = Quantiles::parse(&profile["distributions"]["claude-code:step.input_bytes"]);
+    let half = inputs.unwrap().at(0.5);
+    // Below the table's own 550: a fifth of the calls are reads, whose one
+    // path makes them shorter. A short shell command would hold 200.
+    assert!((350.0..600.0).contains(&half), "{half}");
     assert!(share("step.after_call", "call") > 0.65);
     assert!(share("step.after_response", "prompt") > 0.4);
 
@@ -124,10 +132,15 @@ fn fit_describes_unseen_sessions_and_regenerates_them_and_notices_another_worklo
     population(&profile, 200, 9, &again);
     let (report, differing) = against(&again, &path);
     assert_eq!(differing, Vec::<String>::new(), "{report:#}");
-    assert_eq!(
-        report["answers"]["claude-code"]["length of runs of calls"],
-        "yes"
-    );
+    assert_eq!(report["answers"]["claude-code"]["session sizes"], "yes");
+    for measure in ["step.after_call", "step.call_run"] {
+        let name = format!("claude-code:{measure}");
+        let distance = ["matches", "too_few"]
+            .iter()
+            .find_map(|verdict| report["verdicts"][verdict][&name].as_f64())
+            .expect("a measured distance");
+        assert!(distance < 0.12, "{measure}: {distance}");
+    }
 
     let mut unordered = profile;
     let shares = unordered["shares"].as_object_mut().unwrap();
@@ -227,4 +240,13 @@ fn round2_keeps_two_digits() {
     ] {
         assert_eq!(round2(value), kept);
     }
+}
+
+/// Few units cannot show agreement, but they can show a large difference.
+#[test]
+fn fit_reports_a_large_difference_however_few_the_units() {
+    assert_eq!(verdict(0.8, 0.4), "differs");
+    assert_eq!(verdict(0.3, 0.4), "too_few");
+    assert_eq!(verdict(0.04, 0.02), "matches");
+    assert_eq!(verdict(0.06, 0.02), "differs");
 }

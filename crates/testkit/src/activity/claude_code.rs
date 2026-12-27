@@ -100,6 +100,9 @@ fn records(line: &Line<'_>) -> Vec<Value> {
                                 "type": "tool_use", "id": id, "name": "Bash",
                                 "input": {"command": command, "description": "Run a command"}
                             }),
+                            ActivityPart::Tool { id, name, input } => json!({
+                                "type": "tool_use", "id": id, "name": name, "input": input
+                            }),
                         })
                         .collect();
                     // Only a response's last record carries its stop reason,
@@ -108,7 +111,7 @@ fn records(line: &Line<'_>) -> Vec<Value> {
                         let calls = records
                             .iter()
                             .flat_map(|r| &r.parts)
-                            .any(|p| matches!(p, ActivityPart::Call { .. }));
+                            .any(|p| matches!(p, ActivityPart::Call { .. } | ActivityPart::Tool { .. }));
                         if calls { "tool_use" } else { "end_turn" }
                     });
                     let value = with(

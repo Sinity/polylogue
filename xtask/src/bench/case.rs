@@ -270,7 +270,7 @@ fn tail(args: &CaseArgs, rng: &mut Rng, out: &mut Out) -> Result<(), String> {
         let words = text::prose(rng, 200);
         session.push(rng, "user", json!(words));
         let call = format!("toolu_{}", rng.hex(24));
-        let command = text::command(rng);
+        let command = text::command(rng, 0);
         session.push(
             rng,
             "assistant",
@@ -342,6 +342,15 @@ pub fn exponents(args: &ExponentArgs) -> Result<(Value, Vec<String>), String> {
     let bytes = |run: &results::BenchResults| run.sample["bytes"].as_f64().unwrap_or(0.0);
     runs.sort_by(|a, b| bytes(a).total_cmp(&bytes(b)));
     let (first, last) = (&runs[0], &runs[runs.len() - 1]);
+    // Two sizes have two traces, and an index's extents are a result.
+    let conditions = |run: &results::BenchResults| {
+        let mut conditions = run.conditions.clone();
+        if let Some(conditions) = conditions.as_object_mut() {
+            conditions.remove("trace_blake3");
+            conditions.remove("index_extents_at_end");
+        }
+        conditions
+    };
     for run in &runs {
         let at = run.path.display();
         if run.outcome != "completed" {
@@ -350,7 +359,7 @@ pub fn exponents(args: &ExponentArgs) -> Result<(Value, Vec<String>), String> {
                 run.outcome
             ));
         }
-        if run.workload != first.workload || run.conditions != first.conditions {
+        if run.workload != first.workload || conditions(run) != conditions(first) {
             return Err(format!(
                 "{at} ran another workload or under other conditions"
             ));

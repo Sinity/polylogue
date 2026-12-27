@@ -152,7 +152,18 @@ fn transcript(
                     .collect();
                 let parts = calls
                     .iter()
-                    .map(|c| ActivityPart::call(c, &text::command(&mut rng)))
+                    .map(|c| {
+                        let action = draws.action(&mut rng);
+                        let bytes = draws.input_bytes(&mut rng);
+                        match text::tool(&mut rng, action, bytes) {
+                            Some((name, input)) => ActivityPart::Tool {
+                                id: c.clone(),
+                                name: name.into(),
+                                input,
+                            },
+                            None => ActivityPart::call(c, &text::command(&mut rng, bytes)),
+                        }
+                    })
                     .collect();
                 let words = text(&mut rng);
                 let response = Body::Response {

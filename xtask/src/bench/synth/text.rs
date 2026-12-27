@@ -1,6 +1,7 @@
 //! Neutral generated text: words from a fixed vocabulary, so a population
 //! holds no captured content and its sizes are exact.
 use super::Rng;
+use serde_json::{Value, json};
 
 const WORDS: &[&str] = &[
     "the", "a", "of", "to", "and", "in", "is", "it", "for", "on", "with", "that", "this", "as",
@@ -38,16 +39,45 @@ pub fn prose(rng: &mut Rng, bytes: usize) -> String {
     text
 }
 
-/// A short shell command.
-pub fn command(rng: &mut Rng) -> String {
+/// A shell command, a short one padded with words to `bytes`.
+pub fn command(rng: &mut Rng, bytes: usize) -> String {
     let form = rng.below(4);
     let mut word = || WORDS[rng.below(WORDS.len() as u64) as usize];
-    match form {
+    let mut command = match form {
         0 => format!("cargo test -p {} {}", word(), word()),
         1 => format!("rg -n {} src/{}.rs", word(), word()),
         2 => format!("git diff --stat -- {}/{}", word(), word()),
         _ => format!("ls {}/{}", word(), word()),
+    };
+    if bytes > command.len() + 3 {
+        command.push_str(" # ");
+        command.push_str(&prose(rng, bytes - command.len()).replace('\n', " "));
     }
+    command
+}
+
+/// The tool a coding agent calls for an action, with an input whose text
+/// has `bytes` bytes; `None` for an action done by a shell command.
+pub fn tool(rng: &mut Rng, action: &str, bytes: usize) -> Option<(&'static str, Value)> {
+    if !["file_read", "file_write", "file_edit", "search", "other"].contains(&action) {
+        return None;
+    }
+    let word = |rng: &mut Rng| WORDS[rng.below(WORDS.len() as u64) as usize];
+    let path = format!("/home/op/work/{}/{}.rs", word(rng), word(rng));
+    let text = prose(rng, bytes.saturating_sub(path.len()));
+    Some(match action {
+        "file_read" => ("Read", json!({"file_path": path})),
+        "file_write" => ("Write", json!({"file_path": path, "content": text})),
+        "file_edit" => {
+            let (old, new) = text.split_at(text.len() / 2);
+            (
+                "Edit",
+                json!({"file_path": path, "old_string": old, "new_string": new}),
+            )
+        }
+        "search" => ("Grep", json!({"pattern": word(rng), "path": path})),
+        _ => ("TodoWrite", json!({"todos": [{"content": text}]})),
+    })
 }
 
 /// A positive number drawn from an exponential distribution with mean one.

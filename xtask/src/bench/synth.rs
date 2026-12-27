@@ -515,6 +515,10 @@ pub fn plan(census: &Census, sessions: u64, seed: u64, keep_largest: bool) -> Pl
         })
         .filter(|links| !links.is_empty())
         .unwrap_or_else(|| vec![("spawn".into(), 1.0), ("resume".into(), 1.0)]);
+    let sequences: BTreeMap<Origin, sequence::Sequence> = Origin::ALL
+        .into_iter()
+        .filter_map(|o| Some((o, sequence::Sequence::of(census, o)?)))
+        .collect();
     let mut components = Vec::new();
     for origin in Origin::ALL {
         let figures = census.origin(origin);
@@ -525,12 +529,15 @@ pub fn plan(census: &Census, sessions: u64, seed: u64, keep_largest: bool) -> Pl
         let mut rng = Rng::new(seed, &format!("plan/{}", origin.name()));
         let mut made = 0;
         let mut force = largest_in == Some(origin);
+        let steps = sequence::Steps(sequences.get(&origin));
         while made < target {
             let size = match origin {
                 Origin::ChatGpt => 1,
                 _ => component_size(census, origin, &mut rng).min(target - made),
             };
-            components.push(component(census, origin, size, &links, &mut rng, force));
+            components.push(component(
+                census, origin, &steps, size, &links, &mut rng, force,
+            ));
             force = false;
             made += size;
         }
@@ -579,10 +586,7 @@ pub fn plan(census: &Census, sessions: u64, seed: u64, keep_largest: bool) -> Pl
         components,
         tool_output_mean,
         codex_zstd,
-        sequences: Origin::ALL
-            .into_iter()
-            .filter_map(|o| Some((o, sequence::Sequence::of(census, o)?)))
-            .collect(),
+        sequences,
     }
 }
 
@@ -608,6 +612,7 @@ fn component_size(census: &Census, origin: Origin, rng: &mut Rng) -> u64 {
 fn component(
     census: &Census,
     origin: Origin,
+    steps: &sequence::Steps<'_>,
     size: u64,
     links: &[(String, f64)],
     rng: &mut Rng,
@@ -661,19 +666,37 @@ fn component(
             events: 0,
             start_ms,
         };
-        draw(census, origin, rng, largest && index == 0, &mut session);
+        draw(
+            census,
+            origin,
+            steps,
+            rng,
+            largest && index == 0,
+            &mut session,
+        );
         sessions.push(session);
     }
     Component { origin, sessions }
 }
 
 /// Draws a session's figures and makes them writable in its origin's form.
-fn draw(census: &Census, origin: Origin, rng: &mut Rng, largest: bool, s: &mut Session) {
+fn draw(
+    census: &Census,
+    origin: Origin,
+    steps: &sequence::Steps<'_>,
+    rng: &mut Rng,
+    largest: bool,
+    s: &mut Session,
+) {
     let base = rng.unit();
+    // How messages divide into calls and prose is what the steps say, so
+    // with steps a session has the calls of its place among sessions.
+    let coupled =
+        |name: &str| steps.0.is_some() && matches!(name, "session.messages" | "session.tool_calls");
     let mut figure = |name: &str| -> u64 {
         let u = if largest {
             1.0
-        } else if rng.unit() < COUPLING {
+        } else if coupled(name) || rng.unit() < COUPLING {
             base
         } else {
             rng.unit()
@@ -704,6 +727,18 @@ fn draw(census: &Census, origin: Origin, rng: &mut Rng, largest: bool, s: &mut S
             s.compactions = 0;
             s.events = 0;
         }
+    }
+    // A profile's table ends where few sessions reach: the ones at its end
+    // hold that much text or more, as much as their steps call for.
+    let ends = census
+        .distribution(origin.name(), "session.text_bytes")
+        .map_or(0.0, Quantiles::max);
+    if let Some(sequence) = steps.0
+        && s.text_bytes as f64 >= ends
+    {
+        let calling = steps.calling(s.tool_calls, s.messages / 2);
+        let texts = s.messages.saturating_sub(s.compactions + 2 * calling);
+        s.text_bytes = s.text_bytes.max(sequence.expected_text(texts, calling));
     }
 }
 
