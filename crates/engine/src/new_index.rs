@@ -1,6 +1,13 @@
 //! Prepared startup and online replacement settle the same private index.
 //! Only the latter has a serving generation to retire. Capturing originals
 //! belongs to the archive throughout.
+//!
+//! The loop builds a replacement by itself where most of the archive has no
+//! parse in the serving index, as after a change of its tables. The serving
+//! index first takes in what was active lately, then only new commits, while
+//! the replacement is filled from the originals without composing and
+//! indexing row by row. A stop leaves the replacement's directory, and the
+//! next start goes on with it.
 
 use crate::catch_up::CatchUp;
 use crate::run::Phases;
@@ -14,6 +21,9 @@ use std::sync::{
 };
 
 type Reply = SyncSender<Result<Position, EngineError>>;
+
+/// How far back the serving index is filled before a replacement is begun.
+const RECENT: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
 type ServingWriter = Arc<RwLock<WriterSender>>;
 type Parent = Option<Arc<polylogue_store::writer::ParentLifetime>>;
 type Pending<T> = mpsc::Receiver<Result<T, EngineError>>;
@@ -85,6 +95,14 @@ impl NewIndex {
         )
         .into_iter()
         .flatten()
+    }
+
+    fn give_up(&self) {
+        if let State::Online(index) = &self.state
+            && let Err(error) = index.writer.sender().give_up_replacement()
+        {
+            polylogue_store::log!(warning, "index: giving up a replacement: {error}");
+        }
     }
 
     fn answer(&mut self, result: Result<Position, EngineError>) {
@@ -226,7 +244,53 @@ impl Engine {
         Ok(engine)
     }
 
-    pub(super) fn build_new_index(&mut self, serving: ServingWriter, parent: Parent, reply: Reply) {
+    /// The handle of the index that serves, which a replacement takes over.
+    pub fn serving_writer(&self) -> ServingWriter {
+        Arc::clone(&self.serving)
+    }
+
+    /// Begins a replacement where filling the serving index would take
+    /// longer: most of what the archive stores is not parsed in it, and
+    /// what was active lately is. An unfinished one is gone on with at once.
+    pub(super) fn replace_large_backlog(&mut self) -> Result<(), EngineError> {
+        if self.new_index.is_some() || self.backlog_judged {
+            return Ok(());
+        }
+        let writer = self.writer.sender();
+        if !writer.has_unfinished_replacement()? {
+            if self.catch_up.walked() {
+                self.backlog_judged = true;
+                return Ok(());
+            }
+            let recent = i64::try_from(RECENT.as_millis()).expect("a week in milliseconds");
+            let since = self.config.clock.now_ms().saturating_sub(recent);
+            if !self.catch_up.listed_before(since) {
+                return Ok(());
+            }
+            self.backlog_judged = true;
+            let (stored, unparsed) = self.reads.reader()?.unparsed_bytes()?;
+            if unparsed < self.config.replace_above || unparsed < stored / 2 {
+                return Ok(());
+            }
+            // A full index with its logs and scratch peaked at 0.49 of the
+            // originals' bytes (270 GB, December 2026).
+            // The files of the index before this one go first.
+            self.collect_unused_indexes();
+            let (needed, free) = (stored / 2, writer.index_space()?);
+            if free < needed {
+                polylogue_store::log!(
+                    warning,
+                    "index: filling the serving index in place, which takes longer: an index beside it needs about {needed} bytes and {free} are free"
+                );
+                return Ok(());
+            }
+        }
+        self.backlog_judged = true;
+        self.start_new_index(None, None);
+        Ok(())
+    }
+
+    pub(super) fn build_new_index(&mut self, parent: Parent, reply: Reply) {
         if self.new_index.is_some() {
             // A disconnected requester no longer needs the refusal.
             reply
@@ -237,6 +301,11 @@ impl Engine {
                 .ok();
             return;
         }
+        self.start_new_index(parent, Some(reply));
+    }
+
+    fn start_new_index(&mut self, parent: Parent, reply: Option<Reply>) {
+        let serving = self.serving_writer();
         let sender = self.writer.sender();
         let root = self.archive.root.clone();
         let started = background(self.catch_up.wake.clone(), move || {
@@ -250,16 +319,21 @@ impl Engine {
                 self.collect_indexes = true;
                 self.new_index = Some(NewIndex {
                     parent,
-                    reply: Some(reply),
+                    reply,
                     stage: activity::StageHandle::start("rebuilding the index"),
                     state: State::Starting(starting, serving),
                     settling: None,
                 });
             }
-            Err(error) => {
-                // Only the original requester can receive this startup failure.
-                reply.send(Err(error)).ok();
-            }
+            Err(error) => match reply {
+                Some(reply) => {
+                    reply.send(Err(error)).ok();
+                }
+                None => polylogue_store::log!(
+                    warning,
+                    "index: could not begin an index beside the serving one: {error}"
+                ),
+            },
         }
     }
 
@@ -271,8 +345,19 @@ impl Engine {
             Ok(None) => self.new_index = Some(index),
             Ok(Some(through)) => index.answer(Ok(through)),
             Err(error) => {
+                // A daemon's stop leaves the index to its next start; a
+                // request's own end or a failure gives it up.
+                if !self.archive.stop().is_cancelled() {
+                    index.give_up();
+                }
                 if polylogue_model::HasCause::cause(&error) != polylogue_model::Cause::Stopping {
                     index.stage.fail(&error.to_string());
+                    if index.reply.is_none() {
+                        polylogue_store::log!(
+                            error,
+                            "index: gave up the index beside the serving one: {error}"
+                        );
+                    }
                 }
                 if index.prepared() {
                     return Err(error);

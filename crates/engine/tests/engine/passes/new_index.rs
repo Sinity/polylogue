@@ -26,10 +26,8 @@ fn a_new_index_is_given_up_when_its_request_is_cancelled() {
     fault::arm("index.new.before_reading", "", Action::Hold, 0, 1);
     let (tx, rx) = crossbeam_channel::unbounded();
     let status = Arc::new(SharedLoopStatus::default());
-    let serving = Arc::new(std::sync::RwLock::new(engine.writer()));
     let (reply, answer) = std::sync::mpsc::sync_channel(1);
     tx.send(LoopMsg::NewIndex {
-        serving,
         parent: Some(parent),
         reply,
     })
@@ -83,7 +81,6 @@ fn a_new_index_serves_while_a_file_keeps_growing() {
     let before = w.read(|reader| reader.read_position()).index_instance;
 
     let stop = engine.archive.stop().clone();
-    let serving = Arc::new(std::sync::RwLock::new(engine.writer()));
     let (tx, rx) = crossbeam_channel::unbounded();
     let status = Arc::new(SharedLoopStatus::default());
     let looping = {
@@ -92,7 +89,6 @@ fn a_new_index_serves_while_a_file_keeps_growing() {
     };
     let (reply, answer) = std::sync::mpsc::sync_channel(1);
     tx.send(LoopMsg::NewIndex {
-        serving,
         parent: None,
         reply,
     })
@@ -216,10 +212,8 @@ fn a_new_index_serves_with_a_chain_still_being_tried_again() {
     fault::arm("parse", "busy.jsonl", Action::Fail, 0, u32::MAX);
     let (tx, rx) = crossbeam_channel::unbounded();
     let status = Arc::new(SharedLoopStatus::default());
-    let serving = Arc::new(std::sync::RwLock::new(engine.writer()));
     let (reply, answer) = std::sync::mpsc::sync_channel(1);
     tx.send(LoopMsg::NewIndex {
-        serving,
         parent: None,
         reply,
     })
@@ -262,10 +256,8 @@ fn status_shows_a_chain_failing_in_an_index_being_built() {
     fault::arm("parse", "main.jsonl", Action::Hold, 0, 1);
     let (tx, rx) = crossbeam_channel::unbounded();
     let status = Arc::new(SharedLoopStatus::default());
-    let serving = Arc::new(std::sync::RwLock::new(engine.writer()));
     let (reply, answer) = std::sync::mpsc::sync_channel(1);
     tx.send(LoopMsg::NewIndex {
-        serving,
         parent: None,
         reply,
     })

@@ -315,7 +315,7 @@ meta holds the archive's identity and the commit numbers of `inputs.db` and
 
 | The index | The daemon |
 |---|---|
-| none | creates the empty current index, every group present and empty, and catch-up fills it newest first |
+| none | creates the empty current index, every group present and empty, and catch-up fills it newest first, a large backlog in a second index beside it |
 | of another archive, or past its archive's commit numbers (an archive put back from an older copy) | sets it aside and starts from an empty index, with the reason in `status` |
 | a group whose identity differs from this build's | recomputes that group and the groups that depend on it, while the others serve ([index groups](#the-indexs-table-groups)) |
 | current | serves it, and catch-up takes in what the archive committed after it |
@@ -593,7 +593,11 @@ rules for what is pending and how sources are read.
   replaces the serving one under the snapshot lock, unless the archive
   committed more meanwhile, in which case it catches up again first.
   Readers already running finish on their old files, and capture continues
-  throughout. Cancelling before the switch abandons the new index.
+  throughout. Cancelling before the switch abandons the new index, while a
+  stop of the daemon leaves it to be gone on with at the next start. The
+  daemon begins such a build by itself when most of the archive has no parse
+  in the serving index: the last week is taken in first, then the rest goes
+  into the new index only ([upgrades](installing.md#rebuilding-the-index)).
 - **An index nobody reads yet is filled without what only reads need.**
   This is an index built beside the serving one, or prepared on a copy of
   the archive ([installing](installing.md#preparing-an-index-for-a-newer-release)).

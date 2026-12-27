@@ -86,6 +86,20 @@ impl Reader<'_> {
         Ok(inputs)
     }
 
+    /// The stored bytes of the chains an origin's parser reads, and of those
+    /// the bytes this index holds no parse of.
+    pub fn unparsed_bytes(&self) -> Result<(u64, u64)> {
+        let token = self.scope_token();
+        let bytes = self.conn()?.query_row(
+            "SELECT coalesce(sum(stored), 0), coalesce(sum(stored) FILTER (WHERE NOT parsed), 0)
+             FROM main.chain_total WHERE reads AND NOT refused",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        token.check()?;
+        Ok(bytes)
+    }
+
     /// Inputs whose revisions, extents or observations committed in `(after, through]`,
     /// ordered newest first by `catch_up_order`. Catch-up reads
     /// only these after it has read the archive once.

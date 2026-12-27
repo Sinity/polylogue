@@ -530,8 +530,33 @@ impl WriterSender {
             .prepare_selection(self.index.files()?, replayed)
     }
 
+    /// Whether an earlier run left an index beside the serving one that this
+    /// build can go on filling.
+    pub fn has_unfinished_replacement(&self) -> Result<bool> {
+        Ok(self.index.location.unfinished_replacement()?.is_some())
+    }
+
+    /// Has this handle's private index be given up: it is collected, not
+    /// gone on with.
+    pub fn give_up_replacement(&self) -> Result<()> {
+        let files = self.index.files()?;
+        crate::archive::index_build::forget_unfinished(
+            files
+                .path
+                .parent()
+                .expect("an index lies in its generation"),
+        )
+    }
+
+    /// Free bytes where the index lies.
+    pub fn index_space(&self) -> Result<u64> {
+        let stats = rustix::fs::statvfs(self.index.location.paths.index_dir())
+            .map_err(std::io::Error::from)?;
+        Ok(stats.f_bavail.saturating_mul(stats.f_frsize))
+    }
+
     /// Starts a private index writer using the same capture resources. It
-    /// fills from empty, with the fill's page cache beside the serving
+    /// goes on with the one an earlier run left, or fills from empty, with the fill's page cache beside the serving
     /// writer's ([`crate::memory::INDEX_FILL_CACHE`]).
     pub fn start_replacement(&self) -> Result<Writer> {
         let archive = self.index.location.clone();

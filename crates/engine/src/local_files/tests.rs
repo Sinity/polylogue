@@ -599,7 +599,6 @@ fn a_new_index_serves_before_an_already_prepared_rollout_commits() {
     fault::arm("capture.writer_taken", "rollout-race", Action::Hold, 0, 1);
     let before = w.read(|reader| reader.read_position()).index_instance;
     let stop = e.archive.stop().clone();
-    let serving = Arc::new(std::sync::RwLock::new(e.writer()));
     let (tx, rx) = crossbeam_channel::unbounded();
     let status = Arc::new(SharedLoopStatus::default());
     let looping = {
@@ -619,7 +618,6 @@ fn a_new_index_serves_before_an_already_prepared_rollout_commits() {
     );
     let (reply, answer) = std::sync::mpsc::sync_channel(1);
     tx.send(LoopMsg::NewIndex {
-        serving,
         parent: None,
         reply,
     })

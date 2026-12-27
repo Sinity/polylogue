@@ -114,6 +114,7 @@ fn authored_crash_child() {
         // reply deadline (`passes::import_reply` tests that).
         live_every: std::time::Duration::from_secs(3600),
         capture_stall_after: crate::STALLED_AFTER,
+        replace_above: 1 << 30,
         captures: true,
     };
     let mut engine = Engine::new(config, archive).unwrap();

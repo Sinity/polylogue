@@ -696,6 +696,7 @@ pub(crate) fn engine_with_workers(
         // reply deadline (`passes::import_reply` tests that).
         live_every: std::time::Duration::from_secs(3600),
         capture_stall_after: crate::STALLED_AFTER,
+        replace_above: 1 << 30,
         captures: true,
     };
     let engine = Engine::new(config, archive).unwrap();
