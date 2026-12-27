@@ -341,7 +341,7 @@ fn morrow_agent_tasks_use_the_three_stdio_tools() {
         &morrow.home,
         &morrow.dir.path().join("config"),
     );
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     let mut mcp = Mcp::start(&env);
     let mut ask = |tool: &str, arguments: Value| {
         let answer = tool_answer(
@@ -458,7 +458,7 @@ fn mcp_listing_budget_pages_at_whole_rows_in_both_directions() {
         .unwrap();
     }
 
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     wait_caught_up(&env);
     let mut mcp = Mcp::start(&env);
     let mut page = |mut call: Value| {

@@ -234,7 +234,7 @@ fn first_five_minutes_on_morrow() {
         &morrow.home,
         &morrow.dir.path().join("config"),
     );
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     let run = |args: &[&str]| terminal(&env, args, true);
     let help = run(&["help"]);
     assert!(
