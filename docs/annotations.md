@@ -349,6 +349,8 @@ CREATE TABLE alternate_part (
 
 ## Markup
 
+Only a declared annotation name, `heading` or `slot` after `::` starts a marker. Other directives and package manager output remain prose. A recognized name with invalid arguments or body still reports the error.
+
 During catch-up, Polylogue reads markers in selected message text and writes annotations and page placements. `status` counts markers without an accepted write, including pending work during catch-up. Use `polylogue 'messages where unapplied_marker:true'` to list their messages. Capturing a message never sends it.
 
 Markup writes the [annotation kinds](annotations.md#kinds) that declare a marker, through the same checks as the write path ([annotations.md](annotations.md#the-write-path)) and places them on pages.

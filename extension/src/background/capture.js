@@ -11,7 +11,7 @@ import { askPage, chatTabs, PageError, providerOf } from "./tabs.js";
 
 const { sha256, turnDigest } = globalThis.polylogueBytes;
 const captureState = globalThis.polylogueCaptureState;
-const KIND = "browser_llm_session";
+const KIND = "browser_observation";
 // The host's refusals of a capture's own content: sending it again cannot
 // succeed. Other failures (a missing host, a full disk) are retried.
 const REFUSED_FOR_GOOD = new Set([
@@ -319,7 +319,9 @@ export class Capturer {
     const running = this.downloading.get(item.id);
     if (running) return running;
     const task = this.fetchFiles(item, work).catch((error) => {
-      this.log(`File delivery interrupted: ${error.code || error.message}`);
+      this.log(error.reason?.name === "capture_unreadable"
+        ? `Stored ${item.provider} capture rejected by the parser: ${error.message}`
+        : `File delivery interrupted: ${error.code || error.message}`);
       return { failed: true, stopped: error };
     }).finally(() => this.downloading.delete(item.id));
     this.downloading.set(item.id, task);
@@ -332,11 +334,25 @@ export class Capturer {
 
   /** The files an accepted capture refers to, each with the `result` the
    * host holds for it. */
-  async files({ receipt, conversation, provider, scope }) {
-    const listed = await this.host.inspect(receipt);
+  async files({ id, receipt, conversation, provider, scope }) {
+    const listed = await this.host.inspect(receipt).catch(async (error) => {
+      if (error.reason?.name === "capture_unreadable") {
+        // This is the parser's verdict on these exact stored bytes.
+        await this.outbox.update(id, (row) => { row.rejected = error.message; });
+      }
+      throw error;
+    });
     if (listed.conversation?.provider !== provider || listed.conversation?.id !== conversation
       || (listed.scope ?? null) !== scope || !Array.isArray(listed.files)) throw new CaptureError("wrong_capture");
+    await this.outbox.update(id, (row) => { delete row.rejected; });
     return listed.files.filter((file) => !file.inline);
+  }
+
+  async rejection(provider, conversation) {
+    const key = `capture receipt ${provider}:${conversation}`;
+    const latest = (await this.seen.get({ [key]: null }))[key];
+    if (!latest) return null;
+    return (await this.outbox.pending(provider, conversation)).find((row) => row.id === latest.id)?.rejected ?? null;
   }
 
   /** Continues file retrieval for every accepted capture through an open tab

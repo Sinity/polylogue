@@ -152,7 +152,7 @@
     draw("recent", entries, null, () => entries.map(({ row, ago, said }) => {
       const site = globalThis.polylogueProviders[row.provider];
       const li = item(row.title || row.conversation, `${site.label} · ${ago} · ${said.label}`);
-      if (row.error || ["failed", "refused"].includes(row.last?.outcome)) {
+      if (row.error || row.rejected || ["failed", "refused"].includes(row.last?.outcome)) {
         const failure = statusLine();
         failure.textContent = said.detail;
         li.append(failure);

@@ -44,7 +44,10 @@ export class ImportJob {
         try {
           const deferred = await this.capturer.scheduler?.deferredProviders?.() || [];
           const by = await this.instance();
-          const { job, claim } = await this.host.call("internal import claim", { by, deferred });
+          const { problems } = await this.chrome.storage.local.get({ problems: [] });
+          const { job, claim } = await this.host.call("internal import claim", {
+            by, deferred, revision: this.chrome.runtime.getManifest().version_name, problems: problems.length,
+          });
           if (job && job.claimed_by === by && claim?.generation && claim.binding) await this.run(job, claim, by);
         } finally {
           this.running = null;

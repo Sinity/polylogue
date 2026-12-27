@@ -520,10 +520,12 @@ impl<'c> Sources<'c> {
                 for entry in entries {
                     match entry {
                         Ok(entry) => self.files(root, &entry.path(), files, scan, enter),
+                        Err(error) if error.kind() == ErrorKind::NotFound => {}
                         Err(error) => scan.unread(root, path, error),
                     }
                 }
             }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => scan.unread(root, path, error),
         }
     }
@@ -562,6 +564,7 @@ pub(crate) fn scan_with_known(
         let mut rows = BTreeMap::new();
         let mut files = Vec::new();
         let before = scan.unreadable.len();
+        let mut unchecked = Vec::new();
         let status = match fs::metadata(root) {
             Ok(_) => Accessibility::Accessible,
             Err(error) if error.kind() == ErrorKind::NotFound => Accessibility::Absent,
@@ -578,7 +581,9 @@ pub(crate) fn scan_with_known(
             let place = match sources.classify(root, *tool, &path, &meta) {
                 Ok(place) => place,
                 Err(error) => {
-                    scan.unidentified(&path, error, "resolving instruction alias");
+                    if error.kind() != ErrorKind::NotFound {
+                        scan.unidentified(&path, error, "resolving instruction alias");
+                    }
                     continue;
                 }
             };
@@ -623,11 +628,17 @@ pub(crate) fn scan_with_known(
                             Class::Declined,
                             Some(format!("content does not match the {} format", origin.name)),
                         ),
+                        Err(error) if error.kind() == ErrorKind::NotFound => continue,
                         Err(error) => {
-                            scan.unidentified(&path, error, "checking its format");
+                            // A candidate whose format we cannot establish is
+                            // a gap in coverage, not a failed capture.
+                            unchecked.push(path.clone());
                             (
                                 Class::Declined,
-                                Some("could not read the input to identify its format".to_owned()),
+                                Some(format!(
+                                    "{}: could not check format: {error}",
+                                    path.display()
+                                )),
                             )
                         }
                     };
@@ -655,8 +666,10 @@ pub(crate) fn scan_with_known(
             row.newest_mtime_ms = row.newest_mtime_ms.max(mtime);
             activity::progressed();
         }
-        let unavailable = &scan.unreadable[before..];
-        let status = if status == Accessibility::Accessible && !unavailable.is_empty() {
+        let unavailable = scan.unreadable[before..].iter().chain(&unchecked);
+        let status = if status == Accessibility::Accessible
+            && (before != scan.unreadable.len() || !unchecked.is_empty())
+        {
             Accessibility::Incomplete
         } else {
             status
@@ -666,7 +679,6 @@ pub(crate) fn scan_with_known(
             status,
             entries: rows.into_values().collect(),
             unavailable_paths: unavailable
-                .iter()
                 .map(|p| p.as_os_str().as_encoded_bytes().to_vec())
                 .collect(),
         });

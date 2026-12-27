@@ -76,7 +76,7 @@ fn save_note(host: &BrowserHost, note: &Value) -> Reply {
 fn capture(provider_session: &str, text: &str) -> Vec<u8> {
     json!({
         "capture_id": format!("extension-01800000-0000-7000-8000-000000000000:{}",uuid::Uuid::now_v7()),
-        "polylogue_capture_kind": "browser_llm_session",
+        "polylogue_capture_kind": "browser_observation",
         "schema_version": 2,
         "provenance": {"captured_at": "2026-03-01T10:00:00Z", "source_url": format!("https://chatgpt.com/c/{provider_session}")},
         "session": {

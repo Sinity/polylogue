@@ -20,6 +20,8 @@ pub struct Daemon {
     pub(crate) warm: crate::daemon::daemon_cache::DaemonCache,
     /// What the status worker has read from the index.
     pub(crate) status_snapshot: super::status::StatusSnapshot,
+    pub(super) extensions:
+        Mutex<std::collections::BTreeMap<String, crate::protocol::status::ExtensionContact>>,
     pub(crate) live_spool: crate::live_events::SharedStatus,
     pub(crate) advisories: crate::advisory::Cooldowns,
     /// Every write: user writes (notes, deliveries, settings) reach the
