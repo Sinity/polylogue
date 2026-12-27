@@ -6,6 +6,11 @@
 //! follow the run instead of the inputs are left out ([`SKIPPED_TABLES`],
 //! `column_expression`, `table_query`).
 //!
+//! An entry's number is its time, raised above its input's newest, so two
+//! archives of the same files number their chains and revisions differently.
+//! Two indexes of one archive must name the same numbers; those of different
+//! archives are compared by each chain's place ([`Entries`]).
+//!
 //! [`compare`] reads two indexes and reports, per table, the rows only one
 //! of them holds. It is how a change to the write path is shown to keep the
 //! index's contents.
@@ -50,17 +55,32 @@ fn is_full_text(table: &str) -> bool {
     table.starts_with("tool_call_trigram") || table.starts_with("alternate_fts")
 }
 
-/// The place of the chain `chain` among those of the input in row
-/// `input_pk`, counted from 1; both are SQL expressions.
-fn place(input_pk: &str, chain: &str) -> String {
-    format!(
-        "(SELECT count(*) FROM parse_state s WHERE s.input_pk = {input_pk} AND s.chain <= {chain})"
-    )
+/// How a comparison names an input's chains and revisions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Entries {
+    /// By number: both indexes are of one archive.
+    Numbers,
+    /// By the place of a chain among the chains of its input, and a revision
+    /// by its presence alone: the indexes are of different archives.
+    Places,
+}
+
+impl Entries {
+    /// The chain `chain` of the input in row `input_pk`; both are SQL
+    /// expressions. Places count from 1.
+    fn chain(self, input_pk: &str, chain: &str) -> String {
+        match self {
+            Self::Numbers => chain.to_owned(),
+            Self::Places => format!(
+                "(SELECT count(*) FROM parse_state s WHERE s.input_pk = {input_pk} AND s.chain <= {chain})"
+            ),
+        }
+    }
 }
 
 /// How one column enters a row: left out, or as this SQL expression over
 /// the table aliased `t`.
-fn column_expression(table: &str, column: &str) -> Option<String> {
+fn column_expression(table: &str, column: &str, entries: Entries) -> Option<String> {
     let named = |sql: &str| Some(sql.replace("{c}", column));
     match (table, column) {
         // Commit counters follow how the writes were divided into transactions.
@@ -83,39 +103,39 @@ fn column_expression(table: &str, column: &str) -> Option<String> {
         ("transcript_state", "state") => None,
         // How often and when a session was marked follows the transactions.
         ("summary_pending", "marked" | "waiting_since") => None,
-        // An entry's number is its time raised above the input's newest, so
-        // two archives of the same files number their chains and revisions
-        // differently. A chain is compared by its place among the chains of
-        // its input.
         (
             "import_member" | "import_asset_metadata" | "import_asset_sidecar",
             "revision" | "chain",
         )
-        | ("parse_state", "latest_revision") => named("(t.{c} IS NOT NULL)"),
-        ("stored_chain", "chain") => named(
+        | ("parse_state", "latest_revision")
+            if entries == Entries::Places =>
+        {
+            named("(t.{c} IS NOT NULL)")
+        }
+        ("stored_chain", "chain") if entries == Entries::Places => named(
             "(SELECT count(*) FROM stored_chain c WHERE c.input = t.input AND c.chain <= t.{c})",
         ),
-        ("shared_prefix", "source_chain") => named(&place(
+        ("shared_prefix", "source_chain") => named(&entries.chain(
             "(SELECT pk FROM input_key WHERE id = t.source_input)",
             "t.{c}",
         )),
-        (_, "chain" | "source_chain") => named(&place("t.input_pk", "t.{c}")),
+        (_, "chain" | "source_chain") => named(&entries.chain("t.input_pk", "t.{c}")),
         ("message" | "message_route", "statement_pk") => named(&format!(
             "(SELECT json_array(i.id,{},p.message_id,p.session_id)
                FROM message_parse p JOIN input_key i ON i.pk=p.input_pk WHERE p.pk=t.{{c}})",
-            place("p.input_pk", "p.chain")
+            entries.chain("p.input_pk", "p.chain")
         )),
         ("event", "statement_pk") => named(&format!(
             "(SELECT json_array(i.id,{},p.event_id)
                FROM event_parse p JOIN input_key i ON i.pk=p.input_pk WHERE p.pk=t.{{c}})",
-            place("p.input_pk", "p.chain")
+            entries.chain("p.input_pk", "p.chain")
         )),
         (_, "prefix_pk") => named(&format!(
             "(SELECT json_array(i.id,{},p.parent_id,p.child_id,p.mode,
                        p.source_input,{},p.source_version)
                FROM shared_prefix p JOIN input_key i ON i.pk=p.input_pk WHERE p.pk=t.{{c}})",
-            place("p.input_pk", "p.chain"),
-            place(
+            entries.chain("p.input_pk", "p.chain"),
+            entries.chain(
                 "(SELECT pk FROM input_key WHERE id = p.source_input)",
                 "p.source_chain"
             )
@@ -165,7 +185,7 @@ fn content_expression(table: &str) -> Option<&'static str> {
 
 /// One table's rows: each as text, and the bytes of the content piece it
 /// names when it names one.
-fn table_query(conn: &Connection, table: &str) -> Result<String> {
+fn table_query(conn: &Connection, table: &str, entries: Entries) -> Result<String> {
     let columns: Vec<String> = conn
         .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?
         .query_map([], |row| row.get(0))?
@@ -173,7 +193,7 @@ fn table_query(conn: &Connection, table: &str) -> Result<String> {
     let parts: Vec<String> = columns
         .iter()
         .filter_map(|column| {
-            column_expression(table, column)
+            column_expression(table, column, entries)
                 .map(|expression| format!("'{column}=' || quote({expression})"))
         })
         .collect();
@@ -242,9 +262,14 @@ impl Opened {
         Ok(Self { conn, tables })
     }
 
+    fn archive_id(&self) -> Result<String> {
+        self.conn
+            .scalar("SELECT value FROM meta WHERE key = 'archive_id'", [])
+    }
+
     /// Calls `each` with every row of `table`, a table of the index or one
     /// of the names [`FULL_TEXT_AND_TOTALS`] gives the full-text entries.
-    fn rows(&self, table: &str, mut each: impl FnMut(&str)) -> Result<()> {
+    fn rows(&self, table: &str, entries: Entries, mut each: impl FnMut(&str)) -> Result<()> {
         if table == "transcript totals" {
             return self.transcript_totals(each);
         }
@@ -254,7 +279,9 @@ impl Opened {
         if FULL_TEXT_AND_TOTALS.contains(&table) {
             return self.search_rows(table, each);
         }
-        let mut statement = self.conn.prepare(&table_query(&self.conn, table)?)?;
+        let mut statement = self
+            .conn
+            .prepare(&table_query(&self.conn, table, entries)?)?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
             let mut text: String = row.get(0)?;
@@ -487,14 +514,36 @@ impl std::fmt::Display for Difference {
 /// the first index, and where the two differ.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Comparison {
+    pub entries: Entries,
     pub tables: Vec<(String, u64)>,
     pub differences: Vec<Difference>,
+}
+
+impl std::fmt::Display for Comparison {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        writeln!(
+            f,
+            "{}",
+            match self.entries {
+                Entries::Numbers => "one archive: chains and revisions compared by number",
+                Entries::Places => "two archives: chains compared by place, not by number",
+            }
+        )?;
+        self.differences
+            .iter()
+            .try_for_each(|difference| difference.fmt(f))
+    }
 }
 
 /// Compares the indexes at two `index/index.db` paths table by table,
 /// keeping up to `examples` differing rows of each side per table.
 pub fn compare(first: &Path, second: &Path, examples: usize) -> Result<Comparison> {
     let (a, b) = (Opened::open(first)?, Opened::open(second)?);
+    let entries = if a.archive_id()? == b.archive_id()? {
+        Entries::Numbers
+    } else {
+        Entries::Places
+    };
     let mut names = a.all_tables();
     for name in b.all_tables() {
         if !names.contains(&name) {
@@ -508,7 +557,7 @@ pub fn compare(first: &Path, second: &Path, examples: usize) -> Result<Compariso
         let digests = |index: &Opened| -> Result<Vec<Digest>> {
             let mut rows = Vec::new();
             if index.all_tables().contains(&table) {
-                index.rows(&table, |row| rows.push(digest(row)))?;
+                index.rows(&table, entries, |row| rows.push(digest(row)))?;
             }
             rows.sort_unstable();
             Ok(rows)
@@ -522,7 +571,7 @@ pub fn compare(first: &Path, second: &Path, examples: usize) -> Result<Compariso
         let pick = |index: &Opened, only: &HashMap<Digest, u64>| -> Result<Vec<String>> {
             let mut found = Vec::new();
             if !only.is_empty() && index.all_tables().contains(&table) {
-                index.rows(&table, |row| {
+                index.rows(&table, entries, |row| {
                     if found.len() < examples && only.contains_key(&digest(row)) {
                         found.push(row.to_owned());
                     }
@@ -540,6 +589,7 @@ pub fn compare(first: &Path, second: &Path, examples: usize) -> Result<Compariso
         });
     }
     Ok(Comparison {
+        entries,
         tables,
         differences,
     })
@@ -549,7 +599,7 @@ pub fn compare(first: &Path, second: &Path, examples: usize) -> Result<Compariso
 /// at `index_db`, sorted.
 pub fn rows(index_db: &Path, table: &str) -> Result<Vec<String>> {
     let mut rows = Vec::new();
-    Opened::open(index_db)?.rows(table, |row| rows.push(row.to_owned()))?;
+    Opened::open(index_db)?.rows(table, Entries::Numbers, |row| rows.push(row.to_owned()))?;
     rows.sort_unstable();
     Ok(rows)
 }

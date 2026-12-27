@@ -35,12 +35,8 @@ fn build(root: &Path, config: Config, exports: &[PathBuf]) -> PathBuf {
 
 fn assert_same(first: &Path, second: &Path, holds: &[&str]) {
     let comparison = index_rows::compare(first, second, 5).expect("compare");
-    let differences: String = comparison
-        .differences
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-    assert!(differences.is_empty(), "{differences}");
+    assert_eq!(comparison.entries, index_rows::Entries::Places);
+    assert!(comparison.differences.is_empty(), "{comparison}");
     for table in holds {
         let rows = comparison
             .tables
@@ -86,6 +82,44 @@ fn the_example_archive_built_twice_holds_the_same_rows() {
             "search output_fts",
         ],
     );
+}
+
+/// An index built again from one archive names the same revision numbers, so
+/// one wrong number is a difference.
+#[test]
+fn an_index_built_again_from_its_archive_holds_the_same_numbers() {
+    let morrow = Morrow::lay_out(MorrowSet::Main);
+    let root = morrow.dir.path().join("archive");
+    build(&root, morrow.config(), &[]);
+    let aside = morrow.dir.path().join("index-aside");
+    std::fs::rename(root.join("index"), &aside).expect("set the index aside");
+    let first = aside.join("index.db");
+    let second = build(&root, morrow.config(), &[]);
+
+    let same = index_rows::compare(&first, &second, 5).expect("compare");
+    assert_eq!(same.entries, index_rows::Entries::Numbers);
+    assert!(same.differences.is_empty(), "{same}");
+
+    let index = rusqlite::Connection::open(&second).expect("open the index");
+    let changed = index
+        .execute(
+            "UPDATE parse_state SET latest_revision = latest_revision + 1
+             WHERE (input_pk, chain) = (SELECT input_pk, chain FROM parse_state
+                                        WHERE latest_revision IS NOT NULL LIMIT 1)",
+            [],
+        )
+        .expect("one wrong number");
+    assert_eq!(changed, 1);
+    drop(index);
+    let wrong = index_rows::compare(&first, &second, 5).expect("compare");
+    let [difference] = wrong.differences.as_slice() else {
+        panic!("one table differs: {wrong}");
+    };
+    assert_eq!(
+        (difference.table.as_str(), difference.only),
+        ("parse_state", (1, 1))
+    );
+    assert!(wrong.to_string().starts_with("one archive: "), "{wrong}");
 }
 
 /// Claude Code sessions of `turns` turns each: a prompt, a response split
