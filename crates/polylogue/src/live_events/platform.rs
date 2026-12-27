@@ -76,3 +76,19 @@ pub(crate) fn pidfd(pid: u32) -> Option<OwnedFd> {
 pub(crate) fn pidfd(_pid: u32) -> Option<OwnedFd> {
     None
 }
+
+/// The unit of the processor and start times in `/proc/<pid>/stat`.
+pub(super) fn ticks_per_second() -> Option<u64> {
+    system_constant(libc::_SC_CLK_TCK)
+}
+
+pub(super) fn page_bytes() -> Option<u64> {
+    system_constant(libc::_SC_PAGESIZE)
+}
+
+#[allow(unsafe_code)]
+fn system_constant(name: libc::c_int) -> Option<u64> {
+    // SAFETY: sysconf reads a constant.
+    let value = unsafe { libc::sysconf(name) };
+    u64::try_from(value).ok().filter(|value| *value > 0)
+}

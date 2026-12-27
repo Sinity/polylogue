@@ -181,6 +181,59 @@ fn a_process_has_one_row_whatever_its_lines_arrive_in() {
     }
 }
 
+/// Readings and finished calls are the same rows whichever lines come first,
+/// and a pid used again is another process.
+#[test]
+fn counter_rows_do_not_depend_on_the_order_lines_arrive_in() {
+    let line = |start: i64, name: &str, key: &str, bytes: u64, call: Option<&str>| {
+        let mut data = json!({"boot_id": "boot-a", (name): 11,
+            (if name == "pid" { "start" } else { "harness_start" }): start,
+            (key): {"logical_read_bytes": bytes, "storage_read_bytes": 0}});
+        if let Some(call) = call {
+            data["tool_use_id"] = json!(call);
+        }
+        data
+    };
+    let hook = |bytes, call| line(7, "harness_pid", "harness_usage", bytes, Some(call));
+    let earlier = [
+        ("process_started", 1, line(7, "pid", "usage", 10, None)),
+        ("hook_pre_tool_use", 2, hook(20, "a")),
+        ("hook_pre_tool_use", 3, hook(30, "b")),
+    ];
+    let later = [
+        ("hook_post_tool_use", 4, hook(100, "a")),
+        ("hook_post_tool_use", 5, hook(130, "b")),
+        ("process_ended", 6, line(7, "pid", "usage", 140, None)),
+        ("process_started", 7, line(9, "pid", "usage", 1, None)),
+    ];
+    for steps in [[&earlier[..], &later[..]], [&later[..], &earlier[..]]] {
+        let mut w = WriterArchive::new();
+        for step in steps {
+            live_lines(&mut w, step);
+        }
+        assert_eq!(
+            w.rows("SELECT start, logical_read_bytes AS read FROM live_reading ORDER BY at"),
+            [
+                json!({"start": 7, "read": 10}),
+                json!({"start": 7, "read": 140}),
+                json!({"start": 9, "read": 1}),
+            ]
+        );
+        assert_eq!(
+            w.rows(
+                "SELECT call_id, logical_read_bytes AS read, storage_read_bytes AS stored,
+                        cpu_ms, overlapped, unavailable FROM live_call ORDER BY call_id"
+            ),
+            [
+                json!({"call_id": "a", "read": 80, "stored": 0, "cpu_ms": null,
+                       "overlapped": 1, "unavailable": null}),
+                json!({"call_id": "b", "read": 100, "stored": 0, "cpu_ms": null,
+                       "overlapped": 1, "unavailable": null}),
+            ]
+        );
+    }
+}
+
 /// An interval is closed by the next line in time, also when that line was
 /// stored first.
 #[test]

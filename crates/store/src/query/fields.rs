@@ -650,6 +650,125 @@ pub(crate) fn processes_tool_call(a: &Aliases) -> String {
     )
 }
 
+/// What a process used while the session ran in it. A child's counters run
+/// from its own start. A harness can have served other sessions before, so
+/// its share starts at the session's first reading and needs two.
+pub(crate) fn process_used(a: &Aliases, counter: &str) -> String {
+    format!(
+        "(SELECT CASE WHEN {r}.role = 'child' THEN max(u.{counter}) \
+                 WHEN count(u.{counter}) > 1 THEN max(u.{counter}) - min(u.{counter}) END \
+          FROM live_reading u WHERE {of})",
+        r = a.row,
+        of = readings_of(a),
+    )
+}
+
+fn readings_of(a: &Aliases) -> String {
+    format!(
+        "u.session_pk = {r}.session_pk AND u.boot_id = {r}.boot_id AND u.pid = {r}.pid \
+         AND u.start = {r}.start",
+        r = a.row
+    )
+}
+
+pub(crate) fn process_resident_bytes(a: &Aliases) -> String {
+    format!(
+        "(SELECT max(u.resident_bytes) FROM live_reading u WHERE {})",
+        readings_of(a)
+    )
+}
+
+/// The latest reading that held counters.
+pub(crate) fn process_counters_at(a: &Aliases) -> String {
+    format!(
+        "(SELECT max(u.at) FROM live_reading u WHERE {} \
+          AND coalesce(u.logical_read_bytes, u.cpu_ms) IS NOT NULL)",
+        readings_of(a)
+    )
+}
+
+/// Another session ran in the process `r` (its boot, pid and start) between
+/// `from` and `until`. A reused pid has another start.
+fn serves_another_session(r: &str, from: &str, until: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM live_process o WHERE o.boot_id = {r}.boot_id AND o.pid = {r}.pid \
+          AND o.start = {r}.start AND o.session_pk <> {r}.session_pk \
+          AND ({until} IS NULL OR o.started_at <= {until}) \
+          AND (o.ended_at IS NULL OR o.ended_at >= {from}))"
+    )
+}
+
+pub(crate) fn process_io_attribution(a: &Aliases) -> String {
+    format!(
+        "(CASE WHEN {used} IS NULL THEN 'unmeasured' WHEN {shared} THEN 'shared' \
+          ELSE 'exclusive' END)",
+        used = process_used(a, "logical_read_bytes"),
+        shared = serves_another_session(
+            &a.row,
+            &format!("{}.started_at", a.row),
+            &format!("{}.ended_at", a.row)
+        ),
+    )
+}
+
+/// Why a process has no I/O figures; empty when it has them.
+pub(crate) fn process_io_unavailable(a: &Aliases) -> String {
+    format!(
+        "(CASE WHEN {used} IS NULL THEN coalesce(\
+            (SELECT u.unavailable FROM live_reading u WHERE {of} AND u.unavailable IS NOT NULL \
+             ORDER BY u.observed DESC LIMIT 1), \
+            CASE WHEN EXISTS (SELECT 1 FROM live_reading u WHERE {of}) \
+                 THEN 'only one reading of the harness process' \
+                 ELSE 'no counters were recorded' END) END)",
+        used = process_used(a, "logical_read_bytes"),
+        of = readings_of(a),
+    )
+}
+
+/// The measured call a tool call row is. A subagent's hooks name the session
+/// that spawned it, so its calls are looked for there as well.
+fn measured_call(a: &Aliases, value: &str) -> String {
+    format!(
+        "(SELECT {value} FROM live_call c WHERE c.call_id = {t}.call_id \
+          AND (c.session_pk = {t}.session_pk OR c.session_pk IN (\
+            WITH RECURSIVE spawner(id) AS (\
+              SELECT l.parent_id FROM session_link l WHERE l.kind = 'spawn' \
+                AND l.child_id = (SELECT cs.id FROM session cs WHERE cs.pk = {t}.session_pk) \
+              UNION SELECT l.parent_id FROM spawner JOIN session_link l \
+                ON l.child_id = spawner.id AND l.kind = 'spawn') \
+            SELECT ps.pk FROM spawner JOIN session ps ON ps.id = spawner.id)) \
+          ORDER BY c.session_pk <> {t}.session_pk, c.session_pk LIMIT 1)",
+        t = a.t
+    )
+}
+
+fn tool_call_used(a: &Aliases, counter: &str) -> String {
+    measured_call(a, &format!("c.{counter}"))
+}
+
+fn tool_call_io_attribution(a: &Aliases) -> String {
+    let shared = serves_another_session("c", "coalesce(c.started_at, c.ended_at)", "c.ended_at");
+    let measured = measured_call(
+        a,
+        &format!(
+            "CASE WHEN c.logical_read_bytes IS NULL THEN 'unmeasured' \
+             WHEN {shared} THEN 'shared' WHEN c.overlapped THEN 'overlapped' \
+             ELSE 'exclusive' END"
+        ),
+    );
+    format!("coalesce({measured}, 'unmeasured')")
+}
+
+/// Why a tool call has no I/O figures; empty when it has them.
+fn tool_call_io_unavailable(a: &Aliases) -> String {
+    let measured = measured_call(
+        a,
+        "CASE WHEN c.logical_read_bytes IS NULL \
+         THEN coalesce(c.unavailable, 'its counters could not be compared') ELSE '' END",
+    );
+    format!("nullif(coalesce({measured}, 'no hook recorded counters at its end'), '')")
+}
+
 pub(crate) fn deliveries_outcome(a: &Aliases) -> String {
     format!(
         "COALESCE({}, 'prepared')",

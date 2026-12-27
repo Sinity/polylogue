@@ -22,6 +22,7 @@
 use polylogue_model::JsonExt as _;
 use polylogue_model::SessionId;
 use polylogue_model::live::ProcessIdentity;
+use polylogue_model::live::usage::{PROCESS_READING, Reading};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -34,12 +35,14 @@ mod codex;
 mod commits;
 mod pending;
 mod platform;
+mod usage;
 pub(crate) use codex::{
     CodexConnection, CodexReach, CodexRefusal, CodexStatus, CodexUnsure, WaitOutcome,
 };
 pub(crate) use commits::CommitWatcher;
 pub(crate) use pending::{PendingLines, SharedStatus};
 pub(crate) use platform::pidfd;
+pub(crate) use usage::read_usage;
 
 #[cfg(test)]
 pub(crate) mod fake_codex;
@@ -78,6 +81,9 @@ pub(crate) struct Stat {
     /// Clock ticks after boot (field 22).
     pub start: u64,
     pub comm: String,
+    /// Clock ticks of processor time it and the children it waited for used.
+    pub cpu_ticks: Option<u64>,
+    pub resident_pages: Option<u64>,
 }
 
 /// Parses a `/proc/<pid>/stat` line. The command name is in parentheses
@@ -87,16 +93,17 @@ pub(crate) fn parse_stat(line: &str) -> Option<Stat> {
     let open = line.find('(')?;
     let close = line.rfind(')')?;
     let comm = line.get(open + 1..close)?.to_owned();
-    let mut rest = line.get(close + 1..)?.split_whitespace();
-    // Fields after the name: 3 state, 4 ppid, …, 22 start time.
-    let zombie = rest.next()? == "Z";
-    let ppid = rest.next()?.parse().ok()?;
-    let start = rest.nth(17)?.parse().ok()?;
+    // Fields are numbered from 1 and the first after the name is 3: 4 ppid,
+    // 14 to 17 processor time, 22 start time, 24 resident pages.
+    let rest: Vec<&str> = line.get(close + 1..)?.split_whitespace().take(22).collect();
+    let number = |field: usize| rest.get(field - 3)?.parse::<u64>().ok();
     Some(Stat {
-        ppid,
-        start,
+        ppid: rest.get(1)?.parse().ok()?,
+        zombie: *rest.first()? == "Z",
+        start: number(22)?,
         comm,
-        zombie,
+        cpu_ticks: (14..=17).map(number).sum(),
+        resident_pages: number(24),
     })
 }
 
@@ -136,10 +143,7 @@ pub(crate) fn live_identity(pid: u32) -> Option<ProcessIdentity> {
 /// wall-clock nanoseconds. `btime` has one-second resolution, so this may
 /// be up to a second early.
 pub(crate) fn started_ns(start: u64) -> Option<i128> {
-    // SAFETY: sysconf reads a constant.
-    #[allow(unsafe_code)]
-    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-    let ticks = i128::from(u64::try_from(ticks).ok().filter(|ticks| *ticks > 0)?);
+    let ticks = i128::from(platform::ticks_per_second()?);
     let boot = i128::from(boot_time_ms()?) * 1_000_000;
     Some(boot + i128::from(start) * 1_000_000_000 / ticks)
 }
@@ -159,6 +163,12 @@ pub(crate) fn boot_time_ms() -> Option<i64> {
 /// Every descendant of `root`, by pid, from the kernel's child lists.
 pub(crate) fn descendants(proc_root: &Path, root: u32) -> BTreeMap<u32, Stat> {
     let mut out = BTreeMap::new();
+    add_descendants(proc_root, root, &mut out);
+    out
+}
+
+/// Adds the descendants of `root` that `out` does not hold.
+fn add_descendants(proc_root: &Path, root: u32, out: &mut BTreeMap<u32, Stat>) {
     let mut queue = vec![root];
     while let Some(pid) = queue.pop() {
         let Ok(tasks) = std::fs::read_dir(proc_root.join(pid.to_string()).join("task")) else {
@@ -182,7 +192,41 @@ pub(crate) fn descendants(proc_root: &Path, root: u32) -> BTreeMap<u32, Stat> {
             }
         }
     }
-    out
+}
+
+/// The processes that belong to `root`: its descendants, and those seen as
+/// its descendants before that still run after their parent exited and the
+/// kernel gave them another, with their descendants.
+fn members(
+    proc_root: &Path,
+    root: u32,
+    before: &BTreeMap<(u32, u64), Watched>,
+) -> BTreeMap<(u32, u64), Stat> {
+    let mut found = descendants(proc_root, root);
+    for &(pid, start) in before.keys() {
+        if !found.contains_key(&pid)
+            && let Some(s) = stat(proc_root, pid).filter(|s| s.start == start && !s.zombie)
+        {
+            found.insert(pid, s);
+            add_descendants(proc_root, pid, &mut found);
+        }
+    }
+    found
+        .into_iter()
+        .map(|(pid, s)| ((pid, s.start), s))
+        .collect()
+}
+
+/// A process's arguments; `None` when they cannot be read.
+fn arguments(proc_root: &Path, pid: u32) -> Option<Vec<String>> {
+    let bytes = std::fs::read(proc_root.join(pid.to_string()).join("cmdline")).ok()?;
+    Some(
+        bytes
+            .split(|c| *c == 0)
+            .filter(|a| !a.is_empty())
+            .map(|a| String::from_utf8_lossy(a).into_owned())
+            .collect(),
+    )
 }
 
 /// One line for the spool: `route` is `process` or `registry`.
@@ -236,11 +280,69 @@ fn identity_payload(identity: &ProcessIdentity) -> Value {
     json!({"pid": identity.pid, "start": identity.start, "boot_id": identity.boot})
 }
 
+/// The latest reading of a watched process and the last one written.
+struct Watched {
+    comm: String,
+    argv: Option<Vec<String>>,
+    reading: Reading,
+    read_at: jiff::Timestamp,
+    written: Reading,
+    written_at: Instant,
+}
+
+impl Watched {
+    fn new(
+        comm: String,
+        argv: Option<Vec<String>>,
+        reading: Reading,
+        now: jiff::Timestamp,
+        instant: Instant,
+    ) -> Self {
+        Self {
+            comm,
+            argv,
+            written: reading.clone(),
+            reading,
+            read_at: now,
+            written_at: instant,
+        }
+    }
+
+    /// Takes a reading. One without counters (the process has just gone)
+    /// leaves the last that had some.
+    fn read(&mut self, reading: Reading, now: jiff::Timestamp) {
+        if reading.unavailable.is_none() || self.reading.unavailable.is_some() {
+            self.reading = reading;
+            self.read_at = now;
+        }
+    }
+
+    /// The reading when it is worth another line.
+    fn due(&mut self, instant: Instant) -> Option<Value> {
+        let since = instant.saturating_duration_since(self.written_at);
+        if !usage::worth_writing(&self.written.counters, &self.reading.counters, since) {
+            return None;
+        }
+        self.written = self.reading.clone();
+        self.written_at = instant;
+        Some(json!(self.reading))
+    }
+
+    /// The last reading, for a line written when the process is gone.
+    fn last(&self) -> Value {
+        json!(Reading {
+            read_at_ms: Some(self.read_at.as_millisecond()),
+            ..self.reading.clone()
+        })
+    }
+}
+
 /// One watched root.
 struct WatchedRoot {
     root: ProcessIdentity,
     pidfd: Option<OwnedFd>,
-    children: BTreeMap<(u32, u64), Stat>,
+    own: Watched,
+    children: BTreeMap<(u32, u64), Watched>,
     next_sample: Instant,
     open_call: bool,
 }
@@ -309,7 +411,12 @@ impl Watcher {
             if let Some(w) = self.watched.get_mut(&r.session)
                 && w.root == r.root
             {
-                w.open_call = r.open_call;
+                if w.open_call != r.open_call {
+                    w.open_call = r.open_call;
+                    // The quiet interval outlasts most calls: look at once
+                    // when one opens, and when it ends for what it left.
+                    w.next_sample = w.next_sample.min(Instant::now());
+                }
                 continue;
             }
             self.watched.remove(&r.session);
@@ -339,20 +446,23 @@ impl Watcher {
             let pidfd = pidfd(r.root.pid);
             let mut started = identity_payload(&r.root);
             started["role"] = json!("harness");
-            if let Some(s) = self
-                .proc_root
-                .as_deref()
-                .and_then(|root| stat(root, r.root.pid))
-            {
+            let (reading, status) = match self.proc_root.as_deref() {
+                Some(root) => usage::read(root, r.root.pid, r.root.start),
+                None => (usage::unsupported(), None),
+            };
+            if let Some(s) = &status {
                 started["ppid"] = json!(s.ppid);
                 started["comm"] = json!(s.comm);
             }
+            started[PROCESS_READING] = json!(reading);
+            let comm = status.map(|s| s.comm).unwrap_or_default();
             out.push(line("process", "Started", &session, now, started));
             self.watched.insert(
                 r.session.clone(),
                 WatchedRoot {
                     root: r.root.clone(),
                     pidfd,
+                    own: Watched::new(comm, None, reading, now, Instant::now()),
                     children: BTreeMap::new(),
                     next_sample: Instant::now(),
                     open_call: r.open_call,
@@ -459,22 +569,33 @@ impl Watcher {
             let Ok(session) = SessionId::parse(&session_key) else {
                 continue;
             };
-            for (pid, start) in w.children.keys() {
+            let mut own = w.own;
+            if let Some(proc_root) = &self.proc_root {
+                // Until its parent takes its exit status, the root's final
+                // counters can still be read.
+                own.read(usage::read(proc_root, w.root.pid, w.root.start).0, now);
+            }
+            for ((pid, start), mut child) in w.children {
+                let mut runs = false;
+                if let Some(proc_root) = &self.proc_root {
+                    let (reading, status) = usage::read(proc_root, pid, start);
+                    runs = status.is_some_and(|s| !s.zombie);
+                    child.read(reading, now);
+                }
+                // A background command can outlive the harness. Nothing
+                // watches it from here on.
                 out.push(line(
                     "process",
-                    "Ended",
+                    if runs { "Unwatched" } else { "Ended" },
                     &session,
                     now,
-                    json!({"pid": pid, "start": start, "boot_id": self.boot}),
+                    json!({"pid": pid, "start": start, "boot_id": self.boot,
+                           PROCESS_READING: child.last()}),
                 ));
             }
-            out.push(line(
-                "process",
-                "RootGone",
-                &session,
-                now,
-                identity_payload(&w.root),
-            ));
+            let mut gone = identity_payload(&w.root);
+            gone[PROCESS_READING] = own.last();
+            out.push(line("process", "RootGone", &session, now, gone));
         }
         out
     }
@@ -499,46 +620,64 @@ impl Watcher {
             let Ok(session) = SessionId::parse(session_key) else {
                 continue;
             };
-            let found: BTreeMap<(u32, u64), Stat> = descendants(proc_root, w.root.pid)
-                .into_iter()
-                .map(|(pid, s)| ((pid, s.start), s))
-                .collect();
-            for ((pid, start), s) in &found {
-                if !w.children.contains_key(&(*pid, *start)) {
-                    let base = proc_root.join(pid.to_string());
-                    let argv: Option<Vec<String>> = std::fs::read(base.join("cmdline"))
-                        .map(|b| {
-                            b.split(|c| *c == 0)
-                                .filter(|a| !a.is_empty())
-                                .map(|a| String::from_utf8_lossy(a).into_owned())
-                                .collect()
-                        })
-                        .ok();
-                    let cwd = std::fs::read_link(base.join("cwd"))
-                        .ok()
-                        .map(|p| p.to_string_lossy().into_owned());
-                    out.push(line(
-                        "process",
-                        "Started",
-                        &session,
-                        now,
-                        json!({"pid": pid, "start": start, "boot_id": self.boot, "ppid": s.ppid,
-                               "comm": s.comm, "argv": argv, "cwd": cwd, "role": "child"}),
-                    ));
-                }
+            w.own
+                .read(usage::read(proc_root, w.root.pid, w.root.start).0, now);
+            if let Some(reading) = w.own.due(instant) {
+                let mut payload = identity_payload(&w.root);
+                payload[PROCESS_READING] = reading;
+                out.push(line("process", "Usage", &session, now, payload));
             }
-            for (pid, start) in w.children.keys() {
-                if !found.contains_key(&(*pid, *start)) {
-                    out.push(line(
-                        "process",
-                        "Ended",
-                        &session,
-                        now,
-                        json!({"pid": pid, "start": start, "boot_id": self.boot}),
-                    ));
-                }
+            let found = members(proc_root, w.root.pid, &w.children);
+            let mut children = BTreeMap::new();
+            for ((pid, start), s) in found {
+                let (reading, _) = usage::read(proc_root, pid, start);
+                let before = w.children.remove(&(pid, start));
+                let identity = json!({"pid": pid, "start": start, "boot_id": self.boot});
+                // A shell often starts a command by becoming it, which keeps
+                // the process and changes its name and arguments.
+                let argv = match &before {
+                    Some(child) if child.comm == s.comm => child.argv.clone(),
+                    _ => arguments(proc_root, pid),
+                };
+                let child = match before {
+                    Some(mut child) if child.argv == argv => {
+                        child.comm = s.comm;
+                        child.read(reading, now);
+                        if let Some(reading) = child.due(instant) {
+                            let mut payload = identity;
+                            payload[PROCESS_READING] = reading;
+                            out.push(line("process", "Usage", &session, now, payload));
+                        }
+                        child
+                    }
+                    _ => {
+                        let cwd = std::fs::read_link(proc_root.join(pid.to_string()).join("cwd"))
+                            .ok()
+                            .map(|p| p.to_string_lossy().into_owned());
+                        let mut payload = identity;
+                        payload["ppid"] = json!(s.ppid);
+                        payload["comm"] = json!(s.comm);
+                        payload["argv"] = json!(argv);
+                        payload["cwd"] = json!(cwd);
+                        payload["role"] = json!("child");
+                        payload[PROCESS_READING] = json!(reading);
+                        out.push(line("process", "Started", &session, now, payload));
+                        Watched::new(s.comm, argv, reading, now, instant)
+                    }
+                };
+                children.insert((pid, start), child);
             }
-            w.children = found;
+            for ((pid, start), child) in &w.children {
+                out.push(line(
+                    "process",
+                    "Ended",
+                    &session,
+                    now,
+                    json!({"pid": pid, "start": start, "boot_id": self.boot,
+                           PROCESS_READING: child.last()}),
+                ));
+            }
+            w.children = children;
         }
         out
     }

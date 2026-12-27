@@ -120,7 +120,12 @@ fn process(p: &ProcessRow, now: i64) -> Process {
     };
     let mut state = match (p.started_at, p.ended_at) {
         (_, Some(ended)) => format!(
-            "ended {} ago",
+            "{} {} ago",
+            // Only an exit the watcher saw is an end.
+            match p.ended_by.as_deref() {
+                Some("harness_exited" | "session_ended") => "last watched",
+                _ => "ended",
+            },
             polylogue_render::duration(
                 u64::try_from(now - ended).unwrap_or_default(),
                 polylogue_render::DurationUnit::Minute
@@ -146,5 +151,11 @@ fn process(p: &ProcessRow, now: i64) -> Process {
         parent: p.parent_pid.map(|pid| pid.to_string()),
         command,
         state: ValueState::known(state),
+        used: match &p.used {
+            Ok(used) => ValueState::known(used.clone()),
+            Err(reason) => ValueState::Unavailable {
+                reason: reason.clone(),
+            },
+        },
     }
 }

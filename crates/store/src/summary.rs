@@ -1433,6 +1433,17 @@ fn keep_before_recent(tx: &Connection, session: &SessionWrite) -> Result<()> {
         let resumes = &folded.kept[count - 1].after;
         work::apply_spans(tx, session.pk, &folded.after, Some(resumes), found)?;
     }
+    // Every tool call of a live session gives a counter row. Were they to
+    // hold the state back like the rows above, a busy session would keep
+    // folding the same rows again.
+    let resumes = &folded.kept[count - 1].after;
+    live::apply_usage(
+        tx,
+        session.pk,
+        &folded.after,
+        Some(resumes),
+        &session.output.live,
+    )?;
     tx.prepare_cached(
         "UPDATE summary_pending SET from_order = max(from_order, ?2) WHERE session_pk = ?1",
     )?

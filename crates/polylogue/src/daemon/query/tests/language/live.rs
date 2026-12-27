@@ -507,3 +507,195 @@ fn a_session_end_closes_its_process_rows() {
         .collect();
     assert_eq!(ended, vec![(10, 5), (11, 3), (12, 5)]);
 }
+
+/// `rows` of `text` with `fields`, by the field that names each row.
+fn fields_of(w: &WriterArchive, text: &str, fields: &[&str]) -> Vec<Value> {
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let fields: Vec<String> = fields.iter().map(|f| (*f).to_owned()).collect();
+    let answer = run(
+        &pool.reader().unwrap(),
+        QueryRequest {
+            fields: &fields,
+            ..ask(text, T0 + 60 * MIN)
+        },
+    )
+    .unwrap();
+    answer["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| fields.iter().map(|f| row[f.as_str()].clone()).collect())
+        .collect()
+}
+
+/// A session's processes and calls answer what they read and wrote, with
+/// storage apart from calls, and state what else the figures can hold and
+/// why some are absent.
+#[test]
+fn processes_and_tool_calls_answer_what_they_used() {
+    let usage = |read: u64, stored: u64| {
+        json!({"logical_read_bytes": read, "logical_write_bytes": 0,
+               "storage_read_bytes": stored, "storage_write_bytes": 0, "cpu_ms": read})
+    };
+    let harness = |pid: u32, read: u64, stored: u64, call: &str| {
+        let mut data = json!({"harness_pid": pid, "harness_start": 7, "boot_id": "boot-a",
+                              "harness_usage": usage(read, stored)});
+        if !call.is_empty() {
+            data["tool_use_id"] = json!(call);
+        }
+        data
+    };
+    let process = |pid: u32, role: &str, used: Json| {
+        json!({"pid": pid, "start": 7, "boot_id": "boot-a", "role": role, "comm": "x",
+               "usage": used})
+    };
+    let calls = |n: &str, ids: &[&str]| {
+        vec![crate::test_daemon::archives::message_in(
+            &sid(n).to_string(),
+            &format!("claude-code:{n}-calls"),
+            polylogue_model::Role::Assistant,
+            T0,
+            ids.iter()
+                .map(|id| polylogue_model::Block::ToolCall {
+                    written_text: None,
+                    run_by_script: false,
+                    call_id: Some((*id).to_owned()),
+                    tool: Some("Bash".into()),
+                    action: polylogue_model::ToolAction::Shell,
+                    input: Json::Null,
+                    command: None,
+                    path: None,
+                })
+                .collect(),
+        )]
+    };
+    let mut w = WriterArchive::new();
+    w.write("own", calls("own", &["quick", "unhooked"]));
+    w.write("one", calls("one", &["both"]));
+    append_live_lines(
+        &mut w,
+        &[
+            ("own", "hook_session_start", 0, harness(10, 1000, 100, "")),
+            (
+                "own",
+                "process_started",
+                0,
+                process(10, "harness", usage(1000, 100)),
+            ),
+            // The command came and went between two samples of the watcher.
+            (
+                "own",
+                "hook_pre_tool_use",
+                1,
+                harness(10, 2000, 100, "quick"),
+            ),
+            (
+                "own",
+                "hook_post_tool_use",
+                2,
+                harness(10, 9000, 100, "quick"),
+            ),
+            (
+                "own",
+                "process_started",
+                3,
+                process(11, "child", usage(5, 4096)),
+            ),
+            (
+                "own",
+                "process_started",
+                3,
+                process(12, "child", json!({"unavailable": "the kernel refused"})),
+            ),
+            (
+                "own",
+                "process_unwatched",
+                4,
+                process(11, "child", usage(50, 8192)),
+            ),
+            ("own", "hook_stop", 5, harness(10, 9500, 300, "")),
+            // One app server runs two sessions.
+            (
+                "one",
+                "process_started",
+                1,
+                process(20, "harness", usage(1, 1)),
+            ),
+            (
+                "two",
+                "process_started",
+                1,
+                process(20, "harness", usage(1, 1)),
+            ),
+            ("one", "hook_pre_tool_use", 2, harness(20, 10, 1, "both")),
+            ("one", "hook_post_tool_use", 3, harness(20, 30, 1, "both")),
+            ("one", "hook_stop", 4, harness(20, 31, 1, "")),
+        ],
+    );
+    let figures = [
+        "logical_read_bytes",
+        "storage_read_bytes",
+        "cpu_time",
+        "io_attribution",
+    ];
+    assert_eq!(
+        fields_of(
+            &w,
+            "tool_calls where session:claude-code:own | sort by idx",
+            &[
+                "io_unavailable",
+                figures[0],
+                figures[1],
+                figures[2],
+                figures[3]
+            ]
+        ),
+        [
+            json!([null, 7000, 0, 7000, "exclusive"]),
+            json!([
+                "no hook recorded counters at its end",
+                null,
+                null,
+                null,
+                "unmeasured"
+            ]),
+        ]
+    );
+    assert_eq!(
+        fields_of(&w, "tool_calls where io_attribution:shared", &figures),
+        [json!([20, 0, 20, "shared"])]
+    );
+    assert_eq!(
+        fields_of(
+            &w,
+            "processes where session:claude-code:own | sort by pid",
+            &[
+                "pid",
+                figures[0],
+                figures[1],
+                figures[3],
+                "ended_by",
+                "io_unavailable"
+            ]
+        ),
+        [
+            // From the session's first reading, not from the harness's start.
+            json!([10, 8500, 200, "exclusive", null, null]),
+            json!([11, 50, 8192, "exclusive", "harness_exited", null]),
+            json!([12, null, null, "unmeasured", null, "the kernel refused"]),
+        ]
+    );
+    assert_eq!(
+        fields_of(&w, "processes where storage_read_bytes > 1000", &["pid"]),
+        [json!([11])]
+    );
+    assert_eq!(
+        fields_of(
+            &w,
+            "processes where session:claude-code:two",
+            &["io_attribution"]
+        ),
+        // One reading says nothing about what the session used.
+        [json!(["unmeasured"])]
+    );
+}

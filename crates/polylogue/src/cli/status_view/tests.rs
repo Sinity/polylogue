@@ -563,8 +563,8 @@ NOW        opening
 fn numbers_and_bytes_read_as_words() {
     assert_eq!(count_words(999_999), "999,999");
     assert_eq!(count_words(1_234_567), "1.23M");
-    assert_eq!(bytes(1023), "1023 B");
-    assert_eq!(bytes(1536), "1.5 KiB");
+    assert_eq!(polylogue_render::size(1023), "1023 B");
+    assert_eq!(polylogue_render::size(1536), "1.5 KiB");
     assert_eq!(percent(999, 1000), "99.9%");
     assert_eq!(percent(9_999, 10_000), "99.9%");
     assert_eq!(percent(1000, 1000), "100%");
