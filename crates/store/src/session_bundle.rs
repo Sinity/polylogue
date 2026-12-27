@@ -35,7 +35,7 @@ row! {
         const OF_SESSION = "SELECT p.content_group,p.content_start,p.content_length,p.data_length,
             ?2 AS session_id,e.after_message_id,i.id AS input,p.chain AS source_chain
             FROM event e JOIN event_parse p ON p.pk=e.statement_pk JOIN input_key i ON i.pk=p.input_pk
-            WHERE e.session_pk=?1 AND (?3 IS NULL OR e.kind=?3) ORDER BY e.position,e.id";
+            WHERE e.session_pk=?1 AND (?3 IS NULL OR e.kind=?3) ORDER BY e.session_order,e.id";
         const RELOCATED = "SELECT p.content_group,p.content_start,p.content_length,p.data_length,
             ?2 AS session_id,e.after_message_id,'' AS input,0 AS source_chain
             FROM event e JOIN event_parse p ON p.pk=e.statement_pk

@@ -159,3 +159,32 @@ fn input_event_identity_includes_the_stored_revision_chain() {
     assert!(after.iter().any(|row| row["id"] == original[0]["id"]));
     assert_ne!(after[0]["id"], after[1]["id"]);
 }
+
+/// A session's events come in display order also when two inputs state
+/// them: by their time, not by the place each has in its own input.
+#[test]
+fn a_sessions_events_of_two_inputs_read_in_display_order() {
+    let w = test_archive();
+    let of_session = |at: i64, range, name: &str| Event {
+        session: Some(sid("s")),
+        at: Timestamp::from_unix_ms(at),
+        ..event(range, name)
+    };
+    send(
+        &w,
+        unbound("b", 0, vec![of_session(3000, (0, 100), "third")]),
+    );
+    let first_two = vec![
+        of_session(1000, (0, 50), "first"),
+        of_session(2000, (50, 100), "second"),
+    ];
+    send(&w, unbound("a", 0, first_two));
+    let events = ReadPool::open(&w.archive)
+        .unwrap()
+        .reader()
+        .unwrap()
+        .events(&sid("s"))
+        .unwrap();
+    let names: Vec<_> = events.iter().map(|e| e.data["name"].as_str()).collect();
+    assert_eq!(names, [Some("first"), Some("second"), Some("third")]);
+}
