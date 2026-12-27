@@ -208,26 +208,22 @@ pub(crate) fn take_in_inputs(tx: &Connection, after: u64, through: u64, newest: 
         stated_now = stated_activity("excluded.input"),
     ))?
     .execute(params![after, through])?;
-    // Side files: the newest path each touched input was observed at, as of
-    // `newest`. An observation's ID starts with its commit number in
-    // fixed-width hex (inputs.sql), so the IDs of commits up to `newest` sort
-    // before `newest + 1` in hex. The newest observation of an input in the
-    // range is its row with the largest ID there (SQLite takes the other
-    // columns from that row); it stands unless the input was observed again
-    // after the range, which the input's index entries answer without
-    // reading its rows. One pass over the range, never a lookup per
-    // observation.
+    // Group the commit window before looking up origins and paths. Avoid
+    // probing input history for the newest window. Only the maximum ID
+    // in the window can supply a path, and only origins with a side-file
+    // classifier need it. Older windows exclude inputs seen again through
+    // newest using the fixed-width commit prefix of observation IDs.
+    static SIDE_ORIGINS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let origins = polylogue_sources::ORIGINS
+            .iter()
+            .filter(|o| o.side_file.is_some())
+            .map(|o| o.name)
+            .collect::<Vec<_>>();
+        serde_json::to_string(&origins).expect("origin names serialize")
+    });
     let observed: Vec<(String, String, Vec<u8>)> = tx
-        .prepare_cached(
-            "SELECT o.input, i.origin, o.path_bytes, max(o.id) FROM inputs.observation o
-             JOIN inputs.input i ON i.id = o.input
-             WHERE o.commit_number > ?1 AND o.commit_number <= ?2
-             GROUP BY o.input
-             HAVING NOT EXISTS (SELECT 1 FROM inputs.observation n
-                                WHERE n.input = o.input AND n.id >= printf('%016x', ?2 + 1)
-                                  AND n.id < printf('%016x', ?3 + 1))",
-        )?
-        .query_map(params![after, through, newest], |row| {
+        .prepare_cached(include_str!("capture/paths.sql"))?
+        .query_map(params![after, through, newest, &*SIDE_ORIGINS], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?
         .collect::<rusqlite::Result<_>>()?;

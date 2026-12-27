@@ -69,14 +69,17 @@ pub(crate) enum Prefix {
 /// Only a slice needs the corresponding stored bytes, including when EOF
 /// reveals a shorter copy after we've already hashed part of a large blob.
 pub(crate) fn compare_stream(
-    source: &mut impl Read,
+    source: &mut impl io::BufRead,
     chain: &StoredChain,
     blobs: &Arc<Blobs>,
     work: &mut CaptureTimes,
     mut check_whole: impl FnMut(&ChainExtent) -> polylogue_store::Result<u64>,
 ) -> io::Result<Prefix> {
     let extents = chain.extents().map_err(io::Error::other)?;
-    let mut bytes = vec![0; 1 << 16];
+    // Only this comparison can reuse a successful whole-blob check. A new
+    // observation must detect damage even when the descriptor is unchanged.
+    // Collisions simply cause a recheck. Every source byte is still hashed.
+    let mut checked: [Option<(&ChainExtent, u64)>; 256] = [None; 256];
     let mut at = 0;
     let mut after_newline = 0;
     for extent in &extents {
@@ -86,20 +89,23 @@ pub(crate) fn compare_stream(
             )));
         }
         let mut hash = blake3::Hasher::new();
-        let mut part = source.take(extent.length);
-        while part.limit() > 0 {
+        let mut left = extent.length;
+        while left > 0 {
             polylogue_store::cancellation::check_current().map_err(io::Error::other)?;
-            let n = match part.read(&mut bytes) {
-                Ok(0) => break,
-                Ok(n) => n,
+            let bytes = match source.fill_buf() {
+                Ok([]) => break,
+                Ok(bytes) => bytes,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error),
             };
+            let n = left.min(65536).min(bytes.len() as u64) as usize;
             work.prefix_bytes += n as u64;
             hash.update(&bytes[..n]);
             if let Some(last) = bytes[..n].iter().rposition(|&byte| byte == b'\n') {
                 after_newline = at + last as u64 + 1;
             }
+            source.consume(n);
+            left -= n as u64;
             at += n as u64;
         }
         polylogue_store::cancellation::check_current().map_err(io::Error::other)?;
@@ -109,11 +115,24 @@ pub(crate) fn compare_stream(
         }
         let expected = match extent.blob {
             Some(blob) if held == extent.length => {
-                match check_whole(extent) {
-                    Ok(n) => work.prefix_encoded_bytes += n,
-                    Err(error) => {
-                        polylogue_store::cancellation::check_current().map_err(io::Error::other)?;
-                        return Ok(Prefix::Unavailable(error));
+                let slot = &mut checked[blob.0[0] as usize];
+                if let Some((prior, n)) = *slot
+                    && prior.same_encoding(extent)
+                {
+                    work.prefix_encoded_reused_bytes += n;
+                } else {
+                    match check_whole(extent) {
+                        Ok(n) => {
+                            work.prefix_encoded_bytes += n;
+                            if n > 0 {
+                                *slot = Some((extent, n));
+                            }
+                        }
+                        Err(error) => {
+                            polylogue_store::cancellation::check_current()
+                                .map_err(io::Error::other)?;
+                            return Ok(Prefix::Unavailable(error));
+                        }
                     }
                 }
                 blob.0

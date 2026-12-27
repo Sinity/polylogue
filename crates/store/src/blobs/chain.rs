@@ -29,6 +29,10 @@ pub struct ChainExtent {
 }
 
 impl ChainExtent {
+    /// The same immutable encoded range, including its catalog hashes.
+    pub fn same_encoding(&self, other: &Self) -> bool {
+        self.storage == other.storage
+    }
     pub fn segment(&self) -> &str {
         &self.storage.segment
     }

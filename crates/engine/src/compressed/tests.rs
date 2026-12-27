@@ -781,6 +781,86 @@ fn plain_and_compressed_appends_prove_every_prior_rollout_extent() {
     );
 }
 
+/// Distinct occurrences still consume every source byte. Deduplicated
+/// segment ranges are checked once per comparison, even on a long file.
+#[test]
+fn growing_provider_rechecks_each_distinct_blob_on_every_append() {
+    let w = ClaudeHome::new();
+    let dir = w.home.join(".codex/sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("rollout-distinct.jsonl");
+    let mut whole = rollout("distinct");
+    std::fs::write(&path, &whole).unwrap();
+    let (mut e, _lock) = engine(&w, 16 << 20);
+    assert!(e.run_until_idle().unwrap().errors.is_empty());
+    let repeated = format!(
+        "{{\"type\":\"synthetic\",\"payload\":\"{}\"}}\n",
+        "abcdefgh".repeat(1 << 17)
+    );
+    let mut compared = 0;
+    let mut checked = 0;
+    let mut reused = 0;
+    for i in 0..7 {
+        let suffix = if i < 5 {
+            repeated.clone()
+        } else {
+            answer(&format!("item-{i}"), "new")
+        };
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(suffix.as_bytes())
+            .unwrap();
+        let pass = e.run_until_idle().unwrap();
+        assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+        let work = pass.file_capture;
+        assert_eq!(work.provider_prefix_bytes, whole.len() as u64);
+        assert!(work.prefix_encoded_bytes > 0);
+        compared += work.provider_prefix_bytes;
+        checked += work.prefix_encoded_bytes;
+        reused += work.prefix_encoded_reused_bytes;
+        whole.push_str(&suffix);
+    }
+    assert!(reused > 0);
+    assert_eq!(
+        captured(&e, "codex:rollout:distinct@test-machine"),
+        whole.as_bytes()
+    );
+    eprintln!(
+        "provider growing={} prefix={compared} encoded={checked} reused={reused}",
+        whole.len()
+    );
+
+    // A previous successful comparison must not mask later segment damage.
+    let chain = e
+        .archive
+        .stored_chain("codex:rollout:distinct@test-machine", 1, whole.len() as u64)
+        .unwrap();
+    let extents = chain.extents().unwrap();
+    let duplicate = extents
+        .iter()
+        .enumerate()
+        .find(|(i, part)| {
+            part.blob.is_some() && extents[..*i].iter().any(|other| other.same_encoding(part))
+        })
+        .unwrap()
+        .1;
+    let segment = e.blobs.root().join(duplicate.segment());
+    let mut bytes = std::fs::read(&segment).unwrap();
+    bytes[duplicate.stored_end() as usize - 1] ^= 1;
+    std::fs::write(&segment, bytes).unwrap();
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(answer("after", "damage").as_bytes())
+        .unwrap();
+    let pass = e.run_until_idle().unwrap();
+    assert_eq!(pass.errors.len(), 1);
+    assert_eq!(pass.bytes_stored, 0);
+}
+
 #[test]
 fn an_unavailable_blob_cannot_confirm_a_rollout() {
     enum Damage {
@@ -1263,6 +1343,20 @@ fn repeated_media_across_rollout_extents() {
     std::fs::write(dir.join("rollout-fork.jsonl.zst"), &encoded).unwrap();
     let pass = e.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
+    // Even the one-byte append proves the whole old prefix. A repeated
+    // media range need only be read from its segment once in this pass.
+    let verified = pass.file_capture;
+    assert_eq!(
+        verified.provider_prefix_bytes,
+        (first.len() + more.len() - 1) as u64
+    );
+    assert!(verified.prefix_encoded_reused_bytes > 0);
+    eprintln!(
+        "media append prefix={} encoded={} reused={}",
+        verified.provider_prefix_bytes,
+        verified.prefix_encoded_bytes,
+        verified.prefix_encoded_reused_bytes
+    );
     let id = "codex:rollout:parent@test-machine";
     // A copy ending inside the media is an observation of a prefix.
     let cut = first.len() - 230_000;

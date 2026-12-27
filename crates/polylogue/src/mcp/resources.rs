@@ -56,7 +56,7 @@ pub(super) async fn read(
 ) -> Result<ReadResourceResult, McpError> {
     let mut result = ReadResourceResult::new(vec![]).with_ttl_ms(0);
     let text = if uri == MANUAL {
-        crate::explain::text()
+        crate::explain::text().to_owned()
     } else {
         let rows = arguments(&uri)
             .ok_or_else(|| McpError::resource_not_found("unknown Polylogue resource", None))?;

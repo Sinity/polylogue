@@ -646,7 +646,10 @@ fn a_live_capture_counts_only_once_its_session_stops_changing() {
     assert!(status.totals.is_none());
     assert_eq!(status.summaries_pending, 1);
     let gaps = reader
-        .status_missing(&[], status.summaries_pending)
+        .status_missing(
+            &reader.file_counts(&[]).unwrap(),
+            Some(status.summaries_pending),
+        )
         .unwrap();
     assert!(gaps.iter().any(|gap| gap.kind
         == polylogue_model::missing::MissingKind::SessionDetails

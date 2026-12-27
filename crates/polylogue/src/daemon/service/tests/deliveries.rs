@@ -297,7 +297,7 @@ fn a_compaction_brief_right_after_a_startup_brief_reports_only_what_changed_sinc
     let text = compact["prepared"]["text"].as_str().unwrap();
     assert!(text.contains("Changes since your last brief at"), "{text}");
     assert!(!text.contains("claude-code:s9"), "{text}");
-    assert!(text.contains(&crate::explain::text()), "{text}");
+    assert!(text.contains(crate::explain::text()), "{text}");
     assert_only_compaction_boundary(&compact);
     // The protected compaction manual is still handed over without a delta.
     assert_eq!(compact["prepared"]["empty"], false, "{text}");
