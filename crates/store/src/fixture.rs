@@ -54,6 +54,21 @@ pub fn synthetic_contracts() -> Vec<crate::ParserContract> {
     }]
 }
 
+/// Records the chains of `origin` as parsed under the version before its
+/// parser's narrow change ([`polylogue_sources::origin::NarrowChange`]).
+pub fn parse_before_narrow_change(archive: &Archive, origin: &str) -> Result<()> {
+    let (before, _) = polylogue_sources::origin::by_name(origin)
+        .and_then(|origin| origin.before_narrow_change())
+        .ok_or_else(|| crate::StoreError::invalid("the origin declares no narrow change"))?;
+    let conn = open_write(&archive.paths.index_db(), crate::archive::cache::SETUP)?;
+    conn.execute(
+        "UPDATE parse_state SET parser_version = ?2
+         WHERE input_pk IN (SELECT pk FROM input_key WHERE origin = ?1)",
+        [origin, &before],
+    )?;
+    Ok(())
+}
+
 /// Marks one origin's parses as older, in an isolated test or benchmark archive.
 /// The caller serializes writes and keeps the archive lock.
 pub fn older_parse(archive: &Archive, origin: &str) -> Result<(u64, u64)> {

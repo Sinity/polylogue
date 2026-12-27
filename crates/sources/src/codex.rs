@@ -25,6 +25,24 @@ pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("code
 /// Codex file interpretation, independent of the SQLite dump reader.
 pub const ROLLOUT_PART: crate::origin::ParserPart =
     crate::origin::ParserPart::new("codex-rollout", 13);
+/// Version 13 takes the sender of a delivered prompt from the completed item
+/// after it, and reads the fields of completed items that show it.
+pub(crate) const ROLLOUT_CHANGE: crate::origin::NarrowChange = crate::origin::NarrowChange {
+    part: ROLLOUT_PART,
+    from: 12,
+    prompt: names_delivery,
+    fields: &[(ITEM_COMPLETED, &fields::ITEM_COMPLETED)],
+};
+/// The kind completed items are counted under.
+const ITEM_COMPLETED: &str = "event_msg/item_completed";
+
+/// Whether a prompt begins with the header of a delivered message.
+fn names_delivery(text: &str) -> bool {
+    text.lines()
+        .next()
+        .and_then(polylogue_model::delivery::message_header_parts)
+        .is_some()
+}
 
 mod fields;
 mod header;
@@ -1318,7 +1336,7 @@ impl Rollout {
                 RecordOutcome::Used
             }
             "item_completed" => {
-                records.fields("event_msg/item_completed", p, &fields::ITEM_COMPLETED);
+                records.fields(ITEM_COMPLETED, p, &fields::ITEM_COMPLETED);
                 self.item_completed(parser_state, record, p, at, out)
             }
             "agent_message"
@@ -1757,11 +1775,7 @@ impl Rollout {
                         .as_ref()
                         .is_some_and(|s| s.kind == SessionKind::Main)
                     && matches!(content.as_array().map(Vec::as_slice),Some([part]) if part.str("type")==Some("input_text"))
-                    && text
-                        .lines()
-                        .next()
-                        .and_then(polylogue_model::delivery::message_header_parts)
-                        .is_some()
+                    && names_delivery(&text)
                 {
                     item_turn(item).map(str::to_owned)
                 } else {

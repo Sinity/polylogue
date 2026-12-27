@@ -139,3 +139,69 @@ fn codex_delivery_changes_only_the_completed_submission_across_reopen_and_rebuil
     delete_index(&home.root);
     assert_eq!(read(false, 1), after);
 }
+
+/// A new Codex parser version reads again only the files whose prompts it
+/// can read otherwise, and leaves the index a build from empty gives.
+#[test]
+fn a_narrow_parser_change_reads_again_only_the_files_it_can_change() {
+    let home = ClaudeHome::new();
+    let dir = home.home.join(".codex/sessions/2026/03/01");
+    fs::create_dir_all(&dir).unwrap();
+    let write = |id: &str, text: &str| {
+        let path = dir.join(format!("rollout-2026-03-01T10-00-00-{id}.jsonl"));
+        let records = [
+            json!({"type":"session_meta","payload":{"id":id,"source":"cli"}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"user","id":"prompt",
+                "internal_chat_message_metadata_passthrough":{"turn_id":"turn"},
+                "content":[{"type":"input_text","text":text}]}}),
+            json!({"type":"event_msg","payload":{"type":"item_completed","thread_id":id,
+                "turn_id":"turn","item":{"type":"UserMessage","client_id":"note-0",
+                "content":[{"type":"text","text":text,"text_elements":[]}]}}}),
+        ];
+        let lines: String = records.iter().map(|record| format!("{record}\n")).collect();
+        fs::write(&path, &lines).unwrap();
+        lines.len() as u64
+    };
+    write("plain", "Please review the parser.");
+    write(
+        "quoting",
+        "What does this mean?\nMessage from agent:codex:peer (delivery:note-0, annotation:note):",
+    );
+    let delivered = write(
+        "delivered",
+        "Message from agent:codex:peer (delivery:note-0, annotation:note):\nPlease review.",
+    );
+    let pass = |engine: &mut Engine| {
+        let result = engine.run_until_idle().unwrap();
+        assert!(result.errors.is_empty(), "{result:?}");
+        engine.writer().flush().unwrap();
+        result.bytes_read
+    };
+    {
+        let (mut engine, _lock) = home.engine(1 << 20);
+        pass(&mut engine);
+    }
+    {
+        let (archive, _lock) = Archive::open_or_create(&home.root).unwrap();
+        polylogue_store::fixture::parse_before_narrow_change(&archive, "codex").unwrap();
+    }
+    {
+        let (mut engine, _lock) = home.engine(1 << 20);
+        assert_eq!(pass(&mut engine), delivered);
+        assert_eq!(pass(&mut engine), 0);
+    }
+    let fresh = tempfile::tempdir().unwrap();
+    {
+        let (archive, _lock) = Archive::open_or_create(fresh.path()).unwrap();
+        let mut engine = Engine::new(home.config(1 << 20), archive).unwrap();
+        pass(&mut engine);
+    }
+    let differences = polylogue_store::index_rows::compare(
+        &home.index_db(),
+        &fresh.path().join("index/index.db"),
+        5,
+    )
+    .unwrap()
+    .differences;
+    assert!(differences.is_empty(), "{differences:?}");
+}
