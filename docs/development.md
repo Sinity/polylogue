@@ -93,10 +93,10 @@ immediately stages the remaining changes on the new master. Without an
 advance it waits one minute. Transient reads get two retries with backoff.
 A host error stops the cycle without blaming a pull request.
 
-When a single head already has the proposed tree, the queue checks that
-head and compares the protected squash result with the proposal. Otherwise
-it advances master atomically to the checked commit and closes the included
-requests with a link to it. Source heads inherit no batch status.
+After a pass the queue merges the group's pull requests through GitHub,
+oldest first, and compares each result with the checked chain. If a head or
+master changes midway, the rest waits for the next cycle. Each member's
+status is posted just before its merge and names the checked commit.
 
 The scheduled workflows on master (the full `check`, `fuzz`, `properties`
 and `package` on push) are the thorough checks. A failing one becomes a
