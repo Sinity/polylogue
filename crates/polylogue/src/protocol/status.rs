@@ -252,7 +252,7 @@ pub struct Memory {
     pub process: polylogue_engine::resources::ProcessMemory,
 }
 
-/// A finite read slower than every class budget, as its journal record
+/// A finite read that missed its budget or deadline, as its journal record
 /// gives it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -263,6 +263,7 @@ pub struct SlowRead {
     /// The request identifier, or a short hash of a caller-supplied one.
     pub request: String,
     pub degraded: bool,
+    pub failed: bool,
     pub milliseconds: f64,
     pub sqlite_steps: u64,
     pub stages: Vec<StageTime>,
@@ -278,7 +279,9 @@ pub struct StageTime {
 impl SlowRead {
     /// `rows (request) answered in 1234.5 ms, 10 SQLite steps | page 1000.0 ms, …`
     pub fn summary(&self) -> String {
-        let outcome = if self.degraded {
+        let outcome = if self.failed {
+            "failed"
+        } else if self.degraded {
             "degraded"
         } else {
             "answered"

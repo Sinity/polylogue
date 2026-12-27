@@ -5,7 +5,12 @@ use polylogue_store::read::limit::ReadLimit;
 use std::time::Duration;
 
 pub const DEFAULT_READ_DEADLINE_MS: u64 = 30_000;
-const SLOW_READ: Duration = Duration::from_secs(1);
+pub(crate) struct ReadOutcome {
+    pub degraded: bool,
+    pub failed: bool,
+    pub deadline: bool,
+    pub budget: Duration,
+}
 
 pub fn default_read_deadline() -> Duration {
     Duration::from_millis(DEFAULT_READ_DEADLINE_MS)
@@ -106,16 +111,16 @@ pub(crate) fn read_record(
     elapsed: Duration,
     operation: &str,
     request_id: &str,
-    degraded: bool,
+    outcome: ReadOutcome,
     limit: &ReadLimit,
 ) -> Option<String> {
     // With the performance log on, every finite read is recorded, so a
     // benchmark reads each call's cost from the daemon itself.
-    let slow = elapsed >= SLOW_READ;
+    let slow = outcome.deadline || elapsed >= outcome.budget;
     if !slow && !polylogue_store::log::performance_enabled() {
         return None;
     }
-    let read = slow_read(elapsed, operation, request_id, degraded, limit);
+    let read = slow_read(elapsed, operation, request_id, outcome, limit);
     let mut message = format!("{}read {}", if slow { "slow " } else { "" }, read.summary());
     for cost in limit.statement_costs().into_iter().take(STATEMENTS_SHOWN) {
         let counters = cost.counters;
@@ -145,7 +150,7 @@ fn slow_read(
     elapsed: Duration,
     operation: &str,
     request_id: &str,
-    degraded: bool,
+    outcome: ReadOutcome,
     limit: &ReadLimit,
 ) -> crate::protocol::status::SlowRead {
     let request = uuid::Uuid::parse_str(request_id).map_or_else(
@@ -160,7 +165,8 @@ fn slow_read(
         at: polylogue_model::Timestamp::from_unix_ms(jiff::Timestamp::now().as_millisecond()),
         operation: operation.to_owned(),
         request,
-        degraded,
+        degraded: outcome.degraded,
+        failed: outcome.failed,
         milliseconds: elapsed.as_secs_f64() * 1000.0,
         sqlite_steps: limit.sqlite_steps(),
         stages: stages

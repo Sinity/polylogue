@@ -168,14 +168,26 @@ fn named_sessions_follow_actual_populations_and_question_fields_by_start_time() 
         );
     }
 
-    let order = reads.resident_order(700, 100, &limit()).unwrap();
+    let order = reads.resident_order(700, Some(100), &limit()).unwrap();
+    let live_limit = limit().with_statement_costs();
+    let live = live_limit
+        .scope(|| reads.resident_order(700, None, &live_limit))
+        .unwrap();
+    assert_eq!(live.live, order.live);
+    assert!(live.recent.is_empty() && live.named.is_empty());
+    assert!(live_limit.statement_steps() > 0);
+    let full_limit = limit().with_statement_costs();
+    full_limit
+        .scope(|| reads.resident_order(700, Some(100), &full_limit))
+        .unwrap();
+    assert!(full_limit.statement_steps() > live_limit.statement_steps());
     assert_eq!(
         order.named,
         [by_id, by_message, fixed].map(|id| fixture.session_pk(id))
     );
     assert!(
         reads
-            .resident_order(700, 401, &limit())
+            .resident_order(700, Some(401), &limit())
             .unwrap()
             .named
             .is_empty()
@@ -198,7 +210,10 @@ fn a_message_id_names_its_own_session_even_when_another_session_has_that_id() {
         .begin_query_run(vec![object], begin, None)
         .unwrap();
     assert_eq!(
-        reads.resident_order(700, 100, &limit()).unwrap().named,
+        reads
+            .resident_order(700, Some(100), &limit())
+            .unwrap()
+            .named,
         [fixture.session_pk("claude-code:thread")]
     );
 }

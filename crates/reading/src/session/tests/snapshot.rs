@@ -269,3 +269,63 @@ fn snapshot_read_preserves_cancellation_and_deadline_during_handoff() {
         });
     }
 }
+
+#[test]
+fn one_message_among_many_unrelated_spawns() {
+    use polylogue_store::fixture::writer::bash;
+    let mut archive = WriterArchive::new();
+    for (id, n) in [("few", 2), ("many", 500)] {
+        for i in 0..n {
+            let mut child = link(
+                LinkKind::Spawn,
+                &sid(id).to_string(),
+                &sid(&format!("{id}-child-{i}")).to_string(),
+            );
+            child.call_id = Some("t1".into());
+            archive.links.push(child);
+        }
+        let mut messages = prose(id, 0, 1, "single prompt");
+        messages.extend(bash(id, 1, 2, "true", true, "done"));
+        archive.write(id, messages);
+    }
+    let pool = archive.reads().unwrap();
+    let work =
+        |id: &str, expected: usize| {
+            let reader = pool.reader().unwrap();
+            let all = reader.reading_links(&sid(id), 0..100, true).unwrap();
+            assert_eq!(all.len(), expected);
+            assert!(all.iter().all(|link| link.position.is_some()));
+            drop(reader);
+            let limit = ReadLimit::new(Duration::from_secs(5), archive.archive.stop().child())
+                .with_statement_costs();
+            limit.scope(|| {
+                let reader = pool.reader().unwrap();
+                let page = read(&reader, &format!("message:claude-code:{id}-p0"), None).unwrap();
+                assert!(
+                    page.document
+                        .header
+                        .figures
+                        .iter()
+                        .any(|f| f.name == "subagent_cost" && f.is_deferred())
+                );
+                assert!(page.document.items.iter().any(
+                    |item| matches!(&item.kind,ItemKind::Text{text} if text=="single prompt")
+                ));
+                assert!(
+                    !page
+                        .document
+                        .items
+                        .iter()
+                        .any(|item| matches!(item.kind, ItemKind::LinkIssue { .. }))
+                );
+            });
+            limit.statement_steps()
+        };
+    let few = work("few", 2);
+    let many = work("many", 500);
+    println!("single message with two or 500 other children: {few} or {many} steps");
+    assert!(
+        few > 0 && many <= few + 100,
+        "one message with 2 or 500 child links took {few} or {many} SQLite steps"
+    );
+}

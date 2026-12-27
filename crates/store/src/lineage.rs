@@ -94,6 +94,29 @@ row! {
     }
 }
 
+row! {
+    /// A child that can contribute to a reading, with the position of
+    /// its spawning call if the transcript contains one.
+    pub struct ReadingLink {
+        pub child: String,
+        pub kind: String,
+        pub branch_point: Option<String>,
+        pub position: Option<i64>,
+    }
+    statements {
+        const WINDOW = "SELECT l.child_id AS child, l.kind, l.branch_point, c.position
+            FROM (
+                SELECT pk AS link, NULL AS position FROM session_link INDEXED BY other_children
+                    WHERE parent_id=?1 AND kind <> 'spawn' AND kind <> 'reference'
+                UNION ALL SELECT link, position FROM spawn_card INDEXED BY spawn_window
+                    WHERE ?4 AND parent_id=?1 AND position IS NULL
+                UNION ALL SELECT link, position FROM spawn_card INDEXED BY spawn_window
+                    WHERE ?4 AND parent_id=?1 AND position>=?2 AND position<?3
+            ) c CROSS JOIN session_link l WHERE l.pk=c.link
+            ORDER BY l.child_id,l.kind,l.reason,l.branch_point,l.spawning_call";
+    }
+}
+
 /// Which end of its links a session is.
 #[derive(Clone, Copy)]
 enum End {
@@ -516,6 +539,29 @@ impl crate::read::Reader<'_> {
         links_where(conn, End::Parent, &id.to_string())
     }
 
+    /// Whether pricing this session's subagents would visit a spawn tree.
+    pub fn has_spawns(&self, id: &SessionId) -> Result<bool> {
+        use crate::ConnExt as _;
+        self.conn()?.exists(
+            "SELECT EXISTS(SELECT 1 FROM spawn_card WHERE parent_id=?1)",
+            [id.to_string()],
+        )
+    }
+
+    /// Include missing-call issues and every spawn inside the window,
+    /// even if its call is hidden by the view.
+    pub fn reading_links(
+        &self,
+        id: &SessionId,
+        range: std::ops::Range<usize>,
+        spawns: bool,
+    ) -> Result<Vec<ReadingLink>> {
+        self.conn()?.all(
+            &ReadingLink::WINDOW,
+            rusqlite::params![id.to_string(), range.start, range.end, spawns],
+        )
+    }
+
     /// Links from `id`'s parents to it, ordered by their coordinates.
     pub fn parent_links(&self, id: &SessionId) -> Result<Vec<SessionLink>> {
         let conn = self.conn()?;
@@ -590,6 +636,7 @@ impl crate::read::Reader<'_> {
 #[cfg(test)]
 pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
     check.row::<LinkRow>();
+    check.row::<ReadingLink>();
     check.row::<StoredLineage>();
 }
 

@@ -245,6 +245,7 @@ pub(super) fn figures(
     session: &SessionId,
     options: &ReadOptions,
     operation: &crate::operation::Context,
+    ranged: bool,
 ) -> Result<Vec<Figure>, Error> {
     let mut read: Vec<Option<polylogue_store::selection::SessionField>> =
         HEADER_FIELDS.iter().map(|_| None).collect();
@@ -258,7 +259,14 @@ pub(super) fn figures(
     let mut rows_deferred = false;
     for group in groups {
         let row_field = !std::ptr::eq(group, SUMMARY_FIELDS);
-        let fields = if row_field && rows_deferred {
+        // The subtree is outside a message range. Deferring that one
+        // figure says nothing about the cost of the session's own model.
+        let outside = ranged
+            && limit.is_some()
+            && group == ["subagent_cost"]
+            && !rows_deferred
+            && reader.has_spawns(session)?;
+        let fields = if outside || (row_field && rows_deferred) {
             None
         } else {
             let project = || reader.session_fields(session, group, &operation.clock);
@@ -267,7 +275,7 @@ pub(super) fn figures(
                 None => Some(project()?),
             }
         };
-        rows_deferred |= row_field && fields.is_none();
+        rows_deferred |= row_field && !outside && fields.is_none();
         for name in group {
             let at = HEADER_FIELDS
                 .iter()
@@ -699,7 +707,7 @@ impl SessionReading {
             let kind = compose::logical_header(reader, id, &self.composed)?;
             (kind, Vec::new())
         } else {
-            let figures = figures(reader, id, options, operation)?;
+            let figures = figures(reader, id, options, operation, self.scope.range.is_some())?;
             let session = Box::new(session);
             (HeaderKind::Session { session }, figures)
         };

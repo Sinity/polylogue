@@ -143,19 +143,6 @@ row! {
 }
 
 row! {
-    struct CallPlace {
-        call_id: String,
-        position: i64,
-        class: i64,
-    }
-    statements {
-        const BY_IDS = "SELECT c.call_id, c.position, c.class
-             FROM json_each(?2) j CROSS JOIN transcript_line c
-             WHERE c.session_pk = ?1 AND c.call_id = j.value";
-    }
-}
-
-row! {
     struct UnitStart {
         position: i64,
         body: Vec<u8>,
@@ -201,7 +188,6 @@ row! {
 #[cfg(test)]
 pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
     check.row::<TranscriptLine>();
-    check.row::<CallPlace>();
     check.row::<UnitStart>();
     check.row::<CountCheckpoint>();
     check.row::<RecordLocation>();
@@ -863,35 +849,6 @@ impl Reader<'_> {
             Ok(ControlFlow::Continue(()))
         })?;
         Ok(out)
-    }
-
-    /// Where each of `call_ids` sits, from the call index alone.
-    pub fn item_call_places(
-        &self,
-        session_pk: i64,
-        call_ids: &[&str],
-    ) -> Result<HashMap<String, u64>> {
-        let mut places = HashMap::new();
-        if call_ids.is_empty() {
-            return Ok(places);
-        }
-        let conn = self.conn()?;
-        // The visit reads every call place; it never stops early.
-        let _flow = conn.each(
-            &CallPlace::BY_IDS,
-            params![session_pk, serde_json::to_string(call_ids)?],
-            |row| {
-                if class_of(row.class)?.is_call() {
-                    let seq = counter(row.position)?;
-                    places
-                        .entry(row.call_id)
-                        .and_modify(|held: &mut u64| *held = (*held).min(seq))
-                        .or_insert(seq);
-                }
-                Ok(ControlFlow::Continue(()))
-            },
-        )?;
-        Ok(places)
     }
 }
 

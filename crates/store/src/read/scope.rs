@@ -74,6 +74,10 @@ impl ReadScopeState {
     }
 }
 impl ReadScopeToken {
+    pub(super) fn on_reset(&self, wake: &Arc<ResetWake>) {
+        self.state.on_reset(wake);
+    }
+
     pub fn check(&self) -> Result<()> {
         if self.state.resetting.load(Ordering::Acquire)
             || self.state.epoch.load(Ordering::Acquire) != self.epoch
