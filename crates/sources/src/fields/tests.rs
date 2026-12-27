@@ -322,3 +322,79 @@ fn kept_declarations_with_array_paths_are_refused_or_resolved() {
         serde_json::from_value::<serde_json::Map<String, Json>>(json!({"meta":{"k":1}})).unwrap()
     );
 }
+
+/// Restating what an earlier declaration stored gives what comparing the
+/// records with the new one gives, for every record a chain can hold.
+#[test]
+fn restated_fields_equal_those_of_reading_the_records_again() {
+    const KINDS: &[KnownKinds] = &[KnownKinds {
+        path: "item.type",
+        values: &["UserMessage"],
+    }];
+    static BEFORE: Fields = Fields::new(
+        "record",
+        &[
+            ("thread", Rule::Excluded("the header names it")),
+            ("turn", Rule::Read(T::String)),
+            ("item.type", Rule::Read(T::String)),
+            ("item.input", Rule::Kept("copied into row attrs")),
+        ],
+    )
+    .shape(&[], KINDS);
+    static NOW: Fields = Fields::new(
+        "record",
+        &[
+            ("thread", Rule::Read(T::String)),
+            ("item.client", Rule::Read(T::String)),
+            ("item.content", Rule::Read(T::Array)),
+            ("item.content[].text", Rule::Read(T::String)),
+            ("turn", Rule::Read(T::String)),
+            ("item.type", Rule::Read(T::String)),
+            ("item.input", Rule::Kept("copied into row attrs")),
+        ],
+    )
+    .shape(&[], KINDS);
+    let read = |records: &[Json], fields: &Fields| {
+        let mut found = Found::default();
+        for (end, record) in records.iter().enumerate() {
+            let source = Source {
+                end: Some(end as u64),
+                unknown_table: false,
+            };
+            found.walk(record, fields, source, |_| {});
+        }
+        let mut counts = RecordCounts::default();
+        found.finish(fields, "record", None, &mut counts);
+        counts
+            .unexpected_fields
+            .sort_by_key(|field| (field.path.clone(), field.json_type));
+        (counts.held_fields.remove(0), counts.unexpected_fields)
+    };
+    let records = [
+        json!({"thread":"a","turn":"b","item":{"type":"UserMessage","client":"c",
+            "content":[{"text":"d","marks":[]},{"text":4,"marks":[{"x":1}]}]}}),
+        json!({"thread":null,"item":{"type":"Other","client":null,"content":[]}}),
+        json!({"turn":1,"item":{"type":"UserMessage","input":{"kept":[1]},"content":"whole"}}),
+        json!({"thread":7,"new":{"deep":true}}),
+        json!({"item":{"content":[["nested"],"plain"]}}),
+        json!({}),
+    ];
+    for chosen in 1_u32..1 << records.len() {
+        let some: Vec<Json> = records
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| chosen & (1 << at) != 0)
+            .map(|(_, record)| record.clone())
+            .collect();
+        let (held, unexpected) = read(&some, &BEFORE);
+        let (held, mut unexpected) = NOW.restate(&held, unexpected).expect("only reads more");
+        unexpected.sort_by_key(|field| (field.path.clone(), field.json_type));
+        assert_eq!((held, unexpected), read(&some, &NOW), "{some:?}");
+    }
+    // What an excluded container held besides its leaves is not stored, and
+    // a declaration that reads less cannot be told from the stored facts.
+    let (held, unexpected) = read(&[json!({"thread":{"id":"a"}})], &BEFORE);
+    assert_eq!(NOW.restate(&held, unexpected), None);
+    let (held, unexpected) = read(&records, &NOW);
+    assert_eq!(BEFORE.restate(&held, unexpected), None);
+}

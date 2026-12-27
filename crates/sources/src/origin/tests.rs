@@ -136,6 +136,19 @@ fn parser_versions_are_declared_names_and_numbers() {
     );
 }
 
+/// A declared narrow change is of the version its origin reads with now: the
+/// next change of the part has to state its own or remove it.
+#[test]
+fn a_narrow_change_is_the_latest_one_of_a_part_its_origin_reads_with() {
+    for origin in ORIGINS {
+        if let Some((before, change)) = origin.before_narrow_change() {
+            assert!(origin.parts.contains(&change.part), "{}", origin.name);
+            assert_eq!(change.from + 1, change.part.version, "{}", origin.name);
+            assert_ne!(before, origin.parse_version(), "{}", origin.name);
+        }
+    }
+}
+
 /// The extension's checked-in provider table is the registry's current output;
 /// `cargo xtask gen` rewrites it.
 #[test]
