@@ -122,7 +122,9 @@ where
                     .ok_or_else(|| StoreError::stored(i, "non-finite SQL number"))?
                     .into(),
                 ValueRef::Text(t) => std::str::from_utf8(t)
-                    .map_err(|_| StoreError::stored(i, "invalid UTF-8 in SQL text"))?
+                    .map_err(|error| {
+                        StoreError::stored(i, format!("invalid UTF-8 in SQL text: {error}"))
+                    })?
                     .into(),
                 ValueRef::Blob(b) => hex::encode(b).into(),
             };

@@ -42,6 +42,21 @@ fn row_visit_preserves_query_values_and_stops_at_callback_failure() {
 }
 
 #[test]
+fn invalid_sql_text_reports_the_column_and_byte_position() {
+    let fixture = crate::fixture::writer::WriterArchive::new();
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let error = reader
+        .query("SELECT 1, CAST(x'6162ff' AS TEXT)", &[])
+        .unwrap_err();
+    let StoreError::StoredValue { column, reason } = error else {
+        panic!("unexpected error: {error}");
+    };
+    assert_eq!(column, Some(1));
+    assert!(reason.contains("index 2"), "{reason}");
+}
+
+#[test]
 fn counts_read_aggregate_columns_by_position() {
     let fixture = crate::fixture::writer::WriterArchive::new();
     let pool = fixture.reads().unwrap();

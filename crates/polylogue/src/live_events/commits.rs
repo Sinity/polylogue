@@ -4,6 +4,7 @@ use super::line;
 use polylogue_model::SessionId;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -17,27 +18,31 @@ fn git(top: &Path, args: &[&str]) -> Option<Vec<u8>> {
 }
 
 /// The commit HEAD names in `top`.
-fn head(top: &Path) -> Result<Option<String>, ()> {
+fn head(top: &Path) -> io::Result<Option<String>> {
     if let Some(out) = git(top, &["rev-parse", "--verify", "HEAD"]) {
         return Ok(Some(String::from_utf8_lossy(&out).trim().to_owned()));
     }
     // Only an absent branch is an unborn HEAD. A failed Git invocation
     // must not make a later observation replay the entire history.
-    let branch = git(top, &["symbolic-ref", "-q", "HEAD"]).ok_or(())?;
+    let branch = git(top, &["symbolic-ref", "-q", "HEAD"])
+        .ok_or_else(|| io::Error::other("cannot read symbolic HEAD"))?;
     let status = crate::hook::environment::git_command(top)
         .args([
             "show-ref",
             "--verify",
             "--quiet",
-            std::str::from_utf8(&branch).map_err(|_| ())?.trim(),
+            std::str::from_utf8(&branch)
+                .map_err(io::Error::other)?
+                .trim(),
         ])
-        .output()
-        .map_err(|_| ())?
+        .output()?
         .status;
     if status.code() == Some(1) {
         Ok(None)
     } else {
-        Err(())
+        Err(io::Error::other(format!(
+            "cannot resolve HEAD (show-ref returned {status})"
+        )))
     }
 }
 
