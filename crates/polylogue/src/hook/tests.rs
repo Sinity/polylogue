@@ -881,6 +881,34 @@ fn a_silent_daemon_cannot_hold_a_hook_past_its_deadline() {
     );
 }
 
+/// A daemon whose queue is full accepts no connection: the hook gives up at
+/// its deadline.
+#[test]
+fn a_daemon_that_accepts_nothing_cannot_hold_a_hook_past_its_deadline() {
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("daemon.sock");
+    let listener = rustix::net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .unwrap();
+    rustix::net::bind(&listener, &SocketAddrUnix::new(&socket).unwrap()).unwrap();
+    rustix::net::listen(&listener, 0).unwrap();
+    let mut held = Vec::new();
+    while let Ok(stream) = crate::socket::connect_within(&socket, Duration::from_millis(50)) {
+        held.push(stream);
+        assert!(held.len() < 64, "the queue never filled");
+    }
+    let request = command_surface::RunnableRequest::new("status", json!({}), "status");
+    let started = Instant::now();
+    let budget = Duration::from_millis(100);
+    exchange(&socket, &request, HookDeadline::after(budget)).unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
 #[test]
 fn web_links_resolve_to_the_same_sessions_as_captures() {
     let links = [
