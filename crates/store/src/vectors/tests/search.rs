@@ -556,7 +556,7 @@ fn provider_totals_follow_committed_calls_across_handles_without_rescanning_hist
         .execute_batch(
             "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<10000)
              INSERT INTO vectors.provider_call
-             SELECT x, -1, 'synthetic', 'small', 'document', 1, 1, 1, 1, 0 FROM n;",
+             SELECT x, 'test', x, -1, 'synthetic', 'small', 'document', 1, 1, 1, 1, 0 FROM n;",
         )
         .unwrap();
     let old = Vectors::snapshot(&archive, 256).unwrap();
@@ -642,8 +642,8 @@ fn a_failed_charge_count_never_publishes_partial_totals() {
         .conn
         .execute_batch(
             "INSERT INTO vectors.provider_call VALUES
-            (1, 0, 'a', 'small', 'query', 1, 9223372036854775807, 1, 0, 0),
-            (2, 0, 'b', 'small', 'query', 1, 2, 1, 0, 0);",
+            (1, 'test', 1, 0, 'a', 'small', 'query', 1, 9223372036854775807, 1, 0, 0),
+            (2, 'test', 2, 0, 'b', 'small', 'query', 1, 2, 1, 0, 0);",
         )
         .unwrap();
     let old = Vectors::snapshot(&archive, 256).unwrap();
@@ -653,8 +653,8 @@ fn a_failed_charge_count_never_publishes_partial_totals() {
         .conn
         .execute_batch(
             "INSERT INTO vectors.provider_call VALUES
-            (3, 0, 'b', 'small', 'query', 1, 2, 1, 0, 0),
-            (4, 0, 'a', 'small', 'query', 1, 1, 1, 0, 0);",
+            (3, 'test', 3, 0, 'b', 'small', 'query', 1, 2, 1, 0, 0),
+            (4, 'test', 4, 0, 'a', 'small', 'query', 1, 1, 1, 0, 0);",
         )
         .unwrap();
     for _ in 0..2 {

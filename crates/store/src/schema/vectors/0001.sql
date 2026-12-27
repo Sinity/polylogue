@@ -56,6 +56,8 @@ CREATE TABLE key_revision (
 -- a model has been sent and a month's spending are sums over these rows.
 CREATE TABLE provider_call (
   id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  recorder      TEXT NOT NULL,               -- the ID of the archive that sent it
+  sequence      INTEGER NOT NULL,            -- 1, 2, ... in its recorder
   sent_at       INTEGER NOT NULL,
   provider      TEXT NOT NULL,
   model         TEXT NOT NULL,
@@ -64,5 +66,6 @@ CREATE TABLE provider_call (
   tokens        INTEGER NOT NULL,
   reported      INTEGER NOT NULL,            -- 0: the answer was lost, and tokens is the request's upper bound
   free_tokens   INTEGER NOT NULL,            -- of tokens, inside the model's free allowance
-  cost_nusd     INTEGER NOT NULL             -- the rest, at the model's price when it was sent
+  cost_nusd     INTEGER NOT NULL,            -- the rest, at the model's price when it was sent
+  UNIQUE (recorder, sequence)
 ) STRICT;

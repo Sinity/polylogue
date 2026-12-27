@@ -31,7 +31,7 @@ fn exact_revisions_are_distinguishable_and_missing_selection_stays_empty() {
     // First 10 bytes, 10 appended, then rewritten as 5 bytes: a new chain.
     let fixture = WriterArchive::new();
     let input = "input:with:colons";
-    let at = || Some(seen("m", "/p/colons", 1));
+    let at = || Some(seen("m", "/p/colons", 0));
     store(
         &fixture,
         input,
@@ -144,14 +144,17 @@ fn schema_selection_pages_all_origins_and_preserves_missing_revisions_and_unknow
     };
     assert_eq!(
         fields(&first),
-        [row("a", "claude-code", 1, 1, 10, "a.json")]
+        [row("a", "claude-code", 100_000, 100_000, 10, "a.json")]
     );
     assert_eq!(first.next.as_deref(), Some("a"));
     assert_eq!(first.unknown_time_inputs, Some(1));
     let second = reader
         .schema_inputs_page(None, None, None, first.next.as_deref(), 1)
         .unwrap();
-    assert_eq!(fields(&second), [row("b", "codex", 2, 1, 30, "b.jsonl")]);
+    assert_eq!(
+        fields(&second),
+        [row("b", "codex", 200_000, 1, 30, "b.jsonl")]
+    );
     assert_eq!(second.unknown_time_inputs, None);
     let third = reader
         .schema_inputs_page(None, None, None, second.next.as_deref(), 1)
@@ -216,11 +219,14 @@ fn exact_revision_time_selection_reports_missing_separately_from_unobserved_time
         1,
     );
     let pool = fixture.reads().unwrap();
-    let page = pool
-        .reader()
-        .unwrap()
-        .schema_inputs_page(Some("fixture"), Some(2), Some(150), None, 10)
-        .unwrap();
+    let reader = pool.reader().unwrap();
+    // A revision is named by its time: 200 ms, or 2 when it is unknown.
+    let of = |revision| {
+        reader
+            .schema_inputs_page(Some("fixture"), Some(revision), Some(150), None, 10)
+            .unwrap()
+    };
+    let page = of(200_000);
     assert_eq!(
         page.inputs
             .iter()
@@ -228,7 +234,11 @@ fn exact_revision_time_selection_reports_missing_separately_from_unobserved_time
             .collect::<Vec<_>>(),
         ["recent"]
     );
-    assert_eq!(page.missing_revisions, ["missing"]);
-    assert_eq!(page.unknown_time_inputs, Some(1));
+    assert_eq!(page.missing_revisions, ["missing", "unknown"]);
+    assert_eq!(page.unknown_time_inputs, Some(0));
+    let unobserved = of(2);
+    assert!(unobserved.inputs.is_empty());
+    assert_eq!(unobserved.missing_revisions, ["missing", "recent"]);
+    assert_eq!(unobserved.unknown_time_inputs, Some(1));
     assert!(page.next.is_none());
 }

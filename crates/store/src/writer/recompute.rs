@@ -212,7 +212,7 @@ fn retake_capture_facts(
         .unwrap_or(0);
     let kept = index_position(tx)?.inputs;
     let through = kept.min(after.saturating_add(budget as u64));
-    super::capture::take_in_inputs(tx, after, through, kept)?;
+    super::capture::take_in_inputs(tx, after, through)?;
     crate::meta_set(tx, CURSOR_KEY, through.to_string())?;
     Ok((through >= kept, through))
 }

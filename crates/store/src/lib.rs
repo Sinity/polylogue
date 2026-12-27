@@ -63,6 +63,7 @@ pub mod authored_records;
 pub mod measure;
 pub mod notices;
 mod ordered_blocks;
+pub mod pack;
 mod parse_state;
 pub mod paths;
 pub mod query;
@@ -183,6 +184,9 @@ pub enum StoreError {
         .path.display()
     )]
     OtherLayout { path: std::path::PathBuf },
+    /// A pack that is not admitted ([`pack`]).
+    #[error(transparent)]
+    Pack(#[from] pack::Refusal),
     /// The index's `base` or `parse` group differs from this build's: it
     /// starts empty.
     #[error(
@@ -396,6 +400,7 @@ impl StoreError {
             Self::SchemaDiffers { .. } => Code::Refused,
             Self::OtherArchive { .. } => Code::Refused,
             Self::OtherLayout { .. } => Code::Refused,
+            Self::Pack(_) => Code::Refused,
             Self::IndexStartsEmpty => Code::IndexBuilding,
             Self::BlobCorrupt(_) => Code::BlobCorrupt,
             Self::Counts(_) => Code::Internal,
@@ -452,6 +457,7 @@ impl polylogue_model::HasCause for StoreError {
             Self::SchemaDiffers { .. } => Cause::StoredData,
             Self::OtherArchive { .. } => Cause::StoredData,
             Self::OtherLayout { .. } => Cause::StoredData,
+            Self::Pack(_) => Cause::Content,
             Self::IndexStartsEmpty => Cause::Transient,
             Self::BlobCorrupt(_) => Cause::StoredData,
             Self::Counts(_) => Cause::Content,

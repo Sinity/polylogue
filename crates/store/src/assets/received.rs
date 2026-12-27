@@ -59,9 +59,9 @@ fn frame(conn: &Connection, hash: BlobHash, length: u64) -> Result<Option<hashed
     Ok(Some(extent))
 }
 
-/// A ranged capture records its location on the first chunk. The
-/// revision can finish in place, and a subsequent append at that location
-/// need not create another observation. Never follow it through a move.
+/// A ranged capture records its location with the first range. Later
+/// ranges, and appends at that location, add revisions without another
+/// observation. Never follow it through a move.
 pub(crate) fn observed_length(conn: &Connection, observation: &str, length: i64) -> Result<bool> {
     conn.exists(
         "SELECT EXISTS(SELECT 1 FROM inputs.observation o
@@ -72,7 +72,7 @@ pub(crate) fn observed_length(conn: &Connection, observation: &str, length: i64)
            AND coalesce(o.chain,first.chain)=first.chain
            AND (coalesce(o.length,first.length)=first.length OR o.file_length=first.length)
            AND NOT EXISTS(SELECT 1 FROM inputs.observation n WHERE n.input=o.input
-               AND n.id>o.id AND n.commit_number<=target.commit_number
+               AND n.id>o.id AND n.number<=target.number
                AND (n.machine!=o.machine OR n.path_bytes!=o.path_bytes OR n.kind='deleted')))",
         params![observation, length],
     )

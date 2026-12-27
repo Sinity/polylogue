@@ -307,7 +307,7 @@ pub(crate) fn insert_new_deliveries(
 /// Restores a request a bundle carried. Its records keep their author and
 /// state, and the actions among them never run on this host.
 pub(crate) fn restore(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     prepared: &PreparedRequest,
     counter: i64,
 ) -> Result<UserOutcome> {

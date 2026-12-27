@@ -6,7 +6,7 @@ use crate::ConnExt as _;
 use crate::OptionExt as _;
 use crate::blobs::StoredChain;
 use crate::bytes::SegmentHome;
-use crate::input_rows::{self, Found, ObservationClass, RevisionKind};
+use crate::input_rows::{self, EntryNumber, Found, Location, ObservationRow, RevisionKind};
 use crate::read::RevisionPoint;
 use crate::row::{Rows as _, row};
 use crate::staging::{Op, PreparedBody, Store};
@@ -276,7 +276,6 @@ impl WriterThread {
             added.extend(synced.extents.iter().map(|e| BlobHash(e.hash.0)));
         }
         let mut outcome = Vec::new();
-        let mut ordinal = 0;
         let mut captured = false;
         for Unit { items, same } in units {
             let same = match same {
@@ -290,13 +289,12 @@ impl WriterThread {
             // container all precede their references. A failed unit cannot
             // leave a constraint for an unrelated unit to discover at COMMIT.
             tx.execute_batch("SAVEPOINT source")?;
-            let mut next = ordinal;
             let mut changed = false;
             let result = items
                 .iter()
                 .zip(same)
                 .map(|(item, same)| {
-                    let (stored, wrote) = store_item(&tx, item, seq, &mut next, same)?;
+                    let (stored, wrote) = store_item(&tx, item, seq, same)?;
                     changed |= wrote;
                     Ok(stored)
                 })
@@ -314,7 +312,6 @@ impl WriterThread {
             match result {
                 Ok(stored) => {
                     tx.execute_batch("RELEASE source")?;
-                    ordinal = next;
                     captured |= changed;
                     for (item, mut stored) in items.iter().zip(stored) {
                         stored.bytes_written = item
@@ -389,7 +386,6 @@ fn store_item(
     tx: &Transaction<'_>,
     item: &Store,
     seq: i64,
-    ordinal: &mut u64,
     same: Option<i64>,
 ) -> Result<(StoredInput, bool)> {
     let input = item.input.id.as_str();
@@ -397,7 +393,8 @@ fn store_item(
     let imported = item.input.route.is_imported();
     check_import_format(tx, input, seen.and_then(|o| o.import.as_ref()))?;
     let latest = RevisionPoint::latest(tx, input)?;
-    let next = latest.map_or(1, |latest| latest.number + 1);
+    let entry = EntryNumber::next(tx, input, seen.map(|seen| seen.seen_at_ms))?;
+    let next = entry.number;
     // A new revision, the chain its extents go to with their place in it,
     // and what the observation says.
     let mut new = None;
@@ -408,7 +405,7 @@ fn store_item(
             newest_is(latest, Some(*to))?;
             compared_length = *end_only;
             let point = RevisionPoint {
-                number: seen.map_or(to.number, |_| next),
+                number: next,
                 chain: to.chain,
                 length: to
                     .length
@@ -418,7 +415,7 @@ fn store_item(
             new = Some(RevisionKind::Appended);
             bytes = Some((to.length, body));
             let unmoved = match seen {
-                Some(o) => only_grew(tx, input, o)?,
+                Some(o) => only_grew(tx, input, entry, o)?,
                 None => true,
             };
             let found = Found::Stored(RevisionKind::Appended, point);
@@ -489,12 +486,12 @@ fn store_item(
         }
         Op::Gone { over } => {
             newest_is(latest, Some(*over))?;
-            (*over, Some(Found::Deleted))
+            (*over, Some(Found::Deleted(*over)))
         }
     };
     if let Some(kind) = new {
         input_rows::input(tx, input, &item.input.format)?;
-        input_rows::revision(tx, input, kind, point, compared_length, seen, seq)?;
+        input_rows::revision(tx, input, kind, point, compared_length, seen, entry, seq)?;
         if kind != RevisionKind::Appended && point.chain == point.number {
             input_rows::chain(tx, input, point.number, seq)?;
         }
@@ -508,12 +505,11 @@ fn store_item(
         let details = details.as_deref();
         if changed || !imported || !imported_before(tx, input, o, point.length, details)? {
             changed = true;
-            *ordinal += 1;
-            let id = observation_id(seq, *ordinal, input);
-            input_rows::observation(tx, input, &id, o, &found, details, seq)?;
+            input_rows::observation(tx, input, entry, o, &found, details, seq)?;
         }
     }
     if changed {
+        entry.record(tx)?;
         crate::fault::check("import.rows", input)?;
     }
     Ok((
@@ -568,20 +564,25 @@ fn holds_import(
     Ok(())
 }
 
-/// Whether an append is of a plain file still where the input was last
-/// observed, so its revision carries every fact. A container's encoded hash
-/// and a database's log facts travel with the observation.
-fn only_grew(tx: &Connection, input: &str, o: &Observation) -> Result<bool> {
-    Ok(o.database.is_none()
-        && o.container.is_none()
-        && last_location(tx, input)?.is_some_and(|last| {
-            last.machine == o.machine
-                && last.path_bytes == o.path_bytes
-                && last.class != ObservationClass::Deleted.as_str()
-                && o.facts.is_some_and(|f| {
-                    last.device == Some(f.device as i64) && last.inode == Some(f.inode as i64)
-                })
-        }))
+/// Whether an append is of a plain file still where this archive last
+/// observed the input, so its revision carries every fact. A container's
+/// encoded hash and a database's log facts travel with the observation.
+fn only_grew(tx: &Connection, input: &str, entry: EntryNumber, o: &Observation) -> Result<bool> {
+    let Some(facts) = o.facts else {
+        return Ok(false);
+    };
+    if o.database.is_some() || o.container.is_some() {
+        return Ok(false);
+    }
+    let before = ObservationRow::before(tx, input, entry.recorder, entry.number)?;
+    Ok(before.is_some_and(|last| {
+        last.still_there(&Location {
+            machine: &o.machine,
+            path_bytes: &o.path_bytes,
+            device: Some(facts.device as i64),
+            inode: Some(facts.inode as i64),
+        })
+    }))
 }
 
 // A chain only grows. Seek the latest revision first so replay of
@@ -613,13 +614,6 @@ pub(crate) fn stored_parse_chain(
     Ok(chain)
 }
 
-/// New IDs sort by insertion: the commit number, then the observation's
-/// place among those of its commit, both in fixed-width hex. A UUID
-/// distinguishes independent archives with equal local counters.
-fn observation_id(seq: i64, ordinal: u64, input: &str) -> String {
-    format!("{seq:016x}-{ordinal:016x}-{}-{input}", uuid::Uuid::now_v7())
-}
-
 pub(crate) fn check_import_format(
     tx: &Connection,
     input: &str,
@@ -642,26 +636,6 @@ pub(crate) fn check_import_format(
         ));
     }
     Ok(())
-}
-
-row! {
-    /// Where and as what file the input was last observed.
-    struct LastLocation {
-        machine: String,
-        path_bytes: Vec<u8>,
-        class: String,
-        device: Option<i64>,
-        inode: Option<i64>,
-    }
-    statements {
-        const OF_INPUT = "SELECT machine, path_bytes, kind AS class, file_device AS device,
-            file_inode AS inode FROM inputs.observation
-            WHERE input = ?1 ORDER BY commit_number DESC, id DESC LIMIT 1";
-    }
-}
-
-fn last_location(tx: &Connection, input: &str) -> Result<Option<LastLocation>> {
-    tx.maybe(&LastLocation::OF_INPUT, [input])
 }
 
 /// What an observation keeps beside its columns: for an import, the member
@@ -732,7 +706,6 @@ fn imported_before(
 pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
     check.row::<RevisionLength>();
     check.row::<RevisionExists>();
-    check.row::<LastLocation>();
 }
 
 impl WriterThread {

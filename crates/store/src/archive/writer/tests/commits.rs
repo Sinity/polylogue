@@ -21,7 +21,7 @@ fn source_observation(input: &str, bytes: &[u8]) -> Batch {
             path: format!("/home/op/{input}"),
             path_bytes: format!("/home/op/{input}").into_bytes(),
             facts: None,
-            seen_at_ms: 1,
+            seen_at_ms: 0,
             import: None,
             container: None,
             database: None,
@@ -341,7 +341,7 @@ fn step(
                 mtime_ns: 3,
                 ctime_ns: 4,
             }),
-            seen_at_ms: 1,
+            seen_at_ms: 0,
             import: None,
             container: None,
             database: None,
@@ -754,6 +754,56 @@ fn imported_on_two_archives() -> Vec<Vec<String>> {
     record
 }
 
+/// A chain's number is its reading time, raised only above the same input's
+/// newest entry, so it does not depend on which other files came first.
+#[test]
+fn chains_are_numbered_alike_whichever_input_arrives_first() {
+    let first = |input, at| (input, crate::Change::First, at);
+    let again = |input, at| (input, crate::Change::Rewritten, at);
+    let numbers = |order: &[(&str, crate::Change, i64)]| {
+        let w = crate::fixture::writer::WriterArchive::new();
+        for (input, change, at) in order {
+            let bytes = format!("{input} {change:?}").into_bytes();
+            let mut batch = source_observation(input, &bytes);
+            batch.change = change.clone();
+            batch.observation.as_mut().unwrap().seen_at_ms = *at;
+            w.writer
+                .store_bytes(w.archive.prepare_bytes(bytes.as_slice()).unwrap(), batch)
+                .unwrap();
+        }
+        inputs(&w.archive)
+            .prepare("SELECT input, number, chain FROM inputs.revision ORDER BY input, number")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<(String, i64, i64)>>>()
+            .unwrap()
+    };
+    // The clock stands still between the two readings of `left`.
+    let expected = [
+        ("left".to_owned(), 10_000, 10_000),
+        ("left".to_owned(), 10_001, 10_001),
+        ("right".to_owned(), 5_000, 5_000),
+        ("right".to_owned(), 20_000, 20_000),
+    ];
+    for order in [
+        [
+            first("left", 10),
+            first("right", 5),
+            again("left", 10),
+            again("right", 20),
+        ],
+        [
+            first("right", 5),
+            again("right", 20),
+            first("left", 10),
+            again("left", 10),
+        ],
+    ] {
+        assert_eq!(numbers(&order), expected);
+    }
+}
+
 /// "Latest" is ordered by the observation ID, so a VACUUM, which may
 /// renumber rows, changes no answer.
 #[test]
@@ -879,19 +929,13 @@ fn independent_units_rollback_in_order_and_keep_synced_bodies() {
     );
     let conn = inputs(&w.archive);
     let observations = conn
-        .prepare("SELECT input, substr(id,18,16) FROM inputs.observation ORDER BY id")
+        .prepare("SELECT input, sequence FROM inputs.observation ORDER BY id")
         .unwrap()
-        .query_map([], |r| <(String, String)>::try_from(r))
+        .query_map([], |r| <(String, i64)>::try_from(r))
         .unwrap()
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
-    assert_eq!(
-        observations,
-        [
-            ("first".into(), "0000000000000001".into()),
-            ("last".into(), "0000000000000002".into())
-        ]
-    );
+    assert_eq!(observations, [("first".into(), 1), ("last".into(), 2)]);
     assert_eq!(rows(&w.archive, "SELECT count(*) FROM inputs.revision"), 2);
     assert_eq!(rows(&w.archive, "SELECT count(*) FROM inputs.blob"), 3);
     assert_eq!(
@@ -1139,8 +1183,9 @@ fn bytes_that_do_not_begin_at_the_end_of_the_stored_chain_are_refused() {
             crate::archive::open_write(&w.archive.paths.inputs_db(), crate::archive::cache::SETUP)
                 .unwrap();
         let damaged = db.execute(
-            "INSERT INTO revision(input, number, kind, chain, length, commit_number)
-             VALUES ('file', ?1, 'appended', ?2, ?3, 1)",
+            "INSERT INTO revision(input, number, kind, chain, length, recorder, sequence,
+                 commit_number)
+             VALUES ('file', ?1, 'appended', ?2, ?3, 1, 1000, 1)",
             rusqlite::params![newest.number + 1, newest.chain, length],
         );
         assert_eq!(damaged.unwrap(), 1);

@@ -82,6 +82,11 @@ pub const DECLARED_POINTS: &[&str] = &[
     "write.user",
     "write.user_owned",
     "write.user_queued",
+    "pack.blobs",
+    "pack.blobs_stored",
+    "pack.records",
+    "pack.restored",
+    "pack.sealed",
 ];
 
 /// What an armed point does when reached.

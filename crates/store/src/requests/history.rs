@@ -389,13 +389,13 @@ impl Reader<'_> {
             "WITH request_capture AS (
                 SELECT o.machine FROM inputs.observation o
                 JOIN inputs.revision r ON r.input=o.input AND r.number=o.revision
-                WHERE o.input=?1 AND r.chain=?2 AND r.length>?3
-                ORDER BY o.commit_number,o.id LIMIT 1
+                WHERE o.input=?1 AND r.chain=?2 AND r.length>?3 AND o.kind<>'deleted'
+                ORDER BY o.id LIMIT 1
              )
              SELECT DISTINCT r.input,r.number,r.chain,r.length
              FROM request_capture c JOIN inputs.observation o ON o.machine=c.machine AND o.path_bytes=?4
              JOIN inputs.revision r ON r.input=o.input AND r.number=o.revision
-             WHERE r.length=?5"
+             WHERE r.length=?5 AND o.kind<>'deleted'"
         )?;
         let mut rows = sql.query(params![
             source.input,

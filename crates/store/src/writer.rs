@@ -2239,7 +2239,7 @@ impl IndexWriterThread {
             };
             let after = below.saturating_sub(step).max(kept.inputs);
             let before = tx.total_changes();
-            capture::take_in_inputs(&tx, after, below, through)?;
+            capture::take_in_inputs(&tx, after, below)?;
             crate::assets::take_in_members(&tx, after, below)?;
             let moved = capture::take_in_revisions(&tx, after, below)?;
             if !moved.is_empty() {

@@ -27,9 +27,10 @@ impl Archive {
                 "SELECT r.chain, e.chain_offset, r.length, e.blob, o.commit_number
              FROM observation o JOIN input i ON i.id=o.input
              JOIN revision r ON r.input=o.input AND r.number=o.revision
-             LEFT JOIN revision prev ON prev.input=r.input AND prev.number=r.number-1
              JOIN extent e ON e.input=r.input AND e.chain=r.chain
-                          AND e.chain_offset=coalesce(prev.length,0)
+                          AND e.chain_offset=coalesce((SELECT max(prev.length) FROM revision prev
+                              WHERE prev.input=r.input AND prev.chain=r.chain
+                                AND prev.number<r.number),0)
              WHERE o.machine=?1 AND o.path_bytes=?2 AND o.input=?3 AND i.origin=?4
                AND e.length=r.length-e.chain_offset AND e.blob_offset=0",
             )?

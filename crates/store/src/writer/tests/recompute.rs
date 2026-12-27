@@ -521,7 +521,7 @@ fn capture_facts_taken_in_steps_in_either_direction_equal_one_pass() {
         )
         .unwrap();
         for &(after, upto) in steps {
-            crate::writer::capture::take_in_inputs(&tx, after, upto, through).unwrap();
+            crate::writer::capture::take_in_inputs(&tx, after, upto).unwrap();
         }
         let rows = tx
             .prepare(

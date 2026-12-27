@@ -123,6 +123,12 @@ impl Inspected<'_> {
                     "INSERT INTO meta(key, value) VALUES ('archive_id', ?1), ('commit_number', '0')",
                     [&archive_id.0],
                 )?;
+                if self.file.schema == crate::source::ArchiveSchema::Inputs {
+                    tx.execute(
+                        "INSERT INTO recorder(pk, id, sequence) VALUES (1, ?1, 0)",
+                        [&archive_id.0],
+                    )?;
+                }
                 tx.pragma_update(None, "application_id", self.file.application_id)?;
             }
             tx.pragma_update(None, "user_version", self.file.version())?;

@@ -168,9 +168,8 @@ pub(crate) const ACTIVITY_AT: &str = "min(coalesce(file_mtime_ns / 1000000, seen
      coalesce(seen_at, file_mtime_ns / 1000000))";
 
 /// Takes in what the index keeps of inputs.db commits after `after` through
-/// `through`, as of commit `newest` (at least `through`: the commits up to it
-/// may be taken in in any order of such ranges, newest first included, and
-/// give the same rows) (group `capture_facts`, docs/architecture.md, the
+/// `through`; ranges of commits may be taken in in any order, newest first
+/// included, and give the same rows (group `capture_facts`, docs/architecture.md, the
 /// index's table groups): each touched input's
 /// place in the catch-up order, with its newest activity (the newest
 /// message time its parsed export deliveries state; else the file's
@@ -181,9 +180,8 @@ pub(crate) const ACTIVITY_AT: &str = "min(coalesce(file_mtime_ns / 1000000, seen
 /// file's kind and the session its path names, and its chains
 /// ([`crate::stored_chains`]). Upserts only, so taking a
 /// commit in again changes nothing.
-pub(crate) fn take_in_inputs(tx: &Connection, after: u64, through: u64, newest: u64) -> Result<()> {
-    debug_assert!(through <= newest);
-    let (after, through, newest) = (after as i64, through as i64, newest as i64);
+pub(crate) fn take_in_inputs(tx: &Connection, after: u64, through: u64) -> Result<()> {
+    let (after, through) = (after as i64, through as i64);
     // Aggregate repeated observations before looking up their input.
     // On the first pass there is no parsed export activity to rank.
     tx.prepare_cached(&format!(
@@ -208,11 +206,9 @@ pub(crate) fn take_in_inputs(tx: &Connection, after: u64, through: u64, newest: 
         stated_now = stated_activity("excluded.input"),
     ))?
     .execute(params![after, through])?;
-    // Group the commit window before looking up origins and paths. Avoid
-    // probing input history for the newest window. Only the maximum ID
-    // in the window can supply a path, and only origins with a side-file
-    // classifier need it. Older windows exclude inputs seen again through
-    // newest using the fixed-width commit prefix of observation IDs.
+    // Group the commit window before looking up origins and paths: only
+    // origins with a side-file classifier need a path. It is the last one
+    // recorded, which an older entry imported later does not change.
     static SIDE_ORIGINS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         let origins = polylogue_sources::ORIGINS
             .iter()
@@ -223,7 +219,7 @@ pub(crate) fn take_in_inputs(tx: &Connection, after: u64, through: u64, newest: 
     });
     let observed: Vec<(String, String, Vec<u8>)> = tx
         .prepare_cached(include_str!("capture/paths.sql"))?
-        .query_map(params![after, through, newest, &*SIDE_ORIGINS], |row| {
+        .query_map(params![after, through, &*SIDE_ORIGINS], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?
         .collect::<rusqlite::Result<_>>()?;

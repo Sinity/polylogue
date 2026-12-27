@@ -390,10 +390,10 @@ fn rows(pool: &ReadPool, found: &mut Verification) -> Result<Option<i64>> {
         inputs: count(one("SELECT count(*) FROM inputs.input")?),
         revisions: count(one("SELECT count(*) FROM inputs.revision")?),
         end_only_revisions: count(one(
-            "SELECT count(*) FROM inputs.revision r WHERE r.compared_length < r.length
+            "SELECT count(*) FROM inputs.revision r WHERE r.compared_length < r.length AND r.agreed IS NULL
              AND NOT EXISTS (SELECT 1 FROM inputs.revision l
                  WHERE l.input = r.input AND l.chain = r.chain AND l.number > r.number
-                   AND coalesce(l.compared_length, l.length) >= r.length)",
+                   AND (l.agreed = 1 OR coalesce(l.compared_length, l.length) >= r.length))",
         )?),
         extents: count(one("SELECT count(*) FROM inputs.extent")?),
         observations: count(one("SELECT count(*) FROM inputs.observation")?),

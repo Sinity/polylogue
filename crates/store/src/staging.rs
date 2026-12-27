@@ -296,6 +296,53 @@ fn encoding_file(archive: &Path) -> std::io::Result<std::fs::File> {
 }
 
 impl PreparedBytes {
+    /// Takes an encoding another archive wrote from `source` at `offset`. It
+    /// is copied first and the copy is checked whole, encoded and decoded.
+    pub(crate) fn adopt(
+        paths: &crate::paths::HomePaths,
+        descriptor: hashed_blobs::EncodedBlob,
+        source: &std::fs::File,
+        offset: u64,
+    ) -> Result<Self> {
+        use std::os::unix::fs::FileExt as _;
+        let started = Instant::now();
+        let limits = hashed_blobs::ReadLimits::default();
+        let stored = descriptor.stored_len;
+        let held = if stored <= MEMORY_ENCODING {
+            let mut bytes = vec![0; stored as usize];
+            source.read_exact_at(&mut bytes, offset)?;
+            HELD_IN_MEMORY.fetch_add(stored, Ordering::Relaxed);
+            Held::Memory(bytes)
+        } else {
+            let mut staged = tempfile::NamedTempFile::new_in(paths.staging_dir())?;
+            let mut bytes = vec![0; 1 << 20];
+            let mut at = 0;
+            while at < stored {
+                let part = (stored - at).min(bytes.len() as u64) as usize;
+                source.read_exact_at(&mut bytes[..part], offset + at)?;
+                std::io::Write::write_all(&mut staged, &bytes[..part])?;
+                at += part as u64;
+            }
+            HELD_STAGED.fetch_add(stored, Ordering::Relaxed);
+            Held::Staged(staged.into_temp_path(), stored)
+        };
+        // Owns the encoding from here, so a refusal releases it.
+        let prepared = Self::new(paths, descriptor, held, started);
+        let file = prepared
+            .temporary
+            .held
+            .file(&prepared.owner)
+            .map_err(hashed_blobs::Error::Io)?;
+        // Frames past the budget are refused here, before any is decoded.
+        prepared.descriptor.open(file.try_clone()?, None, limits)?;
+        hashed_blobs::Prepared::from_encoded(file, prepared.descriptor.clone(), None, limits)
+            .map_err(|error| match error {
+                hashed_blobs::Error::Refused(_) => StoreError::BlobCorrupt(prepared.hash()),
+                error => error.into(),
+            })?;
+        Ok(prepared)
+    }
+
     fn new(
         paths: &crate::paths::HomePaths,
         descriptor: hashed_blobs::EncodedBlob,
