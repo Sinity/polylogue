@@ -131,9 +131,8 @@ fn an_index_being_replaced_follows_the_archive_and_then_serves() {
     assert_catalogued(&serving, &hashed_blobs::Hash(hash.0), false);
     assert!(!path.exists());
 
-    let slot = std::sync::Arc::new(std::sync::RwLock::new(serving.writer()));
     let (reply, replaced) = std::sync::mpsc::sync_channel(1);
-    serving.build_new_index(std::sync::Arc::clone(&slot), None, reply);
+    serving.build_new_index(None, reply);
     // What the archive commits while the new index is built is in it when
     // it serves.
     let request = polylogue_store::fixture::authored::operator_request(
@@ -274,9 +273,8 @@ fn chains_a_new_index_will_hold_are_not_parsed_again_into_the_serving_one() {
     polylogue_store::fixture::older_parse(&serving.archive, "claude-code").unwrap();
     serving.catch_up.walk_again();
 
-    let slot = std::sync::Arc::new(std::sync::RwLock::new(serving.writer()));
     let (reply, replaced) = std::sync::mpsc::sync_channel(1);
-    serving.build_new_index(slot, None, reply);
+    serving.build_new_index(None, reply);
     let mut report = Report::default();
     serving
         .drive(&mut report, None, |engine| engine.new_index.is_none())

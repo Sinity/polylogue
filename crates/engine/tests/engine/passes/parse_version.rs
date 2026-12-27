@@ -170,10 +170,8 @@ fn a_loop_run_until_idle_ends_once_its_new_index_serves() {
     for _ in 0..2 {
         let (tx, rx) = crossbeam_channel::unbounded();
         let status = std::sync::Arc::new(SharedLoopStatus::default());
-        let serving = std::sync::Arc::new(std::sync::RwLock::new(engine.writer()));
         let (reply, answer) = std::sync::mpsc::sync_channel(1);
         tx.send(LoopMsg::NewIndex {
-            serving,
             parent: None,
             reply,
         })

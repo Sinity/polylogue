@@ -220,7 +220,7 @@ An upgrade is a version change in `status` and, when a release changed a parser 
 | no storage change | restart, continue from committed state | down for the restart |
 | a parser's version | that origin's chains become pending and are parsed again, newest first, with live files still first | each chain's earlier parse serves until its new parse replaces it; replies and `status` say how many files are being read again |
 | a dependent index group's tables or rules | the group and the groups that depend on it are emptied and computed again, newest first ([index groups](architecture.md#the-indexs-table-groups)) | the other groups serve; replies name what is missing and `status` shows the recompute with its time left |
-| the index's `base` or `parse` group | rebuilding the index: catch-up from an empty index | sessions appear newest first as their rows commit |
+| the index's `base` or `parse` group | rebuilding the index: the last week first, then everything in a second index beside it ([below](#rebuilding-the-index)) | the last week and new input are readable within minutes; older sessions when the second index takes over, and replies say so until then |
 | a supported archive format change | each file commits its declared schema and data changes with its format number at open | down for the restart |
 | an archive file newer than the binary, or in a layout the binary does not read | refused, exit 78, not restarted; the files are left as they were | down |
 | the disk failed a sync of an archive file (any time, not an upgrade) | exit 74, not restarted, refuses until the machine reboots ([Storage failure](operations.md#storage-failure)) | down |
@@ -231,9 +231,13 @@ Hooks and the browser host can leave pending records while the daemon is replace
 
 ### Rebuilding the index
 
-Run `polylogue rebuild-index` with the daemon running to rebuild a usable index. It needs room for both file sets while the replacement is built. The installed index keeps serving while capture and authored writes continue. The command reports the input and authored positions included when the replacement is installed. A read that already opened the old index finishes on those files. Its cursor expires when used on the replacement. The old files are released after their readers finish. A stop before selection leaves the installed index serving at the next start and discards the unfinished replacement.
+Run `polylogue rebuild-index` with the daemon running to rebuild a usable index. It needs room for both file sets while the replacement is built. The installed index keeps serving while capture and authored writes continue. The command reports the input and authored positions included when the replacement is installed. A read that already opened the old index finishes on those files. Its cursor expires when used on the replacement. The old files are released after their readers finish. A stop before selection leaves the installed index serving at the next start, which goes on with the unfinished replacement. Cancelling the command discards it.
 
-If there is no usable index at startup, the daemon installs an empty one and fills it with the same catch-up loop. This happens with a missing index, one from another archive, one that contains commits the archive lacks, or one whose `base` or `parse` group differs from the running version. The daemon walks the stored inputs newest first, whatever tool wrote them ([catch-up](architecture.md#one-path)). Sessions and search results become readable as they commit. A stop keeps the work already installed. Rebuilds preserve original input bytes, authored records and paid vectors.
+If there is no usable index at startup, the daemon installs an empty one and fills it with the same catch-up loop. This happens with a missing index, one from another archive, one that contains commits the archive lacks, or one whose `base` or `parse` group differs from the running version. The daemon walks the stored inputs newest first, whatever tool wrote them ([catch-up](architecture.md#one-path)). Sessions and search results become readable as they commit.
+
+Once the inputs active in the last week are taken in, the daemon weighs what is left. If at least half of the stored bytes have no parse in the serving index, and they are 1 GiB or more, it builds the full index beside the serving one, as `rebuild-index` does, and switches to it by itself. The second index is filled without composing and indexing row by row, which is what makes it faster. Until the switch the serving index takes in only new input. This needs free space of about half the stored bytes. With less, the daemon says so in its log and goes on filling the serving index, which takes longer.
+
+A stop at any point keeps the work already done: the next start goes on with both indexes. Rebuilds preserve original input bytes, authored records and paid vectors.
 
 ### Preparing an index for a newer release
 
@@ -243,7 +247,7 @@ Stop the current daemon and place the closed index and its side files in one `ge
 
 A failure before selection leaves the previous index selected. It does not undo archive format changes. Once selection succeeds, later starts of the new release use that selection. A reader that already pinned the previous files keeps them until it finishes. New requests resume when the new daemon starts listening.
 
-**Unused index files.** Every `generation-…` directory in `index/` other than the selected one, and the files of an index that is no longer selected, are deleted by the serving loop, not while the daemon opens: from its first turn after it starts serving, and again after a rebuild or a prepared selection, each turn until no reader holds them. A generation placed in `index/` is therefore deleted by the next daemon that starts without `--prepared-index` naming it; one set aside for a rollback is moved out of `index/` before that start.
+**Unused index files.** Every `generation-…` directory in `index/` other than the selected one, and the files of an index that is no longer selected, are deleted by the serving loop, not while the daemon opens (an unfinished replacement, marked by a file named `unfinished`, is kept and gone on with): from its first turn after it starts serving, and again after a rebuild or a prepared selection, each turn until no reader holds them. A generation placed in `index/` is therefore deleted by the next daemon that starts without `--prepared-index` naming it; one set aside for a rollback is moved out of `index/` before that start.
 
 ### Moving to a new layout
 

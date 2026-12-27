@@ -45,7 +45,6 @@ impl Operation for RebuildIndex {
         let sent = daemon.loop_tx.lock().is_ok_and(|sender| {
             sender
                 .send(polylogue_engine::LoopMsg::NewIndex {
-                    serving: std::sync::Arc::clone(&daemon.serving_writer),
                     parent: call.invocation.parent_lifetime(),
                     reply,
                 })

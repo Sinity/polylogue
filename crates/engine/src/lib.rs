@@ -261,6 +261,9 @@ pub struct Config {
     /// Without capture the loop parses what the archive already stores and
     /// imports what it is given.
     pub captures: bool,
+    /// The bytes not parsed in the serving index from which the loop builds
+    /// an index beside it (1 GiB): below it, filling in place ends soon.
+    pub replace_above: u64,
 }
 
 impl Config {
@@ -377,6 +380,7 @@ impl Config {
             live_every: Duration::from_secs(2),
             capture_stall_after: STALLED_AFTER,
             captures: true,
+            replace_above: 1 << 30,
         })
     }
 }
@@ -848,7 +852,6 @@ pub enum LoopMsg {
     /// Build a new index beside the serving one, which serves once it has
     /// caught up.
     NewIndex {
-        serving: Arc<std::sync::RwLock<polylogue_store::WriterSender>>,
         /// The request that asked: when it is cancelled or its deadline
         /// passes, the build is given up.
         parent: Option<Arc<polylogue_store::writer::ParentLifetime>>,
@@ -872,6 +875,11 @@ pub struct Engine {
     catch_up: catch_up::CatchUp,
     /// An empty index catching up beside the serving one, until it serves.
     new_index: Option<new_index::NewIndex>,
+    /// Whether this run's backlog was weighed against building an index
+    /// beside the serving one.
+    backlog_judged: bool,
+    /// The serving index's writer, as the daemon's requests take it.
+    serving: Arc<std::sync::RwLock<polylogue_store::WriterSender>>,
     writer: Writer,
     /// The serving index's readers.
     reads: Arc<ReadPool>,
@@ -955,6 +963,8 @@ impl Engine {
             answered,
             catch_up,
             new_index: None,
+            backlog_judged: false,
+            serving: Arc::new(std::sync::RwLock::new(writer.sender())),
             writer,
             reads,
             blobs,

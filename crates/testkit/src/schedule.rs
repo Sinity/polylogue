@@ -635,10 +635,8 @@ fn run(engine: &mut Engine, how: Run) -> Vec<polylogue_model::Failure> {
         Run::NewIndex => {
             let (tx, rx) = crossbeam_channel::unbounded();
             let status = Arc::new(SharedLoopStatus::default());
-            let serving = Arc::new(std::sync::RwLock::new(engine.writer()));
             let (reply, answer) = std::sync::mpsc::sync_channel(1);
             tx.send(LoopMsg::NewIndex {
-                serving,
                 parent: None,
                 reply,
             })

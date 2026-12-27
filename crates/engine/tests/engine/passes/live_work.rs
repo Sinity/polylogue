@@ -835,7 +835,6 @@ fn a_new_index_serves_between_ranges_of_an_active_capture() {
     let (archive, lock) = Archive::open_or_create(&w.root).unwrap();
     let stop = archive.stop().clone();
     let mut engine = Engine::new(config, archive).unwrap();
-    let serving = Arc::new(std::sync::RwLock::new(engine.writer()));
     let (tx, rx) = crossbeam_channel::unbounded();
     let status = Arc::new(SharedLoopStatus::default());
     let looping = {
@@ -854,7 +853,6 @@ fn a_new_index_serves_between_ranges_of_an_active_capture() {
     let prefix = 2 * chunk;
     let (reply, answer) = std::sync::mpsc::sync_channel(1);
     tx.send(LoopMsg::NewIndex {
-        serving,
         parent: None,
         reply,
     })

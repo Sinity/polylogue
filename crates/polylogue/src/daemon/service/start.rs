@@ -307,7 +307,6 @@ pub(crate) fn start_owned(
     }
     .map_err(|e| to_io(&e))?;
     steps.next("opening the readers");
-    let writes = engine.writer();
     let per_reader = settings
         .reader_memory_per_connection()
         .map_err(|e| to_io(&e))?;
@@ -357,7 +356,7 @@ pub(crate) fn start_owned(
             programs,
             act_reports,
         ),
-        serving_writer: Arc::new(std::sync::RwLock::new(writes)),
+        serving_writer: engine.serving_writer(),
         loop_tx: Mutex::new(tx.clone()),
         status: Arc::clone(&status),
         captures_sources: settings.captures,

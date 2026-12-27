@@ -14,9 +14,8 @@ fn a_same_cut_retry_due_during_settlement_runs_only_after_selection() {
     let before = engine.writer.archive_position();
     fault::arm("parse", "retry.jsonl", Action::Fail, 0, 1);
     fault::arm("index.new.finished", "", Action::Hold, 0, 1);
-    let serving = Arc::new(RwLock::new(engine.writer()));
     let (reply, answer) = mpsc::sync_channel(1);
-    engine.build_new_index(serving, None, reply);
+    engine.build_new_index(None, reply);
     let mut report = Report::default();
     let deadline = Some(Instant::now() + Duration::from_secs(60));
     engine
@@ -65,5 +64,119 @@ fn a_same_cut_retry_due_during_settlement_runs_only_after_selection() {
         .unwrap();
     assert_eq!(home.texts("retry"), ["pending text"]);
     assert_eq!(fault::recorded("parse").len(), 2);
+    fault::clear();
+}
+
+/// Forty files last changed before the recent week and two within it, all
+/// stored, beside an index emptied as a change of its tables leaves it.
+fn emptied_index() -> ClaudeHome {
+    let home = ClaudeHome::new();
+    let write = |session: &str, text: &str, days_ago: u64| {
+        home.append(
+            &format!("{session}.jsonl"),
+            &claude_user(&format!("u-{session}"), session, text),
+        );
+        let now = home.config(4096).clock.now_ms() as u64;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(home.file(&format!("{session}.jsonl")))
+            .unwrap()
+            .set_modified(
+                std::time::UNIX_EPOCH + Duration::from_millis(now - days_ago * 86_400_000),
+            )
+            .unwrap();
+    };
+    for n in 0..40 {
+        write(&format!("old{n}"), "older text", 30 + n);
+    }
+    write("new0", "recent text", 1);
+    write("new1", "recent text", 6);
+    {
+        let (mut engine, _lock) = engine(&home, 4096);
+        assert!(engine.run_until_idle().unwrap().errors.is_empty());
+    }
+    std::fs::remove_dir_all(home.root.join("index")).unwrap();
+    home
+}
+
+/// The directories of the indexes, and whether each is still being filled
+/// beside the serving one.
+fn generations(home: &ClaudeHome) -> Vec<(String, bool)> {
+    std::fs::read_dir(home.root.join("index"))
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.file_type().unwrap().is_dir())
+        .map(|entry| {
+            (
+                entry.file_name().into_string().unwrap(),
+                entry.path().join("unfinished").exists(),
+            )
+        })
+        .collect()
+}
+
+fn parsed(home: &ClaudeHome) -> i64 {
+    home.count("SELECT count(*) AS n FROM session")
+}
+
+/// Over an emptied index the loop first takes in the last week, then fills
+/// a second index with everything while the first one serves, and swaps. A
+/// stop in between leaves the second index, and the next start goes on
+/// with it.
+#[test]
+fn a_large_backlog_is_filled_beside_the_recent_sessions_and_across_a_stop() {
+    fault::clear();
+    let home = emptied_index();
+    fault::arm("index.new.finished", "", Action::Hold, 0, 1);
+    let deadline = || Some(Instant::now() + Duration::from_secs(60));
+    let left = {
+        let (mut engine, _lock) = engine(&home, 4096);
+        engine.config.replace_above = 1;
+        // The archive is unchanged: only stored originals are read.
+        engine.config.captures = false;
+        engine
+            .drive(&mut Report::default(), deadline(), |engine| {
+                matches!(&engine.new_index, Some(NewIndex { state: State::Online(index), .. })
+                    if index.writer.sender().read_pool(1, 1 << 20).unwrap().reader().unwrap()
+                        .query("SELECT count(*) AS n FROM parse_state", &[]).unwrap()[0]["n"]
+                        .as_i64().unwrap() >= 5)
+            })
+            .unwrap();
+        engine
+            .drive(&mut Report::default(), deadline(), |_| {
+                home.texts("new0") == ["recent text"] && home.texts("new1") == ["recent text"]
+            })
+            .unwrap();
+        assert!(
+            engine.new_index.is_some(),
+            "the last week became readable only with the second index"
+        );
+        assert!(
+            parsed(&home) < 42,
+            "the serving index took in the whole backlog"
+        );
+        let unfinished: Vec<_> = generations(&home).into_iter().filter(|(_, u)| *u).collect();
+        assert_eq!(unfinished.len(), 1);
+        fault::release();
+        unfinished[0].0.clone()
+    };
+    let (mut engine, _lock) = engine(&home, 4096);
+    engine.config.replace_above = 1;
+    engine.config.captures = false;
+    assert_eq!(home.texts("new0"), ["recent text"], "it serves at once");
+    let mut report = Report::default();
+    engine
+        .drive(&mut report, deadline(), |engine| {
+            engine.backlog_judged && engine.new_index.is_none() && engine.quiet()
+        })
+        .unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(parsed(&home), 42);
+    let selected = home.index_db().canonicalize().unwrap();
+    assert!(
+        selected.starts_with(home.root.canonicalize().unwrap().join("index").join(&left)),
+        "another index than the unfinished one serves"
+    );
+    assert!(generations(&home).iter().all(|(_, unfinished)| !unfinished));
     fault::clear();
 }
