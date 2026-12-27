@@ -48,6 +48,8 @@ pub(crate) struct Context {
     /// The range one part reads at most; a record longer than it doubles
     /// the range until it fits.
     pub chunk: u64,
+    /// The worker's share of parse memory for names between parts.
+    pub name_bytes: u64,
     pub read_memory: u64,
     /// Originals have one owner for the lifetime of the archive.
     pub originals: polylogue_store::archive::writer::ArchiveSender,

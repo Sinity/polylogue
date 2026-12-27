@@ -892,14 +892,7 @@ fn evicted_names(force: bool) {
     use std::time::Duration;
 
     let home = ClaudeHome::new();
-    // A small part fills its name budget without competition. A large
-    // part still fits until the scheduler evicts it.
-    let first = if force {
-        "x".repeat(1024)
-    } else {
-        "first".into()
-    };
-    let prefix = claude_user("first", "evicted", &first);
+    let prefix = claude_user("first", "evicted", "first");
     home.append("evicted.jsonl", &prefix);
     let (mut engine, _lock) =
         crate::import::tests::engine_with_workers(&home, prefix.len() as u64, 1);
@@ -910,7 +903,11 @@ fn evicted_names(force: bool) {
     let mut pending = engine.pending(&input).unwrap().unwrap();
     assert!(pending.go_on_from(&engine.reads).unwrap());
     let mut parse = ChainParse::new(pending, engine.writer.sender(), None);
-    let context = engine.worker_context();
+    let mut context = engine.worker_context();
+    if !force {
+        // Exhaust the worker's allowance on the first completed row.
+        context.name_bytes = 1;
+    }
     let hand = Hand::new(engine.pool.shared(), 0);
     fault::arm("write.batch_commit", "", Action::Hold, 0, 1);
     let release = fault::ReleaseOnDrop;
@@ -966,7 +963,7 @@ fn evicted_names(force: bool) {
     engine
         .finish_catch_up(&mut crate::Report::default())
         .unwrap();
-    assert_eq!(home.texts("evicted"), [first.as_str(), "second"]);
+    assert_eq!(home.texts("evicted"), ["first", "second"]);
 }
 
 #[test]
@@ -975,9 +972,7 @@ fn publication_refused_callback_group_keeps_only_the_accepted_prefix() {
     use polylogue_model::chain::ChainState;
 
     let home = ClaudeHome::new();
-    // Keep the worker on this chain for the refused callback group.
-    let text = "valid prefix".repeat(100);
-    let first = claude_user("first", "group", &text);
+    let first = claude_user("first", "group", "valid prefix");
     let prefix = first.len() as u64;
     home.append("group.jsonl", &first);
     let (mut engine, _lock) = crate::import::tests::engine_with_workers(&home, prefix, 1);
@@ -1040,7 +1035,7 @@ fn publication_refused_callback_group_keeps_only_the_accepted_prefix() {
     assert_eq!(failed.counts().records(), 1);
     assert!(result.chain.checkpoint().current(&reader).unwrap());
     drop(reader);
-    assert_eq!(home.texts("group"), [text]);
+    assert_eq!(home.texts("group"), ["valid prefix"]);
 }
 
 #[test]

@@ -216,6 +216,12 @@ impl Roots {
     }
 
     /// The directory an origin's locations are relative to.
+    // Independent of the input range: a tiny range may name a large
+    // response. Workers have already been checked when sizing readers.
+    fn name_bytes(&self) -> u64 {
+        (self.bytes_in_flight / self.workers as u64).max(1)
+    }
+
     pub fn root(&self, root: polylogue_sources::origin::Root) -> PathBuf {
         match root.env.and_then(|var| self.tool_dirs.get(var)) {
             Some(dir) if dir.is_absolute() => dir.clone(),
@@ -899,6 +905,7 @@ impl Engine {
                 archive: archive.clone(),
                 blobs: Arc::clone(&blobs),
                 chunk: config.chunk,
+                name_bytes: config.name_bytes(),
                 read_memory,
                 originals: writer.archive().clone(),
             },
@@ -962,6 +969,7 @@ impl Engine {
             archive: self.archive.clone(),
             blobs: Arc::clone(&self.blobs),
             chunk: self.config.chunk,
+            name_bytes: self.config.name_bytes(),
             read_memory: self.config.reader_memory_per_connection().unwrap(),
             originals: self.writer.archive().clone(),
         }

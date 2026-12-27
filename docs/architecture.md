@@ -415,8 +415,9 @@ store's module documentation, not of this page.
   commits. See [parses](archive.md#parses).
 - **Readers see committed prefixes.** A first parse can publish in parts.
   Each part commits whole records together with its checkpoint. Between
-  parts an extending record parser keeps up to one read chunk of estimated
-  name state. When it reaches that budget it releases its names and reader.
+  parts an extending record parser budgets its estimated name state against
+  an equal share of the parse pool’s byte allowance. At that threshold it
+  releases its names and reader.
   Catch-up waits for publication before resolving earlier references from
   committed rows. An individual part can exceed the budget. A replacement
   publishes all its parts in one transaction. Readers cannot see statements
