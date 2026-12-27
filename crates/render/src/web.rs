@@ -225,7 +225,10 @@ fn jumps(header: &polylogue_model::read::ReadHeader, at: Option<&str>) -> Markup
     else {
         return html! {};
     };
-    if matches!(header.view, View::Overview | View::Tree | View::Live) {
+    if matches!(
+        header.view,
+        View::Overview | View::Tree | View::Time | View::Live
+    ) {
         return html! {};
     }
     let session = session.to_string();

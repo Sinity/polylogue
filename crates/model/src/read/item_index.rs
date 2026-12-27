@@ -416,6 +416,7 @@ impl ShowProfile {
             }
             View::Overview
             | View::Tree
+            | View::Time
             | View::Live
             | View::Trace
             | View::Compare

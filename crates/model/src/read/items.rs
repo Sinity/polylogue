@@ -652,6 +652,9 @@ pub struct EditView {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Card {
+    Interval {
+        interval: Box<super::Interval>,
+    },
     SavedQuery {
         item: Box<SavedQueryItem>,
     },

@@ -589,6 +589,7 @@ impl<'a, W: Write> Encoder<'a, W> {
                     self.line(&line)?;
                 }
             }
+            Card::Interval { interval } => self.line(&interval_line(interval))?,
             Card::Fields { title, figures } => {
                 self.line(title)?;
                 for figure in figures {
@@ -1443,7 +1444,7 @@ pub(crate) fn session_figure_lines(header: &ReadHeader) -> Option<Vec<String>> {
             let ms = part.get("ms")?.as_u64()?;
             let who = match part.get("party")?.as_str()? {
                 "tool" => part.get("key")?.as_str()?,
-                "human" => "you",
+                "human" => "awaiting input",
                 party => party,
             };
             Some(format!(
@@ -1665,4 +1666,17 @@ pub(crate) fn citation_text(title: Option<&str>, url: &str) -> String {
         Some(title) => format!("Source · {title} · {url}"),
         None => format!("Source · {url}"),
     }
+}
+
+pub(crate) fn interval_line(interval: &Interval) -> String {
+    let duration = interval
+        .duration_ms()
+        .map_or_else(|| interval.coverage().to_owned(), |ms| format!("{ms} ms"));
+    let tokens = interval
+        .tokens
+        .map_or_else(String::new, |n| format!(" · {n} output tokens"));
+    format!(
+        "{} · {} · {} · {}{}",
+        interval.activity, duration, interval.evidence, interval.message, tokens
+    )
 }

@@ -7,7 +7,7 @@
 mod live;
 
 use super::ordered::{Key, Rows as SessionRows};
-use super::{counts, session, span, title, tokens, triage, values, work};
+use super::{counts, session, title, tokens, triage, values, work};
 use crate::Result;
 use crate::cell::Cell;
 use crate::measure::time;
@@ -154,8 +154,6 @@ pub(crate) fn figures(conn: &Connection, pk: i64) -> Result<Figures> {
     let mut inputs = session::Spans::default();
     let mut work = work::State::default();
     let mut found = work::Found::default();
-    let mut messages = Vec::new();
-    let mut calls = Vec::new();
     let mut rows = SessionRows::after(pk, &Key::start());
     while let Some(m) = rows.next_message(conn)? {
         counts.add(&m);
@@ -172,19 +170,13 @@ pub(crate) fn figures(conn: &Connection, pk: i64) -> Result<Figures> {
                 counts.errors += 1;
                 *errors.entry(call.tool.clone()).or_default() += 1;
             }
-            calls.push(span::timed_call(call, messages.len()));
         }
-        messages.push(span::timed_message(&m));
     }
     work.end(&mut found);
     counts.compactions = conn
         .prepare_cached("SELECT count(*) FROM event WHERE session_pk = ?1 AND kind = 'compaction'")?
         .query_row([pk], |r| r.get(0))?;
-    let (timing, parties) = if messages.is_empty() {
-        time::from_events(conn, pk)?.finish()
-    } else {
-        time::calculate(&messages, &calls, CLUSTER_GAP_MS)
-    };
+    let (timing, parties) = time::compute(conn, pk, CLUSTER_GAP_MS)?;
     let facts = session::facts(conn, pk, &inputs)?;
     let (at, until, precision) = facts.last_active;
     let errors = (!errors.is_empty())

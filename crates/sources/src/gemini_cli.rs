@@ -10,7 +10,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("gemini-cli", 6);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("gemini-cli", 7);
 
 mod jsonl;
 mod tool_output;
@@ -130,10 +130,9 @@ static MESSAGE_FIELDS: Fields = Fields::new(
             Rule::ReadWhole("complete result data as written"),
         ),
         ("toolCalls[].status", Rule::Read(T::String)),
-        (
-            "toolCalls[].timestamp",
-            Rule::Excluded("the turn's time places the call"),
-        ),
+        ("toolCalls[].timestamp", Rule::Read(T::StringOrNumber)),
+        ("toolCalls[].endTimestamp", Rule::Read(T::StringOrNumber)),
+        ("toolCalls[].completedAt", Rule::Read(T::StringOrNumber)),
         (
             "toolCalls[].resultDisplay",
             Rule::ReadWhole("Gemini result display data"),
@@ -310,6 +309,32 @@ impl ExportParser for GeminiCli {
             usage: usage(m.get("tokens")),
             ..Message::new(id, sid.clone(), role, m.get("timestamp").and_then(time_of))
         };
+        for call in m.array("toolCalls").into_iter().flatten() {
+            let Some(call_id) = call.text("id") else {
+                continue;
+            };
+            let start = call.get("timestamp").and_then(time_of);
+            let end = call
+                .get("endTimestamp")
+                .or_else(|| call.get("completedAt"))
+                .and_then(time_of);
+            if start.is_some() || end.is_some() {
+                sink.push_event(Event {
+                    after: Some(message.id.clone()),
+                    ..Event::new(
+                        Some(sid.clone()),
+                        "item_time",
+                        end.or(start),
+                        serde_json::json!({
+                            "item_id":call_id,"item_type":"tool_call","message_id":message.id,
+                            "started_at_ms":start.map(crate::time::SourceTime::unix_ms),
+                            "completed_at_ms":end.map(crate::time::SourceTime::unix_ms),
+                            "start":start,"end":end
+                        }),
+                    )
+                });
+            }
+        }
         sink.push_message(polylogue_model::IdKind::Native, message);
         sink.records.record(&kind, &RecordOutcome::Used);
         Ok(())

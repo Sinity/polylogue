@@ -24,10 +24,10 @@ pub const BASE_VERSION: u32 = 2;
 /// the layout of parse rows and content groups, and how session rows are
 /// composed, including active paths, duplicates and transcript layout.
 /// A change to a single parser moves its origin's version instead.
-pub const PARSE_ROWS_VERSION: u32 = 17;
+pub const PARSE_ROWS_VERSION: u32 = 18;
 /// `summary.rs`: the summary tables; each independently invalidated session
 /// summary keeps its own version there, the ordered summaries one together.
-pub const SUMMARY_TABLES_VERSION: u32 = 6;
+pub const SUMMARY_TABLES_VERSION: u32 = 7;
 /// `places.rs`: how statements about directories compose over time.
 pub const PLACES_VERSION: u32 = 1;
 /// `summary/live.rs`: what live events make of running sessions.

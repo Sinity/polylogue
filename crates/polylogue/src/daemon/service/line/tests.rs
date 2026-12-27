@@ -1450,7 +1450,7 @@ fn kept_paged_measure_follows_every_page_with_its_original_population() {
         30,
         2,
     );
-    let query = "sessions | measure compare:origin";
+    let query = "sessions | measure contrast:origin";
     let first = listing_value(&d, query);
     assert!(
         first["next"].is_string(),

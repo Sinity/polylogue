@@ -6,6 +6,7 @@ pub struct NoArguments {}
 
 pub mod acts;
 pub mod browser;
+pub mod measures;
 pub mod complete {
     //! Completion of a query, or of a setting's key or value, uses the shared
     //! replacement span and candidate type.

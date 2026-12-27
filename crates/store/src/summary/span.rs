@@ -39,9 +39,141 @@ pub(crate) struct State {
     with_code: SpanCalculation,
     /// A call of the session, shown or not, was run by a script.
     script: bool,
+    recorded_clocks: bool,
+    stream: Stream,
     /// The earliest and latest event time, the clocks of a session
     /// without messages of its own.
     events: Option<(i64, i64)>,
+}
+
+use crate::measure::time::intervals::{Events, Rows, call_fact, check, gap};
+
+/// The only boundary information needed to emit a suffix. An edit that
+/// outlives a check stays pending for the first check after its end.
+#[derive(Default, Serialize, Deserialize)]
+struct Stream {
+    previous: Option<Message>,
+    coarse: bool,
+    ordinal: usize,
+    edits: Vec<(usize, i64)>,
+}
+
+struct Replay<'a> {
+    events: &'a Events,
+    turn: Option<String>,
+    messages: &'a mut Vec<Message>,
+    tools: &'a mut Vec<Tool>,
+}
+
+fn coarse_clock(m: &MessageRow) -> bool {
+    matches!(
+        m.at_precision.as_deref(),
+        Some("day" | "month" | "bounded" | "minute" | "year")
+    )
+}
+
+impl Stream {
+    fn push(&mut self, m: &MessageRow, mut replay: Option<Replay<'_>>, out: &mut Output) {
+        let message = timed_message(m);
+        let coarse = coarse_clock(m);
+        if let Some(previous) = &self.previous {
+            let completion = replay
+                .as_ref()
+                .and_then(|r| r.events.completed.get(&previous.id).copied());
+            let mut fact = gap(previous, &message, m.output_tokens, completion);
+            if self.coarse || coarse {
+                fact.party = crate::measure::time::Party::Unattributed;
+                fact.activity = "unobserved".into();
+                fact.evidence = "coarse_clock".into();
+                fact.tokens = None;
+            }
+            out.intervals.push(fact);
+            self.ordinal += 1;
+        }
+        for call in &m.calls {
+            if replay.is_some() && !call.counted {
+                continue;
+            }
+            let mut tool = timed_call(call, replay.as_ref().map_or(0, |r| r.messages.len()));
+            let item = replay
+                .as_ref()
+                .and_then(|r| r.events.item(r.turn.clone(), call, &message.id));
+            let mut fact = call_fact(&message, &mut tool, call, item);
+            if coarse && item.is_none() {
+                fact.evidence = "coarse_clock".into();
+                tool.start = None;
+            }
+            if call.command.as_deref().is_some_and(check)
+                && let Some(start) = fact.start
+            {
+                self.edits.retain(|&(ordinal, end)| {
+                    if end > start {
+                        return true;
+                    }
+                    out.check_links
+                        .push((ordinal, Some(format!("{}#{}", message.id, call.position))));
+                    false
+                });
+            }
+            if matches!(call.action.as_deref(), Some("file_edit" | "file_write"))
+                && fact.duration_ms().is_some()
+                && let Some(end) = fact.end
+            {
+                self.edits.push((self.ordinal, end));
+            }
+            out.intervals.push(fact);
+            self.ordinal += 1;
+            if let Some(r) = &mut replay {
+                r.tools.push(tool);
+            }
+        }
+        if let Some(r) = replay {
+            r.messages.push(message.clone());
+        }
+        self.previous = Some(message);
+        self.coarse = coarse;
+    }
+}
+
+pub(crate) fn read_rows(conn: &rusqlite::Connection, pk: i64) -> Result<Rows> {
+    use super::ordered::{Key, Rows as OrderedRows};
+    let mut source = OrderedRows::after(pk, &Key::start());
+    let events = Events::read(conn, pk)?;
+    let mut stream = Stream::default();
+    let mut out = Output::default();
+    let (mut messages, mut tools) = (Vec::new(), Vec::new());
+    let mut turn = conn.prepare_cached(
+        "SELECT json_extract(attrs_json,'$.attrs.turn_id') FROM message WHERE pk=?",
+    )?;
+    while let Some(m) = source.next_message(conn)? {
+        if !m.own {
+            continue;
+        }
+        let turn = if m.calls.is_empty() {
+            None
+        } else {
+            turn.query_row([m.pk], |row| row.get(0))?
+        };
+        stream.push(
+            &m,
+            Some(Replay {
+                events: &events,
+                turn,
+                messages: &mut messages,
+                tools: &mut tools,
+            }),
+            &mut out,
+        );
+    }
+    for (ordinal, target) in out.check_links {
+        out.intervals[ordinal].next_check = target;
+    }
+    Ok(Rows {
+        messages,
+        tools,
+        facts: out.intervals,
+        completed: !events.completed.is_empty(),
+    })
 }
 
 /// The calculation up to its last settled message, and the rows after it.
@@ -81,7 +213,12 @@ struct CallPlacement {
 impl CallPlacement {
     fn add(&mut self, call: &CallRow) {
         self.waiting |= !call.paired;
-        if let Some(end) = call.result.as_ref().and_then(|r| r.own_at) {
+        if let Some(end) = call
+            .result
+            .as_ref()
+            .and_then(|r| r.own_at)
+            .or(call.result_at)
+        {
             self.latest_end = self.latest_end.max(Some(end));
         }
         if let Some(result) = &call.result
@@ -149,7 +286,13 @@ pub(super) fn timed_call(call: &CallRow, message_index: usize) -> Tool {
             call.command_norm.as_deref(),
         ),
         start: call.at,
-        end: call.result.as_ref().and_then(|r| r.own_at),
+        end: if call.background && !call.paired {
+            None
+        } else if call.background && call.result.is_none() {
+            call.result_at
+        } else {
+            call.result.as_ref().and_then(|r| r.own_at)
+        },
         paired: call.paired,
         failed: call.outcome == "error",
     }
@@ -304,16 +447,17 @@ impl SpanCalculation {
 impl OrderedSummary for SessionSpan {
     type State = State;
     const NAME: &'static str = "session_span";
-    const VERSION: i64 = 5;
+    const VERSION: i64 = 6;
 
     fn step(
         state: &mut State,
         row: &SessionRow,
         _: &Context<'_>,
-        _: &mut Output,
+        out: &mut Output,
     ) -> Result<ResumeCheck> {
         match row {
             SessionRow::Event(e) => {
+                state.recorded_clocks |= matches!(e.kind.as_str(), "item_time" | "task_complete");
                 if let Some(at) = e.at {
                     state.events = Some(match state.events {
                         Some((a, b)) => (a.min(at), b.max(at)),
@@ -324,6 +468,10 @@ impl OrderedSummary for SessionSpan {
             SessionRow::Message(m) => {
                 state.script |= m.calls.iter().any(|c| c.run_by_script);
                 if m.own {
+                    state.recorded_clocks |= coarse_clock(m);
+                    if !state.script && !state.recorded_clocks {
+                        state.stream.push(m, None, out);
+                    }
                     return Ok(state.with_code.add(m, |_| true));
                 }
             }
@@ -336,11 +484,22 @@ impl OrderedSummary for SessionSpan {
     }
 
     fn end(state: &State, cx: &Context<'_>, out: &mut Output) -> Result<()> {
-        if state.script {
-            let span = crate::measure::time::compute(cx.conn, cx.session_pk, CLUSTER_GAP_MS)?;
+        if state.script || state.recorded_clocks {
+            let (span, facts) =
+                crate::measure::time::derive(cx.conn, cx.session_pk, CLUSTER_GAP_MS)?;
+            out.intervals = facts;
+            out.check_links.clear();
             out.span = Some(Box::new(span));
             return Ok(());
         }
+        out.interval_first = state.stream.ordinal - out.intervals.len();
+        out.check_links.extend(
+            state
+                .stream
+                .edits
+                .iter()
+                .map(|(ordinal, _)| (*ordinal, None)),
+        );
         let part = &state.with_code;
         let whole = part.whole();
         let whole = match state.events {

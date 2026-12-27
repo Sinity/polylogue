@@ -313,6 +313,8 @@ CREATE UNIQUE INDEX block_sparse_source_position ON block(message_pk, source_pos
 
 -- One tool call paired with its result inside its session.
 CREATE TABLE tool_call (
+  background INTEGER NOT NULL DEFAULT 0,
+  poll INTEGER NOT NULL DEFAULT 0,
   pk                INTEGER PRIMARY KEY,
   session_pk        INTEGER NOT NULL,
   call_block_pk     INTEGER NOT NULL UNIQUE REFERENCES block(pk),

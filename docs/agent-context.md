@@ -203,3 +203,8 @@ One kind of advisory exists: a prompt naming a file path (a token with `/` or a 
 - At most one advisory appears per prompt, with a 10-minute cooldown per recipient session, held in daemon memory. The receiving session may not have been captured yet: history matching uses its supplied identity, not a lookup of captured sessions. The annotation revision and file target of an advisory are recorded in its delivery's `refs`; that pair is offered only once to that session among its recorded advisories, including one whose receipt is still queued. An advisory whose receipt never arrived is not recorded, and its pair may be offered again after the cooldown. After the cooldown a different pair may trigger; a newly judged revision is a different pair.
 - Hooks call the hidden `internal advisory` operation with the prompt, directory and session ([interfaces.md](interfaces.md#operation-table)). Its delivery event is `advice`. Preparation records nothing and starts the cooldown; the hook's receipt for output it wrote records the advisory as `delivered`.
 - Advisories never block: preparation is capped at 20 ms, intersected with the caller's bound, or the hook says nothing. Cold or incomplete selection also fails open. Prompts without file path tokens make no advisory request; archived-session references take precedence and get the brief of a session.
+
+Command durations in a directory brief come from the selected sessions'
+latest tool intervals. Missing results and unusable clocks have distinct
+counts. A compound command has one enclosing duration. Its components
+receive no inferred share.

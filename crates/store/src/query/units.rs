@@ -559,6 +559,14 @@ fn not_withdrawn(a: &Aliases) -> String {
     format!("NOT {}", fields::withdrawn_annotation(&a.row))
 }
 
+fn intervals_from(a: &Aliases) -> String {
+    format!(
+        "session_interval {r} JOIN session {s} ON {s}.pk={r}.session_pk AND {}",
+        crate::session_sql::current(&a.s, "session_span"),
+        r = a.row,
+        s = a.s
+    )
+}
 fn turns_from(a: &Aliases) -> String {
     format!(
         "{} {r} JOIN session {s} ON {s}.pk = {r}.session_pk",
@@ -708,6 +716,11 @@ pub fn turns() -> String {
            (g.answer IS NULL AND g.turn=max(g.turn) OVER (PARTITION BY g.session_pk)) AS abandoned,
            sum({input_tokens}) AS input_tokens,sum({output_tokens}) AS output_tokens,
            sum({reasoning_tokens}) AS reasoning_tokens,
+           sum(CASE WHEN m.written_by='model' AND coalesce(m.on_active_path,1) AND json_type(m.attrs_json,'$.production.thinking_ms')='integer' THEN json_extract(m.attrs_json,'$.production.thinking_ms') END) AS thinking_ms,
+           sum(CASE WHEN m.written_by IN ('human','model') AND coalesce(m.on_active_path,1) THEN
+               (SELECT coalesce(sum(pl_text_length(pl_text_at(pl_group_body(cg.body,cg.at,cg.length),t.start,t.length))),0)
+                FROM block b JOIN text t ON t.id=b.text_id JOIN content_group cg ON cg.id=t.group_id
+                WHERE b.message_pk=m.pk AND b.kind='text') END) AS chars,
            sum({cost}) AS cost_nusd,sum({unpriced}) AS unpriced_responses,NOT max({unknown_cost}) AS cost_complete
          FROM bounds g JOIN message m ON m.session_pk=g.session_pk AND m.duplicate_of IS NULL
            AND (m.session_order,m.id)>=(CASE WHEN g.first_turn THEN X'' ELSE g.first_order END,CASE WHEN g.first_turn THEN '' ELSE g.first_id END)

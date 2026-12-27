@@ -157,6 +157,7 @@ pub(crate) struct MessageRow {
     /// The exclusive end of its time's period, when the time is a period.
     pub at_until: Option<i64>,
     pub at_precision: Option<String>,
+    pub output_tokens: Option<i64>,
     pub words: i64,
     pub stop_reason: Option<String>,
     pub duplicate: bool,
@@ -177,8 +178,13 @@ pub(crate) struct BlockRow {
 
 /// A tool call of a message, with its result's place.
 pub(crate) struct CallRow {
+    pub background: bool,
+    pub poll: bool,
     pub pk: i64,
     pub block_pk: i64,
+    pub position: i64,
+    pub call_id: Option<String>,
+    pub result_at: Option<i64>,
     /// `None` when the source does not name the tool.
     pub tool: Option<String>,
     pub action: Option<String>,
@@ -194,10 +200,6 @@ pub(crate) struct CallRow {
     /// A result names the call.
     pub paired: bool,
     /// Whether it counts as an action ([`crate::session_sql::counts_as_action`]).
-    #[cfg_attr(
-        not(any(test, feature = "fixture")),
-        expect(dead_code, reason = "only the comparison of the figures reads it yet")
-    )]
     pub counted: bool,
     /// The result's message, when the call has a result and it is stored.
     pub result: Option<ResultRow>,
@@ -896,7 +898,7 @@ impl Rows {
                 "SELECT m.pk, m.id, m.session_order, m.written_by, m.prompt_kind, m.model,
                             m.at, m.words, m.stop_reason, m.duplicate_of IS NOT NULL,
                             {},
-                            m.at_until, m.at_precision{columns}
+                            m.at_until, m.at_precision,m.output_tokens{columns}
                      FROM message m INDEXED BY message_session {join}
                      WHERE m.session_pk = ?1",
                 crate::session_sql::own_messages("m", None)
@@ -920,6 +922,7 @@ impl Rows {
                         prompt_kind: r.get(4)?,
                         model: r.get(5)?,
                         at: r.get(6)?,
+                        output_tokens: r.get(13)?,
                         words: r.get(7)?,
                         stop_reason: r.get(8)?,
                         duplicate,
@@ -1007,8 +1010,10 @@ impl Rows {
                     "SELECT t.pk, t.call_block_pk, t.tool, t.action, t.command, t.command_norm,
                             t.run_by_script, coalesce(t.at, ?2), t.outcome,
                             rm.session_order, rm.id,
-                            CASE WHEN {} THEN coalesce(t.result_at, rm.at) END,
-                            t.result_message_id IS NOT NULL, t.directory, t.path, {}, rm.on_active_path IS 0
+                            CASE WHEN {} THEN CASE WHEN t.background THEN t.result_at ELSE coalesce(t.result_at, CASE WHEN rm.at_precision IS NULL OR rm.at_precision IN ('instant','second') THEN rm.at END) END END,
+                            (t.result_message_id IS NOT NULL OR (t.background AND t.result_at IS NOT NULL))
+                              AND t.outcome_reason IS NOT 'running_in_background', t.directory, t.path, {}, rm.on_active_path IS 0,
+                            b.position,t.call_id,t.result_at,t.background,t.poll
                      FROM block b CROSS JOIN tool_call t ON t.call_block_pk = b.pk
                      LEFT JOIN message rm ON rm.id = t.result_message_id
                      WHERE b.message_pk = ?1 AND t.session_pk = ?3
@@ -1021,6 +1026,11 @@ impl Rows {
                     Ok(CallRow {
                         pk: r.get(0)?,
                         block_pk: r.get(1)?,
+                        position:r.get(17)?,
+                        call_id:r.get(18)?,
+                        result_at:r.get(19)?,
+                        background:r.get(20)?,
+                        poll:r.get(21)?,
                         tool: r.get(2)?,
                         action: r.get(3)?,
                         directory: r.get(13)?,

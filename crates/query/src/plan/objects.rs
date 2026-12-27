@@ -131,7 +131,7 @@ fn edge_key(edge: &QueryEdge) -> String {
 /// identity both give it.
 struct Identified {
     query_id: QueryId,
-    normal_form: serde_json::Value,
+    normal_form: query_language::depth::NormalForm,
     parameters: BTreeMap<String, String>,
 }
 fn identified(
@@ -139,7 +139,8 @@ fn identified(
     catalog: &Catalog,
     asked: &AskedFields,
 ) -> Result<Identified, QueryError> {
-    let normal_form = identity::normal_form(query, catalog).map_err(language)?;
+    let normal_form =
+        query_language::depth::NormalForm(identity::normal_form(query, catalog).map_err(language)?);
     let parameters = asked::parameters(&normal_form, asked)?;
     Ok(Identified {
         query_id: identity::query_id_from_normal_form(&normal_form, &parameters)
@@ -154,7 +155,6 @@ pub(super) fn query_id(
     asked: &AskedFields,
 ) -> Result<QueryId, QueryError> {
     let identified = identified(query, catalog, asked)?;
-    query_language::depth::json::drop(identified.normal_form);
     Ok(identified.query_id)
 }
 /// What `query`, whose saved names are identities, is composed of.

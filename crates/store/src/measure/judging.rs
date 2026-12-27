@@ -22,14 +22,14 @@ struct Sample {
     counts: BTreeMap<Reference, Counts>,
     games: BTreeMap<(Reference, Reference), u64>,
 }
-#[derive(Default, Clone, Serialize)]
+#[derive(schemars::JsonSchema, Default, Clone, Serialize)]
 struct Counts {
     abstain: u64,
     incomparable: u64,
     insufficient_evidence: u64,
     wins: f64,
 }
-#[derive(Serialize)]
+#[derive(schemars::JsonSchema, Serialize)]
 pub struct Rank {
     reference: Reference,
     rank: Option<usize>,
@@ -40,17 +40,18 @@ pub struct Rank {
     #[serde(flatten)]
     counts: Counts,
 }
-#[derive(Serialize)]
+#[derive(schemars::JsonSchema, Serialize)]
 pub struct Pair {
     pub references: [Reference; 2],
+    pub judge: Vec<String>,
     comparisons: u64,
 }
-#[derive(Serialize)]
+#[derive(schemars::JsonSchema, Serialize)]
 pub struct Group {
     rows: Vec<Rank>,
     pub uncertain: Vec<Pair>,
 }
-#[derive(Serialize)]
+#[derive(schemars::JsonSchema, Serialize)]
 pub struct Ranking {
     pub dimension: String,
     pub groups: Vec<Group>,
@@ -180,6 +181,7 @@ impl Sample {
                     && left[0] <= right[1]
                 {
                     uncertain.push(Pair {
+                        judge: Vec::new(),
                         references: [a.reference.clone(), b.reference.clone()],
                         comparisons: self
                             .games
@@ -244,13 +246,13 @@ pub fn ranking(reader: &Reader<'_>, selection: &Selection<'_>) -> Result<Vec<Ran
         .collect()
 }
 
-#[derive(Default, Serialize)]
+#[derive(schemars::JsonSchema, Default, Serialize)]
 pub struct Agreement {
     overall: AgreementCounts,
     fields: BTreeMap<String, AgreementCounts>,
     judge: String,
 }
-#[derive(Default, Serialize)]
+#[derive(schemars::JsonSchema, Default, Serialize)]
 struct AgreementCounts {
     compared: u64,
     agreeing: u64,

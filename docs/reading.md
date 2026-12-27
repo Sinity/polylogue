@@ -277,3 +277,10 @@ at the same offsets, found by reading them. The match describes the bytes at
 those offsets. A reader checkpoint requires separate evidence from an actual reading.
 
 It reads the record-to-bytes chain ([archive.md](archive.md#trace-data)). A trace of anything other than a message, span, block, tool call or file line is refused as an invalid query.
+
+### Time view
+
+`read --view time` on a session lists observed intervals longest first,
+then rows without a measured duration. Each card identifies its message,
+activity, clock evidence and coverage. The header's human component is time
+awaiting input. A partial interval does not establish a command duration.

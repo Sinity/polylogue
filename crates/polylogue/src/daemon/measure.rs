@@ -5,7 +5,7 @@
 //! the plain-text view and the error for an unknown name all read it.
 
 use super::Failure;
-use polylogue_render::measures as text;
+use crate::protocol::measures as reply;
 use polylogue_store::Reader;
 use polylogue_store::measure::{self, Selection, daily, quota, survival, tool_calls};
 use polylogue_store::measure::{Access, Grain, Page};
@@ -31,25 +31,63 @@ pub struct Measure {
     pub argument: Option<&'static str>,
     /// Closed series choices, for measures such as daily:tokens.
     pub metrics: &'static [&'static str],
-    pub compute: MeasureCompute,
+    compute: MeasureCompute,
     /// The answer as text for a person.
-    pub text: fn(&Value, &jiff::tz::TimeZone) -> String,
+    pub text: Text,
 }
 
-/// How a measure's data is computed.
-pub enum MeasureCompute {
-    /// In one call over the selected sessions.
-    Once(fn(&Reader<'_>, &MeasureInput<'_>) -> polylogue_store::Result<Value>),
-    /// Several statements over one membership.
-    Whole(fn(&Reader<'_>, &MeasureInput<'_>) -> polylogue_store::Result<Value>),
-    /// One page of the query's rows at a time, continued by its cursor.
-    Paged(
-        Paging,
-        fn(&Reader<'_>, &MeasureInput<'_>, Vec<Value>) -> Result<Value, Failure>,
-    ),
+pub enum Text {
+    Json,
+    Usage,
+    Failing,
+    Responses,
+    Outlook,
+    Quota,
 }
 
+// The return type of the producer also owns the published wire schema.
+// Only the transport erases it, after the measure has been computed.
+trait Producer: Sync {
+    fn schema(&self) -> schemars::Schema;
+    fn run(
+        &self,
+        reader: &Reader<'_>,
+        input: &MeasureInput<'_>,
+        rows: Vec<Value>,
+    ) -> Result<Value, Failure>;
+}
+struct Typed<T>(fn(&Reader<'_>, &MeasureInput<'_>, Vec<Value>) -> Result<T, Failure>);
+impl<T: Serialize + schemars::JsonSchema> Producer for Typed<T> {
+    fn schema(&self) -> schemars::Schema {
+        schemars::generate::SchemaSettings::draft2020_12()
+            .for_serialize()
+            .into_generator()
+            .into_root_schema_for::<T>()
+    }
+    fn run(
+        &self,
+        reader: &Reader<'_>,
+        input: &MeasureInput<'_>,
+        rows: Vec<Value>,
+    ) -> Result<Value, Failure> {
+        Ok(serde_json::to_value((self.0)(reader, input, rows)?)
+            .map_err(polylogue_store::StoreError::from)?)
+    }
+}
+enum MeasureCompute {
+    Once(&'static dyn Producer),
+    Whole(&'static dyn Producer),
+    Paged(Paging, &'static dyn Producer),
+}
 impl Measure {
+    pub fn schema(&self) -> schemars::Schema {
+        match self.compute {
+            MeasureCompute::Once(p) | MeasureCompute::Whole(p) | MeasureCompute::Paged(_, p) => {
+                p.schema()
+            }
+        }
+    }
+
     /// How the query cursor pages it; none when it answers in one call.
     pub fn paging(&self) -> Option<Paging> {
         match self.compute {
@@ -74,10 +112,6 @@ pub struct MeasureInput<'a> {
     pub metric: &'a str,
 }
 
-fn json<T: Serialize>(r: polylogue_store::Result<T>) -> polylogue_store::Result<Value> {
-    Ok(serde_json::to_value(r?)?)
-}
-
 pub static MEASURES: &[Measure] = &[
     Measure {
         name: "ranking",
@@ -86,8 +120,8 @@ pub static MEASURES: &[Measure] = &[
         grain: Grain::Annotations,
         argument: None,
         metrics: &[],
-        compute: MeasureCompute::Once(ranking),
-        text: |data, _| text::json(data),
+        compute: MeasureCompute::Once(&Typed(ranking)),
+        text: Text::Json,
     },
     Measure {
         name: "agreement",
@@ -96,14 +130,14 @@ pub static MEASURES: &[Measure] = &[
         grain: Grain::Annotations,
         argument: Some("judge"),
         metrics: &[],
-        compute: MeasureCompute::Once(|reader, input| {
-            json(measure::judging::agreement(
+        compute: MeasureCompute::Once(&Typed(|reader, input, _| {
+            Ok(measure::judging::agreement(
                 reader,
                 input.selection,
                 input.metric,
-            ))
-        }),
-        text: |data, _| text::json(data),
+            )?)
+        })),
+        text: Text::Json,
     },
     Measure {
         name: "facets",
@@ -112,8 +146,8 @@ pub static MEASURES: &[Measure] = &[
         grain: Grain::Sessions,
         argument: Some("family"),
         metrics: &[],
-        compute: MeasureCompute::Paged(Paging::Facets, facets_page),
-        text: |data, _| text::json(data),
+        compute: MeasureCompute::Paged(Paging::Facets, &Typed(facets_page)),
+        text: Text::Json,
     },
     Measure {
         name: "outlook",
@@ -122,10 +156,10 @@ pub static MEASURES: &[Measure] = &[
         grain: Grain::Sessions,
         argument: Some("provider:method"),
         metrics: &[],
-        compute: MeasureCompute::Whole(|r, x| {
-            json(measure::outlook::outlook(r, x.selection, x.now, x.metric))
-        }),
-        text: |data, _| text::outlook(data),
+        compute: MeasureCompute::Whole(&Typed(|r, x, _| {
+            Ok(measure::outlook::outlook(r, x.selection, x.now, x.metric)?)
+        })),
+        text: Text::Outlook,
     },
     Measure {
         name: "time",
@@ -133,19 +167,19 @@ pub static MEASURES: &[Measure] = &[
         whole_archive: false,
         grain: Grain::Sessions,
         argument: None,
-        metrics: &[],
-        compute: MeasureCompute::Paged(Paging::Sessions, time_page),
-        text: |data, _| text::json(data),
+        metrics: &["hour", "day"],
+        compute: MeasureCompute::Paged(Paging::Sessions, &Typed(time_page)),
+        text: Text::Json,
     },
     Measure {
-        name: "compare",
+        name: "contrast",
         help: "Recorded session fields side by side, with varying fields and unknown counts; optional comma-separated fields",
         whole_archive: false,
         grain: Grain::Sessions,
         argument: Some("fields"),
         metrics: &[],
-        compute: MeasureCompute::Paged(Paging::Sessions, compare_page),
-        text: |data, _| text::json(data),
+        compute: MeasureCompute::Paged(Paging::Sessions, &Typed(contrast_page)),
+        text: Text::Json,
     },
     Measure {
         name: "usage",
@@ -154,8 +188,8 @@ pub static MEASURES: &[Measure] = &[
         grain: Grain::Messages,
         argument: None,
         metrics: &[],
-        compute: MeasureCompute::Whole(|r, x| json(measure::usage(r, x.selection))),
-        text: |data, _| text::usage(data),
+        compute: MeasureCompute::Whole(&Typed(|r, x, _| Ok(measure::usage(r, x.selection)?))),
+        text: Text::Usage,
     },
     Measure {
         name: "responses",
@@ -164,18 +198,20 @@ pub static MEASURES: &[Measure] = &[
         grain: Grain::Messages,
         argument: Some("model"),
         metrics: &[],
-        compute: MeasureCompute::Paged(Paging::Responses, responses_page),
-        text: |data, zone| text::responses(data, zone),
+        compute: MeasureCompute::Paged(Paging::Responses, &Typed(responses_page)),
+        text: Text::Responses,
     },
     Measure {
-        name: "sessions",
-        help: "Each session's tokens and cost, own (its own responses) and with_parents (what it shows, inherited responses included)",
+        name: "hooks",
+        help: "Declared hook events, last seen, counts during the last seven days and session coverage by harness",
         whole_archive: false,
         grain: Grain::Sessions,
         argument: None,
         metrics: &[],
-        compute: MeasureCompute::Once(|r, x| json(measure::sessions(r, x.selection))),
-        text: |data, _| text::json(data),
+        compute: MeasureCompute::Once(&Typed(|r, x, _| {
+            Ok(measure::hooks::hooks(r, x.selection, x.now)?)
+        })),
+        text: Text::Json,
     },
     Measure {
         name: "quota",
@@ -184,8 +220,10 @@ pub static MEASURES: &[Measure] = &[
         grain: Grain::Sessions,
         argument: None,
         metrics: &[],
-        compute: MeasureCompute::Whole(|r, x| json(quota::quota(r, x.now, &quota_limits()))),
-        text: |data, _| text::quota(data),
+        compute: MeasureCompute::Whole(&Typed(|r, x, _| {
+            Ok(quota::quota(r, x.now, &quota_limits())?)
+        })),
+        text: Text::Quota,
     },
     Measure {
         name: "outcomes",
@@ -194,8 +232,8 @@ pub static MEASURES: &[Measure] = &[
         grain: Grain::Messages,
         argument: None,
         metrics: &[],
-        compute: MeasureCompute::Once(|r, x| json(tool_calls::outcomes(r, x.selection))),
-        text: |data, _| text::json(data),
+        compute: MeasureCompute::Once(&Typed(|r, x, _| Ok(tool_calls::outcomes(r, x.selection)?))),
+        text: Text::Json,
     },
     Measure {
         name: "shell-stages",
@@ -204,8 +242,10 @@ pub static MEASURES: &[Measure] = &[
         grain: Grain::Messages,
         argument: None,
         metrics: &[],
-        compute: MeasureCompute::Once(|r, x| json(tool_calls::pipeline_commands(r, x.selection))),
-        text: |data, _| text::json(data),
+        compute: MeasureCompute::Once(&Typed(|r, x, _| {
+            Ok(tool_calls::pipeline_commands(r, x.selection)?)
+        })),
+        text: Text::Json,
     },
     Measure {
         name: "reruns",
@@ -214,8 +254,10 @@ pub static MEASURES: &[Measure] = &[
         grain: Grain::Messages,
         argument: Some("terms"),
         metrics: &[],
-        compute: MeasureCompute::Once(|r, x| json(tool_calls::reruns(r, x.selection, x.metric))),
-        text: |data, _| text::json(data),
+        compute: MeasureCompute::Once(&Typed(|r, x, _| {
+            Ok(tool_calls::reruns(r, x.selection, x.metric)?)
+        })),
+        text: Text::Json,
     },
     Measure {
         name: "failing",
@@ -224,8 +266,10 @@ pub static MEASURES: &[Measure] = &[
         grain: Grain::Messages,
         argument: None,
         metrics: &[],
-        compute: MeasureCompute::Once(|r, x| json(tool_calls::failing_commands(r, x.selection))),
-        text: text::failing,
+        compute: MeasureCompute::Once(&Typed(|r, x, _| {
+            Ok(tool_calls::failing_commands(r, x.selection)?)
+        })),
+        text: Text::Failing,
     },
     Measure {
         name: "unanswered",
@@ -234,30 +278,26 @@ pub static MEASURES: &[Measure] = &[
         grain: Grain::Sessions,
         argument: None,
         metrics: &[],
-        compute: MeasureCompute::Whole(|r, x| {
-            json(survival::unanswered_end(r, x.selection, x.now))
-        }),
-        text: |data, _| text::json(data),
+        compute: MeasureCompute::Whole(&Typed(|r, x, _| {
+            Ok(survival::unanswered_end(r, x.selection, x.now)?)
+        })),
+        text: Text::Json,
     },
     Measure {
         name: "survival",
-        help: "Time to a session's first failed tool call, in minutes (Kaplan-Meier)",
+        help: "Time to first failed tool call in minutes or human prompts (turns), with censoring",
         whole_archive: false,
         grain: Grain::Sessions,
         argument: None,
-        metrics: &[],
-        compute: MeasureCompute::Whole(|r, x| json(survival::first_failure(r, x.selection, false))),
-        text: |data, _| text::json(data),
-    },
-    Measure {
-        name: "survival-turns",
-        help: "Time to a session's first failed tool call, in human prompts (Kaplan-Meier)",
-        whole_archive: false,
-        grain: Grain::Sessions,
-        argument: None,
-        metrics: &[],
-        compute: MeasureCompute::Whole(|r, x| json(survival::first_failure(r, x.selection, true))),
-        text: |data, _| text::json(data),
+        metrics: &["minutes", "turns"],
+        compute: MeasureCompute::Whole(&Typed(|r, x, _| {
+            Ok(survival::first_failure(
+                r,
+                x.selection,
+                x.metric == "turns",
+            )?)
+        })),
+        text: Text::Json,
     },
     Measure {
         name: "daily",
@@ -266,18 +306,22 @@ pub static MEASURES: &[Measure] = &[
         grain: Grain::Messages,
         argument: None,
         metrics: daily::DAILY_METRICS,
-        compute: MeasureCompute::Whole(|r, x| json(daily::daily(r, x.selection, x.metric, x.day))),
-        text: |data, _| text::json(data),
+        compute: MeasureCompute::Whole(&Typed(|r, x, _| {
+            Ok(daily::daily(r, x.selection, x.metric, x.day)?)
+        })),
+        text: Text::Json,
     },
     Measure {
-        name: "process",
+        name: "transitions",
         help: "Which tool call follows which, and what follows a failure",
         whole_archive: false,
         grain: Grain::Messages,
         argument: None,
         metrics: &[],
-        compute: MeasureCompute::Once(|r, x| json(tool_calls::process(r, x.selection, 20))),
-        text: |data, _| text::json(data),
+        compute: MeasureCompute::Once(&Typed(|r, x, _| {
+            Ok(tool_calls::transitions(r, x.selection, 20)?)
+        })),
+        text: Text::Json,
     },
     Measure {
         name: "rhythm",
@@ -286,8 +330,8 @@ pub static MEASURES: &[Measure] = &[
         grain: Grain::Messages,
         argument: None,
         metrics: &[],
-        compute: MeasureCompute::Once(|r, x| json(daily::rhythm(r, x.selection, x.day))),
-        text: |data, _| text::json(data),
+        compute: MeasureCompute::Once(&Typed(|r, x, _| Ok(daily::rhythm(r, x.selection, x.day)?))),
+        text: Text::Json,
     },
 ];
 
@@ -341,14 +385,14 @@ pub fn run(reader: &Reader<'_>, program: &Program, page: Page<'_>) -> Result<Out
         };
         Ok(match m.compute {
             MeasureCompute::Whole(compute) | MeasureCompute::Once(compute) => Output {
-                data: with_zone(compute(reader, &input)?, input.day),
+                data: with_zone(compute.run(reader, &input, Vec::new())?, input.day),
                 count: None,
                 next: None,
             },
             MeasureCompute::Paged(paging, assemble) => {
                 let transfer = paging.project(reader, selection, page, metric)?;
                 Output {
-                    data: assemble(reader, &input, transfer.rows)?,
+                    data: with_zone(assemble.run(reader, &input, transfer.rows)?, input.day),
                     count: Some(transfer.count),
                     next: transfer.next,
                 }
@@ -371,68 +415,75 @@ fn facets_page(
     reader: &Reader<'_>,
     _: &MeasureInput<'_>,
     mut values: Vec<Value>,
-) -> Result<Value, Failure> {
+) -> Result<reply::Facets, Failure> {
     let summary = measure::facets::summary(reader)?;
     measure::facets::weights(&mut values, &summary);
-    Ok(json!({"summary": summary, "values": values}))
+    Ok(reply::Facets {
+        summary,
+        values: rows(values)?,
+    })
 }
 
-/// One row per response; amounts travel as nano-USD and exact dollars.
+fn rows<T: serde::de::DeserializeOwned>(values: Vec<Value>) -> Result<Vec<T>, Failure> {
+    values
+        .into_iter()
+        .map(|value| {
+            serde_json::from_value(value)
+                .map_err(polylogue_store::StoreError::from)
+                .map_err(Failure::from)
+        })
+        .collect()
+}
+
 fn responses_page(
     _: &Reader<'_>,
     _: &MeasureInput<'_>,
-    rows: Vec<Value>,
-) -> Result<Value, Failure> {
-    let responses: Vec<Value> = rows
-        .into_iter()
-        .map(|mut row| {
-            if let Some(row) = row.as_object_mut() {
-                row.remove("time_order");
-                for (stored, shown) in [
-                    ("cost_nusd", "cost"),
-                    ("provider_cost_nusd", "provider_cost"),
-                ] {
-                    let amount = row
-                        .remove(stored)
-                        .and_then(|v| v.as_i64())
-                        .map(polylogue_model::money::Amount);
-                    row.insert(shown.into(), json!(amount));
-                }
-            }
-            row
-        })
-        .collect();
-    Ok(json!({ "responses": responses }))
+    values: Vec<Value>,
+) -> Result<reply::Responses, Failure> {
+    Ok(reply::Responses {
+        responses: rows(values)?,
+    })
 }
 
 fn time_page(
     reader: &Reader<'_>,
     input: &MeasureInput<'_>,
     _: Vec<Value>,
-) -> Result<Value, Failure> {
+) -> Result<reply::Time, Failure> {
     let sessions = measure::time::times(reader, input.selection)?;
-    let ids: Vec<String> = sessions.iter().map(|s| s.session.clone()).collect();
-    Ok(json!({
-        "commands": measure::time::command_times(reader, &ids, None)?,
-        "sessions": sessions,
-        "pending": measure::time::pending(reader, input.selection)?,
-        "together": measure::time::together(reader, input.selection)?,
-    }))
+    let ids = sessions
+        .iter()
+        .map(|s| s.session.clone())
+        .collect::<Vec<_>>();
+    Ok(reply::Time {
+        window: if input.metric.is_empty() {
+            None
+        } else {
+            Some(measure::time::window(
+                reader,
+                &sessions,
+                input.selection,
+                input.day,
+                input.metric == "hour",
+            )?)
+        },
+        commands: measure::time::command_times(reader, &ids, None)?,
+        sessions,
+        pending: measure::time::pending(reader, input.selection)?,
+        together: measure::time::together(reader, input.selection)?,
+    })
 }
 
-fn compare_page(
+fn contrast_page(
     reader: &Reader<'_>,
     input: &MeasureInput<'_>,
     _: Vec<Value>,
-) -> Result<Value, Failure> {
-    Ok(with_zone(
-        json(measure::comparison::compare(
-            reader,
-            input.selection,
-            input.metric,
-        ))?,
-        input.day,
-    ))
+) -> Result<measure::comparison::Comparison, Failure> {
+    Ok(measure::comparison::compare(
+        reader,
+        input.selection,
+        input.metric,
+    )?)
 }
 
 pub fn find_checked(what: &str) -> Result<(&'static Measure, &str), Failure> {
@@ -453,6 +504,13 @@ pub fn find_checked(what: &str) -> Result<(&'static Measure, &str), Failure> {
             m.name
         )));
     }
+    if matches!(m.name, "survival" | "time") && !metric.is_empty() && !m.metrics.contains(&metric) {
+        return Err(Failure::refusal(polylogue_model::Reason::UnknownChoice {
+            field: m.name.into(),
+            value: metric.into(),
+            known: m.metrics.iter().collect(),
+        }));
+    }
     Ok((m, metric))
 }
 
@@ -468,12 +526,15 @@ pub(crate) fn quota_limits() -> Vec<(&'static str, &'static [polylogue_model::Qu
 #[cfg(test)]
 mod tests;
 
-fn ranking(reader: &Reader<'_>, input: &MeasureInput<'_>) -> polylogue_store::Result<Value> {
-    let dimensions = measure::judging::ranking(reader, input.selection)?;
-    let mut result = serde_json::to_value(&dimensions)?;
-    for (i, dimension) in dimensions.iter().enumerate() {
-        for (j, group) in dimension.groups.iter().enumerate() {
-            for (k, pair) in group.uncertain.iter().enumerate() {
+fn ranking(
+    reader: &Reader<'_>,
+    input: &MeasureInput<'_>,
+    _: Vec<Value>,
+) -> Result<reply::Ranking, Failure> {
+    let mut dimensions = measure::judging::ranking(reader, input.selection)?;
+    for dimension in &mut dimensions {
+        for group in &mut dimension.groups {
+            for pair in &mut group.uncertain {
                 let mut lines = Vec::new();
                 for choice in ["@1", "@2", "tie"] {
                     let request = command_surface::RunnableRequest::new(
@@ -487,9 +548,9 @@ fn ranking(reader: &Reader<'_>, input: &MeasureInput<'_>) -> polylogue_store::Re
                             .map_err(polylogue_store::StoreError::internal)?,
                     );
                 }
-                result[i]["groups"][j]["uncertain"][k]["judge"] = json!(lines);
+                pair.judge = lines;
             }
         }
     }
-    Ok(json!({"dimensions":result}))
+    Ok(reply::Ranking { dimensions })
 }

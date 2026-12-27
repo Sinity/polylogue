@@ -45,14 +45,14 @@ fn name(id: FieldId) -> &'static str {
 
 const DEFAULT_FIELDS: &str = "origin,messages,human_prompts,words,tool_calls,errors,wall_span,clustered_time,tool_time,tool_untimed,ends_with";
 
-#[derive(Debug, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Serialize)]
 pub struct ComparedSession {
     pub session: String,
     pub values: BTreeMap<String, Value>,
     pub pending: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Serialize)]
 pub struct Comparison {
     pub sessions: Vec<ComparedSession>,
     pub varies: Vec<String>,
@@ -71,7 +71,7 @@ fn fields(options: &str) -> Result<Vec<FieldId>> {
     for field in names.split(',').map(str::trim) {
         let Some(id) = FIELDS.iter().copied().find(|&id| name(id) == field) else {
             return Err(polylogue_model::Reason::UnknownChoice {
-                field: "compare".into(),
+                field: "contrast".into(),
                 value: field.into(),
                 known: FIELDS.iter().copied().map(name).collect(),
             }

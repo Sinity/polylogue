@@ -184,11 +184,16 @@ impl MeasuredBlocks {
                 path,
                 ..
             } => {
-                // The call's row still reads its working directory.
+                // Preserve only the inputs needed to bind directory and poll facts.
                 let directory =
                     polylogue_model::place::stated_directory(*action, input).map(str::to_owned);
+                let poll = is_poll(tool.as_deref(), input).then(|| input["session_id"].take());
                 let kept = bytes(&directory);
                 *input = directory.map_or(Json::Null, |at| serde_json::json!({"workdir": at}));
+                if let Some(id) = poll {
+                    input["session_id"] = id;
+                    input["chars"] = Json::String(String::new());
+                }
                 *written_text = None;
                 bytes(call_id) + bytes(tool) + bytes(command) + bytes(path) + kept
             }
@@ -458,6 +463,7 @@ struct CompositionWork<'a, 'c> {
 /// What a tool call block states of its call's row.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct CallFacts {
+    poll: bool,
     /// The tool's name; `None` when the source does not give it.
     tool: Option<String>,
     action: &'static str,
@@ -466,6 +472,12 @@ pub(super) struct CallFacts {
     path: Option<String>,
     run_by_script: bool,
     command_norm: Option<String>,
+}
+
+fn is_poll(tool: Option<&str>, input: &Json) -> bool {
+    tool == Some("write_stdin")
+        && input["session_id"].as_i64().is_some()
+        && input["chars"].as_str() == Some("")
 }
 
 /// The call a block makes, when it is a tool call.
@@ -483,6 +495,7 @@ pub(super) fn call_facts(block: &Block) -> Option<CallFacts> {
         return None;
     };
     Some(CallFacts {
+        poll: is_poll(tool.as_deref(), input),
         tool: tool.clone(),
         action: action.as_str(),
         directory: polylogue_model::place::stated_directory(*action, input).map(str::to_owned),
@@ -1096,8 +1109,8 @@ impl<'c> CompositionWork<'_, 'c> {
                 "SELECT NOT EXISTS(SELECT 1 FROM tool_call WHERE session_pk=?1 AND pk=?2 AND NOT (
                      result_message_id IS ?3 AND result_position IS ?4 AND outcome IS ?5
                      AND outcome_reason IS ?6
-                     AND exit_code IS ?7 AND result_at IS ?8 AND reported_duration_ms IS ?9))",
-                params![session_pk, pk, columns.message(), columns.position(), columns.outcome, columns.reason, columns.exit, columns.result_at, columns.duration],
+                     AND exit_code IS ?7 AND result_at IS ?8 AND reported_duration_ms IS ?9 AND background IS ?10))",
+                params![session_pk, pk, columns.message(), columns.position(), columns.outcome, columns.reason, columns.exit, columns.result_at, columns.duration,columns.background],
             )?;
                 // The summaries read the result's message beside the call's
                 // row (its time, its place), so the call's message is reached
@@ -1112,7 +1125,7 @@ impl<'c> CompositionWork<'_, 'c> {
                 self.tx()
                     .prepare_cached(
                         "UPDATE tool_call SET result_message_id=?3,result_position=?4,outcome=?5,
-                         outcome_reason=?6,exit_code=?7,result_at=?8,reported_duration_ms=?9
+                         outcome_reason=?6,exit_code=?7,result_at=?8,reported_duration_ms=?9,background=?10
                      WHERE session_pk=?1 AND pk=?2",
                     )?
                     .execute(params![
@@ -1124,7 +1137,7 @@ impl<'c> CompositionWork<'_, 'c> {
                         columns.reason,
                         columns.exit,
                         columns.result_at,
-                        columns.duration,
+                        columns.duration,columns.background,
                     ])?;
             }
         }
@@ -1324,6 +1337,7 @@ impl<'c> CompositionWork<'_, 'c> {
 /// What a call's pairing with its result sets on its row.
 #[derive(Debug, Clone)]
 struct Pairing {
+    background: bool,
     /// The result's message and its block's position, one fact: a call has
     /// both or neither.
     result: Option<(String, i64)>,
@@ -1341,6 +1355,7 @@ impl Pairing {
     fn unpaired() -> Self {
         Self {
             result: None,
+            background: false,
             outcome: "unknown".into(),
             reason: None,
             exit: None,
@@ -1386,6 +1401,8 @@ impl Pairing {
         {
             columns.reason = None;
         }
+        columns.background =
+            background.is_some() || columns.reason.as_deref() == Some("running_in_background");
         columns
     }
 

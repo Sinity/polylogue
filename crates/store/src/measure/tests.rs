@@ -799,7 +799,7 @@ fn quota_projects_exhaustion_before_the_reset() {
 }
 
 #[test]
-fn process_keeps_transcript_order_and_outcomes_apart() {
+fn transitions_measure_matches_hand_count() {
     let mut w = WriterArchive::new();
     let calls = [
         ("cargo test", false),
@@ -812,7 +812,7 @@ fn process_keeps_transcript_order_and_outcomes_apart() {
     );
     let pool = w.reads().unwrap();
     let r = pool.reader().unwrap();
-    let p = tool_calls::process(&r, &Selection::default(), 10).unwrap();
+    let p = tool_calls::transitions(&r, &Selection::default(), 10).unwrap();
     assert_eq!((p.sessions, p.calls), (1, 3));
     assert_eq!(p.outcomes.error, 1);
     assert_eq!(p.outcomes.ok, 2);
@@ -1393,4 +1393,45 @@ fn quota_tiny_burn_lasts_to_reset() {
     assert!(cw.burn_percent_per_hour.unwrap() > 0.0);
     assert_eq!(cw.exhausted_at, None);
     assert!(cw.lasts_to_reset);
+}
+
+#[test]
+fn hooks_measure_lists_declared_events() {
+    use crate::fixture::writer::hook_event;
+    let mut archive = WriterArchive::new();
+    let id = "claude-code:hooks";
+    archive.write_sessions_with_events([(
+        session(id),
+        vec![],
+        vec![
+            hook_event(id, "SessionStart", T0),
+            hook_event(id, "SessionStart", T0 + 8 * DAY),
+        ],
+    )]);
+    let pool = archive.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let report = super::hooks::hooks(&reader, &Selection::default(), T0 + 9 * DAY).unwrap();
+    let start = report
+        .events
+        .iter()
+        .find(|row| row.harness == "claude-code" && row.event == "SessionStart")
+        .unwrap();
+    assert!(start.declared);
+    assert_eq!(
+        (
+            start.seen,
+            start.seen_recently,
+            start.last_seen,
+            start.sessions_with_event
+        ),
+        (2, 1, Some(T0 + 8 * DAY), 1)
+    );
+    for name in ["claude-code", "codex", "gemini-cli"] {
+        assert!(
+            report
+                .events
+                .iter()
+                .any(|e| e.harness == name && e.declared && e.seen == 0 && e.last_seen.is_none())
+        );
+    }
 }

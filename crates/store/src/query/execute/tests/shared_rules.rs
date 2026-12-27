@@ -628,3 +628,40 @@ fn substring_units_read_prefixes_and_phrases_by_words() {
     assert_eq!(ids("annotations where zone"), ["ozone", "zone"]);
     assert_eq!(ids(r#"annotations where "zone change""#), ["zone"]);
 }
+
+#[test]
+fn turn_thinking_ms_unknown_when_not_recorded_and_turn_chars_counts_text() {
+    let id = "codex:cost";
+    let mut response = response("codex:answer", "codex:prompt", "model", 1, 2);
+    response.blocks.push(Block::Text {
+        text: "é🦀".into()
+    });
+    response.at = polylogue_model::Timestamp::from_unix_ms(3000);
+    let f = archive_of(vec![(id, vec![prompt(id, "codex:prompt", 1000), response])]);
+    let pool = f.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let mut opts = options();
+    opts.origins.push("codex".into());
+    opts.fields = vec!["chars".into(), "thinking_ms".into()];
+    let rows = reader
+        .query_page(&crate::query::compile("turns", &opts).unwrap(), None)
+        .unwrap()
+        .rows;
+    assert_eq!(rows[0]["chars"], 11);
+    assert!(rows[0]["thinking_ms"].is_null());
+    opts.fields = vec![
+        "message".into(),
+        "start".into(),
+        "end".into(),
+        "coverage".into(),
+    ];
+    let rows = reader
+        .query_page(
+            &crate::query::compile("intervals where party:model", &opts).unwrap(),
+            None,
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["coverage"], "observed");
+}
