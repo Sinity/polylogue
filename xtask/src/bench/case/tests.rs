@@ -1,5 +1,6 @@
 use super::*;
-use crate::bench::appends::{plan, read_trace};
+use crate::bench::appends::{Delivery, apply, cut_to_start, plan, read_trace};
+use crate::bench::archive_sample::read_only;
 use crate::bench::results::{Figures, Results};
 use crate::bench::sample::Sample;
 use polylogue_testkit::{Morrow, MorrowSet};
@@ -67,6 +68,57 @@ fn case_growing_replays_as_appends_of_whole_records() {
             assert!(text.len() >= 40_000);
         }
         assert_eq!(indexed(dir, "SELECT count(*) FROM session"), 1);
+    }
+}
+
+/// The replay times a write by the capture the engine records for it. A
+/// file growing in place and a compressed one are recorded differently.
+#[test]
+fn case_growing_is_seen_arriving_in_the_engines_own_archive() {
+    for compressed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let case = CaseArgs {
+            compressed,
+            ..args(Shape::Growing, 40_000, dir.path())
+        };
+        run(&case).expect("a case");
+        let at = dir.path().join("case");
+        let sample = Sample::load(&at).expect("an ordinary sample");
+        let plan = plan(&read_trace(&at.join("trace.jsonl")).unwrap(), &sample.sizes);
+        let home = dir.path().join("home");
+        for path in plan.start_sizes.keys() {
+            fs::create_dir_all(home.join(path).parent().unwrap()).unwrap();
+            fs::copy(at.join("home").join(path), home.join(path)).unwrap();
+        }
+        cut_to_start(&home, &plan).unwrap();
+        let archive = Morrow {
+            root: dir.path().join("archive"),
+            home,
+            dir,
+            set: MorrowSet::Live,
+        };
+        let (mut engine, _lock) = archive.engine();
+        engine.run_until_idle().expect("the file as it began");
+        let db = read_only(&archive.root.join("archive/inputs.db")).unwrap();
+        let position = || {
+            db.query_row("SELECT max(commit_number) FROM revision", [], |row| {
+                row.get::<_, u64>(0)
+            })
+            .unwrap()
+        };
+        let mut delivery =
+            Delivery::new(&json!({"index": {"installed": {"position": position()}}})).unwrap();
+        for (event, second) in plan.events.iter().zip(1u32..) {
+            let target = archive.home.join(&event.path);
+            apply(&at.join("home").join(&event.path), &target, event).unwrap();
+            delivery.written(&target, f64::from(second)).unwrap();
+            engine.run_until_idle().expect("a pass after the append");
+            delivery
+                .observe(&db, position(), f64::from(second) + 0.5)
+                .unwrap();
+            assert_eq!(delivery.remaining(), 0, "compressed: {compressed}");
+        }
+        assert_eq!(delivery.delays, [0.5; 4], "compressed: {compressed}");
     }
 }
 

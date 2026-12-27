@@ -148,13 +148,13 @@ To check a population, or any other archive, take its census and compare; the co
 cargo xtask bench fit --census OTHER_CENSUS --against profile.json
 ```
 
-**Cases.** `bench case SHAPE --bytes SIZE --out DIR` writes one behaviour that makes readers slow, as a sample for `bench cold`, with everything but the size fixed: `growing` (a Codex rollout and a `trace.jsonl` of `--repeat` appends of `--append` bytes for `bench appends --trace`; `--repeated` repeats one text, `--compressed` writes zstd frames), `prefix` (a session copied by `--repeat` resumes), `tail` (one tool output of that size) and `media` (one image in `--repeat` messages). `--max-bytes` (256M) is checked before anything is written. Run a workload on two or more sizes, then
+**Bounded pathologies.** `bench case SHAPE --bytes SIZE --out DIR` writes one behaviour that makes readers slow, as a sample for `bench cold`, with everything but the size fixed: `growing` (a Codex rollout and a `trace.jsonl` of `--repeat` appends of `--append` bytes for `bench appends --trace`; `--repeated` repeats one text, `--compressed` writes zstd frames), `prefix` (a session copied by `--repeat` resumes), `tail` (one tool output of that size) and `media` (one image in `--repeat` messages). `--max-bytes` (256M) is checked before anything is written. Run a workload on two or more sizes, then
 
 ```sh
 cargo xtask bench exponent RESULTS_SMALL.json RESULTS_LARGE.json
 ```
 
-reports each cost's exponent against the sample's bytes, 1 being proportional, and fails above `--limit` (1.3). A fixed start-up cost lowers an exponent, so use sizes at which the case dominates. A rewrite with other bytes is not a case: `bench appends` takes every byte from the sample's final file.
+reports each cost's exponent against the sample's bytes, 1 being proportional, and fails above `--limit` (1.3). A fixed start-up cost lowers an exponent, so use sizes at which the case dominates. `bench appends` flushes the whole machine before and after the replay, so run nothing else that writes. A rewrite with other bytes cannot be replayed: it takes every byte from the sample's final file.
 
 A slice does not scale linearly to the whole archive. Against a full-archive reindex of the same build cut at one hour (20 December 2026), a 5% slice cut at its share of that hour did 1.6 to 2 times the work per second (CPU, database steps, pages written) and 2.4 times the messages, because the stages bound by the archive's size (the blob catalog, reads, checkpoints) shrink with it. Predict a figure from two slice sizes of one seed and build, fitting its rate against logical bytes as a power law: on that day this predicted writer CPU, database steps and pages within 8 to 30%. Message counts and bytes read in the first minutes of a run were not predicted (0.14 and 2.5 times), since the largest component is half of a few-percent slice's messages and when catch-up reaches it decides the early count; judge those from converged runs, not cut ones.
 

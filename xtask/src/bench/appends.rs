@@ -328,8 +328,10 @@ impl Delivery {
         self.latest.len()
     }
 
-    /// Examine each newly indexed observation once. An intermediate write
-    /// that discovery skipped contributes no invented latency sample.
+    /// Examine each newly indexed capture once: an observation, or, for a
+    /// file that grew where it was last observed, only its new revision.
+    /// An intermediate write that discovery skipped contributes no invented
+    /// latency sample.
     pub(super) fn observe(
         &mut self,
         db: &rusqlite::Connection,
@@ -342,7 +344,13 @@ impl Delivery {
         let mut query = db.prepare_cached(
             "SELECT path_bytes, file_inode, file_length, file_ctime_ns FROM observation
              WHERE commit_number > ?1 AND commit_number <= ?2 AND length IS NOT NULL
-               AND file_inode IS NOT NULL AND file_length IS NOT NULL AND file_ctime_ns IS NOT NULL"
+               AND file_inode IS NOT NULL AND file_length IS NOT NULL AND file_ctime_ns IS NOT NULL
+             UNION
+             SELECT o.path_bytes, o.file_inode, r.length, r.file_ctime_ns
+             FROM revision r JOIN observation o ON o.id =
+               (SELECT max(id) FROM observation WHERE input = r.input AND commit_number <= r.commit_number)
+             WHERE r.commit_number > ?1 AND r.commit_number <= ?2 AND r.kind = 'appended'
+               AND o.file_inode IS NOT NULL AND r.file_ctime_ns IS NOT NULL",
         )?;
         let mut rows = query.query([self.through, through])?;
         while let Some(row) = rows.next()? {
@@ -529,7 +537,7 @@ pub fn run(
     written_back();
     let before: Accounting = unit.accounting();
     let mut delivery = Delivery::new(&before_append)?;
-    let db = super::archive_sample::read_only(&run.archive.join("inputs.db"))?;
+    let db = super::archive_sample::read_only(&run.archive.join("archive/inputs.db"))?;
     let (send, polls) = mpsc::channel();
     let mut sent = delivery.through;
     let (stop, stopped) = mpsc::channel::<()>();
