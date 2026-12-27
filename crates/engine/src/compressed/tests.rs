@@ -1343,6 +1343,20 @@ fn repeated_media_across_rollout_extents() {
     std::fs::write(dir.join("rollout-fork.jsonl.zst"), &encoded).unwrap();
     let pass = e.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
+    // Even the one-byte append proves the whole old prefix. A repeated
+    // media range need only be read from its segment once in this pass.
+    let verified = pass.file_capture;
+    assert_eq!(
+        verified.provider_prefix_bytes,
+        (first.len() + more.len() - 1) as u64
+    );
+    assert!(verified.prefix_encoded_reused_bytes > 0);
+    eprintln!(
+        "media append prefix={} encoded={} reused={}",
+        verified.provider_prefix_bytes,
+        verified.prefix_encoded_bytes,
+        verified.prefix_encoded_reused_bytes
+    );
     let id = "codex:rollout:parent@test-machine";
     // A copy ending inside the media is an observation of a prefix.
     let cut = first.len() - 230_000;
