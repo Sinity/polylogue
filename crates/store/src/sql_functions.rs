@@ -277,6 +277,12 @@ pub(crate) fn register_with_prices(
         FLAGS,
         Percentile::<i64> { order: i64::cmp },
     )?;
+    conn.create_scalar_function("pl_annotation_hash", 1, FLAGS, |ctx| {
+        let value = ctx.get::<Option<String>>(0)?;
+        Ok(value
+            .and_then(|json| serde_json::from_str::<String>(&json).ok())
+            .map(|body| blake3::hash(body.as_bytes()).as_bytes().to_vec()))
+    })?;
     conn.create_scalar_function("pl_has_vector", 1, FunctionFlags::SQLITE_UTF8, |ctx| {
         let Some(hash) = ctx.get::<Option<Vec<u8>>>(0)? else {
             return Ok(None);

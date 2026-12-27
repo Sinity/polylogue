@@ -97,6 +97,50 @@ impl<'a> Compiler<'a> {
                 parts.where_sql = roots;
             }
         }
+        // Exclude the seed at the result grain. Filtering physical rows
+        // earlier would let another family member bring the seed back.
+        if let Some(seed) = selection
+            .semantic
+            .as_ref()
+            .and_then(|near| polylogue_query::selection::stored_seed(&near.text))
+        {
+            use polylogue_model::Reference;
+            let scope = &parts.scope;
+            let a = &scope.a;
+            parts.counted_by_hits = false;
+            match (scope.unit, seed) {
+                (Unit::Sessions, Reference::Session(id)) => {
+                    let id = self.bind(Param::Text(id.to_string()));
+                    let excluded = if self.is_logical(scope) {
+                        format!(
+                            "(SELECT {} FROM session seed WHERE seed.id = {id})",
+                            fields::logical_root_id("seed")
+                        )
+                    } else {
+                        id
+                    };
+                    parts
+                        .where_sql
+                        .push(format!("{}.id IS NOT {excluded}", a.s));
+                }
+                (Unit::Messages, Reference::Message(id)) => parts.where_sql.push(format!(
+                    "{}.id <> {}",
+                    a.m,
+                    self.bind(Param::Text(id.to_string()))
+                )),
+                (Unit::Annotations, Reference::Annotation(id)) => {
+                    let root = self.bind(Param::Text(id.root));
+                    let revision = id.revision.map_or_else(
+                        || fields::current_annotation(&a.row),
+                        |id| format!("{}.id = {}", a.row, self.bind(Param::Text(id))),
+                    );
+                    parts
+                        .where_sql
+                        .push(format!("NOT ({}.root = {root} AND {revision})", a.row));
+                }
+                _ => {}
+            }
+        }
         self.apply_transform_spans(selection, stages, &mut parts)?;
         let count_relation = self.finish_conditions(selection, &mut parts)?;
         let recursive = parts.matched.as_ref().is_some_and(|m| m.recursive);

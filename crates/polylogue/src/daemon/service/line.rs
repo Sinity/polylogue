@@ -96,6 +96,11 @@ impl Operation for Line {
                 saved = Some(text.trim().to_owned());
                 *text = query;
                 call.runs_query(text);
+            } else if !standalone_brief(&rows)
+                && let Some(query) = plain_search(text)
+            {
+                *text = query;
+                call.runs_query(text);
             }
         }
         if let Some(failure) = refused_surface(&rows, call)? {
@@ -389,6 +394,37 @@ fn streams_read(rows: &Rows) -> bool {
             matches!(step,
         Step::Read(read) if read.follow || read.delivery.streams())
         })
+}
+
+/// A bare search on the command line, MCP or web uses the same order as
+/// an explicit fusion. Restrict both lists before assigning their ranks.
+fn plain_search(text: &str) -> Option<String> {
+    use polylogue_query::ast::{ConditionKind, Source, TextMode};
+    let word = text.trim();
+    if word.contains(char::is_whitespace)
+        || polylogue_query::defaults::id_shaped(word)
+        || polylogue_query::catalog::REFERENCE_WORDS.contains(&word)
+    {
+        return None;
+    }
+    let Source::Unit {
+        implicit: true,
+        condition: Some(condition),
+        ..
+    } = polylogue_query::parse(word).ok()?.source
+    else {
+        return None;
+    };
+    let ConditionKind::Text {
+        text,
+        mode: TextMode::Word,
+    } = &condition.kind
+    else {
+        return None;
+    };
+    (text == word).then(|| format!(
+        "sessions where {word} | fuse (sessions where {word} | sort by last_active desc, id desc)"
+    ))
 }
 
 /// The saved query a selection of one plain word names, as `query:WORD`:
@@ -1438,6 +1474,12 @@ fn rows_page<'daemon>(
                     prepared.complete_within(call.limit)?
                 };
                 use crate::protocol::query::{Answer as Listing, paging};
+                if let Listing::Rows(page) = &mut answer.value
+                    && rows.selection.as_deref().and_then(plain_search).as_deref() == Some(query)
+                {
+                    page.notes
+                        .push("ranked by reciprocal rank fusion of relevance and recency".into());
+                }
                 let mut next = None;
                 let mut links = Vec::new();
                 if let Some(accepted) = context.invocation().accepted_request() {

@@ -36,6 +36,8 @@ pub const LIVE_VERSION: u32 = 1;
 /// inputs.db rows and paths, including which paths an origin reads.
 pub const CAPTURE_FACTS_VERSION: u32 = 4;
 /// `search/files.rs`, `text_rows`: search membership and the full-text files.
+/// Raise for changes to model::text::fold, prose tokenization or output_fts
+/// (unicode61 remove_diacritics 2). The group SQL alone cannot see them.
 pub const SEARCH_VERSION: u32 = 4;
 
 /// One group of index tables.

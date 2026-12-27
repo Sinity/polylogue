@@ -109,5 +109,6 @@ fn ranking_text(reader: &Reader<'_>, ask: &QueryRequest<'_>) -> Result<Option<St
         .program()
         .near
         .as_ref()
+        .filter(|near| polylogue_query::selection::stored_seed(&near.text).is_none())
         .map(|near| near.text.clone()))
 }
