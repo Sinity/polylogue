@@ -125,9 +125,21 @@ pub(super) fn prepare(
         return Ok(item);
     };
     let (Some(message), Some(block)) = (&item.source.message, item.source.block) else {
-        *availability = ValueState::Unknown {
-            reason: Some("attachment has no recorded message and block".into()),
+        let body = match attachment.blob {
+            Some(hash) => Some((hash, reader.stored_body(&hash)?)),
+            None => None,
         };
+        *availability = match body {
+            Some((hash, None)) => ValueState::Unavailable {
+                reason: polylogue_store::assets::not_stored(&hash),
+            },
+            _ => ValueState::Unknown {
+                reason: Some("attachment has no recorded message and block".into()),
+            },
+        };
+        if let Some((_, Some(length))) = body {
+            attachment.size = Some(length);
+        }
         *inline_bytes = None;
         *verified_hash = None;
         *open = None;
@@ -159,7 +171,11 @@ pub(super) fn prepare(
     match resolved {
         Availability::Present(place) => {
             // The hash names the bytes; a size stated beside it can be wrong.
-            if let Some(hash) = place.blob.filter(|_| place.input.is_none()) {
+            let hash = match place.input {
+                Some(_) => attachment.blob,
+                None => place.blob,
+            };
+            if let Some(hash) = hash {
                 attachment.size = reader.stored_body(&hash)?.or(attachment.size);
             }
             *availability = ValueState::known("present".into());

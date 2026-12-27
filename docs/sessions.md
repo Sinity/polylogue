@@ -111,9 +111,9 @@ An attachment is a stored entity, not a flag on a block:
 |---|---|
 | `message`, `block`, `position` | where in the conversation it appeared |
 | `supplied_by` | `operator` (an upload), `model` (a file the model produced for the user), `tool` (media a tool returned), `unknown` |
-| `name`, `media_type`, `size` | as recorded |
+| `name`, `media_type`, `size` | as recorded; a transcript shows the length of the stored body a hash names, since a size stated beside it can be wrong |
 | `availability` | `present` (bytes stored), `unknown`, `unavailable` or `failed`, each with its reason |
-| `blob` | the bytes' hash, when present |
+| `blob` | the hash of the bytes, as the source names it; without the bytes the attachment is `unavailable` |
 | `source_id` | the provider's file ID, Drive ID, path or URL |
 
 - **"Preserved" means stored bytes whose hash matches.** Anything else states its availability.

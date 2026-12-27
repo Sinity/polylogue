@@ -42,7 +42,11 @@ impl<'reader, 'pool> Blobs<'reader, 'pool> {
                     // Only inline bytes stated by the message are portable.
                     // A locally compatible capture is not a declaration.
                     for slot in export.slots.values() {
-                        if let Some(hash) = slot.stored.filter(|_| slot.inline_blob().is_some()) {
+                        let inline = slot.stored.is_none() || slot.inline_blob().is_some();
+                        if let Some(hash) = slot.source.blob
+                            && inline
+                            && slot.matches.is_empty()
+                        {
                             self.blob(hash, stream, check)?;
                         }
                     }
@@ -150,7 +154,10 @@ impl<'reader, 'pool> Blobs<'reader, 'pool> {
                     kind: ItemKind::Omission {
                         count: ValueState::known(1),
                         unit: "attachment".into(),
-                        why: format!("unavailable: the body it names is not stored: {hash}"),
+                        why: format!(
+                            "unavailable: {}",
+                            polylogue_store::assets::not_stored(&hash)
+                        ),
                         continue_call: None,
                     },
                 })],
