@@ -104,9 +104,10 @@ Beads issue (external reference `ci:Sinity/polylogue/<workflow file>`),
 noted again on each later failure and closed when it passes; fix it
 forward.
 
-After a failure rerun only what failed: `cargo xtask history failures`
-names the failed tests of the checkout's last run; pass them to `focused`
-with `-E`, or point `DEVKIT_TEST_RERUN` at the run's JUnit report.
+After a failure rerun only what failed: `cargo xtask why` names the cause
+of the checkout's last run and prints the next command, for tests
+`cargo xtask test --failed RUN`. `cargo xtask changed --explain` shows why a
+change selects its tests and what they took before.
 
 Use `cargo xtask land --verify NUMBER` to check a draft without merging.
 To repeat a failed check, use `cargo xtask reproduce TASK_NUMBER/JOB_ID`
