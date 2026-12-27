@@ -312,10 +312,8 @@ pub(crate) fn bound_output_metadata(
             | TransformKind::AsOf { .. } => {}
             TransformKind::Extension { .. } => return Err(not_built("extension output schema")),
         }
-        if !matches!(
-            stage.kind,
-            TransformKind::Group { .. } | TransformKind::Aggregate { .. }
-        ) {
+        // Only a `first` straight after the grouping reads its input rows.
+        if !matches!(stage.kind, TransformKind::Group { .. }) {
             group_input = None;
         }
     }
