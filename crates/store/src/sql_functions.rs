@@ -445,6 +445,8 @@ pub(crate) struct ReadFunctions {
 }
 
 struct Comparison {
+    stop: crate::cancellation::Cancellation,
+    limit: Option<crate::read::limit::ReadLimit>,
     scope: crate::read::scope::ReadScopeToken,
     cache: Arc<crate::read::outliers::Cache>,
     winners: Option<Arc<std::collections::HashSet<i64>>>,
@@ -455,12 +457,20 @@ impl ReadFunctions {
         &self,
         scope: crate::read::scope::ReadScopeToken,
         cache: Arc<crate::read::outliers::Cache>,
+        stop: crate::cancellation::Cancellation,
+        limit: Option<crate::read::limit::ReadLimit>,
     ) {
         *self.outliers.locked() = Some(Comparison {
+            stop,
+            limit,
             scope,
             cache,
             winners: None,
         });
+    }
+
+    pub(crate) fn checkin(&self) {
+        self.outliers.locked().take();
     }
 
     pub(crate) fn end_snapshot(&self) {
@@ -476,13 +486,24 @@ impl ReadFunctions {
             let pk = ctx.get::<Option<i64>>(0)?;
             let mut slot = held.locked();
             let Comparison {
+                stop,
+                limit,
                 scope,
                 cache,
                 winners,
             } = slot.as_mut().expect("checked out reader");
             let set = match winners {
                 Some(set) => set,
-                empty @ None => empty.insert(outlier_sessions(ctx, scope, cache)?),
+                empty @ None => {
+                    // A direct checkout need not run inside a request scope.
+                    // SQL progress callbacks cannot interrupt a condvar wait.
+                    let compare = || outlier_sessions(ctx, scope, cache);
+                    let read = || match limit.as_ref() {
+                        Some(limit) => limit.scope(compare),
+                        None => compare(),
+                    };
+                    empty.insert(crate::cancellation::under(stop, read)?)
+                }
             };
             // Preserve SQL IN for a missing owner, including an empty set.
             Ok(match pk {

@@ -54,3 +54,36 @@ fn waiting_for_a_comparison_preserves_each_readers_limit() {
     drop(computing);
     assert!(cache.acquire(&scope).is_ok());
 }
+
+#[test]
+fn a_direct_checkout_can_cancel_a_blocked_comparison() {
+    use crate::ConnExt as _;
+    use crate::read::ConnectionClass;
+    use std::time::Duration;
+
+    let archive = crate::fixture::writer::WriterArchive::new();
+    let pool = archive.reads().unwrap();
+    let computing = pool.outliers.acquire(&pool.scope_token().unwrap()).unwrap();
+    let limit = ReadLimit::new(Duration::from_secs(10), Default::default());
+    std::thread::scope(|threads| {
+        let read = threads.spawn(|| {
+            let reader = pool.checkout(ConnectionClass::Ordinary, &limit).unwrap();
+            reader
+                .conn()
+                .unwrap()
+                .scalar::<bool>("SELECT pl_outlier(1)", [])
+        });
+        let stage = limit.wait_for_stage(Duration::from_secs(5), |s| {
+            s == Some("waiting for repository comparison")
+        });
+        limit.cancellation.cancel();
+        if stage != Some("waiting for repository comparison") {
+            drop(computing);
+        }
+        assert_eq!(stage, Some("waiting for repository comparison"));
+        assert!(matches!(
+            read.join().unwrap(),
+            Err(crate::StoreError::ReadCancelled)
+        ));
+    });
+}
