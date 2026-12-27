@@ -2574,6 +2574,7 @@ dependencies = [
  "command-surface",
  "crossbeam-channel",
  "libc",
+ "notify",
  "polylogue-engine",
  "polylogue-model",
  "polylogue-sandbox",

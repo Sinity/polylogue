@@ -11,6 +11,7 @@
 //! Every schedule of the same files must give the same stored view
 //! (docs/architecture.md, One path).
 
+use crate::authored::{self, Authored, LeftArchive};
 use crate::{ClaudeHome, File, claude_user, delete_index};
 use polylogue_engine::{Engine, Lifetime, LoopMsg, SharedLoopStatus};
 use polylogue_model::LockExt as _;
@@ -144,6 +145,21 @@ pub enum ScheduleStep {
         skip: u32,
         write: Option<(usize, usize)>,
     },
+    /// Writes one of the case's authored records into the archive.
+    Author { record: usize },
+    /// Exports what was authored and goes on in an empty archive. The files
+    /// stay, and the archive that was left may not be read again.
+    LeaveArchive,
+    /// Imports what was exported when the archive was left. With `stops`
+    /// the import ends at a declared fault point, and must be asked again.
+    BringAuthored { stops: Option<(Stop, &'static str)> },
+}
+
+/// How work ends at a fault point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stop {
+    Fails,
+    Killed,
 }
 
 /// The declared fault point of this name.
@@ -218,9 +234,13 @@ pub fn store_child() -> ! {
     let request = std::env::var(STORE_CHILD).expect("run by a KilledAt step");
     let request: serde_json::Value = serde_json::from_str(&request).expect("the parent's request");
     let text = |key: &str| request[key].as_str().expect(key);
-    let mut home = ClaudeHome::new();
+    let root = std::path::PathBuf::from(text("root"));
+    // Inside the parent's directory, which is removed though this process
+    // is killed.
+    let within = root.parent().expect("a directory holds the archive");
+    let mut home = ClaudeHome::in_directory(tempfile::tempdir_in(within).expect("a directory"));
     home.home = text("home").into();
-    home.root = text("root").into();
+    home.root = root;
     let point = declared_point(text("point")).expect("a declared point");
     let mut delivery = Delivery {
         home: &home,
@@ -230,11 +250,18 @@ pub fn store_child() -> ! {
         imported: Vec::new(),
         engine: None,
         broken: None,
+        authored: &[],
+        authored_written: Vec::new(),
+        left: None,
     };
     delivery.engine();
     let skip = request["skip"].as_u64().expect("skip") as u32;
     fault::arm(point, "", Action::StopProcess, skip, 1);
-    delivery.engine().run_until_idle().ok();
+    if let Some(export) = request["import"].as_str() {
+        delivery.engine().import(&[export.into()]).ok();
+    } else {
+        delivery.engine().run_until_idle().ok();
+    }
     // The parent kills the process before this.
     std::process::exit(NOT_REACHED)
 }
@@ -337,6 +364,9 @@ impl Schedule {
             | ScheduleStep::Rebuild
             | ScheduleStep::FailsOnce
             | ScheduleStep::Remove { .. }
+            | ScheduleStep::Author { .. }
+            | ScheduleStep::LeaveArchive
+            | ScheduleStep::BringAuthored { .. }
             | ScheduleStep::Import {
                 interrupted: false, ..
             } => true,
@@ -404,6 +434,11 @@ struct Delivery<'a> {
     engine: Option<(Engine, ArchiveLock)>,
     /// A file whose parse always fails, as a malformed one's does.
     broken: Option<&'a str>,
+    authored: &'a [Authored],
+    authored_written: Vec<bool>,
+    /// The archive that was left, and whether what was authored there is
+    /// here by now.
+    left: Option<(LeftArchive, bool)>,
 }
 
 impl Delivery<'_> {
@@ -618,7 +653,17 @@ impl Delivery<'_> {
                 );
                 self.disarm();
             }
-            ScheduleStep::KilledAt { point, skip } => self.killed_at(point, skip),
+            ScheduleStep::KilledAt { point, skip } => self.killed_at(point, skip, None),
+            ScheduleStep::Author { record } => self.author(record),
+            ScheduleStep::LeaveArchive => {
+                self.store();
+                assert!(self.left.is_none(), "one archive is left in a delivery");
+                let home = self.home;
+                authored::defect_before_leaving(home, self.engine());
+                self.engine = None;
+                self.left = Some((LeftArchive::leave(home), false));
+            }
+            ScheduleStep::BringAuthored { stops } => self.bring_authored(stops),
             ScheduleStep::HeldAt { point, skip, write } => {
                 self.engine();
                 let mut reached = false;
@@ -733,9 +778,48 @@ impl Delivery<'_> {
         self.engine = Some((engine, lock));
     }
 
-    /// Runs a store in a child process and kills it at `point`.
+    fn author(&mut self, record: usize) {
+        self.engine();
+        let engine = &self.engine.as_ref().expect("an engine").0;
+        self.authored[record].write(engine, record);
+        self.authored_written[record] = true;
+    }
+
+    fn bring_authored(&mut self, stops: Option<(Stop, &'static str)>) {
+        let (left, brought) = self.left.as_mut().expect("an archive was left");
+        let export = left.export.clone();
+        *brought = stops.is_none();
+        match stops {
+            None => {
+                self.engine();
+                let engine = &mut self.engine.as_mut().expect("an engine").0;
+                authored::bring(self.home, engine, &export);
+                let (left, _) = self.left.as_ref().expect("an archive was left");
+                authored::defect_after_bringing(
+                    engine,
+                    left,
+                    self.authored,
+                    &self.authored_written,
+                );
+            }
+            Some((Stop::Killed, point)) => self.killed_at(point, 0, Some(&export)),
+            Some((Stop::Fails, point)) => {
+                fault::arm(point, "", Action::Fail, 0, 1);
+                self.engine().import(&[export]).ok();
+                self.engine = None;
+                assert!(
+                    !fault::recorded(point).is_empty(),
+                    "the import never reached {point}"
+                );
+                self.disarm();
+            }
+        }
+    }
+
+    /// Runs a store, or the import of a file, in a child process and kills
+    /// it at `point`.
     #[allow(unsafe_code)]
-    fn killed_at(&mut self, point: &str, skip: u32) {
+    fn killed_at(&mut self, point: &str, skip: u32, import: Option<&Path>) {
         use std::os::unix::process::ExitStatusExt as _;
         self.engine = None;
         let arguments = CHILD_ARGUMENTS.locked().clone();
@@ -745,7 +829,7 @@ impl Delivery<'_> {
         );
         let request = serde_json::json!({
             "home": self.home.home, "root": self.home.root, "chunk": self.chunk,
-            "point": point, "skip": skip,
+            "point": point, "skip": skip, "import": import,
         });
         let mut child = polylogue_sandbox::die_with_parent(
             std::process::Command::new(std::env::current_exe().expect("this executable"))
@@ -858,6 +942,18 @@ pub fn deliver_beside(
     schedule: &Schedule,
     broken: Option<&str>,
 ) -> (Engine, ArchiveLock) {
+    deliver_all(home, files, &[], schedule, broken)
+}
+
+/// [`deliver_beside`], with records written into the archive itself: at
+/// their step, or when the files are complete.
+pub(crate) fn deliver_all(
+    home: &ClaudeHome,
+    files: &[File],
+    authored: &[Authored],
+    schedule: &Schedule,
+    broken: Option<&str>,
+) -> (Engine, ArchiveLock) {
     {
         let mut delivery = Delivery {
             home,
@@ -867,6 +963,9 @@ pub fn deliver_beside(
             imported: vec![false; files.len()],
             engine: None,
             broken,
+            authored,
+            authored_written: vec![false; authored.len()],
+            left: None,
         };
         delivery.disarm();
         if let Some(broken) = broken {
@@ -889,6 +988,15 @@ pub fn deliver_beside(
             if is_export(f) && !delivery.imported[file] {
                 delivery.import(file, false);
             }
+        }
+        for record in 0..authored.len() {
+            if !delivery.authored_written[record] {
+                delivery.author(record);
+            }
+        }
+        if let Some((left, brought)) = &delivery.left {
+            assert!(brought, "what was authored was left behind");
+            left.assert_unopened();
         }
         // A failure that passed is tried again by this store.
         delivery.store();

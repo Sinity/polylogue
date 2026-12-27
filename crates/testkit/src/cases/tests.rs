@@ -201,3 +201,62 @@ fn a_program_is_older_than_a_file_changed_since_its_build_began() {
     std::fs::remove_file(at("b.rs")).unwrap();
     assert_eq!(changed().unwrap().len(), 2);
 }
+
+/// Every planted defect fails the restore case, each for its own reason.
+#[test]
+fn a_defect_in_the_way_to_a_new_archive_fails_for_its_own_reason() {
+    use crate::authored::{Defect, plant};
+    let case = Case::read(&case_dir().join("restore-while-live.toml")).unwrap();
+    for (defect, says) in [
+        (
+            Defect::LosesAnEqualEvent,
+            &[
+                "the events of claude-code:morning, entry 3 (stated 3, shown 2)",
+                "only this entry is missing",
+            ][..],
+        ),
+        (
+            Defect::RepeatsARecord,
+            &[
+                "the notes, entry 3 (stated 2, shown 3)",
+                "the second binary",
+                "only this entry was added",
+            ],
+        ),
+        (
+            Defect::CarriesALaterNote,
+            &[
+                "the notes, entry 3 (stated 2, shown 3)",
+                "written after the cut",
+                "only this entry was added",
+            ],
+        ),
+        (
+            Defect::ReadsTheLeftArchive,
+            &[
+                "the archive that was left was read: {\"index/generation-",
+                "/index.db\"}",
+            ],
+        ),
+        (
+            Defect::SendsAgain,
+            &[
+                "the briefs sent, entry 2 (stated 1, shown 2)",
+                "nine minutes",
+                "only this entry was added",
+            ],
+        ),
+    ] {
+        plant(Some(defect));
+        let failure = case.run();
+        plant(None);
+        let failure = failure.expect_err(&format!("{defect:?}")).to_string();
+        for part in says {
+            assert!(failure.contains(part), "{defect:?}: {failure}");
+        }
+        assert!(
+            failure.contains("delivered: left while a session goes on"),
+            "{failure}"
+        );
+    }
+}

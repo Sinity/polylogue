@@ -2,7 +2,8 @@
 //! schedules a Rust case would hold.
 
 use super::{Case, Facts};
-use crate::schedule::{Schedule, ScheduleStep, WHOLE_FILES, declared_point};
+use crate::authored::Authored;
+use crate::schedule::{Schedule, ScheduleStep, Stop, WHOLE_FILES, declared_point};
 use crate::{File, claude_assistant, claude_user};
 use serde::Deserialize;
 use std::path::{Component, Path, PathBuf};
@@ -18,6 +19,10 @@ struct CaseFile {
     /// Whether the files are also delivered in pieces, the last file first.
     #[serde(default = "yes")]
     pieces: bool,
+    #[serde(default)]
+    note: Vec<Note>,
+    #[serde(default)]
+    brief: Vec<Brief>,
     #[serde(default)]
     way: Vec<Way>,
     facts: Facts,
@@ -42,6 +47,24 @@ struct Written {
     json_lines: Option<Vec<toml::Value>>,
     claude: Option<Vec<ClaudeRecord>>,
     hooks: Option<Vec<HookLine>>,
+}
+
+/// A note written into the archive itself.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Note {
+    name: String,
+    about: String,
+    text: String,
+}
+
+/// A brief sent to a session and delivered.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Brief {
+    name: String,
+    session: String,
+    text: String,
 }
 
 /// One Claude Code record of plain text: `user` or `assistant` names it.
@@ -112,6 +135,11 @@ enum Step {
     FailsAt(Point),
     KilledAt(Point),
     HeldAt(Held),
+    Author(String),
+    LeaveArchive,
+    BringAuthored,
+    BringFailsAt(String),
+    BringKilledAt(String),
 }
 
 /// Up to where a file is written: whole, or its first `lines` lines and
@@ -191,6 +219,7 @@ fn build(path: &Path, text: &str, case: CaseFile) -> Result<Case, String> {
         names.push(name);
         files.push(File { path: at, bytes });
     }
+    let (authored_names, authored) = authored(case.note, case.brief)?;
     let mut ways: Vec<(String, Schedule)> = Vec::new();
     for way in case.way {
         if ways.iter().any(|(name, _)| *name == way.name) {
@@ -202,7 +231,7 @@ fn build(path: &Path, text: &str, case: CaseFile) -> Result<Case, String> {
         let steps = way
             .steps
             .iter()
-            .map(|step| schedule_step(step, &names, &files))
+            .map(|step| schedule_step(step, &names, &files, &authored_names))
             .collect::<Result<_, _>>()
             .map_err(|error| format!("the way {}: {error}", way.name))?;
         let chunk = way.chunk.unwrap_or(WHOLE_FILES);
@@ -219,11 +248,40 @@ fn build(path: &Path, text: &str, case: CaseFile) -> Result<Case, String> {
         path: path.to_owned(),
         about: case.about,
         files,
+        authored,
         ways,
         pieces: case.pieces,
         facts,
         assets,
     })
+}
+
+/// The records the case writes into the archive, notes first, by name.
+fn authored(notes: Vec<Note>, briefs: Vec<Brief>) -> Result<(Vec<String>, Vec<Authored>), String> {
+    let mut names = Vec::new();
+    let mut records = Vec::new();
+    for Note { name, about, text } in notes {
+        polylogue_model::Reference::parse(&about).map_err(|error| format!("{about}: {error}"))?;
+        names.push(name);
+        records.push(Authored::Note { about, text });
+    }
+    for Brief {
+        name,
+        session,
+        text,
+    } in briefs
+    {
+        polylogue_model::SessionId::parse(&session)
+            .map_err(|error| format!("{session}: {error}"))?;
+        names.push(name);
+        records.push(Authored::Brief { session, text });
+    }
+    for (at, name) in names.iter().enumerate() {
+        if names[..at].contains(name) {
+            return Err(format!("two notes or briefs are named {name}"));
+        }
+    }
+    Ok((names, records))
 }
 
 /// Refuses a path that leaves the directory it is meant for.
@@ -331,7 +389,12 @@ fn index(names: &[String], name: &str) -> Result<usize, String> {
         .ok_or_else(|| format!("no file is named {name}"))
 }
 
-fn schedule_step(step: &Step, names: &[String], files: &[File]) -> Result<ScheduleStep, String> {
+fn schedule_step(
+    step: &Step,
+    names: &[String],
+    files: &[File],
+    authored: &[String],
+) -> Result<ScheduleStep, String> {
     use ScheduleStep as To;
     let file = |name: &String| index(names, name);
     let until = |until: &Until| -> Result<(usize, usize), String> {
@@ -394,6 +457,20 @@ fn schedule_step(step: &Step, names: &[String], files: &[File]) -> Result<Schedu
             point: point(&at.point)?,
             skip: at.skip,
             write: at.write.as_ref().map(until).transpose()?,
+        },
+        Step::Author(name) => To::Author {
+            record: authored
+                .iter()
+                .position(|known| known == name)
+                .ok_or_else(|| format!("no note or brief is named {name}"))?,
+        },
+        Step::LeaveArchive => To::LeaveArchive,
+        Step::BringAuthored => To::BringAuthored { stops: None },
+        Step::BringFailsAt(name) => To::BringAuthored {
+            stops: Some((Stop::Fails, point(name)?)),
+        },
+        Step::BringKilledAt(name) => To::BringAuthored {
+            stops: Some((Stop::Killed, point(name)?)),
         },
     })
 }

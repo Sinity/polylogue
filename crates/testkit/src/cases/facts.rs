@@ -1,7 +1,7 @@
 //! What a case says a reader is shown, and the first place where an archive
 //! shows something else. Every value comes through the public reader.
 
-use crate::ClaudeHome;
+use crate::{ClaudeHome, authored};
 use polylogue_model::{Message, SessionId};
 use serde::Deserialize;
 use std::fmt::Display;
@@ -16,6 +16,10 @@ pub struct Facts {
     pub waiting: Stated<Vec<String>>,
     #[serde(default)]
     pub session: Vec<SessionFacts>,
+    /// The notes as `ABOUT: TEXT`, in the order they were written.
+    pub notes: Option<Stated<Vec<String>>>,
+    /// The briefs sent as `SESSION: TEXT`, in the order they were sent.
+    pub briefs: Option<Stated<Vec<String>>>,
     #[serde(default)]
     pub counts: CountFacts,
 }
@@ -98,6 +102,9 @@ impl Facts {
                 title.locate(text);
             }
         }
+        for fact in [&mut self.notes, &mut self.briefs].into_iter().flatten() {
+            fact.locate(text);
+        }
         let counts = &mut self.counts;
         let counts = [
             &mut counts.messages,
@@ -137,6 +144,16 @@ impl Facts {
             )
         })
         .or_else(|| self.session.iter().find_map(|s| s.first_difference(home)))
+        .or_else(|| {
+            let fact = self.notes.as_ref()?;
+            let shown = authored::notes(home);
+            list("the notes", fact.line(), fact.value(), &shown)
+        })
+        .or_else(|| {
+            let fact = self.briefs.as_ref()?;
+            let shown = authored::briefs(home);
+            list("the briefs sent", fact.line(), fact.value(), &shown)
+        })
         .or_else(|| self.counts.first_difference(home))
     }
 }

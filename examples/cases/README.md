@@ -33,6 +33,9 @@ without facts are errors.
   `after = NAME` the contents follow those of an earlier entry. A second
   entry with the same `at` is the file saved later. A file under `exports/`
   is imported.
+- `[[note]]` (`name`, `about`, `text`) and `[[brief]]` (`name`, `session`,
+  `text`): what is written into the archive itself, at its step or when the
+  files are complete. A brief was sent and delivered.
 - `[[way]]`: `name`, `chunk` (the most one part of a parse reads) and `steps`.
   - `"store"`, `"restart"`, `"rebuild"`, `"older_parser"`, `"new_index"`,
     `"new_index_fails_once"`, `"fails_once"`
@@ -47,8 +50,16 @@ without facts are errors.
     a store in a process that is killed there. `{ held_at = { point, skip,
     write } }`: a store held there while a file grows. A point that is not
     reached is a failure.
+  - `{ author = NAME }` writes a note or a brief. `"leave_archive"` exports
+    what was authored and goes on in an empty archive over the same files; a
+    read of the archive that was left is a failure. `"bring_authored"`
+    imports the export, and fails if a brief could then be sent again.
+    `{ bring_fails_at = POINT }` and `{ bring_killed_at = POINT }` stop that
+    import, which must then be asked again.
 - `[facts]`: `sessions` (every one with a transcript) and `waiting` (every one
   known only from events).
+  `notes` (`"ABOUT: TEXT"`) and `briefs` (`"SESSION: TEXT"`) list what was
+  authored, in the order of its time.
 - `[[facts.session]]`: `id` and any of `title`, `texts`, `with_parents`,
   `events`.
 - `[facts.counts]`: `messages`, `tool_calls`, `events`.

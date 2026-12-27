@@ -14,9 +14,11 @@ mod tests;
 pub use facts::{CountFacts, Facts, SessionFacts};
 pub use runner::runner_age;
 
+use crate::authored::Authored;
 use crate::file_case::REBUILT;
+use crate::file_case::check_with;
 use crate::schedule::{Schedule, begin_step, progress, set_quiet};
-use crate::{File, FileCase, Schedules, check};
+use crate::{File, FileCase, Schedules};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -29,6 +31,8 @@ pub struct Case {
     pub about: String,
     /// In the order they are first written.
     pub files: Vec<File>,
+    /// What it writes into the archive itself, in the order of its time.
+    pub authored: Vec<Authored>,
     /// The case's own ways, by name.
     pub ways: Vec<(String, Schedule)>,
     /// Whether the files are also delivered in pieces.
@@ -164,7 +168,9 @@ impl Case {
         };
         set_quiet(true);
         begin_step("lay out the home".into());
-        let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(case)));
+        let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            check_with(case, &self.authored);
+        }));
         set_quiet(false);
         checked.map_err(|panic| {
             polylogue_store::fault::clear();

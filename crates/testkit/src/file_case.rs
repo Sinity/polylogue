@@ -5,8 +5,9 @@
 //! same revisions, and what is shown and searched where a file was stored in
 //! other pieces, which gives its chains other numbers and ranges.
 
+use crate::authored::Authored;
 use crate::schedule::{
-    Schedule, WHOLE_FILES, begin_delivery, begin_step, deliver, path_of, store_pass,
+    Schedule, WHOLE_FILES, begin_delivery, begin_step, deliver_all, path_of, store_pass,
 };
 use crate::{ClaudeHome, File, every_session, index_differences, search_index, set_index_aside};
 use polylogue_engine::Engine;
@@ -44,6 +45,11 @@ pub enum Schedules<'a> {
 /// index rows, and a further pass over the same files reads and stores
 /// nothing.
 pub fn check(case: FileCase<'_>) {
+    check_with(case, &[]);
+}
+
+/// [`check`], with records written into each archive itself.
+pub(crate) fn check_with(case: FileCase<'_>, authored: &[Authored]) {
     let FileCase {
         files,
         schedules,
@@ -81,7 +87,7 @@ pub fn check(case: FileCase<'_>) {
         home.root = home.dir.path().join(format!("archive-{n}"));
         let how = format!("{schedule:?}");
         begin_delivery(&how);
-        let (mut engine, _lock) = deliver(&home, files, schedule);
+        let (mut engine, _lock) = deliver_all(&home, files, authored, schedule, None);
         settled(&home, &mut engine, &how);
         let (index, shown, searched) = whole
             .get_or_insert_with(|| (home.index_db(), every_session(&home), search_index(&home)));

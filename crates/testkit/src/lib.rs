@@ -14,6 +14,8 @@
 
 pub mod activity;
 #[cfg(feature = "archive")]
+pub mod authored;
+#[cfg(feature = "archive")]
 mod bundle;
 #[cfg(feature = "archive")]
 pub mod cases;
