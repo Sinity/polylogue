@@ -764,12 +764,57 @@ fn follow_up_text(options: EncodeOptions<'_>, call: &ReadyCall) -> io::Result<St
         .follow_up(options.via, &call.request)
         .map_err(io::Error::other)
 }
+fn git_observation(observation: &polylogue_model::read::GitObservation) -> String {
+    use polylogue_model::read::GitObservation::*;
+    match observation {
+        Selection {
+            operation,
+            operands,
+        } => format!("Requested git {operation} on {}", operands.join(", ")),
+        CommitTree {
+            tree,
+            parents,
+            commit,
+        } => format!(
+            "git commit-tree reported {commit} from tree {tree}, requested parents [{}]",
+            parents.join(", ")
+        ),
+        IndexTree { tree } => format!("Index tree {tree}"),
+        RemoteHead {
+            remote,
+            branch,
+            commit,
+        } => format!("Observed {remote} {branch} at {commit}"),
+        TreeEntry {
+            revision,
+            path,
+            mode,
+            blob,
+        } => format!("Tree entry {revision} {path} {mode} {blob}"),
+        BlobChange {
+            base,
+            target,
+            path,
+            before,
+            after,
+            old_mode,
+            new_mode,
+        } => format!(
+            "Blob change {path} from {base} ({old_mode} {}) to {} ({new_mode} {})",
+            before.as_deref().unwrap_or("absent"),
+            target.as_deref().unwrap_or("index"),
+            after.as_deref().unwrap_or("absent")
+        ),
+    }
+}
+
 pub(crate) fn trace_lines(card: &polylogue_model::read::TraceCard) -> Vec<String> {
     use polylogue_model::read::TraceStep;
     let mut lines = vec![format!("Trace: {}", card.item)];
     for step in &card.chain {
         lines.push(match step {
-            TraceStep::CommitObject {call,result,commit,parents} => format!("Inspected commit {commit} at {call}, result {result}, parents [{}]",parents.join(", ")),
+            TraceStep::CommitObject {call,result,commit,parents,tree} => format!("Inspected commit {commit} at {call}, result {result}, parents [{}]{}",parents.join(", "),tree.as_ref().map(|t|format!(", tree {t}")).unwrap_or_default()),
+            TraceStep::GitObservation{call,result,observation}=>format!("{} at {call}, result {result} (contributors unknown)",git_observation(observation)),
             TraceStep::Invocation {call,session,written_by,action,git,result,outcome,exit_code,reported_commits,session_cwd} => {
                 let mut text = format!("Call {call} in {session} ({written_by}), {action}");
                 if !git.is_empty(){text.push_str(&format!(", Git stages {}",git.join(", ")))}

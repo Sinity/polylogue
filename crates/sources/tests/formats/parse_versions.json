@@ -56,8 +56,8 @@
     "3c18cef36ae3a1a6771c81f25aac746115b8bddcc624a57e937cf92e767eb8ba"
   ],
   "codex": [
-    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,codex=9,codex-rollout=12,hook-spool=3,inline-bytes=1",
-    "7184cb42a0d8969c7052a1c098894d621c18804b2e586d913bb726d9c29fdbdd"
+    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,codex=9,codex-rollout=13,hook-spool=3,inline-bytes=1",
+    "3fb4ad5f1e10f156b2ac8a8a5a875f9f8345f4990f3a2015a0adb4296b76ba0d"
   ],
   "codex-cloud": [
     "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,codex-cloud=1",
@@ -76,8 +76,8 @@
     "97b60bc1b86d341a821a4131b4c7704655ccc404e465cbca4ffd9d4b150c68bb"
   ],
   "gemini-cli": [
-    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,gemini-cli=6",
-    "17b0ff6656df75879d42bfc7b4c9f77cf69f13db668c577a1b1aa89f60d1c8ea"
+    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,gemini-cli=7",
+    "7e7dab48652214c75ee061f0dd5b7bbb98351f95064e89a27eaa589e7b2e7d13"
   ],
   "grok": [
     "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,grok=4",

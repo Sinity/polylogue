@@ -76,7 +76,7 @@ result = "exit"
 cache = "none"
 
 [operations.measure]
-description = "A measurement in the one-at-a-time measure queue: a benchmark (cargo run --locked --release -p xtask -- bench ...), an archive rebuild with a prebuilt binary, or a measurement driver"
+description = "Run a benchmark, archive rebuild or measurement driver. Use --controlled for an isolated comparison"
 # Paid embedding calls stay off.
 exec = ["env", "-u", "VOYAGE_API_KEY"]
 arguments = "required"

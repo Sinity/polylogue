@@ -462,6 +462,7 @@ pub fn run(
         "appends",
         base.is_none().then_some(&sample),
         false,
+        args.keep_archive || args.settle_only,
         &out,
         binary,
         limits,
@@ -516,10 +517,10 @@ pub fn run(
             outcome: "settled".into(),
             quiet: None,
             figures,
-            detail: json!({"base": run.dir, "changes_held_back": plan.events.len()}),
+            detail: json!({"base": run.retained_path(), "changes_held_back": plan.events.len()}),
         };
         let path = results.write(&run.out)?;
-        run.keep_archive(external_index);
+        run.finish(external_index)?;
         return Ok(path);
     }
     // The load's dirty pages are written back before the counters are
@@ -708,7 +709,7 @@ pub fn run(
         quiet: None,
         figures,
         detail: json!({
-            "run_directory": run.dir, "changes_replayed": plan.events.len(),
+            "run_directory": run.retained_path(), "changes_replayed": plan.events.len(),
             "changes_left_out": plan.left_out, "writes_observed": seen.len(),
             "unconfirmed_final_paths": delivery.remaining(),
             "unobserved_intermediate_writes": plan.events.len() - seen.len() - delivery.remaining(),
@@ -718,9 +719,7 @@ pub fn run(
         }),
     };
     let path = results.write(&run.out)?;
-    if args.keep_archive {
-        run.keep_archive(external_index);
-    }
+    run.finish(external_index)?;
     Ok(path)
 }
 

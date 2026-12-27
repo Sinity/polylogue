@@ -24,7 +24,7 @@ use polylogue_model::JsonExt;
 pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("codex", 9);
 /// Codex file interpretation, independent of the SQLite dump reader.
 pub const ROLLOUT_PART: crate::origin::ParserPart =
-    crate::origin::ParserPart::new("codex-rollout", 12);
+    crate::origin::ParserPart::new("codex-rollout", 13);
 
 mod fields;
 mod header;
@@ -40,6 +40,7 @@ use crate::parse::{BackgroundUpdate, MessageRow, Output, Parse, Parser};
 use crate::time;
 use crate::{RecordOutcome, Records};
 use items::ItemCompletion;
+pub use items::exec_output;
 use polylogue_model::{
     Block, CopyMode, CopyObservation, CopyRun, DirectoryStatement, Event, IdKind, Json, Link,
     LinkKind, Message, MessageId, NativeId, Origin, Production, PromptKind, QuotaLimit,
@@ -423,6 +424,8 @@ pub(crate) struct ParserState {
 struct Prompt {
     text: String,
     from_event: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delivery_turn: Option<String>,
     row: MessageRow,
 }
 
@@ -1520,6 +1523,67 @@ impl Prompt {
             })
             .collect();
         original.extend(extra);
+        self.emit(end, out);
+        out.blobs.extend(blobs);
+        RecordOutcome::Used
+    }
+
+    // Codex assigns the response and completion different item IDs. Only
+    // the completed submission carries the queue's delivery identity.
+    fn delivery(&mut self, p: &Json) -> bool {
+        let Some(turn) = self.delivery_turn.as_deref() else {
+            return false;
+        };
+        let Some(header) = self.text.lines().next() else {
+            return false;
+        };
+        let Some((sender, id)) = polylogue_model::delivery::message_header_parts(header) else {
+            return false;
+        };
+        let Some((request, recipient)) = id.rsplit_once('-') else {
+            return false;
+        };
+        let Ok(n) = recipient.parse::<usize>() else {
+            return false;
+        };
+        if request.is_empty()
+            || polylogue_model::user::UserWrite::sent_id(request, n) != id
+            || header
+                != polylogue_model::delivery::message_header(
+                    sender,
+                    id,
+                    &format!("annotation:{request}"),
+                )
+        {
+            return false;
+        }
+        let item = &p["item"];
+        let message = &mut self.row.message;
+        if message.prompt_kind != Some(PromptKind::Prose)
+            || p.str("thread_id") != Some(message.session.native().as_str())
+            || p.str("turn_id") != Some(turn)
+            || item.str("type") != Some("UserMessage")
+            || item.str("client_id") != Some(id)
+            || !matches!(item.array("content").map(Vec::as_slice),Some([part]) if part.str("type")==Some("text") && part.str("text")==Some(self.text.as_str()))
+        {
+            return false;
+        }
+        let Ok(author) = polylogue_model::Author::parse(sender) else {
+            return false;
+        };
+        if author.is_agent() {
+            message.prompt_kind = Some(PromptKind::Model);
+        } else if author != polylogue_model::Author::Operator {
+            message.prompt_kind = None;
+        }
+        message.attrs.insert("delivery_id".into(), Json::from(id));
+        message
+            .attrs
+            .insert("delivery_sender".into(), Json::from(sender));
+        true
+    }
+
+    fn emit(mut self, end: u64, out: &mut Output) {
         self.row.end = end;
         // Both records cite one prompt at its first offset. The same-offset
         // upsert also completes a prompt already emitted by an earlier step.
@@ -1531,8 +1595,6 @@ impl Prompt {
             out.messages.pop();
         }
         out.messages.push(self.row);
-        out.blobs.extend(blobs);
-        RecordOutcome::Used
     }
 }
 
@@ -1654,7 +1716,18 @@ impl Rollout {
                 .and_then(|p| p.get("timestamp"))
                 .and_then(rollout_time)
         });
-        let prev = parser_state.prompt.take();
+        let mut prev = parser_state.prompt.take();
+        if ty == "event_msg"
+            && sub == "item_completed"
+            && let Some(mut prompt) = prev.take()
+        {
+            let outcome = self.event_msg(parser_state, record, p, at, out, records);
+            if prompt.delivery(p) {
+                prompt.emit(record.offset + record.bytes.len() as u64, out);
+                return RecordOutcome::Used;
+            }
+            return outcome;
+        }
         if ty == "response_item" && sub == "token_count" {
             return self.event_by_time(parser_state, p, "token_count_item", at, out);
         }
@@ -1676,9 +1749,27 @@ impl Rollout {
             }
             let d = self.response_item(parser_state, record, item, at, copied, out);
             if d == RecordOutcome::Used {
+                let delivery_turn = if !copied
+                    && !from_event
+                    && parser_state
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| s.kind == SessionKind::Main)
+                    && matches!(content.as_array().map(Vec::as_slice),Some([part]) if part.str("type")==Some("input_text"))
+                    && text
+                        .lines()
+                        .next()
+                        .and_then(polylogue_model::delivery::message_header_parts)
+                        .is_some()
+                {
+                    item_turn(item).map(str::to_owned)
+                } else {
+                    None
+                };
                 parser_state.prompt = Some(Prompt {
-                    text,
                     from_event,
+                    delivery_turn,
+                    text,
                     row: out.messages.last().expect("new prompt").clone(),
                 });
             }
@@ -1788,10 +1879,6 @@ impl Rollout {
                         .filter_map(|item| item.text("id"))
                         .filter_map(message_id)
                         .collect(),
-                    replacement_history: p
-                        .get("replacement_history")
-                        .cloned()
-                        .unwrap_or(Json::Null),
                     ..Default::default()
                 };
                 if let Some(summary) = p.text("message") {
@@ -1802,11 +1889,13 @@ impl Rollout {
                         boundary.summary = parser_state.last.clone();
                     }
                 }
-                let restated = !boundary.replacement_history.is_null();
                 if let Some(row) = out.events.last_mut() {
                     row.event.data = serde_json::to_value(boundary).expect("boundary is JSON");
                     // The restated history stays in the stored record.
-                    if restated {
+                    if let Some(history) = p.get("replacement_history").filter(|h| !h.is_null()) {
+                        // Keep the original value for identity without serializing
+                        // another copy of every media payload through the boundary.
+                        row.event.data["replacement_history"] = history.clone();
                         row.stored_fields = vec![polylogue_model::StoredField {
                             block: None,
                             field: "/replacement_history".into(),

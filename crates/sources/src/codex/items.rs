@@ -363,6 +363,42 @@ fn exit(code: i64) -> ToolOutcome {
     }
 }
 
+/// A direct exec's combined output. The header must belong to this result,
+/// never to an inner call printed by a script or a continuation.
+pub fn exec_output<'a>(call: &'a Block, result: &'a Block) -> Option<(&'a str, &'a str)> {
+    let Block::ToolCall {
+        tool: Some(tool),
+        command: Some(command),
+        run_by_script: false,
+        ..
+    } = call
+    else {
+        return None;
+    };
+    let Block::ToolResult {
+        outcome: ToolOutcome::ExitZero,
+        output: Some(output),
+        attachments,
+        output_file: None,
+        ..
+    } = result
+    else {
+        return None;
+    };
+    if tool != "exec_command" || !attachments.is_empty() {
+        return None;
+    }
+    let (header, body) = output.split_once("\nOutput:\n")?;
+    if !harness_header(header).eq(header.lines())
+        || !header
+            .lines()
+            .any(|line| line == "Process exited with code 0")
+    {
+        return None;
+    }
+    Some((command, body))
+}
+
 /// A harness header starts at the first line. The command echo may span
 /// lines, so go past its closing quote before looking for status fields.
 fn harness_header(output: &str) -> impl Iterator<Item = &str> {
