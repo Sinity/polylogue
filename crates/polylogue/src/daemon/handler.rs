@@ -414,6 +414,7 @@ pub(crate) struct AcceptedRequest<'a> {
     request: &'a RunnableRequest,
     caller: &'a Caller,
     progress: &'a RefCell<super::verbs::read::Progress>,
+    timing: &'a std::cell::OnceCell<(ReadLimit, std::time::Duration)>,
     /// The request's deadline, which also bounds sending its reply.
     send_until: &'a std::cell::Cell<Option<std::time::Instant>>,
 }
@@ -444,6 +445,8 @@ pub(crate) fn answer(
     output: &mut dyn Output,
 ) -> super::verbs::read::Progress {
     let progress = RefCell::default();
+    let started = std::time::Instant::now();
+    let timing = std::cell::OnceCell::new();
     let send_until = std::cell::Cell::new(None);
     let request = &scoped(request, caller);
     let permit = match daemon.requests.enter() {
@@ -467,6 +470,7 @@ pub(crate) fn answer(
                 request,
                 caller,
                 progress: &progress,
+                timing: &timing,
                 send_until: &send_until,
             };
             operation.respond(&accepted, &events)
@@ -478,7 +482,31 @@ pub(crate) fn answer(
     // Sending holds no reader and no foreground turn: a client that stops
     // reading never holds back idle-priority work.
     permit.foreground(false);
-    if let Err(error) = output.answer(answer, send_until.get()) {
+    let degraded = matches!(answer.outcome, Outcome::Degraded { .. });
+    let failed = answer.is_error();
+    let deadline = matches!(&answer.outcome,
+        Outcome::Error(f) | Outcome::ErrorAfter {error:f,..} if f.is(polylogue_model::Code::DeadlineExceeded));
+    if let Some((limit, _)) = timing.get() {
+        limit.scope(|| ReadLimit::set_stage("sending reply"));
+    }
+    let sent = output.answer(answer, send_until.get());
+    if let Some((limit, budget)) = timing.into_inner()
+        && let Some(message) = super::execution::read_record(
+            started.elapsed(),
+            request.operation.as_str(),
+            &request.request_id,
+            super::execution::ReadOutcome {
+                degraded,
+                failed: failed || sent.is_err(),
+                deadline,
+                budget,
+            },
+            &limit,
+        )
+    {
+        polylogue_store::log!(info, "{message}");
+    }
+    if let Err(error) = sent {
         log_unsent(request, &error);
         return Default::default();
     }
@@ -591,6 +619,7 @@ fn respond<O: Operation>(
         caller,
         progress,
         send_until,
+        timing,
     } = *accepted;
     let policy = match O::policy(&arguments, caller.channel()) {
         Ok(policy) => policy,
@@ -599,9 +628,24 @@ fn respond<O: Operation>(
     if let Err(failure) = refused_options(row, &policy, request) {
         return failure.answer();
     }
-    let started = (policy.pages && policy.bound == ReadTimeLimit::Whole && !policy.changes_archive)
-        .then(std::time::Instant::now);
-    let limit = limit(request.deadline, &policy, policy.latency(row), caller);
+    let class = policy.latency(row);
+    let limit = limit(request.deadline, &policy, class, caller);
+    if policy.pages
+        && !policy.changes_archive
+        && (policy.bound == ReadTimeLimit::Whole || limit.deadline().is_some())
+    {
+        use command_surface::LatencyClass;
+        let budget = crate::commands::first_page_budget(class).unwrap_or_else(|| {
+            std::time::Duration::from_millis(match class {
+                LatencyClass::Brief => 300,
+                LatencyClass::Aggregate => 400,
+                LatencyClass::Completion => 50,
+                LatencyClass::Status => 100,
+                _ => 1000,
+            })
+        });
+        timing.get_or_init(|| (limit.clone(), budget));
+    }
     send_until.set(limit.deadline());
     let scope = if policy.changes_archive || !policy.pin_scope {
         None
@@ -702,17 +746,8 @@ fn respond<O: Operation>(
     };
     let degraded = matches!(answer.outcome, Outcome::Degraded { .. });
     answer.envelope.mark_lower_bounds(degraded);
-    if let Some(started) = started
-        && !answer.is_error()
-        && let Some(message) = super::execution::read_record(
-            started.elapsed(),
-            row.name,
-            &request.request_id,
-            degraded,
-            &limit,
-        )
-    {
-        polylogue_store::log!(info, "{message}");
+    if timing.get().is_some() {
+        limit.scope(|| ReadLimit::set_stage("encoding reply"));
     }
     answer
 }

@@ -196,22 +196,17 @@ fn child_cards(
     show_spawns: bool,
     nested: bool,
 ) -> Result<Vec<(SessionId, String)>, Error> {
-    let links = reader.child_links(session)?;
-    let calls = if show_spawns {
-        let ids: Vec<_> = links
-            .iter()
-            .filter(|link| link.kind == "spawn")
-            .filter_map(|link| link.spawning_call.as_deref())
-            .collect();
-        reader.item_call_places(index.pk, &ids)?
-    } else {
-        HashMap::new()
-    };
+    let range = composed
+        .parts
+        .last()
+        .filter(|part| !nested && part.session == *session)
+        .map_or(0..index.entries as usize, |part| part.start..part.end);
+    let links = reader.reading_links(session, range, show_spawns)?;
     let mut joins = Vec::new();
     let mut cards = Vec::new();
     for (order, link) in links.into_iter().enumerate() {
         still_wanted(reader)?;
-        if link.is_reference() || (nested && link.kind != "spawn") {
+        if nested && link.kind != "spawn" {
             continue;
         }
         let Ok(child) = SessionId::parse(&link.child) else {
@@ -222,11 +217,7 @@ fn child_cards(
                 joins.push((child, link.kind));
                 continue;
             }
-            "spawn" => link
-                .spawning_call
-                .as_deref()
-                .and_then(|call| calls.get(call))
-                .copied(),
+            "spawn" => link.position.map(|seq| seq as u64),
             _ => {
                 let Some(point) = link
                     .branch_point
@@ -357,14 +348,20 @@ pub(super) fn compose(
         joined_by: None,
     });
     composed.indexes.push(own);
-    if !reused {
-        children(
-            reader,
-            scope,
-            &mut composed,
-            options.spawns() != SpawnDisplay::Hidden,
-        )?;
+    if reused {
+        // The parent evidence survives a window change. Its visible
+        // children and missing-call issues are read together below.
+        composed.after.clear();
+        composed
+            .issues
+            .retain(|issue| !matches!(issue, ParentIssue::MissingSpawningCall { .. }));
     }
+    children(
+        reader,
+        scope,
+        &mut composed,
+        options.spawns() != SpawnDisplay::Hidden,
+    )?;
     if let SpawnDisplay::Inline { depth } = options.spawns() {
         inline_spawns(reader, &mut composed, depth)?;
     }

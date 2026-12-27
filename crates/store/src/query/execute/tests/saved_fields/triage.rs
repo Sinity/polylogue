@@ -475,7 +475,7 @@ fn interrupted_comparisons_reuse_only_finished_pending_members() {
         })
     };
     let (direct, full) = read(&Cache::default());
-    assert_eq!(direct, std::collections::HashSet::from([last]));
+    assert_eq!(*direct, std::collections::HashSet::from([last]));
     {
         let reader = pool.reader().unwrap();
         let conn = reader.conn().unwrap();
@@ -489,6 +489,7 @@ fn interrupted_comparisons_reuse_only_finished_pending_members() {
     assert_eq!(found, direct);
     let (again, repeated) = read(&cache);
     assert_eq!(again, direct);
+    assert!(std::sync::Arc::ptr_eq(&found, &again));
     println!(
         "pending comparison SQLite steps: full {full}, resumed {resumed}, repeated {repeated}"
     );

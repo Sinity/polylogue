@@ -405,3 +405,23 @@ fn a_reread_that_differs_only_in_fields_replaces_them() {
         [serde_json::json!({"held": "03"})]
     );
 }
+
+#[test]
+fn held_fields_without_their_declaration_are_stored_data_damage() {
+    let w = WriterArchive::new();
+    let mut input = records("a", 0, 1);
+    input.held = vec![held(&["", "/x"], 0b11)];
+    write(&w, input);
+    let conn = rusqlite::Connection::open(w.archive.paths.index_db()).unwrap();
+    conn.pragma_update(None, "foreign_keys", false).unwrap();
+    assert_eq!(
+        conn.execute("DELETE FROM field_declaration", []).unwrap(),
+        1
+    );
+    with_reader(&w, |reader| {
+        assert!(matches!(
+            reader.unexpected_fields(Some("claude-code")),
+            Err(crate::StoreError::StoredValue { .. })
+        ))
+    });
+}

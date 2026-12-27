@@ -559,6 +559,7 @@ fn rebuilding_work_indexes_keeps_summaries_without_queueing_a_refill() {
     let expected = rows(&fresh, &["summary"]);
     assert!(!expected.is_empty());
     let reopened = reopen_with_changed_rule(fresh, "work_indexes");
+    let reopened = reopen_with_changed_rule(reopened, "spawn_cards");
     assert_eq!(rows(&reopened, &["summary"]), expected);
     assert!(reopened.writer.recompute_step(1).unwrap().is_none());
 }

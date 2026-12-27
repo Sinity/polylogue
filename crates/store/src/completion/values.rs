@@ -151,8 +151,11 @@ impl Reader<'_> {
         let mut sessions = Vec::new();
         // The native ID follows the origin's colon, so each origin's range
         // of the ID index holds the native IDs with this prefix.
+        let scoped = prefix
+            .split_once(':')
+            .filter(|(origin, _)| origins.iter().any(|name| name == origin));
         let mut ranges = vec![prefix.to_owned()];
-        if !prefix.contains(':') {
+        if !prefix.is_empty() && !prefix.contains(':') {
             ranges.extend(origins.iter().map(|origin| format!("{origin}:{prefix}")));
         }
         for start in &ranges {
@@ -164,12 +167,14 @@ impl Reader<'_> {
         }
         sessions.sort_by(|a, b| a.id.cmp(&b.id));
         sessions.dedup_by(|a, b| a.id == b.id);
-        let key = polylogue_model::text::key(prefix);
+        let key = polylogue_model::text::key(scoped.map_or(prefix, |(_, native)| native));
         // A prefix of only combining marks has an empty key, which would
         // match every title.
         if sessions.is_empty() && !key.is_empty() {
-            let mut statement = conn.prepare(&format!("SELECT {columns} FROM session s"))?;
-            let mut rows = statement.query([])?;
+            let mut statement = conn.prepare(&format!(
+                "SELECT {columns} FROM session s WHERE ?1 IS NULL OR s.origin=?1"
+            ))?;
+            let mut rows = statement.query([scoped.map(|(origin, _)| origin)])?;
             while let Some(row) = rows.next()? {
                 self.check()?;
                 let found = session(row)?;

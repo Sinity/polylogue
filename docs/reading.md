@@ -85,7 +85,7 @@ A view chooses content. A view exists only where its output is not a list of row
 
 ## Show and hide
 
-When spawn cards are requested, a missing spawning call is a lineage
+Message windows look up spawn cards by call position, including hidden calls in that window. When spawn cards are requested, a missing spawning call is a lineage
 issue. A request shape distinguishes an empty list of tool definitions
 from absent or unreadable definitions.
 

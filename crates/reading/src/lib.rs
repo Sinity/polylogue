@@ -595,7 +595,9 @@ fn present<T>(
         incomplete: program.map_or_else(Vec::new, |program| program.incomplete.clone()),
     };
     let mut figures = match selection.direct_target() {
-        Some(ReadTarget::Session(id)) => session::figures(reader, id, &request.options, operation)?,
+        Some(ReadTarget::Session(id)) => {
+            session::figures(reader, id, &request.options, operation, false)?
+        }
         Some(_) => Vec::new(),
         // A query's reading says how many rows the query has when a
         // listing has counted them at this position; it never counts.
