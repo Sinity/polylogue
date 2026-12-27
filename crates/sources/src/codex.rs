@@ -1879,10 +1879,6 @@ impl Rollout {
                         .filter_map(|item| item.text("id"))
                         .filter_map(message_id)
                         .collect(),
-                    replacement_history: p
-                        .get("replacement_history")
-                        .cloned()
-                        .unwrap_or(Json::Null),
                     ..Default::default()
                 };
                 if let Some(summary) = p.text("message") {
@@ -1893,11 +1889,13 @@ impl Rollout {
                         boundary.summary = parser_state.last.clone();
                     }
                 }
-                let restated = !boundary.replacement_history.is_null();
                 if let Some(row) = out.events.last_mut() {
                     row.event.data = serde_json::to_value(boundary).expect("boundary is JSON");
                     // The restated history stays in the stored record.
-                    if restated {
+                    if let Some(history) = p.get("replacement_history").filter(|h| !h.is_null()) {
+                        // Keep the original value for identity without serializing
+                        // another copy of every media payload through the boundary.
+                        row.event.data["replacement_history"] = history.clone();
                         row.stored_fields = vec![polylogue_model::StoredField {
                             block: None,
                             field: "/replacement_history".into(),
