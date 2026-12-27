@@ -312,6 +312,9 @@ fn one_message_among_many_unrelated_spawns() {
                         .any(|item| matches!(item.kind, ItemKind::LinkIssue { .. }))
                 );
             });
+            for cost in limit.statement_costs().into_iter().take(6) {
+                println!("{id}: {} steps {}", cost.counters.steps, cost.sql);
+            }
             limit.statement_steps()
         };
     let few = work("few", 2);

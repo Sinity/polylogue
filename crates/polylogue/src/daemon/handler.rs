@@ -630,7 +630,10 @@ fn respond<O: Operation>(
     }
     let class = policy.latency(row);
     let limit = limit(request.deadline, &policy, class, caller);
-    if policy.pages && policy.bound == ReadTimeLimit::Whole && !policy.changes_archive {
+    if policy.pages
+        && !policy.changes_archive
+        && (policy.bound == ReadTimeLimit::Whole || limit.deadline().is_some())
+    {
         use command_surface::LatencyClass;
         let budget = crate::commands::first_page_budget(class).unwrap_or_else(|| {
             std::time::Duration::from_millis(match class {
