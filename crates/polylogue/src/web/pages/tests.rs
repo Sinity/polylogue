@@ -13,7 +13,22 @@ fn home_over(status: &Value) -> String {
         answer: &none,
         command: "polylogue -- query:recent",
     };
-    home(status, &section, &section, &section).render(&maud::html! {})
+    let answer = command_surface::Answer::ok(status.clone());
+    let mut body = overview(
+        &Listed {
+            answer: &answer,
+            command: "polylogue status",
+        },
+        &jiff::tz::TimeZone::UTC,
+    );
+    for (title, always) in [
+        ("Waiting on you", false),
+        ("Running", false),
+        ("Recent sessions", true),
+    ] {
+        body.push_str(&super::section(title, &section, always));
+    }
+    body
 }
 
 #[test]
@@ -29,22 +44,18 @@ fn partial_cost_and_unknown_denominators_match_cli_accounting() {
         command_surface::FailureKind::Internal,
         "the read deadline was exceeded",
     ));
-    let page = cost(
-        "repo:<script>",
-        &Listed {
-            answer: &usage,
-            command: "polylogue -- 'repo:<script> | measure usage'",
-        },
-        &Listed {
-            answer: &failed,
-            command: "polylogue -- daily",
-        },
-        &Listed {
-            answer: &failed,
-            command: "polylogue -- by-cost",
-        },
-    )
-    .render(&maud::html! {});
+    let scope = "repo:<script>";
+    let mut page = cost_form(scope);
+    for (index, (answer, command)) in [
+        (&usage, "polylogue -- usage"),
+        (&failed, "polylogue -- daily"),
+        (&failed, "polylogue -- by-cost"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        page.push_str(&cost_part(index, scope, &Listed { answer, command }));
+    }
     // The text view, as the command line prints it.
     assert!(page.contains(
         "unknown responses in 2 sessions · input 40 known + unknown response usage · cached 0"
@@ -189,7 +200,7 @@ fn an_empty_transfer_page_still_offers_the_accepted_calls() {
     ];
     let data =
         json!({"unit":"messages","columns":[],"rows":[],"offset":4,"count":9,"next":"different"});
-    let page = search("messages", &data, &links, "", "").render(&maud::html! {});
+    let page = search("messages", &data, &links, &[], "", "").render(&maud::html! {});
     assert!(!page.contains("5–4"), "{page}");
     assert!(!page.contains("different"), "{page}");
     for (label, expected) in [
@@ -213,4 +224,61 @@ fn an_empty_transfer_page_still_offers_the_accepted_calls() {
             expected.request
         );
     }
+}
+
+#[test]
+fn sources_separate_activity_observations_and_extension_reports() {
+    let html = home_over(&json!({
+        "origins":[{"origin":"external","sessions":2}],
+        "since_start":{"file_observations_ms":{"external":60000,"unparsed":120000}},
+        "extensions":{"preview <profile>":{"at_ms":180000,"problems":0}}
+    }));
+    assert!(
+        html.contains("unknown</td><td class=\"time\">1970-01-01 00:01"),
+        "{html}"
+    );
+    assert!(html.contains("unparsed") && html.contains("1970-01-01 00:02"));
+    assert!(html.contains("preview &lt;profile&gt;") && html.contains("1970-01-01 00:03"));
+    assert!(html.contains("<td>unknown</td><td>0</td>"));
+    assert!(home_over(&json!({})).contains("Contact unknown"));
+}
+
+#[test]
+fn only_a_displayed_host_permission_can_be_answered() {
+    let answer = command_surface::Answer::ok(json!({"requests":[
+        {"session":"codex:one","id":"first","request":{"method":"<review>","params":{"file":"a.txt"}}},
+        {"session":"codex:two","id":"second","request":null},
+        {"session":"codex:three","error":"host unavailable"}
+    ]}));
+    let html = permissions(&Listed {
+        answer: &answer,
+        command: "",
+    });
+    assert_eq!(html.matches("data-answer").count(), 1, "{html}");
+    for text in [
+        "&lt;review&gt;",
+        "a.txt",
+        "value=\"first\"",
+        "value=\"codex:one\"",
+        "host unavailable",
+        "Request details unavailable",
+    ] {
+        assert!(html.contains(text), "{html}");
+    }
+}
+
+#[test]
+fn a_hosted_question_takes_text_instead_of_granting_permission() {
+    let answer = command_surface::Answer::ok(json!({"requests":[
+        {"session":"codex:one","id":"one","asks_for_text":true,"request":{"question":"Which branch?"}}
+    ]}));
+    let html = permissions(&Listed {
+        answer: &answer,
+        command: "",
+    });
+    assert!(
+        html.contains("Which branch?") && html.contains("textarea name=\"value\""),
+        "{html}"
+    );
+    assert!(!html.contains("Allow once") && !html.contains("Deny"));
 }

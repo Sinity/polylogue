@@ -621,6 +621,22 @@ RECENT     3 earlier in `polylogue status --log`
         "{}",
         plain(&status, &[])
     );
+    let all = render(
+        &status,
+        &[],
+        &View {
+            whole_log: true,
+            ..view(TextStyle::Plain)
+        },
+    );
+    for n in 0..7 {
+        assert_eq!(all.matches(&format!("record {n}")).count(), 1, "{all}");
+    }
+    assert!(
+        all.contains("importing took 3 min") && all.contains("a stage took 1.000 s"),
+        "{all}"
+    );
+    assert!(!all.contains("earlier in"), "{all}");
     let details = render(
         &status,
         &[],

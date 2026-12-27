@@ -305,6 +305,16 @@ fn the_pager_starts_only_for_output_longer_than_the_screen() {
         error.contains("pager exited with exit status: 3"),
         "{error}"
     );
+    for args in [&["sessions"][..], &["claude-code:pager", "brief"][..]] {
+        let (output, _) = on_terminal(&env, 1, failing, args);
+        assert!(!output.status.success(), "{args:?}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("pager exited with exit status: 3"),
+            "{args:?}: {output:?}"
+        );
+    }
+    let (quit, _) = on_terminal(&env, 1, "exit 0", SMALL_PAGE);
+    assert!(quit.status.success(), "{quit:?}");
     let (asked, _) = on_terminal(
         &env,
         200,
@@ -801,4 +811,59 @@ fn fixed_1050_references_continue_with_one_run_across_daemon_restart() {
     let restarted = read_page(json(&restarted));
     assert_eq!(restarted.document.items, first.document.items);
     assert_eq!(restarted.document.header, first.document.header);
+}
+
+#[test]
+fn redirected_rows_preserve_the_last_displayed_listing() {
+    use rustix::pty::{OpenptFlags, grantpt, ioctl_tiocgptpeer, openpt, unlockpt};
+    let dir = tempfile::tempdir().unwrap();
+    let (env, daemon) = three_prompts(dir.path());
+    let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
+    let master = openpt(flags).unwrap();
+    grantpt(&master).unwrap();
+    unlockpt(&master).unwrap();
+    let slave = std::fs::File::from(ioctl_tiocgptpeer(&master, flags).unwrap());
+    let tty = || slave.try_clone().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Err(error) = std::io::Read::read_to_end(&mut std::fs::File::from(master), &mut bytes)
+        {
+            assert_eq!(error.raw_os_error(), Some(5));
+        }
+        bytes
+    });
+    let shown = env
+        .command()
+        .stdin(tty())
+        .stdout(tty())
+        .env("PAGER", "cat")
+        .arg("sessions")
+        .output()
+        .unwrap();
+    assert!(shown.status.success(), "{shown:?}");
+    let redirected = env
+        .command()
+        .stdin(tty())
+        .stderr(tty())
+        .stdout(std::fs::File::create(dir.path().join("rows")).unwrap())
+        .arg("messages")
+        .output()
+        .unwrap();
+    assert!(redirected.status.success(), "{redirected:?}");
+    let read = env
+        .command()
+        .stdin(tty())
+        .stdout(tty())
+        .env("PAGER", "cat")
+        .args(["@1", "read"])
+        .output()
+        .unwrap();
+    assert!(read.status.success(), "{read:?}");
+    drop(slave);
+    drop(daemon);
+    let shown = String::from_utf8(reader.join().unwrap()).unwrap();
+    assert!(
+        shown.contains("opening question") && shown.contains("third marker gamma"),
+        "{shown}"
+    );
 }

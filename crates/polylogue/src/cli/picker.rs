@@ -395,6 +395,7 @@ struct State {
     mode: Mode,
     fuzzy: String,
     query: String,
+    caret: usize,
     page: CurrentPage,
     cursor: Option<Cursor>,
     back: BackPages,
@@ -411,6 +412,7 @@ impl State {
     fn new(selection: String, cursor: Option<Cursor>, page: Page) -> Self {
         Self {
             query: selection.clone(),
+            caret: 0,
             selection,
             mode: Mode::Fuzzy,
             fuzzy: String::new(),
@@ -670,7 +672,7 @@ fn interact<S: Source>(
                 continue;
             }
             Event::Paste(text) => {
-                state.text_mut().push_str(&text);
+                state.insert(&text);
                 state.restart(&source, runtime);
                 dirty = true;
                 continue;
@@ -726,6 +728,7 @@ fn interact<S: Source>(
                     Mode::Fuzzy => Mode::Query,
                     Mode::Query => Mode::Fuzzy,
                 };
+                state.caret = state.text().len();
                 state.restart(&source, runtime);
             }
             Some(Command::Preview) => {
@@ -748,7 +751,7 @@ fn interact<S: Source>(
                     screen.print(std::slice::from_ref(&row.reference))?;
                 }
             }
-            None if edit(state.text_mut(), key) => state.restart(&source, runtime),
+            None if state.edit(key) => state.restart(&source, runtime),
             None => {}
         }
     }
@@ -776,23 +779,72 @@ fn start_overview<S: Source>(
     })
 }
 
-fn edit(text: &mut String, key: KeyEvent) -> bool {
-    match key.code {
-        KeyCode::Char(c)
-            if !key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-        {
-            text.push(c);
-            true
+impl State {
+    fn insert(&mut self, text: &str) {
+        let at = self.caret;
+        self.text_mut().insert_str(at, text);
+        self.caret += text.len();
+    }
+
+    /// Byte offset, always on a character boundary. Only mutations rerun the query.
+    fn edit(&mut self, key: KeyEvent) -> bool {
+        let at = self.caret;
+        let before = self.text()[..at]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(i, _)| i);
+        let after = self.text()[at..]
+            .chars()
+            .next()
+            .map_or(at, |c| at + c.len_utf8());
+        match key.code {
+            KeyCode::Left => self.caret = before,
+            KeyCode::Right => self.caret = after,
+            KeyCode::Home => self.caret = 0,
+            KeyCode::End => self.caret = self.text().len(),
+            KeyCode::Backspace if at > 0 => {
+                self.text_mut().remove(before);
+                self.caret = before;
+                return true;
+            }
+            KeyCode::Delete if after > at => {
+                self.text_mut().remove(at);
+                return true;
+            }
+            KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
+                self.caret = 0;
+                let changed = !self.text().is_empty();
+                self.text_mut().clear();
+                return changed;
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.insert(c.encode_utf8(&mut [0; 4]));
+                return true;
+            }
+            _ => {}
         }
-        KeyCode::Backspace => text.pop().is_some(),
-        KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
-            let changed = !text.is_empty();
-            text.clear();
-            changed
-        }
-        _ => false,
+        false
+    }
+
+    fn prompt(&self, width: usize) -> String {
+        let (left, right) = self.text().split_at(self.caret);
+        let prefix = format!("{} › {}", safe_line(&self.selection), safe_line(left));
+        let reversed: String = prefix.chars().rev().collect();
+        let visible = polylogue_render::cut(&reversed, width.saturating_sub(3), true);
+        let marker = if right.is_empty() && visible == reversed {
+            ""
+        } else {
+            "│"
+        };
+        format!(
+            "{}{marker}{}",
+            visible.chars().rev().collect::<String>(),
+            safe_line(right)
+        )
     }
 }
 
@@ -887,9 +939,8 @@ fn draw(
         CurrentPage::Failed(why) => (&[], None, 0, "failed".into(), why),
     };
     let mut lines = vec![format!(
-        "{} › {} [{}] → {}",
-        safe_line(&state.selection),
-        safe_line(state.text()),
+        "{} [{}] → {}",
+        state.prompt(width),
         if state.mode == Mode::Fuzzy {
             "fuzzy"
         } else {

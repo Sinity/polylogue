@@ -297,10 +297,13 @@ fn paged(
                 };
             };
             held.push((std::mem::take(&mut connection), index));
-            // The encoder writes directly to the unbuffered pager pipe. The
+            // The encoder writes directly to the unbuffered pager stream. The
             // page is complete even if a later continuation hits EPIPE.
-            if encoder.get_ref().streaming() {
-                acknowledge(&mut held);
+            match encoder.get_ref().streaming() {
+                Ok(true) => acknowledge(&mut held),
+                Ok(false) => {}
+                Err(error) if closed(&error) => return Ok(false),
+                Err(error) => return Err(error.into()),
             }
             index = 0;
             let answer = connection.call(daemon, &next.request)?;
@@ -371,6 +374,7 @@ fn write_read_stream(
     let json = delivery.json;
     let mut sink = None;
     let mut code = 0_u8;
+    let mut published_code = None;
 
     let mut on_frame = |frame: command_surface::SseEvent| {
         let follow_record =
@@ -419,6 +423,7 @@ fn write_read_stream(
                     ));
                 };
                 options.validate().map_err(invalid)?;
+                code = 0;
                 if !snapshot.incomplete.is_empty()
                     || polylogue_model::missing::gaps(&snapshot.missing)
                 {
@@ -523,6 +528,11 @@ fn write_read_stream(
                 if code == 0 && footer.shown == 0 && footer.counts.is_empty() {
                     code = 1;
                 }
+                published_code = Some(match (published_code, code) {
+                    (Some(5), _) | (_, 5) => 5,
+                    (Some(0), _) | (_, 0) => 0,
+                    _ => 1,
+                });
                 let finished_sink = sink
                     .take()
                     .ok_or_else(|| invalid("the read completed before its header"))?;
@@ -634,13 +644,12 @@ fn write_read_stream(
                 crate::protocol::stream::ANSWER_EVENT,
             )
             .map_err(|error| error.to_string())?;
-            return Ok(
-                if state.local_exit.is_some() || answer.is_error() || code != 5 {
-                    state.exit_code()
-                } else {
-                    5
-                },
-            );
+            let exit = state.exit_code();
+            return Ok(match (exit, published_code) {
+                (0 | 1, Some(5)) => 5,
+                (0, Some(1)) if delivery.rows.steps.len() == 1 => 1,
+                _ => exit,
+            });
         }
         Ok(None) => return Err("the read stream stopped before validated completion".into()),
         Err(error)

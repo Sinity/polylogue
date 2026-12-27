@@ -7,12 +7,16 @@ mod cost;
 mod day;
 mod overview;
 mod search;
-pub use cost::{DEFAULT_SCOPE, EXPENSIVE_FIELDS, MOST_EXPENSIVE, cost, cost_form, cost_queries};
-pub use day::{day, day_queries};
-pub use overview::{Listed, RECENT, RECENT_SESSIONS, RUNNING, WAITING, home};
+mod waiting;
+pub use cost::{
+    DEFAULT_SCOPE, EXPENSIVE_FIELDS, MOST_EXPENSIVE, cost_form, cost_part, cost_queries,
+};
+pub use day::{day_form, day_part, day_queries};
+pub use overview::{Listed, RECENT, RECENT_SESSIONS, RUNNING, WAITING, overview, section};
 pub use search::search;
 use serde_json::Value;
 use std::fmt::Write as _;
+pub use waiting::{held, permissions};
 
 pub use polylogue_render::web::{Page, Section};
 
@@ -44,18 +48,39 @@ pub fn status_strip(status: &command_surface::Answer<Value>) -> maud::Markup {
 /// A reply's rows as the shared renderer draws them, or `None` for a reply
 /// that is not rows (a measure's report). `counted` leaves out the count
 /// line, for a view whose heading gives it.
-fn results(data: &Value, counted: bool) -> Option<String> {
+fn results(data: &Value, counted: bool, notes: &[String]) -> Option<String> {
     if !data["rows"].is_array() || !data["columns"].is_array() {
         return None;
     }
     let mut html = Vec::new();
-    polylogue_render::results::linked_html(data, &mut html, counted)
+    polylogue_render::results::linked_html(data, &mut html, counted, notes)
         .expect("writing to a byte vector");
     Some(String::from_utf8_lossy(&html).into_owned())
 }
 /// A section's rows, or that its query gave none to show.
-fn rows_or_none(data: &Value) -> String {
-    results(data, false).unwrap_or_else(|| "<p>No rows.</p>".into())
+fn rows_or_none(data: &Value, notes: &[String]) -> String {
+    results(data, false, notes).unwrap_or_else(|| "<p>No rows.</p>".into())
+}
+
+/// One part of the view: its heading, what its answer says (a failure stays
+/// in its own part), its figures and its command line.
+fn part(title: &str, listed: &Listed<'_>, figures: impl FnOnce(&Value) -> String) -> String {
+    let mut body = format!(
+        "<section class=\"home-section\"><h2>{}</h2>{}",
+        esc(title),
+        answer_content(&[(listed.answer, listed.command)])
+    );
+    if let Some(value) = listed.answer.value() {
+        body.push_str(&figures(&value["reply"]));
+    }
+    body.push_str(&search::section_links(&listed.answer.envelope.next));
+    write!(
+        body,
+        "<details class=\"meta\"><summary>Command</summary><p class=\"meta\"><code>{}</code></p></details></section>",
+        esc(listed.command)
+    )
+    .expect("writing to a String");
+    body
 }
 
 /// A page for an error: a typed kind and a message, never a local path or
@@ -104,6 +129,9 @@ pub(super) fn answer_content<T>(answers: &[(&command_surface::Answer<T>, &str)])
                             @if let Some(code) = &failure.code { p { code { (code) } } }
                             p { (&failure.message) }
                             @if let Some(hint) = &failure.hint { p { (hint) } }
+                            @if !failure.candidates().is_empty() {
+                                ul { @for candidate in failure.candidates() { li { pre { (candidate) } } } }
+                            }
                             @match crate::print::separate_suggestion(failure, &answer.envelope.next) {
                                 Some(command_surface::Suggestion::Query(query)) => {
                                     p { "Try " a href=(format!("/search?q={}", encode_id(query))) { code { (query) } } }

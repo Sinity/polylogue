@@ -14,7 +14,7 @@ pub(super) fn next(previous: &ChainState, step: &PreparedPart, length: u64) -> R
         previous.counts()
     }
     .plus(&step.counts)
-    .ok_or_else(|| StoreError::invalid("record accounting exceeds SQLite's integer range"))?;
+    .ok_or_else(|| StoreError::internal("record accounting exceeds SQLite's integer range"))?;
     // A failure stands at the stored length it was met at.
     let seen_to = if step.at_end || step.failure.is_some() {
         length

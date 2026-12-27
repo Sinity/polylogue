@@ -25,7 +25,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// RecentlyUsed `similar:` texts whose query vectors are kept.
+/// Keep repeated `similar:` searches warm while bounding retained vector memory.
 const QUERY_VECTORS: usize = 256;
 
 /// The most recently used entries, by key, at most `capacity`.

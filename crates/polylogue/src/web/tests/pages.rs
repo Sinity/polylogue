@@ -735,3 +735,122 @@ fn http_budget_parameters_reach_the_read_and_a_past_deadline_is_refused() {
         assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{body}");
     });
 }
+
+#[test]
+fn dashboard_first_response_and_independent_panel_errors() {
+    let r = reader();
+    rt().block_on(async {
+        for (path, first, panel, heading) in [
+            ("/", "Recent sessions", "running", "Running"),
+            (
+                "/day/2026-03-01",
+                "Previous day",
+                "calendar",
+                "Messages by day",
+            ),
+            ("/cost", "Session query", "daily", "By day"),
+        ] {
+            let (status, _, page) = send(
+                &r,
+                authed(get(path))
+                    .header("sec-fetch-dest", "document")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{page}");
+            assert!(
+                page.contains(first) && page.contains(&format!("data-panel=\"{panel}\"")),
+                "{page}"
+            );
+            assert!(!page.contains(&format!("<h2>{heading}")));
+            let (status, headers, fragment) = send(
+                &r,
+                authed(get(path))
+                    .header("x-polylogue-panel", panel)
+                    .header("x-polylogue-deadline-ms", "0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{fragment}");
+            assert_eq!(headers["x-polylogue-panel"], "ready");
+            assert!(
+                fragment.contains(heading)
+                    && fragment.contains("deadline_exceeded")
+                    && !fragment.contains("<html"),
+                "{fragment}"
+            );
+        }
+        let (status, headers, _) = send(
+            &r,
+            authed(get("/day?date=2024-02-29"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(headers["location"], "/day/2024-02-29");
+    });
+}
+
+fn hold_turn(r: &Reader, text: &str) {
+    let answer = test_daemon::Call::new("rows",serde_json::json!({"selection":"session:chatgpt:conv-9","steps":[{"verb":"send","text":text}]})).by_operator().answer(&r.w.daemon);
+    assert_eq!(answer.exit_code(), 0, "{answer:?}");
+}
+
+#[test]
+fn waiting_form_decides_only_the_displayed_delivery_and_refreshes() {
+    use std::io::{Read, Write};
+    let r = reader();
+    r.w.set("browser.actions", "on");
+    let mut server = start_on(Arc::clone(&r.web.daemon), 0).unwrap();
+    let port = server.origin.port;
+    let fragment = || {
+        rt().block_on(async {
+            send(
+                &r,
+                authed(get("/waiting"))
+                    .header("x-polylogue-panel", "held")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .2
+        })
+    };
+    assert!(fragment().contains("No held web turns"));
+    hold_turn(&r, "First <proposal>");
+    let page = fragment();
+    assert!(page.contains("First &lt;proposal&gt;"), "{page}");
+    let field = |name| {
+        page.split_once(&format!("name=\"{name}\" value=\""))
+            .unwrap()
+            .1
+            .split_once('"')
+            .unwrap()
+            .0
+    };
+    let path = page
+        .split_once("action=\"")
+        .unwrap()
+        .1
+        .split_once('"')
+        .unwrap()
+        .0;
+    let body = serde_json::json!({"id":field("id"),"request_id":field("request_id"),"value":"deny","reason":"revise the summary"}).to_string();
+    hold_turn(&r, "Second proposal");
+    for _ in 0..2 {
+        let mut peer = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(peer,"POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+        let mut response = String::new();
+        peer.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let after = fragment();
+        assert!(
+            after.contains("Second proposal") && !after.contains("First &lt;proposal&gt;"),
+            "{after}"
+        );
+    }
+    server.shutdown().unwrap();
+}

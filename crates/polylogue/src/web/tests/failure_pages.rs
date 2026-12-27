@@ -112,6 +112,7 @@ fn partial_pages_show_all_missing_reasons_notes_and_next_calls() {
             "sessions",
             &answer.value().unwrap()["reply"],
             &answer.envelope.next,
+            &answer.envelope.notes,
             "",
             "polylogue sessions",
         )
@@ -197,17 +198,11 @@ fn listings_and_read_pages_name_an_unparsed_file() {
                 details.contains("<p>Partial results</p>"),
                 "{path}: {details}"
             );
-            // A file of an origin this version does not know is a status
-            // problem, which only the overview (status) shows.
-            assert_eq!(
-                details.contains("<li>1 stored file is of an origin this version does not know (synthetic-unregistered); a newer Polylogue stored them</li>"),
-                path == "/",
-                "{path}: {details}"
-            );
-            // Work still to do makes a listing partial, and is no status
-            // problem: the overview says it at the sessions it lists.
+            // The first panel is a listing. Only Home also includes the
+            // status problems, after the recent sessions.
+            assert_eq!(body.contains("<li>1 stored file is of an origin this version does not know (synthetic-unregistered); a newer Polylogue stored them</li>"), path == "/", "{path}: {body}");
             let waiting = "<li>1 file is stored but not parsed yet; it is being parsed now, newest first</li>";
-            assert_eq!(details.contains(waiting), path != "/", "{path}: {details}");
+            assert!(details.contains(waiting), "{path}: {details}");
             assert!(body.contains(waiting), "{path}: {body}");
         }
     });

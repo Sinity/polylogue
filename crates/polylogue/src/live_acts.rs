@@ -48,9 +48,9 @@ pub(crate) fn headless_resume(
 /// tracked from its notifications.
 pub(crate) struct HostedCodex {
     connection: CodexConnection,
-    /// Which connection this is, counted across the daemon: request IDs are
+    /// A fresh identity even after a daemon restart. Request IDs are
     /// numbered per connection.
-    connection_number: u64,
+    connection_id: String,
     /// The control socket it was reached through, to connect again after
     /// this side dropped the connection.
     socket: PathBuf,
@@ -74,7 +74,7 @@ impl HostedCodex {
             .to_owned();
         Ok(Self {
             connection,
-            connection_number: next_connection(),
+            connection_id: polylogue_store::user_writes::new_request_id(),
             socket: socket.to_owned(),
             thread,
             turn: None,
@@ -106,7 +106,7 @@ impl HostedCodex {
         Ok((
             Self {
                 connection,
-                connection_number: next_connection(),
+                connection_id: polylogue_store::user_writes::new_request_id(),
                 socket: socket.to_owned(),
                 thread: thread.to_owned(),
                 turn,
@@ -228,7 +228,7 @@ impl HostedCodex {
         let (id, method, params) = self.requests.front()?;
         Some(ShownRequest::Codex(SeenRequest {
             id: shown_id(id),
-            connection: self.connection_number,
+            connection: self.connection_id.clone(),
             method: method.clone(),
             params: params.clone(),
         }))
@@ -253,7 +253,7 @@ impl HostedCodex {
         };
         self.connect_again()?;
         self.absorb();
-        let same_connection = self.connection_number == seen.connection;
+        let same_connection = self.connection_id == seen.connection;
         // The request stays pending until the app-server has been sent the
         // answer, so an answer refused before it was written can be given
         // again; one that may have gone out drops the connection, and the
@@ -435,6 +435,25 @@ impl ShownRequest {
         matches!(self, Self::Codex(request) if request.method == "item/tool/requestUserInput")
     }
 
+    pub(crate) fn details(&self) -> Option<Value> {
+        match self {
+            Self::Codex(request) => Some(json!({"method":request.method,"params":request.params})),
+            Self::Stdio(question) => question.request.clone(),
+        }
+    }
+
+    /// The reference alone can repeat when a Codex connection restarts.
+    pub(crate) fn identity(&self, session: &SessionId) -> String {
+        let connection = match self {
+            Self::Codex(r) => Some(&r.connection),
+            Self::Stdio(_) => None,
+        };
+        let shown = (self.reference(session), connection, self.details());
+        blake3::hash(&serde_json::to_vec(&shown).expect("JSON request"))
+            .to_hex()
+            .to_string()
+    }
+
     pub(crate) fn reference(&self, session: &SessionId) -> String {
         match self {
             Self::Codex(request) => format!("request:{session}#{}", request.id),
@@ -449,15 +468,9 @@ impl ShownRequest {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SeenRequest {
     id: String,
-    connection: u64,
+    connection: String,
     method: String,
     params: Value,
-}
-
-/// The next Codex connection's number.
-fn next_connection() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// A Codex request's ID as an answer names it: its JSON text.

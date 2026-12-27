@@ -2,7 +2,8 @@
 //! screen, through the configured pager when it does not.
 
 use std::io::{self, Write};
-use std::process::{Child, ChildStdin};
+use std::os::unix::net::UnixStream;
+use std::process::Child;
 
 /// Holds what it is given until that no longer fits the screen, then starts
 /// the pager and streams into it.
@@ -17,7 +18,7 @@ enum Out {
         screen: polylogue_render::ScreenRows,
         rows: usize,
     },
-    Pager(Child, ChildStdin),
+    Pager(Child, UnixStream),
 }
 
 impl<'a> Paged<'a> {
@@ -42,9 +43,19 @@ impl<'a> Paged<'a> {
         Ok(Self { client, out })
     }
 
-    /// Whether the pager runs, so that what is written is shown at once.
-    pub(crate) fn streaming(&self) -> bool {
-        matches!(self.out, Out::Pager(..))
+    /// Check for a reader that left before requesting a continuation.
+    /// No new page is needed to discover an already closed socket.
+    pub(crate) fn streaming(&self) -> io::Result<bool> {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        let Out::Pager(_, input) = &self.out else {
+            return Ok(false);
+        };
+        let mut fds = [PollFd::new(input, PollFlags::empty())];
+        poll(&mut fds, Some(&Timespec::default()))?;
+        if fds[0].revents().intersects(PollFlags::HUP | PollFlags::ERR) {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        Ok(true)
     }
 
     /// Writes out what fits the screen, or waits for the reader to leave
@@ -117,18 +128,21 @@ pub(crate) fn show(text: &str, client: &crate::config::Client, always: bool) -> 
 }
 
 /// Starts the configured pager (`$PAGER`, default `less -FRX`) with its
-/// standard input piped.
-fn start_pager(client: &crate::config::Client) -> io::Result<(Child, ChildStdin)> {
+/// standard input connected to a local stream. The CLI uses the default
+/// SIGPIPE disposition for shell pipelines. UnixStream writes suppress
+/// that signal for this descriptor alone, so we can reap a pager that quit.
+fn start_pager(client: &crate::config::Client) -> io::Result<(Child, UnixStream)> {
     let mut command = std::process::Command::new("sh");
     if !client.output.stdout_terminal && std::io::IsTerminal::is_terminal(&io::stderr()) {
         // An interactive picker's standard output may be a shell capture.
         use std::os::fd::AsFd as _;
         command.stdout(io::stderr().as_fd().try_clone_to_owned()?);
     }
-    let mut pager = command
+    let (input, reader) = UnixStream::pair()?;
+    let pager = command
         .arg("-c")
         .arg(&client.pager)
-        .stdin(std::process::Stdio::piped())
+        .stdin(std::os::fd::OwnedFd::from(reader))
         .spawn()
         .map_err(|e| {
             io::Error::new(
@@ -136,6 +150,5 @@ fn start_pager(client: &crate::config::Client) -> io::Result<(Child, ChildStdin)
                 format!("starting the pager `{}`: {e}", client.pager),
             )
         })?;
-    let input = pager.stdin.take().expect("piped pager input");
     Ok((pager, input))
 }

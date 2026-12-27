@@ -171,7 +171,7 @@ pub(crate) fn observation(
         Found::Prefix { chain, length } => {
             if crate::source::chain_length(tx, input, chain)?.is_none_or(|stored| stored <= length)
             {
-                return Err(StoreError::invalid(
+                return Err(StoreError::internal(
                     "a file seen holding a prefix names a chain no longer than it",
                 ));
             }

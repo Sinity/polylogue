@@ -28,7 +28,7 @@ pub(super) struct Native {
     claude_turns: usize,
     prompt: Option<String>,
     queued: VecDeque<(String, String)>,
-    questions: VecDeque<(Question, Value)>,
+    questions: VecDeque<Question>,
     ordinal: u64,
     first: Option<mpsc::Sender<()>>,
     word: &'static str,
@@ -205,7 +205,7 @@ impl Native {
 
     fn view(&self) -> View {
         View {
-            question: self.questions.front().map(|(id, _)| id.clone()),
+            question: self.questions.front().cloned(),
             waiting: self.queued.len() + self.claude_turns.saturating_sub(1),
             busy: self.prompt.is_some() || self.claude_turns != 0,
             turn: self
@@ -391,13 +391,17 @@ impl Native {
         approve: bool,
         text: Option<&str>,
     ) -> Result<Option<AnswerCancellation>, SendFailure> {
-        let (_, request) = self
+        let pending = self
             .questions
             .front()
-            .filter(|(id, _)| id == question)
+            .filter(|id| *id == question)
             .ok_or_else(|| {
                 refused("the displayed request is no longer pending; nothing was answered")
             })?;
+        let request = pending
+            .request
+            .as_ref()
+            .ok_or_else(|| refused("missing permission request"))?;
         let reply = answer_message(self.config.protocol, request, approve, text);
         let cancellation =
             (reply["result"]["outcome"]["outcome"] == "cancelled").then(|| AnswerCancellation {
@@ -444,7 +448,10 @@ impl Native {
                     .as_str();
                 let cancel = json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session}});
                 self.write(cancel, NativeWrite::Control)?;
-                for (_, request) in std::mem::take(&mut self.questions) {
+                for question in std::mem::take(&mut self.questions) {
+                    let Some(request) = question.request else {
+                        continue;
+                    };
                     let reply = json!({"jsonrpc":"2.0","id":request["id"],
                         "result":{"outcome":{"outcome":"cancelled"}}});
                     self.write(reply, NativeWrite::Control)?;
@@ -456,13 +463,11 @@ impl Native {
 
     fn ask(&mut self, message: Value) {
         self.ordinal += 1;
-        self.questions.push_back((
-            Question {
-                incarnation: self.incarnation.clone(),
-                ordinal: self.ordinal,
-            },
-            message,
-        ));
+        self.questions.push_back(Question {
+            incarnation: self.incarnation.clone(),
+            ordinal: self.ordinal,
+            request: Some(message),
+        });
     }
 
     fn first_output(&mut self, error: Option<String>) {
@@ -494,9 +499,11 @@ impl Native {
                     {
                         self.ask(message)
                     }
-                    Some("control_cancel_request") => self
-                        .questions
-                        .retain(|(_, q)| q["request_id"] != message["request_id"]),
+                    Some("control_cancel_request") => self.questions.retain(|q| {
+                        q.request
+                            .as_ref()
+                            .is_none_or(|r| r["request_id"] != message["request_id"])
+                    }),
                     Some("result") => {
                         self.claude_turns = self.claude_turns.saturating_sub(1);
                         self.questions.clear();

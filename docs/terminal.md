@@ -31,6 +31,7 @@ It opens only when standard input and a display output are terminals and no mach
  Enter tag reviewed · Tab mark · ^r read · ^p print · ^e query · ^/ preview · Esc
 ```
 
+- **Editing.** Left and Right move by character. Home and End move to the ends. Type or paste at the caret, Backspace removes the previous character and Delete the next.
 - **Filtering.** The picker opens on the listing already returned. A blank filter follows ordinary page calls. The first nonblank filter gathers compact candidates from one read into a private temporary file. Later edits rank those same candidates by title, first prompt and repository, ignoring case and breaking ties by original position. An incomplete transfer cannot produce a ranking. `Ctrl-e` switches to query mode, where changing the query replaces the listing. On a line with writes or acts, or after earlier steps, the picker receives the fixed population and filters within it. Backtracking uses private temporary storage for older cursors. Closing the picker releases its temporary files.
 - **Marks.** Tab marks individual occurrences, including repeated appearances of the same target. Enter needs a loaded page and a visible highlight. A failed page clears marks.
 - **A page on its way** shows `loading` where the count goes and no rows, and Enter waits for it; a page with no rows shows its count, `0 rows`. A page that could not be read shows `failed` there and the reason on the line above the footer. The highlight starts on a new page's first row, or on its last row when the page was reached by moving up.
@@ -150,28 +151,12 @@ With `--json` the reply has `outcome: "error"` and an `error` object on standard
 
 For a command, `polylogue status --help` and `polylogue help status` show the same local topic, including examples. For a nested command use `polylogue dev schema infer -h` or `polylogue help "dev schema infer"`.
 
-`polylogue help` prints the cheatsheet: one terminal screen (at most 24 lines at 100 columns), generated from the operation table and each row's examples; local, in the local class, with no daemon. A verb is shown as it is typed, with the words it takes (`note TEXT`, `edit [TEXT]`); its options are in `help VERB`.
+`polylogue help` prints the cheatsheet: one terminal screen (at most 24 lines at 80 columns), generated from the operation table and each row's examples; local, in the local class, with no daemon. A verb is shown as it is typed, with the words it takes (`note TEXT`, `edit [TEXT]`); its options are in `help VERB`.
 
-```text
-polylogue 'QUERY' [VERB …]   the quotes hold which rows; the words after say what to do
-polylogue REF [VERB …]       one thing: @3  latest  self  here  7f3a2c10  a chat URL  query:NAME  result:ID
-polylogue read · resume      pick from recent sessions, or from sessions that ended open
-polylogue brief              what to know here; SESSION brief: take it over; 'words' brief: recall
-look      read   pick   brief
-annotate  note TEXT   tag NAME   edit [TEXT]   withdraw   judge VERDICT   save [NAME]
-act       send TEXT   answer VALUE   interrupt   resume
-queries   'rate limit'   'repo:sinex since:7d'   'tool_calls where outcome:error | group by tool | count'
-saved     running · waiting · recent · unfinished · notices · review · questions · triage · saved · open
-commands  help · embed · install · dev · demo · status · assistant-event · rebuild-index · daemon · import · set · start · web · mcp
-rows      @3  @2-5  @1,4  @all   (this terminal)     a plain word searches; Tab completes everything
-any line  --explain (how it is read, runs nothing) · --dry-run (what it would do) · --all (every matched row)
-words     a word that is also a command runs the command; inner quotes search for it: polylogue '"status"'
-try       polylogue 'repo:polylogue since:7d'  ·  polylogue @1 note 'jittered backoff' --as decision
-more      polylogue help VERB · help query · help fields · help units · help transforms · help views · help capabilities · help --all
-catalog   help origins · help derived · help settings · help channels · help kinds · help keys · help saved
-```
+The summary groups verbs by reading, annotating and acting. It lists the
+shipped queries and commands, row shortcuts, preview flags and help topics.
+Long groups continue on indented lines.
 
-- The `queries`, `saved` and `try` lines show the Morrow values.
 - **`polylogue help VERB`** (and `VERB --help`): the sentence, its words and options with their allowed values, its forms (for `brief`: alone, of a session "take it over", of a search "recall", of other rows), its default selection if any, and two to four examples with their first output lines on Morrow (hand-written goldens, never regenerated from output and never run at build time: [testing.md](testing.md#goldens)). `help COMMAND` is the same for a command.
 - **Topics:** `help query` (the grammar and the query language in one screen), `help fields [UNIT]`, `help units`, `help transforms`, `help capabilities` page the generated declarations; `help views` lists each view of `read` with what it reads and shows; `help COMMAND` gives each row of the command with its sentence, why it is a command, its options and examples; `help kinds`, `help keys` and `help saved` list annotation kinds, picker keys and built-in queries. `help origins`, `help settings`, `help channels` and `help derived` show source locations, setting defaults, harness actions and derived products from their declarations. Over MCP `help(topic)` pages them at about 1,000 tokens a page.
 - **`help --all`** is the full reference and the agents' skill file: every verb, command, option, unit and field, with each row's reason. `help capabilities` publishes every operation's argument and reply schemas, the arguments the MCP tool list leaves out included ([interfaces.md](interfaces.md#operation-table)).

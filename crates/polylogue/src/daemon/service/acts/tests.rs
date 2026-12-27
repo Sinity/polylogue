@@ -361,6 +361,7 @@ fn an_answer_needs_a_pending_request() {
             value: "allow".into(),
             standing: true,
             reason: None,
+            pending: None,
         },
     )
     .unwrap();
@@ -3549,6 +3550,15 @@ fn a_surviving_host_is_reached_and_answered_exactly_across_restart() {
         .host_request(&host.session)
         .unwrap()
         .expect("the reattached host shows the pending request");
+    let pending = crate::test_answers::ok(
+        test_daemon::Call::new("internal pending", json!({}))
+            .by_operator()
+            .answer(&d.daemon),
+    );
+    let displayed = &pending["requests"][0];
+    assert_eq!(displayed["session"], host.session.to_string());
+    assert_eq!(displayed["id"], shown.identity(&host.session));
+    assert!(!displayed["request"].is_null());
     // An earlier answer known never to have reached the host.
     let reference = shown.reference(&host.session);
     deliver(
@@ -3591,6 +3601,7 @@ fn a_surviving_host_is_reached_and_answered_exactly_across_restart() {
                 value: "deny".into(),
                 standing: false,
                 reason: None,
+                pending: displayed["id"].as_str().map(str::to_owned),
             },
         )
         .unwrap(),
@@ -3607,6 +3618,7 @@ fn a_surviving_host_is_reached_and_answered_exactly_across_restart() {
                 value: "deny".into(),
                 standing: false,
                 reason: None,
+                pending: displayed["id"].as_str().map(str::to_owned),
             },
         )
         .unwrap(),
@@ -3769,6 +3781,20 @@ fn an_answer_shown_by_a_replaced_host_reaches_nothing_on_its_replacement() {
             .is_ok()
     );
     let new = wait_shown(&d);
+    let stale = super::answer(
+        &d.daemon,
+        &invocation(&d),
+        "stale-form",
+        &session,
+        &crate::protocol::steps::AnswerStep {
+            value: "deny".into(),
+            pending: Some(old.identity(&session)),
+            ..Default::default()
+        },
+    )
+    .err()
+    .expect("a replacement host cannot receive the earlier decision");
+    assert_eq!(stale.code(), "conflict");
     assert_ne!(
         old.reference(&session),
         new.reference(&session),
@@ -3990,6 +4016,7 @@ fn a_dry_run_refuses_an_allow_as_the_answer_does() {
             value: "allow".into(),
             standing: false,
             reason: None,
+            pending: None,
         },
     )
     .expect_err("only the operator or the starter allows")
@@ -4345,12 +4372,20 @@ fn answer_text_reaches_only_the_live_codex_question() {
         .unwrap();
     acts.hold(&session, HostedSession::Codex(Box::new(hosted)));
     until_asked(&d, &session);
+    let pending = crate::test_answers::ok(
+        test_daemon::Call::new("internal pending", json!({}))
+            .by_operator()
+            .answer(&d.daemon),
+    );
+    let displayed = &pending["requests"][0];
+    assert_eq!(displayed["asks_for_text"], true);
+    assert_eq!(displayed["request"]["params"]["turnId"], "current");
     let answer = |id: &str, dry: bool| {
         test_daemon::Call::new(
             "rows",
             json!({
                 "references":["session:codex:t1"],"dry_run":dry,
-                "steps":[{"verb":"answer","value":"use main"}]
+                "steps":[{"verb":"answer","value":"use main","pending":displayed["id"]}]
             }),
         )
         .id(id)

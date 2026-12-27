@@ -263,6 +263,11 @@ One name per concept, on every verb and command that has the concept.
 
 ## Exit codes
 
+Writer refusals use `bad_request` for invalid caller input, `store` for
+unreadable stored values and `internal` for impossible prepared batches or
+inconsistent index construction. Only the first suggests changing the request.
+
+
 The exit and HTTP table is the common `command-surface`'s, shared with Sinex; each failure kind maps to exactly one code. A line exits with its failed step's code.
 
 | Code | Polylogue kinds |

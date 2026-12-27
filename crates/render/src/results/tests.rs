@@ -26,7 +26,7 @@ fn terminal(data: &Value) -> String {
 
 fn html(data: &Value, counted: bool) -> String {
     let mut out = vec![];
-    linked_html(data, &mut out, counted).unwrap();
+    linked_html(data, &mut out, counted, &[]).unwrap();
     String::from_utf8(out).unwrap()
 }
 
@@ -417,4 +417,15 @@ fn a_partly_priced_cost_reads_as_a_lower_bound() {
         total.contains("≥ $1.50") && total.contains("unpriced_cost"),
         "{total}"
     );
+}
+
+#[test]
+fn linked_rows_keep_only_notes_the_page_has_not_shown() {
+    let mut data = answer();
+    data["notes"] = json!(["visible above", "only in rows"]);
+    let mut out = Vec::new();
+    linked_html(&data, &mut out, false, &["visible above".into()]).unwrap();
+    let html = String::from_utf8(out).unwrap();
+    assert!(!html.contains("visible above"));
+    assert!(html.contains("only in rows"));
 }

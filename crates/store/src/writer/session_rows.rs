@@ -263,7 +263,7 @@ fn session_pk(tx: &Connection, session: &str) -> Result<Option<i64>> {
 
 /// Inserts the row of a session first seen, with its lineage due.
 fn insert_session(tx: &Connection, session: &str, counter: i64) -> Result<i64> {
-    let id = SessionId::parse(session).map_err(StoreError::invalid)?;
+    let id = SessionId::parse(session).map_err(StoreError::internal)?;
     tx.prepare_cached("INSERT INTO session(id,origin,native_id,kind,cwd_json,commit_number,harness,has_transcript,
         message_count,human_prompt_count,human_command_count,word_count,human_word_count,model_word_count,
         thinking_count,compaction_count,tool_call_count,error_count)
@@ -841,7 +841,7 @@ impl<'c> CompositionWork<'_, 'c> {
                      OR EXISTS(SELECT 1 FROM event WHERE session_pk=?1)",
                     [pk],
                 )? {
-                    return Err(StoreError::Invalid(
+                    return Err(StoreError::Internal(
                         "a session without parses still shows rows".into(),
                     ));
                 }
@@ -1302,7 +1302,7 @@ impl<'c> CompositionWork<'_, 'c> {
                 .as_ref()
                 .map(|_| {
                     text_ids[idx].ok_or_else(|| {
-                        StoreError::Invalid("a document parse's text reference is missing".into())
+                        StoreError::stored_data("a document parse's text reference is missing")
                     })
                 })
                 .transpose()?;
