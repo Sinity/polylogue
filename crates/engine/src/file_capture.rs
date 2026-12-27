@@ -546,9 +546,10 @@ impl FileWork {
             }
             Named::Provider(_) => {
                 let encoded = blobs.check_encoded();
-                let compared =
-                    read::compare_stream(stream, chain, blobs, &mut self.times, encoded)?;
-                (compared, false)
+                let before = self.times.prefix_bytes;
+                let compared = read::compare_stream(stream, chain, blobs, &mut self.times, encoded);
+                self.times.provider_prefix_bytes += self.times.prefix_bytes - before;
+                (compared?, false)
             }
         };
         let provider = matches!(self.file.named, Named::Provider(_));
