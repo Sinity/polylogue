@@ -57,7 +57,7 @@ impl<'c> Unit<'c> {
     pub(crate) fn begin(conn: &'c Connection) -> Result<Self> {
         let joined = (!conn.is_autocommit()).then(|| conn.total_changes());
         if joined.is_none() {
-            begin_on_main(conn)?;
+            crate::activity::statements::profile_start(|| begin_on_main(conn))?;
         }
         Ok(Self {
             conn,

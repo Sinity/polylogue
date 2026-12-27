@@ -169,3 +169,40 @@ fn a_statement_that_changes_many_existing_pages_succeeds() {
     assert_eq!(changed, 12_000);
     unit.commit().unwrap();
 }
+
+#[test]
+fn writer_profile_counts_outer_lock_attempts_including_refusals() {
+    crate::activity::enable_writer_profile();
+    std::thread::Builder::new()
+        .name(crate::writer::WRITER_THREAD.into())
+        .spawn(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("index.db");
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")
+                .unwrap();
+            let batch = Unit::begin(&conn).unwrap();
+            Unit::begin(&conn).unwrap().commit().unwrap();
+            batch.commit().unwrap();
+            let peer = Connection::open(path).unwrap();
+            peer.execute_batch("BEGIN IMMEDIATE").unwrap();
+            conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+            assert!(Unit::begin(&conn).is_err());
+            assert!(conn.is_autocommit());
+            peer.execute_batch("ROLLBACK").unwrap();
+            Unit::begin(&conn).unwrap().commit().unwrap();
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    let h = crate::activity::writer_profile().write_starts;
+    assert_eq!(h.failed, 1);
+    assert_eq!(
+        h.under_1_ms
+            + h.from_1_to_10_ms
+            + h.from_10_to_100_ms
+            + h.from_100_to_1000_ms
+            + h.at_least_1_s,
+        3
+    );
+}
