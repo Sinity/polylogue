@@ -178,7 +178,7 @@ fn ours(hook: &Value) -> bool {
 }
 
 /// One hook entry this installer writes for `event`.
-fn entry(harness: Harness, event: &str) -> Value {
+pub(super) fn entry(harness: Harness, event: &str) -> Value {
     let declared = declared(harness)
         .hook_event(event)
         .expect("only declared events are registered");

@@ -7,6 +7,7 @@ fn compared(values: &command_surface::ParsedCommand) -> ExitCode {
         output: crate::config::OutputConfig::new(false, false, false, None),
         client: &|| panic!("a comparison reads no configuration"),
         startup: &|| panic!("a comparison reads no configuration"),
+        hook: &|| panic!("a comparison reads no configuration"),
     };
     let arguments = serde_json::from_value(values.request.arguments.clone()).unwrap();
     diff(arguments, &call).unwrap()

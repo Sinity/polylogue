@@ -47,12 +47,28 @@ pub(super) fn read(payload: &Json, when: When, until: Instant) -> Option<HeadLog
         return None;
     }
     let until = until.min(Instant::now() + BUDGET);
+    let (unresolved, named) = (directories.unresolved, directories.named);
+    let omitted = named.len();
+    super::environment::within(until, move || {
+        let mut found = logs_of(named, when, until);
+        found.unresolved = unresolved;
+        found
+    })
+    .or_else(|| {
+        Some(HeadLogs {
+            unresolved,
+            omitted,
+            ..HeadLogs::default()
+        })
+    })
+}
+
+fn logs_of(directories: Vec<String>, when: When, until: Instant) -> HeadLogs {
     let mut found = HeadLogs {
-        unresolved: directories.unresolved,
-        omitted: directories.named.len().saturating_sub(MOST_DIRECTORIES),
+        omitted: directories.len().saturating_sub(MOST_DIRECTORIES),
         ..HeadLogs::default()
     };
-    for directory in directories.named.into_iter().take(MOST_DIRECTORIES) {
+    for directory in directories.into_iter().take(MOST_DIRECTORIES) {
         if Instant::now() >= until {
             found.omitted += 1;
             continue;
@@ -84,7 +100,7 @@ pub(super) fn read(payload: &Json, when: When, until: Instant) -> Option<HeadLog
         }
         found.logs.push(read);
     }
-    Some(found)
+    found
 }
 
 /// The HEAD log of the worktree `directory` is in, whether or not the log

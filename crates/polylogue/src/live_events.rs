@@ -118,6 +118,33 @@ pub(crate) fn boot_id() -> Option<String> {
     polylogue_store::kernel_boot_id().ok()
 }
 
+/// How long this process has existed, from its start as the kernel recorded
+/// it: a process that waited for its own program counts that time too.
+/// `None` where the kernel does not say.
+#[cfg(target_os = "linux")]
+pub(crate) fn own_age() -> Option<std::time::Duration> {
+    let started = stat(Path::new("/proc"), std::process::id())?.start;
+    let started_ms = started.checked_mul(1_000)? / platform::ticks_per_second()?;
+    let uptime = std::fs::read_to_string("/proc/uptime").ok()?;
+    Some(std::time::Duration::from_millis(
+        uptime_ms(&uptime)?.saturating_sub(started_ms),
+    ))
+}
+
+/// The first number of `/proc/uptime`, seconds with two decimals.
+#[cfg(target_os = "linux")]
+fn uptime_ms(text: &str) -> Option<u64> {
+    let (seconds, hundredths) = text.split_whitespace().next()?.split_once('.')?;
+    let seconds: u64 = seconds.parse().ok()?;
+    let hundredths: u64 = hundredths.parse().ok()?;
+    seconds.checked_mul(1_000)?.checked_add(hundredths * 10)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn own_age() -> Option<std::time::Duration> {
+    None
+}
+
 /// The process identity of `pid` now, on this boot.
 pub(crate) fn identity(pid: u32) -> Option<ProcessIdentity> {
     Some(ProcessIdentity {

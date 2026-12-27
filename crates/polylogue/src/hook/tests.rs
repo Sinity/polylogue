@@ -38,16 +38,19 @@ pub(super) fn install(
     crate::installation::run(&[part], &request, &mut std::io::sink()).map(|_| ())
 }
 
-pub(super) fn startup() -> Startup {
-    let engine = polylogue_engine::Config::new(
+fn engine() -> polylogue_engine::Config {
+    polylogue_engine::Config::new(
         polylogue_engine::Roots::new(PathBuf::from("/synthetic/home")),
         "synthetic-machine".into(),
         "synthetic-host".into(),
         1,
         polylogue_model::WallClock::fixed("2026-01-01T00:00:00Z".parse().unwrap()),
     )
-    .unwrap();
-    Startup::for_test(engine, Path::new("/synthetic/archive"))
+    .unwrap()
+}
+
+pub(super) fn setup() -> Setup {
+    Setup::for_test(&engine(), Path::new("/synthetic/archive"))
 }
 
 pub(super) fn spool_files(dir: &Path) -> Vec<PathBuf> {
@@ -64,10 +67,10 @@ pub(super) fn one_spool_file(dir: &Path) -> PathBuf {
     files.into_iter().next().unwrap()
 }
 
-/// Where the hook of `startup` finds its daemon, with its runtime
+/// Where the hook of `setup` finds its daemon, with its runtime
 /// directory made, ready for a stand-in daemon to bind.
-fn daemon_socket(startup: &Startup) -> std::path::PathBuf {
-    let socket = startup.config.paths.socket(&startup.config.archive);
+fn daemon_socket(setup: &Setup) -> std::path::PathBuf {
+    let socket = setup.socket();
     crate::config::create_private_dir(socket.parent().unwrap()).unwrap();
     socket
 }
@@ -81,7 +84,7 @@ fn hook_spool_files_get_one_line_per_event() {
         "Stop",
         &json!({"session_id": "a"}),
         &json!({}),
-        &startup(),
+        &setup(),
     )
     .unwrap();
     append_to_spool(
@@ -90,7 +93,7 @@ fn hook_spool_files_get_one_line_per_event() {
         "SessionEnd",
         &json!({"session_id": "b"}),
         &json!({}),
-        &startup(),
+        &setup(),
     )
     .unwrap();
     let file = one_spool_file(dir.path());
@@ -116,7 +119,7 @@ fn the_next_hook_after_a_large_event_uses_one_spool_and_bounded_prefix_check() {
     let dir = tempfile::tempdir().unwrap();
     let archive_path = dir.path().join("archive");
     let config = crate::test_daemon::engine_config(dir.path().join("home"));
-    let startup = Startup::for_test(config.clone(), &archive_path);
+    let setup = Setup::for_test(&config, &archive_path);
     let spool = config.spool_dir(polylogue_sources::hook_spool::ORIGIN);
     let (archive, _lock) = Archive::open_or_create(&archive_path).unwrap();
     let mut engine = polylogue_engine::Engine::new(config, archive).unwrap();
@@ -127,7 +130,7 @@ fn the_next_hook_after_a_large_event_uses_one_spool_and_bounded_prefix_check() {
             "PreToolUse",
             &payload,
             &json!({}),
-            &startup,
+            &setup,
         )
         .unwrap()
     };
@@ -205,6 +208,87 @@ fn concurrent_hooks_append_one_spool_without_splitting_or_reordering_each_writer
         count[writer] += 1;
     }
     assert_eq!(count, [record_count; 4]);
+}
+
+/// Lines far longer than one write of the kernel stay whole when hooks write
+/// them at once, whether a hook had the lock or gave up on it.
+#[test]
+fn concurrent_lines_of_megabytes_stay_whole_and_none_is_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = spool::ProcessKey::Fallback(42);
+    std::thread::scope(|scope| {
+        for writer in 0..6 {
+            let (directory, key) = (dir.path(), key.clone());
+            scope.spawn(move || {
+                for sequence in 0..4 {
+                    let body = char::from(b'a' + writer).to_string().repeat(3 << 20);
+                    let line = json!({"writer": writer, "sequence": sequence, "body": body});
+                    spool::append(directory, &key, format!("{line}\n").as_bytes()).unwrap();
+                }
+            });
+        }
+    });
+    let mut seen = std::collections::BTreeSet::new();
+    for file in spool_files(dir.path()) {
+        for line in std::fs::read_to_string(file).unwrap().lines() {
+            let line: Value = serde_json::from_str(line).unwrap();
+            let writer = line["writer"].as_u64().unwrap();
+            let body = line["body"].as_str().unwrap();
+            assert_eq!(body.len(), 3 << 20);
+            assert!(body.bytes().all(|byte| u64::from(byte - b'a') == writer));
+            assert!(seen.insert((writer, line["sequence"].as_u64().unwrap())));
+        }
+    }
+    assert_eq!(seen.len(), 24);
+}
+
+/// A hook of the same harness process holds the lock and does not end: the
+/// next one still records its event, in a file of its own that no reader
+/// takes for a running harness.
+#[test]
+fn a_held_lock_does_not_keep_an_event_from_being_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = spool::ProcessKey::for_pid(std::process::id());
+    spool::append(dir.path(), &key, b"{\"n\":1}\n").unwrap();
+    let shared = spool::path(dir.path(), &key);
+    let holder = std::fs::File::open(&shared).unwrap();
+    holder.lock().unwrap();
+    let started = Instant::now();
+    spool::append(dir.path(), &key, b"{\"n\":2}\n").unwrap();
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(std::fs::read_to_string(&shared).unwrap(), "{\"n\":1}\n");
+    let own: Vec<_> = spool_files(dir.path())
+        .into_iter()
+        .filter(|path| *path != shared)
+        .collect();
+    let [own] = &own[..] else { panic!("{own:?}") };
+    assert_eq!(std::fs::read_to_string(own).unwrap(), "{\"n\":2}\n");
+    assert_eq!(spool::live_processes(dir.path()).collect::<Vec<_>>(), [key]);
+}
+
+#[test]
+fn the_deadline_counts_from_the_start_of_the_process() {
+    let left = |age| deadline_of_a_process(age).saturating_duration_since(Instant::now());
+    assert!(left(Duration::ZERO) > CONTEXT_BUDGET - Duration::from_millis(200));
+    assert!(left(Duration::from_secs(1)) <= CONTEXT_BUDGET - Duration::from_secs(1));
+    assert!(left(Duration::from_secs(8)).is_zero());
+    // Every limit the installer writes leaves the hook time to end by itself.
+    for harness in Harness::ALL {
+        for event in harness.declaration().hook_events {
+            let entry = super::settings::entry(harness, event.name);
+            let limit = entry["hooks"][0]["timeout"].as_u64().unwrap();
+            let limit = if harness == Harness::GeminiCli {
+                Duration::from_millis(limit)
+            } else {
+                Duration::from_secs(limit)
+            };
+            assert!(
+                CONTEXT_BUDGET + DELIVERED_BUDGET + Duration::from_millis(400) <= limit,
+                "{harness:?} {}",
+                event.name
+            );
+        }
+    }
 }
 
 #[test]
@@ -340,7 +424,7 @@ fn a_hermes_turn_keeps_its_event_without_the_conversation() {
         "pre_llm_call",
         &payload,
         &json!({}),
-        &startup(),
+        &setup(),
     )
     .unwrap();
     let file = one_spool_file(dir.path());
@@ -361,13 +445,13 @@ fn a_hermes_turn_keeps_its_event_without_the_conversation() {
 
 #[test]
 fn hermes_session_uses_the_resolved_source_profile_and_machine() {
-    let mut startup = startup();
-    startup.engine.roots.tool_dirs.insert(
+    let mut setup = setup();
+    setup.roots.tool_dirs.insert(
         "HERMES_HOME".into(),
         PathBuf::from("/synthetic/hermes/profiles/work"),
     );
     assert_eq!(
-        session_of(Harness::Hermes, &json!({"session_id":"turn-1"}), &startup),
+        session_of(Harness::Hermes, &json!({"session_id":"turn-1"}), &setup),
         Some(SessionId::parse("hermes:turn-1@profile-work").unwrap())
     );
 }
@@ -376,8 +460,8 @@ fn hermes_session_uses_the_resolved_source_profile_and_machine() {
 fn context_uses_the_configured_archive_socket_and_clock() {
     use std::io::{BufRead, BufReader};
     let dir = tempfile::tempdir().unwrap();
-    let startup = Startup::for_test(startup().engine, dir.path());
-    let listener = crate::socket::bind(&daemon_socket(&startup)).unwrap();
+    let setup = Setup::for_test(&engine(), dir.path());
+    let listener = crate::socket::bind(&daemon_socket(&setup)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let peer = std::thread::spawn(move || {
         let until = std::time::Instant::now() + Duration::from_secs(2);
@@ -430,7 +514,7 @@ fn context_uses_the_configured_archive_socket_and_clock() {
         Harness::Codex,
         "SessionStart",
         &json!({"session_id":"turn-1","cwd":"/synthetic/project"}),
-        &startup,
+        &setup,
         ready_now() + Duration::from_secs(30),
     );
     peer.join().unwrap();
@@ -492,8 +576,8 @@ fn pasted_session_briefs_use_rows() {
             for_session: Some(recipient.clone()),
         };
         let dir = tempfile::tempdir().unwrap();
-        let startup = Startup::for_test(startup().engine, dir.path());
-        let listener = crate::socket::bind(&daemon_socket(&startup)).unwrap();
+        let setup = Setup::for_test(&engine(), dir.path());
+        let listener = crate::socket::bind(&daemon_socket(&setup)).unwrap();
         listener.set_nonblocking(true).unwrap();
         let peer = std::thread::spawn(move || {
             let until = std::time::Instant::now() + Duration::from_secs(2);
@@ -533,7 +617,7 @@ fn pasted_session_briefs_use_rows() {
             )
             .unwrap();
         });
-        let reply = context(&startup, ask, Some(1000), ready_now() + CONTEXT_BUDGET);
+        let reply = context(&setup, ask, Some(1000), ready_now() + CONTEXT_BUDGET);
         peer.join().unwrap();
         assert_eq!(
             reply,
@@ -560,7 +644,7 @@ fn hooks_fail_open_without_a_daemon() {
             Harness::Codex,
             "SessionStart",
             &start,
-            &startup(),
+            &setup(),
             ready_now() + CONTEXT_BUDGET
         )
         .is_none()
@@ -572,7 +656,7 @@ fn hooks_fail_open_without_a_daemon() {
             Harness::ClaudeCode,
             "UserPromptSubmit",
             &prompt,
-            &startup(),
+            &setup(),
             ready_now() + CONTEXT_BUDGET
         )
         .is_none()
@@ -865,13 +949,9 @@ fn gemini_hooks_use_the_documented_events_and_millisecond_timeouts() {
         settings
     );
     assert_eq!(
-        session_of(
-            Harness::GeminiCli,
-            &json!({"session_id":"test"}),
-            &startup()
-        )
-        .unwrap()
-        .to_string(),
+        session_of(Harness::GeminiCli, &json!({"session_id":"test"}), &setup())
+            .unwrap()
+            .to_string(),
         "gemini-cli:test"
     );
 }
@@ -915,7 +995,7 @@ fn decoded_hook_context_has_visible_terminal_controls() {
 fn context_output_records_a_parsable_emission() {
     for printed in [false, true] {
         let dir = tempfile::tempdir().unwrap();
-        let startup = startup();
+        let setup = setup();
         let payload = json!({"session_id":"emission-session","cwd":"/synthetic/project"});
         let observed = json!({"boot_id":"synthetic-boot"});
         let invocation = append_to_spool(
@@ -924,7 +1004,7 @@ fn context_output_records_a_parsable_emission() {
             "SessionStart",
             &payload,
             &observed,
-            &startup,
+            &setup,
         )
         .unwrap();
         let recorder = EmissionRecorder {
@@ -932,9 +1012,9 @@ fn context_output_records_a_parsable_emission() {
             harness: Harness::ClaudeCode,
             event: "SessionStart",
             invocation: Some(&invocation),
-            session: session_of(Harness::ClaudeCode, &payload, &startup),
+            session: session_of(Harness::ClaudeCode, &payload, &setup),
             observed: &observed,
-            startup: &startup,
+            setup: &setup,
         };
         let emitted = recorder.emit(
             &["first-receipt".into(), "second:receipt".into()],
@@ -1100,8 +1180,8 @@ fn a_standing_answer_becomes_the_permission_decision() {
 fn a_context_timeout_emits_an_unreferenced_notice_and_reports_no_delivery() {
     use std::io::{BufRead, BufReader};
     let dir = tempfile::tempdir().unwrap();
-    let startup = Startup::for_test(startup().engine, dir.path());
-    let listener = crate::socket::bind(&daemon_socket(&startup)).unwrap();
+    let setup = Setup::for_test(&engine(), dir.path());
+    let listener = crate::socket::bind(&daemon_socket(&setup)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let peer = std::thread::spawn(move || {
         let accept = || {
@@ -1141,7 +1221,7 @@ fn a_context_timeout_emits_an_unreferenced_notice_and_reports_no_delivery() {
         listener
     });
     let reply = context(
-        &startup,
+        &setup,
         BriefAsk::SessionStart {
             cwd: "/synthetic/project".into(),
             session: None,
@@ -1165,8 +1245,8 @@ fn file_advisory_hook_uses_the_shared_request_and_silences_timeout() {
     use std::io::{BufRead, BufReader};
     for timed_out in [false, true] {
         let dir = tempfile::tempdir().unwrap();
-        let startup = Startup::for_test(startup().engine, dir.path());
-        let listener = crate::socket::bind(&daemon_socket(&startup)).unwrap();
+        let setup = Setup::for_test(&engine(), dir.path());
+        let listener = crate::socket::bind(&daemon_socket(&setup)).unwrap();
         let (ready, listening) = std::sync::mpsc::sync_channel(0);
         let peer = std::thread::spawn(move || {
             ready.send(()).unwrap();
@@ -1211,7 +1291,7 @@ fn file_advisory_hook_uses_the_shared_request_and_silences_timeout() {
             Harness::Codex,
             "UserPromptSubmit",
             &json!({"session_id":"turn-1","cwd":"/synthetic/project","prompt":"Inspect src/parser.rs"}),
-            &startup,
+            &setup,
             ready_now() + CONTEXT_BUDGET,
         );
         let listener = peer.join().unwrap();
@@ -1231,15 +1311,15 @@ fn file_advisory_hook_uses_the_shared_request_and_silences_timeout() {
 #[test]
 fn a_forked_session_start_asks_for_no_context() {
     let dir = tempfile::tempdir().unwrap();
-    let startup = Startup::for_test(startup().engine, dir.path());
-    let listener = crate::socket::bind(&daemon_socket(&startup)).unwrap();
+    let setup = Setup::for_test(&engine(), dir.path());
+    let listener = crate::socket::bind(&daemon_socket(&setup)).unwrap();
     listener.set_nonblocking(true).unwrap();
     assert!(
         respond(
             Harness::ClaudeCode,
             "SessionStart",
             &json!({"session_id":"fork-1","cwd":"/synthetic/project","source":"fork"}),
-            &startup,
+            &setup,
             ready_now() + CONTEXT_BUDGET
         )
         .is_none()
@@ -1253,10 +1333,10 @@ fn a_forked_session_start_asks_for_no_context() {
 #[test]
 fn prompt_without_a_path_needs_no_advisory_exchange() {
     let dir = tempfile::tempdir().unwrap();
-    let startup = Startup::for_test(startup().engine, dir.path());
-    let listener = crate::socket::bind(&daemon_socket(&startup)).unwrap();
+    let setup = Setup::for_test(&engine(), dir.path());
+    let listener = crate::socket::bind(&daemon_socket(&setup)).unwrap();
     listener.set_nonblocking(true).unwrap();
-    assert!(respond(Harness::Codex, "UserPromptSubmit", &json!({"session_id":"turn-1","cwd":"/synthetic/project","prompt":"Continue the current work"}), &startup, ready_now() + CONTEXT_BUDGET).is_none());
+    assert!(respond(Harness::Codex, "UserPromptSubmit", &json!({"session_id":"turn-1","cwd":"/synthetic/project","prompt":"Continue the current work"}), &setup, ready_now() + CONTEXT_BUDGET).is_none());
     assert_eq!(
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
@@ -1289,15 +1369,15 @@ fn the_hook_spool_lives_under_the_state_directory() {
 #[test]
 fn an_elapsed_hook_deadline_sends_no_request_or_delivery() {
     let dir = tempfile::tempdir().unwrap();
-    let startup = Startup::for_test(startup().engine, dir.path());
-    let listener = crate::socket::bind(&daemon_socket(&startup)).unwrap();
+    let setup = Setup::for_test(&engine(), dir.path());
+    let listener = crate::socket::bind(&daemon_socket(&setup)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let until = Instant::now();
     let result = respond(
         Harness::Codex,
         "SessionStart",
         &json!({"session_id":"turn-1", "cwd":"/synthetic/project"}),
-        &startup,
+        &setup,
         until,
     );
     assert_eq!(
@@ -1310,7 +1390,7 @@ fn an_elapsed_hook_deadline_sends_no_request_or_delivery() {
     );
     assert!(
         claim(
-            &startup,
+            &setup,
             &SessionId::parse("codex:turn-1").unwrap(),
             None,
             "expired",
@@ -1319,7 +1399,7 @@ fn an_elapsed_hook_deadline_sends_no_request_or_delivery() {
         .is_none()
     );
     permission(
-        &startup,
+        &setup,
         &SessionId::parse("claude-code:turn-1").unwrap(),
         &json!({"tool_name":"Read","tool_input":{}}),
         "expired",
@@ -1333,12 +1413,12 @@ fn an_elapsed_hook_deadline_sends_no_request_or_delivery() {
 
 #[test]
 fn expired_multi_session_context_emits_one_unreferenced_notice() {
-    let startup = startup();
+    let setup = setup();
     let result = respond(
         Harness::Codex,
         "UserPromptSubmit",
         &json!({"session_id":"turn-1", "prompt":"codex:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee codex:bbbbbbbb-cccc-dddd-eeee-ffffffffffff"}),
-        &startup,
+        &setup,
         Instant::now(),
     );
     assert_eq!(
@@ -1357,8 +1437,8 @@ fn expired_multi_session_context_emits_one_unreferenced_notice() {
 fn three_pasted_sessions_give_one_index() {
     use std::io::{BufRead, BufReader};
     let dir = tempfile::tempdir().unwrap();
-    let startup = Startup::for_test(startup().engine, dir.path());
-    let listener = crate::socket::bind(&daemon_socket(&startup)).unwrap();
+    let setup = Setup::for_test(&engine(), dir.path());
+    let listener = crate::socket::bind(&daemon_socket(&setup)).unwrap();
     let peer = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         stream
@@ -1400,7 +1480,7 @@ fn three_pasted_sessions_give_one_index() {
         Harness::Codex,
         &json!({"session_id": "receiving"}),
         "compare claude-code:s1, claude-code:s2 and claude-code:s3",
-        &startup,
+        &setup,
         ready_now() + CONTEXT_BUDGET,
     );
     peer.join().unwrap();
@@ -1467,17 +1547,15 @@ fn a_hook_that_cannot_reach_the_daemon_names_the_cause() {
 #[test]
 fn capture_only_records_start_and_prompt_without_preparing_context() {
     let archive = polylogue_testkit::Morrow::build(polylogue_testkit::MorrowSet::Main);
-    let mut startup = Startup::for_test(archive.config(), &archive.root);
-    startup.hook.capture_only = true;
-    let spool = startup
-        .engine
-        .spool_dir(polylogue_sources::hook_spool::ORIGIN);
+    let mut setup = Setup::for_test(&archive.config(), &archive.root);
+    setup.inputs.capture_only = true;
+    let spool = setup.spool();
     let previous = spool_files(&spool);
     let session = polylogue_testkit::session(1);
     for (event, payload) in [
         (
             "SessionStart",
-            json!({"session_id":session.native(), "cwd":"/home/op/morrow", "source":"startup"}),
+            json!({"session_id":session.native(), "cwd":"/home/op/morrow", "source":"setup"}),
         ),
         (
             "UserPromptSubmit",
@@ -1489,7 +1567,7 @@ fn capture_only_records_start_and_prompt_without_preparing_context() {
                 Harness::ClaudeCode,
                 event,
                 payload,
-                &startup,
+                &setup,
                 ready_now() + CONTEXT_BUDGET,
                 |_, _, _| panic!("capture-only hook emitted context")
             ),
@@ -1518,10 +1596,8 @@ fn capture_only_records_start_and_prompt_without_preparing_context() {
 fn a_morrow_session_start_without_context_is_stored_and_counted_after_daemon_start() {
     use crate::daemon::server::Server;
     let archive = polylogue_testkit::Morrow::build(polylogue_testkit::MorrowSet::Main);
-    let startup = Startup::for_test(archive.config(), &archive.root);
-    let spool = startup
-        .engine
-        .spool_dir(polylogue_sources::hook_spool::ORIGIN);
+    let setup = Setup::for_test(&archive.config(), &archive.root);
+    let spool = setup.spool();
     let previous = spool_files(&spool);
     let new_spool = || {
         let new: Vec<_> = spool_files(&spool)
@@ -1534,14 +1610,13 @@ fn a_morrow_session_start_without_context_is_stored_and_counted_after_daemon_sta
         std::fs::read_to_string(path).unwrap()
     };
     let session = polylogue_testkit::session(1);
-    let payload =
-        json!({"session_id":session.native(), "cwd":"/home/op/morrow", "source":"startup"});
+    let payload = json!({"session_id":session.native(), "cwd":"/home/op/morrow", "source":"setup"});
     assert_eq!(
         run_event(
             Harness::ClaudeCode,
             "SessionStart",
             payload.clone(),
-            &startup,
+            &setup,
             ready_now() + CONTEXT_BUDGET,
             |_, _, _| panic!("no context to emit")
         ),
@@ -1578,7 +1653,7 @@ fn a_morrow_session_start_without_context_is_stored_and_counted_after_daemon_sta
         data["detail"],
         format!(
             "no daemon answers on {}; start it with `polylogue daemon`, or start its service",
-            startup.config.paths.socket(&archive.root).display()
+            setup.paths.socket(&archive.root).display()
         )
     );
     for (reference, expected) in [
@@ -1595,7 +1670,7 @@ fn a_morrow_session_start_without_context_is_stored_and_counted_after_daemon_sta
             Harness::ClaudeCode,
             "UserPromptSubmit",
             &json!({"session_id":session.native(), "prompt":reference}),
-            &startup,
+            &setup,
             ready_now() + CONTEXT_BUDGET,
         )
         .unwrap();
@@ -1607,7 +1682,7 @@ fn a_morrow_session_start_without_context_is_stored_and_counted_after_daemon_sta
             Harness::Hermes,
             "pre_llm_call",
             json!({"session_id":"starting", "extra":{"is_first_turn":true,"user_message":"claude-code:absent"}}),
-            &startup,
+            &setup,
             ready_now() + CONTEXT_BUDGET,
             |_, _, context| {
                 text = context.into();
@@ -1633,7 +1708,7 @@ fn a_morrow_session_start_without_context_is_stored_and_counted_after_daemon_sta
     );
     assert_eq!(
         context(
-            &startup,
+            &setup,
             BriefAsk::SessionStart {
                 cwd: "/home/op/morrow".into(),
                 session: Some(session.clone()),
@@ -1651,14 +1726,14 @@ fn a_morrow_session_start_without_context_is_stored_and_counted_after_daemon_sta
     assert_eq!(last["payload"]["cause"], "refusal");
     let mut config = archive.config();
     config.clock = polylogue_model::WallClock::fixed("2026-10-07T10:00:01Z".parse().unwrap());
-    let startup = Startup::for_test(config, &archive.root);
+    let setup = Setup::for_test(&config, &archive.root);
     let mut text = String::new();
     assert_eq!(
         run_event(
             Harness::ClaudeCode,
             "SessionStart",
             payload.clone(),
-            &startup,
+            &setup,
             ready_now() + CONTEXT_BUDGET,
             |_, _, context| {
                 text = context.into();
@@ -1689,14 +1764,14 @@ fn a_morrow_session_start_without_context_is_stored_and_counted_after_daemon_sta
     let mut config = archive.config();
     config.clock =
         polylogue_model::WallClock::fixed("2026-10-07T10:00:01.000000001Z".parse().unwrap());
-    let startup = Startup::for_test(config, &archive.root);
+    let setup = Setup::for_test(&config, &archive.root);
     let mut text = String::new();
     assert_eq!(
         run_event(
             Harness::ClaudeCode,
             "SessionStart",
             payload,
-            &startup,
+            &setup,
             Instant::now(),
             |_, _, context| {
                 text = context.into();
@@ -1724,8 +1799,8 @@ fn a_morrow_session_start_without_context_is_stored_and_counted_after_daemon_sta
 #[test]
 fn a_session_start_names_a_wrong_archive_path() {
     let dir = tempfile::tempdir().unwrap();
-    let startup = Startup::for_test(
-        crate::test_daemon::engine_config(dir.path().join("home")),
+    let setup = Setup::for_test(
+        &crate::test_daemon::engine_config(dir.path().join("home")),
         &dir.path().join("absent"),
     );
     assert_eq!(
@@ -1733,14 +1808,12 @@ fn a_session_start_names_a_wrong_archive_path() {
             Harness::Codex,
             "SessionStart",
             &json!({"session_id":"s1", "cwd":"/home/op/morrow"}),
-            &startup,
+            &setup,
             ready_now() + CONTEXT_BUDGET
         ),
         None
     );
-    let spool = startup
-        .engine
-        .spool_dir(polylogue_sources::hook_spool::ORIGIN);
+    let spool = setup.spool();
     let path = one_spool_file(&spool);
     let text = std::fs::read_to_string(path).unwrap();
     let record: Value = serde_json::from_str(text.trim()).unwrap();
@@ -1750,7 +1823,7 @@ fn a_session_start_names_a_wrong_archive_path() {
         record["payload"]["detail"],
         format!(
             "no archive at {}; check the archive path",
-            startup.config.archive.display()
+            setup.archive.display()
         )
     );
 }
@@ -1761,13 +1834,11 @@ fn a_failed_spool_write_leaves_the_harness_running() {
     let archive = polylogue_testkit::Morrow::build(polylogue_testkit::MorrowSet::Main);
     let mut runtime = crate::test_daemon::start_runtime(&archive.root, archive.config()).unwrap();
     let mut server = Server::start(std::sync::Arc::clone(&runtime.daemon)).unwrap();
-    let startup = Startup::for_test(
-        crate::test_daemon::engine_config(archive.dir.path().join("blocked-home")),
+    let setup = Setup::for_test(
+        &crate::test_daemon::engine_config(archive.dir.path().join("blocked-home")),
         &archive.root,
     );
-    let spool = startup
-        .engine
-        .spool_dir(polylogue_sources::hook_spool::ORIGIN);
+    let spool = setup.spool();
     std::fs::create_dir_all(spool.parent().unwrap()).unwrap();
     std::fs::write(&spool, "synthetic unwritable spool").unwrap();
     assert_eq!(
@@ -1775,7 +1846,7 @@ fn a_failed_spool_write_leaves_the_harness_running() {
             Harness::Codex,
             "SessionStart",
             json!({"session_id":"s1", "cwd":"/home/op/morrow"}),
-            &startup,
+            &setup,
             ready_now() + CONTEXT_BUDGET,
             |_, _, _| panic!("no context to emit after a failed spool write")
         ),

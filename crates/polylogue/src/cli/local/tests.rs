@@ -61,6 +61,7 @@ fn an_install_preview_loads_no_deployment_and_drive_does() {
             startup.client.output,
             || Ok(startup.client.clone()),
             || panic!("{words:?} loaded the deployment"),
+            || panic!("{words:?} is no hook"),
         );
         assert_eq!(exit, ExitCode::SUCCESS, "{words:?}");
     }
@@ -75,6 +76,7 @@ fn an_install_preview_loads_no_deployment_and_drive_does() {
             startup.client.output,
             || panic!("{words:?} loaded only the client"),
             || Err(ExitCode::from(42)),
+            || panic!("{words:?} is no hook"),
         )
     };
     assert_eq!(run(&["install", "drive", "--dry-run"]), ExitCode::from(42));
@@ -99,6 +101,7 @@ fn a_local_command_decodes_its_arguments_before_it_loads_a_configuration() {
             startup.client.output,
             || panic!("{command} loaded the client"),
             || panic!("{command} loaded the deployment"),
+            || panic!("{command} is no hook"),
         );
         assert_eq!(exit, ExitCode::from(2), "{command}");
     }
