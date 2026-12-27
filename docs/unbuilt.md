@@ -209,7 +209,7 @@ Every surface refuses these as unknown options until they are built.
 
 ### Citing, opening in the browser and pinning
 
-Citing will be `read --format citation`, opening in the browser `read --to browser`, and pinning `save page:pinned`.
+[Local previews and block citations](reading.md#formats-and-destinations) are available. Pinning would use `save page:pinned`.
 
 ### Options of help
 
@@ -219,7 +219,7 @@ Citing will be `read --format citation`, opening in the browser `read --to brows
 
 | Concept | Name | Where |
 |---|---|---|
-| where the CLI writes | `--to clipboard\|browser` | the listing, `read`, `brief`, `help` |
+| where the CLI writes | `--to clipboard\|browser` | `brief`, `help` |
 | document encoding | `--format F` | `help` |
 | keep printing until the session is idle | `--until-idle` | `read --follow` |
 
@@ -400,13 +400,13 @@ Numbering is page-wide; a source cited several times is one footnote marked `cit
 
 ### Printing citation lines
 
-`read --format citation` prints, for any selection, footnote definitions ready to paste: one line per item, and a query of messages one line per hit.
+The proposed extension to [block citations](page-text.md#citation-lines) would group lines by hit and include author, origin and local time.
 
 ```text
 [^1]: "next friday evaluated on a Friday returns the same day" — model, codex:01a20000-0005, 5 Oct 2026 16:25 CEST <span:message:codex:01a20000-0005:msg_01a20000a11#c=12-66> b3:71c3e0a8
 ```
 
-`polylogue @2-4 read --format citation --to clipboard` puts three on the clipboard; `polylogue 'messages where "zone" repo:morrow' read --format citation` gives one per hit, which is how an agent gathers what it will cite ([reading.md](reading.md#formats-and-destinations)).
+`polylogue @2-4 read --format citation --to clipboard` would put three on the clipboard. `polylogue 'messages where "zone" repo:morrow' read --format citation` would give one per hit, which is how an agent gathers what it will cite ([reading.md](reading.md#formats-and-destinations)).
 
 ### Embeds in text
 

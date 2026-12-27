@@ -75,7 +75,7 @@ A citation of captured text proves what it quoted three ways: the hash of the ci
 
 ### Citation lines
 
-`read --format citation` is refused as not built.
+`read --format citation` emits one footnote per visible verbatim message text block. Each line contains a JSON-quoted string, its byte span within the source block and the BLAKE3 hash of those exact bytes. A message with several blocks can produce several lines. Generated descriptions and alternate renderings have no verbatim source span and are skipped. See [formats and destinations](reading.md#formats-and-destinations).
 
 ## When a source changes
 
