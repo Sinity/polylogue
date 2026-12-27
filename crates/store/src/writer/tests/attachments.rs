@@ -25,7 +25,7 @@ fn a_body_that_arrives_after_the_message_naming_it_is_found() {
     };
     w.store_reading(
         batch("i", Route::Live, 0, vec![row(0, message.clone())], &["s"]),
-        Some(b"r\n"),
+        Some(&SOURCE_RECORD),
     )
     .unwrap();
     w.writer.flush().unwrap();

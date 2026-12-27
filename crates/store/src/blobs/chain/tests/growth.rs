@@ -32,8 +32,8 @@ fn store(w: &Fixture, chain: i64, pieces: &[Vec<u8>]) -> Vec<u8> {
     if chain != 1 {
         w.conn
             .execute(
-                "INSERT INTO inputs.revision(input,number,kind,chain,length,commit_number)
-                 VALUES ('input',?1,'rewritten',?1,?2,1)",
+                "INSERT INTO inputs.revision(input,number,kind,chain,length,recorder,sequence,commit_number)
+                 VALUES ('input',?1,'rewritten',?1,?2,1,?1,1)",
                 params![chain, plain.len() as i64],
             )
             .unwrap();

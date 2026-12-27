@@ -119,7 +119,10 @@ fn written() -> WriterArchive {
 }
 
 /// Every row of the three files, without what says when it arrived here.
+/// Stored JSON is compared by what it says: a pack writes object keys sorted.
 fn rows(w: &WriterArchive) -> Vec<String> {
+    use rusqlite::types::ValueRef;
+
     let paths = w.archive.paths();
     let mut rows = Vec::new();
     for path in [paths.authored_db(), paths.queries_db(), paths.vectors_db()] {
@@ -137,16 +140,38 @@ fn rows(w: &WriterArchive) -> Vec<String> {
              AND name NOT IN ('meta', 'commit_identity', 'notice_state', 'key_revision')",
         ) {
             let columns = list(&format!(
-                "SELECT CASE name WHEN 'execution' THEN '''-''' ELSE 'quote(' || name || ')' END
-                 FROM pragma_table_info('{table}') WHERE name <> 'commit_number'
+                "SELECT name FROM pragma_table_info('{table}')
+                 WHERE name NOT IN ('commit_number', 'execution')
                  AND NOT (name = 'id' AND type = 'INTEGER')"
-            ))
-            .join(" || ' ' || ");
-            rows.extend(list(&format!(
-                "SELECT '{table} ' || {columns} FROM {table} ORDER BY 1"
-            )));
+            ));
+            let mut statement = db
+                .prepare(&format!("SELECT {} FROM {table}", columns.join(", ")))
+                .unwrap();
+            let mut found = statement.query([]).unwrap();
+            while let Some(row) = found.next().unwrap() {
+                let mut text = table.clone();
+                for (at, column) in columns.iter().enumerate() {
+                    let value = row.get_ref(at).unwrap();
+                    let json = match value {
+                        ValueRef::Blob(bytes) => {
+                            crate::encoding::unpack_json::<serde_json::Value>(bytes).ok()
+                        }
+                        _ => None,
+                    };
+                    let value = json.map_or_else(
+                        || format!("{value:?}"),
+                        |json| {
+                            let bytes = canonical_json::canonical_json(&json).unwrap();
+                            String::from_utf8_lossy(&bytes).into_owned()
+                        },
+                    );
+                    text.push_str(&format!(" {column}={value}"));
+                }
+                rows.push(text);
+            }
         }
     }
+    rows.sort_unstable();
     rows
 }
 
