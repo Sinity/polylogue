@@ -7,9 +7,8 @@
 
 -- One input's activity time (the newest of its files'
 -- modification times, or for an import of an export the newest message time
--- its scan found), for newest-first
--- catch-up (was archive.db `replay_order`, kept by triggers there; now
--- written by catch-up as it takes in inputs.db commits).
+-- its scan found), for newest-first catch-up. Catch-up writes it as it takes
+-- in inputs.db commits.
 CREATE TABLE catch_up_order (
   input             TEXT PRIMARY KEY,
   format            TEXT NOT NULL,

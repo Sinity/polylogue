@@ -281,30 +281,18 @@ impl Archive {
         }
     }
 
-    /// Creates the directory with copy-on-write off and the databases at
-    /// their current versions, or opens an existing one. Takes the writer
-    /// lock; a second daemon on the same archive is refused. Without a usable
-    /// index, the installed index starts empty and catch-up fills it.
+    /// Claims and opens an archive at once, with the built-in prices, for
+    /// tests.
+    #[cfg(any(test, feature = "fixture"))]
     pub fn open_or_create(root: &Path) -> Result<(Self, ArchiveLock)> {
-        Self::open_for_serving_with_progress(root, |_| {})
-    }
-
-    /// [`Self::open_or_create`], reporting each step before it starts.
-    pub fn open_for_serving_with_progress(
-        root: &Path,
-        step: impl FnMut(&'static str),
-    ) -> Result<(Self, ArchiveLock)> {
-        let (archive, lock, _) = Self::open_with_prepared_index(
-            root,
-            None,
-            polylogue_model::Catalog::builtin_shared(),
-            step,
-        )?;
+        let catalog = polylogue_model::Catalog::builtin_shared();
+        let (archive, lock, _) = Self::open_with_prepared_index(root, None, catalog, |_| {})?;
         Ok((archive, lock))
     }
 
-    /// Opens the archive's writer and optionally checks a prepared index
-    /// directory. Its writer will catch up before selecting it.
+    /// Claims and opens an archive at once, for tests: the two steps the
+    /// daemon takes apart ([`Self::begin_open`], [`ArchiveLock::open`]).
+    #[cfg(any(test, feature = "fixture"))]
     pub fn open_with_prepared_index(
         root: &Path,
         prepared: Option<&std::ffi::OsStr>,
@@ -318,6 +306,7 @@ impl Archive {
     }
 
     /// Claims the archive without touching its scratch space or databases.
+    /// Takes the writer lock; a second daemon on the same archive is refused.
     pub fn begin_open(root: &Path, catalog: Arc<polylogue_model::Catalog>) -> Result<ArchiveLock> {
         let archive = Self::with_catalog(crate::paths::HomePaths::of(root), catalog);
         metadata::check_layout(&archive.paths)?;
@@ -326,8 +315,11 @@ impl Archive {
 }
 
 impl ArchiveLock {
-    /// Opens only the archive bound to this lock. Keep the lock through
-    /// writer shutdown, including when startup itself fails.
+    /// Opens only the archive bound to this lock, creating what a new one
+    /// lacks. Without a usable index an empty one is installed, which
+    /// catch-up fills; a `prepared` index is checked, and its writer catches
+    /// up before selecting it. Keep the lock through writer shutdown,
+    /// including when startup itself fails.
     pub fn open(
         &mut self,
         prepared: Option<&std::ffi::OsStr>,

@@ -7,8 +7,13 @@ fn opening_a_fresh_archive_reports_initial_index_setup_separately() {
     let root = dir.path().join("archive");
     let mut steps = Vec::new();
     {
-        let (_archive, _lock) =
-            Archive::open_for_serving_with_progress(&root, |step| steps.push(step)).unwrap();
+        let (_archive, _lock) = Archive::open_with_prepared_index(
+            &root,
+            None,
+            polylogue_model::Catalog::builtin_shared(),
+            |step| steps.push(step),
+        )
+        .unwrap();
     }
     let first_index = [
         "opening and checking the installed index reader",
@@ -24,8 +29,13 @@ fn opening_a_fresh_archive_reports_initial_index_setup_separately() {
     );
 
     steps.clear();
-    let (_archive, _lock) =
-        Archive::open_for_serving_with_progress(&root, |step| steps.push(step)).unwrap();
+    let (_archive, _lock) = Archive::open_with_prepared_index(
+        &root,
+        None,
+        polylogue_model::Catalog::builtin_shared(),
+        |step| steps.push(step),
+    )
+    .unwrap();
     let installed = [
         "opening and checking the installed search files",
         "opening the installed index writer",
