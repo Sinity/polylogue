@@ -975,7 +975,9 @@ fn publication_refused_callback_group_keeps_only_the_accepted_prefix() {
     use polylogue_model::chain::ChainState;
 
     let home = ClaudeHome::new();
-    let first = claude_user("first", "group", "valid prefix");
+    // Keep the worker on this chain for the refused callback group.
+    let text = "valid prefix".repeat(100);
+    let first = claude_user("first", "group", &text);
     let prefix = first.len() as u64;
     home.append("group.jsonl", &first);
     let (mut engine, _lock) = crate::import::tests::engine_with_workers(&home, prefix, 1);
@@ -1038,7 +1040,7 @@ fn publication_refused_callback_group_keeps_only_the_accepted_prefix() {
     assert_eq!(failed.counts().records(), 1);
     assert!(result.chain.checkpoint().current(&reader).unwrap());
     drop(reader);
-    assert_eq!(home.texts("group"), ["valid prefix"]);
+    assert_eq!(home.texts("group"), [text]);
 }
 
 #[test]
