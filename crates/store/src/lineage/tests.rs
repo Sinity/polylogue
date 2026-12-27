@@ -654,3 +654,51 @@ fn link_statements_resolve_to_relations() {
     }
     assert_eq!(expected_links.len(), 14);
 }
+
+#[test]
+fn spawn_windows_follow_call_replacement_and_link_deletion() {
+    use crate::fixture::writer::{WriterArchive, bash, link, sid};
+    let mut w = WriterArchive::new();
+    let mut spawn = link(
+        polylogue_model::LinkKind::Spawn,
+        "claude-code:root",
+        "claude-code:child",
+    );
+    spawn.call_id = Some("t1".into());
+    w.links.push(spawn);
+    w.write("root", bash("root", 1, 100, "true", true, "done"));
+    let pool = w.reads().unwrap();
+    let parent = sid("root");
+    let links = |range| {
+        pool.reader()
+            .unwrap()
+            .reading_links(&parent, range, true)
+            .unwrap()
+    };
+    let initial = links(0..100);
+    assert_eq!(initial.len(), 1);
+    let at = usize::try_from(initial[0].position.unwrap()).unwrap();
+    assert!(links(0..at).is_empty());
+    assert_eq!(links(at..at + 1), initial);
+    assert!(
+        pool.reader()
+            .unwrap()
+            .reading_links(&parent, 0..100, false)
+            .unwrap()
+            .is_empty()
+    );
+    let conn = rusqlite::Connection::open(w.archive.index_db()).unwrap();
+    conn.execute_batch(
+        "CREATE TEMP TABLE saved AS SELECT * FROM transcript_line;
+        DELETE FROM transcript_line;",
+    )
+    .unwrap();
+    let missing = links(0..at);
+    assert_eq!(missing.len(), 1);
+    assert_eq!(missing[0].position, None);
+    conn.execute_batch("INSERT INTO transcript_line SELECT * FROM saved")
+        .unwrap();
+    assert_eq!(links(at..at + 1), initial);
+    conn.execute_batch("DELETE FROM session_link").unwrap();
+    assert!(links(0..100).is_empty());
+}

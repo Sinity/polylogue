@@ -478,3 +478,31 @@ fn broken_setting_is_reported_by_completion() {
     .answer(&daemon.daemon);
     assert!(response.is_error(), "{response:?}");
 }
+
+#[test]
+fn empty_native_prefix_renders_only_the_requested_origin() {
+    let mut fixture = populated();
+    write(
+        &mut fixture,
+        session(
+            "claude-code:abc123",
+            Some("Different origin"),
+            "/work".into(),
+        ),
+        &["claude-code:m"],
+        Role::User,
+        None,
+        200,
+    );
+    let found = candidates(&fixture, "codex:", 6);
+    assert!(
+        found
+            .iter()
+            .any(|item| item.help.contains("A neutral test title"))
+    );
+    assert!(
+        !found
+            .iter()
+            .any(|item| item.help.contains("Different origin"))
+    );
+}

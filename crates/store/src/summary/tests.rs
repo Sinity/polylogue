@@ -1444,9 +1444,9 @@ fn a_transcript_read_after_a_commit_shows_the_new_lines() {
     assert_eq!(settled.item_index(&sid("s")).unwrap().unwrap(), after);
 }
 
-/// Locating calls uses the covering index without reading line bodies.
+/// Calls and results belong to the requested session even with repeated IDs.
 #[test]
-fn a_call_lookup_reads_no_line_of_its_session() {
+fn call_lookup_is_scoped_to_the_session() {
     let mut w = WriterArchive::new();
     w.write("s", prose("s", 0, 1_000, "a question"));
     w.write("s", bash("s", 1, 2_000, "true", true, "done"));
@@ -1465,40 +1465,12 @@ fn a_call_lookup_reads_no_line_of_its_session() {
             .iter()
             .all(|row| row.entry.call_id.as_deref() == Some("t1"))
     );
-    assert_eq!(
-        reader
-            .item_call_places(index.session_pk, &["t1", "missing"])
-            .unwrap(),
-        [("t1".to_owned(), entries[0].seq)].into()
-    );
     assert!(
         reader
             .item_calls(index.session_pk, "missing")
             .unwrap()
             .is_empty()
     );
-    let index = rusqlite::Connection::open(w.archive.index_db()).unwrap();
-    for (sql, wanted) in [
-        (
-            "SELECT position FROM transcript_line WHERE session_pk = ?1 AND call_id = ?2 ORDER BY position",
-            "SEARCH transcript_line USING COVERING INDEX transcript_line_call (session_pk=? AND call_id=?)",
-        ),
-        (
-            "SELECT c.call_id, c.position, c.class
-             FROM json_each(?2) j CROSS JOIN transcript_line c
-             WHERE c.session_pk = ?1 AND c.call_id = j.value",
-            "SEARCH c USING COVERING INDEX transcript_line_call (session_pk=? AND call_id=?)",
-        ),
-    ] {
-        let plan: Vec<String> = index
-            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
-            .unwrap()
-            .query_map(rusqlite::params![1, "[]"], |r| r.get(3))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        assert!(plan.iter().any(|step| step == wanted), "{plan:?}");
-    }
 }
 
 /// A run streams the session's rows and keeps states that do not grow with

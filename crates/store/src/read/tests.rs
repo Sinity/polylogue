@@ -418,3 +418,42 @@ fn status_counts_pending_search_text_up_to_a_bound() {
         .unwrap();
     assert!(opcodes.iter().any(|op| op == "DecrJumpZero"), "{opcodes:?}");
 }
+
+#[test]
+fn restarting_a_read_releases_its_vector_snapshot() {
+    let fixture = crate::fixture::writer::WriterArchive::new();
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let prefix = &["local/synthetic/".to_owned()];
+    let held = reader.vectors().unwrap();
+    assert_eq!(held.query_vector(prefix, "parser").unwrap(), None);
+    let writer = crate::vectors::Vectors::writer(&fixture.archive, 256).unwrap();
+    writer
+        .put_query_vector(
+            "local/synthetic/2/query/unit",
+            "parser",
+            &[0.6, 0.8],
+            &polylogue_model::WallClock::fixed(jiff::Timestamp::UNIX_EPOCH),
+        )
+        .unwrap();
+    assert!(matches!(reader.restart(), Err(StoreError::Internal(_))));
+    assert_eq!(held.query_vector(prefix, "parser").unwrap(), None);
+    drop(held);
+    assert_eq!(
+        reader
+            .vectors()
+            .unwrap()
+            .query_vector(prefix, "parser")
+            .unwrap(),
+        None
+    );
+    reader.restart().unwrap();
+    assert_eq!(
+        reader
+            .vectors()
+            .unwrap()
+            .query_vector(prefix, "parser")
+            .unwrap(),
+        Some(vec![0.6, 0.8])
+    );
+}

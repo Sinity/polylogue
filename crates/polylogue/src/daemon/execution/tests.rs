@@ -1,7 +1,17 @@
 use super::*;
+
 use crate::daemon::handler::{Policy, ReadTimeLimit, within_limit};
 use crate::test_daemon;
 use std::time::{Duration, Instant};
+
+fn outcome(degraded: bool) -> ReadOutcome {
+    ReadOutcome {
+        degraded,
+        failed: false,
+        deadline: false,
+        budget: Duration::from_secs(1),
+    }
+}
 
 #[test]
 fn completed_read_diagnostics_keep_stages_and_hide_caller_text() {
@@ -32,12 +42,19 @@ fn completed_read_diagnostics_keep_stages_and_hide_caller_text() {
             Duration::from_millis(999),
             "rows",
             identifier,
-            false,
+            outcome(false),
             &limit
         )
         .is_none()
     );
-    let line = read_record(Duration::from_secs(2), "rows", identifier, true, &limit).unwrap();
+    let line = read_record(
+        Duration::from_secs(2),
+        "rows",
+        identifier,
+        outcome(true),
+        &limit,
+    )
+    .unwrap();
     assert!(line.starts_with("slow read rows ("));
     assert!(line.contains("degraded in 2000.0 ms, 0 SQLite steps"));
     for stage in stages {
@@ -64,7 +81,7 @@ fn slow_reads_reach_status_with_the_journal_stage_times_and_stay_bounded() {
         Duration::from_millis(1500),
         "kept read",
         "request one",
-        false,
+        outcome(false),
         &limit,
     )
     .unwrap();
@@ -93,7 +110,7 @@ fn slow_reads_reach_status_with_the_journal_stage_times_and_stay_bounded() {
         Duration::from_millis(10),
         "fast read",
         "request two",
-        false,
+        outcome(false),
         &limit,
     );
     assert!(
@@ -106,12 +123,17 @@ fn slow_reads_reach_status_with_the_journal_stage_times_and_stay_bounded() {
             Duration::from_secs(2),
             &format!("burst {n}"),
             "burst",
-            false,
+            ReadOutcome {
+                failed: true,
+                deadline: true,
+                ..outcome(false)
+            },
             &limit,
         );
     }
     let kept = slow_reads();
     assert_eq!(kept.len(), SLOW_READS_KEPT);
+    assert!(kept.iter().all(|read| read.failed));
     assert_eq!(
         kept.last().unwrap().operation,
         format!("burst {}", SLOW_READS_KEPT + 9)

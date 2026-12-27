@@ -768,6 +768,7 @@ fn slow_reads_show_their_stage_times_with_details() {
         operation: "rows".into(),
         request: "0123456789abcdef".into(),
         degraded: false,
+        failed: false,
         milliseconds: 1520.0,
         sqlite_steps: 42,
         stages: vec![

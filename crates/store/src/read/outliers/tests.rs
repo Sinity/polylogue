@@ -36,3 +36,21 @@ fn rolling_medians_match_fresh_sorts() {
         }
     }
 }
+
+#[test]
+fn waiting_for_a_comparison_preserves_each_readers_limit() {
+    let cache = Cache::default();
+    let state = Arc::new(crate::read::scope::ReadScopeState::default());
+    let scope = state.token().unwrap();
+    let computing = cache.acquire(&scope).unwrap();
+    let limit = ReadLimit::new(std::time::Duration::from_millis(5), Default::default());
+    assert!(matches!(
+        limit.scope(|| cache.acquire(&scope)),
+        Err(crate::StoreError::ReadDeadlineExceeded)
+    ));
+    let stopped = ReadLimit::without_deadline(Default::default());
+    stopped.cancellation.cancel();
+    assert!(stopped.scope(|| cache.acquire(&scope)).is_err());
+    drop(computing);
+    assert!(cache.acquire(&scope).is_ok());
+}

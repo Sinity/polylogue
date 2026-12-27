@@ -81,6 +81,12 @@ pub const GROUPS: &[Group] = &[
         depends_on: &["summary"],
     },
     Group {
+        name: "spawn_cards",
+        sql: include_str!("index/spawn_cards.sql"),
+        rule: 1,
+        depends_on: &["parse"],
+    },
+    Group {
         name: "places",
         sql: include_str!("index/places.sql"),
         rule: PLACES_VERSION,
@@ -276,8 +282,8 @@ pub fn check_groups(conn: &Connection) -> Result<GroupCheck> {
         .map_err(|e| crate::StoreError::stored_data(format!("meta recompute_queue: {e}")))?
         .unwrap_or_default();
     for name in &recompute {
-        // SQLite populated these indexes in the schema transaction.
-        if *name != "work_indexes" && !queue.iter().any(|q| q == name) {
+        // SQLite populated these lookups in the schema transaction.
+        if !matches!(*name, "work_indexes" | "spawn_cards") && !queue.iter().any(|q| q == name) {
             queue.push((*name).to_owned());
         }
     }

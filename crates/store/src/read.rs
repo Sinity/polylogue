@@ -1392,7 +1392,16 @@ impl Reader<'_> {
         if let Some(started) = self.started.get()
             && !self.ended.get()
         {
-            started.latest().conn.execute_batch("ROLLBACK; BEGIN")?;
+            // An outstanding guard must keep its original view. Refuse
+            // before rolling back any part of the read.
+            let mut vectors = self.vectors.try_borrow_mut().map_err(|error| {
+                StoreError::internal(format!(
+                    "cannot restart a read with a borrowed vector snapshot: {error}"
+                ))
+            })?;
+            let conn = &started.latest().conn;
+            conn.execute_batch("ROLLBACK; BEGIN")?;
+            vectors.take();
             self.functions.end_snapshot();
             self.ended.set(true);
             self.open_read.replace(None);
@@ -1400,6 +1409,7 @@ impl Reader<'_> {
             self.annotation_history_ready.borrow_mut().clear();
             self.alternate_session.replace(None);
             self.resident_seen.borrow_mut().clear();
+            crate::search::publication::release(conn)?;
         }
         Ok(())
     }

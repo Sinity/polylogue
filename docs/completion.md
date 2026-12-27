@@ -28,7 +28,7 @@ Tab completes a selection, the verbs after it and the commands, with description
 | a command's `--` | that command's options |
 
 - **Free text gets nothing:** after `note`, `tag`, `send` and the other verbs that take text or a name, and for a verb's own options, no candidates are offered.
-- **Title matching:** a word that is not a prefix of any ID is matched against session titles, its characters in order, and those sessions' IDs are offered with the title as description.
+- **Title matching:** a word that is not a prefix of any ID is matched against session titles, its characters in order, and those sessions' IDs are offered with the title as description. With an origin such as `codex:`, only titles from that origin match the text after the colon.
 - **Quoting:** completing the first word of a query inserts the opening quote, so zsh never sees `(`, `|` or `*` unquoted; candidates inside quotes are inserted without closing the quote; the completer rebuilds the query text and cursor offset from the shell's words and the open quote.
 - **Daemon down or late:** when no daemon answers within that wait, Tab offers the grammar alone from the CLI's own tables (commands, verbs, options, units, fields, operators, transforms, closed values, reference prefixes, setting keys and their declared choices), with nothing on the terminal about the daemon. No value from the archive is offered then, and none is remembered from an earlier answer.
 

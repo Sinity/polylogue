@@ -447,7 +447,7 @@ pub(crate) struct ReadFunctions {
 struct Comparison {
     scope: crate::read::scope::ReadScopeToken,
     cache: Arc<crate::read::outliers::Cache>,
-    winners: Option<std::collections::HashSet<i64>>,
+    winners: Option<Arc<std::collections::HashSet<i64>>>,
 }
 
 impl ReadFunctions {
@@ -499,7 +499,7 @@ fn outlier_sessions(
     ctx: &Context<'_>,
     scope: &crate::read::scope::ReadScopeToken,
     cache: &crate::read::outliers::Cache,
-) -> rusqlite::Result<std::collections::HashSet<i64>> {
+) -> rusqlite::Result<Arc<std::collections::HashSet<i64>>> {
     // SAFETY: this synchronous SELECT stays on the calling thread, inside
     // this callback, using the reader's transaction and price functions.
     let conn = unsafe { ctx.get_connection()? };
