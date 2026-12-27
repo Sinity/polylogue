@@ -25,8 +25,9 @@
 //! origin are spread over the slice as evenly as its share allows.
 use super::census::Census;
 use super::distribution::{Weighted, compare_numeric, compare_shares};
+use super::steps;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// A parent with more spawned children than this, each a unit of its own,
 /// is drawn apart from them.
@@ -270,7 +271,7 @@ impl Units {
     }
 }
 
-fn rank(seed: u64, key: &str) -> [u8; 32] {
+pub(super) fn rank(seed: u64, key: &str) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(&seed.to_le_bytes());
     hasher.update(key.as_bytes());
@@ -352,13 +353,23 @@ pub fn draw(units: &Units, fraction: f64, tail: usize, seed: u64) -> Selection {
 /// by what each stands for, and the statements its sessions lack or its
 /// inputs bring of sessions it does not hold.
 pub struct Distributions {
-    numeric: BTreeMap<String, Weighted>,
-    shares: BTreeMap<String, BTreeMap<String, f64>>,
+    pub(super) numeric: BTreeMap<String, Weighted>,
+    pub(super) shares: BTreeMap<String, BTreeMap<String, f64>>,
     /// Per share, the weight each unit contributes to it.
-    share_units: BTreeMap<String, HashMap<usize, (f64, f64)>>,
+    pub(super) share_units: BTreeMap<String, HashMap<usize, (f64, f64)>>,
+    /// Per share and category, the units that have it.
+    pub(super) support: BTreeMap<(String, String), HashSet<usize>>,
     totals: Value,
     actual: Value,
     completeness: Value,
+}
+
+/// The probabilities a census tabulates, in order.
+pub(super) fn knots() -> Vec<f64> {
+    let mut knots: Vec<f64> = (0..=100).map(|q| f64::from(q) / 100.0).collect();
+    knots.extend([0.999, 0.9999]);
+    knots.sort_by(f64::total_cmp);
+    knots
 }
 
 /// The per-origin forms are reported for these.
@@ -382,7 +393,12 @@ pub fn distributions(
     let mut numeric: BTreeMap<String, Weighted> = BTreeMap::new();
     let mut shares: BTreeMap<String, BTreeMap<String, f64>> = BTreeMap::new();
     let mut share_units: BTreeMap<String, HashMap<usize, (f64, f64)>> = BTreeMap::new();
+    let mut support: BTreeMap<(String, String), HashSet<usize>> = BTreeMap::new();
     let mut share = |name: &str, category: &str, value: f64, weight: f64, unit: usize| {
+        support
+            .entry((name.into(), category.into()))
+            .or_default()
+            .insert(unit);
         *shares
             .entry(name.into())
             .or_default()
@@ -583,6 +599,7 @@ pub fn distributions(
         numeric,
         shares,
         share_units,
+        support,
         totals: object(&totals),
         actual: object(&actual.map(|v| v as f64)),
         completeness: json!({
@@ -600,7 +617,7 @@ pub fn distributions(
 
 /// Kish's effective number of units behind a share; units taken for
 /// themselves alone are left out where others stand for more.
-fn effective(units: Option<&HashMap<usize, (f64, f64)>>) -> f64 {
+pub(super) fn effective(units: Option<&HashMap<usize, (f64, f64)>>) -> f64 {
     let units: Vec<(f64, f64)> = units
         .into_iter()
         .flat_map(|u| u.values().copied())
@@ -615,6 +632,63 @@ fn effective(units: Option<&HashMap<usize, (f64, f64)>>) -> f64 {
 }
 
 impl Distributions {
+    /// Adds what happens inside the selection's sessions and how many a
+    /// unit has, per origin. A
+    /// slice's draw is judged without these, so they are added only where a
+    /// census is summarised or fitted.
+    pub fn with_steps(mut self, census: &Census, units: &Units, selection: &Selection) -> Self {
+        for (&s, &w) in &selection.sessions {
+            let session = &census.sessions[s];
+            let unit = units.of_session[s];
+            for &(m, value, n) in &session.steps {
+                let (name, categories) = steps::MEASURES[usize::from(m)];
+                let name = format!("{}:{name}", session.origin);
+                let weight = w * f64::from(n);
+                if categories.is_empty() {
+                    self.numeric.entry(name).or_default().0.push((
+                        steps::representative(value),
+                        weight,
+                        unit,
+                    ));
+                    continue;
+                }
+                let category = categories[usize::from(value)].to_owned();
+                self.support
+                    .entry((name.clone(), category.clone()))
+                    .or_default()
+                    .insert(unit);
+                let entry = self
+                    .share_units
+                    .entry(name.clone())
+                    .or_default()
+                    .entry(unit)
+                    .or_default();
+                entry.0 += weight;
+                entry.1 = w;
+                *self
+                    .shares
+                    .entry(name)
+                    .or_default()
+                    .entry(category)
+                    .or_default() += weight;
+            }
+        }
+        for &(u, w) in &selection.units {
+            let mut per_origin: BTreeMap<&str, u64> = BTreeMap::new();
+            for &s in &units.list[u].sessions {
+                *per_origin.entry(&census.sessions[s].origin).or_default() += 1;
+            }
+            for (origin, sessions) in per_origin {
+                self.numeric
+                    .entry(format!("{origin}:component.sessions"))
+                    .or_default()
+                    .0
+                    .push((sessions as f64, w, u));
+            }
+        }
+        self
+    }
+
     /// `census.json`'s form: totals, per-origin totals and quantiles.
     pub fn to_json(&self) -> Value {
         let numeric: serde_json::Map<String, Value> = self
@@ -623,12 +697,10 @@ impl Distributions {
             .map(|(name, values)| {
                 let sum: f64 = values.0.iter().map(|(v, w, _)| v * w).sum();
                 let count: f64 = values.0.iter().map(|(_, w, _)| w).sum();
-                let mut knots: Vec<f64> = (0..=100).map(|q| q as f64 / 100.0).collect();
-                knots.extend([0.999, 0.9999]);
-                knots.sort_by(f64::total_cmp);
-                let quantiles: Vec<Value> = knots
-                    .iter()
-                    .map(|q| json!([q, values.quantile(*q)]))
+                let quantiles: Vec<Value> = values
+                    .quantiles(&knots())
+                    .into_iter()
+                    .map(|(q, v)| json!([q, v]))
                     .collect();
                 (
                     name.clone(),

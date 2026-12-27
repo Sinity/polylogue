@@ -1,6 +1,7 @@
 //! Neutral generated text: words from a fixed vocabulary, so a population
 //! holds no captured content and its sizes are exact.
 use super::Rng;
+use serde_json::{Value, json};
 
 const WORDS: &[&str] = &[
     "the", "a", "of", "to", "and", "in", "is", "it", "for", "on", "with", "that", "this", "as",
@@ -38,42 +39,82 @@ pub fn prose(rng: &mut Rng, bytes: usize) -> String {
     text
 }
 
-/// A short shell command.
-pub fn command(rng: &mut Rng) -> String {
+/// A shell command, a short one padded with words to `bytes`.
+pub fn command(rng: &mut Rng, bytes: usize) -> String {
     let form = rng.below(4);
     let mut word = || WORDS[rng.below(WORDS.len() as u64) as usize];
-    match form {
+    let mut command = match form {
         0 => format!("cargo test -p {} {}", word(), word()),
         1 => format!("rg -n {} src/{}.rs", word(), word()),
         2 => format!("git diff --stat -- {}/{}", word(), word()),
         _ => format!("ls {}/{}", word(), word()),
+    };
+    if bytes > command.len() + 3 {
+        command.push_str(" # ");
+        command.push_str(&prose(rng, bytes - command.len()).replace('\n', " "));
     }
+    command
 }
 
-/// Splits `total` among `parts` in random proportions, giving each part a
-/// byte first while the total allows.
-pub fn split(rng: &mut Rng, total: u64, parts: usize) -> Vec<u64> {
-    if parts == 0 {
+/// The tool a coding agent calls for an action, with an input whose text
+/// has `bytes` bytes; `None` for an action done by a shell command.
+pub fn tool(rng: &mut Rng, action: &str, bytes: usize) -> Option<(&'static str, Value)> {
+    if !["file_read", "file_write", "file_edit", "search", "other"].contains(&action) {
+        return None;
+    }
+    let word = |rng: &mut Rng| WORDS[rng.below(WORDS.len() as u64) as usize];
+    let path = format!("/home/op/work/{}/{}.rs", word(rng), word(rng));
+    let text = prose(rng, bytes.saturating_sub(path.len()));
+    Some(match action {
+        "file_read" => ("Read", json!({"file_path": path})),
+        "file_write" => ("Write", json!({"file_path": path, "content": text})),
+        "file_edit" => {
+            let (old, new) = text.split_at(text.len() / 2);
+            (
+                "Edit",
+                json!({"file_path": path, "old_string": old, "new_string": new}),
+            )
+        }
+        "search" => ("Grep", json!({"pattern": word(rng), "path": path})),
+        _ => ("TodoWrite", json!({"todos": [{"content": text}]})),
+    })
+}
+
+/// A positive number drawn from an exponential distribution with mean one.
+pub fn exponential(rng: &mut Rng) -> f64 {
+    -(1.0 - rng.unit()).ln()
+}
+
+/// Splits `total` among parts in proportion to their weights, giving each
+/// part with a weight a byte first while the total allows. Parts without a
+/// weight get nothing unless none has one.
+pub fn split(total: u64, weights: &[f64]) -> Vec<u64> {
+    if weights.is_empty() {
         return Vec::new();
     }
-    let floor = u64::from(total >= parts as u64);
-    let mut shares = vec![floor; parts];
-    let mut rest = total - floor * parts as u64;
-    if floor == 0 {
-        for share in shares.iter_mut().take(rest as usize) {
-            *share = 1;
-        }
-        return shares;
+    let all: f64 = weights.iter().sum();
+    let even = vec![1.0; weights.len()];
+    let (weights, sum) = if all > 0.0 {
+        (weights, all)
+    } else {
+        (even.as_slice(), even.len() as f64)
+    };
+    let parts = weights.iter().filter(|w| **w > 0.0).count() as u64;
+    let mut rest = total;
+    let mut shares = vec![0u64; weights.len()];
+    for (share, _) in shares.iter_mut().zip(weights).filter(|(_, w)| **w > 0.0) {
+        *share = rest.min(1);
+        rest -= *share;
     }
-    let weights: Vec<f64> = (0..parts).map(|_| -(1.0 - rng.unit()).ln()).collect();
-    let sum: f64 = weights.iter().sum();
-    for (share, w) in shares.iter_mut().zip(&weights) {
-        let add = ((rest as f64) * w / sum) as u64;
-        let add = add.min(rest);
-        *share += add;
+    let spread = total.saturating_sub(parts);
+    let mut last = 0;
+    for (i, w) in weights.iter().enumerate().filter(|(_, w)| **w > 0.0) {
+        let add = ((spread as f64 * w / sum) as u64).min(rest);
+        shares[i] += add;
         rest -= add;
+        last = i;
     }
-    shares[parts - 1] += rest;
+    shares[last] += rest;
     shares
 }
 
@@ -81,5 +122,5 @@ pub fn split(rng: &mut Rng, total: u64, parts: usize) -> Vec<u64> {
 /// least one byte and at most eight means.
 pub fn output_size(rng: &mut Rng, mean: u64) -> usize {
     let mean = mean.max(1) as f64;
-    (-(1.0 - rng.unit()).ln() * mean).clamp(1.0, 8.0 * mean) as usize
+    (exponential(rng) * mean).clamp(1.0, 8.0 * mean) as usize
 }

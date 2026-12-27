@@ -4,25 +4,21 @@
 //! `turn_context`, `response_item` messages, function calls and their
 //! outputs (each one item), `event_msg` token counts after each response,
 //! and `compacted` records.
+use super::sequence::{Outcome, Step, Steps};
 use super::{Component, Input, Kind, Origin, Out, Plan, Rng, Session, civil, text, timestamp};
 use crate::bench::sample::Part;
 use serde_json::{Value, json};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Slot {
-    Text,
-    Call,
-    Compaction,
-}
-
 pub(super) fn write(plan: &Plan, component: &Component, out: &mut Out) -> Result<(), String> {
     let mean = plan.tool_output_mean[&Origin::Codex];
+    let steps = plan.steps(Origin::Codex);
     for session in &component.sessions {
         let parent = session
             .parent
             .map(|p| component.sessions[p].native.as_str());
         let mut rng = Rng::new(plan.seed, &format!("codex/{}", session.native));
-        let bytes = rollout(&mut rng, session, parent, mean);
+        let (bytes, unanswered) = rollout(&mut rng, session, parent, mean, steps);
+        out.unanswered(Origin::Codex, unanswered);
         let compress = rng.unit() < plan.codex_zstd;
         let ((y, mo, d), h, mi, s, _) = civil(session.start_ms);
         let rel = format!(
@@ -49,7 +45,14 @@ pub(super) fn write(plan: &Plan, component: &Component, out: &mut Out) -> Result
     Ok(())
 }
 
-fn rollout(rng: &mut Rng, s: &Session, parent: Option<&str>, mean: u64) -> Vec<u8> {
+/// A thread's rollout and how many of its calls it leaves unanswered.
+fn rollout(
+    rng: &mut Rng,
+    s: &Session,
+    parent: Option<&str>,
+    mean: u64,
+    draws: Steps<'_>,
+) -> (Vec<u8>, u64) {
     let mut lines = Vec::new();
     let mut at = s.start_ms;
     let mut line = |at: i64, ty: &str, payload: Value| {
@@ -80,26 +83,22 @@ fn rollout(rng: &mut Rng, s: &Session, parent: Option<&str>, mean: u64) -> Vec<u
         json!({"cwd": "/home/op/work/codex", "model": "gpt-6.1-sol"}),
     );
     let texts = s.messages - 2 * s.tool_calls;
-    let mut slots: Vec<Slot> = std::iter::repeat_n(Slot::Call, s.tool_calls as usize)
-        .chain(std::iter::repeat_n(
-            Slot::Compaction,
-            s.compactions as usize,
-        ))
-        .chain(std::iter::repeat_n(Slot::Text, texts as usize - 1))
+    let steps = draws.order(rng, texts, s.tool_calls, s.compactions);
+    let spoken: Vec<Step> = steps
+        .iter()
+        .copied()
+        .filter(|step| matches!(step, Step::Prompt | Step::Response))
         .collect();
-    for i in (1..slots.len()).rev() {
-        slots.swap(i, rng.below(i as u64 + 1) as usize);
-    }
-    let mut sizes = text::split(rng, s.text_bytes, texts as usize).into_iter();
+    let mut sizes = draws.texts(rng, s.text_bytes, &spoken).into_iter();
     let (mut input_tokens, mut output_tokens) = (0u64, 0u64);
-    let mut prompt = true;
-    for slot in std::iter::once(Slot::Text).chain(slots) {
-        at += 2_000 + rng.below(60_000) as i64;
-        match slot {
-            Slot::Text => {
+    let mut unanswered = 0;
+    for step in steps {
+        at += draws.gap(rng, step, 60_000);
+        match step {
+            Step::Prompt | Step::Response => {
                 let words = text::prose(rng, sizes.next().unwrap_or(0) as usize);
                 let id = format!("msg_{}", rng.hex(24));
-                if prompt {
+                if step == Step::Prompt {
                     input_tokens += words.len() as u64 / 4 + 1;
                     line(
                         at,
@@ -129,33 +128,46 @@ fn rollout(rng: &mut Rng, s: &Session, parent: Option<&str>, mean: u64) -> Vec<u
                                  "last_token_usage": counts(input_tokens, tokens)}}),
                     );
                 }
-                prompt = !prompt;
             }
-            Slot::Call => {
+            Step::Call => {
                 let call = format!("call_{}", rng.hex(24));
-                let arguments = json!({"cmd": text::command(rng)}).to_string();
+                let bytes = draws.input_bytes(rng);
+                let arguments = json!({"cmd": text::command(rng, bytes)}).to_string();
                 line(
                     at,
                     "response_item",
                     json!({"type": "function_call", "id": format!("fc_{}", rng.hex(24)),
                     "name": "exec_command", "arguments": arguments, "call_id": call}),
                 );
-                let size = text::output_size(rng, mean);
-                let output = text::prose(rng, size);
+                at += draws.duration(rng, 1_000);
+                let size = draws.output_bytes(rng, mean);
+                // The lines Codex puts before a command's output.
+                let head = match draws.outcome(rng) {
+                    Outcome::Unanswered => {
+                        unanswered += 1;
+                        continue;
+                    }
+                    Outcome::Unstated => "",
+                    Outcome::Ok => "Process exited with code 0\nOutput:\n",
+                    Outcome::Error => "Process exited with code 1\nOutput:\n",
+                };
+                let output = format!(
+                    "{head}{}",
+                    text::prose(rng, size.saturating_sub(head.len()))
+                );
                 input_tokens += output.len() as u64 / 4 + 1;
                 line(
-                    at + 500,
+                    at,
                     "response_item",
                     json!({"type": "function_call_output", "call_id": call,
                     "output": output}),
                 );
-                prompt = false;
             }
-            Slot::Compaction => {
+            Step::Compaction => {
                 let summary = text::prose(rng, 200);
                 line(at, "compacted", json!({"message": summary}));
             }
         }
     }
-    lines
+    (lines, unanswered)
 }

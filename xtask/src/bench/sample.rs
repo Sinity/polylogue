@@ -51,7 +51,7 @@ const EXPORTS_MAX: f64 = 0.30;
 const TAIL_MAX: f64 = 0.25;
 const BANDS: usize = 10;
 
-/// `1G`, `5G`, `20G`, `500M` (decimal units) as bytes.
+/// `1G`, `5G`, `20G`, `500M`, `64K` (decimal units) as bytes.
 pub fn parse_size(text: &str) -> Result<u64, String> {
     let (number, unit) = text.split_at(
         text.find(|c: char| !c.is_ascii_digit())
@@ -63,7 +63,8 @@ pub fn parse_size(text: &str) -> Result<u64, String> {
     let factor = match unit {
         "G" | "GB" => 1_000_000_000,
         "M" | "MB" => 1_000_000,
-        _ => return Err(format!("{text:?} is not a size such as 5G or 500M")),
+        "K" | "KB" => 1_000,
+        _ => return Err(format!("{text:?} is not a size such as 5G, 500M or 64K")),
     };
     number
         .checked_mul(factor)

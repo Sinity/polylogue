@@ -4807,6 +4807,7 @@ dependencies = [
  "hashed-blobs",
  "libc",
  "notify",
+ "polylogue-model",
  "polylogue-sandbox",
  "polylogue-sources",
  "polylogue-testkit",

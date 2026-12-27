@@ -986,12 +986,18 @@ impl Run {
             }
         }
         if let Some(retained) = artifacts {
-            // An in-place archive already belongs to its caller. Copying
-            // archive/. preserves a separate index symlink without following it.
+            // An in-place archive already belongs to its caller. Moving
+            // keeps a separate index symlink and each file's copy-on-write
+            // flag; Btrfs refuses to clone between files that differ in it.
             if keep_archive && self.archive == self.dir.join("archive") {
                 let destination = retained.path().join("archive");
-                create_archive(&destination)?;
-                reflink(&self.archive.join("."), &destination)?;
+                fs::rename(&self.archive, &destination).map_err(|e| {
+                    format!(
+                        "keeping {} as {}: {e} (choose TMPDIR and --out on one filesystem)",
+                        self.archive.display(),
+                        destination.display()
+                    )
+                })?;
             }
             if keep_archive && let Some(index) = external_index {
                 drop(index.keep());

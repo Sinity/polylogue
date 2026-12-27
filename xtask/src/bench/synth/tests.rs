@@ -11,17 +11,21 @@ fn fixture() -> Census {
     Census::read(&fixture_path()).expect("the fixture census").0
 }
 
-fn generate(dir: &Path, sessions: u64, seed: u64) -> Value {
-    create(
-        &fixture_path(),
-        Some(sessions),
-        None,
+fn args(census: &Path, out: &Path, sessions: u64, seed: u64) -> SynthArgs {
+    SynthArgs {
+        census: census.to_owned(),
+        scale: None,
+        sessions: Some(sessions),
         seed,
-        dir,
-        Some("population"),
-        false,
-    )
-    .expect("generate a population");
+        out: out.to_owned(),
+        name: Some("population".into()),
+        keep_largest: false,
+        max_bytes: 1 << 30,
+    }
+}
+
+fn generate(dir: &Path, sessions: u64, seed: u64) -> Value {
+    run(&args(&fixture_path(), dir, sessions, seed)).expect("generate a population");
     let manifest = dir.join("population/manifest.json");
     serde_json::from_slice(&fs::read(manifest).expect("the manifest")).expect("JSON")
 }

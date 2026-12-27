@@ -40,7 +40,7 @@ pub(super) fn write(
             "UserPromptSubmit" => payload["prompt"] = json!(text::prose(&mut rng, 60)),
             "PreToolUse" | "PostToolUse" => {
                 payload["tool_name"] = json!("Bash");
-                payload["tool_input"] = json!({"command": text::command(&mut rng)});
+                payload["tool_input"] = json!({"command": text::command(&mut rng, 0)});
             }
             "SessionEnd" => payload["reason"] = json!("other"),
             _ => {}
