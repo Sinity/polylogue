@@ -68,8 +68,8 @@ draft. Push fixes to the same ready PR to requeue it.
 
 During pre-release the
 host runs `cargo xtask check` in a clean checkout in the locked Nix shell.
-It supplies `DEVKIT_TEST_BASE` for the merge check. Polylogue checks formatting,
-generated files, workspace-hack, schema history and ignored errors on every batch. It skips
+It supplies `DEVKIT_TEST_BASE` for the merge check. Polylogue checks for ignored errors first, before formatting, generated files,
+workspace-hack, schema history and any package checks. It skips
 quick Nix and extension checks only for nonempty diffs confined to Rust
 files under `crates/` and `xtask/` (excluding store schema snapshots) and
 Markdown under `docs/`. It builds the affected test targets and runs the affected safety
