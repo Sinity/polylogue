@@ -109,6 +109,28 @@ pub(crate) fn import_answer(
             }
         }
     }
+    for pack in &report.packs {
+        let count = |outcome: &str| pack.outcomes.get(outcome).copied().unwrap_or_default();
+        let path = pack.path.display();
+        let (conflicting, unresolved) = (count("conflicting"), count("unresolved"));
+        if conflicting > 0 {
+            missing.push(format!(
+                "{path}: {conflicting} records conflict with what is here; both are kept: {}{}",
+                pack.conflicts.join(", "),
+                if conflicting > pack.conflicts.len() as u64 {
+                    ", ..."
+                } else {
+                    ""
+                },
+            ));
+        }
+        if unresolved > 0 {
+            missing.push(format!(
+                "{path}: {unresolved} records build on others that are not here yet; \
+                 import the pack that holds those"
+            ));
+        }
+    }
     for outcome in &report.record_outcomes {
         let unreadable = outcome.records.counts.unreadable;
         if unreadable == 0 {

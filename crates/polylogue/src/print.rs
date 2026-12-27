@@ -724,10 +724,44 @@ pub fn import(answer: &protocol::import::Answer, style: TextStyle) -> String {
                     writeln!(out, "{label}: {}", path.display()).expect("writing to a String");
                 }
             }
+            for pack in &report.packs {
+                let mut say = |line: String| {
+                    writeln!(out, "  {line}").expect("writing to a String");
+                };
+                say(format!("pack {}", pack.pack));
+                say(format!("holds {}", counted(&pack.records)));
+                if !pack.outcomes.is_empty() {
+                    say(format!("records {}", counted(&pack.outcomes)));
+                }
+                for left_out in &pack.omissions {
+                    say(format!("left out by its exporter: {left_out}"));
+                }
+            }
             polylogue_render::terminal::escape(&out)
         }
         protocol::import::Answer::Provider(job) => import_job_answer(job, style),
     }
+}
+
+fn counted(counts: &std::collections::BTreeMap<String, u64>) -> String {
+    let counts = counts.iter().map(|(name, count)| format!("{count} {name}"));
+    counts.collect::<Vec<_>>().join(", ")
+}
+
+/// `dev pack`: the file, what it holds and what it lacks.
+pub fn pack(written: &protocol::pack::Written, _: TextStyle) -> String {
+    let mut out = format!(
+        "wrote {}: {} bytes\n  pack {}\n  holds {}\n",
+        written.file.display(),
+        written.bytes,
+        written.pack,
+        counted(&written.records)
+    );
+    for left_out in &written.omissions {
+        writeln!(out, "  left out by an earlier exporter: {left_out}")
+            .expect("writing to a String");
+    }
+    polylogue_render::terminal::escape(&out)
 }
 
 /// `import PROVIDER`: the job's line.

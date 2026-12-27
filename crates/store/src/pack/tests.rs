@@ -24,8 +24,15 @@ fn vector(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("src/pack/vectors/{name}.pack"))
 }
 
+fn import_at(w: &WriterArchive, pack: &PathBuf) -> crate::Result<Imported> {
+    let (_, report) = w
+        .archive
+        .import_pack(w.writer.archive(), pack, &|| Ok(()))?;
+    Ok(report)
+}
+
 fn import(w: &WriterArchive, name: &str) -> crate::Result<Imported> {
-    w.archive.import_pack(w.writer.archive(), &vector(name))
+    import_at(w, &vector(name))
 }
 
 fn named(counts: &BTreeMap<Outcome, u64>) -> BTreeMap<String, u64> {
@@ -84,8 +91,8 @@ fn every_vector_has_the_outcome_written_for_it() {
         let before = held(&w);
         match import(&w, &name) {
             Ok(report) => {
-                assert_eq!(whole(&report.counts), case.outcome, "{name}");
-                assert_eq!(named(&report.counts), case.counts, "{name}");
+                assert_eq!(whole(&report.outcomes), case.outcome, "{name}");
+                assert_eq!(named(&report.outcomes), case.counts, "{name}");
             }
             Err(StoreError::Pack(refusal)) => {
                 assert_eq!(refusal.outcome.as_str(), case.outcome, "{name}: {refusal}");
@@ -143,7 +150,7 @@ fn export(w: &WriterArchive, name: &str, since: &[&PathBuf]) -> PathBuf {
         since: since.iter().map(|path| (*path).clone()).collect(),
     };
     w.archive
-        .export_pack(&path, &selection, exporter())
+        .export_pack(&path, &selection, "test", 1, &|| Ok(()))
         .unwrap();
     path
 }
@@ -172,30 +179,19 @@ fn an_export_of_imported_packs_restores_the_same_evidence() {
     let whole = export(&w, "whole.pack", &[]);
     let again = WriterArchive::new();
     for part in [&base, &rest] {
-        again
-            .archive
-            .import_pack(again.writer.archive(), part)
-            .unwrap();
+        import_at(&again, part).unwrap();
     }
     assert_eq!(evidence(&again), evidence(&w));
     let once = WriterArchive::new();
-    once.archive
-        .import_pack(once.writer.archive(), &whole)
-        .unwrap();
+    import_at(&once, &whole).unwrap();
     assert_eq!(evidence(&once), evidence(&w));
-    let repeated = once
-        .archive
-        .import_pack(once.writer.archive(), &base)
-        .unwrap();
+    let repeated = import_at(&once, &base).unwrap();
     assert_eq!(
-        repeated.counts.keys().collect::<Vec<_>>(),
+        repeated.outcomes.keys().collect::<Vec<_>>(),
         [&Outcome::Repeated]
     );
     let early = WriterArchive::new();
-    let refused = early
-        .archive
-        .import_pack(early.writer.archive(), &rest)
-        .unwrap_err();
+    let refused = import_at(&early, &rest).unwrap_err();
     assert!(
         matches!(&refused, StoreError::Pack(refusal) if refusal.outcome == Outcome::Missing),
         "{refused}"
@@ -212,11 +208,8 @@ fn an_export_states_the_bodies_nothing_names() {
     w.writer.archive().store_blobs(vec![body]).unwrap();
     let pack = export(&w, "body.pack", &[]);
     let restored = WriterArchive::new();
-    let report = restored
-        .archive
-        .import_pack(restored.writer.archive(), &pack)
-        .unwrap();
-    assert_eq!(report.counts, BTreeMap::from([(Outcome::Accepted, 1)]));
+    let report = import_at(&restored, &pack).unwrap();
+    assert_eq!(report.outcomes, BTreeMap::from([(Outcome::Accepted, 1)]));
     let blobs = restored.archive.blobs().unwrap();
     assert_eq!(
         blobs

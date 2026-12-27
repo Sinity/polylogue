@@ -28,6 +28,17 @@ pub use records::{
 };
 pub use writer::PackWriter;
 
+/// Whether the file at `path` starts as a pack does. A damaged pack still
+/// does, and its import says what is wrong with it.
+pub fn is_pack(path: &std::path::Path) -> bool {
+    use std::io::Read as _;
+    // All but the version, which the import checks.
+    let mut head = [0; container::HEAD.len() - 1];
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut head))
+        .is_ok_and(|()| container::HEAD.starts_with(&head))
+}
+
 /// What importing makes of one record, or of a pack it refuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Outcome {

@@ -7,7 +7,6 @@ pub const FORMAT: crate::origin::ParserPart =
     crate::origin::ParserPart::new("bundle-format", polylogue_model::bundle::VERSION);
 
 pub const ORIGIN: &str = "polylogue-bundle";
-mod archived;
 use crate::RecordOutcome;
 use crate::document::Sink;
 use crate::export::{ExportParser, ExportState, ItemSink, ScanError, ScanStats};
@@ -23,58 +22,28 @@ use std::path::Path;
 /// Only one record is buffered; the manifest and inventory are validated by ingress.
 pub fn visit(
     reader: &mut dyn std::io::BufRead,
-    accept: impl FnMut(Range<u64>, Record, &[u8]) -> Result<(), String>,
-) -> Result<ScanStats, ScanError> {
-    visit_records(reader, false, accept)
-}
-
-fn visit_records(
-    reader: &mut dyn std::io::BufRead,
-    replay: bool,
     mut accept: impl FnMut(Range<u64>, Record, &[u8]) -> Result<(), String>,
 ) -> Result<ScanStats, ScanError> {
-    let mut first = true;
-    let mut expected = None;
     let mut malformed = None;
-    let stats = match crate::export::scan_array_or_values(reader, |range, raw| {
-        let bytes = raw.get().as_bytes();
-        let decoded = serde_json::from_slice(bytes).or_else(|error| {
-            if replay
-                && first
-                && let Some(manifest) = archived::convert(bytes)
-            {
-                expected = Some(manifest.counts.annotations);
-                return Ok(Record::Manifest(Box::new(manifest)));
-            }
-            Err(error)
-        });
-        let record = match decoded {
-            Ok(record) => record,
+    crate::export::scan_array_or_values(reader, |range, raw| {
+        let decoded = serde_json::from_slice::<Record>(raw.get().as_bytes())
+            .map_err(ScanError::json)
+            .and_then(|record| {
+                record.validate().map_err(ScanError::malformed)?;
+                Ok(record)
+            });
+        match decoded {
+            Ok(record) => accept(range, record, raw.get().as_bytes()),
             Err(error) => {
-                malformed = Some(ScanError::json(error));
-                return Err(String::new());
+                malformed = Some(error);
+                Err(String::new())
             }
-        };
-        if !first && expected.is_some() && !matches!(record, Record::Annotation(_)) {
-            malformed = Some(ScanError::malformed("expected only archived annotations"));
-            return Err(String::new());
         }
-        first = false;
-        if let Err(error) = record.validate() {
-            malformed = Some(ScanError::malformed(error));
-            return Err(String::new());
-        }
-        accept(range, record, raw.get().as_bytes())
-    }) {
-        Err(ScanError::Callback(error)) => Err(malformed.unwrap_or(ScanError::Callback(error))),
+    })
+    .map_err(|error| match error {
+        ScanError::Callback(error) => malformed.unwrap_or(ScanError::Callback(error)),
         other => other,
-    }?;
-    if let Some(count) = expected
-        && stats.elements - 1 != count
-    {
-        return Err(ScanError::malformed("archived annotation count mismatch"));
-    }
-    Ok(stats)
+    })
 }
 
 /// Recognize the manifest envelope before decoding its versioned body.
@@ -202,7 +171,7 @@ impl ExportParser for Bundle {
         reader: &mut dyn crate::export::Input,
         item: &mut dyn ItemSink,
     ) -> Result<ScanStats, ScanError> {
-        visit_records(reader, true, |range, record, raw| {
+        visit(reader, |range, record, raw| {
             let mut order = Vec::new();
             if matches!(record, Record::Manifest(_)) {
                 order.push(0);
@@ -233,7 +202,7 @@ impl ExportParser for Bundle {
         sink: &mut Sink<'_>,
         _: &mut dyn ExportState,
     ) -> Result<(), String> {
-        let record = archived::decode(bytes).map_err(|error| error.to_string())?;
+        let record = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
         let kind = match record {
             Record::Manifest(_) => "manifest",
             Record::Session(record) => {

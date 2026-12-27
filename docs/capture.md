@@ -282,6 +282,7 @@ A mistyped `--origin` gives one `bad_value` error listing the importable origins
 
 | Structure | Recognized by | Origin |
 |---|---|---|
+| Polylogue [pack](archive.md#packs) | its first bytes | as each input states |
 | ChatGPT export, every vintage | `conversations.json` or `conversations-NNN.json` shards, with `chat.html`, `user.json`, asset members, `conversation_asset_file_names.json`, `library_files.json`, `codex.json` | `chatgpt`, `codex-cloud` |
 | ChatGPT single conversation | the conversation API shape (`mapping`, `current_node`, `conversation_id`) | `chatgpt` |
 | ChatGPT Space connector capture | a `*.chatgpt-space.json` file with the versioned response envelope described below | `chatgpt-space` |

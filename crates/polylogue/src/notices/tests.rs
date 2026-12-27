@@ -1196,6 +1196,118 @@ fn recorded_brief_failure_is_passive_and_does_not_repeat() {
     assert!(step().is_empty());
 }
 
+/// Imports into `to` what `from` holds.
+fn restore(from: &Daemon, to: &Daemon) {
+    let pack = to.archive.paths().home().join("restored.pack");
+    from.archive
+        .export_pack(&pack, &Default::default(), "test", 0, &|| Ok(()))
+        .unwrap();
+    to.archive
+        .import_pack(to.writer().archive(), &pack, &|| Ok(()))
+        .unwrap();
+}
+
+/// Restoring a pack into a serving archive is not news: neither a brief the
+/// other archive lost nor an occurrence it told of is told again.
+#[test]
+fn what_another_archive_told_or_lost_is_not_told_after_a_restore() {
+    use polylogue_model::{DeliveryEvent, DeliveryOutcome, DeliverySender, user::Delivery};
+    use std::sync::atomic::{AtomicI64, Ordering};
+    const START: i64 = 1_792_332_000_000;
+    let at = Arc::new(AtomicI64::new(START));
+    let start = || {
+        let sampled = Arc::clone(&at);
+        let mut fixture = crate::test_daemon::start_with_clock(
+            "synthetic",
+            polylogue_model::WallClock::new(move || {
+                jiff::Timestamp::from_millisecond(sampled.load(Ordering::SeqCst)).unwrap()
+            }),
+        );
+        fixture.pause_notices();
+        fixture
+    };
+    let wait_for_session = |fixture: &crate::test_daemon::TestDaemon| {
+        let spool = fixture
+            .config
+            .spool_dir(polylogue_sources::hook_spool::ORIGIN);
+        std::fs::create_dir_all(&spool).unwrap();
+        let line = json!({"at_ns": "1792332000000000000", "event":"Notification",
+            "provider":"claude-code","session_id":"s1",
+            "payload":{"session_id":"s1","notification_type":"permission_prompt"}});
+        std::fs::write(spool.join("session-events.ndjson"), format!("{line}\n")).unwrap();
+        fixture.wait_for(|_| {
+            let reader = fixture.daemon.reads.reader().unwrap();
+            reader
+                .live_state("claude-code:s1", at.load(Ordering::SeqCst))
+                .unwrap()
+                .is_some_and(|s| s.view.state == polylogue_model::live::LiveState::Waiting)
+        });
+    };
+    let step = |worker: &mut evaluate::Worker, d: &Daemon, elapsed| {
+        at.fetch_add(elapsed, Ordering::SeqCst);
+        let pending = worker.refresh(d, operation(d).unwrap()).unwrap().1;
+        pending
+            .into_iter()
+            .map(|told| told.record.text)
+            .collect::<Vec<_>>()
+    };
+
+    let (first, second) = (start(), start());
+    let (mut old, mut new) = (evaluate::Worker::default(), evaluate::Worker::default());
+    assert!(step(&mut old, &first.daemon, 0).is_empty());
+    assert!(step(&mut new, &second.daemon, 0).is_empty());
+    let write = |id: &str, write| {
+        let d = &first.daemon;
+        let request = operation(d).unwrap().invocation().request(id.into(), write);
+        d.writer().archive().user(request).unwrap();
+    };
+    write(
+        "lost",
+        UserWrite::Deliver(Delivery {
+            recipient_kind: "session".into(),
+            recipient_id: Some("claude-code:s1".into()),
+            sender: DeliverySender::Hook,
+            event: DeliveryEvent::SessionBrief,
+            cwd: None,
+            text: "a brief".into(),
+            refs: vec![],
+            left_out: vec![],
+            read_position: None,
+            channel: None,
+            control: None,
+            chat: None,
+        }),
+    );
+    write(
+        "failed",
+        UserWrite::DeliveryEvent {
+            delivery: "lost".into(),
+            outcome: DeliveryOutcome::NotSent,
+            channel: None,
+            reason: None,
+            detail: None,
+        },
+    );
+    wait_for_session(&first);
+    assert_eq!(
+        step(&mut old, &first.daemon, 1),
+        ["brief lost · delivery:lost"]
+    );
+    assert_eq!(
+        step(&mut old, &first.daemon, 300_000),
+        ["agent waiting on you · session:claude-code:s1"]
+    );
+
+    restore(&first.daemon, &second.daemon);
+    wait_for_session(&second);
+    for elapsed in [1, 300_000, 300_000] {
+        assert_eq!(
+            step(&mut new, &second.daemon, elapsed),
+            Vec::<String>::new()
+        );
+    }
+}
+
 /// A query cannot use a partial index. An observed stall must still reach
 /// the operator without waiting for the parser to publish another row.
 #[test]

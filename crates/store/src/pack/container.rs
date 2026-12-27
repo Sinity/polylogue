@@ -97,6 +97,12 @@ pub struct Omission {
     pub reason: String,
 }
 
+impl std::fmt::Display for Omission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}: {}", self.count, self.what, self.reason)
+    }
+}
+
 /// By log and recorder, the first and last sequence number carried.
 pub type Cut = BTreeMap<GroupKind, BTreeMap<String, (i64, i64)>>;
 

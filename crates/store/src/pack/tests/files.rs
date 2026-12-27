@@ -150,10 +150,6 @@ fn rows(w: &WriterArchive) -> Vec<String> {
     rows
 }
 
-fn import_at(w: &WriterArchive, pack: &PathBuf) -> crate::Result<Imported> {
-    w.archive.import_pack(w.writer.archive(), pack)
-}
-
 fn count(w: &WriterArchive, sql: &str) -> i64 {
     let db = crate::archive::open_read(&w.archive.paths().authored_db()).unwrap();
     db.query_row(sql, [], |row| row.get(0)).unwrap()
@@ -168,7 +164,7 @@ fn an_archive_restores_what_was_written_asked_and_paid_for() {
     let restored = WriterArchive::new();
     let first = import_at(&restored, &pack).unwrap();
     assert_eq!(
-        first.counts.keys().collect::<Vec<_>>(),
+        first.outcomes.keys().collect::<Vec<_>>(),
         [&Outcome::Accepted]
     );
     assert_eq!(rows(&restored), rows(&w));
@@ -190,7 +186,7 @@ fn an_archive_restores_what_was_written_asked_and_paid_for() {
     );
     let again = import_at(&restored, &pack).unwrap();
     assert_eq!(
-        again.counts.keys().collect::<Vec<_>>(),
+        again.outcomes.keys().collect::<Vec<_>>(),
         [&Outcome::Repeated]
     );
     assert_eq!(rows(&restored), rows(&w));
@@ -213,7 +209,7 @@ fn a_later_pack_carries_only_what_is_new_and_either_can_come_first() {
     };
     let written = w
         .archive
-        .export_pack(&rest, &selection, exporter())
+        .export_pack(&rest, &selection, "test", 1, &|| Ok(()))
         .unwrap();
     assert_eq!(
         written.counts,
@@ -278,7 +274,7 @@ fn another_purchase_of_the_same_text_is_kept_as_a_conflict() {
     let pack = export(&there, "there.pack", &[]);
     for _ in 0..2 {
         let report = import_at(&here, &pack).unwrap();
-        assert_eq!(report.counts, BTreeMap::from([(Outcome::Conflicting, 1)]));
+        assert_eq!(report.outcomes, BTreeMap::from([(Outcome::Conflicting, 1)]));
         assert_eq!(report.conflicts.len(), 1);
         assert_eq!(rows(&here), before);
     }
@@ -286,7 +282,7 @@ fn another_purchase_of_the_same_text_is_kept_as_a_conflict() {
     let last = WriterArchive::new();
     let report = import_at(&last, &on).unwrap();
     assert_eq!(
-        report.counts,
+        report.outcomes,
         BTreeMap::from([(Outcome::Accepted, 1), (Outcome::Conflicting, 1)])
     );
     assert_eq!(rows(&last), before);
@@ -325,7 +321,7 @@ fn a_revision_waits_for_the_one_it_revises() {
 
     let restored = WriterArchive::new();
     let report = import_at(&restored, &alone).unwrap();
-    assert_eq!(report.counts, BTreeMap::from([(Outcome::Unresolved, 1)]));
+    assert_eq!(report.outcomes, BTreeMap::from([(Outcome::Unresolved, 1)]));
     import_at(&restored, &base).unwrap();
     assert_eq!(rows(&restored), rows(&w));
 }
@@ -355,7 +351,7 @@ fn another_request_under_a_known_id_is_kept_beside_it() {
     request(&there, "two");
     let before = rows(&here);
     let report = import_at(&here, &export(&there, "there.pack", &[])).unwrap();
-    assert_eq!(report.counts, BTreeMap::from([(Outcome::Conflicting, 1)]));
+    assert_eq!(report.outcomes, BTreeMap::from([(Outcome::Conflicting, 1)]));
     assert_eq!(rows(&here), before);
     assert_eq!(
         held(&here)

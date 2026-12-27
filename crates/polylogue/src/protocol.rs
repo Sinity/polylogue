@@ -111,6 +111,38 @@ pub mod input {
     }
 }
 
+pub mod pack {
+    //! Writing the archive's evidence as one portable file.
+    use schemars::JsonSchema;
+    use serde::{Deserialize, Serialize};
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    pub struct Arguments {
+        /// The file to write; it must not exist
+        #[schemars(extend("argument_form" = "positional"))]
+        pub file: PathBuf,
+        /// Leave out what these packs carry; the new one then builds on them. Name each with the packs it builds on
+        #[serde(default)]
+        pub since: Vec<PathBuf>,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    pub struct Written {
+        pub file: PathBuf,
+        /// The pack's ID, the hash of its manifest.
+        pub pack: polylogue_model::BlobHash,
+        pub bytes: u64,
+        /// The records it holds, by kind.
+        pub records: BTreeMap<String, u64>,
+        /// What the packs imported here had left out.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub omissions: Vec<String>,
+    }
+}
+
 pub mod import {
     //! Explicit file ingestion through the accepting daemon.
     use schemars::JsonSchema;

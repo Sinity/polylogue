@@ -70,11 +70,10 @@ impl PackRecords {
 }
 
 /// What importing one pack did.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Imported {
-    pub pack: BlobHash,
     /// Records by outcome; they sum to the pack's records.
-    pub counts: BTreeMap<Outcome, u64>,
+    pub outcomes: BTreeMap<Outcome, u64>,
     /// The first of the conflicting records.
     pub conflicts: Vec<String>,
 }
@@ -84,6 +83,7 @@ pub struct Imported {
 struct Admitting<'a> {
     archive: &'a Archive,
     writer: &'a ArchiveSender,
+    check: &'a dyn Fn() -> Result<()>,
     contents: &'a Contents,
     /// Opened for the first record it takes.
     vectors: Option<Vectors>,
@@ -97,7 +97,7 @@ struct Admitting<'a> {
 
 impl Admitting<'_> {
     fn add(&mut self, record: Record) -> Result<()> {
-        self.archive.stop().check()?;
+        (self.check)()?;
         if self.waiting.len() == ADMIT_RECORDS
             || self
                 .waiting
@@ -127,7 +127,7 @@ impl Admitting<'_> {
             GroupKind::Catalog => return Err(StoreError::internal("a catalog is not admitted")),
         };
         for (record, outcome) in records.into_iter().zip(outcomes) {
-            *self.report.counts.entry(outcome).or_default() += 1;
+            *self.report.outcomes.entry(outcome).or_default() += 1;
             if outcome != Outcome::Conflicting {
                 continue;
             }
@@ -210,36 +210,49 @@ impl Archive {
     /// Imports the pack at `path`. Nothing it states is admitted unless all
     /// of it is whole. Interrupted, a true part of it is here, and importing
     /// it again completes that.
-    pub fn import_pack(&self, writer: &ArchiveSender, path: &Path) -> Result<Imported> {
-        let archive = crate::index::file::archive_sources(self.paths())?;
-        let contents = Contents::read(Pack::open(path)?, &archive, &self.paths().scratch_dir())?;
-        contents.blobs(false, |blob| {
+    ///
+    /// `check` answers an error when the caller no longer wants it.
+    pub fn import_pack(
+        &self,
+        writer: &ArchiveSender,
+        path: &Path,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<(Pack, Imported)> {
+        let check = &|| {
             self.stop().check()?;
+            check()
+        };
+        let contents = Contents::check(self, path)?;
+        contents.blobs(false, |blob| {
+            check()?;
             super::container::values(&contents.pack, &blob).map(drop)
         })?;
-        self.copy_blobs(writer, &contents)?;
+        self.copy_blobs(writer, &contents, check)?;
         crate::fault::check("pack.blobs_stored", "")?;
         let mut admitting = Admitting {
             archive: self,
             writer,
+            check,
             contents: &contents,
             vectors: None,
             values: Values::default(),
             waiting: Vec::new(),
             disputed: Vec::new(),
-            report: Imported {
-                pack: contents.pack.id,
-                counts: BTreeMap::new(),
-                conflicts: Vec::new(),
-            },
+            report: Imported::default(),
         };
         contents.records(|record| admitting.add(record))?;
-        admitting.finish()
+        let report = admitting.finish()?;
+        Ok((contents.pack, report))
     }
 
     /// Stores the blobs of the pack this archive does not hold, and its
     /// manifest. Each is copied as it is encoded, and checked whole.
-    fn copy_blobs(&self, writer: &ArchiveSender, contents: &Contents) -> Result<()> {
+    fn copy_blobs(
+        &self,
+        writer: &ArchiveSender,
+        contents: &Contents,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
         let room =
             rustix::fs::statvfs(&self.paths().segments_dir()).map_err(std::io::Error::from)?;
         let needed = contents.stored_bytes()?;
@@ -252,7 +265,7 @@ impl Archive {
         let blobs = self.blobs()?;
         let (mut waiting, mut bytes) = (Vec::new(), 0);
         let mut copy = |blob: CatalogBlob| {
-            self.stop().check()?;
+            check()?;
             let name = hashed_blobs::Hash(blob.blob.0);
             match blobs.extent(&name) {
                 Ok(held) if held.decoded_len == blob.length => return Ok(()),

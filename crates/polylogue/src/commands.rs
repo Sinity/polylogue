@@ -592,6 +592,16 @@ pub static COMMANDS: &[Command] = &[
         ..cli(CommandRunner::Daemon(daemon::<H::ImportStatus>()))
     },
     Command {
+        name: "dev pack",
+        examples: &[
+            "polylogue dev pack archive.pack",
+            "polylogue dev pack later.pack --since archive.pack",
+        ],
+        help: "Write the archive's evidence as one pack: every stored input with its history, notes, queries and paid vectors. `polylogue import` reads it into another archive",
+        reason: "Move or keep an archive's evidence apart from the layout of its files",
+        ..cli(CommandRunner::Daemon(daemon::<H::Pack>()))
+    },
+    Command {
         name: "dev input",
         examples: &[
             "polylogue dev input 0000000000000000000000000000000000000000000000000000000000000000 --to original.jsonl",

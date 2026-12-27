@@ -56,10 +56,16 @@ pub struct Contents {
 }
 
 impl Contents {
+    /// Reads the pack at `path` for `archive`, and admits nothing.
+    pub fn check(archive: &crate::Archive, path: &Path) -> Result<Self> {
+        let held = crate::index::file::archive_sources(archive.paths())?;
+        Self::read(Pack::open(path)?, &held, &archive.paths().scratch_dir())
+    }
+
     /// Reads every record of the pack. `archive` has `inputs.db` attached:
     /// what this pack builds on must already be there. The blobs themselves
     /// are checked when they are copied.
-    pub fn read(pack: Pack, archive: &Connection, scratch: &Path) -> Result<Self> {
+    pub(super) fn read(pack: Pack, archive: &Connection, scratch: &Path) -> Result<Self> {
         for id in &pack.manifest.requires {
             if !archive.exists(
                 "SELECT EXISTS(SELECT 1 FROM inputs.pack WHERE id = ?1 AND complete = 1)",

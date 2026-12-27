@@ -538,6 +538,63 @@ impl Operation for AssistantEvent {
     }
 }
 
+pub(crate) struct Pack;
+impl Operation for Pack {
+    type Arguments = protocol::pack::Arguments;
+    type Reply = protocol::pack::Written;
+    const PRINT: fn(&Self::Reply, TextStyle) -> String = crate::print::pack;
+
+    /// It reads the whole archive, at idle priority and with no deadline
+    /// but the caller's.
+    fn policy(_: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
+        Ok(Policy {
+            bound: ReadTimeLimit::CallerOnly,
+            class: ConnectionClass::Background,
+            ..Policy::READ
+        })
+    }
+
+    fn run(arguments: Self::Arguments, call: &Call<'_>) -> Result<Answer<Self::Reply>, Failure> {
+        let file = call.path(&arguments.file, "pack path")?;
+        if file.exists() {
+            return Err(Failure::bad_request(format!(
+                "{} exists; name a new file",
+                file.display()
+            )));
+        }
+        let selection = polylogue_store::pack::Selection {
+            since: arguments
+                .since
+                .iter()
+                .map(|path| call.path(path, "pack path"))
+                .collect::<Result<_, _>>()?,
+        };
+        let d = call.daemon;
+        let written = d.requests.background().and_then(|_turn| {
+            d.archive.export_pack(
+                &file,
+                &selection,
+                crate::protocol::wire::revision().unwrap_or("not recorded"),
+                d.clock.now_ms(),
+                &|| {
+                    d.requests.idle()?;
+                    call.limit.check()
+                },
+            )
+        });
+        Ok(match written {
+            Ok(written) => Answer::ok(protocol::pack::Written {
+                file,
+                pack: written.pack,
+                bytes: written.bytes,
+                records: written.counts,
+                omissions: written.omissions.iter().map(ToString::to_string).collect(),
+            }),
+            Err(error) => store_error(&error),
+        })
+    }
+}
+
 pub(crate) struct Import;
 impl Operation for Import {
     type Arguments = protocol::import::Arguments;

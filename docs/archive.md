@@ -67,7 +67,7 @@ Readers briefly lock `archive/` itself shared while opening a snapshot across fi
 | `vector_failure` | one text the provider permanently refused for one embedding key |
 | `query_vector` | one query text's vector for one embedding key, kept so it is paid for once |
 | `key_revision` | a counter per embedding key, raised by each write of that key, so a cached vector set knows it is current |
-| `provider_call` | one request sent to a paid embedding provider: its model, its tokens, how many of them were inside the model's free allowance and what the rest cost ([search.md](search.md#spending)) |
+| `provider_call` | one request sent to a paid embedding provider: the archive that sent it and its number there, its model, its tokens, how many of them were inside the model's free allowance and what the rest cost ([search.md](search.md#spending)) |
 
 Archive tables carry no `CHECK` lists of enum values: the row codecs refuse an unknown value on write and on read.
 
@@ -111,7 +111,7 @@ A body can be stored that no input names: an attachment a capture mentions only 
 
 ## Packs
 
-A pack is one file that carries an archive's evidence to another archive: the inputs with their revisions, observations and order, every stored body, and what the exporter left out. Importing is a union of records that never change, so the order of packs, importing one twice, and how the records were divided among packs make no difference. The receiving archive can be capturing the same files meanwhile.
+A pack is one file that carries an archive's evidence to another archive: the inputs with their revisions, observations and order, every stored body, authored requests with what they wrote, queries and their runs, paid vectors, and what the exporter left out. Importing is a union of records that never change, so the order of packs, importing one twice, and how the records were divided among packs make no difference. The receiving archive can be capturing the same files meanwhile.
 
 **The file.** Its parts lie end to end; a byte that no part or two parts state makes the pack malformed.
 
@@ -132,22 +132,32 @@ A pack is one file that carries an archive's evidence to another archive: the in
 | `container`, `member` | the rows of the same names |
 | `body` | a stored body by its hash, with the range that names it when that is known |
 | `external` | an original the pack relies on and does not carry, with the reason |
+| `request` | one authored request with its outcome and everything it wrote |
+| `annotation` | an annotation no request here wrote, or one that imports carried, with those imports |
+| `query`, `run` | one query; one run with its start, its end or both |
+| `vector`, `query_vector` | one paid vector. Its values are a range of a blob that holds only values, little-endian 32-bit floats. The importer reads that blob and does not store it |
+| `vector_failure`, `provider_call` | the rows of the same names, so that nothing refused is sent again and what was spent and is left of a free allowance stays known |
 | `conflict` | a record whose identity the exporter held with other content |
 
-**Import** first checks the whole pack against itself and the archive: its frame, its hashes, that each recorder's sequence has no gap, that chains continue without one, and that every blob and entry named is in the pack or here. A pack that fails admits nothing. The blobs are then copied as they are encoded and checked whole. Only after they are synced are records admitted, in bounded transactions. A stop at any point leaves a true part, and importing the pack again completes it. Every record has one outcome:
+**Import** first checks the whole pack against itself and the archive: its frame, its hashes, that each recorder's sequence has no gap, that chains continue without one, and that every blob and entry named is in the pack or here. A pack that fails admits nothing. The blobs are then copied as they are encoded and checked whole. Only after they are synced are records admitted, in bounded transactions: inputs, then queries, authored records and vectors, each through the writer of its file. The pack counts as here with the last of them. A stop at any point leaves a true part, and importing the pack again completes it. Every record has one outcome:
 
 | Outcome | Meaning |
 |---|---|
 | accepted | new here |
 | repeated | here already, and equal; a body cut into other blobs is equal when its bytes are |
 | conflicting | its identity is here with other content, or it does not fit the chain it continues. Both statements stay, neither replaces the other, and the report names it |
+| unresolved | new here, and it revises or withdraws a revision, or runs a query, that is not here yet. It takes effect when that arrives |
 | missing | a pack it requires, or a blob or entry it names, is not here |
 | malformed | it breaks the format |
 | corrupt | bytes do not match their hash |
 
 An entry that another archive's reading of the same file already covers adds no revision. When its bytes are equal it is accepted and kept as it states itself. When they differ it is conflicting.
 
-**Export** writes everything committed when it starts, or what is new since the packs it is given. Bodies nothing names are written as `body` records, so leaving evidence out always shows as an omission or a difference in the counts. The file takes its name only when it is whole and synced.
+Nothing imported acts. A delivery or import job another archive accepted is history here and is never carried out, and a query run is not run again. A lost brief or a notice told there is not reported here again. Settings hold here as they did there, but a notice rule someone wrote starts watching only when it is saved again in this archive, because it can interrupt people and run commands. When two archives paid for a vector of the same text, the one that was here first stays in use and the other is kept as a conflict. A notice evaluator's state, the position of the vector fill and the identities of an archive's own commits belong to that archive and are not in a pack.
+
+**Export** reads each archive file as it was at one moment, and `authored.db` first, so that whatever an authored record names is in the pack. It writes everything committed by then, or what is new since the packs it is given. Bodies nothing names are written as `body` records, so leaving evidence out always shows as an omission or a difference in the counts. The file takes its name only when it is whole and synced.
+
+`polylogue dev pack FILE [--since PACK…]` has the daemon write a pack, at idle priority, while it goes on capturing. `polylogue import FILE` reads one, alone or among other files; `--dry-run` checks the whole pack against this archive and admits nothing. The report gives the pack's ID, its records by kind and by outcome, the first conflicts and what the exporter left out. Conflicting or unresolved records make the outcome `degraded`. Inputs a pack brought are parsed by the ordinary catch-up.
 
 ## Parses
 
@@ -195,7 +205,7 @@ A *parse* is what a parser, at its parser version, makes of one chain: one row f
 
 ## Evolution
 
-- **No reader for an earlier store.** There are no importers for stores written by earlier builds of Polylogue or by Python Polylogue, and new imports require the current bundle format. During index replay only, a stored v2 annotation-only JSONL manifest with an exact query reference is converted in memory to the current query selection and selector. The reader validates the annotation records and their count. Original bytes, read position, authors and timestamps stay intact. Replay never executes the selector or writes authored state. An archive in another layout is refused at open, unchanged. History arrives as ordinary files, in each tool's own layout or as a Polylogue bundle, through the ordinary `import` ([capture.md](capture.md#import)); moving to a new layout is a fresh archive that captures and imports its inputs again ([installing.md](installing.md#upgrades)).
+- **No reader for an earlier store.** There are no importers for stores written by earlier builds of Polylogue or by Python Polylogue, and new imports require the current bundle format. An archive in another layout is refused at open, unchanged. History arrives as ordinary files, in each tool's own layout or as a Polylogue bundle, through the ordinary `import` ([capture.md](capture.md#import)); moving to a new layout is a fresh archive that captures and imports its inputs again ([installing.md](installing.md#upgrades)).
 - **An archive file's version is how many numbered SQL files made it.** `schema/<file>/0001.sql`, `0002-….sql` and so on run in order, and the file's own `user_version` is the only record of how many it has. Each database has its own `application_id` and the archive's ID, so another program's file, another archive's or another of the four in its place is refused. At open every database is inspected before any is changed: a version newer than this build's, or tables other than its version declares, stops the open (exit 78) with all of them as they were. Then each file runs the steps it lacks in one transaction with its new version, so a stop leaves the version before or the whole new one, and the next open goes on. A step is SQL, and can fill what it adds from what the file already records.
 - **The index changes by group.** Each table group of the index has numbered SQL files too, and a rule version for what its rows mean. At open, a group that lacks files under the same rule gains them in place and keeps every row, so an added index or table computes nothing again. A group whose rule changed is emptied with the groups that depend on it, and catch-up computes them again while the others serve. Another rule of the base or parse group starts a new generation from the originals ([architecture.md](architecture.md#the-indexs-table-groups)). A parser-version change re-parses exactly the chains it affects ([Parsing](#parsing)).
 - **An index must prove the history it used.** Each numbered commit to `inputs.db` or `authored.db` records a random identity in that file's `commit_identity` table. An index transaction records the greatest position it consulted in each file and that commit's identity once the archive writer has synced it. This can be ahead of the contiguous progress that catch-up reports, especially during newest-first fill. The unfinished interval only orders the remaining work.

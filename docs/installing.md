@@ -329,7 +329,7 @@ Previous query runs remain readable in the old archive. The new archive records 
 
 ## Backup and restore
 
-- **Backup is the deployment's filesystem backup of `archive/`.** Polylogue has no backup command and keeps its files consistent at every commit. A correct backup takes the whole `archive/` directory together: `archive.json`, the four databases and `segments/`. `index/` and `scratch/` are left out, since the index is rebuilt from the archive.
+- **Backup is the deployment's filesystem backup of `archive/`.** Polylogue has no command for it and keeps its files consistent at every commit. A [pack](archive.md#packs) carries the same evidence in one file, to move it into another archive or keep it apart from this layout. A correct backup takes the whole `archive/` directory together: `archive.json`, the four databases and `segments/`. `index/` and `scratch/` are left out, since the index is rebuilt from the archive.
   - An atomic snapshot of the archive directory is consistent.
   - A file copy needs a stopped daemon, with each database's `-wal` file included when present: an archive file's WAL can hold committed rows after a clean stop. A copy taken while the daemon writes is not supported: a commit between copying the databases and copying the segments leaves the copied segment past the length `inputs.db` names, and the open refuses that copy.
 - **Polylogue provides** the paths and sizes in `status`, and `status --verify` to check a restored copy ([operations.md#checking-every-stored-byte](operations.md#checking-every-stored-byte)).

@@ -27,6 +27,8 @@ pub struct Exported {
     pub counts: BTreeMap<String, u64>,
     /// The size of the file.
     pub bytes: u64,
+    /// What earlier packs left out, which this archive never held.
+    pub omissions: Vec<Omission>,
 }
 
 /// What authored records name is written before they are, so their file is
@@ -63,13 +65,24 @@ struct Export<'a> {
 impl Archive {
     /// Writes one pack at `path`, which must not exist. It holds every
     /// record committed when this starts and every blob they name, or names
-    /// the pack that carries them.
+    /// the pack that carries them. `build` and `at` (Unix ms) state what
+    /// wrote it and when. `check` answers an error when the caller no longer
+    /// wants it; no file is left then.
     pub fn export_pack(
         &self,
         path: &Path,
         selection: &Selection,
-        exporter: Exporter,
+        build: &str,
+        at: i64,
+        check: &dyn Fn() -> Result<()>,
     ) -> Result<Exported> {
+        let check = || {
+            self.stop().check()?;
+            check()
+        };
+        let archive = crate::archive::metadata::read(self.paths())?
+            .ok_or_else(|| StoreError::internal("the archive was opened without archive.json"))?
+            .archive_id;
         let inputs = Connection::open_in_memory()?;
         crate::source::attach(&inputs, self.paths(), &SNAPSHOTS)?;
         inputs.execute_batch("BEGIN")?;
@@ -91,20 +104,28 @@ impl Archive {
             writer: PackWriter::create(path, &self.paths().scratch_dir())?,
         };
         let (requires, after) = export.carried(&selection.since)?;
-        export.entries(&after, || self.stop().check())?;
-        export.others(|| self.stop().check())?;
+        export.entries(&after, check)?;
+        export.others(check)?;
         export.bodies()?;
-        export.queries(|| self.stop().check())?;
-        export.authored(|| self.stop().check())?;
-        export.vectors(|| self.stop().check())?;
-        export.blobs(self.blobs()?.root(), || self.stop().check())?;
+        export.queries(check)?;
+        export.authored(check)?;
+        export.vectors(check)?;
+        export.blobs(self.blobs()?.root(), check)?;
         let omissions = export.omissions(&self.blobs()?)?;
         let counts = export.writer.counts().clone();
-        let (pack, bytes) = export.writer.finish(exporter, requires, omissions)?;
+        let exporter = Exporter {
+            archive,
+            build: build.to_owned(),
+            at,
+        };
+        let (pack, bytes) = export
+            .writer
+            .finish(exporter, requires, omissions.clone())?;
         Ok(Exported {
             pack,
             counts,
             bytes,
+            omissions,
         })
     }
 }
