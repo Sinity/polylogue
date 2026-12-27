@@ -129,11 +129,8 @@ impl PreparedRows {
 
 impl ParsePart {
     #[cfg(test)]
-    pub(crate) fn prepare(
-        self,
-        available: impl FnMut(BlobHash) -> Result<Option<u64>>,
-    ) -> Result<PreparedPart> {
-        self.prepare_with_budget(available, crate::memory::PREPARED_VALUES)
+    pub(crate) fn prepare(self) -> Result<PreparedPart> {
+        self.prepare_with_budget(crate::memory::PREPARED_VALUES)
     }
 
     /// `remaining` bounds the measured blocks the part keeps for
@@ -141,7 +138,6 @@ impl ParsePart {
     /// queue already bounds, so a part may keep as much as its batch can.
     pub(in crate::writer) fn prepare_with_budget(
         self,
-        mut available: impl FnMut(BlobHash) -> Result<Option<u64>>,
         mut remaining: usize,
     ) -> Result<PreparedPart> {
         self.counts.check()?;
@@ -224,26 +220,27 @@ impl ParsePart {
         )?;
         let mut content = crate::content::Packer::default();
         let mut attachment_faults = BTreeMap::new();
+        for failure in output
+            .messages
+            .iter()
+            .flat_map(|row| &row.message.blocks)
+            .chain(output.documents.iter().flat_map(|row| &row.document.blocks))
+            .flat_map(polylogue_model::Block::attachments)
+            .filter_map(|attachment| attachment.failure)
+        {
+            *attachment_faults
+                .entry(failure.describe().to_owned())
+                .or_default() += 1;
+        }
         let mut messages = Vec::with_capacity(output.messages.len());
         for mut row in output.messages {
             let content_name = crate::chain_names::unnumbered_message_id(&row).map(str::to_owned);
             let stored = &row.attributes.stored_fields;
             let mut packed = match &row.attributes.block_selection {
-                Some(selection) => PreparedMessage::projected_with_attachments(
-                    &mut row.message,
-                    selection,
-                    stored,
-                    &mut content,
-                    |blocks| attachments::resolve(blocks, &mut available, &mut attachment_faults),
-                )?,
-                None => {
-                    attachments::resolve(
-                        &mut row.message.blocks,
-                        &mut available,
-                        &mut attachment_faults,
-                    )?;
-                    PreparedMessage::new(&mut row.message, stored, &mut content)?
+                Some(selection) => {
+                    PreparedMessage::projected(&mut row.message, selection, stored, &mut content)?
                 }
+                None => PreparedMessage::new(&mut row.message, stored, &mut content)?,
             };
             super::super::hook_fields::validate(&row, &packed)?;
             let mut message = row.message;
@@ -280,7 +277,6 @@ impl ParsePart {
             let mut packer = crate::encoding::RowPacker::new()?;
             for row in output.documents {
                 let mut doc = row.document;
-                attachments::resolve(&mut doc.blocks, &mut available, &mut attachment_faults)?;
                 let packed = packer.pack_document(&doc)?;
                 documents.push((
                     DocumentFacts {

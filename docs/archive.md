@@ -107,6 +107,8 @@ Polylogue keeps every input, and can parse it again at any time; the deletion st
 
 ## Bodies without an input
 
+The index keeps every body a message names, whether or not it is stored, and a read looks for its bytes. So a body that arrives after the message, in a later pack for example, is found without reading the message again.
+
 A body can be stored that no input names: an attachment a capture mentions only by its hash, or an original that came with a [pack](#packs) as a body of its own. It is still an original: nothing removes it, `status --verify` reads it like any other, an export states it as a `body` record, and it is never parsed. `polylogue dev input HASH` writes it back.
 
 ## Packs

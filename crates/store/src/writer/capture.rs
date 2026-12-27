@@ -22,15 +22,11 @@ pub(super) struct ParsedBatch {
 
 impl ParsedBatch {
     pub(super) fn prepare(
-        writer: &WriterSender,
         source: ParsedChain,
         parts: Vec<ParsePart>,
         release: InFlight,
-        decoded: &[PreparedBytes],
     ) -> Result<Self> {
-        let mut snapshot = attachments::Snapshot::default();
-        snapshot.pending(decoded);
-        let parts = prepare_parts(writer, &source.input.id, parts, &mut snapshot)?;
+        let parts = prepare_parts(&source.input.id, parts)?;
         Ok(Self {
             source,
             parts,
@@ -39,20 +35,12 @@ impl ParsedBatch {
     }
 }
 
-fn prepare_parts(
-    writer: &WriterSender,
-    input: &str,
-    parts: Vec<ParsePart>,
-    snapshot: &mut attachments::Snapshot,
-) -> Result<Vec<PreparedPart>> {
+fn prepare_parts(input: &str, parts: Vec<ParsePart>) -> Result<Vec<PreparedPart>> {
     parts
         .into_iter()
         .map(|part| {
             let part = crate::timing::time(crate::timing::TimedStage::Store, || {
-                part.prepare_with_budget(
-                    |hash| snapshot.available(Some(writer), hash),
-                    crate::memory::PREPARED_VALUES,
-                )
+                part.prepare_with_budget(crate::memory::PREPARED_VALUES)
             })?;
             part.input_events().check(input)?;
             Ok(part)
@@ -130,7 +118,7 @@ impl WriterSender {
         }
         let source = checkpoint.read_from();
         let input = source.input.id.clone();
-        let parsed = ParsedBatch::prepare(self, source, parts, release, &decoded)?;
+        let parsed = ParsedBatch::prepare(source, parts, release)?;
         self.archive.store_blobs(decoded)?;
         let (reply, wait) = sync_channel(1);
         self.index.send(IndexWriterMessage::Batch(ParsedGroup {

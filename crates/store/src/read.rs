@@ -2073,9 +2073,10 @@ impl Reader<'_> {
             .read_range(store, start, end)
     }
 
-    /// The length of the stored body `hash`, also of one no input names.
+    /// The length of the stored body `hash`, also of one no input names;
+    /// `None` when there is none.
     pub fn stored_body(&self, hash: &polylogue_model::BlobHash) -> Result<Option<u64>> {
-        self.conn()?.scalar(
+        self.conn()?.scalar_optional(
             "SELECT length FROM inputs.blob WHERE hash=?1",
             [hash.0.as_slice()],
         )

@@ -75,7 +75,6 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 
-mod attachments;
 mod batch;
 pub(crate) mod capture;
 mod carry;

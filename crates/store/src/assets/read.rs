@@ -42,7 +42,11 @@ pub struct AttachmentResolution {
     pub message: MessageId,
     pub block: usize,
     pub attachment_index: usize,
+    /// The attachment as its message states it.
     pub source: Attachment,
+    /// The body it names, when that is stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored: Option<BlobHash>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     alternate_blob: Option<BlobHash>,
     pub state: AttachmentState,
@@ -55,7 +59,7 @@ pub struct AttachmentResolution {
 impl AttachmentResolution {
     pub fn inline_blob(&self) -> Option<BlobHash> {
         if self.state == AttachmentState::Available && self.matches.is_empty() {
-            self.source.blob.or(self.alternate_blob)
+            self.stored.or(self.alternate_blob)
         } else {
             None
         }
@@ -182,6 +186,13 @@ impl Reader<'_> {
     /// come in the same import as the document. None, or several with
     /// different bytes, leave the file as the source states it.
     pub fn find_document_files(&self, document: &mut polylogue_model::Document) -> Result<()> {
+        for file in document
+            .blocks
+            .iter_mut()
+            .flat_map(polylogue_model::Block::attachments_mut)
+        {
+            *file = self.as_stored(file)?;
+        }
         let named = |block: &polylogue_model::Block| {
             block
                 .attachments()
@@ -221,6 +232,20 @@ impl Reader<'_> {
             }
         }
         Ok(())
+    }
+
+    /// `file` with the length of its stored body, or, when the body it names
+    /// is not here, without that name. A statement keeps the name, so the
+    /// body is found whenever it arrives.
+    pub fn as_stored(&self, file: &Attachment) -> Result<Attachment> {
+        let mut file = file.clone();
+        if let Some(hash) = file.blob {
+            match self.stored_body(&hash)? {
+                Some(length) => file.size = Some(length),
+                None => file.blob = None,
+            }
+        }
+        Ok(file)
     }
 
     /// Open an address against the currently selected layout.
@@ -325,6 +350,8 @@ impl Reader<'_> {
         mut export: Option<&mut AttachmentExport>,
     ) -> Result<AttachmentResolution> {
         let conn = self.conn()?;
+        let statement = source;
+        let source = &self.as_stored(statement)?;
         let origin = supplier.origin.as_str();
         let prompt_rule = polylogue_sources::origin::attachment_rule(origin).prompt_revision();
         let chatgpt = message.origin().as_str() == polylogue_sources::chatgpt::ORIGIN;
@@ -473,6 +500,11 @@ impl Reader<'_> {
         for asset in &mut matches {
             asset.normalize();
         }
+        if let (Some(hash), None) = (statement.blob, source.blob)
+            && matches.is_empty()
+        {
+            refusals.push(format!("the body it names is not stored: {hash}"));
+        }
         unique(&mut refusals);
         let captured_origin = match origin {
             "claude-design" => Some("claude-design"),
@@ -485,7 +517,7 @@ impl Reader<'_> {
         };
         let alternate_blobs = match (identity, captured_origin) {
             (Some(id), Some(capture)) if !exact && source.blob.is_none() && matches.is_empty() => {
-                captured_attachment_blobs(conn, message, supplier.pk, capture, id, source.size)?
+                captured_attachment_blobs(self, message, supplier.pk, capture, id, source.size)?
             }
             _ => BTreeSet::new(),
         };
@@ -531,7 +563,8 @@ impl Reader<'_> {
             message: message.clone(),
             block,
             attachment_index,
-            source: source.clone(),
+            source: statement.clone(),
+            stored: source.blob,
             alternate_blob,
             state,
             matches,
@@ -613,13 +646,14 @@ impl AttachmentExport {
 /// Match the native file identity inside the same stated message and chat.
 /// Distinct bodies for that identity are ambiguous.
 fn captured_attachment_blobs(
-    conn: &Connection,
+    reader: &Reader<'_>,
     message: &MessageId,
     supplier: i64,
     captured_origin: &str,
     source_id: &str,
     size: Option<u64>,
 ) -> Result<BTreeSet<BlobHash>> {
+    let conn = reader.conn()?;
     let mut statement = conn.prepare_cached(
         "SELECT other.pk
          FROM message shown JOIN message_parse selected ON selected.pk = ?4 AND selected.message_pk=shown.pk
@@ -647,22 +681,18 @@ fn captured_attachment_blobs(
     let mut blobs = BTreeSet::new();
     for version in versions {
         let parse = crate::read::read_statement(conn, &mut content, version?)?;
-        blobs.extend(
-            parse
-                .message
-                .blocks
-                .iter()
-                .flat_map(|block| block.attachments())
-                .filter_map(|attachment| {
-                    if attachment.source_id.as_deref() == Some(source_id)
-                        && size.is_none_or(|size| attachment.size == Some(size))
-                    {
-                        attachment.blob
-                    } else {
-                        None
-                    }
-                }),
-        );
+        for attachment in parse
+            .message
+            .blocks
+            .iter()
+            .flat_map(polylogue_model::Block::attachments)
+            .filter(|attachment| attachment.source_id.as_deref() == Some(source_id))
+        {
+            let attachment = reader.as_stored(attachment)?;
+            if size.is_none_or(|size| attachment.size == Some(size)) {
+                blobs.extend(attachment.blob);
+            }
+        }
     }
     Ok(blobs)
 }

@@ -72,13 +72,7 @@ fn resolve(
         })
     };
     if let Some(hash) = resolution.inline_blob() {
-        let extent = reader.blob_reader()?.extent(&hashed_blobs::Hash(hash.0))?;
-        if let Some(recorded) = attachment.size.filter(|size| *size != extent.decoded_len) {
-            return Ok(Availability::Unavailable(format!(
-                "the attachment records {recorded} bytes and its stored bytes are {}",
-                extent.decoded_len
-            )));
-        }
+        reader.blob_reader()?.extent(&hashed_blobs::Hash(hash.0))?;
         return Ok(place(None, Some(hash)));
     }
     if resolution.state == AttachmentState::Unavailable && !resolution.refusals.is_empty() {
@@ -164,6 +158,10 @@ pub(super) fn prepare(
     *open = None;
     match resolved {
         Availability::Present(place) => {
+            // The hash names the bytes; a size stated beside it can be wrong.
+            if let Some(hash) = place.blob.filter(|_| place.input.is_none()) {
+                attachment.size = reader.stored_body(&hash)?.or(attachment.size);
+            }
             *availability = ValueState::known("present".into());
             *open = Some(Box::new(ready(&place)?));
         }

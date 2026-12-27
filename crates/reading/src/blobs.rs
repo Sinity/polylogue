@@ -42,8 +42,8 @@ impl<'reader, 'pool> Blobs<'reader, 'pool> {
                     // Only inline bytes stated by the message are portable.
                     // A locally compatible capture is not a declaration.
                     for slot in export.slots.values() {
-                        if slot.inline_blob().is_some() {
-                            self.attachment(&slot.source, stream, check)?;
+                        if let Some(hash) = slot.stored.filter(|_| slot.inline_blob().is_some()) {
+                            self.blob(hash, None, stream, check)?;
                         }
                     }
                     for (&hash, asset) in &export.bodies {

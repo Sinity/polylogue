@@ -315,15 +315,6 @@ fn inline_page(
         let blobs = reader.blob_reader()?;
         let extent = blobs.extent(&hashed_blobs::Hash(hash.0))?;
         let size = extent.decoded_len;
-        if resolution
-            .source
-            .size
-            .is_some_and(|expected| expected != size)
-        {
-            return Err(polylogue_store::StoreError::internal(
-                "inline attachment size differs from its source",
-            ));
-        }
         let offset = cursor.as_ref().map_or(0, |cursor| cursor.offset);
         if offset > size || offset == size && offset != 0 {
             return Err(polylogue_store::StoreError::internal(

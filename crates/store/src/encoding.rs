@@ -203,31 +203,18 @@ impl PreparedMessage {
     }
 
     /// Prepares a message holding the blocks `block_selection` names of its
-    /// version.
+    /// version, which must be the hash of a complete one.
     pub(crate) fn projected(
-        message: &mut Message,
-        block_selection: &ShownBlocks,
-        stored: &[polylogue_model::StoredField],
-        packer: &mut crate::content::Packer,
-    ) -> Result<Self> {
-        Self::projected_with_attachments(message, block_selection, stored, packer, |_| Ok(()))
-    }
-
-    /// The imported version authenticates the supplier's blocks. Local
-    /// availability affects the stored piece only after that proof.
-    pub(crate) fn projected_with_attachments(
         message: &mut Message,
         block_selection: &ShownBlocks,
         stored: &[StoredField],
         packer: &mut crate::content::Packer,
-        resolve: impl FnOnce(&mut [Block]) -> Result<()>,
     ) -> Result<Self> {
         block_selection.validate(message.blocks.len())?;
         let complete = block_selection.block_count == message.blocks.len() as u64;
         if complete && message.content_hash()? != block_selection.source_version {
             return Err(polylogue_model::bundle::BundleError::SourceVersionMismatch.into());
         }
-        resolve(&mut message.blocks)?;
         let sparse = (!complete).then(|| SparseBlocks {
             count: block_selection.block_count,
             ordinals: block_selection.block_ordinals.clone(),
