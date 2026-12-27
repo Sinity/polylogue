@@ -169,6 +169,7 @@ fn config(home: &Path) -> Config {
         chunk: 1 << 20,
         live_every: std::time::Duration::from_secs(2),
         capture_stall_after: crate::STALLED_AFTER,
+        replace_above: 1 << 30,
         captures: true,
     }
 }

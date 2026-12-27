@@ -200,12 +200,20 @@ impl Archive {
         Ok(files)
     }
 
-    /// Makes a second index to read and write without selecting it.
+    /// A second index to read and write without selecting it: the one an
+    /// earlier run left unfinished, else an empty one.
     pub(crate) fn prepare_replacement(&self) -> Result<Arc<IndexFiles>> {
         // Cancellation may resume collection before the creating thread
         // has handed its directory over to the normal generation pin.
         let owners = File::open(self.paths.index_dir())?;
         owners.lock_shared()?;
+        if let Some(files) = self.unfinished_replacement()? {
+            crate::log!(
+                info,
+                "index: going on with the unfinished index beside the serving one"
+            );
+            return Ok(files);
+        }
         let archive = super::metadata::read(&self.paths)?
             .ok_or_else(|| StoreError::internal("the archive has no metadata"))?;
         let directory = create_empty(self, &IndexStart::NoIndex, &archive.archive_id, |_| {})?;
@@ -214,10 +222,61 @@ impl Archive {
             let index = super::open_runtime_writer(&files.path, super::cache::SETUP)?;
             crate::archive::index_instance::open(&index, None)?;
         }
+        File::create(directory.path().join(UNFINISHED))?;
         file::sync_directory(directory.path())?;
         file::sync_directory(&self.paths.index_dir())?;
         let _retained_path: std::path::PathBuf = directory.keep();
         Ok(files)
+    }
+
+    /// The replacement an earlier run was still filling, when this build
+    /// can go on with it and does not yet.
+    pub(crate) fn unfinished_replacement(&self) -> Result<Option<Arc<IndexFiles>>> {
+        let selected = file_identity(&self.index_db())?;
+        for entry in fs::read_dir(self.paths.index_dir())? {
+            let entry = entry?;
+            let path = entry.path().join("index.db");
+            if !generation_name(&entry.file_name())
+                || !entry.path().join(UNFINISHED).exists()
+                || file_identity(&path)? == selected
+            {
+                continue;
+            }
+            // One this run already fills has its writer.
+            let filled_now = file_identity(&path)?.is_some_and(|identity| {
+                let state = self.state.index.inner.locked();
+                state
+                    .held_files
+                    .get(&identity)
+                    .is_some_and(|files| files.strong_count() > 0)
+            });
+            if filled_now {
+                continue;
+            }
+            let files = self.index_files_at(&path)?;
+            match self.goes_on(&files.path) {
+                Ok(true) => return Ok(Some(files)),
+                Ok(false) => {}
+                Err(error) => crate::log!(
+                    warning,
+                    "index: an unfinished index cannot be gone on with: {error}"
+                ),
+            }
+            // Of another build or archive, or damaged: collected as unused.
+            forget_unfinished(directory_of(&files.path))?;
+        }
+        Ok(None)
+    }
+
+    fn goes_on(&self, path: &Path) -> Result<bool> {
+        let index = super::open_read_connection(path, Arc::clone(&self.state.prices))?;
+        if !IndexState::check(&self.paths, Some(&index))?.serves()
+            || !crate::schema::groups::prepared(&index)?
+        {
+            return Ok(false);
+        }
+        crate::search::files::verify_identity(&index)?;
+        Ok(true)
     }
 
     /// Check history and make the files synced outside the publication
@@ -294,7 +353,10 @@ impl Archive {
             },
         )?;
         Ok(if selected {
-            Selection::Selected(finish_selection(&self.paths))
+            Selection::Selected(
+                finish_selection(&self.paths)
+                    .and_then(|()| forget_unfinished(directory_of(&files.path))),
+            )
         } else {
             Selection::Moved
         })
@@ -466,6 +528,8 @@ pub(crate) fn prepare(archive: &Archive, mut step: impl FnMut(&'static str)) -> 
             }
             step("opening the installed index writer");
             let selected = paths.index_db().canonicalize()?;
+            // A stop right after its selection leaves the mark.
+            forget_unfinished(directory_of(&selected))?;
             let index = crate::archive::open_runtime_writer(&selected, super::cache::SETUP)?;
             drop(inspected);
             step("checking the installed index groups");
@@ -629,6 +693,19 @@ fn finish_selection(paths: &crate::paths::HomePaths) -> Result<()> {
     )
 }
 
+/// The file in a replacement's directory until it is selected or given up:
+/// the next start goes on with that index, and collection leaves it.
+const UNFINISHED: &str = "unfinished";
+
+/// Has a replacement be no longer gone on with.
+pub(crate) fn forget_unfinished(directory: &Path) -> Result<()> {
+    match fs::remove_file(directory.join(UNFINISHED)) {
+        Ok(()) => file::sync_directory(directory),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 const GENERATION_PREFIX: &str = "generation-";
 const GENERATION_NAME_LENGTH: usize = 16;
 
@@ -680,6 +757,7 @@ pub(crate) fn sweep(archive: &Archive) -> Result<bool> {
         if generation_name(&entry.file_name())
             && entry.file_type()?.is_dir()
             && entry.path() != selected_directory
+            && !entry.path().join(UNFINISHED).exists()
         {
             let old = File::open(entry.path())?;
             if can_collect(&old)? {

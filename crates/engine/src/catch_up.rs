@@ -83,6 +83,8 @@ pub(crate) struct CatchUp {
     ready: BTreeSet<Place>,
     inputs: HashMap<String, InputWork>,
     stopping: bool,
+    /// Listed inputs were held back on the last step.
+    holding: bool,
     walk: Walk,
     /// The inputs commit number whose inputs have all been looked at.
     looked_through: u64,
@@ -103,6 +105,8 @@ enum Walk {
     Listed {
         left: VecDeque<String>,
         stage: polylogue_store::activity::StageHandle,
+        /// The oldest activity of the inputs read so far.
+        reached: Option<polylogue_model::Timestamp>,
     },
     Done,
 }
@@ -125,6 +129,7 @@ impl CatchUp {
             ready: BTreeSet::new(),
             inputs: HashMap::new(),
             stopping: false,
+            holding: false,
             walk: Walk::Wanted(through),
             looked_through: 0,
             retries: Retries::default(),
@@ -192,6 +197,19 @@ impl CatchUp {
         matches!(self.walk, Walk::Done)
     }
 
+    /// Whether the list has been read back to activity before `since` (Unix
+    /// milliseconds), with older inputs left and every newer one handed to
+    /// a worker.
+    pub(crate) fn listed_before(&self, since: i64) -> bool {
+        let newer_waits = self.ready.iter().any(|place| {
+            matches!(&place.rank, Rank::Parse { walked: true, activity: Reverse(Some(at)) }
+                if *at >= since)
+        });
+        !newer_waits
+            && matches!(&self.walk, Walk::Listed { left, reached: Some(reached), .. }
+                if reached.unix_ms() < since && !left.is_empty())
+    }
+
     /// Whether the list waits for the index's table of stored chains to be
     /// filled again: that recompute comes before everything it lists.
     pub(crate) fn waits_for_tables(&self) -> bool {
@@ -251,9 +269,10 @@ impl CatchUp {
         }
         self.read_set_aside()?;
         self.dispatch(pool, hold_walk)?;
-        if finished && self.ready.is_empty() {
-            self.finish_batch();
+        if finished || hold_walk && !self.holding {
+            self.finish_batch(hold_walk);
         }
+        self.holding = hold_walk;
         if matches!(&self.walk, Walk::Listed { left, .. } if left.is_empty()) && self.quiet() {
             self.walk = Walk::Done;
             // Every listed input is parsed: an index filling from empty has
@@ -266,10 +285,15 @@ impl CatchUp {
     /// A worker queue can drain between pages. Check this index's
     /// inputs after dispatch: even a parse waiting for room can send
     /// another part. A yielded parser, however, needs the writer to
-    /// publish its checkpoint before it can resume.
-    fn finish_batch(&self) {
-        let publishing = |work: &InputWork| matches!(work.state, InputState::Publishing(_));
-        if self.inputs.values().all(publishing) {
+    /// publish its checkpoint before it can resume. Listed inputs that are
+    /// held back bring the batch nothing more.
+    fn finish_batch(&self, hold_walk: bool) {
+        let ended = |work: &InputWork| match work.state {
+            InputState::Publishing(_) => true,
+            InputState::Parsing => false,
+            InputState::Idle => hold_walk && work.plan.front().is_some_and(|chain| chain.walked),
+        };
+        if self.inputs.values().all(ended) {
             self.writer.parses_drained();
         }
     }
@@ -299,6 +323,7 @@ impl CatchUp {
         self.walk = Walk::Listed {
             left: left.into(),
             stage,
+            reached: None,
         };
         Ok(())
     }
@@ -351,12 +376,17 @@ impl CatchUp {
                 due.insert(key);
                 let walked = self.inputs[&chain.input].after.expect("requested");
                 if walked
-                    && let Walk::Listed { stage, .. } = &self.walk
+                    && let Walk::Listed {
+                        stage,
+                        reached: oldest,
+                        ..
+                    } = &mut self.walk
                     && let Some(reached) = chain
                         .observed_at
                         .and_then(polylogue_model::Timestamp::from_unix_ms)
                 {
                     stage.reached(reached);
+                    *oldest = Some(oldest.map_or(reached, |oldest| oldest.min(reached)));
                 }
                 if !waiting && let Some(mut chain) = Pending::of(chain, walked, self.chunk) {
                     chain.plan(&reader)?;
@@ -414,7 +444,7 @@ impl CatchUp {
         {
             return;
         }
-        let Walk::Listed { left, stage } = &mut self.walk else {
+        let Walk::Listed { left, stage, .. } = &mut self.walk else {
             return;
         };
         let next: Vec<String> = left.drain(..ahead.min(left.len())).collect();

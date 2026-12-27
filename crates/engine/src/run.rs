@@ -128,6 +128,20 @@ impl Engine {
             && !self.recomputing
     }
 
+    /// Removes the files of indexes nothing reads any more; those still
+    /// read are looked at again on a later turn.
+    pub(crate) fn collect_unused_indexes(&mut self) {
+        if self.collect_indexes {
+            self.collect_indexes = match self.writer.collect_indexes() {
+                Ok(all_released) => !all_released,
+                Err(error) => {
+                    polylogue_store::log!(warning, "collecting unused index files: {error}");
+                    false
+                }
+            };
+        }
+    }
+
     /// What is failing now, for `status`: the sources and steps capture
     /// retries, the chains catch-up retries in the serving index and in
     /// one being built, and the loop's own last step.
@@ -187,6 +201,7 @@ impl Engine {
             &mut self.phases,
         )?;
         if !stopping {
+            self.replace_large_backlog()?;
             self.step_new_index()?;
         }
         let waiting = !stopping
@@ -548,14 +563,8 @@ impl Engine {
                 self.publish(status, &mut summary, &mut report, "stopped");
                 return Ok(summary);
             }
-            if self.collect_indexes && self.new_index.is_none() {
-                self.collect_indexes = match self.writer.collect_indexes() {
-                    Ok(all_released) => !all_released,
-                    Err(error) => {
-                        polylogue_store::log!(warning, "collecting unused index files: {error}");
-                        false
-                    }
-                };
+            if self.new_index.is_none() {
+                self.collect_unused_indexes();
             }
             // A step that fails is tried again: after `live_every` when
             // the failure passes by itself, else when something changes.
@@ -802,15 +811,12 @@ impl Engine {
             }
             LoopMsg::WalkAgain => {
                 self.catch_up.walk_again();
+                self.backlog_judged = false;
                 self.recomputing = true;
                 true
             }
-            LoopMsg::NewIndex {
-                serving,
-                parent,
-                reply,
-            } => {
-                self.build_new_index(serving, parent, reply);
+            LoopMsg::NewIndex { parent, reply } => {
+                self.build_new_index(parent, reply);
                 true
             }
             LoopMsg::AssistantEvent {
