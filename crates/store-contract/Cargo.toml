@@ -1,0 +1,20 @@
+[package]
+name = "polylogue-store-contract"
+description = "Public query compiler tests against the store's fixture API"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dev-dependencies]
+polylogue-model.workspace = true
+polylogue-query.workspace = true
+polylogue-store = { workspace = true, features = ["fixture"] }
+query-language.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+workspace-hack = { version = "0.1", path = "../workspace-hack" }
+
+[lints]
+workspace = true
