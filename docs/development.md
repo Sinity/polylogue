@@ -68,8 +68,8 @@ draft. Push fixes to the same ready PR to requeue it.
 
 During pre-release the
 host runs `cargo xtask check` in a clean checkout in the locked Nix shell.
-It supplies `DEVKIT_TEST_BASE` for the merge check. Polylogue checks formatting,
-generated files, workspace-hack, schema history and ignored errors on every batch. It skips
+It supplies `DEVKIT_TEST_BASE` for the merge check. Polylogue checks for ignored errors first, before formatting, generated files,
+workspace-hack, schema history and any package checks. It skips
 quick Nix and extension checks only for nonempty diffs confined to Rust
 files under `crates/` and `xtask/` (excluding store schema snapshots) and
 Markdown under `docs/`. It builds the affected test targets and runs the affected safety
@@ -104,9 +104,10 @@ Beads issue (external reference `ci:Sinity/polylogue/<workflow file>`),
 noted again on each later failure and closed when it passes; fix it
 forward.
 
-After a failure rerun only what failed: `cargo xtask history failures`
-names the failed tests of the checkout's last run; pass them to `focused`
-with `-E`, or point `DEVKIT_TEST_RERUN` at the run's JUnit report.
+After a failure rerun only what failed: `cargo xtask why` names the cause
+of the checkout's last run and prints the next command, for tests
+`cargo xtask test --failed RUN`. `cargo xtask changed --explain` shows why a
+change selects its tests and what they took before.
 
 Use `cargo xtask land --verify NUMBER` to check a draft without merging.
 To repeat a failed check, use `cargo xtask reproduce TASK_NUMBER/JOB_ID`

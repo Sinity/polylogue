@@ -1432,7 +1432,7 @@ fn counters(status: &Answer) -> Vec<String> {
         };
         lines.push(format!("thread CPU {}{more}", shown.join(" · ")));
     }
-    if counters.writer.messages > 0 {
+    if counters.writer.messages > 0 || counters.writer.statements > 0 {
         lines.push(format!("index writer {}", counters.writer));
     }
     lines

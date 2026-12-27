@@ -141,22 +141,18 @@ impl Reader<'_> {
         contracts: &[ParserContract],
         own: Option<&polylogue_model::SessionId>,
     ) -> Result<Vec<Missing>> {
-        self.gaps(contracts, own, None)
+        self.gaps(&self.file_counts(contracts)?, own, None)
     }
 
-    /// The archive totals need every summary, including active sessions.
-    /// Reuse the queue size already counted for those totals.
-    pub fn status_missing(
-        &self,
-        contracts: &[ParserContract],
-        pending: u64,
-    ) -> Result<Vec<Missing>> {
-        self.gaps(contracts, None, Some(pending))
+    /// Use the same snapshot's file counts and (when available) the total
+    /// queue size, which includes active sessions.
+    pub fn status_missing(&self, files: &FileCounts, pending: Option<u64>) -> Result<Vec<Missing>> {
+        self.gaps(files, None, pending)
     }
 
     fn gaps(
         &self,
-        contracts: &[ParserContract],
+        files: &FileCounts,
         own: Option<&polylogue_model::SessionId>,
         pending: Option<u64>,
     ) -> Result<Vec<Missing>> {
@@ -166,7 +162,7 @@ impl Reader<'_> {
             None => None,
         };
         let conn = self.conn()?;
-        let mut missing = self.file_counts(contracts)?.missing();
+        let mut missing = files.missing();
         if let Some(pending) = pending {
             if pending > 0 {
                 missing.push(Missing::counted(

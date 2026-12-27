@@ -728,7 +728,7 @@ fn a_brief_reports_what_recent_sessions_did_and_what_is_open() {
     );
     assert!(!durations.contains(" timed, "), "{durations}");
     assert!(p.text.len() <= DEFAULT_BUDGET as usize * 4);
-    assert!(p.text.contains(&crate::explain::text()));
+    assert!(p.text.contains(crate::explain::text()));
     assert!(p.refs.contains(&"session:claude-code:s1".to_owned()));
 }
 
@@ -1375,7 +1375,7 @@ fn a_brief_past_its_deadline_answers_with_the_sections_it_has() {
         .unwrap()
     });
     assert!(!p.empty, "{}", p.text);
-    assert!(p.text.contains(&crate::explain::text()));
+    assert!(p.text.contains(crate::explain::text()));
     assert!(!p.text.contains("No session is recorded"));
     let late: Vec<_> = p
         .left_out
@@ -1877,7 +1877,7 @@ fn startup_manual_and_compaction_prompts_fit_whole() {
         )
         .unwrap();
         assert!(p.text.len() <= budget as usize * 4);
-        assert_eq!(p.text.contains(&manual), source != StartSource::Resume);
+        assert_eq!(p.text.contains(manual), source != StartSource::Resume);
         if source == StartSource::Compact {
             // Marked line by line, with role and control markers broken up.
             let whole: String = prompt
@@ -1889,7 +1889,7 @@ fn startup_manual_and_compaction_prompts_fit_whole() {
                 .collect();
             assert!(p.text.contains(&whole));
             assert!(
-                p.text.find(&manual).unwrap()
+                p.text.find(manual).unwrap()
                     < p.text.find("The prompts the operator typed").unwrap()
             );
         }

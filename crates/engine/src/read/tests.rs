@@ -513,7 +513,7 @@ fn parser_error_keeps_checkpoint_and_eof_across_reopen() {
 }
 
 fn matches(path: &Path, chain: &StoredChain, blobs: &Arc<Blobs>, work: &mut CaptureTimes) -> bool {
-    let mut file = File::open(path).unwrap();
+    let mut file = io::BufReader::new(File::open(path).unwrap());
     let present = check_present(blobs);
     matches!(
         compare_stream(&mut file, chain, blobs, work, present).unwrap(),

@@ -1325,3 +1325,40 @@ fn a_first_observation_at_another_path_reuses_the_same_inputs_bytes() {
         );
     }
 }
+
+#[test]
+fn chunked_append_after_a_whole_blob_preserves_both_revisions() {
+    use std::io::Read as _;
+    let w = crate::fixture::writer::WriterArchive::new();
+    let mut bytes = vec![b'a'; 1 << 20];
+    let old = capture(&w.archive, &w.writer, "source", &bytes);
+    bytes.extend_from_within(..);
+    let mut append = source_observation("source", &bytes);
+    append.change = Change::Appended { from: old.length };
+    let suffix = &bytes[old.length as usize..];
+    let body = w
+        .archive
+        .prepare_append(suffix, Some(suffix.len() as u64))
+        .unwrap();
+    let mut staged = Vec::new();
+    body.reader().read_to_end(&mut staged).unwrap();
+    assert!(staged == suffix);
+    let item =
+        PreparedBatch::of(append, body).with_expected_head(old.revision, old.chain, old.length);
+    let new = w
+        .writer
+        .archive()
+        .commit_batches(vec![item])
+        .unwrap()
+        .outcome
+        .pop()
+        .unwrap()
+        .unwrap();
+    assert_eq!(new.chain, old.chain);
+    assert!(stored(&w.archive, &old) == bytes[..old.length as usize]);
+    assert!(stored(&w.archive, &new) == bytes);
+    assert!(
+        rows(&w.archive, "SELECT count(*) FROM inputs.extent")
+            > rows(&w.archive, "SELECT count(*) FROM inputs.blob")
+    );
+}

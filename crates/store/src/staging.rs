@@ -43,6 +43,15 @@ impl PreparedBody {
         &self.0
     }
 
+    /// Read the exact staged bytes for reference discovery before commit.
+    /// A record may span many chunks. Only one encoding is open at a time.
+    pub fn reader(&self) -> impl std::io::Read + '_ {
+        BodyReader {
+            parts: self.0.iter(),
+            current: None,
+        }
+    }
+
     /// Whether `stored`, as long as this, holds the same bytes. One blob is
     /// open at a time, so a body of any size is compared.
     pub(crate) fn equals(&self, mut stored: impl std::io::Read) -> Result<bool> {
@@ -52,6 +61,31 @@ impl PreparedBody {
             }
         }
         Ok(true)
+    }
+}
+
+struct BodyReader<'a> {
+    parts: std::slice::Iter<'a, PreparedBytes>,
+    current: Option<hashed_blobs::BlobReader>,
+}
+
+impl std::io::Read for BodyReader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if let Some(reader) = &mut self.current {
+                let read = reader.read(out)?;
+                if read != 0 {
+                    return Ok(read);
+                }
+            }
+            let Some(part) = self.parts.next() else {
+                return Ok(0);
+            };
+            self.current = Some(part.reader().map_err(std::io::Error::other)?);
+        }
     }
 }
 
@@ -341,12 +375,22 @@ impl PreparedBytes {
 }
 
 impl crate::Archive {
-    /// Prepare bytes an input's source rewrites whole as content-defined
-    /// chunks (the shared chunker's default sizes), so a revision that changes
-    /// one place stores only the chunks around it: the segment writer skips
-    /// chunks the archive holds. Every chunk
-    /// is prepared, held or not, so the bytes never depend on a chunk that is
-    /// removed before they are stored. Bytes that are one chunk are one blob.
+    /// Start a new chunk sequence at each capture boundary. Never reopen
+    /// the previous revision's tail. A known short suffix needs no scan.
+    pub fn prepare_append(
+        &self,
+        reader: impl std::io::Read,
+        length: Option<u64>,
+    ) -> Result<PreparedBody> {
+        if length.is_some_and(|n| n <= hashed_blobs::ChunkSizes::default().max() as u64) {
+            return self.prepare_bytes(reader).map(PreparedBody::from);
+        }
+        self.prepare_chunked(reader)
+    }
+
+    /// Prepare each distinct content-defined chunk once per body. The
+    /// segment writer skips chunks the archive already holds. Preparing
+    /// them here keeps the staged body readable before the writer commits.
     pub fn prepare_chunked(&self, reader: impl std::io::Read) -> Result<PreparedBody> {
         let chunker = hashed_blobs::Chunker::plain(hashed_blobs::ChunkSizes::default());
         let mut prepared = std::collections::HashMap::<BlobHash, PreparedBytes>::new();

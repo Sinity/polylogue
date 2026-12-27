@@ -39,7 +39,7 @@ fn every_stopped_prefix_keeps_the_previous_position_and_retry_delivers_every_lin
     let lines = example();
     for prefix in 0..lines.len() {
         let mut output = Vec::new();
-        // A reply that ends before its answer: the daemon went away (exit 6).
+        // A reply that ends before its answer: connection closed (exit 6).
         assert_eq!(
             receive(&wire(&lines[..prefix])[..], &mut output).unwrap(),
             6

@@ -86,7 +86,7 @@ fn published_mcp_calls_parse_with_the_serving_declarations() {
             }
         }
     };
-    check(&crate::explain::text());
+    check(crate::explain::text());
     let docs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs");
     for entry in std::fs::read_dir(docs).unwrap() {
         let path = entry.unwrap().path();
