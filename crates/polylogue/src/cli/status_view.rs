@@ -938,6 +938,14 @@ fn rules(status: &Answer, view: &View<'_>) -> Vec<String> {
     let mut lines: Vec<String> = rules
         .iter()
         .map(|rule| {
+            if let Some(hold) = &rule.held {
+                return view.warning(&format!(
+                    "{} · by {} · held: {}",
+                    clean(&rule.name),
+                    clean(&rule.author),
+                    clean(&hold.reason)
+                ));
+            }
             let fired = rule.last_fired.map_or_else(
                 || "never fired".to_owned(),
                 |at| {
@@ -963,10 +971,13 @@ fn rules(status: &Answer, view: &View<'_>) -> Vec<String> {
             .iter()
             .map(|rule| view.warning(&format!("rule {} not used: {}", rule.id, rule.reason))),
     );
-    lines.extend(
-        held.iter()
-            .map(|signal| view.warning(&format!("notices held: {}", signal.reason))),
-    );
+    lines.extend(held.iter().map(|signal| {
+        view.warning(&format!(
+            "{} held: {}",
+            clean(signal.id.as_deref().unwrap_or("notices")),
+            clean(&signal.reason)
+        ))
+    }));
     lines
 }
 

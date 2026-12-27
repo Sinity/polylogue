@@ -166,7 +166,17 @@ impl HostedCodex {
                         .and_then(Value::as_str)
                         .map(str::to_owned);
                 }
-                ("turn/completed", None) => self.turn = None,
+                ("turn/completed", None) => {
+                    // A late completion cannot clear the next turn or leave
+                    // a cancelled question at the head of its queue.
+                    if let Some(id) = params.pointer("/turn/id").and_then(Value::as_str) {
+                        self.requests
+                            .retain(|(_, _, p)| p.str("turnId") != Some(id));
+                        if self.turn.as_deref() == Some(id) {
+                            self.turn = None;
+                        }
+                    }
+                }
                 ("serverRequest/resolved", None) => {
                     let id = params.get("requestId").cloned().unwrap_or(Value::Null);
                     self.requests.retain(|(pending, _, _)| *pending != id);
@@ -421,6 +431,10 @@ pub(crate) enum ShownRequest {
 }
 
 impl ShownRequest {
+    pub(crate) fn asks_for_text(&self) -> bool {
+        matches!(self, Self::Codex(request) if request.method == "item/tool/requestUserInput")
+    }
+
     pub(crate) fn reference(&self, session: &SessionId) -> String {
         match self {
             Self::Codex(request) => format!("request:{session}#{}", request.id),

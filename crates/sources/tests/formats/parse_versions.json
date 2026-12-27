@@ -56,8 +56,8 @@
     "3c18cef36ae3a1a6771c81f25aac746115b8bddcc624a57e937cf92e767eb8ba"
   ],
   "codex": [
-    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,codex=9,codex-rollout=11,hook-spool=3,inline-bytes=1",
-    "2839415e0a630b6be9d22d9bae2c853e73bdca44aa6dcedfbdd4341482329b18"
+    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,codex=9,codex-rollout=12,hook-spool=3,inline-bytes=1",
+    "7184cb42a0d8969c7052a1c098894d621c18804b2e586d913bb726d9c29fdbdd"
   ],
   "codex-cloud": [
     "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,codex-cloud=1",

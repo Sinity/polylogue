@@ -114,6 +114,29 @@ fn codex_counts_usage_and_keeps_recorded_text() {
         .iter()
         .find(|m| m.id.to_string() == "codex:native-child")
         .unwrap();
+    let calls = cli(
+        &env,
+        &["--json", "tool_calls", "--fields", "tool,outcome,exit_code"],
+    );
+    assert!(calls.status.success(), "{calls:?}");
+    let result = listing(json(&calls));
+    let rows = result["rows"].as_array().unwrap();
+    let command = rows.iter().find(|r| r["tool"] == "exec_command").unwrap();
+    assert_eq!(command["outcome"], "ok");
+    assert_eq!(command["exit_code"], 0);
+    let other = rows.iter().find(|r| r["tool"] == "synthetic_tool").unwrap();
+    assert_eq!(other.get("exit_code"), Some(&serde_json::Value::Null));
+    let full = reading(&env, &id, &["--show", "tools:full,harness:full"]);
+    let exits = full
+        .document
+        .items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            polylogue_model::read::ItemKind::Call { call } => call.exit,
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(exits, [0]);
     assert_eq!(child.model, None);
     assert_eq!(
         child.prompt_kind,

@@ -768,6 +768,7 @@ fn call_item(
         }) => {
             let (state, exit) = match outcome {
                 ToolOutcome::Ok => (ValueState::known("ok".into()), None),
+                ToolOutcome::ExitZero => (ValueState::known("ok".into()), Some(0)),
                 ToolOutcome::Error { reason } => (
                     ValueState::known("error".into()),
                     match reason {
