@@ -457,3 +457,24 @@ fn tags_count_current_tags_and_servers_count_calls_across_tools() {
         "{tags:?}"
     );
 }
+
+#[test]
+fn broken_setting_is_reported_by_completion() {
+    let daemon = crate::test_daemon::start("Synthetic completion prompt");
+    daemon.set("notice.interrupts_per_hour", "2000");
+    let db = rusqlite::Connection::open(daemon.daemon.archive.paths.authored_db()).unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE annotation SET key='notice.nonexistent' WHERE key='notice.interrupts_per_hour'",
+            []
+        )
+        .unwrap(),
+        1
+    );
+    let response = crate::test_daemon::Call::new(
+        "internal complete",
+        serde_json::json!({"text":"notice.nonexistent","setting":true}),
+    )
+    .answer(&daemon.daemon);
+    assert!(response.is_error(), "{response:?}");
+}

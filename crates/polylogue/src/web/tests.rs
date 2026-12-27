@@ -1493,3 +1493,51 @@ fn pending_summaries_keep_status_busy_across_socket_mcp_and_http() {
     }
     daemon.wait_for(|s| s["caught_up"] == true && s["store"]["messages"] == 2);
 }
+
+#[test]
+fn failed_accept_is_reported() {
+    use std::os::fd::OwnedFd;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let local = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let control = std::net::TcpStream::from(OwnedFd::from(listener.try_clone().unwrap()));
+        let inner = tokio::net::TcpListener::from_std(listener).unwrap();
+        control.shutdown(std::net::Shutdown::Both).unwrap();
+        let _reader = OwnerListener::start(inner, local, 0, Default::default(), None, None);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            polylogue_store::log::recent(20)
+                .iter()
+                .any(|r| r.text.contains("web reader accept failed"))
+        );
+    });
+}
+
+#[test]
+fn failed_connection_registration_is_reported() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let _peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (stream, _) = listener.accept().unwrap();
+    stream.set_nonblocking(true).unwrap();
+    let handle = runtime.handle().clone();
+    let _entered = handle.enter();
+    let stream = tokio::net::TcpStream::from_std(stream).unwrap();
+    drop(runtime);
+    assert!(
+        connection::Connection::new(connection::Stream::Plain(stream), Default::default()).is_err()
+    );
+    assert!(
+        polylogue_store::log::recent(20)
+            .iter()
+            .any(|r| r.text.contains("web reader connection setup failed"))
+    );
+}
