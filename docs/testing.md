@@ -185,7 +185,10 @@ the SQLite counters or the thread clocks.
 
 `cargo xtask bench scale --out DIR` compares a full delivery history read
 with incremental firings and latest side-file paths on in-memory histories of 256 to
-16,384 rows. Each has one matching final row. `observations.jsonl` contains
+16,384 rows. The path cases include the newest window and a superseded
+window with chronological observations. The latter searches newest seen
+times first but decides by commit ID. Out-of-order clocks can require a
+longer scan. `observations.jsonl` contains
 VM step counts, `plans.json` includes the planner choices. More than twice
 the initial work for a fixed one-commit increment is a regression. This
 checks query scaling independently of host load. It cannot establish live

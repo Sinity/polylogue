@@ -115,14 +115,14 @@ fn workloads(n: i64) -> rusqlite::Result<Vec<(&'static str, u64, String)>> {
     )?;
     conn.execute(
         "INSERT INTO inputs.observation
-        SELECT printf('%016x-00',commit_number),'a',-commit_number,commit_number,X'00'
+        SELECT printf('%016x-00',commit_number),'a',commit_number,commit_number,X'00'
         FROM authored.delivery",
         [],
     )?;
     conn.execute(
         "INSERT INTO inputs.observation VALUES
         (printf('%016x-01',?1),'a',-1,?1,X'01'),(printf('%016x-02',?1),'b',0,?1,X'02'),
-        (printf('%016x-00',?1+1),'a',0,?1+1,X'03')",
+        (printf('%016x-00',?1+1),'a',?1+1,?1+1,X'03')",
         [n],
     )?;
     let origins = r#"["side"]"#;
@@ -141,9 +141,21 @@ fn workloads(n: i64) -> rusqlite::Result<Vec<(&'static str, u64, String)>> {
     result.push((
         "observation.latest",
         stmt.get_status(StatementStatus::VmStep) as u64,
+        plan.clone(),
+    ));
+    let previous = stmt.get_status(StatementStatus::VmStep);
+    // Replaying the same window under a later cut must not restore an old path.
+    assert!(!stmt.exists(rusqlite::params![n - 1, n, n + 1, origins])?);
+    result.push((
+        "observation.superseded",
+        (stmt.get_status(StatementStatus::VmStep) - previous) as u64,
         plan,
     ));
-    // Replaying the same window under a later cut must not restore an old path.
+    // A later commit remains authoritative if the clock went backwards.
+    conn.execute(
+        "UPDATE inputs.observation SET seen_at=-5 WHERE commit_number=?1",
+        [n + 1],
+    )?;
     assert!(!stmt.exists(rusqlite::params![n - 1, n, n + 1, origins])?);
     Ok(result)
 }
