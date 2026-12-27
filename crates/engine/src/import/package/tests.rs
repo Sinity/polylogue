@@ -23,7 +23,11 @@ struct Staged {
 /// Walks `path` and collects every member.
 fn stage(path: &Path, archive: &HomePaths, origin: Option<&str>) -> std::io::Result<Staged> {
     let mut members = Vec::new();
-    let refused = walk(path, archive, origin, &mut |walked| {
+    let options = crate::ImportOptions {
+        origin: origin.map(str::to_owned),
+        ..Default::default()
+    };
+    let refused = walk(path, archive, &options, &mut |walked| {
         if let Walked::Member(member) = walked {
             members.push(*member);
         }
@@ -420,7 +424,7 @@ fn replacing_a_container_after_its_receiving_hash_refuses_the_walk() {
     zip(&source, &[("conversations.json", CHAT.as_bytes())]);
     zip(&replacement, &[("conversations.json", b"[]")]);
     let archive = HomePaths::of(&scratch.path().join("encoded"));
-    let error = walk(&source, &archive, None, &mut |walked| {
+    let error = walk(&source, &archive, &Default::default(), &mut |walked| {
         match walked {
             Walked::Top(_) => std::fs::rename(&replacement, &source)?,
             Walked::Member(_) | Walked::Listing(_) => {

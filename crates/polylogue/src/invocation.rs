@@ -39,11 +39,12 @@ pub(crate) enum Deployment {
     TlsCert,
     TlsKey,
     StateHome,
+    Corpus,
 }
 
 /// The global options. The clap command tree, the scan and the request
 /// envelope are built from this table.
-pub(crate) const GLOBAL_OPTIONS: [GlobalOption; 13] = [
+pub(crate) const GLOBAL_OPTIONS: [GlobalOption; 14] = [
     GlobalOption {
         name: "json",
         value: None,
@@ -79,6 +80,12 @@ pub(crate) const GLOBAL_OPTIONS: [GlobalOption; 13] = [
         value: Some("BUDGET"),
         help: "Tokens for a prepared context; defaults to its named pack",
         owner: Owner::Line,
+    },
+    GlobalOption {
+        name: "corpus",
+        value: Some("NAME|DIR"),
+        help: "Work on this corpus of external traces, apart from the personal archive and its settings",
+        owner: Owner::Deployment(Deployment::Corpus),
     },
     GlobalOption {
         name: "archive",
@@ -141,6 +148,9 @@ impl GlobalOption {
             Owner::Deployment(Deployment::Listen) => {
                 arg.value_parser(clap::value_parser!(std::net::SocketAddr))
             }
+            Owner::Deployment(Deployment::Corpus) => {
+                arg.value_parser(clap::value_parser!(OsString))
+            }
             Owner::Deployment(_) => arg.value_parser(clap::value_parser!(std::path::PathBuf)),
         }
     }
@@ -150,6 +160,7 @@ impl Deployment {
     fn set(self, overrides: &mut Overrides, value: &OsStr) -> Result<(), String> {
         match self {
             Self::Archive => overrides.archive = Some(value.into()),
+            Self::Corpus => overrides.corpus = Some(value.to_owned()),
             Self::Config => overrides.config_file = Some(value.into()),
             Self::AuthTokenFile => overrides.auth_token_file = Some(value.into()),
             Self::TlsCert => overrides.tls_cert = Some(value.into()),

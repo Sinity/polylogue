@@ -702,6 +702,10 @@ pub struct ImportOptions {
     pub origin: Option<String>,
     /// Recognize and classify every member, storing nothing.
     pub dry_run: bool,
+    /// Refuse the symbolic links found in a named directory: files someone
+    /// else arranged must not lead to files they do not hold.
+    #[serde(skip)]
+    pub refuse_links: bool,
     /// Computed by the accepting channel; imported bytes never supply it.
     #[serde(skip)]
     pub authorship: Option<polylogue_model::authorship::Authorship>,

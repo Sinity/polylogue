@@ -16,6 +16,7 @@ and guide live with [the help renderer](../crates/polylogue/src/explain/).
 |---|---|
 | [architecture](architecture.md) | purpose, principles, the terms with a fixed meaning, the two modes, data flow, the three directories and the archive files, durability as the states a stop can leave, the pipeline (the archive and the index, parses, pure parsers, composition, one path: catch-up newest first, the index's table groups and what a change costs) and its targets, configuration and clocks, the store boundary, deletion |
 | [capture](capture.md) | where inputs come from: locations, origins, side files and their sessions, hooks, tool databases, import and how exports are parsed, AI Studio through Drive, capture status |
+| [corpora](corpora.md) | separate archives for public datasets and other people's traces: `--corpus`, what is kept apart, pinned sources, the TraceLab and ATIF formats |
 | [extension](extension.md) | the browser extension: live capture, provider import, its own UI, chat actions |
 | [archive](archive.md) | the archive files and what each row is, stored inputs and their chains, parses, text, how formats change, parsers and parser versions, goldens, field accounting, format drift and `dev schema`, trace data |
 | [sessions](sessions.md) | the parsed model: sessions and what identifies them, messages, names and references, message authorship, times, session links, compaction, attachments, logical sessions |

@@ -618,7 +618,10 @@ fn show(
             );
             if cmd.name == "import" {
                 for next in &answer.envelope.next {
-                    let line = match crate::commands::declarations().cli_command(&next.request) {
+                    let line = match polylogue_render::commands::cli_command(
+                        crate::commands::declarations(),
+                        &next.request,
+                    ) {
                         Ok(line) => line,
                         Err(failure) => return fail_with(policy, json, &failure, &[]),
                     };

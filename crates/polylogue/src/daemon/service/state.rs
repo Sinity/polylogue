@@ -385,6 +385,7 @@ impl Daemon {
     /// Where this daemon answers: its socket in the archive's runtime directory.
     pub(crate) fn address(&self) -> crate::client::Address {
         crate::client::Address {
+            corpus: None,
             archive: self.archive.paths().clone(),
             socket: self.config.paths.socket(&self.archive.root),
         }

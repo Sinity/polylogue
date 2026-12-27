@@ -158,6 +158,9 @@ Use a bound in the query to select a finite set, for example `polylogue embed --
 
 ### Several archives on one machine
 
+For traces that are not yours, use a [corpus](corpora.md): it separates the
+whole deployment, not only the archive.
+
 Each archive has its own daemon, archive lock and runtime socket. The
 state directory holds the hook and browser spools, collector credentials and
 progress. The default XDG deployment keeps `$XDG_STATE_HOME/polylogue`

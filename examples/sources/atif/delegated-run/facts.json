@@ -1,0 +1,33 @@
+{
+  "sessions": [
+    {
+      "id": "atif:main-7",
+      "kind": "main",
+      "messages": [
+        {"id": null, "role": "user", "at": "2026-03-01T10:00:00Z", "parent": null, "text": "Count the lines"},
+        {"id": null, "role": "assistant", "at": "2026-03-01T10:00:05Z", "parent": 1, "text": "Counting now",
+         "thinking": "wc will do",
+         "calls": [
+           {"name": "bash_command", "command": "wc -l notes.txt", "result": {"outcome": "unknown", "text": "12 notes.txt"}},
+           {"name": "delegate_task", "result": {"outcome": "unknown", "text": null}}
+         ]},
+        {"id": null, "role": "user", "at": "2026-03-01T10:00:05Z", "parent": 2, "text": ""},
+        {"id": null, "role": "assistant", "at": "2026-03-01T10:00:09Z", "parent": 3, "text": "Run closed"}
+      ]
+    },
+    {
+      "id": "atif:main-7/check",
+      "kind": "subagent",
+      "messages": [
+        {"id": null, "role": "assistant", "at": "2026-03-01T10:00:06Z", "parent": null, "text": "Twelve is right"}
+      ]
+    }
+  ],
+  "links": [{"kind": "spawn", "parent": "atif:main-7", "child": "atif:main-7/check"}],
+  "counts": {
+    "records": 6,
+    "used": {"step": 4, "trajectory": 2},
+    "skipped": {},
+    "unreadable": {}
+  }
+}

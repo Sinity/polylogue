@@ -445,6 +445,13 @@ fn every_docs_example_parses() {
                 continue;
             }
             let (words, bytes) = shell_arguments(line);
+            // The deployment options are read before the line is.
+            let given: Vec<std::ffi::OsString> = std::iter::once("polylogue")
+                .chain(words.iter().map(String::as_str))
+                .map(Into::into)
+                .collect();
+            let words =
+                crate::invocation::scan(&given, &crate::config::EnvSnapshot::from_values([])).words;
             let mut parsed = parse(&words, true).unwrap_or_else(|error| {
                 panic!(
                     "{}:{}: {}: {}",

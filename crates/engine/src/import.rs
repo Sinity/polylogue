@@ -150,66 +150,67 @@ impl FileImport {
             self.archive.stop().check()?;
             let mut current = None;
             let mut failed = None;
-            let walked = package::walk(
-                path,
-                self.archive.paths(),
-                options.origin.as_deref(),
-                &mut |walked| match walked {
-                    package::Walked::Top(top) => {
-                        current = Some(runs.len());
-                        runs.push(self.begin_import(path, &top, options));
-                        Ok(())
-                    }
-                    package::Walked::Member(member) => {
-                        let at = current.expect("the top is walked before its members");
-                        let bytes = member.bytes.len();
-                        let item = self
-                            .import_member(
-                                at,
-                                &mut runs[at],
-                                *member,
-                                options,
-                                &mut report,
-                                &mut unstored,
-                                &mut planned,
-                            )
-                            .map_err(|error| {
-                                failed = Some(error);
-                                std::io::Error::other("the import stopped")
-                            })?;
-                        if let Some(item) = item {
-                            queued_bytes += bytes;
-                            queued.push(item);
-                            if queued.len() >= IMPORT_GROUP_MEMBERS
-                                || queued_bytes >= IMPORT_GROUP_BYTES
-                            {
-                                queued_bytes = 0;
-                                self.store_queued_imports(
-                                    &mut runs,
-                                    std::mem::take(&mut queued),
+            let walked =
+                package::walk(
+                    path,
+                    self.archive.paths(),
+                    options,
+                    &mut |walked| match walked {
+                        package::Walked::Top(top) => {
+                            current = Some(runs.len());
+                            runs.push(self.begin_import(path, &top, options));
+                            Ok(())
+                        }
+                        package::Walked::Member(member) => {
+                            let at = current.expect("the top is walked before its members");
+                            let bytes = member.bytes.len();
+                            let item = self
+                                .import_member(
+                                    at,
+                                    &mut runs[at],
+                                    *member,
+                                    options,
                                     &mut report,
-                                    &check,
-                                    &mut received,
+                                    &mut unstored,
+                                    &mut planned,
                                 )
                                 .map_err(|error| {
                                     failed = Some(error);
                                     std::io::Error::other("the import stopped")
                                 })?;
+                            if let Some(item) = item {
+                                queued_bytes += bytes;
+                                queued.push(item);
+                                if queued.len() >= IMPORT_GROUP_MEMBERS
+                                    || queued_bytes >= IMPORT_GROUP_BYTES
+                                {
+                                    queued_bytes = 0;
+                                    self.store_queued_imports(
+                                        &mut runs,
+                                        std::mem::take(&mut queued),
+                                        &mut report,
+                                        &check,
+                                        &mut received,
+                                    )
+                                    .map_err(|error| {
+                                        failed = Some(error);
+                                        std::io::Error::other("the import stopped")
+                                    })?;
+                                }
                             }
+                            Ok(())
                         }
-                        Ok(())
-                    }
-                    package::Walked::Listing(place) => {
-                        if !options.dry_run {
-                            unstored.push(polylogue_store::UnstoredMember {
-                                place: *place,
-                                length: None,
-                            });
+                        package::Walked::Listing(place) => {
+                            if !options.dry_run {
+                                unstored.push(polylogue_store::UnstoredMember {
+                                    place: *place,
+                                    length: None,
+                                });
+                            }
+                            Ok(())
                         }
-                        Ok(())
-                    }
-                },
-            );
+                    },
+                );
             if let Some(error) = failed {
                 return Err(error);
             }

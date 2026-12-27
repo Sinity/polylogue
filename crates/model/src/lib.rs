@@ -80,7 +80,7 @@ pub use batch::{
 };
 pub use block::{
     Attachment, AttachmentDirection, AttachmentFailure, Block, BlockKind, CallOutcome, ErrorReason,
-    OutputFile, ToolAction, ToolOutcome, UnknownReason,
+    OMITTED_TEXT, OutputFile, ToolAction, ToolOutcome, UnknownReason,
 };
 pub use delivery::{DELIVERY_STATES, DeliveryEvent, DeliveryOutcome, DeliverySender};
 pub use document::{Document, DocumentAuthorship, DocumentPurpose};

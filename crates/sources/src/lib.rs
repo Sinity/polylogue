@@ -13,6 +13,7 @@ pub mod ai_studio;
 pub mod aider;
 pub mod antigravity;
 pub mod assistant;
+pub(crate) mod atif;
 pub mod browser_capture;
 pub mod browser_file;
 pub mod chain_names;
@@ -51,6 +52,7 @@ pub mod schema;
 pub mod session_references;
 pub mod time;
 mod tool_output;
+pub(crate) mod tracelab;
 mod walk;
 
 pub use lines::Record;

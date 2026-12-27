@@ -1,10 +1,17 @@
-//! ATIF step text and actions, as document blocks. A step's role is kept as
-//! written; it does not say a model wrote the text or read it.
+//! An ATIF step's text, tool calls and observation as blocks, for the readers
+//! of a trajectory: what the step's role means is theirs to say.
 
 use polylogue_model::JsonExt;
-use polylogue_model::{Attachment, AttachmentDirection, Block, Json, ToolOutcome, UnknownReason};
+use polylogue_model::{
+    Attachment, AttachmentDirection, Block, Json, ToolAction, ToolOutcome, UnknownReason,
+};
 
-pub(super) fn blocks(step: &Json) -> (Vec<Block>, Vec<&'static str>) {
+/// The blocks, and what of the step could not be read. `action` says what a
+/// tool does by its name.
+pub(crate) fn blocks(
+    step: &Json,
+    action: impl Fn(&str) -> ToolAction,
+) -> (Vec<Block>, Vec<&'static str>) {
     let mut out = Vec::new();
     let mut limits = Vec::new();
     if let Some(text) = step.str("reasoning_content") {
@@ -33,7 +40,7 @@ pub(super) fn blocks(step: &Json) -> (Vec<Block>, Vec<&'static str>) {
                         run_by_script: false,
                         call_id: Some(id.into()),
                         tool: Some(tool.into()),
-                        action: super::super::message::action(Some(tool)),
+                        action: action(tool),
                         input: args.clone(),
                         command: args
                             .get("command")

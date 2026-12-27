@@ -1725,6 +1725,7 @@ fn preparing_an_index_leaves_the_queued_resume_for_the_serving_daemon() {
         let run = serve(
             &startup,
             DaemonRun {
+                while_used: None,
                 prepared_index: None,
                 captures: false,
                 lifetime: polylogue_engine::Lifetime::UntilIdle,
@@ -3792,8 +3793,7 @@ fn an_answer_shown_by_a_replaced_host_reaches_nothing_on_its_replacement() {
             ..Default::default()
         },
     )
-    .err()
-    .expect("a replacement host cannot receive the earlier decision");
+    .expect_err("a replacement host cannot receive the earlier decision");
     assert_eq!(stale.code(), "conflict");
     assert_ne!(
         old.reference(&session),

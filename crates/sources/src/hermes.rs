@@ -45,6 +45,11 @@ pub(crate) const LOCATIONS: &[&str] = &[
 ];
 pub const ORIGIN: &str = "hermes";
 
+/// What a Hermes tool does, by its name.
+pub(crate) fn action(tool: &str) -> polylogue_model::ToolAction {
+    message::action(Some(tool))
+}
+
 /// The ID of a session in the Hermes state database at `state_db`, as its
 /// parsed rows name it, for the hook events Hermes sends while it runs.
 pub fn session_at(state_db: &Path, native: &str) -> Option<SessionId> {
