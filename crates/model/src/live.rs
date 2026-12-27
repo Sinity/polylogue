@@ -224,8 +224,8 @@ pub struct LiveFacts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stall: Option<ValueSince<Stall>>,
     /// Messages hosted for this session that wait behind its running turn.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub queued: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued: Option<u32>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub open_subagents: u32,
     /// Files changed through structured edit tools and not yet committed.
@@ -377,16 +377,16 @@ fn todo_in_progress(data: &Json) -> Option<String> {
 }
 
 /// The stall a `StopFailure` states, from its structured error type.
-fn stop_failure(data: &Json) -> Stall {
+fn stop_failure(data: &Json) -> Option<Stall> {
     let kind = data
         .get("error_type")
         .or_else(|| data.pointer("/error/type"))
         .and_then(Json::as_str)
-        .unwrap_or("");
+        .filter(|kind| !kind.is_empty())?;
     if matches!(kind, "rate_limit" | "rate_limit_error") {
-        Stall::RateLimit
+        Some(Stall::RateLimit)
     } else {
-        Stall::ApiError
+        Some(Stall::ApiError)
     }
 }
 
@@ -513,10 +513,7 @@ impl LiveFacts {
             "interrupt" => self.stop(at),
             "stop_failure" => {
                 self.stop(at);
-                self.stall = Some(ValueSince {
-                    value: stop_failure(data),
-                    since: at,
-                });
+                self.stall = stop_failure(data).map(|value| ValueSince { value, since: at });
             }
             "subagent_start" => {
                 self.open_subagents += 1;
@@ -528,7 +525,7 @@ impl LiveFacts {
                 self.open_call = None;
                 self.pending_request = None;
                 self.open_subagents = 0;
-                self.queued = 0;
+                self.queued = Some(0);
                 self.edited_files.clear();
             }
             "task_claimed" => {
@@ -589,7 +586,7 @@ impl LiveFacts {
             self.open_call = None;
             self.pending_request = None;
             self.open_subagents = 0;
-            self.queued = 0;
+            self.queued = Some(0);
             self.edited_files.clear();
             return;
         }
@@ -598,13 +595,13 @@ impl LiveFacts {
                 .get("queued")
                 .and_then(number)
                 .and_then(|n| u32::try_from(n).ok())
-                .unwrap_or(0);
+                .or(self.queued);
             return;
         }
         if let Some(word) = data.str("status") {
             // Nothing runs, so nothing waits behind it.
             if word == "idle" {
-                self.queued = 0;
+                self.queued = Some(0);
             }
             self.harness_status = Some(HarnessStatus {
                 word: word.to_owned(),
@@ -639,7 +636,7 @@ impl LiveFacts {
     fn stated_stall(&self) -> Option<Stall> {
         self.stall
             .map(|s| s.value)
-            .or((self.queued > 0).then_some(Stall::Queue))
+            .or(self.queued.filter(|n| *n > 0).map(|_| Stall::Queue))
     }
 
     /// Closes and opens intervals so the open set matches what is shown now.

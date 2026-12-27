@@ -2223,3 +2223,14 @@ fn a_scripts_command_that_ends_in_a_later_turn_keeps_its_command_and_output() {
         );
     }
 }
+
+#[test]
+fn hazard_absent_prompt_text_is_not_an_empty_prompt() {
+    let input = jsonl(&[
+        meta(json!({})),
+        env(2, "event_msg", json!({"type":"user_message"})),
+    ]);
+    let step = run(&rollout(), &mut ParserState::default(), &input, 0).unwrap();
+    assert!(step.output.messages.is_empty());
+    assert_eq!(step.counts.unreadable.values().sum::<u64>(), 1);
+}

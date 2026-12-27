@@ -107,7 +107,9 @@ fn the_watcher_writes_only_changes_and_nothing_without_roots() {
         [("Started".into(), 10)]
     );
     let instant = Instant::now();
+    std::fs::remove_file(proc_root.join("12/cmdline")).unwrap();
     let started = w.sample(now(), instant);
+    assert!(started[1]["payload"]["argv"].is_null());
     assert_eq!(
         events(&started),
         [("Started".into(), 11), ("Started".into(), 12)]
@@ -551,6 +553,7 @@ fn the_live_clock_announces_each_transition_once() {
     let mut step = |now: i64| {
         let due = clock.take_due(now);
         clock.remember(&reading(now));
+        clock.unacknowledged.clear();
         (due, clock.wait(now))
     };
     let (due, wait) = step(1_000);
@@ -600,4 +603,15 @@ fn repository_instructions_follow_a_verified_live_root_not_an_old_pid() {
     fake_proc(&proc_root, &[(10, 1, 700, "other")]);
     std::os::unix::fs::symlink(&cwd, proc_root.join("10/cwd")).unwrap();
     assert!(watcher.instructions().is_empty());
+}
+
+#[test]
+fn failed_clock_write_survives_a_fresh_snapshot() {
+    let mut clock = LiveClock::default();
+    clock.remember(&[("expired".to_owned(), 10)]);
+    assert_eq!(clock.take_due(10), ["expired"]);
+    // No acknowledgement from the writer, and the next snapshot has
+    // already stopped reporting the expired session.
+    clock.remember(&[]);
+    assert_eq!(clock.take_due(12), ["expired"]);
 }

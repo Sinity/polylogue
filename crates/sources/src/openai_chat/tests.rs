@@ -228,3 +228,10 @@ fn inline_images_keep_their_bytes_also_in_tool_results() {
     assert_eq!(attachments[0].blob, Some(BlobHash::of(b"hello")));
     assert!(step.output.blobs.iter().all(|b| b.bytes == b"hello"));
 }
+
+#[test]
+fn hazard_untyped_part_keeps_its_payload() {
+    let part = json!({"text":"hello"});
+    let result = blocks(&json!({"content":[part]}), Role::User, &mut Vec::new());
+    assert!(matches!(result.as_slice(), [Block::Other {data,..}] if data == &part));
+}

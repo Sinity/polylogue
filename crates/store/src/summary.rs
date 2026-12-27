@@ -693,7 +693,7 @@ impl<'a> Pass<'a> {
             .prepare_cached(
                 "SELECT session_pk, coalesce(observed_at, -1) AS at FROM summary_pending
                  WHERE (coalesce(observed_at, -1), session_pk) < (?1, ?2)
-                   AND (waiting_since IS NULL OR waiting_since <= ?4)
+                   AND (waiting_since IS NULL OR waiting_since <= ?4 OR waiting_since > ?5)
                  ORDER BY at DESC, session_pk DESC LIMIT ?3",
             )?
             .query_map(
@@ -701,7 +701,10 @@ impl<'a> Pass<'a> {
                     progress.below.0,
                     progress.below.1,
                     SESSIONS_PER_ROUND as i64,
-                    progress.settled_before
+                    progress.settled_before,
+                    // A wall-clock rollback must not strand earlier work. Use
+                    // the page's current time so new marks still get quiet time.
+                    jiff::Timestamp::now().as_millisecond()
                 ],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?

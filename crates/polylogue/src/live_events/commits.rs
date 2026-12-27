@@ -17,8 +17,28 @@ fn git(top: &Path, args: &[&str]) -> Option<Vec<u8>> {
 }
 
 /// The commit HEAD names in `top`.
-fn head(top: &Path) -> Option<String> {
-    git(top, &["rev-parse", "HEAD"]).map(|out| String::from_utf8_lossy(&out).trim().to_owned())
+fn head(top: &Path) -> Result<Option<String>, ()> {
+    if let Some(out) = git(top, &["rev-parse", "--verify", "HEAD"]) {
+        return Ok(Some(String::from_utf8_lossy(&out).trim().to_owned()));
+    }
+    // Only an absent branch is an unborn HEAD. A failed Git invocation
+    // must not make a later observation replay the entire history.
+    let branch = git(top, &["symbolic-ref", "-q", "HEAD"]).ok_or(())?;
+    let status = crate::hook::environment::git_command(top)
+        .args([
+            "show-ref",
+            "--verify",
+            "--quiet",
+            std::str::from_utf8(&branch).map_err(|_| ())?.trim(),
+        ])
+        .output()
+        .map_err(|_| ())?
+        .status;
+    if status.code() == Some(1) {
+        Ok(None)
+    } else {
+        Err(())
+    }
 }
 
 /// The reflog of a worktree's HEAD, which Git appends to on every commit:
@@ -80,29 +100,31 @@ impl CommitWatcher {
                 .and_then(|log| std::fs::metadata(log).ok())
                 .and_then(|m| m.modified().ok());
             let Some(seen) = self.worktrees.get_mut(&top) else {
-                let head = head(&top);
+                let Ok(head) = head(&top) else {
+                    continue;
+                };
                 self.worktrees.insert(top, Worktree { modified, head });
                 continue;
             };
             if seen.modified == modified {
                 continue;
             }
-            let head = head(&top);
+            let Ok(head) = head(&top) else {
+                continue;
+            };
             if head == seen.head {
                 seen.modified = modified;
                 continue;
             }
             let commits = match (&seen.head, &head) {
-                (Some(old), Some(new)) => {
+                (old, Some(new)) => {
+                    let range = match old {
+                        Some(old) => format!("{old}..{new}"),
+                        None => new.clone(),
+                    };
                     let Some(log) = git(
                         &top,
-                        &[
-                            "log",
-                            "-z",
-                            "--format=%x01%H %ct",
-                            "--name-only",
-                            &format!("{old}..{new}"),
-                        ],
+                        &["log", "-z", "--format=%x01%H %ct", "--name-only", &range],
                     ) else {
                         // A failed read keeps the old position, so the next
                         // step reads the same range again.

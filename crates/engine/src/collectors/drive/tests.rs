@@ -925,3 +925,40 @@ fn two_historical_drive_gaps_remain_distinct_after_restart_and_later_edits() {
         );
     }
 }
+
+#[test]
+fn progressing_drive_body_can_outlast_one_read_deadline() {
+    use std::io::{BufRead, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        for line in std::io::BufReader::new(&stream).lines() {
+            if line.unwrap().is_empty() {
+                break;
+            }
+        }
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\na")
+            .unwrap();
+        for byte in b"bcdef" {
+            std::thread::sleep(Duration::from_millis(100));
+            if stream.write_all(&[*byte]).is_err() {
+                break;
+            }
+        }
+    });
+    let api = Api {
+        stop: &AtomicBool::new(false),
+        client: Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(350))
+            .build()
+            .unwrap(),
+        token: "test".into(),
+        base,
+    };
+    let result = api.bytes("/test", &[]);
+    server.join().unwrap();
+    assert_eq!(result.unwrap(), b"abcdef");
+}

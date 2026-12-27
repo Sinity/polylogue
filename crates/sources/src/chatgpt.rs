@@ -19,7 +19,7 @@ use crate::document::first_byte;
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("chatgpt", 10);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("chatgpt", 11);
 pub const EXPORT_PART: crate::origin::ParserPart =
     crate::origin::ParserPart::new("chatgpt-export", 2);
 
@@ -1474,8 +1474,11 @@ fn outcome(kind: &str, msg: &Json, meta: &Json) -> ToolOutcome {
             reason: UnknownReason::StatusFieldUnreadable,
         },
         Some("in_progress") => ToolOutcome::NoResult,
-        Some(_) => ToolOutcome::Error {
+        Some("interrupted" | "cancelled" | "canceled") => ToolOutcome::Error {
             reason: Some(ErrorReason::Interrupted),
+        },
+        Some(_) => ToolOutcome::Unknown {
+            reason: UnknownReason::StatusFieldUnreadable,
         },
     }
 }

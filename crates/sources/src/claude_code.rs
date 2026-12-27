@@ -17,7 +17,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-code", 11);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-code", 12);
 pub const ORIGIN: &str = "claude-code";
 
 pub mod blocks;
@@ -994,6 +994,13 @@ impl ClaudeCode {
         let cost = v.get("costUSD").and_then(Json::as_number).cloned();
         let duration = v.u64("durationMs");
         let production = production(v, msg);
+        if production.server_tool_use.is_none()
+            && msg
+                .pointer("/usage/server_tool_use")
+                .is_some_and(|value| !value.is_null())
+        {
+            records.field_fault(&kind, "unreadable usage.server_tool_use");
+        }
         let source_calls = parser_state.pair_calls(v, role, &mut blocks);
         let mut attrs = message_attrs(v, msg, &blocks);
         if let Some(prompt) = parser_state.prompt(session.native().as_str(), v) {

@@ -139,7 +139,11 @@
     const shown = shownConversation();
     if (shown === announced) return;
     announced = shown;
-    chrome.runtime.sendMessage({ type: "polylogue.changed", provider: provider.name, reason }).catch(() => undefined);
+    chrome.runtime.sendMessage({ type: "polylogue.changed", provider: provider.name, reason }).catch(() => {
+      if (announced !== shown || !chrome.runtime.id) return;
+      announced = null;
+      announceAfterPause(reason);
+    });
   }
   function announceAfterPause(reason) {
     clearTimeout(timer);

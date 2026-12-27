@@ -11,7 +11,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("openrouter", 2);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("openrouter", 3);
 
 use crate::document::first_byte;
 use crate::document::{Sink, first_key, message_id, session_id, text_of, time_of};
@@ -479,9 +479,9 @@ fn message(
     for a in m.array("attachments").into_iter().flatten() {
         let mut attachment = Attachment {
             name: a.text("name").map(str::to_owned),
-            media_type: Some(match a.text("type") {
-                Some("text") | None => "text/plain".into(),
-                Some(other) => other.to_owned(),
+            media_type: a.text("type").map(|kind| match kind {
+                "text" => "text/plain".into(),
+                other => other.to_owned(),
             }),
             direction,
             ..Attachment::default()

@@ -52,7 +52,7 @@ pub struct ProcessRow {
     pub pid: i64,
     pub parent_pid: Option<i64>,
     pub comm: Option<String>,
-    pub argv: Vec<String>,
+    pub argv: Option<Vec<String>>,
     pub cwd: Option<String>,
     pub started_at: Option<i64>,
     pub ended_at: Option<i64>,
@@ -120,7 +120,7 @@ pub struct RunningSession {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<String>,
     /// How many files it changed and has not committed.
-    pub edited_files: usize,
+    pub edited_files: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
 }
@@ -223,7 +223,7 @@ impl RunningCandidates {
                 stall: v.stall,
                 open_tool: facts.and_then(|f| f.open_call.as_ref().map(|c| c.tool.clone())),
                 task: facts.and_then(|f| f.task.clone()),
-                edited_files: facts.map_or(0, |f| f.edited_files.len()),
+                edited_files: facts.map(|f| f.edited_files.len()),
                 cwd: candidate.cwd.clone(),
             });
         }
@@ -338,8 +338,17 @@ impl crate::Reader<'_> {
                     comm: r.get(2)?,
                     argv: r
                         .get::<_, Option<String>>(3)?
-                        .and_then(|a| serde_json::from_str(&a).ok())
-                        .unwrap_or_default(),
+                        .map(|a| {
+                            serde_json::from_str(&a).map_err(|error| {
+                                rusqlite::Error::FromSqlConversionFailure(
+                                    3,
+                                    rusqlite::types::Type::Text,
+                                    Box::new(error),
+                                )
+                            })
+                        })
+                        .transpose()?
+                        .flatten(),
                     cwd: r.get(4)?,
                     started_at: r.get(5)?,
                     ended_at: r.get(6)?,

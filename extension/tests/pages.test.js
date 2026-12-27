@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { ProviderScheduler } from "../src/background/provider.js";
 import { start } from "../src/background/main.js";
 import { attachmentInPage, chatActionInPage, failureOutcome, observeInPage, submitInPage } from "../src/actions/chatgpt.js";
-import { PROVIDERS } from "../src/background/tabs.js";
+import { PROVIDERS, workTab } from "../src/background/tabs.js";
 import { JSDOM } from "jsdom";
 import { event, fakeChrome, json, manifest, pageScripts, portPair, until } from "./support/fake_chrome.js";
 
@@ -339,6 +339,23 @@ describe("the Gemini page script", () => {
     expect(new URLSearchParams(first.init.body).get("at")).toBe("page-token");
     expect(sentArgs(first.init)).toEqual(["c_abc", 100, null, 1, [1], [4, 12], null, 1]);
     expect(sentArgs(fetched[1].init)[2]).toBe("more");
+  });
+
+  it("finds older titles and reports a failed metadata page", async () => {
+    for (const status of [200, 429]) {
+      const { window } = page("https://gemini.google.com/app/abc", {
+        html: `<head>${signedIn}</head><body></body>`,
+        routes: {
+          [`${calls}hNvQHb`]: [200, reply("hNvQHb", [[turn(1)], null, null, []])],
+          [`${calls}MaZiqc`]: (init) => sentArgs(init)[1] === "older"
+            ? [status, reply("MaZiqc", [null, null, [row]])]
+            : [200, reply("MaZiqc", [null, "older", [["c_other"]]])],
+        },
+      });
+      const result = await window.polylogueProvider.fetchConversation(null);
+      expect(result.status).toBe(status);
+      if (status === 200) expect(JSON.parse(await result.body.text()).conversation).toEqual(row);
+    }
   });
 
   it("lists conversations newest first, continuing from the reply's position", async () => {
@@ -1083,4 +1100,34 @@ it.each([
     expect(provider.pageUrl(id)).toBe(captured);
     expect(window.chrome.runtime.onConnect.listeners).toHaveLength(1);
   } finally { window.close(); }
+});
+
+it("retries a rejected change notice without waiting for another edit", async () => {
+  const { window, elapse } = page("https://claude.ai/chat/c1", {
+    connect: true, manualTimers: true, html: "<body><main>answer</main></body>",
+  });
+  let attempts = 0;
+  window.chrome.runtime.sendMessage = async () => {
+    attempts += 1;
+    if (attempts === 1) throw new Error("worker interrupted");
+    return { ok: true };
+  };
+  await elapse();
+  await elapse();
+  await elapse();
+  expect(attempts).toBe(2);
+});
+
+it("closes only newly created work tabs on load failure", async () => {
+  for (const existing of [false, true]) {
+    const removed = [];
+    const tabs = {
+      query: async () => existing ? [{ id: 8 }] : [],
+      create: async () => ({ id: 9 }),
+      get: async () => { throw new Error("load failed"); },
+      remove: async (id) => removed.push(id),
+    };
+    await expect(workTab({ tabs }, "chatgpt")).rejects.toThrow("load failed");
+    expect(removed).toEqual(existing ? [] : [9]);
+  }
 });

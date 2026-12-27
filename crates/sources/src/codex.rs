@@ -24,7 +24,7 @@ use polylogue_model::JsonExt;
 pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("codex", 9);
 /// Codex file interpretation, independent of the SQLite dump reader.
 pub const ROLLOUT_PART: crate::origin::ParserPart =
-    crate::origin::ParserPart::new("codex-rollout", 10);
+    crate::origin::ParserPart::new("codex-rollout", 11);
 
 mod fields;
 mod header;
@@ -1439,8 +1439,10 @@ fn states_whole_count(version: &str) -> bool {
 
 /// A user event can stand on its own or mirror a response item.
 fn user_event_item(event: &Json) -> Json {
-    let text = event.str("message").unwrap_or_default();
-    let mut content = vec![serde_json::json!({"type": "input_text", "text": text})];
+    let mut content = Vec::new();
+    if let Some(text) = event.str("message") {
+        content.push(serde_json::json!({"type": "input_text", "text": text}));
+    }
     if let Some(images) = event.array("images") {
         content.extend(
             images
@@ -1606,6 +1608,16 @@ impl Rollout {
         }
         if first {
             parser_state.usage.start();
+        }
+        if user_event && p.str("message").is_none() {
+            if ["images", "local_images"]
+                .iter()
+                .all(|key| p.array(key).is_none_or(|images| images.is_empty()))
+            {
+                parser_state.prompt = None;
+                return RecordOutcome::unreadable("user_message has no message text or images");
+            }
+            records.field_fault("user_message", "missing message text");
         }
         if Self::copied(parser_state, ordinal)
             && let Some(UnstatedBoundary { spawned }) = parser_state.unstated_boundary.as_mut()

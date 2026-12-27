@@ -306,3 +306,14 @@ fn side_file_status_follows_classification_and_reuses_unchanged_totals() {
     );
     assert_eq!(current.side_files().unwrap(), [job, seeded]);
 }
+
+#[test]
+fn transcript_only_activity_has_no_edit_count() {
+    let mut archive = WriterArchive::new();
+    archive.write("fresh", prose("fresh", 0, 1000, "newest"));
+    let pool = archive.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let running = reader.running_candidates(1001).unwrap().at(1001);
+    assert_eq!(running.len(), 1);
+    assert!(serde_json::to_value(&running[0]).unwrap()["edited_files"].is_null());
+}

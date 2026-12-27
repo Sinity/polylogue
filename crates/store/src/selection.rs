@@ -1288,11 +1288,11 @@ pub(crate) fn decode_saved_result_body(id: &str, body: &str) -> crate::Result<Sa
         .rows
         .ok_or(polylogue_model::Reason::SavedRowsMissing {})?;
     let identities: Option<Vec<&serde_json::value::RawValue>> = match parts.identities {
-        Some(identities) if identities.get().starts_with('[') => Some(
+        Some(identities) => Some(
             serde_json::from_str(identities.get())
                 .map_err(|error| damaged("identities", &error))?,
         ),
-        _ => None,
+        None => None,
     };
     let row_identity = matches!(shape, Some(polylogue_query::Shape::Rows)) && identities.is_some();
     let identities = identities.filter(|_| row_identity);

@@ -349,20 +349,23 @@ fn settings_offer_declared_keys_and_choices_and_current_values_when_known() {
     let reads = fixture.reads().unwrap();
     let reader = reads.reader().unwrap();
     let authored = reader.completion_setting_keys().unwrap();
-    let current = |key: &str| reader.setting_current(key, "fixture-machine").ok();
-    let keys = settings(None, "browser.", &authored, current);
+    let current = |key: &str| reader.setting_current(key, "fixture-machine").map(Some);
+    let keys = settings(None, "browser.", &authored, current).unwrap();
     let actions = keys
         .iter()
         .find(|candidate| candidate.value == "browser.actions")
         .unwrap();
     assert_eq!(actions.help, "current: on");
     let values: Vec<_> = settings(Some("browser.actions"), "o", &authored, current)
+        .unwrap()
         .into_iter()
         .map(|candidate| candidate.value)
         .collect();
     assert_eq!(values, ["on", "off"]);
     // Without the daemon, the declarations alone.
-    let offline = settings(None, "browser.", &[], |_| None);
+    let offline = settings(None, "browser.", &[], |_| Ok::<_, ()>(None)).unwrap();
+    let bad_key = "browser.nonexistent".to_owned();
+    assert!(settings(None, &bad_key, std::slice::from_ref(&bad_key), current).is_err());
     assert!(
         offline
             .iter()
@@ -453,4 +456,25 @@ fn tags_count_current_tags_and_servers_count_calls_across_tools() {
             .any(|item| item.value.contains("morrow") && item.help == "2 occurrences"),
         "{tags:?}"
     );
+}
+
+#[test]
+fn broken_setting_is_reported_by_completion() {
+    let daemon = crate::test_daemon::start("Synthetic completion prompt");
+    daemon.set("notice.interrupts_per_hour", "2000");
+    let db = rusqlite::Connection::open(daemon.daemon.archive.paths.authored_db()).unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE annotation SET key='notice.nonexistent' WHERE key='notice.interrupts_per_hour'",
+            []
+        )
+        .unwrap(),
+        1
+    );
+    let response = crate::test_daemon::Call::new(
+        "internal complete",
+        serde_json::json!({"text":"notice.nonexistent","setting":true}),
+    )
+    .answer(&daemon.daemon);
+    assert!(response.is_error(), "{response:?}");
 }

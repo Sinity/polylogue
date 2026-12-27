@@ -132,3 +132,45 @@ fn a_link_that_copies_nothing_is_never_the_unstored_copy_marker() {
 
 mod long_answer;
 mod snapshot;
+
+#[test]
+fn unplaced_spawn_is_reported_in_the_reading() {
+    let mut spawn = link(LinkKind::Spawn, "test:parent", "test:child");
+    spawn.call_id = Some("absent".into());
+    let mut archive = child_with(spawn);
+    let id = SessionId::parse("test:parent").unwrap();
+    archive.write_session(
+        Session::new(id.clone(), SessionKind::Main),
+        vec![message_in(
+            "test:parent",
+            "test:prompt",
+            Role::User,
+            100,
+            vec![Block::Text {
+                text: "start".into(),
+            }],
+        )],
+    );
+    let pool = archive.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let scope = Scope {
+        session: id,
+        range: None,
+        logical: true,
+        selected: vec![],
+    };
+    let composed = compose::compose(
+        &reader,
+        &scope,
+        &ReadOptions::default(),
+        Neighbours::default(),
+        None,
+    )
+    .unwrap();
+    assert!(
+        composed
+            .issues
+            .iter()
+            .any(|issue| issue.to_string().contains("test:child"))
+    );
+}

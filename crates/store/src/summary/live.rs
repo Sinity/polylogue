@@ -47,7 +47,7 @@ impl LiveSummaryOutput {
 impl OrderedSummary for Live {
     type State = State;
     const NAME: &'static str = "live";
-    const VERSION: i64 = 1;
+    const VERSION: i64 = 2;
 
     fn step(
         state: &mut State,

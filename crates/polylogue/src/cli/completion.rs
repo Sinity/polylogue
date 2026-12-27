@@ -288,7 +288,12 @@ impl clap_complete::engine::ValueCompleter for Setting {
                     Some(KEYSTROKE_WAIT),
                 )
             })
-            .unwrap_or_else(|| crate::completion::settings(key.as_deref(), prefix, &[], |_| None))
+            .unwrap_or_else(|| {
+                crate::completion::settings(key.as_deref(), prefix, &[], |_| {
+                    Ok::<_, std::convert::Infallible>(None)
+                })
+                .unwrap_or_else(|never| match never {})
+            })
             .into_iter()
             .filter_map(|completion| candidate(completion.value, completion.help))
             .collect()

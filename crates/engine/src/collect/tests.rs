@@ -1185,3 +1185,18 @@ fn a_symlinked_claude_project_is_not_a_second_transcript_source() {
         == Some("symbolic link is not followed")
         && row.files == 1));
 }
+
+#[test]
+fn discovery_json_preserves_non_utf8_paths() {
+    use std::os::unix::ffi::OsStrExt;
+    let file = DiscoveredFile {
+        path: std::ffi::OsStr::from_bytes(b"/p/\xff").into(),
+        origin: "test",
+        bytes: 42,
+        modified_ms: None,
+        kind: FileKind::Watched,
+    };
+    let value = serde_json::to_value(file).unwrap();
+    assert_eq!(value["path_hex"], "2f702fff");
+    assert!(value["path"].is_null());
+}

@@ -118,8 +118,12 @@ where
             let v = match r.get_ref(i).map_err(StoreError::from)? {
                 ValueRef::Null => serde_json::Value::Null,
                 ValueRef::Integer(n) => n.into(),
-                ValueRef::Real(f) => serde_json::json!(f),
-                ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned().into(),
+                ValueRef::Real(f) => serde_json::Number::from_f64(f)
+                    .ok_or_else(|| StoreError::stored(i, "non-finite SQL number"))?
+                    .into(),
+                ValueRef::Text(t) => std::str::from_utf8(t)
+                    .map_err(|_| StoreError::stored(i, "invalid UTF-8 in SQL text"))?
+                    .into(),
                 ValueRef::Blob(b) => hex::encode(b).into(),
             };
             obj.insert(name.clone(), v);

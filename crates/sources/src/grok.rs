@@ -6,7 +6,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("grok", 3);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("grok", 4);
 
 mod identity;
 
@@ -387,7 +387,11 @@ pub(crate) fn capture(raw: &Json, session: &Json, sink: &mut Sink<'_>) {
         .map(|value| value.get("conversation").unwrap_or(value))
         .filter(|value| value.is_object())
         .cloned()
-        .unwrap_or_else(|| Json::Object(Default::default()));
+        .unwrap_or_else(|| {
+            sink.records
+                .field_fault("conversation", "no Grok conversation metadata object");
+            Json::Object(Default::default())
+        });
     if conversation.get("id").is_none()
         && conversation.get("conversationId").is_none()
         && let Some(id) = session.get("provider_session_id")

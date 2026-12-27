@@ -2419,3 +2419,18 @@ fn zero_usage_is_distinct_from_missing_and_invalid_counters() {
         [None; 5]
     );
 }
+
+#[test]
+fn hazard_malformed_server_counts_leave_a_diagnostic() {
+    let mut msg = assistant("u1", "m1", json!({"type":"text","text":"ok"}));
+    msg["message"]["usage"]["server_tool_use"] = json!({"web_search_requests":"bad"});
+    let step = run(
+        &main_file("s1"),
+        &mut ParserState::default(),
+        &jsonl(&[msg]),
+        0,
+    )
+    .unwrap();
+    assert_eq!(step.output.messages.len(), 1);
+    assert_eq!(step.counts.field_faults.values().sum::<u64>(), 1);
+}

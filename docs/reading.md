@@ -85,6 +85,10 @@ A view chooses content. A view exists only where its output is not a list of row
 
 ## Show and hide
 
+When spawn cards are requested, a missing spawning call is a lineage
+issue. A request shape distinguishes an empty list of tool definitions
+from absent or unreadable definitions.
+
 One closed table of item kinds serves `--show` and `--hide`, the MCP `show` and `hide` arguments, the web's show and hide keys, and help:
 
 | Word | Default | Shows |
