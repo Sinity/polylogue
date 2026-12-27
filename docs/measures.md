@@ -358,9 +358,21 @@ The clustered intervals themselves are stored per session (`session_active`, sor
 
 `ends_with` describes the last item and never claims success, failure or abandonment. Only times of quality `intrinsic` or `captured` ([sessions.md](sessions.md#times)) enter these clocks; others are counted apart. Fields `wall_span`, `clustered_time`, `tool_time`, `tool_time_union`, `ends_with`, `last_stop_reason`. Parameterized: the 5-minute gap is printed in field help and read headers.
 
-**Where the time went.** Every instant of a session's wall span is attributed to exactly one party: `tool`, keyed by normalized command for a single shell stage, by its stages' command names in order (program, and the subcommand of a multi-command program: `cd && cargo test`) for a compound shell call, which is timed as one interval, and by action otherwise, so calls that differ only in their arguments share a key; `model` (from a human prompt or a tool result to the next model message); `human` (from a model message ending a turn to the next human prompt; unknown, with no value rather than 0, for a session none of whose model messages states a stop reason, since its provider reports no turn end, and that time is unattributed); `unattributed` (missing or reversed times), never merged into another party. Overlapping tool calls share their union proportionally, and the overlap is reported. Unit: milliseconds per party and key; denominator: the session's `wall_ms`. Stored as `session_party_time(session, party, key, ms)`. Fields `waiting_model`, `waiting_human`; `| measure time`; the read header names the four largest parties from the stored reply ("1h 15m wall, 41m clustered: model 18m, cargo test 12m, edit 6m, you 5m"); a session whose span is behind shows none. Evidence: Morrow #2 (10:00–11:15).
+**Where the time went.** The stored `session_party_time` rows allocate
+each millisecond of `wall_ms` once. Concurrent tools divide each shared
+segment equally, with any remaining milliseconds assigned in transcript
+order. A shell pipeline or compound command gets one key for the whole
+call, such as `cd && cargo test`. Other tools use the action as their key.
 
-**Turn fields** (the `turns` unit, at read): `latency` (last prompt to first model message), `attempts` (replies under the last prompt, branches included), `burst`, tool calls, errors, tokens and cost, and `abandoned` (off the active path). Per-session latency medians are aggregates (`turns where session:X | agg p50(latency)`).
+Outside tools a single observed wait contributes to `model` or `human`.
+The latter measures the wait for input after a recorded turn end
+(`end_turn` or a Codex `task_complete`). Without turn-end evidence,
+`waiting_human` is unknown. Uncovered and ambiguous spans are
+`unattributed`. The read header shows up to four leading parties from
+`| measure time`, rendering `human` as “awaiting input”. It omits the
+figures while the session span is behind.
+
+**Turn fields** (the `turns` unit, at read): `chars` (text characters), `thinking_ms` (unknown without recorded timing), `source_errors` (including usage limits), `latency` (last prompt to first model message), `attempts` (replies under the last prompt, branches included), `burst`, tool calls, errors, tokens and cost, and `abandoned` (off the active path). Per-session latency medians are aggregates (`turns where session:X | agg p50(latency)`).
 
 **Censoring.** A call or session with no observed end is unfinished as of its last observation; its duration is censored and shown apart, never averaged as ended.
 
@@ -445,9 +457,7 @@ messages and calls starting in it, including empty buckets between sessions.
 Runs join adjacent buckets with the same unique leading party. Dense bands
 join buckets tied for the most message and call starts. The full sequence
 remains available. Lane sums count concurrent intervals separately. Union
-counts covered time once, and overlap is the difference. Exclusive allocation
-gives tools priority and splits concurrent tool time in transcript order.
-Clustered time describes proximity of recorded activity, not attention.
+counts covered time once, and overlap is the difference. Clustered time describes proximity of recorded activity. It cannot establish attention.
 
 `command_class` is an optional label for a whole normalized command.
 The operator can override a label in the archive setting `command.classes`,
