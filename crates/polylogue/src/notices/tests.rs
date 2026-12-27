@@ -989,6 +989,47 @@ fn stalled_capture_is_told_once_and_its_end_once() {
     assert!(told(0).is_empty());
 }
 
+/// A fill that will take too long is told once, with why, and again only for
+/// another fill.
+#[test]
+fn a_slow_fill_is_told_once_with_the_stage_that_limits_it() {
+    let mut fixture = crate::test_daemon::start("synthetic");
+    fixture.pause_notices();
+    let mut worker = evaluate::Worker::default();
+    let mut told = |fill: Option<(i64, u64)>| {
+        fixture.daemon.status.update(|status| {
+            status.slow_fill = fill.map(|(since, projected_seconds)| polylogue_engine::SlowFill {
+                since: polylogue_model::Timestamp::from_unix_ms(since).unwrap(),
+                projected_seconds,
+                target_seconds: 3600,
+                last_seconds: Some(4620),
+                limited_by: polylogue_engine::FillStage::Writing,
+                busy_percent: 93,
+            });
+        });
+        let context = operation(&fixture.daemon).unwrap();
+        let (_, pending) = worker.refresh(&fixture.daemon, context).unwrap();
+        pending
+            .into_iter()
+            .map(|pending| pending.record.text)
+            .collect::<Vec<_>>()
+    };
+    let first = 1_792_332_000_000;
+    assert!(told(None).is_empty());
+    let started = told(Some((first, 15_000)));
+    assert_eq!(started.len(), 1, "{started:?}");
+    assert!(
+        started[0].starts_with(
+            "slow index fill · about 4 h 10 min, against a target of 1 h 0 min and 1 h 17 min \
+             last time; limited by writing to the database, busy 93% of the time"
+        ),
+        "{started:?}"
+    );
+    assert!(told(Some((first, 16_000))).is_empty());
+    assert!(told(None).is_empty());
+    assert_eq!(told(Some((first + 86_400_000, 9_000))).len(), 1);
+}
+
 /// No further capture or index commit is needed to raise the alarm.
 #[test]
 fn watched_append_interrupts_while_ingestion_is_held() {

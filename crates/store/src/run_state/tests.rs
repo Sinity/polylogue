@@ -74,3 +74,33 @@ fn a_damaged_run_state_reads_as_empty_and_the_next_write_replaces_it() {
     std::fs::write(&path, other.to_string()).unwrap();
     assert_eq!(walks(&path).unwrap(), [walk]);
 }
+
+#[test]
+fn a_kept_fill_and_the_walks_do_not_replace_each_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("run-state.json");
+    assert_eq!(last_fill(&path).unwrap(), None);
+    let fill = Fill {
+        seconds: 200.,
+        bytes: 1000,
+        reached: (1..=100).map(f64::from).collect(),
+    };
+    record_fill(&path, &fill).unwrap();
+    let walk = FileWalk {
+        version: 1,
+        machine: "synthetic".into(),
+        observed_at: Timestamp::from_unix_ms(2000).unwrap(),
+        roots: vec![RootFileCounts {
+            path_bytes: b"/tool".to_vec(),
+            status: Accessibility::Accessible,
+            entries: Vec::new(),
+            unavailable_paths: Vec::new(),
+        }],
+    };
+    record_walk(&path, &walk).unwrap();
+    assert_eq!(last_fill(&path).unwrap(), Some(fill.clone()));
+    assert_eq!(walks(&path).unwrap(), [walk]);
+    assert_eq!(fill.seconds_at(0.), Some(0.));
+    assert_eq!(fill.seconds_at(0.125), Some(12.5));
+    assert_eq!(fill.seconds_at(1.), Some(100.));
+}

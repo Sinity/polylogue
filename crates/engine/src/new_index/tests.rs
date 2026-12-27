@@ -180,3 +180,32 @@ fn a_large_backlog_is_filled_beside_the_recent_sessions_and_across_a_stop() {
     assert!(generations(&home).iter().all(|(_, unfinished)| !unfinished));
     fault::clear();
 }
+
+/// The week the serving index takes in first is part of the fill's time,
+/// and does not keep it from being compared with the next.
+#[test]
+fn a_fill_in_two_stages_leaves_its_time_for_the_next() {
+    use crate::{Lifetime, SharedLoopStatus};
+    fault::clear();
+    let home = emptied_index();
+    let (mut engine, _lock) = engine(&home, 4096);
+    engine.config.replace_above = 1;
+    engine.config.captures = false;
+    engine.fill_time.every = Duration::ZERO;
+    assert_eq!(engine.archive.last_fill().unwrap(), None);
+    let mut fill = || {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let status = Arc::new(SharedLoopStatus::default());
+        engine
+            .run(tx, rx, &status, Lifetime::UntilIdle, || {})
+            .unwrap();
+        assert_eq!(status.get().slow_fill, None);
+        engine.archive.last_fill().unwrap()
+    };
+    let kept = fill().expect("a fill from empty is kept");
+    assert!(kept.bytes > 0 && kept.seconds > 0.);
+    assert_eq!(kept.reached.len(), 100);
+    assert!(kept.reached.is_sorted() && kept.reached[99] <= kept.seconds);
+    assert_eq!(fill(), Some(kept), "a run with nothing to fill is no fill");
+    assert_eq!(home.texts("old0").len(), 1);
+}
