@@ -227,8 +227,26 @@ fn check_submitted_paste(hooks_first: bool) {
         evidence[0]["identity"]["sources"][0]["source_start"],
         line.len() + other.len() + 2
     );
-    assert!(items.windows(2).any(|pair| matches!(&pair[0].kind, ItemKind::Other {type_name, ..} if type_name == "hook_pre_compact") &&
-        matches!(&pair[1].kind, ItemKind::Indicator {text, ..} if text.starts_with("compacted"))), "{items:?}");
+    // The transcript anchors the boundary directly after u1. The
+    // unanchored hook sorts by its time, before the summary.
+    let before = items
+        .iter()
+        .position(|item| {
+            matches!(&item.kind,
+        ItemKind::Other {type_name, ..} if type_name == "hook_pre_compact")
+        })
+        .unwrap();
+    assert!(matches!(
+        &items[before - 1].kind,
+        ItemKind::Indicator {
+            indicator: polylogue_model::read::IndicatorKind::Compacted,
+            ..
+        }
+    ));
+    assert_eq!(
+        items[before + 1].source.reference,
+        "message:claude-code:summary"
+    );
 }
 
 #[test]
