@@ -169,7 +169,7 @@ uploads available JUnit reports as `junit-test`. Use
 ### Runtime diagnostics
 
 Pipe `polylogue status --details --json | cargo xtask bench flight --out DIR`
-to a fresh private directory. Open `perfetto.json` in a local Perfetto UI.
+to a fresh private directory. A missing `flight` in detailed status can mean the running daemon predates recording. An empty sample list means the recorder has not sampled a request yet. Open `perfetto.json` in a local Perfetto UI.
 Each lane holds a request with up to 32 recent read intervals. Inspect its arguments for stage totals,
 CPU, time off CPU and SQLite waits. `latency.json` contains all outcome
 histograms. The source status also contains private material. Keep it local.

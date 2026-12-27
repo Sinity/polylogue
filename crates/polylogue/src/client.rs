@@ -495,7 +495,7 @@ fn receive_reply(
         let count = input.read(&mut bytes)?;
         check_deadline(until)?;
         if count == 0 {
-            return Ok(Some(gone()));
+            return Ok(Some(incomplete_reply()));
         }
         if std::mem::take(&mut first) && !matches!(bytes[0], b'e' | b'd' | b'i' | b'r' | b':') {
             return Err(io::Error::new(
@@ -532,10 +532,10 @@ fn check_deadline(until: Option<Instant>) -> io::Result<()> {
 }
 
 /// The answer of a reply that ended before it.
-fn gone() -> Answer<Value> {
+fn incomplete_reply() -> Answer<Value> {
     Answer::error(crate::protocol::failure(
         polylogue_model::Code::NotRunning,
-        "the daemon went away before it answered; its service log says why",
+        "the connection closed before the final answer. Check daemon availability with `polylogue status`. A write may already have committed.",
     ))
 }
 

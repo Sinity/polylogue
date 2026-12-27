@@ -80,7 +80,7 @@ fn events_arrive_in_order_before_the_answer_that_ends_the_reply() {
 }
 
 #[test]
-fn a_reply_that_ends_without_its_answer_reports_the_daemon_gone() {
+fn an_incomplete_reply_reports_the_disconnect() {
     let bytes = frames(&[("begin", serde_json::json!({}))], None);
     let answer = receive(&mut Trickle(&bytes), None, |_| Ok(false))
         .unwrap()
