@@ -679,7 +679,17 @@ pub static COMMANDS: &[Command] = &[
         ..cli(CommandRunner::Daemon(daemon::<browser::ChatReport>()))
     },
     Command {
+        name: "internal pending",
+        help: "Show the permission requests held by hosted sessions",
+        reason: "Waiting shows the exact permission an answer can reach",
+        cli: Cli::Hidden,
+        http: true,
+        latency: command_surface::LatencyClass::Read,
+        ..cli(CommandRunner::Daemon(daemon::<browser::Pending>()))
+    },
+    Command {
         name: "internal chat answer",
+        http: true,
         reason: "The extension's popup gives the operator's answer to a held turn",
         help: "Allow or deny a held chat action, as `answer allow|deny` does",
         cli: Cli::Hidden,

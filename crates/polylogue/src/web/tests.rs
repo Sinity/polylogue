@@ -977,7 +977,7 @@ fn day_page_equals_month_day_query() {
             "sessions where since:2026-03-01 until:2026-03-01",
             "sessions where since:2026-03-01 until:2026-03-01 | measure usage",
             "messages where since:2026-03-01 until:2026-03-31 active:* | group by day(at) | count",
-            "sessions where month_day:03-01",
+            "sessions where month_day:03-01 NOT (since:2026-03-01 until:2026-03-01)",
         ];
         let commands = html_elements(&html, r#"<p class="meta"><code>"#, "</p>");
         assert_eq!(commands.len(), queries.len(), "{html}");
@@ -996,18 +996,27 @@ fn day_page_equals_month_day_query() {
             assert_eq!(request.operation, "rows");
             assert_eq!(request.arguments, serde_json::json!({"selection": query}));
         }
-        for query in [queries[0], queries[3]] {
+        for (query, expected) in [(queries[0], true), (queries[3], false)] {
             let listed = rows(query.into());
             assert!(
                 listed["rows"]
                     .as_array()
                     .unwrap()
                     .iter()
-                    .any(|row| row["id"] == id.as_str()),
+                    .any(|row| row["id"] == id.as_str())
+                    == expected,
                 "{query}: {listed}"
             );
         }
-        assert!(html.matches(&link).count() >= 2, "{html}");
+        assert!(html.contains(&link), "{html}");
+        assert!(
+            !html
+                .split_once("This day in other years")
+                .unwrap()
+                .1
+                .contains(&link)
+        );
+        assert!(html.contains("type=\"date\"") && html.contains(">Today</a>"));
         let usage = rows(queries[1].into());
         assert!(
             html.contains(&polylogue_render::html::escape(

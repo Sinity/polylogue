@@ -346,7 +346,7 @@ impl ParseLayout {
     pub(crate) fn value(&self) -> Result<rusqlite::types::Value> {
         use rusqlite::types::Value;
         Ok(match self {
-            Self::Complete(count) => Value::Integer(crate::ResultExt::or_invalid(
+            Self::Complete(count) => Value::Integer(crate::ResultExt::or_internal(
                 i64::try_from(*count),
                 "a message's block count exceeds SQLite's range",
             )?),

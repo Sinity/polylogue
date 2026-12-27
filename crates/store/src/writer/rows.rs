@@ -330,7 +330,7 @@ fn validate_range(batch: &ParsedChain, step: &PreparedPart) -> Result<()> {
         || step.parsed_upto > batch.length
         || i64::try_from(batch.length).is_err()
     {
-        return Err(StoreError::Invalid(
+        return Err(StoreError::Internal(
             "reading range is outside its stored input".into(),
         ));
     }

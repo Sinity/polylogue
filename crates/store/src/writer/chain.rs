@@ -107,7 +107,7 @@ impl Replacement {
         blobs: Arc<crate::blobs::Blobs>,
     ) -> Result<Option<String>> {
         if self.facts.parts != 0 || self.sidecar.is_some() || self.checkpoint.is_some() {
-            return Err(StoreError::invalid("a sidecar needs its own parse"));
+            return Err(StoreError::internal("a sidecar needs its own parse"));
         }
         let target = self
             .target
@@ -135,12 +135,12 @@ impl Replacement {
 
     pub fn push(&mut self, mut step: ParsePart) -> Result<()> {
         if self.sidecar.is_some() {
-            return Err(StoreError::invalid(
+            return Err(StoreError::internal(
                 "a sidecar cannot contain transcript rows",
             ));
         }
         if self.facts.failed {
-            return Err(StoreError::invalid(
+            return Err(StoreError::internal(
                 "a chain cannot continue past its failed part",
             ));
         }
@@ -169,7 +169,7 @@ impl Replacement {
         let file = self
             .file
             .as_mut()
-            .ok_or_else(|| StoreError::invalid("a completed parse cannot be extended"))?;
+            .ok_or_else(|| StoreError::internal("a completed parse cannot be extended"))?;
         write_append(file, self.facts.parts, &step)?;
         let facts = &mut self.facts;
         facts.several_versions |= facts
@@ -218,7 +218,7 @@ impl Replacement {
             }
         }
         if input.read(&mut [0])? != 0 {
-            return Err(StoreError::invalid(
+            return Err(StoreError::internal(
                 "unexpected bytes after the replacement's last part",
             ));
         }
@@ -229,12 +229,12 @@ impl Replacement {
     /// name their records.
     pub(crate) fn check(&self, input: &str, chain: i64) -> Result<()> {
         if chain < 1 {
-            return Err(StoreError::Invalid(
+            return Err(StoreError::Internal(
                 "a parse must name a valid input chain".into(),
             ));
         }
         if self.facts.parts == 0 && self.sidecar.is_none() {
-            return Err(StoreError::invalid("a chain replacement has no parse"));
+            return Err(StoreError::internal("a chain replacement has no parse"));
         }
         self.facts.input_events.check(input)
     }
@@ -301,7 +301,7 @@ fn read_append(reader: &mut impl Read, ordinal: u64) -> Result<PreparedPart> {
         crate::encoding::read_json(&bytes)?
     };
     if stored != ordinal || step.reset != (ordinal == 0) {
-        return Err(StoreError::invalid("out-of-order replacement part"));
+        return Err(StoreError::stored_data("out-of-order replacement part"));
     }
     step.rows.content = read_groups(reader, content)?.into();
     step.rows.texts =
@@ -321,7 +321,7 @@ fn read_groups(
             return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
         }
         if blake3::hash(&body).as_bytes() != &hash {
-            return Err(StoreError::invalid("corrupt replacement content group"));
+            return Err(StoreError::stored_data("corrupt replacement content group"));
         }
         groups.push(crate::content::Group { hash, body });
     }
@@ -340,7 +340,7 @@ impl IndexWriterThread {
             params![input.id, chain, length as i64],
         )?;
         if !exists {
-            return Err(StoreError::Invalid(
+            return Err(StoreError::Internal(
                 "a chain replacement must name stored bytes".into(),
             ));
         }
@@ -352,7 +352,7 @@ impl IndexWriterThread {
         replacement.finish()?;
         let facts = &replacement.facts;
         if facts.several_versions {
-            return Err(StoreError::Invalid(
+            return Err(StoreError::Internal(
                 "one replacement has several parse versions".into(),
             ));
         }
@@ -361,7 +361,7 @@ impl IndexWriterThread {
         // not go on.
         let complete = facts.at_end || facts.failed;
         if facts.parts != 0 && !complete {
-            return Err(StoreError::Invalid(
+            return Err(StoreError::Internal(
                 "a chain replacement must read its stored bytes to their end".into(),
             ));
         }

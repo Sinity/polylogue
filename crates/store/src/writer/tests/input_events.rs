@@ -128,7 +128,7 @@ fn input_events_require_record_coordinates_and_cannot_claim_after_message_associ
         reading.input.id = input.into();
         assert!(matches!(
             w.writer.send(reading),
-            Err(StoreError::Invalid(_))
+            Err(StoreError::Internal(_))
         ));
         assert!(w.writer.flush().unwrap().errors.is_empty());
         assert!(rows(&w.archive).is_empty());

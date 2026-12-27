@@ -28,7 +28,7 @@ pub(crate) fn resolve(
         return Ok(id);
     }
     let prepared =
-        prepared.ok_or_else(|| StoreError::Invalid("a new text has no prepared bytes".into()))?;
+        prepared.ok_or_else(|| StoreError::Internal("a new text has no prepared bytes".into()))?;
     groups::insert(conn, hash, prepared)
 }
 

@@ -1062,7 +1062,7 @@ fn step_texts(
             .rows
             .texts
             .get(&hash)
-            .ok_or_else(|| StoreError::Invalid("a new text has no prepared bytes".into()))?;
+            .ok_or_else(|| StoreError::Internal("a new text has no prepared bytes".into()))?;
         let group = match groups.get(&prepared.group.hash) {
             Some(group) => *group,
             None => {
@@ -1949,7 +1949,7 @@ fn caught_while_written(partial: &[Block], whole: &[Block]) -> bool {
 /// message's text blocks joined by blank lines. It depends on the source's
 /// ID and content alone, never on what arrived before.
 pub(crate) fn own_copy_name(shown: &str, conversation: &str, blocks: &[Block]) -> Result<String> {
-    let session = SessionId::parse(conversation).map_err(StoreError::invalid)?;
+    let session = SessionId::parse(conversation).map_err(StoreError::internal)?;
     let text = blocks
         .iter()
         .filter_map(|block| match block {
@@ -2329,9 +2329,9 @@ impl<'c> Reducer<'c> {
                     let versions = sparse_versions(standing);
                     let body = self.body(reduced.content, &versions)?;
                     let id = own_copy_name(shown, conversation, &body.message.blocks)?;
-                    reduced.header.id = MessageId::parse(&id).map_err(StoreError::invalid)?;
+                    reduced.header.id = MessageId::parse(&id).map_err(StoreError::internal)?;
                     reduced.header.session =
-                        SessionId::parse(conversation).map_err(StoreError::invalid)?;
+                        SessionId::parse(conversation).map_err(StoreError::internal)?;
                     reduced.session = conversation.clone();
                     id
                 }
@@ -2538,7 +2538,7 @@ impl<'c> Reducer<'c> {
                             let named = self.ids.named_in(&session, &stated)?;
                             if named != stated {
                                 message.parent =
-                                    Some(MessageId::parse(&named).map_err(StoreError::invalid)?);
+                                    Some(MessageId::parse(&named).map_err(StoreError::internal)?);
                             }
                         }
                         Rc::clone(slot.insert(Rc::new(MessageHeader {
@@ -2691,11 +2691,11 @@ impl<'c> Reducer<'c> {
             Some(owner) => owner,
             None => self.ids.session(&content.session)?,
         };
-        message.id = MessageId::parse(id).map_err(StoreError::invalid)?;
-        message.session = SessionId::parse(&session).map_err(StoreError::invalid)?;
+        message.id = MessageId::parse(id).map_err(StoreError::internal)?;
+        message.session = SessionId::parse(&session).map_err(StoreError::internal)?;
         if let Some(parent) = &message.parent {
             let renamed = self.ids.named_in(&session, &parent.to_string())?;
-            message.parent = Some(MessageId::parse(&renamed).map_err(StoreError::invalid)?);
+            message.parent = Some(MessageId::parse(&renamed).map_err(StoreError::internal)?);
         }
         // Another statement can establish that this response finished
         // without contributing a stop reason to the shown content.
@@ -2748,7 +2748,7 @@ impl<'c> Reducer<'c> {
             || value.text_ids.len() != message.blocks.len()
             || value.measured.metrics.len() != message.blocks.len()
         {
-            return Err(StoreError::Invalid(
+            return Err(StoreError::Internal(
                 "prepared message differs from its parsed blocks".into(),
             ));
         }

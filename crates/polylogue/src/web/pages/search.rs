@@ -59,9 +59,16 @@ fn navigation(data: &Value, links: &[Next]) -> String {
 }
 
 /// A row page has a table or a list of hits. A measure has its own report.
-pub fn search(query: &str, data: &Value, links: &[Next], report: &str, command: &str) -> Page {
+pub fn search(
+    query: &str,
+    data: &Value,
+    links: &[Next],
+    notes: &[String],
+    report: &str,
+    command: &str,
+) -> Page {
     let mut body = String::new();
-    if let Some(rows) = results(data, true) {
+    if let Some(rows) = results(data, true, notes) {
         write!(
             body,
             "<h1 class=\"summary\">{} <span class=\"for\">for</span> <code>{}</code></h1>",

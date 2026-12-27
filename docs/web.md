@@ -1,6 +1,6 @@
 # Web UI
 
-The daemon serves a web UI for reading, searching and measuring the archive. It reads only: notes, judgments and acts on live sessions are written from the command line, over MCP or through the HTTP API. It is one more client of the [operation table](interfaces.md#operation-table): each view runs a line or a command and shows it. This page owns the frame, the keys, access and the routes; [web-views.md](web-views.md) describes each view. Shared web mechanics (visual tokens, the shared key table, the palette, copying and the frame) belong to the common [`web-shell`](https://github.com/Sinity/polylogue-sinex-common/blob/master/crates/web-shell/README.md) crate. The browser extension's own interface is [extension.md](extension.md); rendering rules for messages and read views are [reading.md](reading.md); status figures are [operations.md](operations.md#status).
+The daemon serves a web UI for reading, searching and measuring the archive. Waiting also lets the operator answer held web turns, hosted questions and permission requests. It is one more client of the [operation table](interfaces.md#operation-table): each view runs a line or a command and shows it. This page owns the frame, the keys, access and the routes; [web-views.md](web-views.md) describes each view. Shared web mechanics (visual tokens, the shared key table, the palette, copying and the frame) belong to the common [`web-shell`](https://github.com/Sinity/polylogue-sinex-common/blob/master/crates/web-shell/README.md) crate. The browser extension's own interface is [extension.md](extension.md); rendering rules for messages and read views are [reading.md](reading.md); status figures are [operations.md](operations.md#status).
 
 The boards and mock-ups in [`web/`](web/) are drawings of the intended look, on the synthetic Morrow archive; they are not pictures of the served pages. The designs for the rest of the web UI are in [unbuilt.md](unbuilt.md#web).
 
@@ -16,9 +16,28 @@ The boards and mock-ups in [`web/`](web/) are drawings of the intended look, on 
 
 Each view is HTML rendered by the daemon with `maud` from the same typed reply the CLI renders as text. The script from `web-shell` handles keys, the palette and copying. There is no single-page application, no WebAssembly and no third-party runtime script, and every route carries a strict content security policy (`script-src 'self'`, `style-src 'self'`).
 
+The reader module loads secondary sections from the same URL with the
+`X-Polylogue-Panel` header. The daemon renders only that section, including
+any failure and its next calls. Browser navigation gets the primary result
+and controls first. Other HTTP clients receive all sections together.
+The same module colours declared Rust, Python, JavaScript and JSON fences.
+Unknown languages stay plain and saved HTML remains script-free.
+
+## Writes, actions and errors
+
+Waiting posts JSON to `/api/v1/internal/chat/answer`, the same operation as
+the extension popup. Hosted questions and permissions use the rows `answer` step with
+the displayed request identity from `internal pending`. A changed request
+requires a new decision. A text question offers a free-form reply without permission controls. Each form has its own request ID. A pending
+write disables resubmission and continues when the tab is hidden. After the
+answer the page requests both decision sections again. While visible it checks
+those sections every five seconds, keeping edits on still-held requests.
+The shared shell and this reader module use server-rendered fragments
+without a second UI framework.
+
 ## Frame
 
-- **Header:** wordmark; navigation Home · Search · Cost; the query field with **Find**; **Actions**, which opens the palette.
+- **Header:** wordmark; navigation Home · Search · Day · Waiting · Cost; the query field with **Find**; **Actions**, which opens the palette.
 - **Status strip:** the line `polylogue status --line` prints.
 - **Main column**, with an inspector beside it where a reading has several views; the inspector carries the recorded read position.
 - **Footer:** the CLI line that reproduces what is shown, the MCP call where there is one, and the `query:<hash>` of a query-backed view ([saved-queries.md](saved-queries.md)), each with a copy button. The line, the call and the HTTP request carry the same selection, steps and argument names:
@@ -41,7 +60,7 @@ The keys are the shared key table of `web-shell`. The picker's keys are its own 
 | `/` | focus the query field |
 | `:`, `Ctrl-k` | open the palette |
 | `?` | show the keys |
-| `g h`, `g s`, `g c` | go to Home, Search, Cost |
+| `g h`, `g s`, `g d`, `g w`, `g c` | go to Home, Search, Day, Waiting, Cost |
 | `g g`, `G` | first and last row |
 | `j`, `k`, arrows | move the focus |
 | `Enter` | open the focused row |

@@ -411,7 +411,7 @@ fn store_item(
                 length: to
                     .length
                     .checked_add(body.len())
-                    .or_invalid("input exceeds archive address space")?,
+                    .or_internal("input exceeds archive address space")?,
             };
             new = Some(RevisionKind::Appended);
             bytes = Some((to.length, body));
@@ -597,7 +597,7 @@ pub(crate) fn stored_parse_chain(
         None => false,
     };
     if !stored {
-        return Err(StoreError::Invalid(
+        return Err(StoreError::Internal(
             "a reparse must name stored bytes".into(),
         ));
     }

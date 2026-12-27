@@ -699,7 +699,7 @@ fn readiness_of_a_sibling_at_the_same_cut_cannot_switch_the_writer() {
             .publish_replacement(&mut other, ready, None, |_| panic!(
                 "selected a different writer"
             )),
-        Err(StoreError::Invalid(_))
+        Err(StoreError::Internal(_))
     ));
     assert!(fixture.writer.same_index(&serving));
 }
