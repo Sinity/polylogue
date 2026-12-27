@@ -12,8 +12,14 @@ publish.workspace = true
 default = ["archive"]
 archive = [
     "dep:blake3", "dep:clap", "dep:crossbeam-channel", "dep:polylogue-engine",
-    "dep:polylogue-store", "dep:rusqlite", "dep:zstd",
+    "dep:polylogue-store", "dep:rusqlite", "dep:serde", "dep:toml", "dep:zstd",
 ]
+
+# Runs case files without Cargo (`cargo xtask scenarios --case`).
+[[bin]]
+name = "polylogue-case"
+required-features = ["archive"]
+test = false
 
 [dependencies]
 blake3 = { workspace = true, optional = true }
@@ -28,8 +34,10 @@ polylogue-model = { workspace = true, features = ["fixture"] }
 polylogue-sandbox.workspace = true
 polylogue-store = { workspace = true, optional = true, features = ["faults", "fixture"] }
 rusqlite = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
 serde_json.workspace = true
 tempfile.workspace = true
+toml = { workspace = true, optional = true }
 workspace-hack = { version = "0.1", path = "../workspace-hack" }
 zstd = { workspace = true, optional = true }
 

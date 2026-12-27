@@ -13,12 +13,13 @@
 
 use crate::{ClaudeHome, File, claude_user, delete_index};
 use polylogue_engine::{Engine, Lifetime, LoopMsg, SharedLoopStatus};
+use polylogue_model::LockExt as _;
 use polylogue_store::ArchiveLock;
 use polylogue_store::fault::{self, Action};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// How many times a task gave its worker up during the steps that hold a
@@ -131,7 +132,115 @@ pub enum ScheduleStep {
     /// Commits `rows` more rows to a tool's database, which capture reads
     /// as rows on its own worker.
     Database { rows: u8 },
+    /// A store that fails when it reaches the declared fault point `point`
+    /// for the time after the first `skip`, after which the process is gone.
+    FailsAt { point: &'static str, skip: u32 },
+    /// A store in a child process that is killed at `point`. The next step
+    /// starts from what it left on disk.
+    KilledAt { point: &'static str, skip: u32 },
+    /// A store held at `point` while a file grows to an end.
+    HeldAt {
+        point: &'static str,
+        skip: u32,
+        write: Option<(usize, usize)>,
+    },
 }
+
+/// The declared fault point of this name.
+pub fn declared_point(name: &str) -> Option<&'static str> {
+    fault::DECLARED_POINTS
+        .iter()
+        .find(|point| **point == name)
+        .copied()
+}
+
+/// What a check is doing, for the message of a failure.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Progress {
+    pub quiet: bool,
+    /// How the files are delivered, as the debug form of a schedule.
+    pub how: String,
+    pub step: String,
+}
+
+static PROGRESS: Mutex<Progress> = Mutex::new(Progress {
+    quiet: false,
+    how: String::new(),
+    step: String::new(),
+});
+
+/// The last delivery and step begun in this process.
+pub(crate) fn progress() -> Progress {
+    PROGRESS.locked().clone()
+}
+
+/// Keeps the steps of a delivery out of standard error, for a runner that
+/// names the last one itself.
+pub(crate) fn set_quiet(quiet: bool) {
+    PROGRESS.locked().quiet = quiet;
+}
+
+/// Begins a delivery. Shown with a failed answer: the way it was delivered.
+pub(crate) fn begin_delivery(how: &str) {
+    let mut progress = PROGRESS.locked();
+    progress.how = how.to_owned();
+    progress.step = String::new();
+    if !progress.quiet {
+        eprintln!("{how}");
+    }
+}
+
+/// Begins a step. Shown with a failure: the step a delivery stopped at.
+pub(crate) fn begin_step(step: String) {
+    let mut progress = PROGRESS.locked();
+    if !progress.quiet {
+        eprintln!("{step}");
+    }
+    progress.step = step;
+}
+
+/// Set for the child process of a [`ScheduleStep::KilledAt`] store: the home,
+/// the archive, the part size, the point and how often it passes first.
+const STORE_CHILD: &str = "POLYLOGUE_TESTKIT_STORE_CHILD";
+
+/// The arguments with which this executable runs [`store_child`].
+static CHILD_ARGUMENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Names the arguments with which this executable runs [`store_child`]: a
+/// test binary names an ignored test that calls it.
+pub fn store_children_run_as(arguments: &[&str]) {
+    *CHILD_ARGUMENTS.locked() = arguments.iter().map(ToString::to_string).collect();
+}
+
+/// The child's side of [`ScheduleStep::KilledAt`]: stores until the point
+/// stops the process for its parent to kill.
+pub fn store_child() -> ! {
+    let request = std::env::var(STORE_CHILD).expect("run by a KilledAt step");
+    let request: serde_json::Value = serde_json::from_str(&request).expect("the parent's request");
+    let text = |key: &str| request[key].as_str().expect(key);
+    let mut home = ClaudeHome::new();
+    home.home = text("home").into();
+    home.root = text("root").into();
+    let point = declared_point(text("point")).expect("a declared point");
+    let mut delivery = Delivery {
+        home: &home,
+        files: &[],
+        chunk: request["chunk"].as_u64().expect("chunk"),
+        written: Vec::new(),
+        imported: Vec::new(),
+        engine: None,
+        broken: None,
+    };
+    delivery.engine();
+    let skip = request["skip"].as_u64().expect("skip") as u32;
+    fault::arm(point, "", Action::StopProcess, skip, 1);
+    delivery.engine().run_until_idle().ok();
+    // The parent kills the process before this.
+    std::process::exit(NOT_REACHED)
+}
+
+/// The child's exit status when its store never reached the point.
+const NOT_REACHED: i32 = 88;
 
 impl Schedule {
     /// Every file written whole, in order, then stored once; exports
@@ -499,6 +608,28 @@ impl Delivery<'_> {
                 assert!(only(&errors, broken), "{errors:?}");
             }
             ScheduleStep::Import { file, interrupted } => self.import(file, interrupted),
+            ScheduleStep::FailsAt { point, skip } => {
+                fault::arm(point, "", Action::Fail, skip, 1);
+                self.engine().run_until_idle().ok();
+                self.engine = None;
+                assert!(
+                    !fault::recorded(point).is_empty(),
+                    "the store never reached {point}"
+                );
+                self.disarm();
+            }
+            ScheduleStep::KilledAt { point, skip } => self.killed_at(point, skip),
+            ScheduleStep::HeldAt { point, skip, write } => {
+                self.engine();
+                let mut reached = false;
+                self.while_held_at(point, Run::Store, "", skip, |delivery| {
+                    reached = fault::held();
+                    if let Some((file, end)) = write {
+                        delivery.append(file, end);
+                    }
+                });
+                assert!(reached, "the store never reached {point}");
+            }
             ScheduleStep::Database { rows } => {
                 let path = self.home.home.join(".codex/state_5.sqlite");
                 std::fs::create_dir_all(path.parent().expect("the tool's directory")).unwrap();
@@ -572,7 +703,18 @@ impl Delivery<'_> {
         skip: u32,
         meanwhile: impl FnOnce(&mut Self),
     ) {
-        fault::arm("parse", subject, Action::Hold, skip, 1);
+        self.while_held_at("parse", how, subject, skip, meanwhile);
+    }
+
+    fn while_held_at(
+        &mut self,
+        point: &str,
+        how: Run,
+        subject: &str,
+        skip: u32,
+        meanwhile: impl FnOnce(&mut Self),
+    ) {
+        fault::arm(point, subject, Action::Hold, skip, 1);
         let broken = self.broken;
         self.engine();
         let (mut engine, lock) = self.engine.take().expect("an engine");
@@ -589,6 +731,47 @@ impl Delivery<'_> {
         self.disarm();
         assert!(only(&errors, broken), "{errors:?}");
         self.engine = Some((engine, lock));
+    }
+
+    /// Runs a store in a child process and kills it at `point`.
+    #[allow(unsafe_code)]
+    fn killed_at(&mut self, point: &str, skip: u32) {
+        use std::os::unix::process::ExitStatusExt as _;
+        self.engine = None;
+        let arguments = CHILD_ARGUMENTS.locked().clone();
+        assert!(
+            !arguments.is_empty(),
+            "this executable names no store child (store_children_run_as)"
+        );
+        let request = serde_json::json!({
+            "home": self.home.home, "root": self.home.root, "chunk": self.chunk,
+            "point": point, "skip": skip,
+        });
+        let mut child = polylogue_sandbox::die_with_parent(
+            std::process::Command::new(std::env::current_exe().expect("this executable"))
+                .args(arguments)
+                .env(STORE_CHILD, request.to_string())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null()),
+        )
+        .spawn()
+        .expect("start the store child");
+        let mut status = 0;
+        let pid = child.id() as libc::pid_t;
+        // SAFETY: waits for this process's own child and writes its status.
+        let waited = unsafe { libc::waitpid(pid, &raw mut status, libc::WUNTRACED) };
+        assert_eq!(waited, pid, "wait for the store child");
+        assert!(
+            !(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == NOT_REACHED),
+            "the store never reached {point}"
+        );
+        assert!(
+            libc::WIFSTOPPED(status),
+            "the store child ended before {point}: status {status}"
+        );
+        child.kill().expect("kill the store child");
+        let ended = child.wait().expect("reap the store child");
+        assert_eq!(ended.signal(), Some(libc::SIGKILL));
     }
 
     fn import(&mut self, file: usize, interrupted: bool) {
@@ -693,8 +876,7 @@ pub fn deliver_beside(
             );
         }
         for step in &schedule.steps {
-            // Shown with a failure: the step a delivery stopped at.
-            eprintln!("{step:?}");
+            begin_step(format!("{step:?}"));
             delivery.step(*step);
         }
         for (file, f) in files.iter().enumerate() {

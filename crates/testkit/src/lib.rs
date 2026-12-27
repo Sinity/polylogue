@@ -8,12 +8,15 @@
 //!   (`claude_user`, `claude_assistant`).
 //! - `FileCase`: files and the answer a reader gets, checked however the
 //!   files arrive (`schedule`).
+//! - [`cases`]: such cases kept as data files, read when they run.
 //! - [`daemon`]: the shipped `polylogue` binary driven as a black box, for
 //!   the end-to-end tests and the benchmark harness alike.
 
 pub mod activity;
 #[cfg(feature = "archive")]
 mod bundle;
+#[cfg(feature = "archive")]
+pub mod cases;
 #[cfg(feature = "archive")]
 mod claude_home;
 #[cfg(feature = "archive")]

@@ -208,6 +208,10 @@ fn schedule_cases(files: &[File], schedule: &Schedule) -> BTreeSet<&'static str>
                 found.insert("a tool database written");
             }
             ScheduleStep::Store => {}
+            // Only case files name a fault point.
+            ScheduleStep::FailsAt { .. }
+            | ScheduleStep::KilledAt { .. }
+            | ScheduleStep::HeldAt { .. } => unreachable!("generated {step:?}"),
         }
         unstored = matches!(step, ScheduleStep::Write { .. });
     }

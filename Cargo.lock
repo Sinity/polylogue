@@ -2579,8 +2579,10 @@ dependencies = [
  "polylogue-sandbox",
  "polylogue-store",
  "rusqlite",
+ "serde",
  "serde_json",
  "tempfile",
+ "toml",
  "workspace-hack",
  "zstd",
 ]

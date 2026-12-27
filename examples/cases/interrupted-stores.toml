@@ -1,0 +1,52 @@
+about = "A store that fails, is killed or meets an append at a commit loses and repeats nothing"
+
+[[file]]
+name = "one"
+at = ".claude/projects/-proj/one.jsonl"
+claude = [
+  { user = "u1", session = "one", says = "first prompt" },
+  { assistant = "a1", session = "one", says = "first answer" },
+  { user = "u2", session = "one", says = "second prompt" },
+]
+
+[[file]]
+name = "two"
+at = ".claude/projects/-proj/two.jsonl"
+claude = [
+  { user = "v1", session = "two", says = "first prompt" },
+  { assistant = "b1", session = "two", says = "another answer" },
+]
+
+[[way]]
+name = "fails before the archive commit"
+steps = [{ write = { file = "one" } }, { fails_at = { point = "write.archive_commit" } }, { write = { file = "two" } }, "store"]
+
+[[way]]
+name = "fails at the index commit"
+steps = [{ write = { file = "one" } }, { fails_at = { point = "write.index_commit" } }, { write = { file = "two" } }, "store"]
+
+[[way]]
+name = "killed after the sync, before the commit"
+steps = [{ write = { file = "one", lines = 2 } }, "store", { write = { file = "one" } }, { killed_at = { point = "segment.after_sync" } }, "store", { write = { file = "two" } }, "store"]
+
+[[way]]
+name = "killed after the archive commit"
+steps = [{ write = { file = "one" } }, { killed_at = { point = "capture.after_commit" } }, { write = { file = "two" } }, "store"]
+
+[[way]]
+name = "grows inside a record while the commit is held"
+steps = [{ write = { file = "one", lines = 1 } }, { held_at = { point = "write.archive_commit", write = { file = "one", lines = 2, bytes = 7 } } }, { write = { file = "one" } }, { write = { file = "two" } }, "store"]
+
+[facts]
+sessions = ["claude-code:one", "claude-code:two"]
+
+[[facts.session]]
+id = "claude-code:one"
+texts = ["first prompt", "first answer", "second prompt"]
+
+[[facts.session]]
+id = "claude-code:two"
+texts = ["first prompt", "another answer"]
+
+[facts.counts]
+messages = 5
