@@ -10,8 +10,6 @@ Where the host runs a shared sccache server (it exports `SCCACHE_DIR` and `SCCAC
 
 The local merge check builds in a fresh target inside the job's scratch directory. The development shell disables incremental compilation for that target, as the full CI check does. Nothing can reuse its incremental files after the job. Cargo still reuses unchanged artifacts for retries in the same job, and the host compiler cache can serve eligible compilations across jobs. Focused jobs keep incremental compilation on their persistent targets.
 
-The benchmark driver in `xtask` uses testkit without its archive feature to keep the writer and engine out of the command build. Both forms of testkit enable the model fixtures so Cargo can reuse the same model and sources libraries when the command builds workspace tests. Tests use testkit’s default features even in a single-package run. Selecting only `archive` drops the `default` feature from Cargo’s fingerprint and forces a new test binary.
-
 ## While writing
 
 Type-check a package and its tests with `cargo xtask compile -p PACKAGE --tests` (`compile` on a job runner). Run the tests you write or change with `cargo xtask test -p PACKAGE --lib -E 'test(NAME)'` (`focused`). Use `focused -- --workspace` for the whole suite. Use `--test NAME` for an integration target or `-p polylogue --lib` for the application's unit tests. The default targets are those marked for testing, including opted-in examples. Each package declares the features its tests need in its dev dependencies. Declare shared dependency features in `[workspace.dependencies]` and run `cargo xtask gen` after changing dependencies or features.
@@ -24,7 +22,7 @@ agentctl job start --project "$PWD" exec -- CARGO_INCREMENTAL=1 cargo xtask test
 
 Keep the source unchanged until that command finishes. Use `focused` for a snapshot when editing concurrently or when a result must identify the submitted tree. Switching between incremental and non-incremental compilation or changing the selected features can require another build even on the same revision.
 
-The xtask executable uses only testkit's daemon client and activity encoder. Its own tests and the engine and application tests enable testkit's `archive` feature through their dev dependencies. Keep the archive fixtures there so a store or engine edit does not rebuild the test driver before Cargo builds the selected tests.
+The benchmark driver uses testkit’s daemon client and activity encoder. Keep the archive fixtures in the dev dependencies of xtask, the engine and the application so an engine or store edit leaves the driver reusable. Enable testkit’s default features there. Selecting only `archive` changes Cargo’s feature fingerprint and rebuilds the test binary. Both forms enable model fixtures so the command and tests can share the model and sources libraries.
 
 For store unit tests use `cargo xtask test -p polylogue-store --lib`. These use the child-process helpers in `polylogue-sandbox` without building the engine or a second copy of the store. Run the public query compiler cases with `cargo xtask test -p polylogue-store-contract --test contract`. The query integration cases use archives built through the engine and share its test binary. Run them with `cargo xtask test -p polylogue-engine --test engine -E 'test(/^store::/)'`.
 
@@ -52,6 +50,16 @@ The schema check compares an ordinary commit to its first parent and checks
 each transition in a staged batch. Run it in a checkout with Git history.
 Use `--changed` or `--base REF` to narrow the Rust tests while developing.
 A Nix-only diff under either option skips Clippy and Rust tests.
+
+Shared [devkit run history](https://github.com/Sinity/polylogue-sinex-common/blob/master/crates/devkit/README.md#runs) distinguishes stalled builds from test failures. Check the last Cargo event before retrying.
+
+## Repository security
+
+GitHub lists dependency alerts under Security → Dependabot and secret
+scanning alerts under Security → Secret scanning. Check repository settings
+for Dependabot alerts and secret scanning push protection separately.
+On 27 December 2026 push protection was enabled for Polylogue and common
+and disabled for Sinex. Dependabot alerts were disabled for all three.
 
 ## Landing
 

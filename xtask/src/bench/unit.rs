@@ -659,7 +659,18 @@ impl Wrapper {
         match self {
             Wrapper::Plain => Vec::new(),
             Wrapper::CountInstructions => {
-                let mut prefix = words(&["perf", "stat", "-x", ",", "-e", "instructions:u", "-o"]);
+                // Scaling a single counter on each PMU extrapolates both to the
+                // entire run when the workload migrates between core types.
+                let mut prefix = words(&[
+                    "perf",
+                    "stat",
+                    "--no-scale",
+                    "-x",
+                    ",",
+                    "-e",
+                    "instructions:u",
+                    "-o",
+                ]);
                 prefix.push(file("perf-stat.csv"));
                 prefix.push("--".into());
                 prefix
@@ -711,17 +722,14 @@ impl Wrapper {
 pub fn perf_instructions(text: &str) -> Option<f64> {
     // A hybrid CPU reports one line per core type (`cpu_core/instructions/u`,
     // `cpu_atom/instructions/u`); the count is their sum.
-    let counts: Vec<f64> = text
-        .lines()
+    text.lines()
         .filter(|line| !line.starts_with('#'))
         .filter_map(|line| {
-            let fields: Vec<&str> = line.split(',').collect();
-            (fields.len() > 2 && fields[2].contains("instructions"))
-                .then(|| fields[0].trim().parse().ok())
-                .flatten()
+            let mut fields = line.split(',');
+            let count = fields.next()?.trim().parse::<f64>().ok()?;
+            fields.nth(1)?.contains("instructions").then_some(count)
         })
-        .collect();
-    (!counts.is_empty()).then(|| counts.iter().sum())
+        .reduce(|total, count| total + count)
 }
 
 /// The daemon's opening steps and their seconds, from its log lines
