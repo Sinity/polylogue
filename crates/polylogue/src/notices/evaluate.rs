@@ -13,10 +13,12 @@ pub(super) const CAPTURE_STALLED: &str = "capture stalled";
 
 pub(super) const SOURCE_UNREADABLE: &str = "source unreadable";
 
+pub(super) const SLOW_FILL: &str = "slow index fill";
+
 pub(super) fn status_rule(id: &str) -> bool {
     matches!(
         id.strip_prefix("builtin:"),
-        Some(CAPTURE_STALLED | SOURCE_UNREADABLE)
+        Some(CAPTURE_STALLED | SOURCE_UNREADABLE | SLOW_FILL)
     )
 }
 
@@ -37,6 +39,8 @@ pub(super) fn defaults() -> Vec<ActiveRule> {
         // The check that finds a stall has waited its ten minutes.
         (CAPTURE_STALLED, "status", 0, true),
         (SOURCE_UNREADABLE, "status", 0, true),
+        // The first minutes of the fill were measured before it is found.
+        (SLOW_FILL, "status", 0, true),
     ]
     .into_iter()
     .map(|(name, query, delay, interrupt)| ActiveRule {
@@ -117,6 +121,9 @@ pub(super) struct Health {
     unreadable: Option<polylogue_model::Timestamp>,
     running: Option<polylogue_model::Timestamp>,
     ended: Option<(polylogue_model::Timestamp, polylogue_model::Timestamp)>,
+    /// The start of a fill that takes too long, and what was said of it
+    /// when that was found.
+    slow_fill: Option<(polylogue_model::Timestamp, String)>,
 }
 
 impl Health {
@@ -126,6 +133,14 @@ impl Health {
             self.unreadable = None;
         } else {
             self.unreadable.get_or_insert(now);
+        }
+        match &status.slow_fill {
+            None => self.slow_fill = None,
+            Some(fill) => {
+                if self.slow_fill.as_ref().map(|(since, _)| *since) != Some(fill.since) {
+                    self.slow_fill = Some((fill.since, fill.words()));
+                }
+            }
         }
         let running = status.capture_stalled.map(|stall| stall.since);
         if running.is_none()
@@ -147,6 +162,11 @@ impl Health {
                 self.unreadable.map(|since| format!("since {since}")),
                 self.unreadable
                     .map(|since| since.unix_ms().saturating_add(3_600_000)),
+            )
+        } else if active.rule.name == SLOW_FILL {
+            (
+                self.slow_fill.as_ref().map(|(_, words)| words.clone()),
+                None,
             )
         } else {
             (

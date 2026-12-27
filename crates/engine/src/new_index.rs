@@ -249,6 +249,18 @@ impl Engine {
         Arc::clone(&self.serving)
     }
 
+    /// The readers of the index being filled: the replacement's while there
+    /// is one.
+    pub(super) fn filled_reads(&self) -> Arc<polylogue_store::read::ReadPool> {
+        Arc::clone(match &self.new_index {
+            Some(NewIndex {
+                state: State::Online(index),
+                ..
+            }) => &index.catch_up.reads,
+            _ => &self.reads,
+        })
+    }
+
     /// Begins a replacement where filling the serving index would take
     /// longer: most of what the archive stores is not parsed in it, and
     /// what was active lately is. An unfinished one is gone on with at once.

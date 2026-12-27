@@ -646,6 +646,7 @@ impl Engine {
             } else {
                 Ok(false)
             };
+            let settled = quiet && pending == Ok(false);
             if quiet {
                 // A run until idle finishes them itself, below.
                 if pending != Ok(false) && summaries.is_none() && lifetime == Lifetime::UntilStopped
@@ -700,11 +701,13 @@ impl Engine {
                         }
                     }
                     if inbox.is_empty() && self.quiet() {
+                        self.time_fill(status, true);
                         return Ok(summary);
                     }
                     continue;
                 }
             }
+            self.time_fill(status, settled);
             let until = if wait_for_change {
                 self.config
                     .captures

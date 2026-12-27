@@ -44,12 +44,14 @@ use std::time::{Duration, Instant};
 
 mod assistant;
 pub use assistant::StoredAssistantEvent;
+pub use fill_time::{FillStage, SecondIndex, SlowFill};
 pub use growth::{CaptureStall, STALLED_AFTER};
 
 mod chain_names;
 pub mod collectors;
 mod databases;
 mod file_capture;
+mod fill_time;
 mod import;
 pub use import::{AcceptedImport, FileImport, ReceivedFiles};
 mod retry;
@@ -592,6 +594,13 @@ pub struct LoopStatus {
     /// loop itself stands still.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_stalled: Option<CaptureStall>,
+    /// The index is being filled and will clearly take longer than it
+    /// should.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slow_fill: Option<SlowFill>,
+    /// The full index being built beside the serving one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_index: Option<SecondIndex>,
 }
 
 /// The running loop's [`LoopStatus`] and a count of the changes to what
@@ -627,10 +636,16 @@ impl SharedLoopStatus {
     /// Changes the loop's status and counts the change.
     pub fn update(&self, change: impl FnOnce(&mut LoopStatus)) {
         let mut state = self.state.locked();
-        let before = state.0.capture_stalled.as_ref().map(|s| s.since);
+        let since = |status: &LoopStatus| {
+            (
+                status.capture_stalled.as_ref().map(|stall| stall.since),
+                status.slow_fill.as_ref().map(|fill| fill.since),
+            )
+        };
+        let before = since(&state.0);
         let readable = state.0.last_report.unreadable_roots.is_empty();
         change(&mut state.0);
-        if (before != state.0.capture_stalled.as_ref().map(|s| s.since)
+        if (before != since(&state.0)
             || readable != state.0.last_report.unreadable_roots.is_empty())
             && let Some(wake) = self.notice_wake.locked().as_ref()
         {
@@ -878,6 +893,7 @@ pub struct Engine {
     /// Whether this run's backlog was weighed against building an index
     /// beside the serving one.
     backlog_judged: bool,
+    fill_time: fill_time::FillTime,
     /// The serving index's writer, as the daemon's requests take it.
     serving: Arc<std::sync::RwLock<polylogue_store::WriterSender>>,
     writer: Writer,
@@ -964,6 +980,7 @@ impl Engine {
             catch_up,
             new_index: None,
             backlog_judged: false,
+            fill_time: fill_time::FillTime::default(),
             serving: Arc::new(std::sync::RwLock::new(writer.sender())),
             writer,
             reads,
