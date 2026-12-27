@@ -216,12 +216,6 @@ impl Roots {
     }
 
     /// The directory an origin's locations are relative to.
-    // Independent of the input range: a tiny range may name a large
-    // response. Workers have already been checked when sizing readers.
-    fn name_bytes(&self) -> u64 {
-        (self.bytes_in_flight / self.workers as u64).max(1)
-    }
-
     pub fn root(&self, root: polylogue_sources::origin::Root) -> PathBuf {
         match root.env.and_then(|var| self.tool_dirs.get(var)) {
             Some(dir) if dir.is_absolute() => dir.clone(),
@@ -274,6 +268,12 @@ impl Config {
     // needs one extra reader, without a chain reservation.
     const CHAIN_BYTES_PER_WORKER: u64 = 2 * polylogue_store::blobs::CHAIN_CACHE_KIB * 1024;
     const MIN_READER_BYTES: u64 = 3 * 1024;
+
+    // Independent of the input range: a tiny range may name a large
+    // response. Workers have already been checked when sizing readers.
+    fn name_bytes(&self) -> u64 {
+        (self.bytes_in_flight / self.workers as u64).max(1)
+    }
 
     /// Caps the workers at the read pool's slots: each worker reads its
     /// chains through a slot of [`Self::reader_memory_bytes`].
