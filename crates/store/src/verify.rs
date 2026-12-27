@@ -305,7 +305,8 @@ pub enum ProblemKind {
     /// A revision's bytes could not be read while writing the manifest.
     RevisionUnreadable,
     /// A shown message or document names a body that is neither stored nor
-    /// recorded as kept elsewhere.
+    /// recorded as kept elsewhere. Files inside tool results are not looked
+    /// at.
     BodyMissing,
     /// SQLite's `quick_check` reported something.
     Database,

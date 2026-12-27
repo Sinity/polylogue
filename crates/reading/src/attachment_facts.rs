@@ -53,7 +53,7 @@ fn resolve(
             &opened
         }
     };
-    if resolution.source != *attachment {
+    if resolution.source.stated() != attachment.stated() {
         return Err(polylogue_model::Reason::AttachmentDescriptorMismatch {
             message: message.to_string(),
             block,
@@ -125,21 +125,15 @@ pub(super) fn prepare(
         return Ok(item);
     };
     let (Some(message), Some(block)) = (&item.source.message, item.source.block) else {
-        let body = match attachment.blob {
-            Some(hash) => Some((hash, reader.stored_body(&hash)?)),
-            None => None,
-        };
-        *availability = match body {
-            Some((hash, None)) => ValueState::Unavailable {
+        *availability = match attachment.blob {
+            Some(hash) if reader.stored_body(&hash)?.is_none() => ValueState::Unavailable {
                 reason: polylogue_store::assets::not_stored(&hash),
             },
             _ => ValueState::Unknown {
                 reason: Some("attachment has no recorded message and block".into()),
             },
         };
-        if let Some((_, Some(length))) = body {
-            attachment.size = Some(length);
-        }
+        **attachment = reader.sized(attachment)?;
         *inline_bytes = None;
         *verified_hash = None;
         *open = None;
@@ -168,16 +162,9 @@ pub(super) fn prepare(
     *verified_hash = None;
     *inline_bytes = None;
     *open = None;
+    **attachment = reader.sized(attachment)?;
     match resolved {
         Availability::Present(place) => {
-            // The hash names the bytes; a size stated beside it can be wrong.
-            let hash = match place.input {
-                Some(_) => attachment.blob,
-                None => place.blob,
-            };
-            if let Some(hash) = hash {
-                attachment.size = reader.stored_body(&hash)?.or(attachment.size);
-            }
             *availability = ValueState::known("present".into());
             *open = Some(Box::new(ready(&place)?));
         }

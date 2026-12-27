@@ -1033,6 +1033,7 @@ pub fn verification(found: &polylogue_store::verify::Verification, _style: TextS
         found.blobs.checked, found.blobs.bytes, found.blobs.stored_bytes, found.blobs.mismatched
     )
     .expect("writing to a String");
+    out.push_str("not looked for: bodies named only by files inside tool results\n");
     let timing = &found.timings;
     writeln!(
         out,

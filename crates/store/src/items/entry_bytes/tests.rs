@@ -14,7 +14,6 @@ fn plain(key: EntryKey, kind: EntryKind) -> IndexEntry {
         active_path: Some(true),
         branch_point: false,
         at: Some(1_788_256_800_000),
-        body_bytes: Some(0),
         tokens_line: 0,
         tokens_full: 0,
         output_lines: 0,
@@ -40,7 +39,6 @@ fn header() -> IndexEntry {
 
 fn call() -> IndexEntry {
     IndexEntry {
-        body_bytes: Some(60),
         tokens_line: 12,
         tokens_full: 27,
         action: Some(ToolAction::Shell),
@@ -66,14 +64,14 @@ fn header_and_call_store_the_documented_bytes() {
             0x80, 0x59, // flags: context tokens, active path known and on it, time
             0x10, // header kind, written by the model
             0x80, 0xb4, 0xca, 0xc6, 0x8b, 0x68, // time, zigzag
-            0x00, 0x14, 0x00, // body bytes, line tokens, full minus line
+            0x14, 0x00, // line tokens, full minus line
             0xdc, 0x0b, // context tokens
         ]
     );
     let mut expected = vec![
         0x0d, // flags: block, action, target
         0x04, // call kind
-        0x02, 0x3c, 0x0c, 0x1e, // block, body bytes, line tokens, full minus line zigzag
+        0x02, 0x0c, 0x1e, // block, line tokens, full minus line zigzag
         0x00, // shell
         0x0a, // target length
     ];
@@ -140,7 +138,6 @@ fn an_event_entry_round_trips_with_its_typed_facts() {
     event.written_by = WrittenBy::Harness;
     event.active_path = None;
     event.at = Some(-5);
-    event.body_bytes = Some(300);
     event.tokens_line = 8;
     event.tokens_full = 8;
     event.event_kind = Some("compaction".into());
@@ -220,7 +217,6 @@ prop_compose! {
             any::<u64>(),
             any::<u64>(),
             any::<u64>(),
-            any::<u64>(),
             prop::option::of(prop::sample::select(ToolAction::ALL.to_vec())),
             prop::option::of(".{0,40}"),
             prop::option::of("[a-z_0-9]{1,20}"),
@@ -239,11 +235,10 @@ prop_compose! {
         header.boundary = (prompt_kind == Some(PromptKind::CompactionSummary))
             .then_some(Boundary::CompactionSummary);
         let mut entries = vec![header.clone()];
-        for (kind, block, body, line, full, lines, action, target, call_id) in blocks {
+        for (kind, block, line, full, lines, action, target, call_id) in blocks {
             entries.push(IndexEntry {
                 key: EntryKey::Message { message: id.clone(), block },
                 kind,
-                body_bytes: Some(body),
                 tokens_line: line,
                 tokens_full: full,
                 output_lines: lines,

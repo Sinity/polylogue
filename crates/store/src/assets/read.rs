@@ -42,7 +42,7 @@ pub struct AttachmentResolution {
     pub message: MessageId,
     pub block: usize,
     pub attachment_index: usize,
-    /// The attachment as its message states it.
+    /// The attachment as a record of its message shows it.
     pub source: Attachment,
     /// The body it names, when that is stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -241,6 +241,21 @@ impl Reader<'_> {
         Ok(())
     }
 
+    /// `file` as a record shows it: `size` is the length of the body it
+    /// names once that is stored, and `stated_size` keeps what the source
+    /// says where that differs or the body is absent.
+    pub fn sized(&self, file: &Attachment) -> Result<Attachment> {
+        let mut file = file.stated();
+        if let Some(hash) = file.blob {
+            match self.stored_body(&hash)? {
+                Some(length) if file.size == Some(length) => {}
+                Some(length) => file.stated_size = Some(file.size.replace(length)),
+                None => file.stated_size = file.size.map(Some),
+            }
+        }
+        Ok(file)
+    }
+
     /// `file` with the length of its stored body, or, when the body it names
     /// is not here, without that name. A statement keeps the name, so the
     /// body is found whenever it arrives.
@@ -357,7 +372,7 @@ impl Reader<'_> {
         mut export: Option<&mut AttachmentExport>,
     ) -> Result<AttachmentResolution> {
         let conn = self.conn()?;
-        let statement = source;
+        let statement = &source.stated();
         let source = &self.as_stored(statement)?;
         let origin = supplier.origin.as_str();
         let prompt_rule = polylogue_sources::origin::attachment_rule(origin).prompt_revision();
@@ -578,7 +593,7 @@ impl Reader<'_> {
             message: message.clone(),
             block,
             attachment_index,
-            source: statement.clone(),
+            source: self.sized(statement)?,
             stored: source.blob,
             alternate_blob,
             state,

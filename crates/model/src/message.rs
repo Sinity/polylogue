@@ -1,4 +1,4 @@
-use crate::{Block, MessageId, SessionId, Timestamp, Usage};
+use crate::{Attachment, Block, MessageId, SessionId, Timestamp, Usage};
 use serde::{Deserialize, Serialize};
 
 stored_names! {
@@ -333,11 +333,25 @@ pub struct ApiError {
 }
 
 impl Message {
+    /// The message as its source states it: a record can show the stored
+    /// length of a file in place of the stated one.
+    pub fn stated(&self) -> std::borrow::Cow<'_, Self> {
+        let mut files = self.blocks.iter().flat_map(Block::attachments);
+        if files.all(|file| file.stated_size.is_none()) {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut stated = self.clone();
+        for file in stated.blocks.iter_mut().flat_map(Block::attachments_mut) {
+            *file = Attachment::stated(file);
+        }
+        std::borrow::Cow::Owned(stated)
+    }
+
     /// BLAKE3 of the source value's canonical JSON, the message version
     /// identity used by storage. Block selection never redefines it. Stored
     /// versions are checked against it on read, so its bytes carry no tag.
     pub fn content_hash(&self) -> Result<crate::BlobHash, serde_json::Error> {
-        canonical_json::canonical_json(self)
+        canonical_json::canonical_json(&*self.stated())
             .map(|bytes| crate::BlobHash::of(&bytes))
             .map_err(serde::ser::Error::custom)
     }
@@ -350,7 +364,7 @@ impl Message {
         if self.blocks.is_empty() {
             return Ok(None);
         }
-        canonical_json::canonical_json(&self.blocks)
+        canonical_json::canonical_json(&self.stated().blocks)
             .map(|bytes| Some(crate::BlobHash::of(&bytes)))
             .map_err(serde::ser::Error::custom)
     }

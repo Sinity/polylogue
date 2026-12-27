@@ -12,8 +12,17 @@ fn a_body_that_arrives_after_the_message_naming_it_is_found() {
     let mut message = text_message("m", "s", Role::User, "see the file", None);
     message.blocks.push(Block::File(Attachment {
         blob: Some(hash),
+        size: Some(9),
         ..Attachment::default()
     }));
+    let version = message.content_hash().unwrap();
+    // The version of the message as a record shows it, and its two sizes.
+    let shown = |file: Attachment| {
+        let sizes = (file.size, file.stated_size);
+        let mut shown = message.clone();
+        shown.blocks[1] = Block::File(file);
+        (shown.content_hash().unwrap(), sizes)
+    };
     w.store_reading(
         batch("i", Route::Live, 0, vec![row(0, message.clone())], &["s"]),
         None,
@@ -49,6 +58,7 @@ fn a_body_that_arrives_after_the_message_naming_it_is_found() {
         absent.refusals,
         [format!("the body it names is not stored: {hash}")]
     );
+    assert_eq!(shown(absent.source), (version, (Some(9), Some(Some(9)))));
     let named = missing();
     assert_eq!(named.len(), 1);
     assert_eq!(named[0].0, format!("message:{}", message.id));
@@ -64,5 +74,6 @@ fn a_body_that_arrives_after_the_message_naming_it_is_found() {
     let present = resolve();
     assert_eq!(present.state, AttachmentState::Available);
     assert_eq!(present.inline_blob(), Some(hash));
+    assert_eq!(shown(present.source), (version, (Some(5), Some(Some(9)))));
     assert_eq!(missing(), []);
 }

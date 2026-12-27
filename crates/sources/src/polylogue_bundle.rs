@@ -224,8 +224,11 @@ impl ExportParser for Bundle {
                         agreeing_blocks: copy.agreeing_blocks,
                     });
                 }
-                sink.push_message(polylogue_model::IdKind::Native, record.message)
-                    .attributes = polylogue_model::MessageAttributes {
+                sink.push_message(
+                    polylogue_model::IdKind::Native,
+                    record.message.stated().into_owned(),
+                )
+                .attributes = polylogue_model::MessageAttributes {
                     owner: Some(record.owner),
                     declared_injections: record
                         .injections
@@ -263,7 +266,15 @@ impl ExportParser for Bundle {
                 "event"
             }
             Record::Document(record) => {
-                sink.push_document(record.document);
+                let mut document = record.document;
+                for file in document
+                    .blocks
+                    .iter_mut()
+                    .flat_map(polylogue_model::Block::attachments_mut)
+                {
+                    *file = file.stated();
+                }
+                sink.push_document(document);
                 "document"
             }
             Record::Link(record) => {

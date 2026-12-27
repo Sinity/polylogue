@@ -778,6 +778,7 @@ fn attachment(a: &Json, direction: AttachmentDirection, bytes: AttachmentBytes) 
         size: stored
             .and_then(|(_, size)| size)
             .or_else(|| a.u64("size_bytes")),
+        stated_size: None,
         blob: stored.map(|(hash, _)| hash),
         failure,
         url: a.text("url").map(str::to_owned),

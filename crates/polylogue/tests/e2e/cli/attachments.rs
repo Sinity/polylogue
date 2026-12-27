@@ -954,57 +954,53 @@ fn an_absent_body_and_a_wrong_size_read_alike_through_every_route() {
     import(&first, &capture);
     check(&first);
 
-    let bundle = root.join("bundle");
-    std::fs::create_dir(&bundle).unwrap();
-    let pack = root.join("evidence.pack");
-    let written = [
-        cli(
-            &first,
-            &[
-                "--json",
-                "session:grok:files",
-                "read",
-                "--format",
-                "jsonl",
-                "--to",
-                bundle.to_str().unwrap(),
-            ],
-        ),
-        cli(&first, &["--json", "dev", "pack", pack.to_str().unwrap()]),
-    ];
-    for out in &written {
+    // The version, body and sizes of each file an archive writes out.
+    let export = |env: &crate::Fixture, name: &str| {
+        let bundle = root.join(name);
+        std::fs::create_dir(&bundle).unwrap();
+        let to = bundle.to_str().unwrap();
+        let read = ["--json", "session:grok:files", "read", "--format", "jsonl"];
+        let out = cli(env, &[&read[..], &["--to", to]].concat());
         assert_eq!(out.status.code(), Some(0), "{out:?}");
-    }
-    let names: Vec<_> = std::fs::read_dir(bundle.join("blobs"))
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .collect();
-    assert_eq!(names, [stored.to_string()]);
-    let stated: Vec<_> = std::fs::read_to_string(bundle.join("records.jsonl"))
-        .unwrap()
-        .lines()
-        .filter_map(|line| match serde_json::from_str(line).unwrap() {
-            Record::Message(row) => Some(row.message.blocks),
-            _ => None,
-        })
-        .flatten()
-        .filter_map(|block| match block {
-            Block::File(file) => Some((file.blob, file.size)),
-            _ => None,
-        })
-        .collect();
+        let names: Vec<_> = std::fs::read_dir(bundle.join("blobs"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, [stored.to_string()]);
+        let mut files = Vec::new();
+        for line in std::fs::read_to_string(bundle.join("records.jsonl"))
+            .unwrap()
+            .lines()
+        {
+            if let Record::Message(row) = serde_json::from_str(line).unwrap() {
+                for block in row.message.blocks {
+                    if let Block::File(file) = block {
+                        let body = (file.blob, file.size, file.stated_size);
+                        files.push((row.source_version, body));
+                    }
+                }
+            }
+        }
+        files
+    };
+    let written = export(&first, "bundle");
+    let bodies: Vec<_> = written.iter().map(|(_, body)| *body).collect();
     assert_eq!(
-        stated,
+        bodies,
         [
-            (Some(absent), Some(7)),
-            (Some(stored), Some(99)),
-            (Some(stored), Some(18))
+            (Some(absent), Some(7), Some(Some(7))),
+            (Some(stored), Some(18), Some(Some(99))),
+            (Some(stored), Some(18), None)
         ]
     );
-    for (name, source) in [("bundle", &bundle), ("pack", &pack)] {
+    let pack = root.join("evidence.pack");
+    let out = cli(&first, &["--json", "dev", "pack", pack.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    for (name, source) in [("bundle", root.join("bundle")), ("pack", pack)] {
         let env = crate::Fixture::under(&root.join(format!("from-{name}")));
         let _daemon = start_daemon(&env);
-        import(&env, source);
+        import(&env, &source);
         check(&env);
+        assert_eq!(export(&env, &format!("again-{name}")), written);
     }
 }
