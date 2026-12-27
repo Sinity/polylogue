@@ -311,6 +311,7 @@ pub(super) struct Worker {
     last: Option<polylogue_model::BlobHash>,
     empty: Option<Evaluator>,
     health: Health,
+    firings: polylogue_store::read::LastFirings,
 }
 
 fn next_due(checkpoint: &Checkpoint) -> Option<i64> {
@@ -354,7 +355,7 @@ impl Worker {
         let annotations =
             crate::daemon::query::annotations::list(&reader, "kind:notice_rule", &context)
                 .map_err(|e| e.to_string())?;
-        let firings = reader.last_firings()?;
+        let firings = self.firings.read(&reader)?;
         let mut rules = Vec::new();
         let mut held = Vec::new();
         let mut unusable = Vec::new();

@@ -164,6 +164,33 @@ workflow runs the whole `cargo xtask check` including all-target Clippy on maste
 uploads available JUnit reports as `junit-test`. Use
 `gh run list --workflow check.yml` to find those runs.
 
+### Runtime diagnostics
+
+Pipe `polylogue status --details --json | cargo xtask bench flight --out DIR`
+to a fresh private directory. Open `perfetto.json` in a local Perfetto UI.
+Each lane holds one sampled request. Inspect its arguments for stage totals,
+CPU, time off CPU and SQLite waits. `latency.json` contains all outcome
+histograms. The source status also contains private material. Keep it local.
+
+`bench pair` uses the ordinary differential figures for CPU, peak memory,
+reads, writes and time. When the paired interval lies above one with at
+least 95% coverage for a resource cost or comparable latency, the command
+exports both arms' available final flight samples under `before-N` and
+`after-N`. This adds no reruns and starts no system profiler. For detailed
+attribution use the existing bounded `bench profile` or writer profile on
+an isolated reproduction. Writer profiles group unexpanded SQL and include
+VM work, scans, sorts and plans. These files stay private. A remote
+OpenTelemetry collector would add an export boundary without supplying
+the SQLite counters or the thread clocks.
+
+`cargo xtask bench scale --out DIR` compares a full delivery history read
+and the actual incremental firing query on in-memory histories of 256 to
+16,384 rows. Each has one matching final row. `observations.jsonl` contains
+VM step counts, `plans.json` includes the planner choices. More than twice
+the initial work for a fixed one-commit increment is a regression. This
+checks query scaling independently of host load. It cannot establish live
+daemon throughput.
+
 ### Measuring a stored archive
 
 Use `bench pair` and `bench compare` for two builds, including builds on

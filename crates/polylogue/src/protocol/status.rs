@@ -241,10 +241,41 @@ pub struct Answer {
     /// oldest first, with the time in each named stage, longest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slow_reads: Vec<SlowRead>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flight: Option<Flight>,
     /// With `--details`: each budgeted component's fixed size and what it
     /// holds now, and the process's memory as the kernel counts it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<Memory>,
+}
+
+/// Process-local operation distributions and bounded diagnostic samples.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Flight {
+    pub completed: u64,
+    pub latency: Vec<Latency>,
+    pub samples: std::collections::VecDeque<Sample>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Latency {
+    pub operation: String,
+    pub outcome: String,
+    /// Power-of-two microsecond intervals, with tails folded into the end bins.
+    pub buckets: [u64; 32],
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Sample {
+    pub id: u64,
+    pub operation: String,
+    pub outcome: String,
+    pub start_us: u64,
+    pub wall_us: u64,
+    pub cpu_us: Option<u64>,
+    pub sqlite_steps: Option<u64>,
+    pub busy_us: Option<u64>,
+    pub stages_us: BTreeMap<String, u64>,
 }
 
 /// Memory against its fixed sizes (docs/operations.md, Memory).

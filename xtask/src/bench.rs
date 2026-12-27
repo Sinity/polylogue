@@ -25,6 +25,7 @@ mod profile;
 mod readers;
 mod reads;
 mod results;
+mod runtime;
 mod sample;
 mod start;
 mod synth;
@@ -172,6 +173,16 @@ pub struct Bench {
 
 #[derive(Debug, clap::Subcommand)]
 pub enum BenchCommand {
+    /// Export only daemon measurements from status --details --json on stdin.
+    Flight {
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Compare SQLite work at geometric delivery history sizes.
+    Scale {
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// List a population (ROOT/home and ROOT/exports): files and bytes by
     /// origin, format era, size band and compression, the largest groups per
     /// origin, and the exports with what they share.
@@ -402,10 +413,19 @@ fn pair(
             eprintln!("pair {}/{pairs}, {label}: {}", index + 1, path.display());
         }
         // Refuse a mismatched or regressed pair before paying for another.
-        comparison = Some(compare::compare(
-            &compare::load_set(&dir.join(&arms[0].0))?,
-            &compare::load_set(&dir.join(&arms[1].0))?,
-        )?);
+        let a = compare::load_set(&dir.join(&arms[0].0))?;
+        let b = compare::load_set(&dir.join(&arms[1].0))?;
+        let report = compare::compare(&a, &b)?;
+        if index + 1 == pairs && runtime::regression(&report) {
+            for (label, runs) in [("before", &a), ("after", &b)] {
+                for (pair, run) in runs.iter().enumerate() {
+                    if let Some(flight) = run.final_status.get("flight") {
+                        runtime::capture(&dir.join(format!("{label}-{pair}")), flight)?;
+                    }
+                }
+            }
+        }
+        comparison = Some(report);
     }
     let comparison = comparison.ok_or("at least one pair is required")?;
     let path = dir.join("comparison.json");
@@ -420,6 +440,8 @@ fn pair(
 
 pub fn execute(options: Bench) -> ExitCode {
     let result = match options.command {
+        BenchCommand::Flight { out } => runtime::flight(&out),
+        BenchCommand::Scale { out } => runtime::scale(&out),
         BenchCommand::Inventory {
             root,
             discover,

@@ -141,6 +141,26 @@ Pure writes, including imports, await their committed result without a read dead
 
 A stopped read names the stage that ran out and reports elapsed time for the named stages it reached. A page or similarity stage suggests a shorter query only when the query has no top-level time bound on its unit's main time field. Other stages, and queries already bounded in time, say "rerun with `--deadline none`, or narrow to one session", unless the read ran a query that ranks its rows or stopped before its query was lowered: that read says "narrow to one session or a shorter time range" and is not offered without a deadline ([query.md](query.md#deadlines)). Recall and briefs give that same hint without a query-shaped suggestion, including when an inner page or similarity stage stopped.
 
+The JSON from `status --details` includes `flight`. Its latency histograms
+count requests through the daemon dispatcher from entry through the send
+attempt. Declared operation and outcome select the row. Bucket i counts wall
+times in [2^i, 2^(i+1)) microseconds, with shorter times in bucket zero and
+overflow in bucket 31. Counters start with the process. The latest 64 samples
+cover missed finite read budgets, unsuccessful or degraded replies and one
+baseline request in sixteen. Use the histogram for distributions, since the
+sample deliberately overrepresents exceptions.
+
+A sample's process-local ID links its elapsed time, dispatcher thread CPU,
+SQLite progress, busy-handler sleeps and stage totals. Thread CPU excludes
+work on other threads. Subtracting it from wall time estimates time off CPU,
+including preemption. Connection checkout includes waiting for a reader.
+Busy time includes scheduling delay and overlaps the active stage. A missing
+measurement is unknown. SQLite progress advances in thousands of VM steps.
+Brief preparation ends early to leave time for delivery. Its separate stop
+and cancellation still charge work to the request. Stage totals include
+repeated visits and give no ordering. The ring stores no supplied request ID,
+argument, binding, SQL or answer text. See [export](testing.md#runtime-diagnostics).
+
 When a paged read with a default or caller-supplied deadline (including a waiting listing) reaches its class budget or fails at its deadline, the daemon writes a slow read record to its journal and recent log (`polylogue status --log`). The record gives the operation, request identifier or a short hash of a caller-supplied identifier, whether the reply failed or was degraded, total daemon time, SQLite steps and the total time in each named stage, longest first. Checkout is named apart from its parts: `waiting for a free reader` when every reader is taken, and `opening a reader connection` when no idle one can be reused. Time a line spends outside its steps' named stages is named after the step's verb (`send`, `note`, `read`), and before the steps `resolving the selection`. Opening the snapshot is measured at its first use. Query history acknowledgements include waiting for the query writer to accept and commit the record. Encoding and sending the final reply have their own stages. A failed send counts as a failure. SQLite steps count virtual machine work. Stage times include any waits within the stage and do not identify their cause. The daemon also keeps the latest 32 slow reads in memory, the record's fields without its statements; `status` returns them as `slow_reads`, and its view shows them under `SLOW READS` with `--details` or `--log`, newest first, in the record's words.
 
 For a session page, the stages distinguish resolving the read, composing its session parts, selecting the message window and page positions, preparing the header, laying out page entries, and checking archive coverage for the reply.

@@ -448,7 +448,9 @@ pub(crate) fn answer(
     let started = std::time::Instant::now();
     let timing = std::cell::OnceCell::new();
     let send_until = std::cell::Cell::new(None);
+    let flight = super::execution::flight::Request::start();
     let request = &scoped(request, caller);
+    let mut operation_name = "refused";
     let permit = match daemon.requests.enter() {
         Ok(permit) => permit,
         Err(failure) => {
@@ -460,6 +462,7 @@ pub(crate) fn answer(
     };
     let answer = match accept(request) {
         Ok((row, operation)) => {
+            operation_name = row.name;
             let events = Transport {
                 output: RefCell::new(&mut *output),
             };
@@ -490,6 +493,21 @@ pub(crate) fn answer(
         limit.scope(|| ReadLimit::set_stage("sending reply"));
     }
     let sent = output.answer(answer, send_until.get());
+    flight.finish(
+        operation_name,
+        if sent.is_err() {
+            "unsent"
+        } else if deadline {
+            "deadline"
+        } else if failed {
+            "failed"
+        } else if degraded {
+            "degraded"
+        } else {
+            "ok"
+        },
+        timing.get(),
+    );
     if let Some((limit, budget)) = timing.into_inner()
         && let Some(message) = super::execution::read_record(
             started.elapsed(),

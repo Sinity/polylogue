@@ -117,6 +117,7 @@ fn answer() -> Answer {
         threads: Vec::new(),
         slow_statements: Vec::new(),
         slow_reads: Vec::new(),
+        flight: None,
         memory: None,
     }
 }

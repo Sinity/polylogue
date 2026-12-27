@@ -1,0 +1,30 @@
+use super::*;
+
+#[test]
+fn one_new_delivery_has_bounded_work_while_the_scan_grows() {
+    let a = workloads(256).unwrap();
+    let b = workloads(16384).unwrap();
+    assert!(b[0].1 > 32 * a[0].1);
+    assert!(b[1].1 <= 2 * a[1].1);
+}
+
+#[test]
+fn trace_omits_status_content_and_unknown_cpu_stays_unknown() {
+    let t=trace(&json!({"samples":[{"id":7,"operation":"rows","wall_us":42,"start_us":12,"sql":"secret","request":"secret","stages_us":{"page":35}}]})).unwrap();
+    assert!(!t.to_string().contains("secret"));
+    let event = &t["traceEvents"][0];
+    assert_eq!(event["args"]["stages_us"]["page"], 35);
+    assert!(event["args"]["off_cpu_us"].is_null());
+    assert_eq!(event["dur"], 42);
+}
+
+#[test]
+fn export_needs_a_paired_cost_increase_with_an_interval() {
+    let mut report = json!({"paired":true,"figures":[{"figure":"read_bytes","verdict":"B higher","coverage":0.97}]});
+    assert!(regression(&report));
+    report["figures"][0]["coverage"] = json!(0.75);
+    assert!(!regression(&report));
+    report["figures"][0]["coverage"] = json!(0.97);
+    report["figures"][0]["figure"] = json!("messages");
+    assert!(!regression(&report));
+}

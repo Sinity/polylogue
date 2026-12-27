@@ -390,3 +390,26 @@ fn short_cached_statements_charge_only_their_own_request() {
     assert_eq!(run(500), 500 * one);
     assert_eq!(run(1), one);
 }
+
+#[test]
+fn reserved_read_reports_work_without_spending_the_reply_deadline() {
+    let parent = ReadLimit::new(Duration::from_secs(30), Default::default()).with_statement_costs();
+    let child = parent.child_until(Instant::now() + Duration::from_secs(10));
+    let conn = Connection::open_in_memory().unwrap();
+    child.scope(|| {
+        ReadLimit::set_stage("brief details");
+        child.install(&conn).unwrap();
+        let sum: i64 = conn.query_row(
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<10000) SELECT sum(x) FROM n",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(sum, 50_005_000);
+    });
+    child.stop_by(Instant::now());
+    assert!(child.check().is_err());
+    parent.check().unwrap();
+    assert!(parent.sqlite_steps() > 0);
+    assert!(parent.statement_steps() > 0);
+    assert_eq!(parent.stage_timings()[0].0, "brief details");
+}
