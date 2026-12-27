@@ -30,6 +30,7 @@ mod fields;
 mod header;
 mod index;
 mod items;
+pub(crate) use items::action;
 mod usage;
 
 pub mod database;

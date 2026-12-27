@@ -192,6 +192,7 @@ Commands are not about selected rows.
 | `embed` | `embed [--query 'QUERY'] [--yes]` | spending money is an explicit act ([search.md](search.md#semantic-ranking)) |
 | `install` | `install TARGET [--remove] [--dry-run] [--instructions] [--extension-id ID] [--program NAME]` | wires Polylogue into a harness, Chrome, a shell or Google Drive ([installing.md](installing.md#installing)) |
 | `demo` | `demo DIR` | builds the Morrow sample archive ([installing.md](installing.md#demo)) |
+| `corpus` | `corpus create NAME\|DIR [--dataset NAME]` · `corpus list` · `corpus datasets [NAME]` | makes and lists separate archives of other people's traces, which `--corpus` selects on any line ([corpora.md](corpora.md)) |
 | `rebuild-index` | `rebuild-index` | builds a replacement index from stored inputs while the installed one serves, then installs it ([installing.md](installing.md)) |
 | `daemon` | `daemon [--until-idle] [--no-sources]` | the background service ([operations.md](operations.md#the-daemon)) |
 | `mcp` | `mcp` | the MCP server over stdio ([agents.md](agents.md#mcp-server)) |
@@ -234,6 +235,7 @@ One name per concept, on every verb and command that has the concept.
 | how a page enters briefs | `--brief off\|contents\|full` | `note --as page` |
 | the dimension of a comparison | `--on DIMENSION` | `judge` |
 | a reason | `--reason TEXT` | `withdraw`, `judge`, `answer` |
+| the archive of external traces | `--corpus NAME\|DIR` | every line and command |
 | input structure | `--origin NAME` | `import` of files |
 | a feed position | `--after POSITION` | `dev feed` |
 | changed since (time) | `--since TIME` | `import` of a provider, `dev schema infer` |

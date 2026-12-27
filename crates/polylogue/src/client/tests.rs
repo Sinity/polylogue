@@ -112,6 +112,7 @@ fn a_caller_that_stops_at_an_event_reads_no_further() {
 fn an_async_caller_that_cancels_hangs_up_its_connection() {
     let dir = tempfile::tempdir().unwrap();
     let address = Address {
+        corpus: None,
         archive: polylogue_store::paths::HomePaths::of(dir.path()),
         socket: dir.path().join("daemon.sock"),
     };
@@ -171,6 +172,7 @@ fn a_call_cancelled_before_the_daemon_listens_ends_and_never_reaches_it() {
     let dir = tempfile::tempdir().unwrap();
     let (_archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
     let address = Address {
+        corpus: None,
         archive: polylogue_store::paths::HomePaths::of(dir.path()),
         socket: dir.path().join("daemon.sock"),
     };
@@ -263,6 +265,7 @@ fn an_expired_parent_prevents_sending_even_to_a_ready_socket() {
     for target in [
         Target::Socket(path.clone()),
         Target::Daemon(Address {
+            corpus: None,
             archive: HomePaths::of(dir.path()),
             socket: path.clone(),
         }),

@@ -50,6 +50,7 @@
 //! limit are embedded. SVG and HTML remain links. Multiple tool-result
 //! attachments have separate prepared data keyed by source reference,
 //! original block ordinal and attachment position.
+pub mod commands;
 pub mod csv;
 mod encode;
 pub mod html;

@@ -4,8 +4,7 @@
 //! Hermes session the relay plugin exported, so with the profile whose home
 //! holds the file the event belongs to that session.
 
-mod step;
-
+use crate::atif::step;
 use crate::fields::ExpectedType as T;
 use polylogue_model::JsonExt;
 
@@ -18,16 +17,14 @@ use polylogue_model::{Document, DocumentId, DocumentPurpose, NativeId, Origin};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+/// A trajectory the relay plugin wrote: by the plugin's file name, or an ATIF
+/// document in a Hermes home. Any other ATIF document is [`crate::atif`]'s.
 pub(super) fn recognize(path: &Path, head: &[u8]) -> bool {
     path.extension().is_some_and(|s| s == "json")
-        && ((crate::document::first_key(head) == Some("schema_version")
-            && head
-                .iter()
-                .position(|b| *b == b':')
-                .is_some_and(|i| head[i + 1..].trim_ascii_start().starts_with(b"\"ATIF-v")))
-            || path
-                .file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with("trajectory-")))
+        && (path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("trajectory-"))
+            || (super::observer::profile(path).is_some() && crate::atif::states_version(head)))
 }
 
 pub(super) fn open(path: &Path) -> Parse {
@@ -269,7 +266,7 @@ impl ExportParser for Trajectory {
             return Ok(());
         }
         sink.records.fields("atif_step", &value, &STEP);
-        let (blocks, mut limits) = step::blocks(&value);
+        let (blocks, mut limits) = step::blocks(&value, super::action);
         if !matches!(value.str("source"), Some("system" | "user" | "agent")) {
             limits.push("unrecognized source role remains a source descriptor");
         }

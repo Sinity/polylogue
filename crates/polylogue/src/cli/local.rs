@@ -14,9 +14,22 @@ use std::process::ExitCode;
 pub fn daemon(arguments: arguments::Daemon, call: &LocalCall<'_>) -> Result<ExitCode, ExitCode> {
     let startup = (call.startup)()?;
     let json = call.parsed.json;
+    let corpus = startup.client.paths.corpus.as_ref();
+    if arguments.until_unused && corpus.is_none() {
+        return Err(fail(
+            call.output,
+            json,
+            polylogue_model::Code::BadRequest,
+            "--until-unused needs --corpus",
+        ));
+    }
     let run = crate::daemon::server::DaemonRun {
-        captures: !arguments.no_sources,
+        // A corpus reads what it is given and finds nothing by itself.
+        captures: !arguments.no_sources && corpus.is_none(),
         prepared_index: arguments.prepared_index,
+        while_used: corpus
+            .filter(|_| arguments.until_unused)
+            .map(|corpus| corpus.directory.clone()),
         lifetime: if arguments.until_idle {
             polylogue_engine::Lifetime::UntilIdle
         } else {

@@ -223,9 +223,10 @@ pub(super) enum Walked {
 pub(super) fn walk(
     path: &Path,
     archive: &HomePaths,
-    origin: Option<&str>,
+    options: &crate::ImportOptions,
     sink: &mut dyn FnMut(Walked) -> std::io::Result<()>,
 ) -> std::io::Result<Vec<(PathBuf, std::io::Error)>> {
+    let origin = options.origin.as_deref();
     let mut paths = Vec::new();
     let directory = path.is_dir();
     let root = if directory {
@@ -239,6 +240,16 @@ pub(super) fn walk(
     let mut pending = Vec::new();
     for path in paths {
         check_current()?;
+        if directory && options.refuse_links && path.is_symlink() {
+            refused.push((
+                path,
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "a symbolic link in the directory is not followed into a corpus; import the file it leads to by its own path",
+                ),
+            ));
+            continue;
+        }
         let read = prepare_source(path.clone(), archive);
         match read {
             Ok(file) => pending.push(file),

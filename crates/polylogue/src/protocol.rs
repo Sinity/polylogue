@@ -570,13 +570,16 @@ pub fn person_line(request: &command_surface::RunnableRequest) -> String {
                 .as_array()
                 .is_some_and(|items| !items.is_empty())
         });
-    if !empty_line && let Ok(line) = crate::commands::declarations().cli_command(request) {
+    if !empty_line
+        && let Ok(line) =
+            polylogue_render::commands::cli_command(crate::commands::declarations(), request)
+    {
         return line;
     }
-    format!(
+    polylogue_render::commands::in_this_archive(format!(
         "polylogue --request {}",
         polylogue_render::shell_quote(&serde_json::to_string(request).expect("request serializes"))
-    )
+    ))
 }
 
 /// A failure's suggestion as one line; the query tests compare it.

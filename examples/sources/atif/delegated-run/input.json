@@ -1,0 +1,22 @@
+{
+  "schema_version": "ATIF-v1.7",
+  "agent": {"name": "synthetic-agent", "version": "2.1", "model_name": "model-a"},
+  "session_id": "run-7",
+  "trajectory_id": "main-7",
+  "steps": [
+    {"step_id": 1, "timestamp": "2026-03-01T10:00:00Z", "source": "user", "message": "Count the lines"},
+    {"step_id": 2, "timestamp": "2026-03-01T10:00:05Z", "source": "agent", "model_name": "model-b", "reasoning_effort": "high",
+     "message": "Counting now", "reasoning_content": "wc will do",
+     "tool_calls": [{"tool_call_id": "c1", "function_name": "bash_command", "arguments": {"command": "wc -l notes.txt"}},
+                    {"tool_call_id": "c2", "function_name": "delegate_task", "arguments": {"goal": "check"}}],
+     "observation": {"results": [{"source_call_id": "c1", "content": "12 notes.txt"},
+                                 {"source_call_id": "c2", "subagent_trajectory_ref": [{"trajectory_id": "check", "trajectory_path": "../../../etc/passwd"}]}]},
+     "metrics": {"prompt_tokens": 500, "cached_tokens": 100, "completion_tokens": 40, "cost_usd": 0.01}},
+    {"step_id": 3, "timestamp": "2026-03-01T10:00:09Z", "source": "agent", "llm_call_count": 0, "message": "Run closed"}
+  ],
+  "final_metrics": {"total_prompt_tokens": 500, "total_steps": 3},
+  "subagent_trajectories": [
+    {"schema_version": "ATIF-v1.7", "trajectory_id": "check", "agent": {"name": "synthetic-checker", "version": "1", "model_name": "model-a"},
+     "steps": [{"step_id": 1, "timestamp": "2026-03-01T10:00:06Z", "source": "agent", "message": "Twelve is right"}]}
+  ]
+}

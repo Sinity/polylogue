@@ -543,9 +543,11 @@ fn ranking(
                         polylogue_reading::operation::new_run_id().to_string(),
                     );
                     lines.push(
-                        crate::commands::declarations()
-                            .cli_command(&request)
-                            .map_err(polylogue_store::StoreError::internal)?,
+                        polylogue_render::commands::cli_command(
+                            crate::commands::declarations(),
+                            &request,
+                        )
+                        .map_err(polylogue_store::StoreError::internal)?,
                     );
                 }
                 pair.judge = lines;

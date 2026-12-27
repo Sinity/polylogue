@@ -530,6 +530,8 @@ pub struct DaemonRun {
     pub captures: bool,
     pub prepared_index: Option<String>,
     pub lifetime: polylogue_engine::Lifetime,
+    /// The corpus whose clients it serves, to stop after the last of them.
+    pub while_used: Option<PathBuf>,
 }
 
 /// Why `serve` failed: before the daemon served its socket, or while it ran.
@@ -771,6 +773,10 @@ fn serve_owned(
     steps.next("starting the web reader");
     let web = crate::web::start(Arc::clone(&runtime.daemon));
     drop(steps);
+    if let Some(corpus) = &run.while_used {
+        crate::corpus::stop_when_unused(corpus, Arc::downgrade(&runtime.daemon))
+            .map_err(ServeFailure::Start)?;
+    }
     owner.progress.publish(super::phase::Phase::Serving);
     supervisor
         .run(runtime, server, web)

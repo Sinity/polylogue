@@ -320,6 +320,7 @@ pub enum Kind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ShapeKey {
+    Agent,
     Characters,
     ChatMessages,
     #[serde(rename = "chunkedPrompt")]
@@ -337,8 +338,10 @@ pub(crate) enum ShapeKey {
     #[serde(rename = "resourceSpans")]
     ResourceSpans,
     Responses,
+    SchemaVersion,
     #[serde(rename = "sessionId")]
     SessionId,
+    Steps,
     Turns,
     Uuid,
     Version,

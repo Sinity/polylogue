@@ -760,9 +760,7 @@ fn follow_up_text(options: EncodeOptions<'_>, call: &ReadyCall) -> io::Result<St
     let commands = options.commands.ok_or_else(|| {
         io::Error::other("rendering a ready call requires operation declarations")
     })?;
-    commands
-        .follow_up(options.via, &call.request)
-        .map_err(io::Error::other)
+    crate::commands::follow_up(commands, options.via, &call.request).map_err(io::Error::other)
 }
 fn git_observation(observation: &polylogue_model::read::GitObservation) -> String {
     use polylogue_model::read::GitObservation::*;

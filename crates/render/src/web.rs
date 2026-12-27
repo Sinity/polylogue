@@ -112,7 +112,7 @@ pub fn read(
         _ => None,
     };
     let title = query.unwrap_or(title);
-    let command = table.cli_command(request)?;
+    let command = crate::commands::cli_command(table, request)?;
     let position = html! { details class="panel read-position" { summary { "Recorded read position" } dl {
         dt { "Generation" } dd { (&page.snapshot.read_position.index_instance) }
         dt { "Index" } dd { (page.snapshot.read_position.index) }
@@ -280,7 +280,7 @@ fn paging_link(
             html! { a href=(url) rel=(if next {"next"}else{"prev"}) { (label) } }
         }
         Err(_) => {
-            html! { span class="view-state" { (label) ": " code { (table.cli_command(&call.request)?) } } }
+            html! { span class="view-state" { (label) ": " code { (crate::commands::cli_command(table, &call.request)?) } } }
         }
     })
 }

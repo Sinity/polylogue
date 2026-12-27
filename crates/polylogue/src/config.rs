@@ -29,6 +29,12 @@ pub enum Error {
     },
     #[error("Sinex owns the logical day in primary mode")]
     SinexDay,
+    /// The corpus an invocation names cannot be used.
+    #[error("{message}")]
+    Corpus {
+        code: polylogue_model::Code,
+        message: String,
+    },
     #[error("the current directory is unavailable")]
     WorkingDirectory,
 }
@@ -38,6 +44,7 @@ impl Error {
     /// configuration cannot take is `bad_value`.
     pub fn failure(&self) -> command_surface::Failure {
         let code = match self {
+            Self::Corpus { code, .. } => *code,
             Self::File { .. } | Self::WorkingDirectory => polylogue_model::Code::Io,
             Self::Invalid(_) | Self::SinexDay => polylogue_model::Code::BadValue,
         };
@@ -208,6 +215,9 @@ pub struct Paths {
     pub state: PathBuf,
     pub cache: PathBuf,
     pub runtime: PathBuf,
+    /// The corpus whose directory holds all the others but `runtime`, when
+    /// the invocation selects one.
+    pub corpus: Option<crate::corpus::Corpus>,
 }
 impl Paths {
     pub fn resolve(env: &EnvSnapshot) -> Result<Self, Error> {
@@ -253,6 +263,7 @@ impl Paths {
             state,
             cache,
             runtime,
+            corpus: None,
         })
     }
     fn deployment_file(&self) -> PathBuf {
@@ -432,6 +443,8 @@ pub struct Overrides {
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
     pub state_home: Option<PathBuf>,
+    /// The corpus as the invocation names it.
+    pub corpus: Option<OsString>,
 }
 impl Overrides {
     pub fn config_path(&self, paths: &Paths, cwd: &Path) -> PathBuf {
@@ -865,7 +878,11 @@ impl Startup {
         };
         let mode_refusal = mode_refusal(&mode_path);
         let standalone = mode_refusal.is_none();
-        let notices = notices::read(&base.join("notices.toml"))?;
+        let notices = if client.paths.corpus.is_some() {
+            Outlets::default()
+        } else {
+            notices::read(&base.join("notices.toml"))?
+        };
         let prices = read_prices(&base.join("prices.toml"));
         let notification_bus_address = process
             .environment
@@ -898,7 +915,7 @@ impl Startup {
                     .text("VOYAGE_API_KEY")?
                     .map(str::to_string),
             ),
-            embeds_in_background: true,
+            embeds_in_background: client.paths.corpus.is_none(),
             standalone_day: standalone
                 .then(|| client.day.clone().map_err(Error::Invalid))
                 .transpose()?,
@@ -955,6 +972,7 @@ impl Config {
             state: engine.roots.home.join(".local/state"),
             cache: engine.roots.home.join(".cache"),
             runtime: test_runtime(archive),
+            corpus: None,
         };
         Arc::new(Self {
             paths,

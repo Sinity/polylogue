@@ -75,6 +75,7 @@ fn valued_globals_come_from_the_declarations() {
             "deadline",
             "cursor",
             "budget",
+            "corpus",
             "archive",
             "config",
             "listen",

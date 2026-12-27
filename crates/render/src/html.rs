@@ -244,7 +244,7 @@ fn ready(
             "rendering a ready call requires operation declarations",
         )
     })?;
-    let cli = commands.cli_command(&call.request)?;
+    let cli = crate::commands::cli_command(commands, &call.request)?;
     if !reader {
         return Ok(html! { code class="ready-call" { (cli) } });
     }

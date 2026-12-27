@@ -660,6 +660,7 @@ fn import_files(
     let options = polylogue_engine::ImportOptions {
         origin: arguments.origin,
         dry_run: arguments.dry_run,
+        refuse_links: d.config.paths.corpus.is_some(),
         authorship: Some(invocation.authorship.clone()),
     };
     // Preparation holds no serving reader or engine lock. Give foreground
