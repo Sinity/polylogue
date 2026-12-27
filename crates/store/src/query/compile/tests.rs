@@ -1,6 +1,6 @@
 //! Compiler tests that need the compiler's private state: its expression
 //! lowering, a raw connection, the pull-request parser. The public
-//! contract is tested in `tests/contract/query_compile.rs`.
+//! contract is tested in `crates/store-contract/tests/contract/query_compile.rs`.
 
 use super::*;
 use crate::fixture::query_archives::written;

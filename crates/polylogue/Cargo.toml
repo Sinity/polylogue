@@ -6,6 +6,12 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+# main.rs only installs the allocator and calls the library. The e2e
+# target still builds and exercises the executable.
+[[bin]]
+name = "polylogue"
+test = false
+
 # Documentation outside the package that named tests read: a change to one
 # of these files selects those tests in a changed-file test run.
 [package.metadata.devkit.read-by-tests]
