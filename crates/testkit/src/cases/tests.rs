@@ -88,6 +88,16 @@ fn a_case_that_says_something_unknown_twice_or_nothing_is_refused() {
         ),
         (
             "[facts]",
+            "[[file]]\nname = \"again\"\nat = \".claude/projects/-proj/one.jsonl\"\ntext = \"\"\n\n[[way]]\nname = \"w\"\nsteps = [{ write = { file = \"again\" } }]\n\n[facts]",
+            "again is a later contents of its file",
+        ),
+        (
+            "[facts]",
+            "[[way]]\nname = \"w\"\nsteps = [{ append_lines = { file = \"one\", from = 1, to = 1 } }]\n\n[facts]",
+            "no line of one lies after 1",
+        ),
+        (
+            "[facts]",
             "[[way]]\nname = \"w\"\nsteps = [{ fails_at = { point = \"nowhere\" } }]\n\n[facts]",
             "nowhere is no declared fault point",
         ),

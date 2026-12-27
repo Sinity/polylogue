@@ -211,6 +211,8 @@ fn schedule_cases(files: &[File], schedule: &Schedule) -> BTreeSet<&'static str>
             // Only case files name a fault point or write into the archive.
             ScheduleStep::FailsAt { .. }
             | ScheduleStep::KilledAt { .. }
+            | ScheduleStep::NewIndexKilledAt { .. }
+            | ScheduleStep::Shows { .. }
             | ScheduleStep::HeldAt { .. }
             | ScheduleStep::Author { .. }
             | ScheduleStep::LeaveArchive

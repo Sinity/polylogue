@@ -48,8 +48,12 @@ without facts are errors.
   - `{ fails_at = { point, skip } }`: a store that fails at a fault point
     declared in `crates/store/src/fault.rs`. `{ killed_at = { point, skip } }`:
     a store in a process that is killed there. `{ held_at = { point, skip,
-    write } }`: a store held there while a file grows. A point that is not
-    reached is a failure.
+    write } }`: a store held there while a file grows. `{ new_index_killed_at =
+    { point, skip } }`: a new index beside the serving one, in a process that
+    is killed. A point that is not reached is a failure.
+  - `{ append_lines = { file, from, to } }` writes the lines after the first
+    `from` one at a time and stores each before the next.
+  - `{ shows = N }` changes nothing: N sessions with a transcript are shown.
   - `{ author = NAME }` writes a note or a brief. `"leave_archive"` exports
     what was authored and goes on in an empty archive over the same files; a
     read of the archive that was left is a failure. `"bring_authored"`

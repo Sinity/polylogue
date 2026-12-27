@@ -1,0 +1,53 @@
+about = "A session without a time and one from the future are kept and shown beside a dated one"
+
+[[file]]
+name = "dated"
+at = ".claude/projects/-proj/dated.jsonl"
+json_lines = [
+  { type = "user", uuid = "dated-1", sessionId = "dated", timestamp = "2026-12-27T09:00:00Z", message = { role = "user", content = "a question of that day" } },
+  { type = "user", uuid = "dated-2", sessionId = "dated", timestamp = "2026-12-27T09:30:00Z", message = { role = "user", content = "a later question" } },
+]
+
+[[file]]
+name = "undated"
+at = ".claude/projects/-proj/undated.jsonl"
+json_lines = [
+  { type = "user", uuid = "undated-1", sessionId = "undated", message = { role = "user", content = "a question without a time" } },
+]
+
+[[file]]
+name = "future"
+at = ".claude/projects/-proj/future.jsonl"
+json_lines = [
+  { type = "user", uuid = "future-1", sessionId = "future", timestamp = "2099-01-01T00:00:00Z", message = { role = "user", content = "a question from a wrong clock" } },
+]
+
+[[way]]
+name = "the dated session goes on after the others"
+steps = [
+  { write = { file = "future" } },
+  { write = { file = "undated" } },
+  { write = { file = "dated", lines = 1 } },
+  "store",
+  { shows = 3 },
+  { write = { file = "dated" } },
+  "store",
+]
+
+[facts]
+sessions = ["claude-code:dated", "claude-code:undated", "claude-code:future"]
+
+[[facts.session]]
+id = "claude-code:dated"
+texts = ["a question of that day", "a later question"]
+
+[[facts.session]]
+id = "claude-code:undated"
+texts = ["a question without a time"]
+
+[[facts.session]]
+id = "claude-code:future"
+texts = ["a question from a wrong clock"]
+
+[facts.counts]
+messages = 4

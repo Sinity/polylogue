@@ -139,6 +139,11 @@ pub enum ScheduleStep {
     /// A store in a child process that is killed at `point`. The next step
     /// starts from what it left on disk.
     KilledAt { point: &'static str, skip: u32 },
+    /// As [`KilledAt`](ScheduleStep::KilledAt), building a new index beside
+    /// the serving one.
+    NewIndexKilledAt { point: &'static str, skip: u32 },
+    /// Nothing happens: so many sessions with a transcript are shown.
+    Shows { sessions: usize },
     /// A store held at `point` while a file grows to an end.
     HeldAt {
         point: &'static str,
@@ -259,6 +264,8 @@ pub fn store_child() -> ! {
     fault::arm(point, "", Action::StopProcess, skip, 1);
     if let Some(export) = request["import"].as_str() {
         delivery.engine().import(&[export.into()]).ok();
+    } else if request["new_index"] == true {
+        run(delivery.engine(), Run::NewIndex);
     } else {
         delivery.engine().run_until_idle().ok();
     }
@@ -366,6 +373,7 @@ impl Schedule {
             | ScheduleStep::Remove { .. }
             | ScheduleStep::Author { .. }
             | ScheduleStep::LeaveArchive
+            | ScheduleStep::Shows { .. }
             | ScheduleStep::BringAuthored { .. }
             | ScheduleStep::Import {
                 interrupted: false, ..
@@ -653,7 +661,18 @@ impl Delivery<'_> {
                 );
                 self.disarm();
             }
-            ScheduleStep::KilledAt { point, skip } => self.killed_at(point, skip, None),
+            ScheduleStep::KilledAt { point, skip } => {
+                self.killed_at(point, skip, serde_json::json!({}));
+            }
+            ScheduleStep::NewIndexKilledAt { point, skip } => {
+                self.killed_at(point, skip, serde_json::json!({"new_index": true}));
+            }
+            ScheduleStep::Shows { sessions } => {
+                let shown = self
+                    .home
+                    .count("SELECT count(*) AS n FROM session WHERE has_transcript = 1");
+                assert_eq!(shown, sessions as i64, "sessions shown at this step");
+            }
             ScheduleStep::Author { record } => self.author(record),
             ScheduleStep::LeaveArchive => {
                 self.store();
@@ -802,7 +821,9 @@ impl Delivery<'_> {
                     &self.authored_written,
                 );
             }
-            Some((Stop::Killed, point)) => self.killed_at(point, 0, Some(&export)),
+            Some((Stop::Killed, point)) => {
+                self.killed_at(point, 0, serde_json::json!({"import": export}));
+            }
             Some((Stop::Fails, point)) => {
                 fault::arm(point, "", Action::Fail, 0, 1);
                 self.engine().import(&[export]).ok();
@@ -816,10 +837,10 @@ impl Delivery<'_> {
         }
     }
 
-    /// Runs a store, or the import of a file, in a child process and kills
-    /// it at `point`.
+    /// Runs a store in a child process and kills it at `point`. `instead`
+    /// asks for other work: `import` of a file, or a `new_index`.
     #[allow(unsafe_code)]
-    fn killed_at(&mut self, point: &str, skip: u32, import: Option<&Path>) {
+    fn killed_at(&mut self, point: &str, skip: u32, instead: serde_json::Value) {
         use std::os::unix::process::ExitStatusExt as _;
         self.engine = None;
         let arguments = CHILD_ARGUMENTS.locked().clone();
@@ -827,10 +848,12 @@ impl Delivery<'_> {
             !arguments.is_empty(),
             "this executable names no store child (store_children_run_as)"
         );
-        let request = serde_json::json!({
-            "home": self.home.home, "root": self.home.root, "chunk": self.chunk,
-            "point": point, "skip": skip, "import": import,
-        });
+        let mut request = instead;
+        request["home"] = serde_json::json!(self.home.home);
+        request["root"] = serde_json::json!(self.home.root);
+        request["chunk"] = self.chunk.into();
+        request["point"] = point.into();
+        request["skip"] = skip.into();
         let mut child = polylogue_sandbox::die_with_parent(
             std::process::Command::new(std::env::current_exe().expect("this executable"))
                 .args(arguments)

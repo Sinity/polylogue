@@ -134,7 +134,10 @@ enum Step {
     ImportInterrupted(String),
     FailsAt(Point),
     KilledAt(Point),
+    NewIndexKilledAt(Point),
     HeldAt(Held),
+    AppendLines(Lines),
+    Shows(usize),
     Author(String),
     LeaveArchive,
     BringAuthored,
@@ -150,6 +153,17 @@ struct Until {
     file: String,
     lines: Option<usize>,
     bytes: Option<usize>,
+}
+
+/// Lines appended one at a time, each stored before the next is written.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Lines {
+    file: String,
+    /// How many lines are there already.
+    #[serde(default)]
+    from: usize,
+    to: usize,
 }
 
 /// A declared fault point, reached for the time after the first `skip`.
@@ -231,10 +245,11 @@ fn build(path: &Path, text: &str, case: CaseFile) -> Result<Case, String> {
         let steps = way
             .steps
             .iter()
-            .map(|step| schedule_step(step, &names, &files, &authored_names))
-            .collect::<Result<_, _>>()
+            .map(|step| schedule_steps(step, &names, &files, &authored_names))
+            .collect::<Result<Vec<_>, _>>()
             .map_err(|error| format!("the way {}: {error}", way.name))?;
         let chunk = way.chunk.unwrap_or(WHOLE_FILES);
+        let steps = steps.into_iter().flatten().collect();
         ways.push((way.name, Schedule { chunk, steps }));
     }
     let mut facts = case.facts;
@@ -389,6 +404,31 @@ fn index(names: &[String], name: &str) -> Result<usize, String> {
         .ok_or_else(|| format!("no file is named {name}"))
 }
 
+fn schedule_steps(
+    step: &Step,
+    names: &[String],
+    files: &[File],
+    authored: &[String],
+) -> Result<Vec<ScheduleStep>, String> {
+    let Step::AppendLines(Lines { file, from, to }) = step else {
+        return schedule_step(step, names, files, authored).map(|step| vec![step]);
+    };
+    if from >= to {
+        return Err(format!("no line of {file} lies after {from} up to {to}"));
+    }
+    let mut steps = Vec::new();
+    for line in from + 1..=*to {
+        let write = Step::Write(Until {
+            file: file.clone(),
+            lines: Some(line),
+            bytes: None,
+        });
+        steps.push(schedule_step(&write, names, files, authored)?);
+        steps.push(ScheduleStep::Store);
+    }
+    Ok(steps)
+}
+
 fn schedule_step(
     step: &Step,
     names: &[String],
@@ -412,7 +452,17 @@ fn schedule_step(
         Step::NewIndex => To::NewIndex,
         Step::NewIndexFailsOnce => To::NewIndexFailsOnce,
         Step::FailsOnce => To::FailsOnce,
-        Step::Write(to) => until(to).map(|(file, end)| To::Write { file, end })?,
+        Step::Write(to) => {
+            let (file, end) = until(to)?;
+            // It would follow the bytes of the earlier entry.
+            if files[..file].iter().any(|f| f.path == files[file].path) {
+                return Err(format!(
+                    "{} is a later contents of its file: rewrite it",
+                    to.file
+                ));
+            }
+            To::Write { file, end }
+        }
         Step::WriteDuringParse(to) => {
             until(to).map(|(file, end)| To::WriteDuringParse { file, end })?
         }
@@ -453,6 +503,14 @@ fn schedule_step(
             point: point(&at.point)?,
             skip: at.skip,
         },
+        Step::NewIndexKilledAt(at) => To::NewIndexKilledAt {
+            point: point(&at.point)?,
+            skip: at.skip,
+        },
+        Step::Shows(sessions) => To::Shows {
+            sessions: *sessions,
+        },
+        Step::AppendLines(_) => unreachable!("several steps"),
         Step::HeldAt(at) => To::HeldAt {
             point: point(&at.point)?,
             skip: at.skip,
