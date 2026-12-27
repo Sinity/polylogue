@@ -1,4 +1,6 @@
 //! The message's recorded source routes, without guessing a byte range or blob.
+mod evidence;
+mod occurrences;
 use super::{tool_pairs::call_source, *};
 use polylogue_model::{
     FieldGroup, Reference, Route,
@@ -125,15 +127,19 @@ impl Reader<'_> {
             }) else {
                 continue;
             };
-            if command != read.command || stdout.lines().nth(line - 1).is_none() {
+            let Some(content) = stdout.split_terminator('\n').nth(line - 1) else {
+                continue;
+            };
+            if command != read.command {
                 continue;
             }
-            reads
-                .entry(hash.to_ascii_lowercase())
-                .or_insert(Reference::Block {
+            reads.entry(hash.to_ascii_lowercase()).or_insert((
+                content.to_owned(),
+                Reference::Block {
                     message: read.message,
                     n: ordinal,
-                });
+                },
+            ));
         }
         if reads.len() > 1 {
             return Err(StoreError::Ambiguous {
@@ -152,7 +158,7 @@ impl Reader<'_> {
                     .collect(),
             });
         }
-        let Some((commit, source)) = reads.pop_first() else {
+        let Some((commit, (content, source))) = reads.pop_first() else {
             return Ok(None);
         };
         let Some(mut card) = self.record_chain(&source)? else {
@@ -163,7 +169,8 @@ impl Reader<'_> {
             commit: commit.clone(),
         };
         card.missing.retain(|item| item != "file-line lineage");
-        card.missing.push("earlier edits to this line".into());
+        self.matching_writes(path, line, &content, &mut card)?;
+        card.chain.push(TraceStep::Unavailable {reason: "A matching write cannot establish which bytes were staged or who originated this line".into()});
         card.chain.insert(
             0,
             TraceStep::FileRead {
@@ -366,6 +373,8 @@ impl Reader<'_> {
             }
         }
         card.chain.extend(matching);
+        self.invocations(reference, &message, &mut card)?;
+        self.occurrences(reference, &message, &mut card)?;
         Ok(Some(card))
     }
 

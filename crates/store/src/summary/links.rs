@@ -147,7 +147,7 @@ fn result(cx: &Context<'_>, call_pk: i64) -> Result<Option<String>> {
 }
 
 /// `[branch abc1234] subject` lines of `git commit` output.
-fn committed(output: &str) -> Vec<String> {
+pub(crate) fn committed(output: &str) -> Vec<String> {
     output
         .lines()
         .filter_map(|l| {
