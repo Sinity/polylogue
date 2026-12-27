@@ -916,6 +916,13 @@ fn details_show_the_process_counters() {
     ] {
         assert!(text.contains(expected), "{expected}\nin\n{text}");
     }
+    status.counters.as_mut().unwrap().writer.messages = 0;
+    let replay = render(&status, &[], &wide);
+    assert!(
+        replay
+            .contains("index writer 0 messages, 210 statements, 20797 VM steps, 14 pages written")
+    );
+    assert!(!replay.contains("per message"));
     status.counters = None;
     assert!(!render(&status, &[], &wide).contains("COUNTERS"));
 }

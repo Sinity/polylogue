@@ -141,6 +141,13 @@ Pure writes, including imports, await their committed result without a read dead
 
 A stopped read names the stage that ran out and reports elapsed time for the named stages it reached. A page or similarity stage suggests a shorter query only when the query has no top-level time bound on its unit's main time field. Other stages, and queries already bounded in time, say "rerun with `--deadline none`, or narrow to one session", unless the read ran a query that ranks its rows or stopped before its query was lowered: that read says "narrow to one session or a shorter time range" and is not offered without a deadline ([query.md](query.md#deadlines)). Recall and briefs give that same hint without a query-shaped suggestion, including when an inner page or similarity stage stopped.
 
+The index writer can replay archive facts before composing a message.
+Its statement and page counters cover all writer work through the latest
+commit, including summaries. Rates divide that work by messages composed,
+including compositions later rolled back. With no compositions the totals
+stand alone. The engine's `since_start.messages_written` advances when it
+collects the writer report on flush. It may lag during a long pass.
+
 The JSON from `status --details` includes `flight`. Its latency histograms
 count requests through the daemon dispatcher from entry through the send
 attempt. Declared operation and outcome select the row. Bucket i counts wall
