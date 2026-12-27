@@ -36,7 +36,15 @@ use polylogue_model::JsonExt;
 pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("hook-spool", 3);
 /// Hook-file framing and envelope interpretation, used only by the spool reader.
 pub const ENVELOPE_PART: crate::origin::ParserPart =
-    crate::origin::ParserPart::new("hook-envelope", 2);
+    crate::origin::ParserPart::new("hook-envelope", 3);
+/// Version 3 keeps the harness's resource counters, which no line written
+/// before it held.
+pub(crate) const ENVELOPE_CHANGE: crate::origin::NarrowChange = crate::origin::NarrowChange {
+    part: ENVELOPE_PART,
+    from: 2,
+    prompt: |_| false,
+    fields: &[("record", &FIELDS)],
+};
 
 use crate::document::{first_key, session_id};
 use crate::fields::ExpectedType as T;

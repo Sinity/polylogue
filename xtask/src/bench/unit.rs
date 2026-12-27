@@ -1,6 +1,7 @@
 //! A daemon run to be measured: in a transient systemd unit under the run's
 //! memory limit and CPU set ([`Unit`]), whose own accounting gives its CPU
 //! time, block I/O and peak memory, with the host's load beside it.
+use devkit::user_manager::{available, number, properties, systemctl};
 use polylogue_testkit::daemon::*;
 use serde_json::Value;
 use std::{
@@ -119,36 +120,6 @@ impl Accounting {
     }
 }
 
-fn systemctl(args: &[&str]) -> Result<String, String> {
-    let out = Command::new("systemctl")
-        .arg("--user")
-        .args(args)
-        .output()
-        .map_err(|e| format!("systemctl: {e}"))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
-    } else {
-        Err(format!(
-            "systemctl --user {}: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ))
-    }
-}
-
-/// `Key=Value` lines as a map.
-pub fn properties(text: &str) -> BTreeMap<String, String> {
-    text.lines()
-        .filter_map(|line| line.split_once('='))
-        .map(|(k, v)| (k.to_owned(), v.to_owned()))
-        .collect()
-}
-
-/// A systemd number, or `None` for `[not set]` and the all-ones "unknown".
-fn unit_number(text: &str) -> Option<u64> {
-    text.parse().ok().filter(|n| *n != u64::MAX)
-}
-
 /// The slice of the unit this process runs in, so a measured unit started
 /// from a job is accounted with the job and ends with it. Its priority comes
 /// from [`Priority`], not from the job.
@@ -215,8 +186,7 @@ impl Unit {
                 child: Some(std::cell::RefCell::new(child)),
             });
         }
-        systemctl(&["show-environment"])
-            .map_err(|e| format!("a benchmark daemon runs in a systemd user unit: {e}"))?;
+        available().map_err(|e| format!("a benchmark daemon runs in a systemd user unit: {e}"))?;
         let mut command = Command::new("systemd-run");
         command
             .args([
@@ -322,7 +292,7 @@ impl Unit {
             return Accounting::default();
         }
         let shown = self.show();
-        let number = |key: &str| shown.get(key).and_then(|v| unit_number(v));
+        let number = |key: &str| shown.get(key).and_then(|v| number(v));
         Accounting {
             cpu_seconds: number("CPUUsageNSec").map(|ns| ns as f64 / 1e9),
             memory_peak: number("MemoryPeak"),

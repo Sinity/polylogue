@@ -398,3 +398,55 @@ fn restated_fields_equal_those_of_reading_the_records_again() {
     let (held, unexpected) = read(&records, &NOW);
     assert_eq!(BEFORE.restate(&held, unexpected), None);
 }
+
+/// A field only the new declaration keeps whole: records without it are
+/// restated, and a record that held it has to be read again.
+#[test]
+fn a_newly_kept_field_is_restated_only_where_no_record_held_it() {
+    static BEFORE: Fields = Fields::new(
+        "record",
+        &[
+            ("event", Rule::Read(T::String)),
+            ("payload", Rule::Kept("kept whole")),
+        ],
+    );
+    static NOW: Fields = Fields::new(
+        "record",
+        &[
+            ("event", Rule::Read(T::String)),
+            ("usage", Rule::Kept("counters")),
+            ("payload", Rule::Kept("kept whole")),
+        ],
+    );
+    static INSIDE: Fields = Fields::new(
+        "record",
+        &[
+            ("event", Rule::Read(T::String)),
+            ("payload", Rule::Kept("kept whole")),
+            ("payload.usage", Rule::Kept("counters")),
+        ],
+    );
+    let read = |record: Json, fields: &Fields| {
+        let mut found = Found::default();
+        let source = Source {
+            end: Some(1),
+            unknown_table: false,
+        };
+        found.walk(&record, fields, source, |_| {});
+        let mut counts = RecordCounts::default();
+        found.finish(fields, "record", None, &mut counts);
+        (counts.held_fields.remove(0), counts.unexpected_fields)
+    };
+    let without = || json!({"event":"a","payload":{"usage":1},"new":[2]});
+    let (held, unexpected) = read(without(), &BEFORE);
+    assert_eq!(
+        NOW.restate(&held, unexpected.clone()),
+        Some(read(without(), &NOW))
+    );
+    // Whether a value kept whole held it is not stored.
+    assert_eq!(INSIDE.restate(&held, unexpected), None);
+    for usage in [json!(null), json!({}), json!([]), json!({"read":4096})] {
+        let (held, unexpected) = read(json!({"event":"a","usage":usage}), &BEFORE);
+        assert_eq!(NOW.restate(&held, unexpected), None, "{usage}");
+    }
+}

@@ -106,7 +106,8 @@ impl Fields {
     /// every value its declaration did not name, so a declaration that only
     /// reads more needs no record again. None where the stored facts do not
     /// say: the earlier one names a path this one does not or expects other
-    /// types there, or a value it left unread was a container.
+    /// types there, a value it left unread was a container, or the records
+    /// held a value that only this one keeps whole.
     pub fn restate(
         &self,
         held: &HeldFields,
@@ -135,13 +136,29 @@ impl Fields {
             }
             had.insert(path.as_str(), was_held);
         }
+        // Whether the value above a place is one a walk goes into.
+        let looked_at = |place: &Place| {
+            let above = place.path.rsplit_once('/').map(|(above, _)| above);
+            places
+                .iter()
+                .any(|place| Some(place.path.as_str()) == above && !place.kept && !place.dynamic)
+        };
         let mut bits = vec![0_u8; places.len().div_ceil(8)];
         for (bit, place) in places.iter().enumerate() {
             let holds = match had.get(place.path.as_str()) {
                 Some(holds) => *holds,
-                // Nothing below a value kept whole was looked at.
-                None if place.kept || place.dynamic => return None,
-                None => unexpected.iter().any(|field| field.path == place.path),
+                None => {
+                    let below = format!("{}/", place.path);
+                    let was_there = unexpected
+                        .iter()
+                        .any(|field| field.path == place.path || field.path.starts_with(&below));
+                    // What lies below a value taken whole was not looked at,
+                    // or is stored as the new walk would not state it.
+                    if (place.kept || place.dynamic) && (was_there || !looked_at(place)) {
+                        return None;
+                    }
+                    unexpected.iter().any(|field| field.path == place.path)
+                }
             };
             if holds {
                 bits[bit / 8] |= 1 << (bit % 8);

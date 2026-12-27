@@ -153,11 +153,17 @@ fn snapshot_read_page_and_stream_keep_parent_and_child_while_summaries_are_held(
         [
             (
                 "before the fork",
-                Source::block(&parent_id, &sid("parent"), 0, true)
+                Source {
+                    text_start: Some(0),
+                    ..Source::block(&parent_id, &sid("parent"), 0, true)
+                }
             ),
             (
                 "after the fork",
-                Source::block(&child_id, &sid("child"), 0, false)
+                Source {
+                    text_start: Some(0),
+                    ..Source::block(&child_id, &sid("child"), 0, false)
+                }
             ),
         ]
     );

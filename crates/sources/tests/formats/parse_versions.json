@@ -92,7 +92,7 @@
     "ed531a33bca23c2c4857dd5d3738f21321cdd517c2215cb240f2c45978444b72"
   ],
   "harness-stream": [
-    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,harness-stream=1,claude-code=12,codex=9,hook-spool=3,inline-bytes=1",
+    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,harness-stream=1,claude-code=12,codex=9,hook-spool=3,hook-envelope=3,inline-bytes=1",
     "092657c2e6249b28fb3c4a65217beffc2829e29b38267f14a38ad11cbc36d49b"
   ],
   "hermes": [
@@ -104,12 +104,12 @@
     "afd06f1dc33d0e435976cdac80dfbdf0b641728ebf2a7aceb7f62ad82de2faab"
   ],
   "hook-spool": [
-    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,hook-spool=3,hook-envelope=2",
-    "67a2e156c9860aa8d5d19a8e0ddd1b228d75ce41fedf9a4cdd04119319249b3d"
+    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,hook-spool=3,hook-envelope=3",
+    "a087ecb92ebc3ebeacb93a42da8021e40179cb25b6cb5d5bf88ee8e5f6cddf26"
   ],
   "hosted-stream": [
-    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,harness-stream=1,claude-code=12,codex=9,hook-spool=3,inline-bytes=1",
-    "29b6bda552d34501f89c6558d12ed4605dea46755a178a89ebeccb384a0b2cee"
+    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,harness-stream=1,claude-code=12,codex=9,hook-spool=3,hook-envelope=3,inline-bytes=1",
+    "72d59256d28177709260327573ef1a35a0c21753f51fdafe47dd49f7da048add"
   ],
   "llm": [
     "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,datasette-llm=2,row-dump=1",

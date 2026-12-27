@@ -410,7 +410,7 @@ fn main() -> ExitCode {
         }
         Cli::Run(options) => exit_code(development::execute(options)),
         Cli::Bench(command) => bench::execute(*command),
-        Cli::CommonLink(command) => devkit::cli::common_link(command, &[]),
+        Cli::CommonLink(command) => devkit::cli::common_link(command),
         Cli::Tools(command) => tools::tools(
             PROJECT,
             command,

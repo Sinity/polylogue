@@ -1160,8 +1160,6 @@ fn the_product_s_own_records_are_read_from_its_output() {
         unit::perf_instructions("<not counted>,,instructions:u,0,0,,"),
         None
     );
-    let shown = unit::properties("MemoryPeak=10\nIOReadBytes=18446744073709551615\n");
-    assert_eq!(shown["MemoryPeak"], "10");
 }
 
 #[test]

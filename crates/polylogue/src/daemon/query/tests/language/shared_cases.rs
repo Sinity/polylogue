@@ -567,9 +567,10 @@ impl Loaded {
             .get(&(plan.unit.clone(), source.clone()))
             .ok_or_else(|| error(format!("query returned an uninstalled row {source}")))?;
         let mut row = Row::new(&source);
+        // A projection leaves out what its typed output does not name.
         row.fields = metadata
             .fields
-            .iter()
+            .intersection(&plan.fields)
             .map(|name| {
                 let value = value
                     .get(name)
@@ -765,8 +766,30 @@ fn shared_language_laws_run_through_product_compilation_and_keyset_pages() {
     let mut cases = compiler_cases::cases(&vocabulary);
     cases.extend(compiler_cases::prefix_cases(&vocabulary));
     cases.extend(compiler_cases::path_prefix_cases(&vocabulary, "cwd"));
-    let failures = compiler_cases::check(&Product, &mut Execution::default(), &cases);
+    cases.extend(compiler_cases::literal_cases(&vocabulary));
+    let mut failures = compiler_cases::check(&Product, &mut Execution::default(), &cases);
+    failures.extend(compiler_cases::check_refusals(
+        &compiler_cases::refusals(&vocabulary),
+        accept,
+    ));
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Compiles and lowers `text`; a refusal keeps its kind.
+fn accept(text: &str) -> Result<(), Error> {
+    use polylogue_store::query::QueryError;
+    let options = options(vec![]);
+    let prepared = polylogue_query::compile(text, &options).map_err(|refusal| match refusal {
+        QueryError::Language { error, .. } => *error,
+        QueryError::UnknownField { .. } => {
+            Error::new(ErrorKind::UnknownField, refusal.to_string(), 0)
+        }
+        QueryError::BadValue { .. } => Error::new(ErrorKind::BadValue, refusal.to_string(), 0),
+        other => error(other),
+    })?;
+    polylogue_store::query::lower(&prepared, &options)
+        .map(drop)
+        .map_err(error)
 }
 
 /// Generated queries answer through the product's lowering, store and

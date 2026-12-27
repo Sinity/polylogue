@@ -30,6 +30,7 @@ futures-sink = { version = "0.3" }
 futures-util = { version = "0.3", features = ["channel", "io", "sink"] }
 getrandom-6f8ce4dd05d13bba = { package = "getrandom", version = "0.2", default-features = false, features = ["std"] }
 hashbrown = { version = "0.17", default-features = false, features = ["default-hasher", "inline-more"] }
+hashed-blobs = { git = "https://github.com/Sinity/polylogue-sinex-common", branch = "master", default-features = false, features = ["conformance"] }
 indexmap = { version = "2", features = ["serde"] }
 jiff = { version = "0.2", features = ["serde", "tzdb-bundle-always"] }
 memchr = { version = "2" }

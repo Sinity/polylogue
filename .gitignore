@@ -11,7 +11,5 @@ extension/dist/
 
 extension/.cache/
 
-# `cargo xtask link-common`: the patch and saved original workspace locks.
+# `cargo xtask link-common`: the patch.
 /.cargo/local.toml
-/.cargo/common-link.lock
-/.cargo/common-link.fuzz.lock
