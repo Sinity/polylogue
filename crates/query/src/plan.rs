@@ -34,6 +34,57 @@ pub struct Plan {
     query_id: QueryId,
 }
 impl Plan {
+    /// Describe the original selection before expansion. Keep expressions
+    /// with their operators and quoting where a paraphrase would lose scope.
+    pub fn read_as(&self) -> String {
+        let query = self.bound_query().query();
+        let Source::Unit {
+            unit, condition, ..
+        } = &query.source
+        else {
+            return self.text.clone();
+        };
+        let mut description = unit.clone();
+        if let Some(condition) = condition {
+            let fragment = self
+                .text
+                .get(condition.span.start..condition.span.end)
+                .unwrap_or(&self.text);
+            match &condition.kind {
+                ConditionKind::Text {
+                    text,
+                    mode: query_language::ast::TextMode::Word,
+                } if !Unit::from_name(unit).is_some_and(|u| {
+                    crate::defaults::is_reference(condition, u, &self.bindings.origins)
+                }) =>
+                {
+                    description.push_str(&format!(" containing the word {text:?}"))
+                }
+                ConditionKind::Match { field, .. } => {
+                    description.push_str(&format!(" matching {fragment}"));
+                    if let Some(declaration) = self.catalog.field(unit, field)
+                        && !declaration.read_as.is_empty()
+                    {
+                        description.push_str(&format!(" ({})", declaration.read_as));
+                    }
+                }
+                _ => description.push_str(&format!(" where {fragment}")),
+            }
+        }
+        for span in query
+            .attach
+            .iter()
+            .map(|a| &a.span)
+            .chain(query.transforms.iter().map(|t| &t.span))
+        {
+            if let Some(stage) = self.text.get(span.start..span.end) {
+                description.push_str(", then ");
+                description.push_str(stage.trim_start_matches('|').trim());
+            }
+        }
+        description
+    }
+
     /// Clock-free output metadata from this plan's already resolved relation.
     pub fn output_schema(&self) -> Result<query_language::catalog::OutputSchema, QueryError> {
         crate::compile::schema::bound_output_metadata(&self.expanded, &self.catalog)

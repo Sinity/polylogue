@@ -69,7 +69,7 @@ fn a_revealed_branch_is_inherited_before_the_summary_runs() {
             &MessageId::parse("claude-code:parent-p0").unwrap()
         )
     );
-    assert_eq!(shown.entries[1].body_bytes, 25);
+    assert_eq!(shown.entries[1].body_bytes, Some(25));
     assert_eq!(
         shown.entries,
         crate::summary::lines::computed_entries(reader.conn().unwrap(), shown.session_pk).unwrap()
@@ -220,7 +220,7 @@ fn withdrawing_the_last_message_clears_lines_and_counters_together() {
         .unwrap()
         .unwrap();
     assert!(replaced.rewrite_version > before.rewrite_version);
-    assert_eq!(replaced.entries[1].body_bytes, 11);
+    assert_eq!(replaced.entries[1].body_bytes, Some(11));
     pause.release();
     world.writer.summarize().unwrap();
     assert_eq!(
@@ -287,4 +287,38 @@ fn adjacent_messages_read_each_shared_content_group_once() {
     assert_eq!(GROUP_LOADS.get(), groups);
     assert_eq!(actual, expected);
     pause.release();
+}
+
+#[test]
+fn an_attachment_of_unknown_size_reads_unknown() {
+    use polylogue_model::{Attachment, Block, Role};
+    let mut w = WriterArchive::new();
+    let m = message_in(
+        "test:sizes",
+        "test:files",
+        Role::User,
+        1000,
+        [None, Some(0), Some(17)]
+            .map(|size| {
+                Block::File(Attachment {
+                    size,
+                    ..Default::default()
+                })
+            })
+            .to_vec(),
+    );
+    w.write("test:sizes", vec![m]);
+    let pool = w.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let lines = reader
+        .item_index(&polylogue_model::SessionId::parse("test:sizes").unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        lines.entries[1..]
+            .iter()
+            .map(|e| e.body_bytes)
+            .collect::<Vec<_>>(),
+        [None, Some(0), Some(17)]
+    );
 }

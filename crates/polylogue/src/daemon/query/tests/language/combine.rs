@@ -2,7 +2,7 @@
 //! saved queries with parameters.
 
 use super::*;
-use polylogue_store::fixture::writer::{message_in, prompt_in, shell_block};
+use crate::test_daemon::archives::{message_in, prompt_in, shell_block};
 
 fn count(v: &Value) -> u64 {
     v["count"].as_u64().unwrap()
@@ -15,79 +15,75 @@ fn error(w: &WriterArchive, text: &str) -> Failure {
     }
 }
 
-#[test]
-fn set_stages_select_what_their_conditions_would() {
-    let w = morrow();
-    let union = q(&w, "origin:claude-code | union (origin:codex)");
-    assert_eq!(ids(&union), ["#1", "#2", "#5"]);
+pub(super) fn set_stages_select_what_their_conditions_would(w: &WriterArchive) {
+    let union = q(w, "origin:claude-code | union (origin:codex)");
+    assert_eq!(ids(&union), ["#1", "#2", "#4", "#5"]);
     assert_eq!(
         ids(&union),
-        ids(&q(&w, "origin:(claude-code|codex) | sort by id"))
+        ids(&q(w, "origin:(claude-code|codex) | sort by id"))
     );
     assert_eq!(union["ranked"], false, "unranked unions use identity order");
     assert_eq!(
         ids(&q(
-            &w,
+            w,
             "origin:codex | union (origin:claude-code | distinct)"
         )),
         ids(&union)
     );
     assert_eq!(
-        ids(&q(&w, "origin:claude-code | intersect (cost > 2)")),
+        ids(&q(w, "origin:claude-code | intersect (cost > 1.8)")),
         ["#2"]
     );
     assert_eq!(
-        ids(&q(&w, "origin:claude-code | except (cost > 2)")),
-        ["#1"]
+        ids(&q(w, "origin:claude-code | except (cost > 1.8)")),
+        ["#4", "#1"]
     );
     // Conditions without a unit are on the rows they combine with.
     assert_eq!(
         count(&q(
-            &w,
+            w,
             "tool_calls where outcome:error | except (command:\"cargo clippy\")"
         )),
         count(&q(
-            &w,
+            w,
             "tool_calls where outcome:error -command:\"cargo clippy\""
         ))
     );
     // Each side keeps its own defaults: the subagent joins only by name.
     assert_eq!(
-        ids(&q(
-            &w,
-            "origin:codex | union (model:claude-opus-5-5 kind:*)"
-        )),
+        ids(&q(w, "origin:codex | union (model:claude-opus-5-5 kind:*)")),
         ["#3", "#5"]
     );
     // Later stages see the combined rows.
     assert_eq!(
-        q(&w, "origin:claude-code | union (origin:codex) | count")["rows"][0]["count"],
-        3
+        q(w, "origin:claude-code | union (origin:codex) | count")["rows"][0]["count"],
+        4
     );
 }
 
-#[test]
-fn set_stages_refuse_what_does_not_combine() {
-    let w = morrow();
+pub(super) fn set_stages_refuse_what_does_not_combine(w: &WriterArchive) {
     for bad in [
         "origin:codex | union (messages where chrono)",
         "origin:codex | union (origin:claude-code | count)",
         "origin:codex | count | union (origin:claude-code)",
     ] {
-        assert_eq!(error(&w, bad).code(), "invalid_query", "{bad}");
+        assert_eq!(error(w, bad).code(), "invalid_query", "{bad}");
     }
 }
 
-#[test]
-fn a_union_of_ranked_rows_fuses_their_orders() {
-    let w = morrow();
-    let mut a = ask("messages where parser | union (messages where chrono)");
+pub(super) fn a_union_of_ranked_rows_fuses_their_orders(w: &WriterArchive) {
+    let mut a = ask(
+        "messages where origin:claude-ai chrono | union (messages where origin:claude-code chrono)",
+    );
     a.page_size = Some(100);
-    let v = run_q(&w, a).unwrap();
+    let v = run_q(w, a).unwrap();
     assert_eq!(v["ranked"], true);
     assert_eq!(
         count(&v),
-        count(&q(&w, "messages where (parser OR chrono)")),
+        count(&q(
+            w,
+            "messages where origin:(claude-ai|claude-code) chrono"
+        )),
         "{v}"
     );
     let rows = v["rows"].as_array().unwrap();
@@ -102,61 +98,57 @@ fn a_union_of_ranked_rows_fuses_their_orders() {
             .iter()
             .map(|n| n.as_u64().unwrap())
             .collect();
-        let expected = if text.contains(":m1p") { 1 } else { 2 };
+        let expected = if text.starts_with("claude-ai:") { 1 } else { 2 };
         assert_eq!(lists, [expected], "{r}");
     }
     // Both first places tie, and each list's later places follow them.
     assert_eq!(ranks[0], ranks[1]);
     // A fuse ranks without adding rows.
     let fused = q(
-        &w,
-        "messages where parser | fuse (messages where cwd:\"/home/op/morrow\")",
+        w,
+        "messages where chrono | fuse (messages where cwd:\"/home/op/morrow\")",
     );
-    assert_eq!(count(&fused), count(&q(&w, "messages where parser")));
+    assert_eq!(count(&fused), count(&q(w, "messages where chrono")));
 }
 
-#[test]
-fn counted_conditions_count_related_rows() {
-    let w = morrow();
+pub(super) fn counted_conditions_count_related_rows(w: &WriterArchive) {
     let failing = "sessions where count(tool_calls where outcome:error) >= 1";
-    assert_eq!(ids(&q(&w, failing)), ["#2"]);
+    assert_eq!(ids(&q(w, failing)), ["#4", "#2"]);
     assert_eq!(
-        ids(&q(&w, "sessions where count(tool_calls) > 2")),
-        ids(&q(&w, "sessions where tool_calls > 2"))
+        ids(&q(w, "sessions where count(tool_calls) > 2")),
+        ids(&q(w, "sessions where tool_calls > 2"))
     );
     // A count is known for every session: it and its NOT partition them.
     // Physical sessions with an error call are #2 (cargo test) and #4 (cargo
     // clippy); the NOT side is every other physical session.
     let mut failing_ids = ids(&q(
-        &w,
+        w,
         &failing.replace("sessions where", "sessions where physical:true"),
     ));
     failing_ids.sort();
     assert_eq!(failing_ids, ["#2", "#4"]);
     let mut passing_ids = ids(&q(
-        &w,
+        w,
         "sessions where physical:true NOT count(tool_calls where outcome:error) >= 1",
     ));
     passing_ids.sort();
-    let mut others = ids(&q(&w, "sessions where physical:true"));
+    let mut others = ids(&q(w, "sessions where physical:true"));
     others.retain(|id| id != "#2" && id != "#4");
     others.sort();
     assert_eq!(passing_ids, others);
     assert_eq!(passing_ids.len() + failing_ids.len(), 8);
 }
 
-#[test]
-fn in_compares_with_the_values_a_query_groups_by() {
-    let w = morrow();
+pub(super) fn in_compares_with_the_values_a_query_groups_by(w: &WriterArchive) {
     assert_eq!(
         ids(&q(
-            &w,
+            w,
             "sessions where id in (messages where chrono | group by session)"
         )),
-        ids(&q(&w, "sessions where exists messages(chrono)"))
+        ids(&q(w, "sessions where exists messages(chrono)"))
     );
     assert_eq!(
-        error(&w, "sessions where id in (messages where chrono)").code(),
+        error(w, "sessions where id in (messages where chrono)").code(),
         "invalid_query"
     );
 }
@@ -245,20 +237,20 @@ fn combined_words_give_each_row_its_snippet() {
     );
     for (n, (line, expected)) in [
         (
-            "messages where parser | union (messages where chrono) | sort by id",
+            "messages where origin:claude-ai chrono | union (messages where origin:claude-code chrono) | sort by id",
             vec![t1, t2(json!([[0, 6], [15, 21]])), w1.clone()],
         ),
         (
-            "messages where parser | except (messages where chrono)",
+            "messages where chrono | except (messages where chrono)",
             vec![w1.clone()],
         ),
         // Only the left query's words are looked for.
         (
-            "messages where parser | except (messages where please) | sort by id",
+            "messages where chrono | except (messages where please) | sort by id",
             vec![t2(json!([[15, 21]]))],
         ),
         (
-            "messages where parser | union (messages where role:assistant) | sort by id",
+            "messages where chrono | union (messages where role:assistant) | sort by id",
             vec![t2(json!([[15, 21]])), w1, w2],
         ),
     ]

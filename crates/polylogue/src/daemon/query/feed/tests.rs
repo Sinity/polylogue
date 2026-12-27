@@ -1,5 +1,5 @@
 use super::*;
-use polylogue_store::fixture::writer::{WriterArchive, message_in};
+use crate::test_daemon::archives::{WriterArchive, message_in};
 use serde_json::Value;
 
 fn frames(mut file: File) -> Vec<command_surface::SseEvent> {
@@ -206,8 +206,8 @@ fn an_output_failure_never_returns_a_deliverable_file() {
 
 #[test]
 fn delta_uses_both_counters_keeps_peers_and_repeats_a_completed_checkpoint_idempotently() {
+    use crate::test_daemon::archives::{WriterArchive, sid};
     use polylogue_model::{Output, Session, SessionKind};
-    use polylogue_store::fixture::writer::{WriterArchive, sid};
     let mut fixture = WriterArchive::new();
     let reads = polylogue_store::ReadPool::open(&fixture.archive).unwrap();
     let initial = reads.reader().unwrap().read_position().unwrap().to_string();

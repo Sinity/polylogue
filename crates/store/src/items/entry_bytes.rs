@@ -35,6 +35,7 @@ const ACTIVE_PATH_KNOWN: u32 = 1 << 10;
 const ON_ACTIVE_PATH: u32 = 1 << 11;
 const BRANCH_POINT: u32 = 1 << 12;
 const AT: u32 = 1 << 13;
+const UNKNOWN_BODY: u32 = 1 << 14;
 
 /// Whose entry a stored row holds, from the row and its unit.
 pub(crate) enum EntryOf<'a> {
@@ -147,6 +148,7 @@ pub(crate) fn encode(entry: &IndexEntry, header: Option<&IndexEntry>) -> Result<
         }
     };
     set(BLOCK, block.is_some());
+    set(UNKNOWN_BODY, entry.body_bytes.is_none());
     set(OUTPUT_LINES, entry.output_lines != 0);
     set(ACTION, entry.action.is_some());
     set(TARGET, entry.target.is_some());
@@ -181,7 +183,9 @@ pub(crate) fn encode(entry: &IndexEntry, header: Option<&IndexEntry>) -> Result<
     if let Some(block) = block {
         number(&mut out, block);
     }
-    number(&mut out, entry.body_bytes);
+    if let Some(bytes) = entry.body_bytes {
+        number(&mut out, bytes);
+    }
     number(&mut out, entry.tokens_line);
     // The full form is rarely smaller than the line; wrapping keeps every
     // pair of values exact.
@@ -286,7 +290,11 @@ pub(crate) fn decode(
         (_, Some(message)) => EntryKey::Message { message, block },
         (_, None) => return Err(malformed()),
     };
-    let body_bytes = input.number()?;
+    let body_bytes = if has(UNKNOWN_BODY) {
+        None
+    } else {
+        Some(input.number()?)
+    };
     let tokens_line = input.number()?;
     let extra = input.number()?;
     let extra = unzigzag(extra);

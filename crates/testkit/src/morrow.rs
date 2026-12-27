@@ -94,6 +94,18 @@ impl Morrow {
         }
     }
 
+    /// Continue a real ingest with writes specific to one test.
+    pub fn into_writer(self) -> polylogue_store::fixture::writer::WriterArchive {
+        let archive =
+            polylogue_store::fixture::writer::WriterArchive::in_directory(self.dir, &self.root);
+        // Wait for the imported exports as well as the initial capture.
+        archive
+            .writer
+            .summarize()
+            .expect("settle summaries and search");
+        archive
+    }
+
     /// The set run, with its exports imported.
     pub fn build(set: MorrowSet) -> Self {
         let morrow = Self::lay_out(set);

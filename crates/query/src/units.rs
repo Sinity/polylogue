@@ -2,6 +2,22 @@
 mod declarations;
 
 impl Unit {
+    /// Whether this field sums measured token counts over responses.
+    pub fn response_token_total(self, field: &str) -> bool {
+        match self {
+            Unit::Sessions => matches!(
+                field,
+                "cache_read_tokens"
+                    | "cache_write_tokens"
+                    | "input_tokens"
+                    | "output_tokens"
+                    | "reasoning_tokens"
+            ),
+            Unit::Turns => matches!(field, "input_tokens" | "output_tokens" | "reasoning_tokens"),
+            _ => false,
+        }
+    }
+
     /// Every unit, in the registry's order.
     pub fn all() -> impl Iterator<Item = Unit> {
         crate::units::UNITS.iter().map(|s| s.unit)

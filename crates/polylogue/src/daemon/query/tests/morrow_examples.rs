@@ -330,10 +330,9 @@ fn compare(
     }
 }
 
-#[test]
-fn codex_message_counts_include_script_commands() {
-    let archive = Morrow::build(MorrowSet::Main);
-    let pool = archive.reads();
+pub(in crate::daemon::query::tests) fn codex_message_counts_include_script_commands(
+    pool: &polylogue_store::ReadPool,
+) {
     let reader = pool.reader().unwrap();
     let result = run(
         &reader,
@@ -365,10 +364,7 @@ fn example_cases(number: &str, text: &str, want: &Value) -> Vec<(String, Value)>
     }
 }
 
-#[test]
-fn the_query_examples_match_on_the_real_archive() {
-    let w = archive_with_notes();
-    let pool = w.reads();
+fn the_query_examples_match_on_the_real_archive(pool: &polylogue_store::ReadPool) {
     let r = pool.reader().unwrap();
     let expected: Value = serde_json::from_str(
         &std::fs::read_to_string(morrow_dir().join("expected/main/expected.json")).unwrap(),
@@ -399,10 +395,7 @@ fn the_query_examples_match_on_the_real_archive() {
 /// Every example query, paged by cursor at every page size from 1 to one
 /// more than its rows, concatenates to its unpaged rows, and every page
 /// carries the unpaged count.
-#[test]
-fn pages_of_every_size_concatenate_to_the_whole_answer() {
-    let w = archive_with_notes();
-    let pool = w.reads();
+fn pages_of_every_size_concatenate_to_the_whole_answer(pool: &polylogue_store::ReadPool) {
     let r = pool.reader().unwrap();
     let expected: Value = serde_json::from_str(
         &std::fs::read_to_string(morrow_dir().join("expected/main/expected.json")).unwrap(),
@@ -534,10 +527,7 @@ fn a_query_on_an_absent_id_answers_empty() {
     runtime.shutdown().unwrap();
 }
 
-#[test]
-fn morrow_completion_offers_the_project_and_counts_mcp_calls() {
-    let main = archive_with_notes();
-    let pool = main.reads();
+fn morrow_completion_offers_the_project_and_counts_mcp_calls(pool: &polylogue_store::ReadPool) {
     let reader = pool.reader().unwrap();
     // The sessions of the day set that recorded /home/op/morrow or a
     // directory in it.
@@ -556,4 +546,13 @@ fn morrow_completion_offers_the_project_and_counts_mcp_calls() {
     assert_eq!(servers.len(), 1);
     assert_eq!(servers[0].value, "polylogue");
     assert_eq!(servers[0].count, 5);
+}
+
+#[test]
+fn morrow_examples_with_authored_notes() {
+    let archive = archive_with_notes();
+    let pool = archive.reads();
+    the_query_examples_match_on_the_real_archive(&pool);
+    pages_of_every_size_concatenate_to_the_whole_answer(&pool);
+    morrow_completion_offers_the_project_and_counts_mcp_calls(&pool);
 }

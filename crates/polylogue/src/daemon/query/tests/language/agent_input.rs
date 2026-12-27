@@ -8,20 +8,18 @@ use super::*;
 /// URL and a quoted phrase return rows; unbalanced quotes and
 /// parentheses, a misspelt field and a misspelt unit are refused with a
 /// corrected query that runs.
-#[test]
-fn every_agent_string_gets_rows_or_a_corrected_query() {
-    let w = morrow();
+pub(super) fn every_agent_string_gets_rows_or_a_corrected_query(w: &WriterArchive) {
     for text in [
         "chrono",
-        "fix parser",
+        "use chrono",
         "7f3a2c10-0002-4000-8000-000000000002",
         "claude-code:7f3a2c10-0002-4000-8000-000000000002",
-        "https://chatgpt.com/c/abc-7",
-        "\"fix the parser\"",
-        "messages where \"run the tests\"",
+        "https://chatgpt.com/c/68f0a1b2-0007-8000-8000-000000000007",
+        "\"use chrono\"",
+        "messages where \"tomorrow at noon\"",
     ] {
         let v =
-            run_q(&w, ask(text)).unwrap_or_else(|f| panic!("{text}: {} {}", f.code(), f.message));
+            run_q(w, ask(text)).unwrap_or_else(|f| panic!("{text}: {} {}", f.code(), f.message));
         assert!(
             !v["rows"].as_array().unwrap().is_empty(),
             "{text}: no rows: {v}"
@@ -35,14 +33,14 @@ fn every_agent_string_gets_rows_or_a_corrected_query() {
         "messges where cargo",
         "sesions where repo:morrow",
     ] {
-        let f = run_q(&w, ask(text))
+        let f = run_q(w, ask(text))
             .map(|v| panic!("{text} was answered: {v}"))
             .unwrap_err();
         assert!(!f.message.is_empty(), "{text}: no message");
         let suggestion = crate::protocol::suggestion_text(&f)
             .unwrap_or_else(|| panic!("{text}: no corrected query: {} {}", f.code(), f.message))
             .into_owned();
-        if let Err(again) = run_q(&w, ask(&suggestion)) {
+        if let Err(again) = run_q(w, ask(&suggestion)) {
             panic!(
                 "{text}: the corrected query {suggestion:?} fails too: {} {}",
                 again.code(),
@@ -84,7 +82,8 @@ fn a_reference_two_sessions_share_is_refused_listing_both() {
             .unwrap_err();
         assert_eq!(f.code(), "ambiguous", "{text}: {}", f.message);
         let ids = f.candidates();
-        let expected: std::collections::BTreeSet<String> = (1..=4)
+        let expected: std::collections::BTreeSet<String> = [1, 2, 4]
+            .into_iter()
             .map(|n| format!("claude-code:7f3a2c10-000{n}-4000-8000-00000000000{n}"))
             .collect();
         assert_eq!(

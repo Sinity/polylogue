@@ -1,13 +1,11 @@
 use super::*;
 use polylogue_testkit::{ClaudeHome, claude_user};
 
-#[test]
-fn continuation_refuses_the_pre_logical_session_compiler() {
-    let w = morrow();
+pub(super) fn continuation_refuses_the_pre_logical_session_compiler(w: &WriterArchive) {
     let text = "sessions | sort by id";
     let mut request = ask(text);
     request.page_size = Some(1);
-    let first = run_q(&w, request).unwrap();
+    let first = run_q(w, request).unwrap();
     let pool = w.reads().unwrap();
     let reader = pool.reader().unwrap();
     let request = ask(text);
@@ -26,7 +24,7 @@ fn continuation_refuses_the_pre_logical_session_compiler() {
     let mut current = ask(text);
     current.page_size = Some(1);
     current.cursor = first["next"].as_str();
-    let continued = run_q(&w, current).unwrap();
+    let continued = run_q(w, current).unwrap();
     assert_eq!(continued["outcome"], "rows");
     assert_eq!(continued["rows"].as_array().unwrap().len(), 1);
 
@@ -39,16 +37,14 @@ fn continuation_refuses_the_pre_logical_session_compiler() {
     let mut resumed = ask(text);
     resumed.page_size = Some(1);
     resumed.cursor = Some(&legacy);
-    assert_eq!(run_q(&w, resumed).unwrap_err().code(), "stale_cursor");
+    assert_eq!(run_q(w, resumed).unwrap_err().code(), "stale_cursor");
 }
 
-#[test]
-fn count_execution_plans_do_not_change_page_cursor_binding() {
-    let w = morrow();
-    let mut request = ask("messages where parser");
+pub(super) fn count_execution_plans_do_not_change_page_cursor_binding(w: &WriterArchive) {
+    let mut request = ask("messages where chrono");
     request.page_size = Some(1);
-    let first = run_q(&w, request).unwrap();
-    let mut request = ask("messages where parser");
+    let first = run_q(w, request).unwrap();
+    let mut request = ask("messages where chrono");
     request.page_size = Some(1);
     let pool = w.reads().unwrap();
     let reader = pool.reader().unwrap();
@@ -76,7 +72,7 @@ fn count_execution_plans_do_not_change_page_cursor_binding() {
         polylogue_store::query::Statements::derived("SELECT 1 AS _pk WHERE 0".into(), None, None);
     page::check(&cursor, &program, &opts, false).unwrap();
     let other = reader
-        .prepare_query_plan("messages where parser | limit 1", &opts)
+        .prepare_query_plan("messages where chrono | limit 1", &opts)
         .unwrap();
     assert_ne!(query_id, other.query_id());
 }
@@ -122,9 +118,9 @@ fn writes_between_pages_neither_refuse_nor_repeat_rows() {
     assert!(second["next"].is_null());
 }
 
-#[test]
-fn pages_cover_every_shape_and_allow_new_page_sizes_and_the_original_clock() {
-    let w = morrow();
+pub(super) fn pages_cover_every_shape_and_allow_new_page_sizes_and_the_original_clock(
+    w: &WriterArchive,
+) {
     for query in [
         "kind:* | sort by id",
         "kind:*",
@@ -137,7 +133,7 @@ fn pages_cover_every_shape_and_allow_new_page_sizes_and_the_original_clock() {
     ] {
         let mut request = ask(query);
         request.page_size = Some(2);
-        let first = run_q(&w, request).unwrap();
+        let first = run_q(w, request).unwrap();
         let count = first["count"].as_u64().unwrap();
         let mut rows = first["rows"].as_array().unwrap().clone();
         let mut cursor = first["next"].as_str().map(str::to_owned);
@@ -153,7 +149,7 @@ fn pages_cover_every_shape_and_allow_new_page_sizes_and_the_original_clock() {
                 .now
                 .checked_add(jiff::SignedDuration::from_millis(DAY))
                 .unwrap();
-            let page = run_q(&w, request).unwrap();
+            let page = run_q(w, request).unwrap();
             assert_eq!(page["count"], count, "{query}");
             assert_eq!(page["resolved"], first["resolved"], "{query}");
             rows.extend(page["rows"].as_array().unwrap().iter().cloned());
@@ -162,18 +158,26 @@ fn pages_cover_every_shape_and_allow_new_page_sizes_and_the_original_clock() {
         assert_eq!(rows.len() as u64, count, "{query}");
         assert_eq!(
             rows,
-            q(&w, query)["rows"].as_array().unwrap().clone(),
+            run_q(
+                w,
+                QueryRequest {
+                    page_size: Some(count.max(1)),
+                    ..ask(query)
+                }
+            )
+            .unwrap()["rows"]
+                .as_array()
+                .unwrap()
+                .clone(),
             "{query}"
         );
     }
 }
 
-#[test]
-fn continuation_binds_fields_zone_day_and_options() {
-    let w = morrow();
+pub(super) fn continuation_binds_fields_zone_day_and_options(w: &WriterArchive) {
     let mut first = ask("kind:*");
     first.page_size = Some(1);
-    let result = run_q(&w, first).unwrap();
+    let result = run_q(w, first).unwrap();
     let cursor = result["next"].as_str().unwrap();
     let fields = vec!["id".to_owned()];
     for changed in [
@@ -207,7 +211,7 @@ fn continuation_binds_fields_zone_day_and_options() {
             _ => unreachable!(),
         }
         assert_eq!(
-            run_q(&w, request).unwrap_err().code(),
+            run_q(w, request).unwrap_err().code(),
             if matches!(changed, "zone" | "day-start") {
                 "stale_cursor"
             } else {
@@ -423,17 +427,15 @@ fn search_text_committed_between_pages_continues_without_reporting_a_session_edi
     );
 }
 
-#[test]
-fn random_selection_count_rows_and_pages_use_one_resolved_seed() {
+pub(super) fn random_selection_count_rows_and_pages_use_one_resolved_seed(w: &WriterArchive) {
     for query in [
         "kind:* | sort by random | limit 6 | where origin:claude-code",
         "kind:* | group by origin | count | sort by random",
         "feed | sort by random",
     ] {
-        let w = morrow();
         let mut request = ask(query);
         request.page_size = Some(1);
-        let first = run_q(&w, request).unwrap();
+        let first = run_q(w, request).unwrap();
         let pool = w.reads().unwrap();
         let reader = pool.reader().unwrap();
         let request = ask(query);
@@ -454,7 +456,7 @@ fn random_selection_count_rows_and_pages_use_one_resolved_seed() {
         .context
         .random_seed;
         let reference = query.replace("random", &format!("random({seed})"));
-        let expected = q(&w, &reference);
+        let expected = q(w, &reference);
         assert_eq!(first["count"], expected["count"], "{query}");
         let mut rows = first["rows"].as_array().unwrap().clone();
         let mut cursor = first["next"].as_str().map(str::to_owned);
@@ -462,7 +464,7 @@ fn random_selection_count_rows_and_pages_use_one_resolved_seed() {
             let mut request = ask(query);
             request.cursor = Some(&next);
             request.page_size = Some(2);
-            let page = run_q(&w, request).unwrap();
+            let page = run_q(w, request).unwrap();
             assert_eq!(page["count"], expected["count"], "{query}");
             rows.extend(page["rows"].as_array().unwrap().iter().cloned());
             cursor = page["next"].as_str().map(str::to_owned);
@@ -478,7 +480,7 @@ fn random_selection_count_rows_and_pages_use_one_resolved_seed() {
 #[test]
 fn near_ranked_pages_continue_like_any_other() {
     let w = morrow();
-    let s = similarity(&w, "%0003-4000%");
+    let s = similarity(&w, "%agent-a7f3%");
     let near = |_: &str| Ok(std::sync::Arc::clone(&s));
     let text = "kind:* similar:\"synthetic ranking\"";
     let mut whole = ask(text);
@@ -507,15 +509,16 @@ fn near_ranked_pages_continue_like_any_other() {
     assert_eq!(&rows, expected["rows"].as_array().unwrap());
 }
 
-#[test]
-fn page_cursor_carries_no_query_or_caller_text_and_rejects_other_shapes() {
+pub(super) fn page_cursor_carries_no_query_or_caller_text_and_rejects_other_shapes(
+    w: &WriterArchive,
+) {
     use base64::Engine as _;
-    let w = morrow();
+
     let text = "sessions where title:\"opaque private marker\" OR kind:*";
     let mut request = ask(text);
     request.page_size = Some(1);
     request.session = Some("claude-code:private-caller-marker".into());
-    let first = run_q(&w, request).unwrap();
+    let first = run_q(w, request).unwrap();
     let cursor = first["next"].as_str().unwrap();
     let bytes: Vec<u8> = cursor
         .as_bytes()
@@ -532,7 +535,7 @@ fn page_cursor_carries_no_query_or_caller_text_and_rejects_other_shapes() {
         .encode(br#"{"offset":1,"now":0,"query":"old"}"#);
     let mut request = ask("sessions");
     request.cursor = Some(&old);
-    assert_eq!(run_q(&w, request).unwrap_err().code(), "invalid_query");
+    assert_eq!(run_q(w, request).unwrap_err().code(), "invalid_query");
 }
 
 /// Each page of `text` by `size`, read now, continuing after `cursor`.
@@ -569,7 +572,7 @@ fn rows_written_between_pages_continue_after_the_last_row_shown() {
     ] {
         for size in [1, 2, 7] {
             let mut w = morrow();
-            let before = row_ids(&q(&w, text));
+            let before = row_ids(&next_page(&w, text, 1 << 40, None));
             let first = next_page(&w, text, size, None);
             let mut shown = row_ids(&first);
             assert!(first["next"].is_string(), "{text} by {size}: {first}");
@@ -592,7 +595,7 @@ fn rows_written_between_pages_continue_after_the_last_row_shown() {
                     new,
                 );
             }
-            let now = row_ids(&q(&w, text));
+            let now = row_ids(&next_page(&w, text, 1 << 40, None));
             let last_shown = now.iter().position(|id| Some(id) == shown.last()).unwrap();
             loop {
                 let page = next_page(&w, text, size, Some(&cursor));
@@ -635,7 +638,7 @@ fn a_session_moved_before_the_cursor_is_named_on_the_next_page() {
             .map(str::to_owned)
     };
     let mut w = morrow();
-    let before = row_ids(&q(&w, text));
+    let before = row_ids(&next_page(&w, text, 1 << 40, None));
     assert!(before.len() > 3, "{before:?}");
     let first = next_page(&w, text, 1, None);
     let cursor = first["next"].as_str().unwrap().to_owned();
@@ -652,7 +655,10 @@ fn a_session_moved_before_the_cursor_is_named_on_the_next_page() {
             at(30, 9),
         )],
     );
-    assert_eq!(row_ids(&q(&w, text)).first(), Some(&moved));
+    assert_eq!(
+        row_ids(&next_page(&w, text, 1 << 40, None)).first(),
+        Some(&moved)
+    );
     let mut shown = row_ids(&first);
     let mut cursor = Some(cursor);
     let mut notes = vec![];
@@ -693,7 +699,7 @@ fn moved_note(page: &Value) -> Option<String> {
 fn a_session_retitled_before_the_cursor_is_named_on_the_next_page() {
     let text = "sessions where kind:* | sort by title";
     let w = morrow();
-    let before = row_ids(&q(&w, text));
+    let before = row_ids(&next_page(&w, text, 1 << 40, None));
     assert!(before.len() > 3, "{before:?}");
     let first = next_page(&w, text, 1, None);
     let cursor = first["next"].as_str().unwrap().to_owned();
@@ -704,7 +710,10 @@ fn a_session_retitled_before_the_cursor_is_named_on_the_next_page() {
         Some("!first by title"),
         &format!("session:{moved}"),
     );
-    assert_eq!(row_ids(&q(&w, text)).first(), Some(&moved));
+    assert_eq!(
+        row_ids(&next_page(&w, text, 1 << 40, None)).first(),
+        Some(&moved)
+    );
     let page = next_page(&w, text, 1, Some(&cursor));
     assert!(!row_ids(&page).contains(&moved));
     let note = moved_note(&page).expect("a note naming the retitled session");
@@ -736,9 +745,7 @@ fn a_message_listing_in_time_order_has_no_moved_note() {
 /// Pages of a query with relative times, each requested a little later
 /// and across midnight, concatenate to the answer at the first page's
 /// time: the cursor carries the time the first page resolved.
-#[test]
-fn pages_of_relative_times_keep_the_first_pages_clock() {
-    let w = morrow();
+pub(super) fn pages_of_relative_times_keep_the_first_pages_clock(w: &WriterArchive) {
     // 2026-10-02 23:00 UTC.
     let first_now = OCT1 + DAY + 11 * 3_600_000;
     for text in [
@@ -752,7 +759,7 @@ fn pages_of_relative_times_keep_the_first_pages_clock() {
         std::sync::Arc::make_mut(&mut whole.context).clock.now =
             jiff::Timestamp::from_millisecond(first_now).unwrap();
         whole.page_size = Some(1000);
-        let whole = run_q(&w, whole).unwrap();
+        let whole = run_q(w, whole).unwrap();
         let mut rows = vec![];
         let mut cursor: Option<String> = None;
         let mut now = first_now;
@@ -762,7 +769,7 @@ fn pages_of_relative_times_keep_the_first_pages_clock() {
                 jiff::Timestamp::from_millisecond(now).unwrap();
             request.page_size = Some(1);
             request.cursor = cursor.as_deref();
-            let page = run_q(&w, request).unwrap();
+            let page = run_q(w, request).unwrap();
             assert_eq!(page["count"], whole["count"], "{text}");
             rows.extend(page["rows"].as_array().unwrap().iter().cloned());
             cursor = page["next"].as_str().map(str::to_owned);
@@ -775,26 +782,24 @@ fn pages_of_relative_times_keep_the_first_pages_clock() {
     }
 }
 
-#[test]
-fn continuation_refuses_changed_captured_ranking_inputs() {
-    let w = morrow();
+pub(super) fn continuation_refuses_changed_captured_ranking_inputs(w: &WriterArchive) {
     let mut request = ask("messages | sort by id");
     request.page_size = Some(1);
     request.ranking_identity = Some("synthetic-provider:vectors-a".into());
-    let first = run_q(&w, request).unwrap();
+    let first = run_q(w, request).unwrap();
     let cursor = first["next"].as_str().unwrap();
     let mut same = ask("messages | sort by id");
     same.page_size = Some(1);
     same.cursor = Some(cursor);
     same.ranking_identity = Some("synthetic-provider:vectors-a".into());
-    let continued = run_q(&w, same).unwrap();
+    let continued = run_q(w, same).unwrap();
     assert_eq!(continued["outcome"], "rows");
     assert_eq!(continued["rows"].as_array().unwrap().len(), 1);
     let mut changed = ask("messages | sort by id");
     changed.page_size = Some(1);
     changed.cursor = Some(cursor);
     changed.ranking_identity = Some("synthetic-provider:vectors-b".into());
-    assert_eq!(run_q(&w, changed).unwrap_err().code(), "stale_cursor");
+    assert_eq!(run_q(w, changed).unwrap_err().code(), "stale_cursor");
 }
 
 /// Vectors stored between pages, as the embedding fill stores them, change
@@ -872,7 +877,7 @@ fn ranked_listing(
 #[test]
 fn a_degraded_first_page_keeps_its_order_after_the_provider_recovers() {
     let w = morrow();
-    let s = similarity(&w, "%0003-4000%");
+    let s = similarity(&w, "%agent-a7f3%");
     let failing = |_: &str| {
         Err(polylogue_store::StoreError::Refused(
             polylogue_model::Reason::EmbeddingCallsOff {},
@@ -890,11 +895,9 @@ fn a_degraded_first_page_keeps_its_order_after_the_provider_recovers() {
 /// An empty answer names the one condition whose removal alone gives rows,
 /// with those rows' count and, for `since:`, the latest time that matches;
 /// a condition whose removal leaves it empty is not named.
-#[test]
-fn an_empty_answer_names_the_condition_that_emptied_it() {
-    let w = morrow();
-    let matching = q(&w, "sessions where origin:claude-code")["count"].clone();
-    let empty = q(&w, "sessions where origin:claude-code since:2030-01-01");
+pub(super) fn an_empty_answer_names_the_condition_that_emptied_it(w: &WriterArchive) {
+    let matching = q(w, "sessions where origin:claude-code")["count"].clone();
+    let empty = q(w, "sessions where origin:claude-code since:2030-01-01");
     assert_eq!(empty["outcome"], "empty", "{empty}");
     let emptied = empty["emptied_by"].as_array().unwrap();
     assert_eq!(emptied.len(), 1, "{empty}");
@@ -904,7 +907,7 @@ fn an_empty_answer_names_the_condition_that_emptied_it() {
     // rows the other condition keeps.
     let nearest = emptied[0]["nearest"].as_str().unwrap();
     let at_nearest = q(
-        &w,
+        w,
         &format!("sessions where origin:claude-code since:{nearest}"),
     );
     assert!(at_nearest["count"].as_u64().unwrap() > 0, "{at_nearest}");
@@ -916,8 +919,68 @@ fn an_empty_answer_names_the_condition_that_emptied_it() {
         "{empty}"
     );
     assert!(
-        q(&w, "sessions where origin:claude-code")
+        q(w, "sessions where origin:claude-code")
             .get("emptied_by")
             .is_none()
     );
+}
+
+/// A single tagged transcript crosses four full 256-row pages. The tag
+/// belongs only to it, and its last message is the sole row on page five.
+#[test]
+fn an_authored_tag_selects_the_whole_long_session() {
+    let id = "claude-code:long-transcript";
+    let messages = (0..1025)
+        .map(|i| {
+            msg(
+                id,
+                &format!("claude-code:line-{i:04}"),
+                Role::User,
+                "line",
+                Some(OCT1 + i),
+            )
+        })
+        .collect();
+    let w = written(vec![
+        (session(id), messages),
+        (
+            session("claude-code:other"),
+            vec![msg(
+                "claude-code:other",
+                "claude-code:excluded",
+                Role::User,
+                "other",
+                Some(OCT1),
+            )],
+        ),
+    ]);
+    w.note(
+        "tag",
+        Some("review"),
+        None,
+        "session:claude-code:long-transcript",
+    );
+    assert_eq!(row_ids(&q(&w, "tag:review")), [id]);
+    let mut cursor = None;
+    for (first, last, len) in [
+        ("0000", "0255", 256),
+        ("0256", "0511", 256),
+        ("0512", "0767", 256),
+        ("0768", "1023", 256),
+        ("1024", "1024", 1),
+    ] {
+        let page = next_page(
+            &w,
+            "tag:review | messages | sort by id",
+            256,
+            cursor.as_deref(),
+        );
+        let ids = row_ids(&page);
+        assert_eq!(page["count"], 1025);
+        assert_eq!(ids.len(), len);
+        assert_eq!(ids[0], format!("claude-code:line-{first}"));
+        assert_eq!(ids[len - 1], format!("claude-code:line-{last}"));
+        cursor = page["next"].as_str().map(str::to_owned);
+    }
+    assert!(cursor.is_none());
 }

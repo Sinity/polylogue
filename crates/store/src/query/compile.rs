@@ -151,6 +151,7 @@ pub enum RowKind {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Program {
+    pub read_as: String,
     pub query: String,
     pub row_kind: RowKind,
     pub unit: Unit,
@@ -548,7 +549,7 @@ fn compile_plan(
         .map_err(|error| plan.locate_diagnostic(error))?;
     relation.show_kept(&opts.fields)?;
     let (clauses, of, defaults) = std::mem::take(&mut compiler.why);
-    let mut program = compiler.finish_answer(relation);
+    let mut program = compiler.finish_answer(relation, plan.read_as());
     program.asked = plan.bindings().asked.keys().cloned().collect();
     let mut used: Vec<Definition> = plan
         .definitions()
@@ -823,7 +824,7 @@ impl<'a> Compiler<'a> {
         Ok(relation)
     }
 
-    fn finish_answer(self, relation: Relation) -> Program {
+    fn finish_answer(self, relation: Relation, read_as: String) -> Program {
         let output_schema = relation.output_schema();
         let column_slots = relation
             .columns
@@ -848,6 +849,7 @@ impl<'a> Compiler<'a> {
             "a keyed answer has a count"
         );
         Program {
+            read_as,
             query: self.text.to_owned(),
             row_kind: relation.row_kind,
             unit: relation.unit,

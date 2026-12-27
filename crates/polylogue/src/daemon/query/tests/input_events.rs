@@ -1,7 +1,7 @@
 use super::*;
+use crate::test_daemon::archives::WriterArchive;
 use polylogue_model::{Event, Output, Session, SessionId, SessionKind};
 use polylogue_store::ReadPool;
-use polylogue_store::fixture::writer::WriterArchive;
 
 #[test]
 fn kept_input_observations_keep_their_data_and_their_missing_session() {

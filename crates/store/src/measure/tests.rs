@@ -1394,3 +1394,26 @@ fn quota_tiny_burn_lasts_to_reset() {
     assert_eq!(cw.exhausted_at, None);
     assert!(cw.lasts_to_reset);
 }
+
+#[test]
+fn an_untimed_failure_is_not_a_censored_session() {
+    let mut w = WriterArchive::new();
+    for (id, ok) in [("claude-code:failed", false), ("claude-code:passed", true)] {
+        let mut messages = shell_calls(id, id, T0, &[("cargo check", true), ("cargo test", ok)]);
+        let call = &mut messages[2];
+        call.at = None;
+        call.at_quality = polylogue_model::TimeQuality::Unknown;
+        call.at_precision = None;
+        call.at_until = None;
+        w.write_session(session(id), messages);
+        let pool = w.reads().unwrap();
+        let r = pool.reader().unwrap();
+        for turns in [true, false] {
+            let s = survival::first_failure(&r, &Selection::default(), turns).unwrap();
+            assert_eq!(
+                (s.events, s.unmeasured, s.censored, s.pending),
+                (0, 1, u64::from(ok), 0)
+            );
+        }
+    }
+}

@@ -1304,21 +1304,19 @@ proptest! {
 /// query, never break the statement, never return more rows than the
 /// unit holds, and leave the archive as it was. Every case reads the same
 /// archive, so each case also shows the cases before it changed nothing.
-#[test]
-fn query_values_never_become_statements() {
-    let w = morrow();
-    let before = all(&w, "messages where active:* parser")["count"].clone();
+pub(super) fn query_values_never_become_statements(w: &WriterArchive) {
+    let before = all(w, "messages where active:* chrono")["count"].clone();
     let totals = [
-        ("sessions", all(&w, "kind:*")["count"].as_u64()),
+        ("sessions", all(w, "kind:*")["count"].as_u64()),
         (
             "messages",
-            all(&w, "messages where active:*")["count"].as_u64(),
+            all(w, "messages where active:*")["count"].as_u64(),
         ),
         (
             "tool_calls",
-            all(&w, "tool_calls where action:*")["count"].as_u64(),
+            all(w, "tool_calls where action:*")["count"].as_u64(),
         ),
-        ("annotations", all(&w, "annotations")["count"].as_u64()),
+        ("annotations", all(w, "annotations")["count"].as_u64()),
     ];
     let total = |unit: &str| totals.iter().find(|(name, _)| *name == unit).unwrap().1;
     proptest::test_runner::TestRunner::new(config(48))
@@ -1346,7 +1344,7 @@ fn query_values_never_become_statements() {
                 ),
                 ("annotations", format!("annotations where value:{quoted}")),
             ] {
-                match run_q(&w, ask(&text)) {
+                match run_q(w, ask(&text)) {
                     Ok(v) => prop_assert!(
                         v["count"].as_u64() <= total(unit),
                         "{}: {}",
@@ -1362,7 +1360,7 @@ fn query_values_never_become_statements() {
                     ),
                 }
             }
-            prop_assert_eq!(&all(&w, "messages where active:* parser")["count"], &before);
+            prop_assert_eq!(&all(w, "messages where active:* chrono")["count"], &before);
             Ok(())
         })
         .unwrap();

@@ -1,7 +1,7 @@
 //! Query-language behavior over the archive built through the real loop.
 use polylogue_store::query::{Options, Param, QueryError, compile};
 use polylogue_store::{Reader, SqlValue};
-use polylogue_testkit::{Morrow, MorrowSet, short};
+use polylogue_testkit::short;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -82,10 +82,7 @@ fn group_key(row: &Value) -> String {
 
 /// A grouped result is rows. `limit`, `where` and `sort` after a
 /// group act on the groups, never on the ungrouped rows.
-#[test]
-fn a_grouped_result_is_rows() {
-    let w = Morrow::build(MorrowSet::Main);
-    let pool = w.reads();
+fn a_grouped_result_is_rows(pool: &polylogue_store::ReadPool) {
     let r = pool.reader().unwrap();
     let base = "tool_calls | group by action | count";
     let all: Vec<(String, u64)> = rows(&q(&r, base))
@@ -121,10 +118,7 @@ fn a_grouped_result_is_rows() {
 /// Three-valued filters. `U where C`, `U where NOT C` and
 /// `U where F:unknown` partition U; no row matches both `exists` and
 /// `NOT exists`.
-#[test]
-fn three_valued_filters_partition() {
-    let w = Morrow::build(MorrowSet::Main);
-    let pool = w.reads();
+fn three_valued_filters_partition(pool: &polylogue_store::ReadPool) {
     let r = pool.reader().unwrap();
     let all: BTreeSet<String> = ids(&q(&r, "kind:*")).into_iter().collect();
     assert_eq!(all.len(), 8);
@@ -191,10 +185,7 @@ fn three_valued_filters_partition() {
 /// Defaults are bound once, from the selection's top-level conditions. A
 /// condition every row satisfies, nested where it is not a top-level
 /// condition, leaves the rows unchanged.
-#[test]
-fn a_nested_condition_does_not_drop_a_default() {
-    let w = Morrow::build(MorrowSet::Main);
-    let pool = w.reads();
+fn a_nested_condition_does_not_drop_a_default(pool: &polylogue_store::ReadPool) {
     let r = pool.reader().unwrap();
     let count = |text: &str| rows(&q(&r, text))[0]["count"].as_u64().unwrap();
     assert_eq!(count("tool_calls | agg count"), 37);
@@ -239,10 +230,7 @@ fn a_nested_condition_does_not_drop_a_default() {
 
 /// A value outside a field's closed set is refused, never an empty
 /// answer; every value of the set, `*` and `unknown` (where allowed) pass.
-#[test]
-fn a_value_outside_a_closed_set_is_refused() {
-    let w = Morrow::build(MorrowSet::Main);
-    let pool = w.reads();
+fn a_value_outside_a_closed_set_is_refused(pool: &polylogue_store::ReadPool) {
     let r = pool.reader().unwrap();
     let options = options();
     let catalog = polylogue_query::catalog::catalog(&options.origins);
@@ -339,10 +327,7 @@ fn a_value_outside_a_closed_set_is_refused() {
 /// The turns unit on Morrow: a turn's identity is one of its messages, its
 /// span is ordered, and the prompts the turns count add up to the human
 /// prompts.
-#[test]
-fn turns_count_every_human_prompt_once() {
-    let w = Morrow::build(MorrowSet::Main);
-    let pool = w.reads();
+fn turns_count_every_human_prompt_once(pool: &polylogue_store::ReadPool) {
     let r = pool.reader().unwrap();
     let turns = q(&r, "turns | limit 1000");
     let ts = rows(&turns);
@@ -376,10 +361,7 @@ fn turns_count_every_human_prompt_once() {
 /// A cursor carries its order values as text, so every sort key whose
 /// values are bytes is declared as one, which a continuation binds back as
 /// bytes.
-#[test]
-fn every_sort_key_holding_bytes_is_declared_as_bytes() {
-    let w = Morrow::build(MorrowSet::Main);
-    let pool = w.reads();
+fn every_sort_key_holding_bytes_is_declared_as_bytes(pool: &polylogue_store::ReadPool) {
     let reader = pool.reader().unwrap();
     let opts = options();
     let mut checked = 0;
@@ -438,58 +420,48 @@ fn every_sort_key_holding_bytes_is_declared_as_bytes() {
     assert!(checked > 100, "{checked}");
 }
 
-#[test]
-fn shared_prefix_text_mode_selects_prefixes_while_a_word_stays_exact() {
-    use polylogue_model::{Block, Role, Session, SessionId, SessionKind};
-    use polylogue_store::fixture::writer::{WriterArchive, message_in};
-    let mut fixture = WriterArchive::new();
-    let session = "claude-code:prefix";
-    let messages = [
-        ("exact", "parse"),
-        ("prefix", "parser"),
-        ("other", "paring"),
-    ]
-    .into_iter()
-    .map(|(id, text)| {
-        message_in(
-            session,
-            &format!("claude-code:{id}"),
-            Role::User,
-            1_000,
-            vec![Block::Text { text: text.into() }],
-        )
-    })
-    .collect();
-    fixture.write_session(
-        Session::new(SessionId::parse(session).unwrap(), SessionKind::Main),
-        messages,
-    );
-    let pool = fixture.reads().unwrap();
+fn shared_prefix_text_mode_selects_prefixes_while_a_word_stays_exact(
+    pool: &polylogue_store::ReadPool,
+) {
     let reader = pool.reader().unwrap();
-    for (text, expected) in [
-        (
-            "messages where parse | sort by id",
-            vec!["claude-code:exact"],
-        ),
-        (
-            "messages where parse* | sort by id",
-            vec!["claude-code:exact", "claude-code:prefix"],
-        ),
+    assert!(rows(&q(&reader, "messages where chron")).is_empty());
+    let partial = q(&reader, "messages where chron*");
+    let full = q(&reader, "messages where chrono");
+    assert!(!rows(&full).is_empty());
+    let matches = rows(&partial);
+    for row in rows(&full) {
+        assert!(matches.iter().any(|candidate| candidate["id"] == row["id"]));
+    }
+}
+
+fn repo_condition_matches_ssh_and_https_spellings_of_one_repository(
+    pool: &polylogue_store::ReadPool,
+) {
+    let reader = pool.reader().unwrap();
+    for remote in [
+        "https://github.com/op/morrow",
+        "git@github.com:op/morrow.git",
     ] {
-        let answer = q(&reader, text);
-        let actual: Vec<&str> = rows(&answer)
-            .iter()
-            .map(|row| row["id"].as_str().unwrap())
-            .collect();
-        assert_eq!(actual, expected, "{text}");
+        let found = ids(&q(
+            &reader,
+            &format!(r#"sessions where physical:true origin:codex repo:"{remote}" | sort by id"#),
+        ));
+        assert_eq!(found, ["#5", "#6"], "{remote}");
+    }
+}
+
+fn search_terms_split_on_tab_and_newline(pool: &polylogue_store::ReadPool) {
+    let reader = pool.reader().unwrap();
+    for sep in [" ", "\t", "\n"] {
+        let found = ids(&q(&reader, &format!("sessions where chrono{sep}time")));
+        let expected = ids(&q(&reader, "sessions where chrono AND time"));
+        assert!(expected.contains(&"#2".to_owned()));
+        assert_eq!(found, expected);
     }
 }
 
 /// `FACTS.md`, reference links: the prompt that names another session.
-#[test]
-fn reference_links_say_how_each_was_found() {
-    let w = Morrow::build(MorrowSet::Main);
-    let pool = w.reads();
+fn reference_links_say_how_each_was_found(pool: &polylogue_store::ReadPool) {
     let r = pool.reader().unwrap();
     let found = q(&r, "session_links where kind:reference");
     let [link] = rows(&found) else {
@@ -501,4 +473,76 @@ fn reference_links_say_how_each_was_found() {
     );
     assert_eq!(link["reason"], "mention");
     assert_eq!(link["evidence"], "a session named in the message's text");
+}
+
+pub(super) fn morrow_query_meaning(pool: &polylogue_store::ReadPool) {
+    super::counts::counting_ranked_rows_does_not_sort_the_answer(pool);
+    super::counts::counting_fused_rows_does_not_sort_the_answer(pool);
+    super::counts::counts_preserve_selected_rows_across_limits_offsets_and_shapes(pool);
+    super::metadata::stored_counts_match_morrow_after_the_real_loop(pool);
+    super::super::morrow_examples::codex_message_counts_include_script_commands(pool);
+    a_grouped_result_is_rows(pool);
+    let reader = pool.reader().unwrap();
+    assert_eq!(
+        ids(&q(
+            &reader,
+            "sessions where physical:true harness:codex-tui | sort by id"
+        )),
+        ["#5", "#6"]
+    );
+    assert!(rows(&q(&reader, "sessions where harness:codex")).is_empty());
+    assert_eq!(
+        ids(&q(&reader, "sessions where origin:chatgpt harness:unknown")),
+        ["#7"]
+    );
+    let known = q(&reader, "tool_calls where result_at.time_quality:intrinsic");
+    assert!(!rows(&known).is_empty());
+    assert_eq!(
+        rows(&known).len(),
+        rows(&q(&reader, "tool_calls where result_at:known")).len()
+    );
+    drop(reader);
+    three_valued_filters_partition(pool);
+    a_nested_condition_does_not_drop_a_default(pool);
+    a_value_outside_a_closed_set_is_refused(pool);
+    turns_count_every_human_prompt_once(pool);
+    every_sort_key_holding_bytes_is_declared_as_bytes(pool);
+    reference_links_say_how_each_was_found(pool);
+    shared_prefix_text_mode_selects_prefixes_while_a_word_stays_exact(pool);
+    repo_condition_matches_ssh_and_https_spellings_of_one_repository(pool);
+    search_terms_split_on_tab_and_newline(pool);
+}
+
+#[test]
+fn aggregate_schema_lists_the_emitted_unknown_columns() {
+    for unit in ["sessions", "turns"] {
+        let text = format!("{unit} | agg sum(input_tokens), avg(input_tokens)");
+        let declared = options().bindings().output_schema(&text).unwrap();
+        assert_eq!(
+            declared
+                .fields
+                .iter()
+                .filter(|f| f.name == "partial_input_tokens"
+                    && f.kind == query_language::catalog::FieldKind::Number)
+                .count(),
+            1
+        );
+    }
+    for function in ["count", "sum", "p95"] {
+        let text = format!("messages | agg {function}(input_tokens)");
+        let declared = options().bindings().output_schema(&text).unwrap();
+        let actual = compile(&text, &options()).unwrap();
+        let field = declared
+            .fields
+            .iter()
+            .find(|f| f.name == "unknown_input_tokens")
+            .unwrap();
+        assert_eq!(field.kind, query_language::catalog::FieldKind::Number);
+        assert!(
+            actual
+                .columns
+                .iter()
+                .any(|c| c.name == field.name && c.kind == polylogue_query::ColKind::Number)
+        );
+    }
 }
