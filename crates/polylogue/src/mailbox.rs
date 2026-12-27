@@ -101,5 +101,81 @@ pub fn raised(dir: &Path, session: &SessionId) -> bool {
     )
 }
 
+/// The claims of `session` that no hook has finished: one file per claim,
+/// named by its request ID and locked by the hook that asks. The daemon
+/// records a claim before it answers, so a hook that is stopped, or whose
+/// answer comes after its deadline, leaves its file for a later hook to name.
+fn open_claims(mailbox: &Path, session: &SessionId) -> PathBuf {
+    flag(&mailbox.with_file_name("claims"), session)
+}
+
+/// One claim, from before it is sent until its text is handed over.
+pub struct OpenClaim {
+    path: PathBuf,
+    id: String,
+    /// Locked while its hook runs; the kernel releases it with the process.
+    _file: std::fs::File,
+}
+
+impl OpenClaim {
+    pub fn begin(mailbox: &Path, session: &SessionId, id: &str) -> std::io::Result<Self> {
+        let directory = open_claims(mailbox, session);
+        std::fs::create_dir_all(&directory)?;
+        // Named only once it is locked, so no other hook finds it unlocked.
+        let staged = directory.join(format!(".{id}"));
+        let file = std::fs::File::create_new(&staged)?;
+        file.lock()?;
+        let path = directory.join(id);
+        std::fs::rename(&staged, &path)?;
+        Ok(Self {
+            path,
+            id: id.to_owned(),
+            _file: file,
+        })
+    }
+
+    /// The claims of `session` whose hook has ended without finishing them.
+    pub fn abandoned(mailbox: &Path, session: &SessionId) -> Vec<Self> {
+        use std::os::unix::fs::MetadataExt as _;
+        names(&open_claims(mailbox, session))
+            .filter_map(|(path, id)| {
+                let file = std::fs::File::open(&path).ok()?;
+                file.try_lock().ok()?;
+                // Another hook may have finished it since it was listed.
+                (file.metadata().ok()?.nlink() > 0).then_some(Self {
+                    path,
+                    id,
+                    _file: file,
+                })
+            })
+            .collect()
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The claim needs no later hook.
+    pub fn finish(self) -> std::io::Result<()> {
+        std::fs::remove_file(&self.path)
+    }
+}
+
+/// Whether a claim of `session` is open, by this look at one directory.
+pub fn has_open_claim(mailbox: &Path, session: &SessionId) -> bool {
+    names(&open_claims(mailbox, session)).next().is_some()
+}
+
+fn names(directory: &Path) -> impl Iterator<Item = (PathBuf, String)> + use<> {
+    std::fs::read_dir(directory)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().into_string().ok()?;
+            (!name.starts_with('.')).then(|| (entry.path(), name))
+        })
+}
+
 #[cfg(test)]
 mod tests;

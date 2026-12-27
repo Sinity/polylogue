@@ -160,6 +160,10 @@ pub fn new_request_id() -> String {
 pub enum Mailbox {
     Mail {
         anchor: Option<String>,
+        /// Earlier claims whose hook states that their answer never reached
+        /// it. What they took is given again unless it is known to have
+        /// arrived or to be closed.
+        unanswered: Vec<String>,
     },
     Standing {
         tool: String,
@@ -192,6 +196,8 @@ pub struct Taken {
     pub permission: Option<(String, bool, Option<String>)>,
     pub changed: Vec<String>,
     pub still_pending: bool,
+    /// The unanswered claims that had been recorded.
+    pub settled: Vec<String>,
 }
 
 pub struct TranscriptWatch {
@@ -241,6 +247,41 @@ pub(crate) fn pending(
         .collect::<rusqlite::Result<_>>()?)
 }
 
+impl Taken {
+    /// Adds what the claim `claim` took for `session` and no hook handed
+    /// over. All events of one claim carry the time of its request.
+    fn take_again(
+        &mut self,
+        conn: &rusqlite::Connection,
+        session: &str,
+        claim: &str,
+    ) -> Result<()> {
+        let Some(stored) = crate::authored_records::stored_request(conn, claim)? else {
+            return Ok(());
+        };
+        self.settled.push(claim.to_owned());
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT d.id,d.body FROM authored.delivery d WHERE d.recipient_kind='session'
+             AND d.recipient_id=?1 AND {MAIL}
+             AND EXISTS (SELECT 1 FROM authored.delivery_event e WHERE e.delivery=d.id
+                         AND e.outcome='unknown' AND e.channel='hook' AND e.at=?2)
+             AND NOT EXISTS (SELECT 1 FROM authored.delivery_event e WHERE e.delivery=d.id
+                         AND e.outcome NOT IN ('unknown','tracking','used','routed'))
+             ORDER BY d.at,d.id"
+        ))?;
+        let mut rows = stmt.query(rusqlite::params![session, stored.request.at.unix_ms()])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            if !self.changed.contains(&id) {
+                let text = crate::encoding::unpack_text(&row.get::<_, Vec<u8>>(1)?)?;
+                self.mail.push((id.clone(), text));
+                self.changed.push(id);
+            }
+        }
+        Ok(())
+    }
+}
+
 impl MailRequest {
     pub(crate) fn select(&self, conn: &rusqlite::Connection) -> Result<Taken> {
         let session = self.session.to_string();
@@ -278,6 +319,11 @@ impl MailRequest {
                     }
                     _ => None,
                 };
+                if let Mailbox::Mail { unanswered, .. } = &self.action {
+                    for claim in unanswered {
+                        taken.take_again(conn, &session, claim)?;
+                    }
+                }
                 let body = if expected.is_some() { "NULL" } else { "d.body" };
                 let mut stmt = conn.prepare_cached(&format!(
                     "SELECT d.id,{body} FROM authored.delivery d WHERE d.recipient_id=?1 AND {AVAILABLE}
@@ -342,7 +388,7 @@ impl MailRequest {
                 "inbox submission claimed, with no acknowledgement",
                 anchor.as_ref(),
             ),
-            Mailbox::Mail { anchor } => (
+            Mailbox::Mail { anchor, .. } => (
                 Channel::Hook,
                 "claimed by the session's hook; its receipt has not arrived",
                 anchor.as_ref(),
