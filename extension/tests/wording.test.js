@@ -106,6 +106,7 @@ describe("a conversation's capture state", () => {
       [{ ...page, state: "spooled", last: failed }, "stored_being_read"],
       [{ ...page, state: "spooled", daemon: "no_answer" }, "stored_daemon_not_answering"],
       [{ ...page, state: "missing", last: failed }, "last_capture_failed"],
+      [{ ...page, state: "spooled", rejected: "unknown format" }, "stored_rejected"],
       [{ ...page, state: "missing", last: { outcome: "refused" } }, "last_capture_refused"],
       [{ ...page, state: "unknown", daemon: "no_answer", last: failed }, "last_capture_failed"],
       [{ ...page, state: "missing" }, "not_captured"],

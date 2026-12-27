@@ -13,6 +13,26 @@ fn claim(d: &TestDaemon, by: &str) -> Value {
 }
 
 #[test]
+fn import_provider_distinguishes_no_poll_from_an_idle_extension() {
+    let d = test_daemon::start("import provider");
+    let start = import(&d, json!({"paths":["chatgpt"]}));
+    assert!(crate::protocol::notes(&start).any(|line| line.contains("No browser extension")));
+    let poll = Call::new(
+        "internal import claim",
+        json!({"by":"browser-a","revision":"build-a","problems":2}),
+    );
+    crate::test_answers::ok(poll.answer(&d.daemon));
+    claim(&d, "browser-b");
+    let answer = Call::new("status", json!({})).answer(&d.daemon);
+    let status = &answer.value().unwrap()["extensions"];
+    assert_eq!(status["browser-a"]["revision"], "build-a");
+    assert_eq!(status["browser-a"]["problems"], 2);
+    assert!(status["browser-b"]["at_ms"].is_number());
+    let again = import(&d, json!({"paths":["chatgpt"]}));
+    assert!(!crate::protocol::notes(&again).any(|line| line.contains("No browser extension")));
+}
+
+#[test]
 fn import_provider_cancel_stops_job() {
     let d = test_daemon::start("import provider");
     let started = crate::test_answers::ok(import(&d, json!({"paths": ["chatgpt"]})));

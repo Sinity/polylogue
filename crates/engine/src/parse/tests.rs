@@ -1097,6 +1097,29 @@ fn marker_on_page_pins_its_footnote() {
 }
 
 #[test]
+fn ordinary_double_colons_leave_no_marker_or_parse_failure() {
+    let home = ClaudeHome::new();
+    home.append(
+        "continuation.jsonl",
+        &polylogue_testkit::claude_assistant(
+            "reply",
+            "continuation",
+            ":: Processing package changes...\n:::writing{id=1}\n::browser-complete{title=\"ok\"}\n::other(broken\n  ::note: kept",
+        ),
+    );
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 4096);
+    let report = engine.run_until_idle().unwrap();
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(home.read(|reader| reader.status()).unapplied_markers, 0);
+    assert_eq!(
+        home.count(
+            "SELECT count(*) AS n FROM authored.annotation WHERE kind='note' AND via='markup'"
+        ),
+        1
+    );
+}
+
+#[test]
 fn an_invalid_marker_is_counted_without_losing_the_next_note() {
     let home = ClaudeHome::new();
     home.append(

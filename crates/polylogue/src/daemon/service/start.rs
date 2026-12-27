@@ -336,6 +336,7 @@ pub(crate) fn start_owned(
         callers: crate::hook::open_calls::OpenCalls::new(spool.clone()),
         warm,
         status_snapshot: Default::default(),
+        extensions: Default::default(),
         live_spool: Default::default(),
         advisories: crate::advisory::Cooldowns::default(),
         acts: crate::live_acts::LiveActs::new(

@@ -75,6 +75,44 @@ impl Reader<'_> {
         Ok(())
     }
 
+    /// The one prompt submission identified by the harness. A repeated
+    /// identifier with multiple event identities is ambiguous.
+    pub fn submitted_prompt(
+        &self,
+        session: &SessionId,
+        prompt: &str,
+    ) -> Result<Option<InputEventRecord>> {
+        let conn = self.conn()?;
+        let mut reader = crate::content::Reader::default();
+        let mut statement = conn.prepare_cached(&format!(
+            "SELECT e.id,{SESSION_EVENT_COLUMNS}
+             FROM session s JOIN event e INDEXED BY event_session ON e.session_pk=s.pk
+             JOIN event_parse p ON p.pk=e.statement_pk
+             WHERE s.id=?1 AND e.kind='hook_user_prompt_submit'"
+        ))?;
+        let mut rows = statement.query([session.to_string()])?;
+        let mut found: Option<String> = None;
+        while let Some(row) = rows.next()? {
+            let event = session_event(conn, &mut reader, row, 1)?;
+            if event
+                .data
+                .get("prompt_id")
+                .or_else(|| event.data.get("promptId"))
+                .and_then(|id| id.as_str())
+                == Some(prompt)
+            {
+                if found.is_some() {
+                    return Ok(None);
+                }
+                found = Some(row.get(0)?);
+            }
+        }
+        match found {
+            Some(id) => self.event_record(&id),
+            None => Ok(None),
+        }
+    }
+
     /// The selected event, with every kept source citation and its local source.
     pub fn event_record(&self, id: &str) -> Result<Option<InputEventRecord>> {
         let conn = self.conn()?;
