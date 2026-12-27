@@ -1555,6 +1555,42 @@ pub static ORIGINS: &[OriginSpec] = &[
     },
     OriginSpec {
         import: Import {
+            alone: StandaloneRule::Structure("harness event stream"),
+            member: None,
+            holds_package: always,
+        },
+        name: crate::harness_stream::ORIGIN,
+        parts: parts!(
+            crate::harness_stream::PART,
+            crate::claude_code::PART,
+            crate::codex::PART,
+            crate::hook_spool::PART,
+            crate::inline_bytes::PART
+        ),
+        recognize_lines: Some(crate::harness_stream::recognize_lines),
+        open: crate::harness_stream::open,
+        ..IMPORTED
+    },
+    OriginSpec {
+        name: crate::harness_stream::HOSTED,
+        parts: parts!(
+            crate::harness_stream::PART,
+            crate::claude_code::PART,
+            crate::codex::PART,
+            crate::hook_spool::PART,
+            crate::inline_bytes::PART
+        ),
+        arrival: Arrival::Spool,
+        route: Route::Recorded,
+        root: Root::STATE,
+        locations: crate::harness_stream::LOCATIONS,
+        recognize: crate::hook_spool::recognize,
+        open: crate::harness_stream::open,
+        owned_append_only: true,
+        ..LIVE
+    },
+    OriginSpec {
+        import: Import {
             alone: StandaloneRule::Structure("OpenRouter room"),
             member: None,
             holds_package: always,

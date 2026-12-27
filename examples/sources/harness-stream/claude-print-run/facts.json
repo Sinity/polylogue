@@ -1,0 +1,54 @@
+{
+  "sessions": [
+    {
+      "id": "claude-code:5d1c0c7e-0000-4000-8000-000000000001",
+      "kind": "main",
+      "messages": [
+        {
+          "id": "claude-code:a0000000-0000-4000-8000-000000000001",
+          "role": "assistant",
+          "at": "2026-02-01T08:00:00Z",
+          "parent": null,
+          "text": "",
+          "calls": [
+            {
+              "name": "Bash",
+              "result": {
+                "outcome": "ok",
+                "text": "kettle.toml"
+              },
+              "command": "ls"
+            }
+          ]
+        },
+        {
+          "id": "claude-code:a0000000-0000-4000-8000-000000000002",
+          "role": "user",
+          "at": "2026-02-01T08:00:01Z",
+          "parent": null,
+          "text": ""
+        },
+        {
+          "id": "claude-code:a0000000-0000-4000-8000-000000000004",
+          "role": "assistant",
+          "at": "2026-02-01T08:00:03Z",
+          "parent": null,
+          "text": "One file: kettle.toml."
+        }
+      ]
+    }
+  ],
+  "counts": {
+    "records": 7,
+    "used": {
+      "system/init": 1,
+      "assistant": 3,
+      "user": 1,
+      "result/success": 1
+    },
+    "skipped": {
+      "system/thinking_tokens: progress, or a part of a message that follows whole": 1
+    },
+    "unreadable": {}
+  }
+}

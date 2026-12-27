@@ -18,6 +18,8 @@ fn each_producer_keeps_failed_lines_and_their_original_bytes_until_retry() {
         ("registry", "codex-status"),
         ("git", "git"),
         ("registry", "host"),
+        ("stream", "host-stream"),
+        ("stream", "codex-stream"),
     ] {
         let directory = tempfile::tempdir().unwrap();
         let spool = directory.path().join("spool");

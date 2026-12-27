@@ -33,6 +33,7 @@ pub(crate) mod gemini_app;
 pub mod gemini_cli;
 pub mod grok;
 pub(crate) mod grok_cli;
+pub mod harness_stream;
 pub mod hermes;
 pub mod hook_spool;
 mod inline_bytes;

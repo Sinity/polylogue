@@ -19,6 +19,9 @@
 //! together with hook events they are a session's live events
 //! (`polylogue_model::live`).
 //!
+//! Files under `stream/` hold a harness's own event stream in the same line
+//! form, and [`crate::harness_stream`] reads them.
+//!
 //! An event is one hook invocation. The producer gives each invocation its
 //! own `event_id`, so equal payloads and timestamps still name two events.
 //! That ID, the line's time and its process stay in its data; storing the
@@ -182,6 +185,7 @@ fn route_prefix(route: Option<&str>) -> Option<&'static str> {
         Some("process") => Some(polylogue_model::live::PROCESS_PREFIX),
         Some("registry") => Some(polylogue_model::live::REGISTRY_PREFIX),
         Some("git") => Some(polylogue_model::live::GIT_PREFIX),
+        Some("stream") => Some(polylogue_model::live::STREAM_PREFIX),
         Some(_) => None,
     }
 }

@@ -33,6 +33,8 @@ pub(super) struct Native {
     first: Option<mpsc::Sender<()>>,
     word: &'static str,
     waiting: usize,
+    facts: crate::live_events::StreamFacts,
+    stream: crate::live_events::PendingLines,
 }
 
 pub(super) fn connection(
@@ -103,7 +105,18 @@ impl Native {
             .map(|id| SessionId::parse(&format!("{}:{id}", config.harness)))
             .transpose()
             .map_err(io::Error::other)?;
+        let incarnation = uuid::Uuid::new_v4().to_string();
         Ok(Self {
+            facts: crate::live_events::StreamFacts::new(
+                config.protocol.as_str(),
+                incarnation.clone(),
+                identity.clone(),
+            ),
+            stream: crate::live_events::PendingLines::new(
+                "stream",
+                "host-stream",
+                Default::default(),
+            ),
             config,
             identity,
             status,
@@ -112,7 +125,7 @@ impl Native {
             pid,
             session,
             initializing: None,
-            incarnation: uuid::Uuid::new_v4().to_string(),
+            incarnation,
             connection: 0,
             client: None,
             submitted: 0,
@@ -252,8 +265,90 @@ impl Native {
         retry_status(&mut self.status, &self.config);
     }
 
+    /// The turn running now: the oldest prompt without a result.
+    fn running_turn(&self) -> Option<String> {
+        let open = match self.config.protocol {
+            StdioProtocol::ClaudeStreamJson => self.claude_turns as u64,
+            StdioProtocol::Acp => u64::from(self.prompt.is_some()),
+        };
+        (open != 0).then(|| format!("{}.{}", self.incarnation, self.submitted - open + 1))
+    }
+
+    /// Writes stream lines, and those an earlier failure kept.
+    fn write_stream(&mut self, lines: &[Value]) -> io::Result<()> {
+        match &self.config.spool {
+            Some(spool) => self.stream.append(spool, &self.status.boot, lines),
+            None => Ok(()),
+        }
+    }
+
+    /// Records the agent's message. The turn's end carries the counts of
+    /// the ticks and parts that have no line of their own.
+    fn record(&mut self, message: &Value) {
+        use polylogue_sources::harness_stream;
+        let (Some(session), Some(_)) = (self.session.clone(), &self.config.spool) else {
+            return;
+        };
+        let (fact, ends) = match self.config.protocol {
+            StdioProtocol::ClaudeStreamJson => {
+                (harness_stream::claude(message), message["type"] == "result")
+            }
+            StdioProtocol::Acp => (
+                harness_stream::acp(message),
+                message.get("method").is_none() && self.prompt.is_some(),
+            ),
+        };
+        let turn = self.running_turn();
+        let mut lines = self.facts.received(&session, turn.as_deref(), fact);
+        if ends
+            && let Some(line) = lines.last_mut()
+            && let Some(counted) = self.facts.take_counted()
+        {
+            line["payload"]["not_recorded"] = counted;
+        }
+        // PendingLines keeps a line whose write failed for the next one.
+        self.write_stream(&lines).ok();
+    }
+
+    /// Records what this side wrote to the agent.
+    fn record_sent(&mut self, name: &str, turn: Option<&str>, data: Value) {
+        if let Some(session) = self.session.clone() {
+            let line = self.facts.own(&session, turn, name, "sent", data);
+            // As above, a failed write is retried with the next line.
+            self.write_stream(&[line]).ok();
+        }
+    }
+
+    /// Bytes the agent printed that are no message of its protocol.
+    pub(super) fn unreadable(&mut self, bytes: usize) {
+        if let Some(session) = self.session.clone() {
+            let turn = self.running_turn();
+            let line = self.facts.own(
+                &session,
+                turn.as_deref(),
+                "unreadable_output",
+                "received",
+                json!({ "bytes": bytes }),
+            );
+            // As above, a failed write is retried with the next line.
+            self.write_stream(&[line]).ok();
+        }
+    }
+
     pub(super) fn finish(&mut self, reason: &str) -> io::Result<()> {
         self.drop_queue("the host connection closed before the queued prompt was sent");
+        let turn = self.running_turn();
+        let closing = self.session.clone().map(|session| {
+            let partial = self.facts.end_parts(&session, turn.as_deref(), false);
+            let counted = self.facts.take_counted();
+            let data = json!({ "reason": reason, "turn_open": turn.is_some(),
+                "not_recorded": counted });
+            let closed = self
+                .facts
+                .own(&session, turn.as_deref(), "closed", "observed", data);
+            partial.into_iter().chain([closed]).collect::<Vec<_>>()
+        });
+        let stream = self.write_stream(closing.as_deref().unwrap_or_default());
         if let Some(session) = &self.session {
             status_line(
                 &mut self.status,
@@ -265,7 +360,7 @@ impl Native {
                 None,
             );
         }
-        let result = flush_spool(&mut self.status, &self.config);
+        let result = flush_spool(&mut self.status, &self.config).and(stream);
         self.emit(Event::Ended(reason.into()));
         self.detach();
         result
@@ -378,6 +473,12 @@ impl Native {
             self.submitted += 1;
         }
         result?;
+        let turn = format!("{}.{}", self.incarnation, self.submitted);
+        self.record_sent(
+            "prompt",
+            Some(&turn),
+            json!({ "delivery": delivery, "text": text }),
+        );
         match self.config.protocol {
             StdioProtocol::ClaudeStreamJson => self.claude_turns += 1,
             StdioProtocol::Acp => self.prompt = Some(delivery),
@@ -403,6 +504,10 @@ impl Native {
             .as_ref()
             .ok_or_else(|| refused("missing permission request"))?;
         let reply = answer_message(self.config.protocol, request, approve, text);
+        let request_id = match self.config.protocol {
+            StdioProtocol::ClaudeStreamJson => request["request_id"].clone(),
+            StdioProtocol::Acp => request["id"].clone(),
+        };
         let cancellation =
             (reply["result"]["outcome"]["outcome"] == "cancelled").then(|| AnswerCancellation {
                 options: request["params"]["options"]
@@ -416,7 +521,12 @@ impl Native {
         if !matches!(written, Err(SendFailure::NotSent(_))) {
             self.questions.pop_front();
         }
-        written.map(|()| cancellation)
+        written?;
+        let turn = self.running_turn();
+        let data = json!({ "request_id": request_id, "approved": approve,
+            "cancelled": cancellation.is_some() });
+        self.record_sent("answer", turn.as_deref(), data);
+        Ok(cancellation)
     }
 
     fn drop_queue(&mut self, reason: &str) {
@@ -429,11 +539,15 @@ impl Native {
         if turn.is_some() && self.view().turn != turn {
             return Err(refused("the bound prompt is no longer running"));
         }
+        let running = self.running_turn();
         match self.config.protocol {
             StdioProtocol::ClaudeStreamJson => {
-                let message = json!({"type":"control_request","request_id":uuid::Uuid::new_v4().to_string(),
+                let id = uuid::Uuid::new_v4().to_string();
+                let message = json!({"type":"control_request","request_id":id,
                     "request":{"subtype":"interrupt"}});
-                self.write(message, NativeWrite::Control)
+                self.write(message, NativeWrite::Control)?;
+                self.record_sent("interrupt", running.as_deref(), json!({ "request_id": id }));
+                Ok(())
             }
             StdioProtocol::Acp => {
                 if self.prompt.is_none() {
@@ -448,6 +562,7 @@ impl Native {
                     .as_str();
                 let cancel = json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session}});
                 self.write(cancel, NativeWrite::Control)?;
+                self.record_sent("interrupt", running.as_deref(), Value::Null);
                 for question in std::mem::take(&mut self.questions) {
                     let Some(request) = question.request else {
                         continue;
@@ -479,6 +594,7 @@ impl Native {
     }
 
     pub(super) fn absorb(&mut self, message: Value) {
+        self.record(&message);
         match self.config.protocol {
             StdioProtocol::ClaudeStreamJson => {
                 if self.claude_turns != 0 && message["type"].is_string() {

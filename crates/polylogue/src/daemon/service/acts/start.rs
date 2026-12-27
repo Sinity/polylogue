@@ -29,7 +29,7 @@ pub(super) struct NewSession<'a> {
 
 /// A hosted session created and waiting for its first turn.
 pub(super) enum Created {
-    Codex(crate::live_acts::HostedCodex),
+    Codex(Box<crate::live_acts::HostedCodex>),
     Stdio(crate::hosting::CreatedStdio),
 }
 
@@ -85,7 +85,7 @@ pub(super) fn start_session(
                         return Err(failed(error));
                     }
                 };
-            (Created::Codex(hosted), session)
+            (Created::Codex(Box::new(hosted)), session)
         }
         Some(stdio) => {
             let (created, session) = crate::hosting::HostedStdio::create(
@@ -143,10 +143,9 @@ pub(super) fn start_session(
                     hosted.abandon();
                     d.acts.release_host(&session);
                 }
-                _ => d.acts.hold(
-                    &session,
-                    crate::live_acts::HostedSession::Codex(Box::new(hosted)),
-                ),
+                _ => d
+                    .acts
+                    .hold(&session, crate::live_acts::HostedSession::Codex(hosted)),
             }
             sent
         }

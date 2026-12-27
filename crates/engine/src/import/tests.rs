@@ -978,6 +978,7 @@ mod assets;
 mod derivation;
 mod empty_assets;
 mod golden;
+mod harness_streams;
 mod stored_bytes;
 
 mod container_members;
