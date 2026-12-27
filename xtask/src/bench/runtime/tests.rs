@@ -6,6 +6,7 @@ fn one_new_delivery_has_bounded_work_while_the_scan_grows() {
     let b = workloads(16384).unwrap();
     assert!(b[0].1 > 32 * a[0].1);
     assert!(b[1].1 <= 2 * a[1].1);
+    assert!(b[2].1 <= 2 * a[2].1);
 }
 
 #[test]

@@ -63,6 +63,7 @@ pub(super) fn capture(out: &Path, f: &Value) -> Result<(), String> {
 }
 
 const TAIL: &str = include_str!("../../../crates/store/src/read/notices/firings.sql");
+const PATHS: &str = include_str!("../../../crates/store/src/writer/capture/paths.sql");
 const HISTORY: &str = "SELECT notice FROM authored.delivery WHERE notice IS NOT NULL";
 
 fn workloads(n: i64) -> rusqlite::Result<Vec<(&'static str, u64, String)>> {
@@ -93,6 +94,47 @@ fn workloads(n: i64) -> rusqlite::Result<Vec<(&'static str, u64, String)>> {
             plan,
         ));
     }
+    conn.execute_batch(
+        "ATTACH ':memory:' AS inputs;
+         CREATE TABLE inputs.input(id TEXT PRIMARY KEY,origin TEXT);
+         CREATE TABLE inputs.observation(id TEXT PRIMARY KEY,input TEXT,seen_at INTEGER,
+            commit_number INTEGER,path_bytes BLOB) WITHOUT ROWID;
+         CREATE INDEX inputs.observation_input ON observation(input,seen_at);
+         CREATE INDEX inputs.observation_commit_number ON observation(commit_number);
+         INSERT INTO inputs.input VALUES ('a','side'), ('b','other');",
+    )?;
+    conn.execute(
+        "INSERT INTO inputs.observation
+        SELECT printf('%016x-00',commit_number),'a',-commit_number,commit_number,X'00'
+        FROM authored.delivery",
+        [],
+    )?;
+    conn.execute(
+        "INSERT INTO inputs.observation VALUES
+        (printf('%016x-01',?1),'a',-1,?1,X'01'),(printf('%016x-02',?1),'b',0,?1,X'02'),
+        (printf('%016x-00',?1+1),'a',0,?1+1,X'03')",
+        [n],
+    )?;
+    let origins = r#"["side"]"#;
+    let plan = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {PATHS}"))?
+        .query_map(rusqlite::params![n - 1, n, n, origins], |r| {
+            r.get::<_, String>(3)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .join("\n");
+    let mut stmt = conn.prepare(PATHS)?;
+    let mut rows = stmt.query(rusqlite::params![n - 1, n, n, origins])?;
+    assert_eq!(rows.next()?.unwrap().get::<_, Vec<u8>>(2)?, [1]);
+    assert!(rows.next()?.is_none());
+    drop(rows);
+    result.push((
+        "observation.latest",
+        stmt.get_status(StatementStatus::VmStep) as u64,
+        plan,
+    ));
+    // Replaying the same window under a later cut must not restore an old path.
+    assert!(!stmt.exists(rusqlite::params![n - 1, n, n + 1, origins])?);
     Ok(result)
 }
 
@@ -111,7 +153,7 @@ pub(super) fn scale(out: &Path) -> Result<(), String> {
     let mut data =
         fs::File::create_new(out.join("observations.jsonl")).map_err(|e| e.to_string())?;
     let mut plans = Vec::new();
-    let mut base = None;
+    let mut base = std::collections::BTreeMap::new();
     let mut regressed = false;
     for n in [256, 1024, 4096, 16384] {
         for (family, value, plan) in workloads(n).map_err(|e| e.to_string())? {
@@ -119,7 +161,7 @@ pub(super) fn scale(out: &Path) -> Result<(), String> {
                 "family":family,"input":n.to_string(),"cache":"memory","metric":"vm_steps","unit":"steps","value":value});
             writeln!(data, "{observation}").map_err(|e| e.to_string())?;
             plans.push(json!({"family":family,"rows":n,"plan":plan,"steps":value}));
-            if family == "notice.append" && value > 2 * *base.get_or_insert(value) {
+            if family != "notice.history" && value > 2 * *base.entry(family).or_insert(value) {
                 regressed = true;
             }
         }
