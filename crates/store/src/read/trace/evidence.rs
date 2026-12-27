@@ -4,7 +4,7 @@ use super::*;
 use crate::places::attribution::Checkouts;
 use crate::row::Columns as _;
 use polylogue_model::{
-    BlobHash, ToolAction, ToolOutcome, command::effective_commands, place::call_directories,
+    BlobHash, CallOutcome, ToolAction, command::effective_commands, place::call_directories,
 };
 
 impl Reader<'_> {
@@ -75,14 +75,14 @@ impl Reader<'_> {
             let mut reported_commits = Vec::new();
             if direct
                 && let Some(Block::ToolResult {
-                    outcome: ToolOutcome::Ok,
+                    outcome,
                     output: Some(output),
                     ..
                 }) = result.map(|r| &r.block)
+                && outcome.stored() == CallOutcome::Ok
+                && git.first().is_some_and(|stage| stage != "show")
             {
-                if git[0] != "show" {
-                    reported_commits = crate::summary::links::committed(output);
-                }
+                reported_commits = crate::summary::links::committed(output);
             }
             card.chain.push(TraceStep::Invocation {
                 call: Reference::Block {
@@ -203,14 +203,12 @@ fn matching_patch(call: &Block, result: &Block, line: usize, content: &str) -> O
     else {
         return None;
     };
-    let Block::ToolResult {
-        outcome: ToolOutcome::Ok,
-        data,
-        ..
-    } = result
-    else {
+    let Block::ToolResult { outcome, data, .. } = result else {
         return None;
     };
+    if outcome.stored() != CallOutcome::Ok {
+        return None;
+    }
     match tool.as_str() {
         "Write" => {
             let text = written_text.as_deref()?;
