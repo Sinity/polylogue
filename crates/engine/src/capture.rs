@@ -625,7 +625,15 @@ impl Capture {
             return;
         };
         let changes = watcher.take();
-        self.walk_wanted |= changes.full;
+        // Installing a watch can fail on an unreadable root. Its next
+        // metadata event then comes from a parent watch, or from the
+        // recovered path, without the active-root flag. Only a new walk
+        // can replace the published coverage and clear the walk failure.
+        self.walk_wanted |= changes.full
+            || changes
+                .paths
+                .iter()
+                .any(|path| self.unreadable.contains(path));
         let mut errors = changes.errors;
         let refreshed = retry_watch || due || changes.full || !changes.paths.is_empty();
         if refreshed {

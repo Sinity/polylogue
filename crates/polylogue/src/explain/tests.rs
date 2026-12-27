@@ -80,6 +80,7 @@ fn declaration_pages_preserve_every_entry() {
             "tree",
             "changes",
             "live",
+            "time",
             "raw",
             "trace",
             "compare",
