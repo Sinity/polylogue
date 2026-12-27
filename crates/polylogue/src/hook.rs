@@ -51,6 +51,8 @@ const TIMEOUT_NOTICE: &str =
 /// How long the hook waits to hand a delivery's outcome to the daemon,
 /// which queues it and answers at once.
 const DELIVERED_BUDGET: Duration = Duration::from_millis(20);
+/// After this long a claim the daemon has not recorded never reached it.
+const CLAIM_LOST: Duration = Duration::from_secs(600);
 
 /// A harness that calls the hook command.
 #[derive(
@@ -1126,7 +1128,7 @@ fn deadline_of_a_process(age: Duration) -> Instant {
     Instant::now() + CONTEXT_BUDGET.saturating_sub(age)
 }
 
-fn run_event(
+pub(crate) fn run_event(
     harness: Harness,
     event: &str,
     payload: Value,
@@ -1207,7 +1209,7 @@ fn run_event(
     let mail = addressee
         .as_ref()
         .filter(|_| accepts_mail(harness, event))
-        .filter(|s| crate::mailbox::raised(&dir, s))
+        .filter(|s| crate::mailbox::raised(&dir, s) || crate::mailbox::has_open_claim(&dir, s))
         .and_then(|s| {
             claim(
                 setup,
@@ -1224,15 +1226,19 @@ fn run_event(
         receipts.extend(context.deliveries.iter().cloned());
         texts.push(context.text.clone());
     }
-    if let Some((claimed, text)) = &mail {
-        receipts.extend(claimed.iter().map(|id| HookDelivery {
+    if let Some(mail) = &mail {
+        receipts.extend(mail.ids.iter().map(|id| HookDelivery {
             id: id.clone(),
             record: None,
         }));
-        texts.push(text.clone());
+        texts.push(mail.text.clone());
     }
     let ids: Vec<String> = receipts.iter().map(|receipt| receipt.id.clone()).collect();
     let emitted = !texts.is_empty() && recorder.emit(&ids, &texts.join("\n\n"), output);
+    if emitted && let Some(mail) = mail {
+        // Before anything else: from here on the text must not come again.
+        finish(mail.claims);
+    }
     if responded
         .as_ref()
         .is_some_and(|context| context.session_start)
@@ -1303,39 +1309,96 @@ fn role(harness: Harness, event: &str) -> Option<HookRole> {
     Some(harness.declaration().hook_event(event)?.role)
 }
 
-/// Takes the session's pending messages and notices from the daemon: their
-/// delivery IDs and their texts joined.
+/// What a hook took for its session and has still to hand over.
+struct Mail {
+    ids: Vec<String>,
+    text: String,
+    claims: Vec<crate::mailbox::OpenClaim>,
+}
+
+fn finish(claims: Vec<crate::mailbox::OpenClaim>) {
+    for claim in claims {
+        if let Err(error) = claim.finish() {
+            report("could not finish a mail claim", &error);
+        }
+    }
+}
+
+/// Takes the session's pending messages and notices from the daemon, and
+/// again those of an earlier hook that ended without handing them over: that
+/// hook's claim is still open. A claim is finished once its text is written.
 fn claim(
     setup: &Setup,
     session: &SessionId,
     transcript: Option<PathBuf>,
     invocation: &str,
     until: Instant,
-) -> Option<(Vec<String>, String)> {
+) -> Option<Mail> {
+    use crate::mailbox::OpenClaim;
     let deadline = HookDeadline::before(until);
     if deadline.allowance.is_zero() {
         return None;
     }
+    let mailbox = crate::mailbox::dir(&setup.paths, &setup.archive);
+    let earlier = OpenClaim::abandoned(&mailbox, session);
+    let own = match OpenClaim::begin(&mailbox, session, invocation) {
+        Ok(own) => own,
+        // Without it a late answer would lose the messages. They stay
+        // pending for the next hook.
+        Err(error) => {
+            report("no mail claimed", &error);
+            return None;
+        }
+    };
+    let unanswered: Vec<&str> = earlier.iter().map(OpenClaim::id).collect();
     let data = match ask_daemon(
         setup,
         "internal mail-claim",
-        json!({ "session": session, "transcript":transcript }),
+        json!({ "session": session, "transcript": transcript, "unanswered": unanswered }),
         invocation.to_owned(),
         deadline,
-    ) {
+    )
+    .and_then(|data| {
+        serde_json::from_value::<crate::protocol::acts::ClaimedDeliveries>(data)
+            .map_err(|error| HookNoAnswer::Undecodable(error.to_string()))
+    }) {
         Ok(data) => data,
         Err(cause) => {
             report("no mail claimed", &cause);
             return None;
         }
     };
-    let items = data["deliveries"].as_array()?;
-    let ids: Vec<String> = items
-        .iter()
-        .filter_map(|i| i["id"].as_str().map(str::to_owned))
-        .collect();
-    let texts: Vec<&str> = items.iter().filter_map(|i| i["text"].as_str()).collect();
-    (!ids.is_empty()).then(|| (ids, texts.join("\n\n")))
+    let now = setup.clock.now();
+    let mut claims = vec![own];
+    claims.extend(earlier.into_iter().filter(|claim| {
+        data.settled.iter().any(|settled| settled == claim.id()) || lost(claim.id(), now)
+    }));
+    if data.deliveries.is_empty() {
+        finish(claims);
+        return None;
+    }
+    let (ids, texts): (Vec<_>, Vec<_>) = data
+        .deliveries
+        .into_iter()
+        .map(|delivery| (delivery.id, delivery.text))
+        .unzip();
+    Some(Mail {
+        ids,
+        text: texts.join("\n\n"),
+        claims,
+    })
+}
+
+/// Whether the claim `id` is so old that it cannot reach the daemon any more.
+/// The ID holds its time ([`request_id`]).
+fn lost(id: &str, now: jiff::Timestamp) -> bool {
+    let made = uuid::Uuid::parse_str(id)
+        .ok()
+        .and_then(|id| id.get_timestamp())
+        .and_then(|at| i64::try_from(at.to_unix().0).ok());
+    made.is_none_or(|made| {
+        now.as_second().saturating_sub(made) > CLAIM_LOST.as_secs().cast_signed()
+    })
 }
 
 /// Claude Code's synchronous permission hook: a decision given ahead for

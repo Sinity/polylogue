@@ -35,7 +35,10 @@ pub(super) fn claim(
                 d.acts.mailbox_failed("observe hook", "observer stopped");
             }
         }
-        return Ok(Answer::ok(ClaimedDeliveries { deliveries: vec![] }));
+        return Ok(Answer::ok(ClaimedDeliveries {
+            deliveries: vec![],
+            settled: vec![],
+        }));
     }
     let anchor = arguments
         .transcript
@@ -47,6 +50,7 @@ pub(super) fn claim(
             .map(TranscriptOffset::encode)
             .transpose()
             .map_err(Failure::io)?,
+        unanswered: arguments.unanswered,
     };
     // Lower before the writer reads. A later message raises its own hint.
     crate::mailbox::lower(d.acts.mail(), session).map_err(Failure::io)?;
@@ -68,6 +72,7 @@ pub(super) fn claim(
             .into_iter()
             .map(|(id, text)| ClaimedDelivery { id, text })
             .collect(),
+        settled: taken.settled,
     }))
 }
 
