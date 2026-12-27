@@ -29,10 +29,7 @@ fn until_date_uses_logical_day_end_and_until_instant_covers_its_precision_unit()
         )
     })
     .collect();
-    fixture.write_session(
-        polylogue_store::fixture::query_archives::session(session),
-        messages,
-    );
+    fixture.write_session(crate::test_daemon::archives::session(session), messages);
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     for (text, expected) in [

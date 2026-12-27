@@ -285,10 +285,16 @@ impl Reader<'_> {
         plan: Plan,
         options: &Options,
     ) -> crate::Result<PreparedSelection<'read>> {
+        // Resolve once, before lowering. The SQL and authenticated continuation
+        // must agree even when the caller supplied no seed.
+        let mut options = options.clone();
+        let seed = *options
+            .random_seed
+            .get_or_insert_with(|| uuid::Uuid::now_v7().as_u128() as u64);
         self.with_clock(&options.clock, || {
-            let program = self.lower_plan(&plan, options)?;
+            let program = self.lower_plan(&plan, &options)?;
             self.validate_selection(&program)?;
-            self.finish_selection(plan, program, options)
+            self.finish_selection(plan, program, &options, seed)
         })
     }
 
@@ -516,6 +522,7 @@ impl Reader<'_> {
         plan: Plan,
         program: Program,
         options: &Options,
+        seed: u64,
     ) -> Result<PreparedSelection<'read>, StoreError> {
         let scope = self.scope_token();
         scope.check()?;
@@ -540,7 +547,7 @@ impl Reader<'_> {
             &position,
             index_file,
             &program,
-            options.random_seed.unwrap_or(0),
+            seed,
             versions,
         )?;
         scope.check()?;

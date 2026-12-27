@@ -162,6 +162,7 @@ impl Answer {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Rows {
+    pub read_as: String,
     pub read_position: Position,
     pub unit: String,
     pub shape: polylogue_query::Shape,
@@ -194,7 +195,7 @@ pub struct Rows {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub definitions: Vec<polylogue_query::Definition>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub unknown: BTreeMap<String, u64>,
+    pub unknown: BTreeMap<String, Option<u64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<Vec<Explanation>>,
     /// For an empty first page: each top-level condition whose removal alone gives rows, with those rows' count and, for `since:` or `until:`, the nearest bound that matches

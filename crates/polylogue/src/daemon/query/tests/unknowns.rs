@@ -12,6 +12,14 @@ fn near_says_how_many_rows_have_no_vector() {
     let mut request = ask("kind:* similar:\"ambiguous date formats\"");
     request.embeddings = true;
     request.near = Some(&near);
+    let pool = w.reads().unwrap();
+    let r = pool.reader().unwrap();
+    let deferred = page(&r, request.clone())
+        .unwrap()
+        .value
+        .into_rows()
+        .unwrap();
+    assert_eq!(deferred.unknown.get("similar"), Some(&None));
     let v = run_q(&w, request).unwrap();
     assert_eq!(v["count"], 8, "{v}");
     // #2 has vectors; every other session follows it, unranked.
@@ -34,9 +42,9 @@ fn hybrid_search_keeps_text_ranks_when_vectors_are_missing() {
     request.embeddings = true;
     request.near = Some(&near);
     let answer = run_q(&w, request).unwrap();
-    assert_eq!(answer["count"], 4);
-    assert_eq!(answer["unknown"]["similar"], 2);
-    assert_eq!(answer["rows"].as_array().unwrap().len(), 4, "{answer}");
+    assert_eq!(answer["count"], 9);
+    assert_eq!(answer["unknown"]["similar"], 6);
+    assert_eq!(answer["rows"].as_array().unwrap().len(), 9, "{answer}");
     assert!(
         answer["rows"]
             .as_array()
@@ -51,7 +59,7 @@ fn hybrid_search_keeps_text_ranks_when_vectors_are_missing() {
             .unwrap()
             .iter()
             .any(|note| note.as_str()
-                == Some("2 of 4 rows have no vector; their semantic ranking is unknown")),
+                == Some("6 of 9 rows have no vector; their semantic ranking is unknown")),
         "{answer}"
     );
 }

@@ -242,7 +242,7 @@ impl PreparedQuery<'_, '_> {
                 crate::protocol::query::Answer::Rows(rows) => {
                     rows.count = Some(count);
                     if program.counts_near {
-                        rows.unknown.insert("similar".into(), without);
+                        rows.unknown.insert("similar".into(), Some(without));
                         if without > 0 {
                             rows.notes.push(format!(
                                 "{without} of {count} rows have no vector; their semantic ranking is unknown"
@@ -945,10 +945,14 @@ fn answer(
         .collect::<Result<_, _>>()?;
     let mut notes = program.notes.clone();
     notes.extend(moved_note);
-    let unknown = std::collections::BTreeMap::new();
+    let mut unknown = std::collections::BTreeMap::new();
+    if program.counts_near {
+        unknown.insert("similar".into(), None);
+    }
     Ok(QueryAnswer {
         logical_sessions,
         value: Answer::Rows(Box::new(Rows {
+            read_as: program.read_as.clone(),
             read_position,
             unit: if program.shape == Shape::Matches {
                 "matches".to_owned()

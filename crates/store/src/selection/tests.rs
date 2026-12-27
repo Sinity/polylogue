@@ -1010,6 +1010,20 @@ fn unseeded_random_windows_keep_rows_and_their_order() {
             .unwrap();
         let rows = all_rows(&reader, &selection);
         assert_eq!(rows.len(), count);
+        let mut replay = options.clone();
+        replay.random_seed = Some(selection.cursor_context().random_seed);
+        let repeated = reader
+            .prepare_query_selection(
+                &format!("sessions | sort by random() | limit {count}"),
+                &replay,
+            )
+            .unwrap();
+        let keys = |rows: Vec<SelectionRow>| {
+            rows.into_iter()
+                .map(|row| (row.target, row.position.values))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(keys(rows.clone()), keys(all_rows(&reader, &repeated)));
         let targets = rows
             .iter()
             .map(|row| row.target.as_ref().unwrap().to_string())

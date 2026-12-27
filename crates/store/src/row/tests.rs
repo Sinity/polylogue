@@ -296,3 +296,18 @@ fn a_truncated_byte_form_is_refused() {
 }
 
 mod columns;
+
+#[test]
+fn typed_rows_refuse_null_in_a_required_field() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    let result = conn.query_row(
+        "SELECT 7 AS pk, 'input:a' AS id, NULL AS origin, 'live' AS route",
+        [],
+        InputRefRow::from_row,
+    );
+    assert!(matches!(
+        result,
+        Err(rusqlite::Error::InvalidColumnType(2, field, rusqlite::types::Type::Null))
+            if field == "origin"
+    ));
+}

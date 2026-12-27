@@ -349,8 +349,10 @@ A response whose cost the catalog leaves unknown is unpriced, and the function t
 | `wall_ms` | `last_at − first_at` | NULL with no timed item |
 | `clustered_ms` | union of intervals between consecutive own active-path messages at most 5 minutes apart, extended across any tool call to its result | NULL with fewer than two timed messages; `unordered_gaps` counted |
 | `tool_sum_ms`, `tool_union_ms` | sum and union of tool-call durations | `tool_untimed` counted |
-| `first_failure_at`, `prompts_before_failure` | first tool call with outcome `error`; human prose prompts up to it | NULL when none failed |
+| `first_failure_at`, `prompts_before_failure` | earliest timed tool call with outcome `error` and human prose prompts up to it | no timestamp when no failure has a known start |
 | `ends_with`, `last_stop_reason` | kind of the last own item: `human_prompt`, `human_command`, `model_text`, `tool_call_open`, `tool_result`, `harness`; the last model message's recorded stop reason | `unknown` for an empty or untimed session |
+
+A failed call with no recorded start, even on its message, leaves the first failure indeterminate. The first-failure survival curves count that session as unmeasured on both axes. It contributes no failure-free interval.
 
 The clustered intervals themselves are stored per session (`session_active`, sorted and disjoint). `| measure time` reports `together` for each logical session of the page, over its members by stored root: `active_ms`, each moment any selected session was active counted once; `summed_ms`, the per-session sum; `overlap_ms`, their difference; and how many members are timed, untimed (fewer than two timed messages) or pending, which add nothing rather than zero. Concurrent subagents therefore never double a logical session's time. It also reports `commands`: per time key over the page's sessions, the calls timed from start to recorded result, their total and longest, and those without a result or with unusable clocks, counted apart. A compound call stays one interval under its stages' names; no stage is given a duration of its own. Briefs list the same figures for their recent sessions.
 

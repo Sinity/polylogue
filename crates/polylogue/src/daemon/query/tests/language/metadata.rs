@@ -1,11 +1,9 @@
 use super::*;
 
-#[test]
-fn selected_money_field_keeps_the_declared_dollar_unit() {
-    let archive = morrow();
+pub(super) fn selected_money_field_keeps_the_declared_dollar_unit(archive: &WriterArchive) {
     let fields = vec!["id".into(), "cost".into()];
     let answer = run_q(
-        &archive,
+        archive,
         QueryRequest {
             fields: &fields,
             ..ask("sessions where id:claude-code:7f3a2c10-0001-4000-8000-000000000001")
@@ -13,7 +11,7 @@ fn selected_money_field_keeps_the_declared_dollar_unit() {
     )
     .unwrap();
     assert_eq!(answer["count"], 1);
-    assert_eq!(answer["rows"][0]["cost"], 1.26);
+    assert_eq!(answer["rows"][0]["cost"], 1.037);
     assert_eq!(answer["columns"][1]["kind"], "money");
 }
 
@@ -74,7 +72,7 @@ fn empty_exists_and_scoped_matches_use_real_child_fields() {
         &archive,
         &format!("{session} | messages where exists tool_calls(action:shell) | matches | count"),
     );
-    assert_eq!(scoped["rows"][0]["count"], 6);
+    assert_eq!(scoped["rows"][0]["count"], 3);
 }
 
 #[test]
@@ -176,7 +174,7 @@ fn aggregate_counts_report_pending_and_compute_current_rows() {
     // A prompt appended to #8 while the summary worker is held: #8 is
     // pending until the worker folds it.
     let pause = archive.writer.sender().pause_summary_for_test();
-    let c8 = "claude-ai:abc-8";
+    let c8 = "claude-ai:0b9d4e6c-0008-4000-8000-000000000008";
     archive.write_from_underived(
         "input-abc-8",
         session_with(c8, SessionKind::Main, None, None, at(7, 9)),
@@ -228,10 +226,9 @@ fn unknown_session_endings_and_clock_sources_match_unknown_conditions() {
     }
 }
 
-#[test]
-fn stored_counts_match_morrow_after_the_real_loop() {
-    let archive = polylogue_testkit::Morrow::build(polylogue_testkit::MorrowSet::Main);
-    let pool = archive.reads();
+pub(in crate::daemon::query::tests) fn stored_counts_match_morrow_after_the_real_loop(
+    pool: &polylogue_store::ReadPool,
+) {
     let reader = pool.reader().unwrap();
     let fields = vec![
         "messages".into(),
@@ -253,7 +250,7 @@ fn stored_counts_match_morrow_after_the_real_loop() {
 
 #[test]
 fn tool_time_aggregates_report_unmeasured_calls() {
-    use polylogue_store::fixture::writer::bash;
+    use crate::test_daemon::archives::bash;
     let mut archive = WriterArchive::new();
     let mut measured = bash("tool-times", 1, 0, "cargo test", true, "ok");
     measured[1].at = polylogue_model::Timestamp::from_unix_ms(120);

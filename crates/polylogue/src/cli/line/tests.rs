@@ -535,17 +535,28 @@ fn a_write_without_rows_suggests_no_line() {
 }
 
 #[test]
+fn stage_counts_are_refused_with_the_reason() {
+    for flag in ["--plan", "--run"] {
+        let error = refused(&["sessions", "--explain", flag]);
+        assert!(
+            error.message.contains("SQLite can merge stages"),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
 fn an_unbuilt_unit_name_is_refused_instead_of_searched() {
     assert_eq!(parsed(&["prices"]).first, FirstWord::Unit);
     for unit in ["pastes", "attachments", "commits"] {
         let error = refused(&[unit]);
         assert_eq!(error.code, Code::NotBuilt, "{unit}");
         assert!(error.candidates.iter().any(|name| name == "sessions"));
-        assert!(
-            error.message.contains(&format!("'\"{unit}\"'")),
-            "{}",
-            error.message
+        assert_eq!(
+            error.message,
+            polylogue_query::parse(unit).unwrap_err().to_string()
         );
+        assert_eq!(error.try_line, Some(format!("polylogue '\"{unit}\"'")));
     }
     assert_eq!(parsed(&["\"pastes\""]).first, FirstWord::QueryText);
 }

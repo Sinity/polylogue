@@ -474,7 +474,13 @@ pub fn query_failure(error: &polylogue_store::query::QueryError) -> Failure {
             .collect(),
         _ => Vec::new(),
     });
-    failure.position = position.map(|offset| InputSpan { offset, length: 1 });
+    failure.position = position.map(|offset| InputSpan {
+        offset,
+        length: match error {
+            QueryError::Language { error, .. } => error.length,
+            _ => 1,
+        },
+    });
     if let Some(text) = error.suggestion() {
         failure = failure.with_suggestion(command_surface::Suggestion::Query(text.to_owned()));
     }
