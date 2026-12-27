@@ -81,7 +81,7 @@ fn a_missing_child_makes_the_tree_cost_partial() {
     );
     assert_eq!(one["partial_tree_cost"], 1, "{one}");
     assert!(
-        (one["sum_tree_cost"].as_f64().unwrap() - 1.26).abs() < 1e-9,
+        (one["sum_tree_cost"].as_f64().unwrap() - 1.037).abs() < 1e-9,
         "{one}"
     );
     // #2's tree has its subagent #3, priced, so it is complete.
@@ -93,9 +93,7 @@ fn a_missing_child_makes_the_tree_cost_partial() {
 
 /// A provider that cannot embed the query leaves the rows unranked and the
 /// answer incomplete; the query does not fail.
-#[test]
-fn similar_with_the_provider_down_answers_unranked_and_incomplete() {
-    let w = morrow();
+pub(super) fn similar_with_the_provider_down_answers_unranked_and_incomplete(w: &WriterArchive) {
     let near = |_: &str| {
         Err(polylogue_store::StoreError::from(
             polylogue_model::Reason::EmbeddingProvider {
@@ -106,7 +104,7 @@ fn similar_with_the_provider_down_answers_unranked_and_incomplete() {
     let mut request = ask("kind:* similar:\"ambiguous date formats\"");
     request.embeddings = true;
     request.near = Some(&near);
-    let v = run_q(&w, request).unwrap();
+    let v = run_q(w, request).unwrap();
     assert_eq!(v["count"], 8, "{v}");
     assert!(
         v["incomplete"]
@@ -216,15 +214,15 @@ fn combining_queries_counts_only_the_answers_own_semantic_similarities() {
     request.embeddings = true;
     request.near = Some(&near);
     let answer = run_q(&w, request).unwrap();
-    assert_eq!(answer["count"], 4, "{answer}");
-    assert_eq!(answer["unknown"]["similar"], 2, "{answer}");
+    assert_eq!(answer["count"], 9, "{answer}");
+    assert_eq!(answer["unknown"]["similar"], 6, "{answer}");
 
-    for complete in [true, false] {
+    for complete in [false, true] {
         let similarity = vectors_for(&w, |session| complete || session.contains("0002-4000"));
         let near = |_: &str| Ok(std::sync::Arc::clone(&similarity));
         for text in [
             "messages where chrono | union (messages where chrono similar:dates)",
-            "messages where chrono | union (messages where id:m2p0 similar:dates)",
+            "messages where chrono | union (messages where id:claude-code:c2000000-0000-4000-8000-000000000013 similar:dates)",
             "messages where chrono | fuse (messages where chrono similar:dates)",
             "similar:dates | limit 2 | messages where chrono",
         ] {

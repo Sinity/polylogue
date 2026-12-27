@@ -3,14 +3,12 @@
 
 use super::*;
 
-#[test]
-fn fused_pages_concatenate_to_the_whole_answer() {
-    let w = morrow();
+pub(super) fn fused_pages_concatenate_to_the_whole_answer(w: &WriterArchive) {
     let text =
         "messages where parser | union (messages where chrono) | union (messages where continue)";
     let mut whole = ask(text);
     whole.page_size = Some(100);
-    let whole = run_q(&w, whole).unwrap();
+    let whole = run_q(w, whole).unwrap();
     let mut seen = vec![];
     let mut cursor: Option<String> = None;
     for pages in 1.. {
@@ -18,7 +16,7 @@ fn fused_pages_concatenate_to_the_whole_answer() {
         let mut a = ask(text);
         a.page_size = Some(2);
         a.cursor = cursor.as_deref();
-        let page = run_q(&w, a).unwrap();
+        let page = run_q(w, a).unwrap();
         seen.extend(
             page["rows"]
                 .as_array()

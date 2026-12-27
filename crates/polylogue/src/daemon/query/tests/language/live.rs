@@ -2,9 +2,9 @@
 //! `sessions` with live fields, the `feed` unit and `deliveries`.
 
 use super::{QueryRequest, fixture_context, run};
+use crate::test_daemon::archives::WriterArchive;
 use polylogue_model::{Event, Json, Output, Session, SessionId, SessionKind, Timestamp};
 use polylogue_store::ReadPool;
-use polylogue_store::fixture::writer::WriterArchive;
 use polylogue_store::query::fields::{live_state, live_until};
 use serde_json::{Value, json};
 
@@ -75,7 +75,7 @@ fn append_live_lines<K: AsRef<str>>(w: &mut WriterArchive, lines: &[(&str, K, i6
 
 /// A person's prompt in session `n` at `at` ms.
 fn prompt(n: &str, at: i64) -> polylogue_model::Message {
-    polylogue_store::fixture::writer::message_in(
+    crate::test_daemon::archives::message_in(
         &sid(n).to_string(),
         &format!("claude-code:{n}-prompt"),
         polylogue_model::Role::User,
@@ -294,7 +294,7 @@ fn peers_are_symmetric() {
     // the repository lookups of their directories read.
     let root = "1111111111111111111111111111111111111111";
     f.directories = ["/x", "/y"]
-        .map(|path| polylogue_store::fixture::writer::checkout(path, None, &[root]))
+        .map(|path| crate::test_daemon::archives::checkout(path, None, &[root]))
         .into();
     // (id, latest event, waiting on, cwd)
     let rows = [

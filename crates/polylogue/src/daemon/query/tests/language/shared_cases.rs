@@ -1,8 +1,8 @@
 //! Shared independent cases through the product compiler, fixture store and
 //! keyset pages.
 use super::{QueryRequest, clock, fixture_context, run};
+use crate::test_daemon::archives::{WriterArchive, checkout_of, message_in, result_block};
 use polylogue_model::{Precision, SessionId, TimeAccuracy, TimeQuality, Timestamp, Usage};
-use polylogue_store::fixture::writer::{WriterArchive, checkout_of, message_in, result_block};
 use polylogue_store::query::{Options, Shape};
 use query_language::cursor::{PageRequest, SealedCursor};
 use query_language::{

@@ -4,12 +4,11 @@
 use super::*;
 use polylogue_store::selection::values;
 
-#[test]
-fn counting_ranked_rows_does_not_sort_the_answer() {
-    let w = morrow();
-    let pool = w.reads().unwrap();
+pub(in crate::daemon::query::tests) fn counting_ranked_rows_does_not_sort_the_answer(
+    pool: &polylogue_store::ReadPool,
+) {
     let reader = pool.reader().unwrap();
-    let request = ask("messages where parser");
+    let request = ask("messages where chrono");
     let opts = crate::daemon::query::execution_options(&reader, &request, 0).unwrap();
     let program = polylogue_store::query::compile(request.text, &opts).unwrap();
     let params = values(&program.params);
@@ -25,12 +24,11 @@ fn counting_ranked_rows_does_not_sort_the_answer() {
     assert!(operations.iter().all(|op| op["opcode"] != "SorterOpen"));
 }
 
-#[test]
-fn counting_fused_rows_does_not_sort_the_answer() {
-    let w = morrow();
-    let pool = w.reads().unwrap();
+pub(in crate::daemon::query::tests) fn counting_fused_rows_does_not_sort_the_answer(
+    pool: &polylogue_store::ReadPool,
+) {
     let reader = pool.reader().unwrap();
-    let text = "messages where parser | union (messages where done) | fuse (messages where cwd:/home/op/morrow) | fields id | sort by id";
+    let text = "messages where chrono | union (messages where done) | fuse (messages where cwd:/home/op/morrow) | fields id | sort by id";
     let request = ask(text);
     let opts = crate::daemon::query::execution_options(&reader, &request, 0).unwrap();
     let program = polylogue_store::query::compile(request.text, &opts).unwrap();
@@ -50,26 +48,25 @@ fn counting_fused_rows_does_not_sort_the_answer() {
     );
 }
 
-#[test]
-fn counts_preserve_selected_rows_across_limits_offsets_and_shapes() {
-    let w = morrow();
-    let pool = w.reads().unwrap();
+pub(in crate::daemon::query::tests) fn counts_preserve_selected_rows_across_limits_offsets_and_shapes(
+    pool: &polylogue_store::ReadPool,
+) {
     let reader = pool.reader().unwrap();
     for query in [
-        "messages where parser",
-        "messages where parser | limit 2",
-        "messages where parser | offset 1",
-        "messages where parser | sort by id | limit 2 | offset 1",
+        "messages where chrono",
+        "messages where chrono | limit 2",
+        "messages where chrono | offset 1",
+        "messages where chrono | sort by id | limit 2 | offset 1",
         "messages | sort by id | limit 2 | where written_by:human",
-        "messages where parser | distinct",
-        "messages where parser | group by written_by | count",
+        "messages where chrono | distinct",
+        "messages where chrono | group by written_by | count",
         "sessions where exists tool_calls(action:shell) | matches | limit 2",
-        "messages where parser | union (messages where done)",
-        "messages where parser | union (messages where done) | limit 2",
-        "messages where parser | union (messages where done | limit 2)",
-        "messages where parser | union (messages where done | union (messages where chrono))",
-        "messages where parser | union (messages where done) | fuse (messages where cwd:/home/op/morrow)",
-        "messages where parser | union (messages where done) | fuse (messages where cwd:/home/op/morrow) | limit 2",
+        "messages where chrono | union (messages where done)",
+        "messages where chrono | union (messages where done) | limit 2",
+        "messages where chrono | union (messages where done | limit 2)",
+        "messages where chrono | union (messages where done | union (messages where crate))",
+        "messages where chrono | union (messages where done) | fuse (messages where cwd:/home/op/morrow)",
+        "messages where chrono | union (messages where done) | fuse (messages where cwd:/home/op/morrow) | limit 2",
     ] {
         let request = ask(query);
         let opts = crate::daemon::query::execution_options(&reader, &request, 0).unwrap();

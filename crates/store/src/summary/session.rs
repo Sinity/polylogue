@@ -190,6 +190,7 @@ pub(crate) struct SessionSummaryFacts {
     pub(super) last_active: (Option<i64>, Option<i64>, Option<String>),
     /// Its columns from its inputs' facts.
     pub(super) session: Session,
+    harness: Option<String>,
 }
 
 /// The session's columns from the facts its inputs state and the folded
@@ -254,19 +255,43 @@ pub(super) fn facts(
         });
         merge(&inputs)
     };
+    let harness = match session.id.origin().as_str() {
+        "claude-code" => Some("claude-code".to_owned()),
+        "codex" => originating_client(conn, session_pk)?,
+        _ => None,
+    };
     Ok(SessionSummaryFacts {
+        harness,
         last_active: spans.latest.columns(),
         session,
     })
 }
 
+/// A fork can carry headers from other threads. Only this thread's own
+/// headers identify its client, and conflicting names give no unique answer.
+fn originating_client(conn: &Connection, pk: i64) -> Result<Option<String>> {
+    let payload = crate::content::sql_for(crate::content::EVENT_DATA_SQL, "e");
+    Ok(conn
+        .prepare_cached(&format!(
+            "WITH headers AS MATERIALIZED (
+           SELECT {payload} AS data FROM event e JOIN event_parse ep ON ep.pk=e.statement_pk
+           WHERE e.session_pk=?1 AND e.kind='session_meta'
+         ), clients AS (
+           SELECT json_extract(data,'$.originator') AS name FROM headers
+           WHERE json_extract(data,'$.id')=(SELECT native_id FROM session WHERE pk=?1)
+             AND json_type(data,'$.originator')='text'
+         ) SELECT CASE WHEN count(DISTINCT name)=1 THEN min(name) END FROM clients WHERE name<>''"
+        ))?
+        .query_row([pk], |row| row.get(0))?)
+}
+
 pub(super) fn apply(tx: &Connection, session_pk: i64, facts: &SessionSummaryFacts) -> Result<()> {
     let (at, until, precision) = &facts.last_active;
     tx.prepare_cached(
-        "UPDATE session SET last_active_at=?2, last_active_until=?3, last_active_precision=?4
-         WHERE pk=?1 AND NOT (last_active_at IS ?2 AND last_active_until IS ?3 AND last_active_precision IS ?4)",
+        "UPDATE session SET last_active_at=?2, last_active_until=?3, last_active_precision=?4, harness=?5
+         WHERE pk=?1 AND NOT (last_active_at IS ?2 AND last_active_until IS ?3 AND last_active_precision IS ?4 AND harness IS ?5)",
     )?
-    .execute(params![session_pk, at, until, precision])?;
+    .execute(params![session_pk, at, until, precision, facts.harness])?;
     crate::session_row::write(tx, session_pk, &facts.session)
 }
 

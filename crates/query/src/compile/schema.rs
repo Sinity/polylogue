@@ -193,20 +193,44 @@ pub(crate) fn bound_output_metadata(
                                 });
                             }
                         }
+                        // A projected field can keep its native evidence under
+                        // another name. Use the bound input to decide whether
+                        // a response denominator exists, and the argument
+                        // spelling to name the reported count.
                         if matches!(
                             aggregate.function,
-                            AggregateFunction::Sum
-                                | AggregateFunction::Avg
-                                | AggregateFunction::Min
-                                | AggregateFunction::Max
-                                | AggregateFunction::Percentile(_)
-                        ) && let Some(field) = aggregate.arguments.first()
+                            AggregateFunction::Sum | AggregateFunction::Avg
+                        ) && let Some(argument @ Expression::Field { .. }) =
+                            aggregate.arguments.first()
+                            && let Some(result) = after.field(&aggregate.column())
+                            && let query_language::scope::Origin::Aggregate { inputs, .. } =
+                                &result.origin
+                            && let Some(input) = inputs.first()
+                            && let query_language::scope::Origin::Catalog { unit, field } =
+                                &input.origin
+                            && Unit::from_name(unit).is_some_and(|u| u.response_token_total(field))
                         {
-                            schema.fields.push(Field {
-                                name: format!("unknown_{}", column_name(&field.column())),
-                                kind: FieldKind::Integer,
-                                ..Field::default()
-                            });
+                            let name = format!("partial_{}", column_name(&argument.column()));
+                            if !schema.fields.iter().any(|field| field.name == name) {
+                                schema.fields.push(Field {
+                                    name,
+                                    kind: FieldKind::Number,
+                                    ..Field::default()
+                                });
+                            }
+                        }
+                        for argument in &aggregate.arguments {
+                            if !matches!(argument, Expression::Field { .. }) {
+                                continue;
+                            }
+                            let name = format!("unknown_{}", argument.column());
+                            if !schema.fields.iter().any(|field| field.name == name) {
+                                schema.fields.push(Field {
+                                    name,
+                                    kind: FieldKind::Number,
+                                    ..Field::default()
+                                });
+                            }
                         }
                     }
                 }

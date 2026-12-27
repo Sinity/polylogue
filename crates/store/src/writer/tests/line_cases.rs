@@ -409,10 +409,10 @@ fn a_sparse_message_lists_its_blocks_by_their_place_in_the_whole() {
             assert_eq!(
                 found,
                 [
-                    (None, EntryKind::Header, (0, 13, 13)),
-                    (Some(0), EntryKind::Text, (7, 3, 3)),
-                    (Some(2), EntryKind::Call, (22, 9, 15)),
-                    (Some(4), EntryKind::Result, (7, 0, 3)),
+                    (None, EntryKind::Header, (Some(0), 13, 13)),
+                    (Some(0), EntryKind::Text, (Some(7), 3, 3)),
+                    (Some(2), EntryKind::Call, (Some(22), 9, 15)),
+                    (Some(4), EntryKind::Result, (Some(7), 0, 3)),
                 ]
             );
             assert_eq!(lines[2].context_tokens, Some(33));

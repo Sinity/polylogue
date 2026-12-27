@@ -563,8 +563,13 @@ impl WriterArchive {
     /// An archive at `root`, for a test that serves it once this value is
     /// dropped (which stops the writer and releases the archive's lock).
     pub fn at(root: &std::path::Path) -> Self {
+        Self::in_directory(tempfile::tempdir().expect("temporary directory"), root)
+    }
+
+    /// Keep the ingested archive's temporary home alive until the writer stops.
+    pub fn in_directory(dir: tempfile::TempDir, root: &std::path::Path) -> Self {
         Self::open(
-            tempfile::tempdir().expect("temporary directory"),
+            dir,
             root,
             polylogue_model::Catalog::builtin_shared(),
             |archive| archive,

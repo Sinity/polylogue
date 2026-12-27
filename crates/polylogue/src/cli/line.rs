@@ -424,6 +424,9 @@ fn unknown_leading_option(
     index: usize,
     declarations: &command_surface::StepDeclarations,
 ) -> Refusal {
+    if matches!(args[index].as_str(), "--plan" | "--run") {
+        return unknown_listing_option(&args[index], index);
+    }
     let width = option_words(args, index, declarations)
         .unwrap_or(1)
         .min(args.len() - index);
@@ -488,23 +491,31 @@ fn joined_text(
     )
 }
 
-/// The command line's form of the query's refusal of an unbuilt unit name
-/// ([`polylogue_query::units::unbuilt`]), with the word shell-quoted.
 fn unbuilt_unit(unit: &str, page: &str, position: usize) -> Refusal {
-    let units: Vec<String> = polylogue_query::ast::Unit::all()
-        .map(|unit| unit.name().to_owned())
-        .collect();
+    let error = polylogue_query::QueryError::UnbuiltUnit {
+        unit: unit.into(),
+        page: page.into(),
+    };
+    let failure = crate::protocol::query_failure(&error);
     Refusal {
         position: Some(position),
-        candidates: units.clone(),
-        ..Refusal::new(
-            Code::NotBuilt,
-            format!(
-                "the unit {unit} is not built yet; docs/{page} designs it. Units here: {}. \
-                 To search for the word, quote it: polylogue '\"{unit}\"'",
-                units.join(", ")
-            ),
-        )
+        candidates: failure.candidates().to_vec(),
+        try_line: Some(format!("polylogue '\"{unit}\"'")),
+        code: error.kind(),
+        message: failure.message,
+    }
+}
+
+fn unknown_listing_option(word: &str, position: usize) -> Refusal {
+    let message = match word {
+        "--plan" | "--run" => format!(
+            "{word} cannot report stage counts. SQLite can merge stages and supplies no per-stage estimates. Use --explain for the plan or --why for condition counts."
+        ),
+        _ => format!("unknown listing option {word}"),
+    };
+    Refusal {
+        position: Some(position),
+        ..Refusal::new(Code::BadRequest, message)
     }
 }
 
@@ -688,10 +699,7 @@ pub(crate) fn parse(args: &[String], terminal: bool) -> Result<Line, Refusal> {
             continue;
         }
         if listing && args[index].starts_with('-') {
-            return Err(Refusal::new(
-                Code::BadRequest,
-                format!("unknown listing option {}", args[index]),
-            ));
+            return Err(unknown_listing_option(&args[index], index));
         }
         let Some(declaration) = declarations
             .verbs()

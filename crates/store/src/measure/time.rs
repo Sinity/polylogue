@@ -861,7 +861,7 @@ fn active(conn: &Connection, pk: i64) -> Result<Vec<(i64, i64)>> {
 pub(crate) fn selected_spans(
     reader: &Reader<'_>,
     selection: &Selection,
-) -> Result<(Vec<Span>, u64)> {
+) -> Result<(Vec<(i64, Span)>, u64)> {
     let (condition, params) = selection.member_condition("s.pk")?;
     let conn = reader.conn()?;
     let (count, pk): (i64, Option<i64>) = conn.query_row(
@@ -877,10 +877,10 @@ pub(crate) fn selected_spans(
         } else {
             Some(compute(conn, pk, CLUSTER_GAP_MS)?.0)
         };
-        return Ok((span.into_iter().collect(), 0));
+        return Ok((span.into_iter().map(|s| (pk, s)).collect(), 0));
     }
     let columns = SPAN_COLUMNS.map(|c| format!("f.{c}")).join(",");
-    let spans=conn.prepare(&format!("SELECT {columns} FROM session s JOIN session_timing f ON f.session_pk=s.pk WHERE {condition} AND {}",session_sql::current("s","session_span")))?.query_map(rusqlite::params_from_iter(params.iter()),span_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let spans=conn.prepare(&format!("SELECT {columns},s.pk FROM session s JOIN session_timing f ON f.session_pk=s.pk WHERE {condition} AND {}",session_sql::current("s","session_span")))?.query_map(rusqlite::params_from_iter(params.iter()),|r| Ok((r.get(SPAN_COLUMNS.len())?,span_row(r)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     let pending = count as u64 - spans.len() as u64;
     Ok((spans, pending))
 }

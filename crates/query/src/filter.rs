@@ -321,10 +321,7 @@ impl Binder<'_> {
                 )?)),
                 ConditionKind::Text { text, mode } => {
                     if crate::defaults::is_reference(c, unit, self.origins) {
-                        Filter::SessionWord {
-                            word: text.clone(),
-                            span: c.span,
-                        }
+                        self.reference(text, unit, c.span)?
                     } else {
                         Filter::Word(Word {
                             text: search_word(text, *mode)?,

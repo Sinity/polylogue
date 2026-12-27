@@ -3,13 +3,11 @@
 
 use super::*;
 
-#[test]
-fn matches_return_the_rows_that_matched() {
-    let w = morrow();
+pub(super) fn matches_return_the_rows_that_matched(w: &WriterArchive) {
     // A sequence exposes each selected step with its parent and match.
     let v = q(
-        &w,
-        "sessions where seq(command:\"cargo test\" AND outcome:error -> command:\"cargo test\" AND outcome:ok) | matches",
+        w,
+        "sessions where id:claude-code:7f3a2c10-0002 AND seq(command:\"cargo test\" AND outcome:error -> command:\"cargo test\" AND outcome:ok) | matches",
     );
     assert_eq!(v["unit"], "matches");
     assert_eq!(v["shape"], "matches");
@@ -17,7 +15,7 @@ fn matches_return_the_rows_that_matched() {
     assert_eq!(rows.len(), 2);
     assert!(
         rows.iter()
-            .all(|r| short(r["parent"].as_str().unwrap()) == "#2")
+            .all(|r| r["parent"] == "session:claude-code:7f3a2c10-0002-4000-8000-000000000002")
     );
     assert_eq!(rows[0]["match"], 1);
     assert_eq!(rows[1]["match"], 1);
@@ -33,17 +31,18 @@ fn matches_return_the_rows_that_matched() {
             .unwrap()
             .as_millisecond()
     };
-    assert_eq!(time(&rows[1]) - time(&rows[0]), 3_600_000 * 2);
+    // Calls recorded at 08:37:42 and 08:45:09 UTC.
+    assert_eq!(time(&rows[1]) - time(&rows[0]), 447_000);
     // Aggregation after Matches counts the selected steps.
     let v = q(
-        &w,
-        "sessions where seq(command:\"cargo test\" AND outcome:error -> command:\"cargo test\" AND outcome:ok) | matches | agg count()",
+        w,
+        "sessions where id:claude-code:7f3a2c10-0002 AND seq(command:\"cargo test\" AND outcome:error -> command:\"cargo test\" AND outcome:ok) | matches | agg count()",
     );
     assert_eq!(v["shape"], "summary");
     assert_eq!(v["rows"][0]["count"], 2);
     // exists: one row per parent row and matching child.
     let v = q(
-        &w,
+        w,
         "sessions where exists tool_calls(action:shell AND outcome:error) | matches",
     );
     assert_eq!(v["unit"], "matches");
@@ -54,7 +53,7 @@ fn matches_return_the_rows_that_matched() {
             .all(|r| r["step.outcome"] == "error" && r["match"].as_u64() >= Some(1))
     );
     // Without one exists or seq, there is nothing to return as matches.
-    let err = run_q(&w, ask("sessions where repo:morrow | matches")).unwrap_err();
+    let err = run_q(w, ask("sessions where repo:morrow | matches")).unwrap_err();
     assert_eq!(err.code(), "invalid_query");
 }
 
@@ -92,7 +91,7 @@ fn seq_matches_are_earliest_first_and_never_overlap() {
     // `[next]` with a condition that no later call meets: no match.
     let v = q(
         &w,
-        "sessions where seq(command:\"git commit -m fix\" -> [next] outcome:error) | matches",
+        "sessions where id:claude-code:7f3a2c10-0002 AND seq(command:\"git commit -m fix\" -> [next] outcome:error) | matches",
     );
     assert_eq!(v["outcome"], "empty");
 }
@@ -138,15 +137,13 @@ fn turns_list_their_prompts_and_whether_their_answer_was_corrected() {
     }
 }
 
-#[test]
-fn text_search_ranks_and_cuts_snippets() {
-    let w = morrow();
-    let v = q(&w, "chrono");
+pub(super) fn text_search_ranks_and_cuts_snippets(w: &WriterArchive) {
+    let v = q(w, "chrono");
     assert_eq!(v["ranked"], true);
     // #3's hit makes its root #2 match; subagents are not their own rows.
     let mut got = ids(&v);
     got.sort();
-    assert_eq!(got, ["#2", "#8"]);
+    assert_eq!(got, ["#2", "#4", "#7", "#8"]);
     let snippet = &v["rows"][0]["snippet"];
     let text = snippet["text"].as_str().unwrap();
     let (s, e) = (
@@ -155,22 +152,28 @@ fn text_search_ranks_and_cuts_snippets() {
     );
     let shown: String = text.chars().skip(s).take(e - s).collect();
     assert_eq!(shown.to_lowercase(), "chrono");
-    // Punctuation after a word is dropped, not searched literally: the
-    // three prompts "please fix the parser" match.
-    assert_eq!(q(&w, "messages where parser()")["count"], 3);
-    let v = q(&w, "tool_calls where output:weekday_offset");
+    // Parentheses after a word are punctuation, not part of the word.
+    assert_eq!(q(w, "messages where chrono()")["count"], 9);
+    let v = q(
+        w,
+        "tool_calls where session:claude-code:7f3a2c10-0002 output:tomorrow_at_noon",
+    );
     assert_eq!(v["count"], 1);
     // Trigram substring on commands.
-    assert_eq!(q(&w, "tool_calls where command:\"go te\"")["count"], 2);
+    assert_eq!(
+        q(
+            w,
+            "tool_calls where session:claude-code:7f3a2c10-0002 command:\"go te\""
+        )["count"],
+        3
+    );
 }
 
 /// A column of `id` holds what names each row, so it can be cited, and the
 /// same text as a condition finds that row again.
-#[test]
-fn tool_calls_and_blocks_are_named_by_their_own_references() {
-    let w = morrow();
+pub(super) fn tool_calls_and_blocks_are_named_by_their_own_references(w: &WriterArchive) {
     for (unit, kind) in [("tool_calls", "tool:"), ("blocks", "block:")] {
-        let v = q(&w, &format!("{unit} | fields id, session | limit 5"));
+        let v = q(w, &format!("{unit} | fields id, session | limit 5"));
         let rows = v["rows"].as_array().unwrap();
         assert_eq!(rows.len(), 5, "{v}");
         let mut seen = std::collections::BTreeSet::new();
@@ -178,22 +181,17 @@ fn tool_calls_and_blocks_are_named_by_their_own_references() {
             let id = row["id"].as_str().unwrap();
             assert!(id.starts_with(kind), "{row}");
             assert!(seen.insert(id.to_owned()), "{id} names two rows");
-            let found = q(&w, &format!("{unit} where id:\"{id}\" | fields id"));
+            let found = q(w, &format!("{unit} where id:\"{id}\" | fields id"));
             assert_eq!(found["count"], 1, "{found}");
             assert_eq!(found["rows"][0]["id"], id);
         }
     }
 }
 
-#[test]
-fn id_condition_finds_subagent_or_names_filter() {
-    let w = morrow();
+pub(super) fn id_condition_finds_subagent_or_names_filter(w: &WriterArchive) {
     // An exact id names its physical row: the logical default does not fold
     // subagent #3.
-    let v = q(
-        &w,
-        "sessions where id:claude-code:7f3a2c10-0003-4000-8000-000000000003",
-    );
+    let v = q(w, "sessions where id:claude-code:agent-a7f3a2c1000000003");
     assert_eq!(ids(&v), ["#3"]);
     assert_eq!(v["rows"][0]["kind"], "subagent");
 }
@@ -201,7 +199,7 @@ fn id_condition_finds_subagent_or_names_filter() {
 #[test]
 fn near_ranks_every_row_by_similarity() {
     let w = morrow();
-    let s = similarity(&w, "%0002-4000%");
+    let s = similarity(&w, "%0008-4000%");
     let near = |q: &str| {
         assert_eq!(q, "ambiguous date formats");
         Ok(std::sync::Arc::clone(&s))
@@ -213,8 +211,8 @@ fn near_ranks_every_row_by_similarity() {
     assert_eq!(v["outcome"], "rows", "{v}");
     assert_eq!(v["ranked"], true);
     // Ranking keeps every row; the nearest comes first.
-    assert_eq!(v["count"], 5);
-    assert_eq!(ids(&v)[0], "#2");
+    assert_eq!(v["count"], 6);
+    assert_eq!(ids(&v)[0], "#8");
 }
 
 #[test]
@@ -245,10 +243,10 @@ fn text_and_similarity_rank_together() {
     let w = morrow();
     let s = similarity(&w, "%0002-4000%");
     let near = |_: &str| Ok(std::sync::Arc::clone(&s));
-    let mut text_only = ask("messages where parser");
+    let mut text_only = ask("messages where chrono");
     text_only.page_size = Some(100);
     let lexical = run_q(&w, text_only).unwrap();
-    let mut both = ask("messages where parser similar:x");
+    let mut both = ask("messages where chrono similar:x");
     both.page_size = Some(100);
     both.embeddings = true;
     both.near = Some(&near);
@@ -265,13 +263,11 @@ fn text_and_similarity_rank_together() {
     assert!(ranks.windows(2).all(|p| p[0] <= p[1]), "{ranks:?}");
 }
 
-#[test]
-fn prose_words_rank_a_query_that_also_searches_output() {
-    let w = morrow();
-    // Session #1 has the prose word and the output term; its relevance is
+pub(super) fn prose_words_rank_a_query_that_also_searches_output(w: &WriterArchive) {
+    // Session #2 has the prose word and the output term; its relevance is
     // the prose word's, whatever else the conditions search.
     let ranks = |text: &str| -> std::collections::BTreeMap<String, f64> {
-        let v = q(&w, text);
+        let v = q(w, text);
         assert_eq!(v["ranked"], true, "{v}");
         v["rows"]
             .as_array()
@@ -285,8 +281,8 @@ fn prose_words_rank_a_query_that_also_searches_output() {
             })
             .collect()
     };
-    let mixed = ranks("sessions where output:ok parser");
-    let prose = ranks("sessions where parser");
+    let mixed = ranks("sessions where output:tomorrow_at_noon chrono");
+    let prose = ranks("sessions where chrono");
     assert!(!mixed.is_empty());
     for (id, rank) in &mixed {
         assert_eq!(Some(rank), prose.get(id), "{id}");
@@ -295,11 +291,9 @@ fn prose_words_rank_a_query_that_also_searches_output() {
     assert!(mixed.iter().any(|(id, rank)| output.get(id) != Some(rank)));
 }
 
-#[test]
-fn attached_rows_follow_each_session() {
-    let w = morrow();
+pub(super) fn attached_rows_follow_each_session(w: &WriterArchive) {
     let v = q(
-        &w,
+        w,
         "origin:claude-code with messages(id, role)[role:assistant, last:1]",
     );
     for row in v["rows"].as_array().unwrap() {
@@ -307,21 +301,22 @@ fn attached_rows_follow_each_session() {
         assert_eq!(m.len(), 1, "{row}");
         assert_eq!(m[0]["role"], "assistant");
     }
-    assert_eq!(v["rows"][0]["messages"][0]["id"], "claude-code:m2a0");
+    assert_eq!(
+        v["rows"][0]["messages"][0]["id"],
+        "claude-code:c4000000-0000-4000-8000-000000000009"
+    );
 }
 
 /// A join that repeats a parent row gives each repeated row the same
 /// children, in the same order, as the parent has without the join.
-#[test]
-fn attached_rows_repeat_with_a_repeated_parent() {
-    let w = morrow();
-    let alone = q(&w, "origin:claude-code with messages(id)[last:2]");
+pub(super) fn attached_rows_repeat_with_a_repeated_parent(w: &WriterArchive) {
+    let alone = q(w, "origin:claude-code with messages(id)[last:2]");
     let mut want = std::collections::BTreeMap::new();
     for row in alone["rows"].as_array().unwrap() {
         want.insert(row["id"].to_string(), row["messages"].clone());
     }
     let joined = q(
-        &w,
+        w,
         // Every claude-code session joins every other on its origin, so
         // each parent repeats (Morrow's sessions name no repository).
         "origin:claude-code with messages(id)[last:2] | join (origin:claude-code | fields origin) on origin = origin",
@@ -340,11 +335,9 @@ fn attached_rows_repeat_with_a_repeated_parent() {
 
 /// A projected column named like an attached list is refused, rather than
 /// one of the two disappearing from the output.
-#[test]
-fn a_column_named_like_an_attached_list_is_refused() {
-    let w = morrow();
+pub(super) fn a_column_named_like_an_attached_list_is_refused(w: &WriterArchive) {
     let error = run_q(
-        &w,
+        w,
         ask("origin:claude-code with messages(id) | fields id, title as messages"),
     )
     .unwrap_err();
@@ -360,16 +353,14 @@ fn a_column_named_like_an_attached_list_is_refused() {
 /// for every parent on the page at once; no field list attaches the child
 /// unit's own columns. The expectation reads each session's messages through
 /// a plain messages query (docs/query.md: Attached rows).
-#[test]
-fn attachment_windows_apply_per_parent_across_the_page() {
-    let w = morrow();
-    let v = q(&w, "origin:claude-code with messages(id)[first:2, last:1]");
+pub(super) fn attachment_windows_apply_per_parent_across_the_page(w: &WriterArchive) {
+    let v = q(w, "origin:claude-code with messages(id)[first:2, last:1]");
     let rows = v["rows"].as_array().unwrap();
     assert!(rows.len() > 1, "{v}");
     let mut windowed = 0;
     for row in rows {
         let session = row["id"].as_str().unwrap();
-        let own = q(&w, &format!("messages where session:{session}"));
+        let own = q(w, &format!("messages where session:{session}"));
         let ids: Vec<&Value> = own["rows"]
             .as_array()
             .unwrap()
@@ -386,14 +377,14 @@ fn attachment_windows_apply_per_parent_across_the_page() {
         assert_eq!(row["messages"].as_array().unwrap(), &want, "{session}");
     }
     assert!(windowed > 0, "no session has two messages: {v}");
-    let plain = q(&w, "messages | limit 1");
+    let plain = q(w, "messages | limit 1");
     let columns: Vec<&str> = plain["columns"]
         .as_array()
         .unwrap()
         .iter()
         .map(|column| column["name"].as_str().unwrap())
         .collect();
-    let v = q(&w, "origin:claude-code with messages()[last:1]");
+    let v = q(w, "origin:claude-code with messages()[last:1]");
     let child = &v["rows"][0]["messages"][0];
     let mut keys: Vec<&str> = child
         .as_object()

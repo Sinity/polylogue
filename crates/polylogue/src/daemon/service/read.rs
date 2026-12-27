@@ -143,7 +143,7 @@ fn evaluate(
         .value
         .into_rows()
         .map_err(|failure| format!("check did not return rows: {}", failure.message))?;
-    if rows.unknown.values().any(|n| *n > 0) {
+    if rows.unknown.values().any(|n| *n != Some(0)) {
         return Err("unknown values in query".into());
     }
     ClaimCheck::assess(

@@ -13,42 +13,42 @@ fn row_ids(value: &Value) -> BTreeSet<String> {
         .collect()
 }
 
-#[test]
-fn in_ignores_unknown_group_values_and_keeps_unknown_left_values_unknown() {
-    let w = morrow();
+pub(super) fn in_ignores_unknown_group_values_and_keeps_unknown_left_values_unknown(
+    w: &WriterArchive,
+) {
     let set = "sessions where origin:chatgpt | group by cwd";
     // The ChatGPT session has an unknown cwd. Known cwd values are not members.
     assert_eq!(
-        q(&w, &format!("sessions where kind:* cwd in ({set})"))["count"],
+        q(w, &format!("sessions where kind:* cwd in ({set})"))["count"],
         0
     );
     assert_eq!(
-        ids(&q(&w, &format!("sessions where kind:* NOT cwd in ({set})"))),
-        ["#6", "#5", "#4", "#2", "#1"]
+        ids(&q(w, &format!("sessions where kind:* NOT cwd in ({set})"))),
+        ["#6", "#5", "#4", "#2", "#3", "#1"]
     );
     let empty = "sessions where origin:chatgpt repo:absent | group by cwd";
     assert_eq!(
         ids(&q(
-            &w,
+            w,
             &format!("sessions where kind:* NOT cwd in ({empty})")
         )),
-        ["#6", "#5", "#4", "#2", "#1"]
+        ["#6", "#5", "#4", "#2", "#3", "#1"]
     );
 }
 
-#[test]
-fn a_scoped_query_keeps_the_session_selection_and_discards_its_ranking() {
-    let w = morrow();
-    let expected = q(&w, "messages where session:claude-code:7f3a2c10-0002");
+pub(super) fn a_scoped_query_keeps_the_session_selection_and_discards_its_ranking(
+    w: &WriterArchive,
+) {
+    let expected = q(w, "messages where session:claude-code:7f3a2c10-0004");
     for query in [
         "origin:claude-code | limit 1 | messages",
         "origin:claude-code | union (origin:codex) | sort by id | limit 1 | messages",
         "origin:claude-code | fuse (origin:claude-code) | sort by last_active desc | limit 1 | messages",
     ] {
-        let answer = q(&w, query);
+        let answer = q(w, query);
         assert_eq!(answer["ranked"], false, "{query}");
         let selected = if query.contains("sort by id") {
-            q(&w, "messages where session:claude-code:7f3a2c10-0001")
+            q(w, "messages where session:claude-code:7f3a2c10-0001")
         } else {
             expected.clone()
         };
@@ -145,11 +145,9 @@ proptest! {
     }
 }
 
-#[test]
-fn membership_refuses_group_values_of_another_type() {
-    let w = morrow();
+pub(super) fn membership_refuses_group_values_of_another_type(w: &WriterArchive) {
     let query = "sessions where cwd in (sessions | group by cost)";
-    let error = run_q(&w, ask(query)).unwrap_err();
+    let error = run_q(w, ask(query)).unwrap_err();
     assert_eq!(error.code(), "invalid_query");
     assert!(error.message.contains("same type"), "{}", error.message);
 }
@@ -159,7 +157,7 @@ fn saved_relations_bind_defaults_before_the_caller_narrows_them() {
     let w = morrow();
     for (name, text) in [
         ("children", "sessions where kind:subagent"),
-        ("child-ref", "session:claude-code:7f3a2c10-0003"),
+        ("child-ref", "session:claude-code:agent-a7f3a2c1000000003"),
         ("abandoned", "messages where active:false"),
     ] {
         save_definition(&w, name, text);
@@ -180,7 +178,7 @@ fn saved_relations_bind_defaults_before_the_caller_narrows_them() {
             &w,
             "sessions where (query:children OR origin:claude-code)"
         )),
-        ["#2", "#1"]
+        ["#4", "#2", "#1"]
     );
 }
 
@@ -201,7 +199,7 @@ fn parameterized_saved_references_agree_with_direct_references() {
     save(&w, "forward", "query:pick(id=$id)");
     save(&w, "nested", "query:forward(id=$id)");
     for id in [
-        "7f3a2c10-0003-4000-8000-000000000003",
+        "claude-code:agent-a7f3a2c1000000003",
         "7f3a2c10-0002-4000-8000-000000000002",
     ] {
         let expected = row_ids(&q(&w, id));
@@ -222,10 +220,10 @@ fn parameterized_saved_references_agree_with_direct_references() {
     // reference lifts the reachability defaults for its own call only.
     let both = row_ids(&q(
         &w,
-        "sessions where query:pick(id=chrono) query:pick(id=7f3a2c10-0003)",
+        "sessions where query:pick(id=chrono) query:pick(id=claude-code:agent-a7f3a2c1000000003)",
     ));
     let chrono = row_ids(&q(&w, "query:pick(id=chrono)"));
-    let referenced = row_ids(&q(&w, "query:pick(id=7f3a2c10-0003)"));
+    let referenced = row_ids(&q(&w, "query:pick(id=claude-code:agent-a7f3a2c1000000003)"));
     assert_eq!(referenced.len(), 1);
     assert_eq!(
         both,
@@ -238,9 +236,9 @@ fn parameterized_saved_references_agree_with_direct_references() {
     assert_eq!(
         row_ids(&q(
             &w,
-            "sessions where query:pick(id=7f3a2c10-0003) | union (sessions where query:pick(id=7f3a2c10-0002))"
+            "sessions where query:pick(id=claude-code:agent-a7f3a2c1000000003) | union (sessions where query:pick(id=7f3a2c10-0002))"
         )),
-        row_ids(&q(&w, "7f3a2c10-0003"))
+        row_ids(&q(&w, "claude-code:agent-a7f3a2c1000000003"))
             .union(&row_ids(&q(&w, "7f3a2c10-0002")))
             .cloned()
             .collect::<BTreeSet<_>>()
@@ -253,13 +251,13 @@ fn saved_references_under_or_and_not_keep_outer_defaults() {
     save(&w, "pick", "$id");
     save(&w, "either", "query:pick(id=$id) OR origin:claude-code");
     save(&w, "other", "NOT query:pick(id=$id)");
-    let id = "7f3a2c10-0003";
+    let id = "claude-code:agent-a7f3a2c1000000003";
     for (name, condition) in [
         ("either", format!("{id} OR origin:claude-code")),
         ("other", format!("NOT {id}")),
     ] {
         let expected = row_ids(&q(&w, &format!("sessions where {condition}")));
-        assert!(!expected.contains("claude-code:7f3a2c10-0003-4000-8000-000000000003"));
+        assert!(!expected.contains("claude-code:agent-a7f3a2c1000000003"));
         for query in [
             format!("query:{name}(id={id})"),
             format!("sessions where query:{name}(id={id})"),
