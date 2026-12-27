@@ -764,7 +764,7 @@ A form says how a slot shows what it holds. Each kind of target has a default an
 |---|---|
 | open a page in your editor (a new name makes a new page) | `polylogue page:flaky-ci edit` |
 | make a page from a template without the editor | `polylogue page:flaky-ci note 'Why is CI flaky on Fridays?' --as page --template report` |
-| put a saved chart on it | `polylogue 'tool_calls since:30d \| measure usage' save page:report/first-build --saved --as chart --section Results` |
+| put a saved chart on it | `polylogue 'tool_calls where since:30d \| measure usage' save page:report/first-build --saved --as chart --section Results` |
 | get citation lines to paste | `polylogue @2-4 read --format citation --to clipboard` |
 | move a slot | `polylogue page:flaky-ci#7q2m save page:flaky-ci --section Findings --after page:flaky-ci#4hq1` |
 
@@ -954,7 +954,7 @@ A source may be given as any container and a quotation, a session included (`[^1
 `save page:NAME` places the selection's rows on page NAME, one slot per row, creating the page when it does not exist; `--section S` and `--after SLOT` place them, `--fixed` shows exact revisions, `--live` places the query as one live query cell, `--kept` places a newly saved result as one fixed query cell that keeps its query beside it so it can run again, and `--template T` shapes a new page. `--as FORM` says how the slots show what they hold (`card`, `excerpt`, `text`, `full`, `table`, `list`, `count`, `value`, `chart`, `compare`); without it each kind of target takes its default form ([pages.md](pages.md#forms)). Saving a row the page already shows in that section moves its slot. The rules are [pages.md](pages.md#writing); live and fixed query cells are [pages.md](pages.md#queries-on-pages).
 
 ```console
-$ polylogue 'tool_calls since:30d | measure usage' save page:report --saved --as chart --section Results
+$ polylogue 'tool_calls where since:30d | measure usage' save page:report --saved --as chart --section Results
 ```
 
 A [figure](saved-queries.md#figures) on a page is saved as a value: `polylogue errors-30d save page:report --as value` shows its value, denominator, unknown count and exactness. A figure's rows are not archive things, so without `--live` it goes on as a fixed query cell showing the figure as it stood when saved; with `--live` it runs each time the page is read.
@@ -1563,13 +1563,13 @@ Lines: `polylogue 'messages where since:365d | group by day(at) | count'`; for `
 
 Every table has its own line in the footer. Dollars show two decimals in tables and the exact value in the tooltip. Unknown is never `$0` and never a zero-height bar, and a column never mixes money kinds ([measures.md](measures.md#cost-and-usage)).
 
-Lines: `polylogue 'sessions since:2026-10-01 | measure usage'`, `polylogue 'sessions since:2026-10-01 | measure daily:api_cost'`, `polylogue 'sessions since:2026-10-01 | measure responses'`, `polylogue 'sessions since:30d | measure quota'`, `polylogue 'sessions | measure outlook'`.
+Lines: `polylogue 'sessions where since:2026-10-01 | measure usage'`, `polylogue 'sessions where since:2026-10-01 | measure daily:api_cost'`, `polylogue 'sessions where since:2026-10-01 | measure responses'`, `polylogue 'sessions since:30d | measure quota'`, `polylogue 'sessions | measure outlook'`.
 
 ### Analysis `/analysis?q=…`
 
 Renders any `| measure` or `| agg` query, or a saved figure, as **a chart and its table**. The chart form follows the reply's shape: a series over time → bars per grain (lines for cumulative measures); a grouped count or sum → horizontal bars sorted by value; a distribution → a histogram or a percentile strip (nearest-rank percentiles); survival → a step curve; a comparison across groups → paired bars with denominators. Every chart shows its unit, denominator query, scope, the count of unknowns (hatched, never zero) and the product's validity note ([measures.md](measures.md#rules)); each bar or point opens the rows behind it. Charts are SVG rendered by the daemon from the typed reply, with the shell adding hover and selection; there is no charting script. **Save as figure** saves the shown query under a name with its denominator (`save NAME --denominator 'QUERY'`), so it can be cited.
 
-Lines: `polylogue 'tool_calls since:30d | measure survival'`, `polylogue 'tool_calls where outcome:error since:30d | group by tool | count' save tool-errors --denominator 'tool_calls since:30d | group by tool | count'`.
+Lines: `polylogue 'tool_calls where since:30d | measure survival'`, `polylogue 'tool_calls where outcome:error since:30d | group by tool | count' save tool-errors --denominator 'tool_calls where since:30d | group by tool | count'`.
 
 ### Pastes, attachments, topics
 
@@ -1595,7 +1595,7 @@ The storage check `status --verify` runs from the command line only; the view sh
 - **View preferences:** density; show/hide defaults (tool output and pastes over N lines); single-key shortcuts on or off; theme (system, light, dark) and the palette source; rail and panel state per view.
 - **The operator's facts and open choices** ([installing.md](installing.md#configuration)): logical day (read from Sinex in primary mode), subscription plan and price table, enabled alternates (`reading.alternates`), quiet hours and interrupt budget (Sinex's in primary mode), listen address and authentication, the optional away command.
 
-Every change shows who made it and when. Lines: `polylogue status`, `polylogue set`, `polylogue set reading.alternates translation:pl`.
+Every change shows who made it and when. Lines: `polylogue status`, `polylogue set`, `polylogue set reading.alternates '["translation:pl"]'`.
 
 ### Saved and kept `/saved`, `/r/RESULT`
 
@@ -1682,7 +1682,7 @@ Switching from a message's neighborhood to **Context** anchors the context at th
 
 **Related sessions.** An inspector panel lists sessions ranked by `related:REF`; while that product is unavailable (no measured quality figure, or model calls off), the panel shows `unavailable: <reason>`.
 
-Lines: `polylogue claude-code:7f3a2c10 read --view dialogue --show tools:full`, `polylogue message:01JB7Q2M save page:pinned`, `polylogue message:01JB7Q2M read --around 5`, `polylogue claude-code:7f3a2c10 read --view context --diff compaction`, `polylogue claude-code:7f3a2c10 brief --for self`, `polylogue claude-code:7f3a2c10 resume --in codex --at message:01JB7Q2M`, `polylogue message:01JB7Q2M note 'decided: chrono, not time' --as decision`.
+Lines: `polylogue claude-code:7f3a2c10 read --view transcript --show tools:full`, `polylogue message:codex:019d0f2a:m42 save page:pinned`, `polylogue message:codex:019d0f2a:m42 read --around 5`, `polylogue claude-code:7f3a2c10 read --view context --diff compaction`, `polylogue claude-code:7f3a2c10 brief --for self`, `polylogue claude-code:7f3a2c10 resume --in codex --at message:codex:019d0f2a:m42`, `polylogue message:codex:019d0f2a:m42 note 'decided: chrono, not time' --as decision`.
 
 ### Live-session control panel
 
@@ -1709,7 +1709,7 @@ Lines: `polylogue claude-code:7f3a2c10 read --view overview`, `polylogue claude-
 A message list with a checkbox per message and note. **Before saving** lists what is included (messages, notes, their check states). The text is written as stored, with nothing flagged, masked or redacted; paths and addresses stay. **Neutral names**, on by default here, labels the human `user` instead of `you` (`--neutral-names`, [reading.md](reading.md#neutral-names)). **Save as one HTML file** is `read --to FILE` offered as a download: the view asks the read route for the selected references with `format=html` and the browser saves the reply; the confirmation names the file and counts. The file is self-contained: inline CSS, no scripts, no archive path. The same excerpt from the command line:
 
 ```console
-$ polylogue 'message:01JB7Q2M OR message:01JB7Q3K' read --format html --neutral-names --to excerpt.html
+$ polylogue 'message:codex:019d0f2a:m42 OR message:codex:019d0f2a:m43' read --format html --neutral-names --to excerpt.html
 ```
 
 Sharing ends at the local file; carrying an excerpt into a web chat is a `send` to that web-chat session, held for the operator's approval ([session-control.md](session-control.md#send)).

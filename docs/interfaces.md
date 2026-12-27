@@ -74,7 +74,7 @@ polylogue session:claude-code:example tag reviewed
 polylogue annotation:example edit 'Confirmed the finding.'
 polylogue annotation:example withdraw --reason 'Superseded finding.'
 polylogue annotation:example judge accept --reason 'Matches the result.'
-polylogue 'sessions where repo:morrow' save morrow-review
+polylogue 'sessions where repo:morrow' save morrow-review --all
 polylogue session:claude-code:example send 'Please check the result.'
 polylogue session:claude-code:example answer allow
 polylogue session:claude-code:example interrupt

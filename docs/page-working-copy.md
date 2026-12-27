@@ -12,7 +12,7 @@ A page's working copy is the page as one Markdown file: what `read --format mark
 | one note | its text, with one slot comment |
 | several notes | one file with a slot comment before each note's text |
 
-- `polylogue page:flaky-ci edit` opens the page; `polylogue annotation:01JE4K8P edit` one note; `polylogue 'annotations where kind:lesson repo:here' edit` several.
+- `polylogue page:flaky-ci edit` opens the page; `polylogue annotation:01JE4K8P edit` one note; `polylogue 'annotations where kind:lesson' edit` several.
 - **An unchanged file writes nothing.** A changed file is checked in as one request.
 - **Refused parts reopen.** When any part is refused because its base changed, the editor opens the file again with the refused parts, named in the file's header after `# refused because the base changed:`, and your text kept. The parts that were not refused are already committed; closing the file unchanged leaves the refused ones unwritten.
 - **Off a terminal, and over MCP,** `edit` without text opens no editor. The same work with a file is `polylogue page:flaky-ci read --format markdown > flaky-ci.md`, then `polylogue import flaky-ci.md`, or `polylogue page:flaky-ci edit - < flaky-ci.md`. Agents and scripts use those.

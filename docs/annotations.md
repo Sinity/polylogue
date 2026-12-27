@@ -206,7 +206,7 @@ The archive commits each authored step and its association to the accepted line 
 | `title` | a session | the title | `polylogue latest note 'Back off on 429' --as title` |
 | `outcome` | a session or the exact revision it answers | `solved`, `partial` or `abandoned` | `polylogue latest note solved --as outcome` |
 | `hidden` | a session | why it is hidden | `polylogue @4 note 'test run' --as hidden` |
-| `highlight` | a `span:` reference | the colour | `polylogue span:message:01JB7Q2M#c=10-80 note yellow --as highlight` |
+| `highlight` | a `span:` reference | the colour | `polylogue span:message:codex:019d0f2a:m42#c=10-80 note yellow --as highlight` |
 | `notice_rule` | the selection's query, not its rows (one rule; no `--all`) | the rule as JSON, any shape the shared signals schema accepts | `polylogue query:waiting note '{"for":"20m","notify":true}' --as notice_rule` |
 | `page` | a `page:NAME` reference | the title; `--layout` and `--brief` set the rest | `polylogue page:flaky-ci note 'Why is CI flaky on Fridays?' --as page` |
 | `heading` (a heading slot) | a page | the section's title; `--level N`, `--section S` | `polylogue page:flaky-ci note 'Risks' --as heading` |
@@ -343,7 +343,7 @@ CREATE TABLE alternate_part (
 - **Bound to its source revision.** Correcting an alternate writes a revision with the same source. When the source changes (`source_hash` or an `of_hash` differs), the alternate shows "alternate of an earlier text"; translating again is a new alternate. Finer alignment inside one part is expressed by span references in annotations about the part.
 - **Annotations get alternates too.** The source may be `annotation:X@R`. An agent translating an annotated session writes one session alternate plus one alternate per annotation it renders. On an alternate's reading, annotations about the alternate itself are shown; for an annotation about an original child, its current alternate in the reading's language is shown when one exists, otherwise a count with a link ("2 notes in the original"). The original's text is never shown as if it were about the alternate.
 - **Alternates never count** as support, votes or judgment.
-- **Enabled alternates are a setting** that every reading follows: `set reading.alternates translation:pl` holds an ordered list of keys. Every reader (CLI `read`, the web reader, `read --to DIR`) renders each part swapped for the first enabled, current alternate whose source has not changed, visibly marked, with the original one action away; `read --alternate KEY|none` overrides it for one reading and `--beside` shows the alternate and its original aligned ([reading.md](reading.md#alternates)).
+- **Enabled alternates are a setting** that every reading follows: `set reading.alternates '["translation:pl"]'` holds an ordered list of keys. Every reader (CLI `read`, the web reader, `read --to DIR`) renders each part swapped for the first enabled, current alternate whose source has not changed, visibly marked, with the original one action away; `read --alternate KEY|none` overrides it for one reading and `--beside` shows the alternate and its original aligned ([reading.md](reading.md#alternates)).
 - **Pages.** A page read follows the enabled alternates for every text it shows and every text it includes, marked where they replace the original. A page in two languages is one page with alternates, never two pages ([pages.md](pages.md#reading)).
 - **Search.** Alternate text is indexed separately and matches only with `alternate:true` or `lang:<code>`.
 
@@ -371,7 +371,7 @@ Named arguments carry the same names as the `note` options, with `_` for `-`: `a
 
 ```markdown
 ::finding(page=flaky-ci, section=Findings): weekday_offset() compared with `>=` where it should use `>`.[^1]
-  [^1]: "uses >= where it should use >" <message:01JB7Q2M>
+  [^1]: "uses >= where it should use >" <message:codex:019d0f2a:m42>
 ```
 
 A footnote that gives a message and a quotation is pinned to the exact span when the marker is extracted; a quotation that is not in the source, or occurs more than once, makes the marker one of the counted failures, listed with its reason ([page-text.md](page-text.md#cite-by-quote)).
