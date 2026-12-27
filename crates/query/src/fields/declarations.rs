@@ -1649,6 +1649,8 @@ macro_rules! polylogue_field_declarations {
                 )
                 => Rule::NONE.sql("{r}.latency"),
             TurnsToolCalls = f(Turns, "tool_calls", Number, "") => Rule::NONE.sql("{r}.tool_calls"),
+            TurnsSourceErrors = f(Turns, "source_errors", Substring, "recorded error payloads belonging to this turn").json()
+                => Rule::NONE.sql_fn(turns_source_errors),
             TurnsErrors = f(Turns, "errors", Number, "tool calls with outcome error")
                 => Rule::NONE.sql("{r}.errors"),
             TurnsInputTokens = f(Turns, "input_tokens", Number, "") => Rule::NONE.sql("{r}.input_tokens"),

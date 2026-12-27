@@ -284,3 +284,5 @@ completed intervals from missing or reversed clocks. An edit's `next_check`
 names the next check starting after it finishes, as message ID and position.
 Turns expose recorded `thinking_ms` and text length in Unicode characters
 as `chars`. Unrecorded thinking time stays unknown.
+
+On `turns`, request `source_errors` for the recorded error payloads. An explicit provider turn ID takes precedence over transcript position. Without it, the event follows its recorded message. The `errors` count covers failed tool calls only.
