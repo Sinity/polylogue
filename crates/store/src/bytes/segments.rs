@@ -250,7 +250,7 @@ fn damaged(number: u32, committed: u64, length: u64) -> StoreError {
 fn recorded_length(paths: &HomePaths) -> Result<Option<u64>> {
     match std::fs::read(paths.segment_committed_length()) {
         Ok(bytes) => {
-            let record = <[u8; 8]>::try_from(bytes.as_slice()).map_err(|_| {
+            let record = <[u8; 8]>::try_from(bytes).map_err(|bytes| {
                 StoreError::stored_data(format!(
                     "committed-length has {} bytes instead of 8; cannot discard a segment tail",
                     bytes.len()
