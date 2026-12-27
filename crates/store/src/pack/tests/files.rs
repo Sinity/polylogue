@@ -362,3 +362,84 @@ fn another_request_under_a_known_id_is_kept_beside_it() {
         1
     );
 }
+
+/// Two archives revised one note apart. Joined either way, and with the same
+/// packs brought again, both revisions stand with their authors beside the
+/// one they revise. The note is about a session no archive holds.
+#[test]
+fn two_revisions_written_apart_both_stand_in_every_order() {
+    use polylogue_model::annotation::{AnnotationKind, LinkRole, NewAnnotation, NewAnnotationLink};
+    use polylogue_model::authorship::{Author, Authorship, Channel};
+    let first = WriterArchive::new();
+    let root = first.note("note", None, Some("first"), TARGET);
+    let base = export(&first, "base.pack", &[]);
+    let revised = |author: Author, text: &str| {
+        let w = WriterArchive::new();
+        import_at(&w, &base).unwrap();
+        let links = [
+            (LinkRole::About, TARGET.to_owned()),
+            (LinkRole::Revises, format!("annotation:{root}@{root}")),
+        ];
+        let write = UserWrite::Assert {
+            annotations: vec![NewAnnotation {
+                kind: AnnotationKind::Note,
+                key: None,
+                value: Some(serde_json::Value::String(text.into())),
+                valid_until: None,
+                links: links
+                    .map(|(role, target)| NewAnnotationLink {
+                        role,
+                        reference: polylogue_model::Reference::parse(&target).unwrap(),
+                    })
+                    .into(),
+            }],
+        };
+        let authorship = Authorship {
+            author,
+            via: Channel::Cli,
+        };
+        let request =
+            crate::fixture::authored::request(format!("request-{text}"), write, authorship);
+        w.writer.archive().user(request).unwrap();
+        let pack = export(&w, "revised.pack", &[&base]);
+        (w, pack)
+    };
+    let (left, left_pack) = revised(Author::Operator, "left");
+    let (right, right_pack) = revised(Author::Script("importer".into()), "right");
+    let empty = WriterArchive::new();
+    for (archive, packs) in [
+        (&left, vec![&right_pack]),
+        (&right, vec![&left_pack]),
+        (&empty, vec![&base, &right_pack, &left_pack, &right_pack]),
+    ] {
+        for pack in packs {
+            let report = import_at(archive, pack).unwrap();
+            assert_eq!(report.conflicts, Vec::<String>::new());
+        }
+        let db = crate::archive::open_read(&archive.archive.paths().authored_db()).unwrap();
+        let standing: Vec<(String, String)> = db
+            .prepare(
+                "SELECT a.value, s.state FROM annotation a
+                 JOIN revision_standing s ON s.kind = 'annotation' AND s.id = a.id ORDER BY 1",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let states: Vec<_> = standing
+            .iter()
+            .map(|(text, state)| (text.as_str(), state.as_str()))
+            .collect();
+        assert_eq!(
+            states,
+            [
+                ("first", "superseded"),
+                ("left", "current"),
+                ("right", "current")
+            ]
+        );
+    }
+    assert_eq!(rows(&left), rows(&right));
+    assert_eq!(rows(&left), rows(&empty));
+}
