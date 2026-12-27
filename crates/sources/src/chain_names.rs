@@ -516,8 +516,18 @@ fn rename_in_boundary<E>(
     if event.kind != "compaction" {
         return Ok(());
     }
+    // Restated input can contain an entire recording. Only normalized
+    // references participate in renaming.
+    let Some(fields) = event.data.as_object() else {
+        return Ok(());
+    };
+    let metadata = fields
+        .iter()
+        .filter(|(key, _)| *key != "replacement_history")
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
     let Ok(mut boundary) =
-        serde_json::from_value::<polylogue_model::CompactionBoundary>(event.data.clone())
+        serde_json::from_value::<polylogue_model::CompactionBoundary>(Json::Object(metadata))
     else {
         return Ok(());
     };
@@ -536,7 +546,9 @@ fn rename_in_boundary<E>(
         rename(&mut range.last)?;
     }
     if boundary != before {
-        event.data = serde_json::to_value(boundary).expect("a compaction boundary is JSON");
+        let mut renamed = serde_json::to_value(boundary).expect("a compaction boundary is JSON");
+        renamed["replacement_history"] = event.data["replacement_history"].take();
+        event.data = renamed;
     }
     Ok(())
 }

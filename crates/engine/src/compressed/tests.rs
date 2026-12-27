@@ -1207,3 +1207,159 @@ fn a_rollout_that_moved_while_it_was_read_is_looked_at_again() {
         1
     );
 }
+
+#[test]
+fn repeated_media_across_rollout_extents() {
+    use polylogue_model::bundle::Record;
+    let w = ClaudeHome::new();
+    let dir = w.home.join(".codex/sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut media = vec![0; 4 << 20];
+    blake3::Hasher::new().finalize_xof().fill(&mut media);
+    for b in &mut media {
+        *b = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+            [usize::from(*b % 64)];
+    }
+    let audio = String::from_utf8(media).unwrap();
+    let boundary = |n: u8, data: &str| {
+        let media = serde_json::json!({"type": "input_audio", "input_audio": {"data": data, "format": "wav"}});
+        let item =
+            serde_json::json!({"type": "message", "role": "user", "id": "m1", "content": [media]});
+        let record = serde_json::json!({
+            "type": "compacted", "timestamp": format!("2026-01-01T00:00:0{n}Z"),
+            "payload": {"message": "", "replacement_history": [item]}
+        });
+        record.to_string() + "\n"
+    };
+    let path = dir.join("rollout-parent.jsonl");
+    let first = rollout("parent") + &boundary(1, &audio);
+    let mut altered = audio.clone();
+    altered.replace_range(
+        1234567..1234568,
+        if &audio[1234567..1234568] == "A" {
+            "B"
+        } else {
+            "A"
+        },
+    );
+    let more = boundary(2, &audio) + &boundary(3, &altered);
+    let fork = rollout("fork")
+        .replace("m1", "m2")
+        .replace(r#""id":"fork""#, r#""id":"fork","forked_from_id":"parent""#)
+        + &boundary(4, &audio);
+    let encoded = zstd::stream::encode_all(fork.as_bytes(), 1).unwrap();
+    std::fs::write(&path, &first).unwrap();
+    let (mut e, lock) = engine(&w, 128 << 10);
+    let pass = e.run_until_idle().unwrap();
+    assert!(pass.errors.is_empty(), "{pass:?}");
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    file.write_all(&more.as_bytes()[..more.len() - 1]).unwrap();
+    let pass = e.run_until_idle().unwrap();
+    assert!(pass.errors.is_empty(), "{pass:?}");
+    file.write_all(b"\n").unwrap();
+    std::fs::write(dir.join("rollout-fork.jsonl.zst"), &encoded).unwrap();
+    let pass = e.run_until_idle().unwrap();
+    assert!(pass.errors.is_empty(), "{pass:?}");
+    let id = "codex:rollout:parent@test-machine";
+    // A copy ending inside the media is an observation of a prefix.
+    let cut = first.len() - 230_000;
+    std::fs::write(dir.join("rollout-short.jsonl"), &first.as_bytes()[..cut]).unwrap();
+    let pass = e.run_until_idle().unwrap();
+    assert!(pass.errors.is_empty(), "{pass:?}");
+    assert_eq!(pass.bytes_stored, 0);
+    assert_eq!(
+        w.count("SELECT count(*) AS n FROM inputs.revision WHERE input='codex:rollout:parent@test-machine'"),
+        3
+    );
+    let all = first.clone() + &more;
+    let check = |e: &Engine| {
+        assert!(captured(e, id) == all.as_bytes());
+        assert!(captured(e, "codex:rollout:fork@test-machine") == fork.as_bytes());
+        let r = e.reads.reader().unwrap();
+        let split = first.len() as u64;
+        assert!(r.stored_range(id, 1, 0, split, &e.blobs).unwrap() == first.as_bytes());
+        assert_eq!(
+            r.stored_range(id, 1, split - 30, split + 27, &e.blobs)
+                .unwrap(),
+            &all.as_bytes()[first.len() - 30..first.len() + 27]
+        );
+        drop(r);
+        for (session, expected) in [
+            (
+                "codex:parent",
+                &[audio.as_str(), audio.as_str(), altered.as_str()][..],
+            ),
+            ("codex:fork", &[audio.as_str()][..]),
+        ] {
+            let rows = w.export(session);
+            assert_eq!(
+                rows.iter()
+                    .filter(|r| matches!(r, Record::Message(_)))
+                    .count(),
+                1
+            );
+            let mut histories = rows.iter().filter_map(|row| match row {
+                Record::Event(row) if row.event.kind == "compaction" => Some(&row.event.data),
+                _ => None,
+            });
+            for data in expected {
+                let actual = histories
+                    .next()
+                    .unwrap()
+                    .pointer("/replacement_history/0/content/0/input_audio/data")
+                    .and_then(|v| v.as_str());
+                assert!(actual == Some(*data));
+            }
+            assert!(histories.next().is_none());
+        }
+    };
+    check(&e);
+    drop(e);
+    drop(lock);
+    polylogue_testkit::delete_index(&w.root);
+    let (mut e, _lock) = engine(&w, 128 << 10);
+    let pass = e.run_until_idle().unwrap();
+    assert!(pass.errors.is_empty(), "{pass:?}");
+    check(&e);
+    let stored = w.count("SELECT sum(stored_length) AS n FROM inputs.blob");
+    // Four occurrences should cost less than two even before compression.
+    assert!(w.count("SELECT sum(length) AS n FROM inputs.blob") < 2 * audio.len() as i64);
+    assert!(stored < 2 * audio.len() as i64);
+}
+
+#[test]
+fn rollout_window_limit_applies_to_history_distance_not_decoded_length() {
+    // Zstd frame with an explicit window, no content size and a final raw block.
+    // The window descriptor has a zero mantissa and exponent log2(size) - 10.
+    let frame = |log: u8, bytes: &[u8]| {
+        let mut encoded = vec![0x28, 0xb5, 0x2f, 0xfd, 0, (log - 10) << 3];
+        let last = (bytes.len() as u32) << 3 | 1;
+        encoded.extend_from_slice(&last.to_le_bytes()[..3]);
+        encoded.extend_from_slice(bytes);
+        encoded
+    };
+    let w = ClaudeHome::new();
+    let dir = w.home.join(".codex/sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let bytes = rollout("window");
+    let path = dir.join("rollout-window.jsonl.zst");
+    let encoded = frame(27, bytes.as_bytes());
+    std::fs::write(&path, &encoded).unwrap();
+    let (mut e, _lock) = engine(&w, 1 << 20);
+    let pass = e.run_until_idle().unwrap();
+    assert!(pass.errors.is_empty(), "{pass:?}");
+    assert!(recorded_container(&w, &encoded));
+    let mut invalid = encoded;
+    invalid.extend(frame(28, answer("next", "too far").as_bytes()));
+    std::fs::write(&path, &invalid).unwrap();
+    let pass = e.run_until_idle().unwrap();
+    assert_eq!(pass.errors.len(), 1, "{pass:?}");
+    assert!(!recorded_container(&w, &invalid));
+    assert_eq!(
+        captured(&e, "codex:rollout:window@test-machine"),
+        bytes.as_bytes()
+    );
+}

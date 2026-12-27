@@ -405,12 +405,17 @@ impl FileWork {
         use polylogue_store::timing::{TimedStage, time};
         let body = time(TimedStage::Store, || {
             if self.file.compressed {
-                context.archive.prepare_bytes(stream)
-            } else {
-                let length = source.length - next.from;
-                context
+                // Packed length says nothing about the decoded suffix.
+                return context.archive.prepare_append(stream, None);
+            }
+            let length = source.length - next.from;
+            let bytes = source.bytes(next.from);
+            match self.file.named {
+                Named::Provider(_) => context.archive.prepare_append(bytes, Some(length)),
+                Named::Location { .. } => context
                     .archive
-                    .prepare_expected(source.bytes(next.from), length)
+                    .prepare_expected(bytes, length)
+                    .map(PreparedBody::from),
             }
         })?;
         source.check()?;
@@ -429,11 +434,11 @@ impl FileWork {
                 &self.file.input.id,
                 Some(&chain),
                 start,
-                carry.chain(body.reader()?),
+                carry.chain(body.reader()),
                 &mut self.collected,
             )?;
         }
-        let op = self.op(next.appended, body.into());
+        let op = self.op(next.appended, body);
         let seen = Some(self.observation(container));
         self.enqueue(context, op, seen, InFlight::default(), None)
             .map(Some)
@@ -486,8 +491,9 @@ impl FileWork {
             if whole {
                 context.archive.prepare_chunked(bytes.as_slice())
             } else {
-                let body = context.archive.prepare_bytes(bytes.as_slice())?;
-                Ok(PreparedBody::from(body))
+                context
+                    .archive
+                    .prepare_append(bytes.as_slice(), Some(end - from))
             }
         })?;
         // A later range grows the revision the first one stored.
