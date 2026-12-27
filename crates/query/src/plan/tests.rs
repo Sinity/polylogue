@@ -312,7 +312,7 @@ fn denominator_classification_and_reference_use_the_pure_validated_plan() {
         ("sessions where repo:morrow", false),
         ("sessions | count", true),
         ("sessions | agg count", true),
-        ("sessions | measure sessions", true),
+        ("sessions | measure time", true),
     ] {
         assert_eq!(
             prepare(text, &Bindings::default())
@@ -655,4 +655,21 @@ fn conditions_on_a_saved_source_are_stored_and_run_again() {
         let plan = prepare(&text, &bindings()).unwrap();
         assert_eq!(stored_again(&plan).query_id(), plan.query_id(), "{text}");
     }
+}
+
+#[test]
+fn deep_normal_form_on_small_stack() {
+    let bindings = Bindings::default();
+    std::thread::Builder::new()
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            let text = format!("sessions where {}origin:codex", "NOT ".repeat(1000));
+            let plan = prepare(&text, &bindings).unwrap();
+            let objects = plan.query_objects().unwrap();
+            assert_eq!(objects, objects.clone());
+            assert_eq!(stored_again(&plan).query_id(), plan.query_id());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }

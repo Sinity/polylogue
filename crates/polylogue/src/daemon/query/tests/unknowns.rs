@@ -69,14 +69,19 @@ fn near_selects_sessions_before_a_measurement() {
     let w = morrow();
     let similarity = vectors_for(&w, |session| session.contains("0002-4000"));
     let near = |_: &str| Ok(std::sync::Arc::clone(&similarity));
-    let mut request = ask("similar:dates | limit 1 | measure sessions");
+    let mut request = ask("similar:dates | limit 1 | measure time");
     request.embeddings = true;
     request.near = Some(&near);
     let answer = run_q(&w, request).unwrap();
     assert_eq!(answer["outcome"], "measure", "{answer}");
-    assert_eq!(answer["data"].as_array().unwrap().len(), 1, "{answer}");
     assert_eq!(
-        answer["data"][0]["session"], "claude-code:7f3a2c10-0002-4000-8000-000000000002",
+        answer["data"]["sessions"].as_array().unwrap().len(),
+        1,
+        "{answer}"
+    );
+    assert_eq!(
+        answer["data"]["sessions"][0]["session"],
+        "claude-code:7f3a2c10-0002-4000-8000-000000000002",
         "{answer}"
     );
 }

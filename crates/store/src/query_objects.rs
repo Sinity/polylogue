@@ -368,7 +368,9 @@ pub(crate) fn query_object_on(conn: &Connection, key: &str) -> Result<Option<Que
     Ok(Some(QueryObject {
         id: polylogue_query::plan::query_id_from_reference(&format!("query:{}", row.hash))?,
         text,
-        normal_form: crate::encoding::read_json(row.normal_form.as_bytes())?,
+        normal_form: query_language::depth::NormalForm(query_language::depth::decode(
+            row.normal_form.as_bytes(),
+        )?),
         parameters: serde_json::from_str(&parameters)?,
         edges,
     }))

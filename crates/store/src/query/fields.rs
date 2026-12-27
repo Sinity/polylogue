@@ -661,6 +661,25 @@ fn deliveries_detail(a: &Aliases) -> String {
     crate::context::deciding_delivery_event(&a.row, "detail")
 }
 
+/// An explicit source turn outranks the event's transcript position. A late
+/// error can arrive after the next prompt. Read bodies only on projection.
+fn turns_source_errors(a: &Aliases) -> String {
+    format!(
+        "(SELECT json_group_array(json({data}) ORDER BY se.session_order,se.id)
+          FROM event se JOIN event_parse sep ON sep.pk=se.statement_pk
+          WHERE se.session_pk={r}.session_pk AND se.kind='error'
+          AND EXISTS (SELECT 1 FROM message sm WHERE {own}
+              AND (sm.session_order,sm.id)>=({r}.first_order,{r}.first_id)
+              AND (sm.session_order,sm.id)<(coalesce({r}.next_order,X'FF'),coalesce({r}.next_id,''))
+              AND CASE WHEN json_type({data},'$.turn_id')='text'
+                  THEN json_extract(sm.attrs_json,'$.attrs.turn_id')=json_extract({data},'$.turn_id')
+                  ELSE sm.id=se.after_message_id END))",
+        data=crate::content::sql_for(EVENT_DATA_SQL,"se"),
+        own=own_messages("sm",Some("=se.session_pk")),
+        r=a.row,
+    )
+}
+
 fn turns_corrected(a: &Aliases) -> String {
     format!(
         "EXISTS (SELECT 1 FROM authored.annotation nc JOIN authored.annotation_link nct ON nct.annotation = nc.id AND nct.role = 'about' \

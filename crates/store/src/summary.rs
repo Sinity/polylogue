@@ -169,6 +169,9 @@ pub(crate) struct Output {
     pub command_norm: Vec<(i64, Option<String>)>,
     pub counts: Option<counts::Projection>,
     pub inputs: Option<session::Spans>,
+    pub interval_first: usize,
+    pub check_links: Vec<(usize, Option<String>)>,
+    pub intervals: Vec<polylogue_model::read::Interval>,
     pub span: Option<
         Box<(
             crate::measure::time::Span,
@@ -1455,6 +1458,13 @@ fn apply_output(tx: &Connection, pk: i64, output: &Output) -> Result<()> {
     }
     if let Some(span) = &output.span {
         crate::measure::time::write(tx, pk, &span.0, &span.1)?;
+        crate::measure::time::write_intervals(
+            tx,
+            pk,
+            output.interval_first,
+            &output.intervals,
+            &output.check_links,
+        )?;
     }
     if let Some(value) = &output.values {
         values::apply(tx, pk, value)?;

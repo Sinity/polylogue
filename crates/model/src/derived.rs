@@ -10,7 +10,7 @@ enum Validity {
     Extracted,
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize, schemars::JsonSchema)]
 pub struct Parameter {
     pub name: &'static str,
     pub value: i64,
@@ -61,6 +61,8 @@ pub const SESSION_SPAN: Construct = Construct {
         "tool_call.action",
         "tool_call.tool",
         "event.at",
+        "event.item_time",
+        "event.task_complete",
     ],
     unit: "milliseconds; prompts; tool calls",
     denominator: Some("one physical session, shown active-path messages"),
@@ -77,8 +79,8 @@ pub const SESSION_SPAN: Construct = Construct {
     ],
 };
 
-pub const SESSION_TIME: Construct = Construct {
-    name: "session_time",
+pub const INTERVALS: Construct = Construct {
+    name: "intervals",
     represents: "Wall span divided between tool commands, waiting for the model, waiting for the human and unattributed time",
     reads: SESSION_SPAN.reads,
     unit: "milliseconds",
@@ -202,13 +204,13 @@ pub const FACETS: Construct = Construct {
     figures: &[],
 };
 
-pub const COMPARE: Construct = Construct {
-    name: "session compare",
+pub const CONTRAST: Construct = Construct {
+    name: "session contrast",
     represents: "Recorded fields side by side, with varying fields and unknown counts over the whole selection",
     reads: &[
         "session count columns",
         "session_span",
-        "session_time",
+        "intervals",
         "message cost priced on read",
     ],
     unit: "field values per physical session",
@@ -311,11 +313,11 @@ pub const PRODUCTS: &[Construct] = &[
     SESSION_COUNTS,
     PROMPT_COUNT,
     SESSION_SPAN,
-    SESSION_TIME,
+    INTERVALS,
     SESSION_TRIAGE,
     OUTLOOK,
     FACETS,
-    COMPARE,
+    CONTRAST,
 ];
 
 #[cfg(test)]

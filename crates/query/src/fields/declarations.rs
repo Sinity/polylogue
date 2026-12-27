@@ -1438,6 +1438,23 @@ macro_rules! polylogue_field_declarations {
                 => Rule::NONE.sql_clock(super::units::chat_turn),
             DeliveriesChatState = v(Deliveries,"chat_state",ChatStatus::NAMES,"where a web-chat turn stands now; a claim held past its lifetime reads as queued, or outcome_unknown once sending began")
                 => Rule::NONE.sql_clock(super::units::chat_turn_state),
+            IntervalsSession = sp(Intervals,"session","the session the interval belongs to") => Rule::NONE.custom(custom::session_id).sql("{s}.id"),
+            IntervalsMonthDay = f(Intervals,"month_day",Match,MONTH_DAY_HELP) => Rule::NONE.sql("pl_month_day({r}.started_at)"),
+            IntervalsOrdinal = f(Intervals,"ordinal",Number,"zero based position in transcript order") => Rule::NONE.sql("{r}.ordinal"),
+            IntervalsMessage = f(Intervals,"message",Match,"source message") => Rule::NONE.sql("{r}.message"),
+            IntervalsPosition = f(Intervals,"position",Number,"call block position") => Rule::NONE.sql("{r}.position"),
+            IntervalsCall = f(Intervals,"call",Match,"provider call ID") => Rule::NONE.sql("{r}.call"),
+            IntervalsParty = f(Intervals,"party",Match,"who or what the interval waits on") => Rule::NONE.sql("{r}.party"),
+            IntervalsActivity = f(Intervals,"activity",Match,"recorded activity or wait") => Rule::NONE.sql("{r}.activity"),
+            IntervalsMode = f(Intervals,"mode",Match,"foreground call, background task or recorded poll") => Rule::NONE.sql("{r}.mode"),
+            IntervalsStart = f(Intervals,"start",Time,"lower endpoint") => Rule::NONE.sql("{r}.started_at"),
+            IntervalsEnd = f(Intervals,"end",Time,"exclusive upper endpoint") => Rule::NONE.sql("{r}.ended_at"),
+            IntervalsDurationMs = f(Intervals,"duration_ms",Number,"elapsed milliseconds of a complete interval") => Rule::NONE.sql("(CASE WHEN {r}.coverage='observed' THEN {r}.ended_at-{r}.started_at END)"),
+            IntervalsCoverage = f(Intervals,"coverage",Match,"clock coverage or reason for no duration") => Rule::NONE.sql("{r}.coverage"),
+            IntervalsEvidence = f(Intervals,"evidence",Match,"source of the interval clocks") => Rule::NONE.sql("{r}.evidence"),
+            IntervalsCause = f(Intervals,"cause",Match,"message that ended the wait") => Rule::NONE.sql("{r}.cause"),
+            IntervalsTokens = f(Intervals,"tokens",Number,"recorded response output tokens") => Rule::NONE.sql("{r}.tokens"),
+            IntervalsNextCheck = f(Intervals,"next_check",Match,"nearest subsequent check after an edit") => Rule::NONE.sql("{r}.next_check"),
             LiveIntervalsSession = sp(
                     LiveIntervals,
                     "session",
@@ -1581,6 +1598,8 @@ macro_rules! polylogue_field_declarations {
                 => Rule::NONE.custom(custom::selection),
             TurnsId = f(Turns, "id", Prefix, "its first prompt's message ID").reference(Messages)
                 => Rule::NONE.sql("{r}.id"),
+            TurnsThinkingMs = f(Turns,"thinking_ms",Number,"recorded model thinking milliseconds, unknown when absent") => Rule::NONE.sql("{r}.thinking_ms"),
+            TurnsChars = f(Turns,"chars",Number,"Unicode scalar count of prompt and model prose") => Rule::NONE.sql("{r}.chars"),
             TurnsStart = f(Turns, "start", Time, "the first message's time") => Rule::NONE.sql("{r}.start"),
             TurnsEnd = f(
                     Turns,
@@ -1630,6 +1649,8 @@ macro_rules! polylogue_field_declarations {
                 )
                 => Rule::NONE.sql("{r}.latency"),
             TurnsToolCalls = f(Turns, "tool_calls", Number, "") => Rule::NONE.sql("{r}.tool_calls"),
+            TurnsSourceErrors = f(Turns, "source_errors", Substring, "recorded error payloads belonging to this turn").json()
+                => Rule::NONE.sql_fn(turns_source_errors),
             TurnsErrors = f(Turns, "errors", Number, "tool calls with outcome error")
                 => Rule::NONE.sql("{r}.errors"),
             TurnsInputTokens = f(Turns, "input_tokens", Number, "") => Rule::NONE.sql("{r}.input_tokens"),

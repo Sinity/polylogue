@@ -102,8 +102,13 @@ fn rows(generated: &[Generated]) -> Vec<MessageRow> {
                         .map(|after| i + after)
                         .filter(|&r| r < generated.len());
                     CallRow {
+                        background: false,
+                        poll: false,
                         pk: block_pk,
                         block_pk,
+                        position: n as i64,
+                        call_id: None,
+                        result_at: None,
                         tool: Some(if c.code { "run" } else { "Bash" }.into()),
                         action: Some(if c.code { "code" } else { "shell" }.into()),
                         directory: None,
@@ -129,6 +134,7 @@ fn rows(generated: &[Generated]) -> Vec<MessageRow> {
                 .collect();
             MessageRow {
                 key: Key(order(i)),
+                output_tokens: None,
                 pk: i as i64,
                 id: format!("m{i}"),
                 order: order(i),

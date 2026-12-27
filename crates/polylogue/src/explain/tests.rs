@@ -427,3 +427,20 @@ fn the_manual_lists_each_tool_with_its_operations_and_arguments() {
         }
     }
 }
+
+#[test]
+fn measure_reply_schemas_are_published() {
+    let all = help(&json!({"all":true}), None).unwrap();
+    let capabilities = all["capabilities"].as_array().unwrap();
+    for m in crate::daemon::measure::MEASURES {
+        let schema = &capabilities
+            .iter()
+            .find(|row| row["kind"] == "measure" && row["name"] == m.name)
+            .unwrap()["reply_schema"];
+        assert!(
+            schema["type"] == "object" || schema["type"] == "array" || schema["oneOf"].is_array(),
+            "{}: {schema}",
+            m.name
+        );
+    }
+}

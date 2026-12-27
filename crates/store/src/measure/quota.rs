@@ -16,7 +16,7 @@ const MINUTE: i64 = 60_000;
 const HOUR: i64 = 60 * MINUTE;
 
 /// The subscription a window belongs to: the tool's limit name.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize)]
 pub struct Observation {
     /// Record/emission time, not necessarily when the provider measured it.
     pub at: Option<i64>,
@@ -36,14 +36,14 @@ pub struct Observation {
     pub status: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize)]
 pub struct Credits {
     pub balance: String,
     pub measured_at: Option<i64>,
     pub recorded_at: Option<i64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WindowSource {
     /// The tool reported this window's reset.
@@ -54,7 +54,7 @@ pub enum WindowSource {
     Inferred,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize)]
 pub struct Window {
     pub tool: String,
     pub limit: String,
@@ -82,7 +82,7 @@ pub struct Window {
     pub projected_tokens: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize)]
 pub struct ToolQuota {
     pub tool: String,
     pub plan: Option<String>,
@@ -97,7 +97,7 @@ pub struct ToolQuota {
     pub recorded_usage: usage::RecordedUsage,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize)]
 pub struct Quota {
     pub now: i64,
     pub tools: Vec<ToolQuota>,

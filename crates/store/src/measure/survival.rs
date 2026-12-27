@@ -7,7 +7,7 @@ use crate::{Reader, Result};
 use serde::Serialize;
 
 /// One step of a Kaplan-Meier curve.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize)]
 pub struct CurveStep {
     pub at: f64,
     pub at_risk: u64,
@@ -18,7 +18,7 @@ pub struct CurveStep {
 }
 
 /// A survival curve and the cohort it came from.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize)]
 pub struct Survival {
     /// What "survival" means here: the event, the time axis and its unit.
     pub event: &'static str,

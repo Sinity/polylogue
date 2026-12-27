@@ -497,3 +497,49 @@ fn mcp_listing_budget_pages_at_whole_rows_in_both_directions() {
     assert_eq!(first["rows"], json!([{"cwd":path(1)}]));
     assert!(first["next"].is_string());
 }
+
+#[test]
+fn morrow_interval_clocks_agree_across_transports() {
+    use polylogue_model::read::{Card, ItemKind};
+    let morrow = polylogue_testkit::Morrow::build(polylogue_testkit::MorrowSet::Main);
+    let env = crate::Fixture::new(
+        &morrow.root,
+        &morrow.home,
+        &morrow.dir.path().join("config"),
+    );
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
+    let mut mcp = Mcp::start(&env);
+    let read = request(
+        "intervals",
+        json!({
+            "selection":"session:claude-code:7f3a2c10-0002-4000-8000-000000000002",
+            "steps":[{"verb":"read","view":"time"}]
+        }),
+    );
+    let mut expected = None;
+    for (via, answer) in answers(&env, &mut mcp, &read) {
+        let doc = read_page(value(answer).unwrap()).document;
+        // The failed test ran 08:37:42–08:41:25, the retry 08:45:09–08:48:53.
+        let calls: std::collections::BTreeMap<_, _> = doc
+            .items
+            .iter()
+            .filter_map(|row| {
+                let ItemKind::Card { card } = &row.kind else {
+                    return None;
+                };
+                let Card::Interval { interval } = &**card else {
+                    return None;
+                };
+                Some((interval.call.as_deref()?, interval.duration_ms()?))
+            })
+            .collect();
+        assert_eq!(calls.get("toolu_0206"), Some(&223_000), "{via}");
+        assert_eq!(calls.get("toolu_0208"), Some(&224_000), "{via}");
+        let observed = (doc.header.figures, doc.items);
+        assert_eq!(
+            &observed,
+            expected.get_or_insert_with(|| observed.clone()),
+            "{via}"
+        );
+    }
+}

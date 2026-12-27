@@ -318,6 +318,9 @@ pub fn relation(unit: Unit, prefix: &str) -> Option<Unit> {
 /// The declared construct and unknown rule of fields backed by session products.
 pub fn construct(field: &Field) -> Option<polylogue_model::derived::Construct> {
     use polylogue_model::derived;
+    if field.unit == Unit::Intervals {
+        return Some(derived::INTERVALS);
+    }
     if field.unit != Unit::Sessions {
         return None;
     }
@@ -332,7 +335,7 @@ pub fn construct(field: &Field) -> Option<polylogue_model::derived::Construct> {
         "root" | "depth" => Some(derived::SESSION_LINEAGE),
         "wall_span" | "clustered_time" | "tool_time" | "tool_time_union" | "tool_untimed"
         | "ends_with" | "last_stop_reason" | "time_source" => Some(derived::SESSION_SPAN),
-        "waiting_model" | "waiting_human" => Some(derived::SESSION_TIME),
+        "waiting_model" | "waiting_human" => Some(derived::INTERVALS),
         "ends_open" | "unrecovered_failures" | "failure_streak" | "outlier" | "triage_score" => {
             Some(derived::SESSION_TRIAGE)
         }

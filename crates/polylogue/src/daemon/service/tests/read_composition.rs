@@ -596,3 +596,68 @@ fn vectors_are_refused_where_no_stored_records_are_written() {
         );
     }
 }
+
+#[test]
+fn read_header_has_time_line() {
+    let (_archive, runtime) = morrow();
+    let target = Reference::Session(session(2)).to_string();
+    let p = page(
+        &runtime.daemon,
+        read_call(request(
+            &target,
+            View::Transcript,
+            ReadDelivery::Page,
+            ReadBudget::Tokens(4096),
+        )),
+    );
+    let header = serde_json::to_value(&p.document.header.figures).unwrap();
+    for name in ["wall_span", "clustered_time", "time_parties"] {
+        assert!(
+            header.as_array().unwrap().iter().any(|f| f["name"] == name),
+            "{header}"
+        );
+    }
+}
+
+#[test]
+fn read_view_time_lists_longest_waits_first() {
+    let (_archive, runtime) = morrow();
+    let target = Reference::Session(session(2)).to_string();
+    let rows = paged(&runtime.daemon, &target, View::Time, 4096);
+    let times = rows
+        .iter()
+        .filter_map(|row| match &row.kind {
+            ItemKind::Card { card } => match &**card {
+                Card::Interval { interval } => interval.duration_ms(),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(times.len() > 2);
+    assert!(times.windows(2).all(|pair| pair[0] >= pair[1]));
+}
+
+#[test]
+fn mcp_read_time_reply_matches_cli() {
+    let (_archive, runtime) = morrow();
+    let target = Reference::Session(session(2)).to_string();
+    let read = |via| {
+        page(
+            &runtime.daemon,
+            read_call(request(
+                &target,
+                View::Time,
+                ReadDelivery::Page,
+                ReadBudget::Tokens(8192),
+            ))
+            .caller(Caller::local(via, Default::default())),
+        )
+        .document
+    };
+    let cli = read(command_surface::Via::Daemon);
+    let mcp = read(command_surface::Via::Mcp);
+    assert!(!cli.items.is_empty());
+    assert_eq!(cli.header.figures, mcp.header.figures);
+    assert_eq!(cli.items, mcp.items);
+}

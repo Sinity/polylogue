@@ -694,3 +694,83 @@ fn a_tool_call_without_a_name_has_no_tool() {
         assert_eq!(rows[0].get("tool"), Some(&expected));
     }
 }
+
+#[test]
+fn turn_thinking_ms_unknown_when_not_recorded_and_turn_chars_counts_text() {
+    let id = "codex:cost";
+    let mut response = response("codex:answer", "codex:prompt", "model", 1, 2);
+    response.blocks.push(Block::Text {
+        text: "é🦀".into()
+    });
+    response.at = polylogue_model::Timestamp::from_unix_ms(3000);
+    let f = archive_of(vec![(id, vec![prompt(id, "codex:prompt", 1000), response])]);
+    let pool = f.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let mut opts = options();
+    opts.origins.push("codex".into());
+    opts.fields = vec!["chars".into(), "thinking_ms".into()];
+    let rows = reader
+        .query_page(&crate::query::compile("turns", &opts).unwrap(), None)
+        .unwrap()
+        .rows;
+    assert_eq!(rows[0]["chars"], 11);
+    assert!(rows[0]["thinking_ms"].is_null());
+    opts.fields = vec![
+        "message".into(),
+        "start".into(),
+        "end".into(),
+        "coverage".into(),
+    ];
+    let rows = reader
+        .query_page(
+            &crate::query::compile("intervals where party:model", &opts).unwrap(),
+            None,
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["coverage"], "observed");
+}
+
+#[test]
+fn a_late_usage_limit_error_belongs_to_the_recorded_turn() {
+    let mut f = WriterArchive::new();
+    let id = "codex:cost";
+    let mut first = prompt(id, "codex:first", 1000);
+    first.attrs.insert("turn_id".into(), "one".into());
+    let mut answer = response("codex:answer", "codex:first", "model", 1, 2);
+    answer.at = polylogue_model::Timestamp::from_unix_ms(2000);
+    let mut second = prompt(id, "codex:second", 3000);
+    second.attrs.insert("turn_id".into(), "two".into());
+    let mut late = event(id, "error", 4000, Some("codex:second"));
+    late.data = serde_json::json!({"turn_id":"one","codex_error_info":"usage_limit_exceeded","message":"Quota reached"});
+    f.write_sessions_with_events([(
+        Session::new(SessionId::parse(id).unwrap(), SessionKind::Main),
+        vec![first, answer, second],
+        vec![late],
+    )]);
+    let pool = f.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let mut opts = options();
+    opts.page_size = Some(2);
+    opts.origins.push("codex".into());
+    opts.fields = vec!["id".into(), "source_errors".into(), "errors".into()];
+    let program = crate::query::compile("turns", &opts).unwrap();
+    let mut rows = reader.query_page(&program, None).unwrap().rows;
+    for row in &mut rows {
+        present(&program, row).unwrap();
+    }
+    assert_eq!(rows.len(), 2);
+    let turn = |id: &str| {
+        rows.iter()
+            .find(|row| row["id"] == id)
+            .unwrap_or_else(|| panic!("{rows:?}"))
+    };
+    assert_eq!(
+        turn("codex:first")["source_errors"][0]["codex_error_info"],
+        "usage_limit_exceeded",
+        "{rows:?}"
+    );
+    assert_eq!(turn("codex:first")["errors"], 0);
+    assert_eq!(turn("codex:second")["source_errors"], serde_json::json!([]));
+}

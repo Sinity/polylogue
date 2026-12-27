@@ -109,8 +109,9 @@ fn span_and_parties_match_a_hand_computed_session() {
             // A change to the stored span moves the fold's version with it
             // (versions restarted at 1 with the stored layout; 2 counts code
             // cells by the commands each ran, 3 keeps a background call's
-            // end unsettled, 4 both, 5 refreshes copied call timing).
-            5,
+            // end unsettled, 4 both, 5 refreshes copied call timing,
+            // 6 stores intervals and edit successors).
+            6,
             serde_json::json!({
                 "first_at":0,"last_at":4500000,"time_source":"messages","wall_ms":4500000,"clustered_ms":3720000,"tool_sum_ms":3434000,"tool_union_ms":1704000,"tool_overlap_ms":1730000,
                 "tool_untimed":0,"tool_no_result":0,"tool_same_timestamp":0,"tool_reversed":0,"timed_messages":18,"untimed_messages":0,"unordered_gaps":0,"first_failure_at":2262000,"prompts_to_failure":1,"prompted":true,"ends_with":"model_text","ends_with_message":"m17","last_stop_reason":"end_turn"
@@ -732,7 +733,7 @@ fn a_stored_prefix_changes_shape_only_with_a_new_rule_version() {
             serde_json::to_value(&prefix).unwrap()
         ),
         (
-            5,
+            6,
             json!({
                 "end":[[[49,111,114,100,101,114],"m"],3],"first":4,"last":5,"timed":6,"untimed":7,
                 "unordered_gaps":8,"previous":[9,"model"],"tools":10,"intervals":11,"tool_untimed":12,
@@ -810,9 +811,9 @@ fn command_times_keep_a_compound_call_whole_and_an_unfinished_call_apart() {
     assert_eq!(
         serde_json::to_value(&commands).unwrap(),
         json!([
-            {"key": "cargo test", "timed": 2, "total_ms": 8_000, "longest_ms": 6_000,
+            {"key": "cargo test","command_class":"check", "timed": 2, "total_ms": 8_000, "longest_ms": 6_000,
              "no_result": 1, "untimed": 0},
-            {"key": "cargo build && cargo test", "timed": 1, "total_ms": 4_000,
+            {"key": "cargo build && cargo test","command_class":null, "timed": 1, "total_ms": 4_000,
              "longest_ms": 4_000, "no_result": 0, "untimed": 0},
         ])
     );
@@ -820,7 +821,7 @@ fn command_times_keep_a_compound_call_whole_and_an_unfinished_call_apart() {
     assert_eq!(
         serde_json::to_value(command_times(&reader, &ids, Some(2)).unwrap()).unwrap(),
         json!([
-            {"key": "cargo test", "timed": 1, "total_ms": 6_000, "longest_ms": 6_000,
+            {"key": "cargo test","command_class":"check", "timed": 1, "total_ms": 6_000, "longest_ms": 6_000,
              "no_result": 1, "untimed": 0},
         ])
     );
@@ -880,4 +881,155 @@ fn a_background_call_ends_at_its_recorded_outcome() {
     let (stored, computed) = stored_and_computed(&index(&w), "s");
     assert_eq!(stored, computed);
     assert_eq!(stored[0]["tool_sum_ms"], 2_500);
+}
+
+#[test]
+fn command_class_overrides_are_read_with_observed_durations() {
+    let mut archive = WriterArchive::new();
+    for (n, key) in [(1, "cargo test"), (2, "mystery")] {
+        let mut run = bash("s", n, i64::from(n) * 10000, key, true, "ok");
+        run[1].at = Timestamp::from_unix_ms(i64::from(n) * 10000 + 750);
+        archive.write("s", run);
+    }
+    archive.setting("command.classes", r#"{"cargo test":"review"}"#);
+    let pool = archive.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let commands = command_times(&reader, &["claude-code:s".into()], None).unwrap();
+    assert_eq!(commands.len(), 2);
+    assert_eq!(commands[0].command_class.as_deref(), Some("review"));
+    assert_eq!(commands[1].command_class, None);
+    assert!(commands.iter().all(|c| c.timed == 1 && c.total_ms == 750));
+}
+
+#[test]
+fn intervals_use_completed_turns_and_never_fill_missing_item_endpoints() {
+    use crate::fixture::writer::{event, sid};
+    use polylogue_model::{Session, SessionKind};
+    let mut archive = WriterArchive::new();
+    let mut messages = prose("s", 1, 1000, "begin");
+    messages.extend(bash("s", 1, 2000, "cargo test", true, "ok"));
+    messages.push(message(
+        "a",
+        "s",
+        Role::Assistant,
+        4000,
+        vec![Block::Text {
+            text: "done".into(),
+        }],
+    ));
+    messages.extend(prose("s", 2, 9000, "again"));
+    let mut done = event(
+        "claude-code:s",
+        "task_complete",
+        5800,
+        Some("claude-code:s-a"),
+    );
+    done.data = json!({"completed_at":5,"turn_id":"turn"});
+    let mut clock = event("claude-code:s", "item_time", 3700, None);
+    clock.data = json!({"item_id":"t1","started_at_ms":2200,"completed_at_ms":3600});
+    archive.write_sessions_with_events([(
+        Session::new(sid("s"), SessionKind::Main),
+        messages,
+        vec![done, clock],
+    )]);
+    let pool = archive.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let facts = session_intervals(&reader, "claude-code:s").unwrap();
+    let call = facts.iter().find(|f| f.party == Party::Tool).unwrap();
+    assert_eq!(call.duration_ms(), Some(1400));
+    let wait = facts.iter().find(|f| f.party == Party::Human).unwrap();
+    assert_eq!(wait.duration_ms(), Some(4000));
+    let time = times(&reader, &Selection::default()).unwrap().remove(0);
+    assert_eq!(party(&time.parties, "human"), 4000);
+    assert_eq!(time.parties.iter().map(|p| p.ms).sum::<i64>(), 8000);
+}
+
+#[test]
+fn intervals_retain_the_first_check_after_the_edit_across_appends() {
+    use crate::fixture::writer::call;
+    let mut archive = WriterArchive::new();
+    let mut edit = call("s", 1, 1000, "Edit", None, Json::Null, Ok("ok"));
+    let Block::ToolCall { action, .. } = &mut edit[0].blocks[0] else {
+        unreachable!()
+    };
+    *action = polylogue_model::ToolAction::FileEdit;
+    archive.write("s", edit);
+    archive.write("s", bash("s", 2, 2000, "cargo build", true, "ok"));
+    archive.write("s", bash("s", 3, 3000, "cargo test", true, "ok"));
+    archive.write("s", bash("s", 4, 4000, "cargo check", true, "ok"));
+    archive.writer.summarize().unwrap();
+    let pool = archive.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let stored = session_intervals(&reader, "claude-code:s").unwrap();
+    let edit = stored
+        .iter()
+        .find(|f| f.call.as_deref() == Some("t1"))
+        .unwrap();
+    assert_eq!(edit.next_check.as_deref(), Some("claude-code:s-c3#0"));
+    let conn = reader.conn().unwrap();
+    let pk = conn
+        .query_row("SELECT pk FROM session WHERE id='claude-code:s'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(stored, read_rows(conn, pk).unwrap().facts);
+}
+
+#[test]
+fn intervals_distinguish_launch_reply_poll_and_terminal_outcome() {
+    use crate::fixture::writer::call;
+    use polylogue_model::{ToolOutcome, UnknownReason};
+    let mut archive = WriterArchive::new();
+    let mut launch = bash("s", 1, 1000, "cargo test", true, "started");
+    let Block::ToolResult { outcome, .. } = &mut launch[1].blocks[0] else {
+        unreachable!()
+    };
+    *outcome = ToolOutcome::Unknown {
+        reason: UnknownReason::RunningInBackground,
+    };
+    archive.write("s", launch);
+    archive.write(
+        "s",
+        call(
+            "s",
+            2,
+            2000,
+            "write_stdin",
+            None,
+            json!({"session_id":1,"chars":""}),
+            Ok("waiting"),
+        ),
+    );
+    archive.writer.summarize().unwrap();
+    let pool = archive.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let facts = session_intervals(&reader, "claude-code:s").unwrap();
+    let launch = facts
+        .iter()
+        .find(|f| f.call.as_deref() == Some("t1"))
+        .unwrap();
+    assert_eq!(launch.coverage(), "censored");
+    assert_eq!(launch.end, None);
+    assert_eq!(launch.mode.as_deref(), Some("background"));
+    assert!(facts.iter().any(|f| f.mode.as_deref() == Some("poll")));
+}
+
+#[test]
+fn coarse_clocks_do_not_create_precise_waits_or_tool_durations() {
+    let mut archive = WriterArchive::new();
+    let mut messages = bash("s", 1, 0, "cargo test", true, "ok");
+    messages[0].at_precision = Some(polylogue_model::Precision::Minute);
+    archive.write("s", messages);
+    archive.writer.summarize().unwrap();
+    let pool = archive.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let facts = session_intervals(&reader, "claude-code:s").unwrap();
+    assert_eq!(facts.len(), 2);
+    assert!(
+        facts
+            .iter()
+            .all(|f| f.coverage() == "coarse_clock" && f.duration_ms().is_none())
+    );
+    let time = times(&reader, &Selection::default()).unwrap().remove(0);
+    assert_eq!(time.span.unwrap().tool_untimed, 1);
 }

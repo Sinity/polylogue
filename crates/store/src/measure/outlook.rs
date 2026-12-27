@@ -8,14 +8,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const DAY: i64 = 86_400_000;
 pub use polylogue_model::settings::{Budget, Plan, Population};
-#[derive(Debug, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Serialize)]
 pub struct Window {
     pub start: i64,
     pub end: i64,
     pub now: i64,
 }
 
-#[derive(Debug, Default, Clone, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Default, Clone, Serialize)]
 pub struct Projection {
     pub used: Option<i64>,
     pub burn_per_day: Option<f64>,
@@ -29,7 +29,7 @@ pub struct Projection {
     pub missing_days: Vec<i64>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Serialize)]
 pub struct Pressure {
     pub label: &'static str,
     pub lower_bound: bool,
@@ -47,7 +47,7 @@ pub struct Pressure {
     pub reason: Option<&'static str>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Serialize)]
 pub struct Segment {
     pub plan: Plan,
     pub from: i64,
@@ -68,7 +68,7 @@ pub struct Segment {
     pub budget_pressure: Option<Pressure>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Serialize)]
 pub struct Outlook {
     pub provider: Option<String>,
     pub reason: Option<&'static str>,

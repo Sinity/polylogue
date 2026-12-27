@@ -79,7 +79,18 @@ fn measurement(what: &str, data: &Value, zone: &str) -> String {
     match crate::daemon::measure::find(what) {
         None => polylogue_render::measures::json(data),
         Some((measure, _)) => match jiff::tz::TimeZone::get(zone) {
-            Ok(zone) => (measure.text)(data, &zone),
+            Ok(zone) => {
+                use crate::daemon::measure::Text;
+                use polylogue_render::measures as text;
+                match measure.text {
+                    Text::Json => text::json(data),
+                    Text::Responses => text::responses(data, &zone),
+                    Text::Failing => text::failing(data, &zone),
+                    Text::Usage => text::usage(data),
+                    Text::Outlook => text::outlook(data),
+                    Text::Quota => text::quota(data),
+                }
+            }
             Err(error) => {
                 let mut out = polylogue_render::measures::json(data);
                 if !out.ends_with('\n') {

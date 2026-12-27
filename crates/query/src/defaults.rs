@@ -125,6 +125,7 @@ pub fn declared(unit: Unit) -> &'static [DefaultId] {
         | Unit::Events
         | Unit::Turns
         | Unit::Orders
+        | Unit::Intervals
         | Unit::LiveIntervals
         | Unit::Processes => &[Visible],
         Unit::Annotations => &[NotWithdrawalOrSeen, CurrentAnnotation, NotWithdrawn],

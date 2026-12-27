@@ -6,7 +6,7 @@ Designs not built are in [unbuilt.md](unbuilt.md#measures).
 
 Measurement addresses four questions for someone who runs many agents on subscriptions: how much of the subscription is left and when it runs out; what something cost, and would have cost at API prices; where an agent's time went and how agents behave; what one set of sessions looks like beside another. Every figure is computed from records, never guessed from prose, and says what it counts and what it could not count.
 
-A measure is the last transform of a query, `| measure NAME`, so every measure, report, day and cost figure is a query: `polylogue 'repo:sinex since:30d | measure usage'`. Options follow the name after colons, and the whole is one query scalar: quote an option containing commas, for example `sessions | measure "compare:origin,words"`. `help transforms` lists the measures with their options.
+A measure is the last transform of a query, `| measure NAME`, so every measure, report, day and cost figure is a query: `polylogue 'repo:sinex since:30d | measure usage'`. Options follow the name after colons, and the whole is one query scalar: quote an option containing commas, for example `sessions | measure "contrast:origin,words"`. `help transforms` lists the measures with their options.
 
 ## Principles
 
@@ -155,18 +155,18 @@ Store: **row** (a column on a parsed row), **session** (stored at session grain)
 | Context pressure | `context_tokens` | row, read | exact |
 | Tool-call result time and duration | `result_at`, `duration`, `reported_duration` | row | exact |
 | Session span | `session_span`: `wall_span`, `clustered_time`, `ends_with`, … | session | parameterized |
-| Where the time went | `session_time`; `waiting_model`, `waiting_human`; `measure time` | session | parameterized |
+| Where the time went | `intervals`; `waiting_model`, `waiting_human`; `measure time` | session | parameterized |
 | Turn fields | the `turns` unit | read | exact |
 | Normalized command | `command_norm` | row | extracted |
-| Outcome counts, call sequences | `measure outcomes`, `measure process` | read | exact |
+| Outcome counts, call sequences | `measure outcomes`, `measure transitions` | read | exact |
 | Reruns | failed commands, next attempts and intervening edits | read | exact |
 | Failing checks | `measure failing` | read | exact |
-| Survival | `measure survival`, `measure survival-turns`, `measure unanswered` | read | parameterized |
+| Survival | `measure survival`, `measure survival:turns`, `measure unanswered` | read | parameterized |
 | Service interruptions | `api_error` events | row, read | extracted |
 | Commit and pull-request links | `commit_link`, `pull_request_link`; `commit:`, `pr:` | session | extracted |
 | Live state | rank, waiting state, open call, task, peers | read | exact |
 | Facet counts with IDF and lift | `measure facets` | read | exact |
-| Comparison | `measure compare` | read | exact |
+| Comparison | `measure contrast` | read | exact |
 | Distributions and correlation | `p50`, `p90`, `histogram`, `corr` | read | exact |
 | Rankings over comparisons | `measure ranking` | read | parameterized |
 | Agreement of a pass | `measure agreement` | read | exact |
@@ -263,7 +263,7 @@ Two parts are joined when a query reads, because one change would otherwise rewr
 - **Codex per-response usage:** a rollout that records each response's usage (`token_usage_record`, with its response ID) is counted from those records, one report per response ID, so a response a fork inherits in its copied history is counted once, in the session that made it. From the first such record on, the rollout's running-total reports add nothing. A model the catalog does not price leaves that response's cost unknown.
 - **Codex completeness by reconciliation:** `token_count` reports are validated per request (the running total grew by exactly the last counts). A session whose validated reports cover its final running total, with no unconfirmed report, has complete usage and an API-equivalent cost at grain "usage reports"; otherwise it is partial, with the gap in tokens.
 - **Time bounds** select response times (`timed_by: source_record_time`), not session activity. Untimed rows are counted as `untimed` and excluded from bounded sums.
-- A measure that counts messages (`usage`, `outcomes`, `failing`, `process`, `daily`, `rhythm`) counts only the messages inside the query's top-level `since:` and `until:`, and a selected session's figures include its whole logical session; each response still counts once.
+- A measure that counts messages (`usage`, `outcomes`, `failing`, `transitions`, `daily`, `rhythm`) counts only the messages inside the query's top-level `since:` and `until:`, and a selected session's figures include its whole logical session; each response still counts once.
 - `measure responses` lists the responses `measure usage` sums over the same selection and bounds, one row each (ID, session, time, model, tokens per token kind, API-equivalent and provider-reported cost), in time order with untimed responses last, paged like any listing; `responses:MODEL` narrows the rows to one model and `responses:unknown` to responses naming none.
 - `measure usage` returns: population, `timed_by`, sessions, responses (known, and items with unknown boundaries), tokens per token kind (known, and unknown responses), money by kind and by model, unpriced models with counts and the reason ([unpriced responses](#unpriced-responses)), recorded reports, the price catalog hash and label, and untimed items.
 - A provider's own total for a child (Claude `toolUseResult.totalTokens`) is kept for comparison only and is never added. A token kind the provider does not charge is NULL, adds nothing and does not make the response partial (`n/a`).
@@ -358,9 +358,21 @@ The clustered intervals themselves are stored per session (`session_active`, sor
 
 `ends_with` describes the last item and never claims success, failure or abandonment. Only times of quality `intrinsic` or `captured` ([sessions.md](sessions.md#times)) enter these clocks; others are counted apart. Fields `wall_span`, `clustered_time`, `tool_time`, `tool_time_union`, `ends_with`, `last_stop_reason`. Parameterized: the 5-minute gap is printed in field help and read headers.
 
-**Where the time went.** Every instant of a session's wall span is attributed to exactly one party: `tool`, keyed by normalized command for a single shell stage, by its stages' command names in order (program, and the subcommand of a multi-command program: `cd && cargo test`) for a compound shell call, which is timed as one interval, and by action otherwise, so calls that differ only in their arguments share a key; `model` (from a human prompt or a tool result to the next model message); `human` (from a model message ending a turn to the next human prompt; unknown, with no value rather than 0, for a session none of whose model messages states a stop reason, since its provider reports no turn end, and that time is unattributed); `unattributed` (missing or reversed times), never merged into another party. Overlapping tool calls share their union proportionally, and the overlap is reported. Unit: milliseconds per party and key; denominator: the session's `wall_ms`. Stored as `session_party_time(session, party, key, ms)`. Fields `waiting_model`, `waiting_human`; `| measure time`; the read header names the four largest parties from the stored reply ("1h 15m wall, 41m clustered: model 18m, cargo test 12m, edit 6m, you 5m"); a session whose span is behind shows none. Evidence: Morrow #2 (10:00–11:15).
+**Where the time went.** The stored `session_party_time` rows allocate
+each millisecond of `wall_ms` once. Concurrent tools divide each shared
+segment equally, with any remaining milliseconds assigned in transcript
+order. A shell pipeline or compound command gets one key for the whole
+call, such as `cd && cargo test`. Other tools use the action as their key.
 
-**Turn fields** (the `turns` unit, at read): `latency` (last prompt to first model message), `attempts` (replies under the last prompt, branches included), `burst`, tool calls, errors, tokens and cost, and `abandoned` (off the active path). Per-session latency medians are aggregates (`turns where session:X | agg p50(latency)`).
+Outside tools a single observed wait contributes to `model` or `human`.
+The latter measures the wait for input after a recorded turn end
+(`end_turn` or a Codex `task_complete`). Without turn-end evidence,
+`waiting_human` is unknown. Uncovered and ambiguous spans are
+`unattributed`. The read header shows up to four leading parties from
+`| measure time`, rendering `human` as “awaiting input”. It omits the
+figures while the session span is behind.
+
+**Turn fields** (the `turns` unit, at read): `chars` (text characters), `thinking_ms` (unknown without recorded timing), `source_errors` (including usage limits), `latency` (last prompt to first model message), `attempts` (replies under the last prompt, branches included), `burst`, tool calls, errors, tokens and cost, and `abandoned` (off the active path). Per-session latency medians are aggregates (`turns where session:X | agg p50(latency)`).
 
 **Censoring.** A call or session with no observed end is unfinished as of its last observation; its duration is censored and shown apart, never averaged as ended.
 
@@ -370,7 +382,7 @@ The clustered intervals themselves are stored per session (`session_active`, sor
 
 **Submitted shell stages.** `sessions | measure shell-stages` extracts the normalized stages in recorded shell calls over the selected sessions and message times. A supported wrapper contributes the stages inside it. Each occurrence counts, including repeated commands and conditional branches. Each stage also reports its distinct call and session counts. The report gives the total recorded shell calls and how many yielded no recognized stages, including missing command text and unsupported scripts. The counts describe submitted text. A call's outcome and timing belong to the call as a whole. A stage has its own duration only when the archive has timing evidence for its execution.
 
-**Outcome counts and call sequences.** Outcomes `ok`, `error`, `unknown` (with reason) and `pending` (at read). Pairing a call with its result or a background outcome writes its outcome and reason with its row, and nothing else writes them. The reason of a call with neither is read from the rows after it: `passed_without_result` once a later model response in its session marks where its response ends (its boundaries known, and the call's own response's too), `no_result` otherwise. It is a per-call computation at read, so composing a session again never changes a call's reason for a moment and back. An explicit Codex process exit of zero is stored as `exit_zero` in the result block and reported as `ok` with `exit_code` 0. Success without a recorded code leaves that field null. The harness verdict and `exit_code != 0` are two definitions, never mixed. `| measure outcomes` reports the counts. `| measure process` counts which call directly follows which, and what follows a failure. A wrapper call has its own outcome.
+**Outcome counts and call sequences.** Outcomes `ok`, `error`, `unknown` (with reason) and `pending` (at read). Pairing a call with its result or a background outcome writes its outcome and reason with its row, and nothing else writes them. The reason of a call with neither is read from the rows after it: `passed_without_result` once a later model response in its session marks where its response ends (its boundaries known, and the call's own response's too), `no_result` otherwise. It is a per-call computation at read, so composing a session again never changes a call's reason for a moment and back. An explicit Codex process exit of zero is stored as `exit_zero` in the result block and reported as `ok` with `exit_code` 0. Success without a recorded code leaves that field null. The harness verdict and `exit_code != 0` are two definitions, never mixed. `| measure outcomes` reports the counts. `| measure transitions` counts which call directly follows which, and what follows a failure. A wrapper call has its own outcome.
 
 **Reruns.** `| measure reruns` pairs each failed normalized command with its next decided attempt in the same session. It shows the session directory when recorded. Consecutive failures form a chain. A pass ends it. The report cites both calls and the message, block position and path of each intervening edit. It makes no claim about what fixed a failure.
 
@@ -382,7 +394,7 @@ On Morrow the independent label for this query is #2, `toolu_0206` followed by `
 
 **Failing checks.** Per repository, the commands whose latest run failed with no later `ok` run of the same normalized command, with the failures since the last success. Exit code 1 from `grep`, `egrep`, `fgrep`, `rg`, `ag`, `which`, `test`, `[`, or `git grep` means no match: that run counts as neither success nor failure and does not resolve an earlier failure. Other nonzero exit codes remain failures, including `cargo test` exit code 101. Read by `| measure failing`.
 
-**Survival.** Three measures give Kaplan-Meier estimates with Greenwood error over session spans: `| measure survival` (time to the first failed tool call, in minutes), `| measure survival-turns` (the same, in human prompts) and `| measure unanswered` (time to ending on an unanswered prompt: `ends_with: human_prompt` and quiet for 6 hours at reading, censored otherwise). Live sessions are censored at now; untimed sessions are unmeasured.
+**Survival.** Three measures give Kaplan-Meier estimates with Greenwood error over session spans: `| measure survival` (time to the first failed tool call, in minutes), `| measure survival:turns` (the same, in human prompts) and `| measure unanswered` (time to ending on an unanswered prompt: `ends_with: human_prompt` and quiet for 6 hours at reading, censored otherwise). Live sessions are censored at now; untimed sessions are unmeasured.
 
 **Service interruptions.** Events of kind `api_error` with the provider's error kind (overload, rate-limit refusals, API errors).
 
@@ -398,7 +410,7 @@ A terminal measure uses the sessions left by the preceding pipeline, including a
 
 **Facet counts with IDF and lift.** Per facet family, `group by F | count` over the selection beside the same count under the unit's defaults alone; IDF = ln(global sessions ÷ global sessions with the value); lift = selected share ÷ global share. A logical session counts once per value that any of its physical sessions carries; a `physical:true` listing counts physical sessions one by one. Values are paged per family. Default families: origin, model, repository, project, tag, logical month, `ends_with`; deep families add every directory's repository, author, block kind, action and flags. An empty selection returns zero counts with outcome `empty`.
 
-**Comparison.** `| measure compare[:FIELDS]` renders chosen fields of two or more sessions with a "varies" mark per field; reading the sessions themselves side by side is the `compare` view ([reading.md](reading.md)).
+**Comparison.** `| measure contrast[:FIELDS]` renders chosen fields of two or more sessions with a "varies" mark per field; reading the sessions themselves side by side is the `compare` view ([reading.md](reading.md)).
 
 **Distributions and correlation.** Aggregates over any numeric field: `p50(F)`, `p90(F)`, `max(F)`, `histogram(F)` (equal-width or explicit edges, with the unknown count), `corr(X, Y)` (Pearson r with pairs, missing pairs, and a reason below 2 pairs or at zero variance). Percentiles are nearest-rank, one definition. Unknowns are excluded and counted; zeros take part.
 
@@ -412,7 +424,7 @@ A terminal measure uses the sessions left by the preceding pipeline, including a
 | tools | `\| measure outcomes`: calls by outcome, never one rate |
 | time | `\| measure time`: wall span, clustered time, tool time by command, waiting for model, waiting for human |
 | windows | `\| measure quota`: window history |
-| sessions side by side | `\| measure compare` |
+| sessions side by side | `\| measure contrast` |
 
 An empty selection gives zero counts with outcome `empty`; a failed component gives `degraded` with that component's error while the other columns stay. Any report can be saved like any query (`save NAME`, [saved-queries.md](saved-queries.md#save)); a kept report records its pipelines, scope, clock, unknowns and derivation versions, and renders to a file through `read --to` like any saved result ([reading.md](reading.md#formats-and-destinations)).
 
@@ -427,3 +439,27 @@ Both measures use current annotation revisions in the selection.
 **Ranking.** `| measure ranking` reads current comparisons ([judging.md](judging.md#the-better-of-several-rows)); a selection holding several dimensions is ranked per dimension. Each comparison adds pairwise outcomes: `prefer:X` is a win for X over each other row; an order is a win for each row over every row after it; `tie` is half a win each way for every pair; `incomparable`, `abstain` and `insufficient_evidence` add none and are counted per row. A row's win rate is its wins over its pairwise outcomes, with that count. Bradley-Terry strengths are fitted by maximum likelihood with a weak prior, so a row that won every comparison still gets a finite strength; the result reports the prior variance of four on each independent, zero-centred log strength. Intervals use a conservative 95% normal approximation on log strength, retaining each row’s direct comparisons and the prior when estimating its uncertainty. Each rank shows its strength with an interval and the number of comparisons behind it; rows the comparisons do not connect are ranked in separate groups, never against each other. **Uncertain pairs** are neighbouring ranks whose intervals overlap, fewest direct comparisons first, each given as a ready `judge` line that selects the two rows with the dimension.
 
 **Agreement.** `| measure agreement` compares answers to fields with a reference judge: the operator unless the option names another judge, in the forms `judged_by:` takes ([query.md](query.md#units-and-fields)). A value's reference item is the reference judge's current judgment of that exact revision (accept agrees, reject disagrees) or the judge's own value for the same row and field under a wording of the same meaning (equal values agree). **Excluded:** abstentions, deferrals and values with no reference item. **Incompatible:** a reference item about another revision of the value or under a wording whose meaning has changed since. **Conflicting:** two current reference items that differ. Agreement is agreeing items over compared items, overall and per field, with the compared count as its denominator and the three other counts beside it.
+
+### Interval evidence and overlap
+
+`intervals` lists calls and adjacent message gaps in transcript order.
+Within a session, message ID and block position identify a call. A gap
+names the preceding message and its successor. Recorded item times take
+precedence over inferred message pairs. A completion followed by a human
+prompt measures time awaiting input. It says nothing about operator effort.
+An unpaired call is censored. Absent, reversed and coincident clocks stay
+visible without contributing a completed duration.
+
+`sessions | measure time:hour` and `time:day` add a window for the selected
+page. Buckets start at logical-day boundaries or elapsed hours from them.
+Time bounds clip the edge buckets. Each counts sessions intersecting it,
+messages and calls starting in it, including empty buckets between sessions.
+Runs join adjacent buckets with the same unique leading party. Dense bands
+join buckets tied for the most message and call starts. The full sequence
+remains available. Lane sums count concurrent intervals separately. Union
+counts covered time once, and overlap is the difference. Clustered time describes proximity of recorded activity. It cannot establish attention.
+
+`command_class` is an optional label for a whole normalized command.
+The operator can override a label in the archive setting `command.classes`,
+for example `{"cargo test":"review"}`. Unmatched commands keep their key,
+timed runs and coverage counts. A label never changes a duration.

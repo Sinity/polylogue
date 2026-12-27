@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// `session_order` and ID.
 pub(crate) type OrderKey = (Vec<u8>, String);
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Span {
     pub first_at: Option<i64>,
     pub last_at: Option<i64>,
@@ -42,26 +42,21 @@ pub struct Span {
     pub active: Vec<(i64, i64)>,
 }
 
-polylogue_model::stored_names! {
-    /// Whom a stretch of session time is attributed to: a tool running, or
-    /// the party a gap between messages waits on.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-    pub enum Party {
-        Human => "human",
-        Model => "model",
-        Tool => "tool",
-        Unattributed => "unattributed",
-    }
-}
+pub use polylogue_model::read::{Interval, Party};
+pub(crate) mod intervals;
+mod window;
+pub use intervals::session_intervals;
+pub(crate) use intervals::{derive, write_intervals};
+pub use window::{Window, window};
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PartyTime {
     pub party: Party,
     pub key: String,
     pub ms: i64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Serialize)]
 pub struct SessionTime {
     pub session: String,
     pub span: Option<Span>,
@@ -229,89 +224,7 @@ pub(crate) fn tool_time_key(
     named.to_owned()
 }
 
-/// The session's own messages and their calls, in session order.
-fn read_rows(conn: &Connection, pk: i64) -> Result<(Vec<Message>, Vec<Tool>)> {
-    let own = session_sql::own_messages("m", Some("=?1"));
-    let mut statement=conn.prepare_cached(&format!("SELECT m.id,m.at,m.written_by,m.prompt_kind,m.stop_reason,
-        (SELECT b.kind FROM block b WHERE b.message_pk=m.pk ORDER BY b.position DESC LIMIT 1),
-        EXISTS(SELECT 1 FROM tool_call t WHERE t.call_block_pk=(SELECT b.pk FROM block b WHERE b.message_pk=m.pk ORDER BY b.position DESC LIMIT 1) AND t.result_message_id IS NULL)
-        FROM message m WHERE {own} ORDER BY m.session_order,m.id"))?;
-    let mut messages = Vec::new();
-    let mut found = statement.query([pk])?;
-    while let Some(r) = found.next()? {
-        messages.push(Message {
-            id: r.get(0)?,
-            at: r.get(1)?,
-            author: r.get(2)?,
-            prompt: r.get(3)?,
-            stop: r.get(4)?,
-            last_block: r.get(5)?,
-            open_call: r.get(6)?,
-        });
-    }
-    drop(found);
-    let positions: BTreeMap<_, _> = messages
-        .iter()
-        .enumerate()
-        .map(|(i, m)| (m.id.as_str(), i))
-        .collect();
-    let mut statement = conn.prepare_cached(&tools_sql(""))?;
-    let mut tools = Vec::new();
-    let mut found = statement.query([pk])?;
-    while let Some(r) = found.next()? {
-        let (message, tool) = tool_row(r)?;
-        tools.push(Tool {
-            message_index: *positions
-                .get(message.as_str())
-                .ok_or(rusqlite::Error::InvalidQuery)?,
-            ..tool
-        });
-    }
-    Ok((messages, tools))
-}
-
-/// The calls of session `?1` that count, in session order, or in the order
-/// `latest` gives.
-fn tools_sql(latest: &str) -> String {
-    let order = if latest.is_empty() {
-        "ORDER BY m.session_order,m.id,b.position,t.call_id,t.command_norm,t.tool"
-    } else {
-        latest
-    };
-    format!(
-        "SELECT t.tool,
-        coalesce(t.at,m.at),CASE WHEN {shown_result} THEN coalesce(t.result_at,rm.at) END,t.result_message_id IS NOT NULL,t.outcome='error',m.id,
-        t.action,t.command,t.command_norm
-        FROM message m CROSS JOIN block b ON b.message_pk=m.pk CROSS JOIN tool_call t ON t.call_block_pk=b.pk
-        LEFT JOIN message rm ON rm.id=t.result_message_id LEFT JOIN block rb ON rb.message_pk=rm.pk AND rb.position=t.result_position
-        WHERE {own} AND {counts}
-        {order}",
-        own = session_sql::own_messages("m", Some("=?1")),
-        counts = session_sql::counts_as_action("t"),
-        shown_result = session_sql::own_messages("rm", None),
-    )
-}
-
-/// A call of [`tools_sql`] with its message's ID, not yet given the
-/// message's place.
-fn tool_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(String, Tool)> {
-    Ok((
-        r.get(5)?,
-        Tool {
-            message_index: 0,
-            key: tool_time_key(
-                r.get::<_, Option<String>>(6)?.as_deref(),
-                r.get::<_, Option<String>>(0)?.as_deref(),
-                r.get::<_, Option<String>>(7)?.as_deref(),
-                r.get::<_, Option<String>>(8)?.as_deref(),
-            ),
-            start: r.get(1)?,
-            end: r.get(2)?,
-            paired: r.get(3)?,
-            failed: r.get(4)?,
-        },
-    ))
-}
+use crate::summary::span::read_rows;
 
 /// A single session's recorded intervals, clipped at each requested pair
 /// of call clocks by the same overlap rule as the session report.
@@ -323,23 +236,7 @@ pub(super) struct Timeline {
 
 impl Timeline {
     pub(super) fn read(conn: &Connection, pk: i64) -> Result<Self> {
-        let (messages, tools) = read_rows(conn, pk)?;
-        Ok(Self {
-            tools: tools
-                .into_iter()
-                .filter_map(|tool| match tool.time() {
-                    CallTime::Ran(a, b) => Some((a, b, tool.key)),
-                    _ => None,
-                })
-                .collect(),
-            waiting: messages
-                .windows(2)
-                .filter_map(|w| Some((w[0].at?, w[1].at?, w[0].waiting_party())))
-                .collect(),
-            stop_reported: messages
-                .iter()
-                .any(|m| m.author == "model" && m.stop.is_some()),
-        })
+        Ok(read_rows(conn, pk)?.timeline())
     }
 
     pub(super) fn between(&self, first: i64, last: i64) -> Vec<PartyTime> {
@@ -353,11 +250,7 @@ impl Timeline {
 
 /// The same calculation serves the derivation and a read of a behind session.
 pub(crate) fn compute(conn: &Connection, pk: i64, gap_ms: i64) -> Result<(Span, Vec<PartyTime>)> {
-    let (messages, tools) = read_rows(conn, pk)?;
-    if messages.is_empty() {
-        return Ok(from_events(conn, pk)?.finish());
-    }
-    Ok(calculate(&messages, &tools, gap_ms))
+    Ok(derive(conn, pk, gap_ms)?.0)
 }
 
 /// A session without messages takes its clocks from its events.
@@ -373,10 +266,15 @@ pub(crate) fn from_events(conn: &Connection, pk: i64) -> Result<Prefix> {
     })
 }
 
-pub(crate) fn calculate(
+#[cfg(test)]
+fn calculate(messages: &[Message], tools: &[Tool], gap_ms: i64) -> (Span, Vec<PartyTime>) {
+    calculate_with(messages, tools, gap_ms, None)
+}
+fn calculate_with(
     messages: &[Message],
     mut tools: &[Tool],
     gap_ms: i64,
+    facts: Option<&[Interval]>,
 ) -> (Span, Vec<PartyTime>) {
     let mut prefix = Prefix::default();
     let rows = messages.iter().enumerate().map(|(index, message)| {
@@ -388,7 +286,7 @@ pub(crate) fn calculate(
         tools = rest;
         TimeRow::Message(message, calls)
     });
-    prefix.extend(rows, gap_ms);
+    prefix.extend_with(rows, gap_ms, facts);
     prefix.finish()
 }
 
@@ -432,6 +330,15 @@ pub(crate) struct Prefix {
 impl Prefix {
     /// Adds the messages and calls after the prefix in session order.
     pub(crate) fn extend<'a>(&mut self, rows: impl IntoIterator<Item = TimeRow<'a>>, gap_ms: i64) {
+        self.extend_with(rows, gap_ms, None);
+    }
+
+    fn extend_with<'a>(
+        &mut self,
+        rows: impl IntoIterator<Item = TimeRow<'a>>,
+        gap_ms: i64,
+        facts: Option<&[Interval]>,
+    ) {
         let last_before = self.last;
         let mut clustered = Vec::new();
         let mut waiting = Vec::new();
@@ -478,7 +385,9 @@ impl Prefix {
                     if b - a <= gap_ms {
                         clustered.push((*a, b));
                     }
-                    waiting.push((*a, b, *party));
+                    if facts.is_none() {
+                        waiting.push((*a, b, *party));
+                    }
                 }
             }
             self.previous = Some((m.at, m.waiting_party()));
@@ -502,6 +411,16 @@ impl Prefix {
                             _ => {}
                         }
                     }
+                }
+            }
+        }
+        if let Some(facts) = facts {
+            for gap in facts.iter().filter(|v| v.party != Party::Tool) {
+                self.stop_reported |= gap.evidence == "task_complete";
+                if let Some((a, b)) = gap.start.zip(gap.end)
+                    && gap.duration_ms().is_some()
+                {
+                    waiting.push((a, b, gap.party));
                 }
             }
         }
@@ -970,8 +889,9 @@ pub fn stored_time(
 /// the same interval a session's time attributes. A compound shell call is
 /// one interval under its stages' names, never split among them; a call
 /// with no result is unfinished, not a duration.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize)]
 pub struct CommandTime {
+    pub command_class: Option<String>,
     pub key: String,
     pub timed: u64,
     pub total_ms: i64,
@@ -979,6 +899,25 @@ pub struct CommandTime {
     pub no_result: u64,
     /// Ended, but with clocks that give no positive duration.
     pub untimed: u64,
+}
+
+/// Labels apply to the entire normalized call. Never give one stage the
+/// elapsed time of its pipeline, even when it is a recognized check.
+fn command_class(key: &str, overrides: &BTreeMap<String, String>) -> Option<String> {
+    if let Some(class) = overrides.get(key) {
+        return Some(class.clone());
+    }
+    if key.contains(" && ") {
+        return None;
+    }
+    if intervals::check(key) {
+        return Some("check".into());
+    }
+    match key {
+        "cargo build" | "nix build" | "go build" | "make" => Some("build".into()),
+        "file_edit" | "file_write" => Some("edit".into()),
+        _ => None,
+    }
 }
 
 /// [`CommandTime`] per key over the given sessions' own calls, longest
@@ -990,44 +929,40 @@ pub fn command_times(
     sessions: &[String],
     latest: Option<usize>,
 ) -> Result<Vec<CommandTime>> {
-    let conn = reader.conn()?;
+    let classes = reader.setting_current("command.classes", "")?;
+    let overrides = match classes.value {
+        Some(polylogue_model::settings::Value::Text(raw)) => {
+            serde_json::from_str::<BTreeMap<String, String>>(&raw)?
+        }
+        _ => BTreeMap::new(),
+    };
     let mut keys = BTreeMap::<String, CommandTime>::new();
-    let mut calls = conn.prepare_cached(&tools_sql(
-        "ORDER BY m.session_order DESC,m.id DESC,b.position DESC LIMIT ?2",
-    ))?;
-    // SQLite reads a negative limit as none.
-    let mut left = latest.map_or(-1, |calls| calls as i64);
+    let mut left = latest.unwrap_or(usize::MAX);
     for session in sessions {
         if left == 0 {
             break;
         }
-        let Some(pk) = conn
-            .prepare_cached("SELECT pk FROM session WHERE id=?1")?
-            .query_row([session], |r| r.get::<_, i64>(0))
-            .optional()?
-        else {
-            continue;
-        };
-        let mut found = calls.query(params![pk, left])?;
-        while let Some(row) = found.next()? {
-            let (_, tool) = tool_row(row)?;
-            left -= i64::from(left > 0);
-            let entry = keys.entry(tool.key.clone()).or_insert_with(|| CommandTime {
-                key: tool.key.clone(),
-                timed: 0,
-                total_ms: 0,
-                longest_ms: 0,
-                no_result: 0,
-                untimed: 0,
-            });
-            match tool.time() {
-                CallTime::Ran(a, b) => {
-                    entry.timed += 1;
-                    entry.total_ms += b - a;
-                    entry.longest_ms = entry.longest_ms.max(b - a);
-                }
-                CallTime::NoResult => entry.no_result += 1,
-                _ => entry.untimed += 1,
+        for fact in intervals::load(reader, session, Some(left))? {
+            left -= 1;
+            let entry = keys
+                .entry(fact.activity.clone())
+                .or_insert_with(|| CommandTime {
+                    command_class: command_class(&fact.activity, &overrides),
+                    key: fact.activity.clone(),
+                    timed: 0,
+                    total_ms: 0,
+                    longest_ms: 0,
+                    no_result: 0,
+                    untimed: 0,
+                });
+            if let Some(ms) = fact.duration_ms() {
+                entry.timed += 1;
+                entry.total_ms += ms;
+                entry.longest_ms = entry.longest_ms.max(ms);
+            } else if fact.censored {
+                entry.no_result += 1;
+            } else {
+                entry.untimed += 1;
             }
         }
     }
@@ -1040,7 +975,7 @@ pub fn command_times(
 /// sessions was active counted once, beside the per-session sum it differs
 /// from by their overlap. Members whose span is behind or has no clustered
 /// time are counted, never taken as zero.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize)]
 pub struct Together {
     pub session: String,
     pub active_ms: i64,
