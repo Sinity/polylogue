@@ -437,11 +437,7 @@ impl Export<'_> {
             if self.scratch.exists(known, [&hash.0[..]])? {
                 continue;
             }
-            self.put(&Record::Body(Body {
-                hash,
-                named_by: None,
-                restated_by: None,
-            }))?;
+            self.put(&Record::Body(Body { hash }))?;
         }
         Ok(())
     }

@@ -178,16 +178,7 @@ pub struct Member {
 #[serde(deny_unknown_fields)]
 pub struct Body {
     pub hash: BlobHash,
-    /// The range that names it; null when unknown.
-    pub named_by: Option<EntryRange>,
-    /// The range that says the same in another spelling.
-    pub restated_by: Option<EntryRange>,
 }
-
-/// A range of the chain an entry belongs to: recorder, sequence, first byte
-/// and length.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EntryRange(pub String, pub i64, pub u64, pub u64);
 
 /// An original the pack relies on and does not carry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -22,9 +22,9 @@ pub use export::{Exported, Selection};
 pub use graph::Contents;
 pub use import::{Imported, PackRecords};
 pub use records::{
-    Annotation, Body, CatalogBlob, Conflict, Container, Entry, EntryId, EntryRange, Extent,
-    External, InputName, Made, Member, Order, PlaceSeen, ProviderCall, Query, QueryVector, Record,
-    Request, Run, Step, StepBytes, Vector, VectorFailure,
+    Annotation, Body, CatalogBlob, Conflict, Container, Entry, EntryId, Extent, External,
+    InputName, Made, Member, Order, PlaceSeen, ProviderCall, Query, QueryVector, Record, Request,
+    Run, Step, StepBytes, Vector, VectorFailure,
 };
 pub use writer::PackWriter;
 
