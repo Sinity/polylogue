@@ -61,6 +61,13 @@ pub(crate) fn check_answer(
     shown: Option<&crate::live_acts::ShownRequest>,
     step: &AnswerStep,
 ) -> Result<(bool, Option<String>), Failure> {
+    if let Some(expected) = &step.pending
+        && shown.is_none_or(|request| request.identity(session) != *expected)
+    {
+        return Err(Failure::conflict(
+            "the displayed request is no longer pending; review the current request",
+        ));
+    }
     if shown.is_some_and(crate::live_acts::ShownRequest::asks_for_text) {
         if step.standing || step.reason.is_some() || step.value.trim().is_empty() {
             return Err(Failure::bad_value(

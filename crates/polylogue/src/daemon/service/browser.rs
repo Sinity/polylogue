@@ -449,6 +449,39 @@ macro_rules! browser {
 }
 
 browser!(
+    Pending,
+    crate::protocol::NoArguments,
+    protocol::Pending,
+    print::json,
+    Policy::READ,
+    |_args, call| {
+        let mut pending = Vec::new();
+        for session in call.daemon.acts.hosted_sessions() {
+            call.limit.check()?;
+            let (id, request, asks_for_text, error) = match call.daemon.acts.host_request(&session)
+            {
+                Ok(Some(shown)) => (
+                    Some(shown.identity(&session)),
+                    shown.details(),
+                    shown.asks_for_text(),
+                    None,
+                ),
+                Ok(None) => continue,
+                Err(error) => (None, None, false, Some(error.to_string())),
+            };
+            pending.push(protocol::PendingRequest {
+                asks_for_text,
+                session: session.to_string(),
+                id,
+                request,
+                error,
+            });
+        }
+        Answer::ok(protocol::Pending { requests: pending })
+    }
+);
+
+browser!(
     /// The extension instance `by` takes the oldest queued chat action.
     ChatClaim,
     protocol::ChatClaim,

@@ -517,22 +517,12 @@ fn help_without_a_topic_answers_without_the_daemon() {
         "{text}"
     );
     // Verbs as they are typed, not as their MCP signatures.
-    let verbs: Vec<&str> = text
-        .lines()
-        .filter(|line| {
-            ["look", "annotate", "act"]
-                .iter()
-                .any(|group| line.starts_with(group))
-        })
-        .collect();
-    assert_eq!(
-        verbs,
-        [
-            "look      read   pick   brief   sheet",
-            "annotate  note TEXT   import-lines LINES   tag NAME   field NAME [INSTRUCTION]   set ANSWER   fill LINES   edit [TEXT]   withdraw   judge VERDICT   save [NAME]",
-            "act       send TEXT   answer VALUE   interrupt   resume",
-        ]
+    assert!(
+        text.lines().all(|line| line.chars().count() <= 80),
+        "{text}"
     );
+    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(joined.contains("look read pick brief sheet annotate note TEXT import-lines LINES tag NAME field NAME [INSTRUCTION] set ANSWER fill LINES edit [TEXT] withdraw judge VERDICT save [NAME] act send TEXT answer VALUE interrupt resume"), "{text}");
     let verb = crate::explain::help(&serde_json::json!({"topic": "tag"}), None).unwrap();
     assert!(
         help_text(&verb, TextStyle::Plain).starts_with("tag(name)\n"),

@@ -319,26 +319,84 @@ fn summary() -> String {
         .map(|query| query.name)
         .collect::<Vec<_>>()
         .join(" · ");
-    [
-        "polylogue 'QUERY' [VERB …]   the quotes hold which rows; the words after say what to do".to_owned(),
-        "polylogue REF [VERB …]       one thing: @3  latest  self  here  7f3a2c10  a chat URL  query:NAME  result:ID".to_owned(),
-        "polylogue read · resume      pick from recent sessions, or from sessions that ended open".to_owned(),
-        "polylogue brief              what to know here; SESSION brief: take it over; 'words' brief: recall".to_owned(),
-        format!("look      {}", group(ToolAccess::Read)),
-        format!("annotate  {}", group(ToolAccess::Write)),
-        format!("act       {}", group(ToolAccess::Act)),
-        "queries   'rate limit'   'repo:sinex since:7d'   'tool_calls where outcome:error | group by tool | count'".to_owned(),
-        format!("saved     {saved}"),
-        format!("commands  {commands}"),
-        "rows      @3  @2-5  @1,4  @all   (this terminal)     a plain word searches; Tab completes everything".to_owned(),
-        "any line  --explain (how it is read, runs nothing) · --dry-run (what it would do) · --all (every matched row)".to_owned(),
-        "words     a word that is also a command runs the command; inner quotes search for it: polylogue '\"status\"'".to_owned(),
-        "try       polylogue 'repo:polylogue since:7d'  ·  polylogue @1 note 'jittered backoff' --as decision".to_owned(),
-        "catalog   help origins · help derived · help settings · help channels · help kinds · help keys · help saved".to_owned(),
-        "more      polylogue help VERB · help query · help fields · help units · help transforms · help views · help capabilities · help --all".to_owned(),
-    ]
-    .join("\n")
-        + "\n"
+    let mut text = String::new();
+    let mut line = |label: &str, words: &str, separator: &str| {
+        let mut row = format!("{label:<10}");
+        for word in words.split(separator) {
+            if row.chars().count() + separator.chars().count() + word.chars().count() > 80 {
+                text.push_str(&row);
+                text.push('\n');
+                row = "          ".to_owned();
+            }
+            if row.len() > 10 {
+                row.push_str(separator);
+            }
+            row.push_str(word);
+        }
+        text.push_str(&row);
+        text.push('\n');
+    };
+    line(
+        "polylogue",
+        "'QUERY' [VERB …]   select rows, then say what to do",
+        " ",
+    );
+    line(
+        "polylogue",
+        "REF [VERB …]   @3  latest  self  here  chat URL  query:NAME  result:ID",
+        " ",
+    );
+    line(
+        "polylogue",
+        "read · resume   pick recent or unfinished sessions",
+        " ",
+    );
+    line(
+        "polylogue",
+        "brief  context here · SESSION brief  take over · 'words' brief  recall",
+        " ",
+    );
+    line("look", &group(ToolAccess::Read), "   ");
+    line("annotate", &group(ToolAccess::Write), "   ");
+    line("act", &group(ToolAccess::Act), "   ");
+    line(
+        "queries",
+        "'rate limit'  'tool_calls where outcome:error | group by tool | count'",
+        " ",
+    );
+    line("saved", &saved, " · ");
+    line("commands", &commands, " · ");
+    line(
+        "rows",
+        "@3  @2-5  @1,4  @all   in this terminal · Tab completes",
+        " ",
+    );
+    line(
+        "any line",
+        "--explain parses · --dry-run previews · --all acts on every row",
+        " ",
+    );
+    line(
+        "words",
+        "inner quotes search for a command name: polylogue '\"status\"'",
+        " ",
+    );
+    line(
+        "try",
+        "polylogue 'repo:sinex since:7d' · polylogue @1 note 'why' --as decision",
+        " ",
+    );
+    line(
+        "catalog",
+        "help origins · derived · settings · channels · kinds · keys · saved",
+        " ",
+    );
+    line(
+        "more",
+        "help VERB · query · fields · units · transforms · views · --all",
+        " ",
+    );
+    text
 }
 
 /// A help answer as text: a manual or a line as it is; a verb as its

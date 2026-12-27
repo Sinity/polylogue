@@ -348,3 +348,25 @@ fn every_failure_code_is_registered() {
         );
     }
 }
+
+#[test]
+fn writer_faults_reach_clients_with_distinct_codes() {
+    use polylogue_store::StoreError;
+    for (error, code) in [
+        (
+            StoreError::invalid("prepared index belongs to another archive"),
+            "bad_request",
+        ),
+        (
+            StoreError::stored_data("corrupt replacement content group"),
+            "store",
+        ),
+        (
+            StoreError::internal("a session without parses still shows rows"),
+            "internal",
+        ),
+    ] {
+        let reply = crate::daemon::Failure::from(error).answer::<Value>();
+        assert_eq!(serde_json::to_value(reply).unwrap()["error"]["code"], code);
+    }
+}

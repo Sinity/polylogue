@@ -34,6 +34,14 @@ pub enum TraceStep {
         result: Reference,
         commit: String,
         parents: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tree: Option<String>,
+    },
+    /// A successful literal operation. Selection is a request, never proof of surviving bytes.
+    GitObservation {
+        call: Reference,
+        result: Reference,
+        observation: GitObservation,
     },
     /// A place named by the call, never an inferred topic.
     Directory {
@@ -107,5 +115,44 @@ pub enum TraceStep {
     },
     Unavailable {
         reason: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GitObservation {
+    Selection {
+        operation: String,
+        operands: Vec<String>,
+    },
+    /// Object creation, with no assertion about branch movement or publication.
+    CommitTree {
+        tree: String,
+        parents: Vec<String>,
+        commit: String,
+    },
+    IndexTree {
+        tree: String,
+    },
+    RemoteHead {
+        remote: String,
+        branch: String,
+        commit: String,
+    },
+    /// None for the index side of a cached diff. Each pair comes from one raw Git record.
+    BlobChange {
+        base: String,
+        target: Option<String>,
+        path: String,
+        before: Option<String>,
+        after: Option<String>,
+        old_mode: String,
+        new_mode: String,
+    },
+    TreeEntry {
+        revision: String,
+        path: String,
+        mode: String,
+        blob: String,
     },
 }

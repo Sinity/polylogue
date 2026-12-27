@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 fn terminal() -> Option<String> {
     use std::os::unix::fs::MetadataExt;
     let mut path = [0u8; libc::PATH_MAX as usize];
-    for fd in [2, 0, 1] {
+    for fd in [1, 2, 0] {
         // SAFETY: the buffer is writable and its size is supplied to ttyname_r.
         #[allow(unsafe_code)]
         if unsafe { libc::ttyname_r(fd, path.as_mut_ptr().cast(), path.len()) } != 0 {

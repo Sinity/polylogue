@@ -399,6 +399,9 @@ pub struct SendStep {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AnswerStep {
+    /// Only answer this exact displayed hosted request
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<String>,
     /// allow, deny, or the text of an answer
     #[schemars(extend("argument_form" = "positional"))]
     pub value: String,

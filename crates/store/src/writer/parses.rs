@@ -166,7 +166,8 @@ impl<'a> std::ops::Deref for Chain<'a> {
 
 /// The coordinates of a link as its chain states them: its natural key.
 pub(crate) fn link_statement(link: &Link) -> Result<Vec<u8>> {
-    link.validate().map_err(|e| StoreError::Invalid(e.into()))?;
+    link.validate()
+        .map_err(|e| StoreError::Internal(e.into()))?;
     Ok(serde_json::to_vec(&(
         link.parent.to_string(),
         link.child.to_string(),
@@ -193,10 +194,10 @@ pub(crate) fn event_id(
         .range
         .filter(|(start, end)| start < end)
         .ok_or_else(|| {
-            StoreError::Invalid("an event about its input has no record range".into())
+            StoreError::Internal("an event about its input has no record range".into())
         })?;
     if input.is_empty() || event.after.is_some() {
-        return Err(StoreError::Invalid(
+        return Err(StoreError::Internal(
             "an input event needs its input identity and cannot follow a message".into(),
         ));
     }
@@ -212,7 +213,7 @@ pub(crate) fn event_id(
 }
 
 pub(super) fn position(value: u64) -> Result<i64> {
-    crate::ResultExt::or_invalid(
+    crate::ResultExt::or_internal(
         i64::try_from(value),
         "a source position exceeds SQLite's integer range",
     )
@@ -490,7 +491,7 @@ fn write_copies(
              WHERE agreeing_blocks IS excluded.agreeing_blocks",
         )?.execute(params![key,id,position[0].to_string(),position[1].to_string(),agreeing_blocks.as_ref().map(|hash| hash.0.as_slice())])?;
         if accepted == 0 {
-            return Err(StoreError::Invalid(
+            return Err(StoreError::Internal(
                 "one copied message gives conflicting block evidence".into(),
             ));
         }

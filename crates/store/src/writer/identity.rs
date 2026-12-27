@@ -255,7 +255,7 @@ impl<'c> Identities<'c> {
         if shown == session && shown_after.as_deref() == after {
             return Ok(None);
         }
-        let invalid = |e: polylogue_model::IdError| crate::StoreError::Invalid(e.to_string());
+        let invalid = |e: polylogue_model::IdError| crate::StoreError::Internal(e.to_string());
         Ok(Some((
             SessionId::parse(&shown).map_err(invalid)?,
             shown_after

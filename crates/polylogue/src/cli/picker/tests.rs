@@ -1203,3 +1203,20 @@ fn picker_judge_keys_write_and_skip_writes_nothing() {
         );
     }
 }
+
+#[test]
+fn picker_inserts_paste_and_deletes_inside_unicode_queries() {
+    let mut terminal = Terminal::new("query", true, true);
+    terminal.until("Esc cancel");
+    terminal.send(b"\x05");
+    terminal.paste("a界c");
+    terminal.until("a界c [query]");
+    terminal.send(b"\x1b[D\x7f");
+    terminal.until("a│c [query]");
+    terminal.insert_paste("β");
+    terminal.until("aβ│c [query]");
+    terminal.send(b"\x1b[H\x1b[C\x1b[3~b\x1b[F");
+    terminal.until("abc [query]");
+    terminal.send(b"\x1b");
+    terminal.finish();
+}

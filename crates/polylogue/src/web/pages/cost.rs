@@ -44,73 +44,42 @@ pub fn cost_form(scope: &str) -> String {
         "</nav><form class=\"scope\" action=\"/cost\" method=\"get\"><label for=\"scope\">Session query</label> <input id=\"scope\" name=\"q\" value=\"{}\"> <button>Measure</button></form>",
         esc(scope)
     ).expect("writing to a String");
-    form
+    format!(
+        "<h1 class=\"summary\">Cost <span class=\"for\">of</span> <code>{}</code></h1>{form}",
+        esc(scope)
+    )
 }
 
-/// One part of the view: its heading, what its answer says (a failure stays
-/// in its own part), its figures and its command line.
-fn part(title: &str, listed: &Listed<'_>, figures: impl FnOnce(&Value) -> String) -> String {
-    let mut body = format!(
-        "<section class=\"home-section\"><h2>{}</h2>{}",
-        esc(title),
-        answer_content(&[(listed.answer, listed.command)])
-    );
-    if let Some(value) = listed.answer.value() {
-        body.push_str(&figures(&value["reply"]));
+pub fn cost_part(index: usize, scope: &str, listed: &Listed<'_>) -> String {
+    match index {
+        0 => part("Usage", listed, |reply| {
+            let data = &reply["data"];
+            format!(
+                "{}<details class=\"as-text\"><summary>As the command line prints it</summary><pre>{}</pre></details>",
+                polylogue_render::measures::usage_html(data).into_string(),
+                esc(&polylogue_render::measures::usage(data))
+            )
+        }),
+        1 => part("By day", listed, |reply| {
+            polylogue_render::measures::daily_html(&reply["data"]).into_string()
+        }),
+        2 => {
+            let columns: String = EXPENSIVE_FIELDS
+                .iter()
+                .map(|field| format!("&amp;fields={}", encode_id(field)))
+                .collect();
+            let sessions = part("Most expensive sessions", listed, |reply| {
+                format!(
+                    "{}<p class=\"meta\"><a href=\"/search?q={}{columns}\">All sessions by cost</a></p>",
+                    rows_or_none(reply, &listed.answer.envelope.notes),
+                    encode_id(&cost_queries(scope)[2])
+                )
+            });
+            format!(
+                "{sessions}<p class=\"meta\"><a href=\"/search?q={}\">Browse selected sessions</a></p>",
+                encode_id(scope)
+            )
+        }
+        _ => status_strip(listed.answer).into_string(),
     }
-    body.push_str(&search::section_links(&listed.answer.envelope.next));
-    write!(
-        body,
-        "<p class=\"meta\"><code>{}</code></p></section>",
-        esc(listed.command)
-    )
-    .expect("writing to a String");
-    body
-}
-
-/// `/cost`: usage and cost of a session scope, by model, by day and by
-/// session. The figures and their words are the shared measure renderer's,
-/// including unknown and partial totals; the text view is kept beside them.
-pub fn cost(scope: &str, usage: &Listed<'_>, daily: &Listed<'_>, expensive: &Listed<'_>) -> Page {
-    let queries = cost_queries(scope);
-    let mut body = format!(
-        "<h1 class=\"summary\">Cost <span class=\"for\">of</span> <code>{}</code></h1>{}",
-        esc(scope),
-        cost_form(scope)
-    );
-    // The usage measure is the view's own answer: its details stand above
-    // the view, and its failure is the view's.
-    if let Some(value) = usage.answer.value() {
-        let data = &value["reply"]["data"];
-        write!(
-            body,
-            "{}<details class=\"as-text\"><summary>As the command line prints it</summary><pre>{}</pre></details><p class=\"meta\"><code>{}</code></p>",
-            polylogue_render::measures::usage_html(data).into_string(),
-            esc(&polylogue_render::measures::usage(data)),
-            esc(usage.command)
-        ).expect("writing to a String");
-    }
-    body.push_str(&part("By day", daily, |reply| {
-        polylogue_render::measures::daily_html(&reply["data"]).into_string()
-    }));
-    // Its continuation is the same query and columns as a search, read from
-    // its start without the preview's limit.
-    let columns: String = EXPENSIVE_FIELDS
-        .iter()
-        .map(|field| format!("&amp;fields={}", encode_id(field)))
-        .collect();
-    body.push_str(&part("Most expensive sessions", expensive, |reply| {
-        format!(
-            "{}<p class=\"meta\"><a href=\"/search?q={}{columns}\">All sessions by cost</a></p>",
-            rows_or_none(reply),
-            encode_id(&queries[2])
-        )
-    }));
-    write!(
-        body,
-        "<p class=\"meta\"><a href=\"/search?q={}\">Browse selected sessions</a></p>",
-        encode_id(scope)
-    )
-    .expect("writing to a String");
-    layout("Cost", "", usage.command, &body).in_section(Section::Cost)
 }

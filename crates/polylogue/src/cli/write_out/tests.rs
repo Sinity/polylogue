@@ -655,3 +655,52 @@ fn terminal_failure_keeps_the_first_file_and_aborts_the_open_file() {
     );
     assert_eq!(events.last().unwrap()["data"], json!(terminal));
 }
+
+#[test]
+fn written_and_exit_agree_on_empty_and_incomplete_readings() {
+    for (incomplete, expected) in [(false, 1), (true, 5)] {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("reading.jsonl");
+        let mut header = begin();
+        if incomplete {
+            header["snapshot"]["incomplete"] = serde_json::json!(["index behind"]);
+        }
+        let footer = ReadFooter::default();
+        let answer = serde_json::to_value(command_surface::Answer::ok(serde_json::json!({
+            "kind":"steps","reply":{"resolved":null,"steps":[{"verb":"read","request_id":null,
+            "outcome":{"status":"done","reply":{"kind":"streamed","reply":footer},"undo":[]}}]}
+        })))
+        .unwrap();
+        let mut output = Vec::new();
+        let exit = observe_stream_line(
+            root.path(),
+            &[
+                "sessions",
+                "read",
+                "--json",
+                "--format",
+                "jsonl",
+                "--to",
+                file.to_str().unwrap(),
+            ],
+            &[
+                ("begin", header),
+                ("complete", serde_json::to_value(footer).unwrap()),
+                ("steps", answer.clone()),
+                ("answer", answer),
+            ],
+            &mut output,
+            |_| {},
+        )
+        .unwrap();
+        let written = serde_json::Deserializer::from_slice(&output)
+            .into_iter::<serde_json::Value>()
+            .map(Result::unwrap)
+            .find(|v| v["event"] == "written")
+            .unwrap();
+        let receipt: command_surface::Answer<serde_json::Value> =
+            serde_json::from_value(written["data"].clone()).unwrap();
+        assert_eq!((receipt.exit_code(), exit), (expected, expected));
+        assert!(file.is_file());
+    }
+}

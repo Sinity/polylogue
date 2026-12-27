@@ -11,36 +11,36 @@ pub(super) fn validate(row: &MessageRow, prepared: &PreparedMessage) -> Result<(
     for field in stated {
         let selected = prepared
             .block_index(field.block)
-            .or_invalid("stated hook field names a block its message did not select")?;
+            .or_internal("stated hook field names a block its message did not select")?;
         if !matches!(row.message.blocks.get(selected), Some(Block::Text { .. })) {
-            return Err(StoreError::invalid(
+            return Err(StoreError::internal(
                 "stated hook field names a block that is not text",
             ));
         }
         if field.start != row.offset || field.end != row.end {
-            return Err(StoreError::invalid(
+            return Err(StoreError::internal(
                 "stated hook field span differs from its source record",
             ));
         }
         if field.start >= field.end {
-            return Err(StoreError::invalid("stated hook field span is empty"));
+            return Err(StoreError::internal("stated hook field span is empty"));
         }
         if !valid_hook_pointer(&field.pointer) {
-            return Err(StoreError::invalid(
+            return Err(StoreError::internal(
                 "stated hook field pointer is not a hook context index",
             ));
         }
         if let Some(prior) = by_pointer.insert(field.pointer.as_str(), field.block)
             && prior != field.block
         {
-            return Err(StoreError::invalid(
+            return Err(StoreError::internal(
                 "stated hook field pointer names two blocks",
             ));
         }
         if let Some(prior) = by_block.insert(field.block, field)
             && prior != field
         {
-            return Err(StoreError::invalid(
+            return Err(StoreError::internal(
                 "one block carries two different stated hook fields",
             ));
         }

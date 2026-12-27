@@ -15,6 +15,8 @@ pub enum Section {
     Home,
     Search,
     Cost,
+    Day,
+    Waiting,
 }
 
 /// One view's content for the shared frame: every route renders through
@@ -80,7 +82,7 @@ impl Page {
         frame.inspector = self.inspector.clone();
         crate::terminal::escape(
             &frame
-                .render(&self.body, &|body: &Markup| body.clone())
+                .render(&self.body, &|body: &Markup| html! { (body) script type="module" src="/assets/reader.js" {} })
                 .into_string(),
         )
     }
@@ -284,10 +286,12 @@ fn paging_link(
 }
 /// The sections the web serves, with the one this view belongs to marked.
 /// A section's key is its letter after `g`.
-fn navigation(current: Option<Section>) -> [web_shell::Navigation<'static>; 3] {
+fn navigation(current: Option<Section>) -> [web_shell::Navigation<'static>; 5] {
     [
         (Section::Home, "Home", "/", 'h'),
         (Section::Search, "Search", "/search", 's'),
+        (Section::Day, "Day", "/day", 'd'),
+        (Section::Waiting, "Waiting", "/waiting", 'w'),
         (Section::Cost, "Cost", "/cost", 'c'),
     ]
     .map(|(section, label, href, key)| web_shell::Navigation {

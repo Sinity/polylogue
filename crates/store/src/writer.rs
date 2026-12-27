@@ -2361,7 +2361,7 @@ impl IndexWriterThread {
         crate::fault::check("write.coverage", &coverage.machine)?;
         coverage
             .validate()
-            .map_err(|error| StoreError::Invalid(error.into()))?;
+            .map_err(|error| StoreError::Internal(error.into()))?;
         crate::run_state::record_walk(&self.location.paths.run_state(), &coverage)?;
         self.commits
             .locked()

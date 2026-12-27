@@ -266,10 +266,11 @@ pub(crate) static ITEM_COMPLETED: Fields = Fields::new(
     "item_completed",
     &[
         ("type", Read(T::String)),
-        (
-            "thread_id",
-            Excluded("the rollout's header names its thread"),
-        ),
+        ("thread_id", Read(T::String)),
+        ("item.client_id", Read(T::String)),
+        ("item.content", Read(T::Array)),
+        ("item.content[].type", Read(T::String)),
+        ("item.content[].text", Read(T::String)),
         ("turn_id", Read(T::String)),
         // The item's recorded start and end: its duration when the item
         // states none.

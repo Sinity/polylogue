@@ -34,7 +34,7 @@ fn card(label: &str, figure: impl ToString, detail: &str) -> String {
 /// A section of Home: its heading, what its answer says beside the rows
 /// (a failure stays in its own section), its rows and its command line.
 /// `always` shows the section when it has no rows.
-fn section(title: &str, listed: &Listed<'_>, always: bool) -> String {
+pub fn section(title: &str, listed: &Listed<'_>, always: bool) -> String {
     let reply = listed.answer.value().map(|value| &value["reply"]);
     let rows = reply.and_then(|reply| reply["rows"].as_array());
     if !always
@@ -58,47 +58,20 @@ fn section(title: &str, listed: &Listed<'_>, always: bool) -> String {
     {
         return String::new();
     }
-    let mut body = format!(
-        "<section class=\"home-section\"><h2>{}</h2>{}",
-        esc(title),
-        answer_content(&[(listed.answer, listed.command)])
-    );
-    if let Some(reply) = reply {
-        body.push_str(&rows_or_none(reply));
-        body.push_str(&search::section_links(&listed.answer.envelope.next));
-    }
-    write!(
-        body,
-        "<p class=\"meta\"><code>{}</code></p></section>",
-        esc(listed.command)
-    )
-    .expect("writing to a String");
-    body
+    part(title, listed, |data| {
+        rows_or_none(data, &listed.answer.envelope.notes)
+    })
 }
 
-/// `/`: what bare `polylogue` shows. The archive's figures from the status
-/// reply, then the sessions waiting on the operator and the running ones
-/// when there are any, the recent sessions, and each origin's sessions.
-pub fn home(
-    status: &Value,
-    waiting: &Listed<'_>,
-    running: &Listed<'_>,
-    recent: &Listed<'_>,
-) -> Page {
-    let mut body = String::from("<h1 class=\"visually-hidden\">Home</h1>");
-    // Times read in the zone of the logical day, which the listing names.
-    let zone = recent
-        .answer
-        .value()
-        .and_then(|value| value["reply"]["resolved"]["context"]["clock"]["day"]["zone"].as_str())
-        .and_then(|name| jiff::tz::TimeZone::get(name).ok())
-        .unwrap_or(jiff::tz::TimeZone::UTC);
-    // The status line is the reply's headline; the view adds only when the
-    // sources were last checked. The status answer's own details, above
-    // the view, list everything that needs attention.
+/// Home's status, figures and sources use the configured logical day zone.
+pub fn overview(listed: &Listed<'_>, zone: &jiff::tz::TimeZone) -> String {
+    let mut body = answer_content(&[(listed.answer, listed.command)]);
+    let Some(status) = listed.answer.value() else {
+        return body;
+    };
     if let Some(headline) = status_part::<Headline>(status, "headline") {
         let checked = status_part::<polylogue_model::Timestamp>(status, "last_report_at")
-            .map(|at| format!(" · checked {}", polylogue_model::local_clock(at, &zone)))
+            .map(|at| format!(" · checked {}", polylogue_model::local_clock(at, zone)))
             .unwrap_or_default();
         write!(
             body,
@@ -173,32 +146,66 @@ pub fn home(
         )
         .expect("writing to a String");
     }
-    body.push_str(&section("Waiting on you", waiting, false));
-    body.push_str(&section("Running", running, false));
-    body.push_str(&section("Recent sessions", recent, true));
-    let origins = status_part::<Vec<OriginSessions>>(status, "origins").unwrap_or_default();
-    if !origins.is_empty() {
-        body.push_str("<section class=\"home-section\"><h2>Sources</h2><div class=\"table-scroll\"><table class=\"results\"><thead><tr><th>origin</th><th>sessions</th><th>latest activity</th></tr></thead><tbody>");
-        for OriginSessions {
-            origin,
-            sessions,
-            newest_active,
-        } in origins
-        {
-            let latest = newest_active.map_or_else(
+    let observed = |ms: &Value| {
+        ms.as_i64()
+            .and_then(polylogue_model::Timestamp::from_unix_ms)
+            .map_or_else(
                 || "unknown".to_owned(),
-                |at| polylogue_model::local_minute(at, &zone),
-            );
-            write!(
-                body,
-                "<tr><td><a href=\"/search?q={}\">{}</a></td><td>{sessions}</td><td class=\"time\">{}</td></tr>",
-                encode_id(&format!("origin:{origin}")),
-                esc(&origin),
-                esc(&latest)
+                |at| polylogue_model::local_minute(at, zone),
             )
-            .expect("writing to a String");
+    };
+    let origins = status_part::<Vec<OriginSessions>>(status, "origins").unwrap_or_default();
+    let files = &status["since_start"]["file_observations_ms"];
+    let mut sources = std::collections::BTreeMap::new();
+    if let Some(files) = files.as_object() {
+        for origin in files.keys() {
+            sources.insert(origin.clone(), None);
         }
-        body.push_str("</tbody></table></div><p class=\"meta\"><a href=\"/search?q=documents\">Browse documents</a></p></section>");
     }
-    layout("Home", "", "polylogue", &body).in_section(Section::Home)
+    for origin in origins {
+        sources.insert(origin.origin.clone(), Some(origin));
+    }
+    let extensions = status["extensions"].as_object();
+    body.push_str(&maud::html! {
+        @if !sources.is_empty() {
+            section class="home-section" {
+                h2 { "Sources" }
+                div class="table-scroll" {
+                    table class="results" {
+                        thead { tr { th { "origin" } th { "sessions" } th { "latest activity" } th { "file observed since startup" } } }
+                        tbody {
+                            @for (name, source) in sources {
+                                tr {
+                                    td { a href=(format!("/search?q={}",encode_id(&format!("origin:{name}")))) { (name) } }
+                                    td { (source.as_ref().map_or_else(|| "unknown".to_owned(), |o| o.sessions.to_string())) }
+                                    td class="time" { (source.and_then(|o| o.newest_active).map_or_else(|| "unknown".to_owned(),|at| polylogue_model::local_minute(at,zone))) }
+                                    td class="time" { (observed(&files[&name])) }
+                                }
+                            }
+                        }
+                    }
+                }
+                p class="meta" { a href="/search?q=documents" { "Browse documents" } }
+            }
+        }
+        section class="home-section" {
+            h2 { "Browser extensions" }
+            @if let Some(contacts) = extensions.filter(|items| !items.is_empty()) {
+                div class="table-scroll" {
+                    table class="results" {
+                        thead { tr { th { "profile" } th { "last contact since startup" } th { "revision" } th { "problems" } } }
+                        tbody { @for (profile,contact) in contacts {
+                            tr {
+                                td { (profile) }
+                                td class="time" { (observed(&contact["at_ms"])) }
+                                td { (contact["revision"].as_str().unwrap_or("unknown")) }
+                                td { (contact["problems"].as_u64().map_or_else(|| "unknown".to_owned(), |n| n.to_string())) }
+                            }
+                        } }
+                    }
+                }
+            } @else { p { "Contact unknown. No extension has reported since startup." } }
+        }
+    }.into_string());
+    body
 }
