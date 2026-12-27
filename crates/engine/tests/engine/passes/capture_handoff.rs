@@ -79,7 +79,8 @@ fn captured_input_survives_stop_before_parse_and_deleted_source() {
             .unwrap()
             .expect("observation committed to inputs.db");
         assert_eq!(known.stored, body.len() as u64);
-        assert_eq!(known.chain, Some(1));
+        let chain = w.count("SELECT number AS n FROM inputs.chain");
+        assert_eq!(known.chain, Some(chain));
     }
     assert!(w.texts("handoff").is_empty(), "stopped before any parse");
 

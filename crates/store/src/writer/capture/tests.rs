@@ -293,7 +293,7 @@ fn kept() -> Connection {
     );
     conn.execute("INSERT INTO inputs.input VALUES ('input','synthetic')", [])
         .unwrap();
-    conn.execute("INSERT INTO inputs.recorder VALUES (1,'here',0,0)", [])
+    conn.execute("INSERT INTO inputs.recorder VALUES (1,'here',0)", [])
         .unwrap();
     conn
 }

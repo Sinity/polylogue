@@ -218,7 +218,11 @@ fn rolled_back_prefix(fail_suffix: bool) {
     fault::clear();
     assert_eq!(
         engine.catch_up.retries.keys().cloned().collect::<Vec<_>>(),
-        [(input.clone(), 1, None)]
+        [(
+            input.clone(),
+            home.count("SELECT number AS n FROM inputs.chain"),
+            None
+        )]
     );
     assert!(engine.catch_up.wakes_at().is_some());
     assert_eq!(engine.pending(&input).unwrap().unwrap().from, 0);

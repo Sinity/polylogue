@@ -120,7 +120,7 @@ impl Long {
     /// before it was compared.
     fn end_only(&self) -> bool {
         self.home.count(&format!(
-            "SELECT coalesce(compared_length < length, 0) AS n FROM inputs.revision
+            "SELECT coalesce(compared_length < length AND agreed IS NULL, 0) AS n FROM inputs.revision
              WHERE input = '{INPUT}' ORDER BY number DESC LIMIT 1"
         )) == 1
     }
@@ -267,7 +267,8 @@ fn a_rewrite_changed_back_is_compared_with_what_was_stored() {
     long.edit('9', '1');
     let report = long.pass();
     assert_eq!(report.bytes_stored, 0);
-    let mixed = "SELECT count(*) AS n FROM inputs.revision WHERE compared_length < length";
+    let mixed = "SELECT count(*) AS n FROM inputs.revision
+         WHERE compared_length < length AND agreed IS NULL";
     assert_eq!(
         long.home.count(mixed),
         0,

@@ -32,7 +32,7 @@ impl Fixture {
             [],
         )
         .unwrap();
-        conn.execute("INSERT INTO inputs.recorder VALUES (1,'here',1,1)", [])
+        conn.execute("INSERT INTO inputs.recorder VALUES (1,'here',1)", [])
             .unwrap();
         conn.execute("INSERT INTO inputs.revision(input,number,kind,chain,length,recorder,sequence,commit_number) VALUES ('input',1,'first',1,?1,1,1,1)", [length as i64]).unwrap();
         let store = Arc::new(crate::blobs::Blobs::new(dir.path().to_owned(), catalog));

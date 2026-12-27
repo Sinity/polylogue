@@ -50,6 +50,14 @@ fn is_full_text(table: &str) -> bool {
     table.starts_with("tool_call_trigram") || table.starts_with("alternate_fts")
 }
 
+/// The place of the chain `chain` among those of the input in row
+/// `input_pk`, counted from 1; both are SQL expressions.
+fn place(input_pk: &str, chain: &str) -> String {
+    format!(
+        "(SELECT count(*) FROM parse_state s WHERE s.input_pk = {input_pk} AND s.chain <= {chain})"
+    )
+}
+
 /// How one column enters a row: left out, or as this SQL expression over
 /// the table aliased `t`.
 fn column_expression(table: &str, column: &str) -> Option<String> {
@@ -75,19 +83,43 @@ fn column_expression(table: &str, column: &str) -> Option<String> {
         ("transcript_state", "state") => None,
         // How often and when a session was marked follows the transactions.
         ("summary_pending", "marked" | "waiting_since") => None,
-        ("message" | "message_route", "statement_pk") => named(
-            "(SELECT json_array(i.id,p.chain,p.message_id,p.session_id)
-               FROM message_parse p JOIN input_key i ON i.pk=p.input_pk WHERE p.pk=t.{c})",
+        // An entry's number is its time raised above the input's newest, so
+        // two archives of the same files number their chains and revisions
+        // differently. A chain is compared by its place among the chains of
+        // its input.
+        (
+            "import_member" | "import_asset_metadata" | "import_asset_sidecar",
+            "revision" | "chain",
+        )
+        | ("parse_state", "latest_revision") => named("(t.{c} IS NOT NULL)"),
+        ("stored_chain", "chain") => named(
+            "(SELECT count(*) FROM stored_chain c WHERE c.input = t.input AND c.chain <= t.{c})",
         ),
-        ("event", "statement_pk") => named(
-            "(SELECT json_array(i.id,p.chain,p.event_id)
-               FROM event_parse p JOIN input_key i ON i.pk=p.input_pk WHERE p.pk=t.{c})",
-        ),
-        (_, "prefix_pk") => named(
-            "(SELECT json_array(i.id,p.chain,p.parent_id,p.child_id,p.mode,
-                       p.source_input,p.source_chain,p.source_version)
-               FROM shared_prefix p JOIN input_key i ON i.pk=p.input_pk WHERE p.pk=t.{c})",
-        ),
+        ("shared_prefix", "source_chain") => named(&place(
+            "(SELECT pk FROM input_key WHERE id = t.source_input)",
+            "t.{c}",
+        )),
+        (_, "chain" | "source_chain") => named(&place("t.input_pk", "t.{c}")),
+        ("message" | "message_route", "statement_pk") => named(&format!(
+            "(SELECT json_array(i.id,{},p.message_id,p.session_id)
+               FROM message_parse p JOIN input_key i ON i.pk=p.input_pk WHERE p.pk=t.{{c}})",
+            place("p.input_pk", "p.chain")
+        )),
+        ("event", "statement_pk") => named(&format!(
+            "(SELECT json_array(i.id,{},p.event_id)
+               FROM event_parse p JOIN input_key i ON i.pk=p.input_pk WHERE p.pk=t.{{c}})",
+            place("p.input_pk", "p.chain")
+        )),
+        (_, "prefix_pk") => named(&format!(
+            "(SELECT json_array(i.id,{},p.parent_id,p.child_id,p.mode,
+                       p.source_input,{},p.source_version)
+               FROM shared_prefix p JOIN input_key i ON i.pk=p.input_pk WHERE p.pk=t.{{c}})",
+            place("p.input_pk", "p.chain"),
+            place(
+                "(SELECT pk FROM input_key WHERE id = p.source_input)",
+                "p.source_chain"
+            )
+        )),
         ("spawn_card", "link") => named(
             "(SELECT json_array(l.parent_id,l.child_id,l.kind) FROM session_link l WHERE l.pk=t.{c})",
         ),

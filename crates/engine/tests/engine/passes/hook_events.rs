@@ -469,7 +469,8 @@ fn assert_bundle_hook_evidence(
             })
             .collect();
         let bundle = bundle.to_string();
-        assert_eq!(sources, [(bundle.as_str(), 1, Route::Copy)]);
+        let chain = reader.latest_chain(&bundle)?.unwrap().chain;
+        assert_eq!(sources, [(bundle.as_str(), chain, Route::Copy)]);
         assert!(reader.schema_input("other-input", None)?.is_none());
         Ok(())
     });

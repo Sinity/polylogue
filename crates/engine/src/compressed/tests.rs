@@ -171,8 +171,8 @@ fn stale_alias_keeps_old_revision_and_the_input() {
         w.count("SELECT count(*) AS n FROM inputs.revision WHERE input='codex:rollout:alias-native@test-machine'"),
         2
     );
-    let rows=e.reads.reader().unwrap().query("SELECT revision,length FROM inputs.observation WHERE input='codex:rollout:alias-native@test-machine' ORDER BY id DESC LIMIT 1",&[]).unwrap();
-    assert_eq!(rows[0]["revision"], 1);
+    let rows=e.reads.reader().unwrap().query("SELECT revision=(SELECT min(number) FROM inputs.revision) AS first,length FROM inputs.observation WHERE input='codex:rollout:alias-native@test-machine' ORDER BY id DESC LIMIT 1",&[]).unwrap();
+    assert_eq!(rows[0]["first"], 1);
     assert_eq!(rows[0]["length"], original.len() as u64);
     let reencoded = zstd::stream::encode_all(original.as_bytes(), 9).unwrap();
     std::fs::write(&copy, &reencoded).unwrap();

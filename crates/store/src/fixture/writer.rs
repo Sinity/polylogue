@@ -1487,7 +1487,7 @@ pub fn step(
         } else {
             crate::Change::Appended { from: start }
         },
-        observation: Some(seen("m", path, 1)),
+        observation: Some(seen("m", path, 0)),
         length,
         release: Default::default(),
         parse: vec![{

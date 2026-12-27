@@ -29,9 +29,13 @@ pub use records::{
 pub use writer::PackWriter;
 
 /// Whether the file at `path` starts as a pack does. A damaged pack still
-/// does, and its import says what is wrong with it.
+/// does, and its import says what is wrong with it. Only a regular file is
+/// opened: a pipe would wait for its writer.
 pub fn is_pack(path: &std::path::Path) -> bool {
     use std::io::Read as _;
+    if !path.metadata().is_ok_and(|found| found.is_file()) {
+        return false;
+    }
     // All but the version, which the import checks.
     let mut head = [0; container::HEAD.len() - 1];
     std::fs::File::open(path)

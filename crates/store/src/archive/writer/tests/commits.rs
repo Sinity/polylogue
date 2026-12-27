@@ -447,7 +447,7 @@ fn appends_at_same_location_add_no_observation() {
     assert_eq!(
         rows(
             archive,
-            "SELECT count(*) FROM inputs.revision WHERE input = 'file' AND seen_at = 1"
+            "SELECT count(*) FROM inputs.revision WHERE input = 'file' AND seen_at = 0"
         ),
         4
     );
@@ -680,7 +680,7 @@ fn an_observation_keeps_the_length_its_step_stored() {
     assert_eq!(
         rows(
             archive,
-            "SELECT length FROM inputs.revision WHERE input = 'file'"
+            "SELECT max(length) FROM inputs.revision WHERE input = 'file'"
         ),
         23
     );

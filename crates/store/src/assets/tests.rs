@@ -26,6 +26,7 @@ fn segmented_asset_ranges_and_hashes_match_and_old_selections_refuse_rewrites() 
         container: None,
         database: None,
     };
+    let mut newest = None;
     let split = 8; // Inside the UTF-8 sequence; this API delivers bytes.
     for (start, end, change) in [
         (0, split, Change::First),
@@ -45,8 +46,9 @@ fn segmented_asset_ranges_and_hashes_match_and_old_selections_refuse_rewrites() 
                 vec![file],
             )])
             .unwrap();
-        stored.pop().expect("one captured source chunk").unwrap();
+        newest = Some(stored.pop().expect("one captured source chunk").unwrap());
     }
+    let newest = newest.unwrap();
     // A separate receiving observation names this complete split original.
     let member = ImportMember {
         version: 1,
@@ -61,8 +63,8 @@ fn segmented_asset_ranges_and_hashes_match_and_old_selections_refuse_rewrites() 
             Batch {
                 input: input.clone(),
                 change: Change::Observed {
-                    revision: 1,
-                    chain: 1,
+                    revision: newest.revision,
+                    chain: newest.chain,
                 },
                 observation: Some(Observation {
                     import: Some(member),

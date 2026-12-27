@@ -942,7 +942,11 @@ fn an_absent_body_and_a_wrong_size_read_alike_through_every_route() {
         assert_eq!(attachment_page(&json(&bytes))["size"], 18);
     };
     let import = |env: &crate::Fixture, path: &std::path::Path| {
-        let out = cli(env, &["--json", "import", path.to_str().unwrap()]);
+        let mut args = vec!["--json", "import", path.to_str().unwrap()];
+        if path == capture {
+            args.extend(["--origin", "browser-capture"]);
+        }
+        let out = cli(env, &args);
         assert_eq!(out.status.code(), Some(0), "{out:?}");
         assert_eq!(json(&out)["work"]["errors"], json!([]));
         assert_eq!(json(&out)["refused"], json!([]));

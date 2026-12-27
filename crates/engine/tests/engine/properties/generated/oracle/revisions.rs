@@ -102,7 +102,7 @@ fn rewritten(seed: u16, page_first: bool, legacy: bool) {
     assert_eq!(rollback.data["num_turns"], 1);
     if legacy {
         assert_eq!(
-            archived(&home, &path, Some((1, old.len() as u64))),
+            archived(&home, &path, Some(old.len() as u64)),
             old.as_bytes()
         );
     } else {

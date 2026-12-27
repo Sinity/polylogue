@@ -56,8 +56,8 @@ fn deliver() -> UserWrite {
 /// An archive with one of each kind of record its other files hold.
 fn written() -> WriterArchive {
     let w = WriterArchive::new();
-    w.setting("display.zone", "Europe/Warsaw");
-    w.setting("display.zone", "UTC");
+    w.setting("browser.actions", "on");
+    w.setting("browser.actions", "off");
     w.note("note", None, Some("a synthetic remark"), TARGET);
     w.user(deliver()).unwrap();
     w.keep_result(
@@ -198,7 +198,7 @@ fn an_archive_restores_what_was_written_asked_and_paid_for() {
 fn a_later_pack_carries_only_what_is_new_and_either_can_come_first() {
     let w = written();
     let base = export(&w, "base.pack", &[]);
-    w.setting("display.zone", "Asia/Tokyo");
+    w.setting("browser.actions", "on");
     let mut vectors = Vectors::writer(&w.archive, 256).unwrap();
     vectors
         .put(KEY, &[vector(b"four", [0.6, 0.8])], &clock(9))
@@ -301,9 +301,9 @@ fn another_purchase_of_the_same_text_is_kept_as_a_conflict() {
 #[test]
 fn a_revision_waits_for_the_one_it_revises() {
     let w = WriterArchive::new();
-    w.setting("display.zone", "UTC");
+    w.setting("browser.actions", "off");
     let base = export(&w, "base.pack", &[]);
-    w.setting("display.zone", "Asia/Tokyo");
+    w.setting("browser.actions", "on");
     let whole = export(&w, "whole.pack", &[]);
     // The same later request, in a pack that does not name what it lacks.
     let mut later = Vec::new();
@@ -419,7 +419,7 @@ fn two_revisions_written_apart_both_stand_in_every_order() {
         let db = crate::archive::open_read(&archive.archive.paths().authored_db()).unwrap();
         let standing: Vec<(String, String)> = db
             .prepare(
-                "SELECT a.value, s.state FROM annotation a
+                "SELECT json_extract(a.value, '$'), s.state FROM annotation a
                  JOIN revision_standing s ON s.kind = 'annotation' AND s.id = a.id ORDER BY 1",
             )
             .unwrap()

@@ -1029,7 +1029,9 @@ fn publication_refused_callback_group_keeps_only_the_accepted_prefix() {
     );
     assert!(engine.writer.flush_rows().unwrap().errors.is_empty());
     let reader = engine.reads.reader().unwrap();
-    let failed = reader.chain_state(&input, 1).unwrap();
+    let failed = reader
+        .chain_state(&input, reader.latest_chain(&input).unwrap().unwrap().chain)
+        .unwrap();
     assert!(matches!(failed, ChainState::Failed { .. }), "{failed:?}");
     assert_eq!((failed.parsed_to(), failed.seen_to()), (prefix, stored));
     assert_eq!(failed.counts().records(), 1);

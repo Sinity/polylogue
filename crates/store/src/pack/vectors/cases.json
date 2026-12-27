@@ -182,7 +182,7 @@
  "wrong-name": {
   "after": [],
   "outcome": "corrupt",
-  "says": "a whole blob under another blob's name",
+  "says": "a whole blob under the name of the one an entry names",
   "counts": {}
  }
 }

@@ -52,7 +52,8 @@ fn a_pack_carries_sessions_and_notes_to_another_archive() {
     assert_eq!(report.imported, std::slice::from_ref(&pack));
     assert_eq!(report.packs[0].records, checked.packs[0].records);
     assert_eq!(report.packs[0].records["entry"], 1);
-    assert_eq!(report.packs[0].records["request"], 1);
+    // The note command and the write it made.
+    assert_eq!(report.packs[0].records["request"], 2);
     assert_eq!(
         report.packs[0].outcomes.keys().collect::<Vec<_>>(),
         ["accepted"]

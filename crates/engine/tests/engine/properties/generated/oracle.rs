@@ -192,7 +192,7 @@ fn delivery_includes_the_last_database_rows() {
     );
 }
 
-fn archived(home: &ClaudeHome, path: &std::path::Path, original: Option<(i64, u64)>) -> Vec<u8> {
+fn archived(home: &ClaudeHome, path: &std::path::Path, original: Option<u64>) -> Vec<u8> {
     let input = home
         .read(|r| {
             r.known_watched_input_at(
@@ -201,7 +201,17 @@ fn archived(home: &ClaudeHome, path: &std::path::Path, original: Option<(i64, u6
             )
         })
         .unwrap();
-    let (chain, len) = original.unwrap_or((input.chain.unwrap(), input.stored));
+    let (chain, len) = match original {
+        // The first chain.
+        Some(len) => {
+            let first = format!(
+                "SELECT min(number) AS n FROM inputs.chain WHERE input = '{}'",
+                input.input_id
+            );
+            (home.count(&first), len)
+        }
+        None => (input.chain.unwrap(), input.stored),
+    };
     let bytes = home.read(|r| r.stored_chain(&input.input_id, chain, len));
     bytes
         .read_range(

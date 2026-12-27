@@ -22,7 +22,15 @@ impl Stored {
             _dir: dir,
         }
     }
-    fn put(&self, input: &str, format: &str, revision: bool, path: &str, seen: i64, bytes: &[u8]) {
+    fn put(
+        &self,
+        input: &str,
+        format: &str,
+        revision: bool,
+        path: &str,
+        seen: i64,
+        bytes: &[u8],
+    ) -> i64 {
         self.writer
             .as_ref()
             .unwrap()
@@ -55,7 +63,8 @@ impl Stored {
                     release: Default::default(),
                 },
             )
-            .unwrap();
+            .unwrap()
+            .revision
     }
     fn read(&self, selection: InferArguments) -> Inference {
         observe(
@@ -113,7 +122,7 @@ fn inventory(root: &Path) -> BTreeMap<std::path::PathBuf, Option<blake3::Hash>> 
 #[test]
 fn schema_tools_no_values_stored_revisions_and_unreadable_records() {
     let mut stored = Stored::new();
-    stored.put(
+    let first = stored.put(
         "selected",
         "claude-code",
         false,
@@ -136,7 +145,7 @@ fn schema_tools_no_values_stored_revisions_and_unreadable_records() {
     let report = stored.read(selection(
         Some("claude-code"),
         &["selected", "missing"],
-        Some(1),
+        Some(first),
     ));
     assert_eq!(inventory(&stored.archive.root), before);
     let schema = &report.origins["claude-code"];
