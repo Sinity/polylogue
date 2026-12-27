@@ -7,7 +7,9 @@
 
 use crate::ConnExt as _;
 use crate::Result;
+use polylogue_model::live::usage::Counters;
 use polylogue_model::live::{self, LiveFacts};
+use polylogue_model::read::ProcessUse;
 use rusqlite::{OptionalExtension, params};
 use std::collections::BTreeSet;
 
@@ -60,6 +62,10 @@ pub struct ProcessRow {
     pub role: String,
     /// The tool call it started during, by time interval.
     pub tool_call: Option<String>,
+    /// Why its row ended: `exit`, `harness_exited` or `session_ended`.
+    pub ended_by: Option<String>,
+    /// What it used, or why that is not known.
+    pub used: std::result::Result<ProcessUse, String>,
 }
 
 /// One session as `follow` sees it at an instant.
@@ -308,7 +314,10 @@ impl crate::Reader<'_> {
     /// processes (the harness first, then children by first sighting), for
     /// `read --view live`; `None` for a session not in the archive.
     pub fn live_detail(&self, session: &str, now: i64) -> Result<Option<LiveDetail>> {
-        use crate::query::fields::{Aliases, processes_tool_call, sessions_peers};
+        use crate::query::fields::{
+            Aliases, process_counters_at, process_io_attribution, process_io_unavailable,
+            process_used, processes_tool_call, sessions_peers,
+        };
         let conn = self.conn()?;
         let aliases = Aliases::plain();
         let found = conn
@@ -325,10 +334,17 @@ impl crate::Reader<'_> {
         let view = live::view(facts.as_ref(), grew_at, now);
         let mut statement = conn.prepare(&format!(
             "SELECT r.pid, r.parent_pid, r.comm, r.argv, r.cwd, r.started_at, r.ended_at,
-                    r.role, {tool_call}
+                    r.role, {tool_call}, r.ended_by, {io_unavailable}, {attribution}, {counters_at},
+                    {counters}
              FROM live_process r WHERE r.session_pk = ?1
              ORDER BY r.role <> 'harness', r.started_at, r.pid",
-            tool_call = processes_tool_call(&aliases)
+            tool_call = processes_tool_call(&aliases),
+            io_unavailable = process_io_unavailable(&aliases),
+            attribution = process_io_attribution(&aliases),
+            counters_at = process_counters_at(&aliases),
+            counters = Counters::NAMES
+                .map(|name| process_used(&aliases, name))
+                .join(", "),
         ))?;
         let processes = statement
             .query_map([pk], |r| {
@@ -354,6 +370,24 @@ impl crate::Reader<'_> {
                     ended_at: r.get(6)?,
                     role: r.get(7)?,
                     tool_call: r.get(8)?,
+                    ended_by: r.get(9)?,
+                    used: match (r.get(10)?, r.get(12)?) {
+                        (Some(reason), _) => Err(reason),
+                        (None, None) => Err("its counters were never read".to_owned()),
+                        (None, Some(read_at)) => {
+                            let mut counters = [None; Counters::NAMES.len()];
+                            for (i, counter) in counters.iter_mut().enumerate() {
+                                *counter = r
+                                    .get::<_, Option<i64>>(13 + i)?
+                                    .and_then(|n| u64::try_from(n).ok());
+                            }
+                            Ok(ProcessUse {
+                                counters: Counters::from_values(counters),
+                                shared: r.get::<_, String>(11)? == "shared",
+                                read_at,
+                            })
+                        }
+                    },
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;

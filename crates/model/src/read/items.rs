@@ -736,6 +736,17 @@ pub struct Process {
     pub parent: Option<String>,
     pub command: ValueState<String>,
     pub state: ValueState<String>,
+    pub used: ValueState<ProcessUse>,
+}
+/// What a process used while its session ran in it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessUse {
+    pub counters: crate::live::usage::Counters,
+    /// Another session ran in the process as well, so its use is in here too.
+    pub shared: bool,
+    /// When the counters were last read, in Unix milliseconds.
+    pub read_at: i64,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]

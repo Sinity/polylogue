@@ -503,7 +503,7 @@ fn archive(status: &Answer, view: &View<'_>) -> Vec<String> {
         if log.largest_log_bytes > 0 {
             lines.push(format!(
                 "index log: largest {} after a commit",
-                bytes(log.largest_log_bytes)
+                polylogue_render::size(log.largest_log_bytes)
             ));
         }
         if log.copies_stopped_short > 0 {
@@ -651,8 +651,8 @@ fn files(status: &Answer, view: &View<'_>) -> Vec<String> {
     if let Some(store) = &status.store {
         first.push_str(&format!(
             " ({}, {} on disk)",
-            bytes(store.stored_bytes),
-            bytes(store.disk_bytes)
+            polylogue_render::size(store.stored_bytes),
+            polylogue_render::size(store.disk_bytes)
         ));
     }
     if files.counting {
@@ -803,13 +803,18 @@ fn memory(status: &Answer) -> Vec<String> {
     let Some(memory) = &status.memory else {
         return Vec::new();
     };
-    let known = |figure: Option<u64>| figure.map_or_else(|| "unknown".to_owned(), bytes);
+    let known =
+        |figure: Option<u64>| figure.map_or_else(|| "unknown".to_owned(), polylogue_render::size);
     let mut lines: Vec<String> = memory
         .components
         .iter()
         .map(|part| {
             let size = match (part.used_bytes, part.limit_bytes) {
-                (Some(used), Some(limit)) => format!("{} of {}", bytes(used), bytes(limit)),
+                (Some(used), Some(limit)) => format!(
+                    "{} of {}",
+                    polylogue_render::size(used),
+                    polylogue_render::size(limit)
+                ),
                 (used, limit) => known(used.or(limit)),
             };
             format!("{} · {size}", clean(&part.name))
@@ -1383,7 +1388,7 @@ fn counters(status: &Answer) -> Vec<String> {
     }
     let mut reads = Vec::new();
     if let Some(log) = process.index_log_bytes {
-        reads.push(format!("index log {}", bytes(log)));
+        reads.push(format!("index log {}", polylogue_render::size(log)));
     }
     reads.push(match &process.oldest_read {
         Some(read) => format!(
@@ -1583,21 +1588,6 @@ impl View<'_> {
     }
 }
 
-/// Bytes in binary units.
-fn bytes(n: u64) -> String {
-    const UNITS: [&str; 5] = ["KiB", "MiB", "GiB", "TiB", "PiB"];
-    if n < 1024 {
-        return format!("{n} B");
-    }
-    let mut value = n as f64 / 1024.;
-    let mut unit = 0;
-    while value >= 1024. && unit + 1 < UNITS.len() {
-        value /= 1024.;
-        unit += 1;
-    }
-    format!("{value:.1} {}", UNITS[unit])
-}
-
 /// One decimal below ten, none above.
 fn decimal(value: f64) -> String {
     if value < 10. {
@@ -1625,7 +1615,7 @@ fn percent(done: u64, total: u64) -> String {
 /// otherwise.
 fn amount(n: u64, unit: Unit) -> String {
     match unit {
-        Unit::Bytes => bytes(n),
+        Unit::Bytes => polylogue_render::size(n),
         unit => format!("{} {}", count_words(n), unit.word()),
     }
 }
@@ -1633,7 +1623,7 @@ fn amount(n: u64, unit: Unit) -> String {
 /// [`amount`] without the unit's word, which the total after it carries.
 fn amount_number(n: u64, unit: Unit) -> String {
     match unit {
-        Unit::Bytes => bytes(n),
+        Unit::Bytes => polylogue_render::size(n),
         _ => count_words(n),
     }
 }

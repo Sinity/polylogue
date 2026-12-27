@@ -164,6 +164,7 @@ fn work_live_events_keep_their_hook_record_range() {
         json!({"event_id":"native-one","event":"SessionStart","provider":"codex","session_id":"session","at_ns":"1000000",
         "git_identity":git,"terminal_identity":terminal,"boot_id":"boot","repository":"https://example.test/project.git",
         "unstated":["optional observation unavailable"],
+        "harness_usage":{"logical_read_bytes":4096},
         "payload":{"objectives":[{"kind":"task","reference":"demo-1","repository":"https://example.test/project.git"}]}}),
     ]);
     let step = run(&HookSpool::default(), &mut NoState::default(), &input, 0).unwrap();
@@ -176,6 +177,10 @@ fn work_live_events_keep_their_hook_record_range() {
     assert_eq!(
         event.event.data["unstated"],
         json!(["optional observation unavailable"])
+    );
+    assert_eq!(
+        event.event.data["harness_usage"]["logical_read_bytes"],
+        4096
     );
     assert!(step.output.sessions.is_empty());
 }

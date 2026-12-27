@@ -557,6 +557,13 @@ macro_rules! polylogue_unit_declarations {
                     ("ended_at", Time, T("{r}.ended_at")),
                     ("role", Text, T("{r}.role")),
                     ("tool_call", Text, Expr::Fn(fields::processes_tool_call)),
+                    ("ended_by", Text, T("{r}.ended_by")),
+                    ("logical_read_bytes", Number, Expr::Fn(|a| fields::process_used(a, "logical_read_bytes"))),
+                    ("logical_write_bytes", Number, Expr::Fn(|a| fields::process_used(a, "logical_write_bytes"))),
+                    ("storage_read_bytes", Number, Expr::Fn(|a| fields::process_used(a, "storage_read_bytes"))),
+                    ("storage_write_bytes", Number, Expr::Fn(|a| fields::process_used(a, "storage_write_bytes"))),
+                    ("cpu_time", Number, Expr::Fn(|a| fields::process_used(a, "cpu_ms"))),
+                    ("io_attribution", Text, Expr::Fn(fields::process_io_attribution)),
                 ],
                 words: none,
                 relations: [

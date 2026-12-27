@@ -109,6 +109,21 @@ pub fn duration(ms: u64, finest: DurationUnit) -> String {
     }
 }
 
+/// Bytes in binary units.
+pub fn size(n: u64) -> String {
+    const UNITS: [&str; 5] = ["KiB", "MiB", "GiB", "TiB", "PiB"];
+    if n < 1024 {
+        return format!("{n} B");
+    }
+    let mut value = n as f64 / 1024.;
+    let mut unit = 0;
+    while value >= 1024. && unit + 1 < UNITS.len() {
+        value /= 1024.;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
+}
+
 /// Colour sequences occupy no cells, even across writes.
 #[derive(Clone, Copy, Default)]
 struct LineWidth {

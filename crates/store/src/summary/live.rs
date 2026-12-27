@@ -11,8 +11,10 @@
 use super::Output;
 use super::ordered::{Context, Key, OrderedSummary, ResumeCheck, SessionRow};
 use crate::Result;
+use crate::cell::Cell;
 use polylogue_model::Json;
-use polylogue_model::live::{self, LiveFacts, LiveInterval};
+use polylogue_model::live::usage::{self, CallUsage, Counters, Reading, RunningCalls};
+use polylogue_model::live::{self, LiveFacts, LiveInterval, ProcessIdentity};
 use rusqlite::{Connection, OptionalExtension, params};
 
 pub(crate) struct Live;
@@ -20,6 +22,8 @@ pub(crate) struct Live;
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct State {
     facts: LiveFacts,
+    #[serde(default)]
+    calls: RunningCalls,
 }
 
 /// What a run of the live summary writes: the intervals and process lines
@@ -29,6 +33,7 @@ pub(crate) struct State {
 pub(crate) struct LiveSummaryOutput {
     intervals: Vec<(LiveInterval, Key)>,
     lines: Vec<(String, i64, Json, Key)>,
+    usage: Vec<UsageRow>,
     facts: Option<LiveFacts>,
 }
 
@@ -67,6 +72,9 @@ impl OrderedSummary for Live {
         out.live
             .intervals
             .extend(closed.into_iter().map(|i| (i, e.key.clone())));
+        out.live
+            .usage
+            .extend(usage_rows(&mut state.calls, &e.kind, at, &data, &e.key));
         if e.kind == SESSION_END || e.kind.starts_with(live::PROCESS_PREFIX) {
             out.live
                 .lines
@@ -83,6 +91,172 @@ impl OrderedSummary for Live {
 
 pub(super) const SESSION_END: &str = "hook_session_end";
 
+/// A counter row an event gives, by the table it goes to: a process's
+/// reading or a finished tool call.
+pub(super) enum UsageRow {
+    Reading {
+        process: ProcessIdentity,
+        at: i64,
+        reading: Reading,
+        key: Key,
+    },
+    Call {
+        call: CallUsage,
+        key: Key,
+    },
+}
+
+/// The rows one live event gives, in session order.
+pub(super) fn usage_rows(
+    calls: &mut RunningCalls,
+    kind: &str,
+    at: i64,
+    data: &Json,
+    key: &Key,
+) -> impl Iterator<Item = UsageRow> {
+    let call = calls.apply(kind, at, data).map(|call| UsageRow::Call {
+        call,
+        key: key.clone(),
+    });
+    let reading = usage::process_reading(kind, data).map(|(process, reading)| UsageRow::Reading {
+        process,
+        at: reading.read_at_ms.unwrap_or(at),
+        reading,
+        key: key.clone(),
+    });
+    call.into_iter().chain(reading)
+}
+
+/// `live_reading` and `live_call`: their columns after `session_pk`.
+pub(super) const READING_COLUMNS: [&str; 15] = with_counters(
+    ["observed", "boot_id", "pid", "start", "at"],
+    ["resident_bytes", "unavailable"],
+);
+pub(super) const CALL_COLUMNS: [&str; 17] = with_counters(
+    [
+        "call_id",
+        "boot_id",
+        "pid",
+        "start",
+        "started_at",
+        "ended_at",
+        "overlapped",
+    ],
+    ["unavailable", "finished"],
+);
+
+const fn with_counters<const A: usize, const B: usize, const N: usize>(
+    before: [&'static str; A],
+    after: [&'static str; B],
+) -> [&'static str; N] {
+    assert!(N == A + Counters::NAMES.len() + B);
+    let mut all = [""; N];
+    let mut i = 0;
+    while i < N {
+        all[i] = if i < A {
+            before[i]
+        } else if i < A + Counters::NAMES.len() {
+            Counters::NAMES[i - A]
+        } else {
+            after[i - A - Counters::NAMES.len()]
+        };
+        i += 1;
+    }
+    all
+}
+
+/// A count as stored. One beyond SQLite's integers is not known.
+fn count(value: Option<u64>) -> Cell {
+    value.and_then(|v| i64::try_from(v).ok()).into()
+}
+
+impl UsageRow {
+    fn key(&self) -> &Key {
+        match self {
+            Self::Reading { key, .. } | Self::Call { key, .. } => key,
+        }
+    }
+
+    /// The row's cells, in the order of its table's columns.
+    pub(super) fn cells(&self) -> Vec<Cell> {
+        match self {
+            Self::Reading {
+                process,
+                at,
+                reading,
+                key,
+            } => [
+                key.0.clone().into(),
+                process.boot.clone().into(),
+                i64::from(process.pid).into(),
+                count(Some(process.start)),
+                (*at).into(),
+            ]
+            .into_iter()
+            .chain(reading.counters.values().map(count))
+            .chain([
+                count(reading.resident_bytes),
+                reading.unavailable.clone().into(),
+            ])
+            .collect(),
+            Self::Call { call, key } => [
+                call.call_id.clone().into(),
+                call.process.boot.clone().into(),
+                i64::from(call.process.pid).into(),
+                count(Some(call.process.start)),
+                call.started_at.into(),
+                call.ended_at.into(),
+                call.overlapped.into(),
+            ]
+            .into_iter()
+            .chain(call.used.values().map(count))
+            .chain([call.unavailable.clone().into(), key.0.clone().into()])
+            .collect(),
+        }
+    }
+}
+
+/// Replaces the counter rows of the events after `after`, up to `until`.
+/// Each row follows from the events before it, so a fold whose session has
+/// grown since can still store the rows before the state it keeps.
+pub(super) fn apply_usage(
+    tx: &Connection,
+    session_pk: i64,
+    after: &Key,
+    until: Option<&Key>,
+    emitted: &LiveSummaryOutput,
+) -> Result<()> {
+    tx.prepare_cached("DELETE FROM live_reading WHERE session_pk = ?1 AND observed > ?2")?
+        .execute(params![session_pk, after.0])?;
+    tx.prepare_cached("DELETE FROM live_call WHERE session_pk = ?1 AND finished > ?2")?
+        .execute(params![session_pk, after.0])?;
+    if emitted.usage.is_empty() {
+        return Ok(());
+    }
+    let insert = |table: &str, columns: &[&str]| {
+        format!(
+            "INSERT OR IGNORE INTO {table}(session_pk, {}) VALUES (?{})",
+            columns.join(", "),
+            ", ?".repeat(columns.len())
+        )
+    };
+    let mut reading = tx.prepare_cached(&insert("live_reading", &READING_COLUMNS))?;
+    let mut call = tx.prepare_cached(&insert("live_call", &CALL_COLUMNS))?;
+    for row in &emitted.usage {
+        if until.is_some_and(|until| row.key() > until) {
+            continue;
+        }
+        // A call has one end: a second report of it is ignored.
+        let statement = match row {
+            UsageRow::Reading { .. } => &mut reading,
+            UsageRow::Call { .. } => &mut call,
+        };
+        let cells = std::iter::once(Cell::from(session_pk)).chain(row.cells());
+        statement.execute(rusqlite::params_from_iter(cells))?;
+    }
+    Ok(())
+}
+
 /// Writes a run's live rows: those the events after `after` wrote before
 /// are replaced by the run's, and the facts are stored when they changed.
 pub(super) fn apply(
@@ -97,9 +271,10 @@ pub(super) fn apply(
     tx.prepare_cached("DELETE FROM live_process WHERE session_pk = ?1 AND opened > ?2")?
         .execute(params![session_pk, after.0])?;
     tx.prepare_cached(
-        "UPDATE live_process SET ended_at = NULL, ended = NULL WHERE session_pk = ?1 AND ended > ?2",
+        "UPDATE live_process SET ended_at = NULL, ended_by = NULL, ended = NULL WHERE session_pk = ?1 AND ended > ?2",
     )?
     .execute(params![session_pk, after.0])?;
+    apply_usage(tx, session_pk, after, None, emitted)?;
     let mut interval = tx.prepare_cached(
         "INSERT OR REPLACE INTO live_interval(session_pk, aspect, value, started_at, ended_at, closed_by, closed)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -137,6 +312,18 @@ pub(super) fn apply(
     Ok(())
 }
 
+pub(super) const SESSION_ENDED: &str = "session_ended";
+
+/// Why a process line ends its process's row: the watcher saw it exit, or it
+/// still ran when the harness did and is watched no longer.
+pub(super) fn ended_by(event: &str) -> Option<&'static str> {
+    match event {
+        "ended" | "root_gone" => Some("exit"),
+        "unwatched" => Some("harness_exited"),
+        _ => None,
+    }
+}
+
 /// Keeps `process` rows from process lines: one row per process identity,
 /// with its exit when seen, or the session's end.
 fn record_process(
@@ -151,9 +338,10 @@ fn record_process(
         // The session's end closes the rows of its processes: the watcher
         // stops watching an ended session, so nothing else would.
         tx.prepare_cached(
-            "UPDATE live_process SET ended_at = ?2, ended = ?3 WHERE session_pk = ?1 AND ended_at IS NULL",
+            "UPDATE live_process SET ended_at = ?2, ended = ?3, ended_by = ?4
+             WHERE session_pk = ?1 AND ended_at IS NULL",
         )?
-        .execute(params![session_pk, at, key.0])?;
+        .execute(params![session_pk, at, key.0, SESSION_ENDED])?;
         return Ok(());
     }
     let Some(event) = kind.strip_prefix(live::PROCESS_PREFIX) else {
@@ -191,14 +379,17 @@ fn record_process(
                 key.0,
             ])?;
         }
-        "ended" | "root_gone" => {
+        _ => {
+            let Some(ended_by) = ended_by(event) else {
+                return Ok(());
+            };
             tx.prepare_cached(
-                "UPDATE live_process SET ended_at = ?5, ended = ?6 WHERE session_pk = ?1 AND boot_id = ?2
-                     AND pid = ?3 AND start = ?4 AND ended_at IS NULL",
+                "UPDATE live_process SET ended_at = ?5, ended = ?6, ended_by = ?7
+                 WHERE session_pk = ?1 AND boot_id = ?2 AND pid = ?3 AND start = ?4
+                     AND ended_at IS NULL",
             )?
-            .execute(params![session_pk, boot, pid, start, at, key.0])?;
+            .execute(params![session_pk, boot, pid, start, at, key.0, ended_by])?;
         }
-        _ => {}
     }
     Ok(())
 }

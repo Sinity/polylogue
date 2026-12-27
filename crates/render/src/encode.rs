@@ -737,11 +737,12 @@ impl<'a, W: Write> Encoder<'a, W> {
                 }
                 for process in processes {
                     self.line(&format!(
-                        "{} (parent {}) · {} · {}",
+                        "{} (parent {}) · {} · {} · {}",
                         process.reference,
                         process.parent.as_deref().unwrap_or("unknown"),
                         value_text(&process.command),
-                        value_text(&process.state)
+                        value_text(&process.state),
+                        process_use(&process.used)
                     ))?;
                 }
             }
@@ -915,6 +916,34 @@ pub(crate) fn run_lines(
 }
 
 /// All encoders share this state vocabulary. HTML adds semantic attributes.
+/// What a process used, with storage I/O apart from what its read and write
+/// calls moved.
+pub(crate) fn process_use(used: &ValueState<polylogue_model::read::ProcessUse>) -> String {
+    use crate::{DurationUnit, duration, size};
+    let text = used.clone().map(|used| {
+        let c = &used.counters;
+        let bytes = |n: Option<u64>| n.map_or_else(|| "unknown".into(), size);
+        format!(
+            "storage {} read, {} written; calls {} read, {} written; cpu {}{}",
+            bytes(c.storage_read_bytes),
+            bytes(c.storage_write_bytes),
+            bytes(c.logical_read_bytes),
+            bytes(c.logical_write_bytes),
+            c.cpu_ms
+                .map_or_else(|| "unknown".into(), |ms| duration(ms, DurationUnit::Second)),
+            if used.shared {
+                "; shared with other sessions"
+            } else {
+                ""
+            },
+        )
+    });
+    match &text {
+        ValueState::Value { value } => value.clone(),
+        other => format!("use {}", value_text(other)),
+    }
+}
+
 pub(crate) fn value_text<T: Display>(value: &ValueState<T>) -> String {
     match value {
         ValueState::Value { value } => value.to_string(),
