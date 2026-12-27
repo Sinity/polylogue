@@ -173,13 +173,11 @@ pub struct Member {
     pub nested: Option<BlobHash>,
 }
 
-/// A body kept by its hash. It is never parsed.
+/// A body kept by its hash, which is one whole blob. It is never parsed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Body {
     pub hash: BlobHash,
-    pub length: u64,
-    pub extents: Vec<Extent>,
     /// The range that names it; null when unknown.
     pub named_by: Option<EntryRange>,
     /// The range that says the same in another spelling.
@@ -387,7 +385,7 @@ impl Record {
                 entry.step.bytes().map_or(&[][..], |bytes| &bytes.extents),
                 entry.sources,
             ),
-            Self::Body(body) => (&body.extents, None),
+            Self::Body(body) => (&[], Some(body.hash)),
             Self::Conflict(conflict) => conflict.record.blobs(),
             Self::Vector(vector) => (std::slice::from_ref(&vector.values), None),
             Self::QueryVector(vector) => (std::slice::from_ref(&vector.values), None),
@@ -409,9 +407,6 @@ impl Record {
         match self {
             Self::Entry(entry) => entry.check(name),
             Self::Member(member) => bytes_of(&member.path_b64, name).map(drop),
-            Self::Body(body) if tiled(&body.extents) != Some(body.length) => {
-                Err(malformed(name, "its extents do not fill its length"))
-            }
             Self::Request(request) => request.prepared(name).map(drop),
             Self::Annotation(annotation) => annotation.parts(name).map(drop),
             Self::Query(query) => query.object(name).map(drop),

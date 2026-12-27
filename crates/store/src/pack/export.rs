@@ -424,29 +424,24 @@ impl Export<'_> {
     fn bodies(&mut self) -> Result<()> {
         let inputs = self.inputs;
         let mut blobs = inputs.prepare(
-            "SELECT b.hash, b.length FROM inputs.blob b
+            "SELECT b.hash FROM inputs.blob b
              WHERE NOT EXISTS(SELECT 1 FROM inputs.extent e WHERE e.blob = b.hash)
                AND NOT EXISTS(SELECT 1 FROM inputs.pack p WHERE p.id = b.hash)
              ORDER BY b.hash",
         )?;
         let mut blobs = blobs.query([])?;
         while let Some(row) = blobs.next()? {
-            let (hash, length) = (BlobHash(row.get(0)?), row.get::<_, i64>(1)? as u64);
+            let hash = BlobHash(row.get(0)?);
             let known = "SELECT EXISTS(SELECT 1 FROM carried WHERE hash = ?1)
                              OR EXISTS(SELECT 1 FROM named WHERE hash = ?1)";
             if self.scratch.exists(known, [&hash.0[..]])? {
                 continue;
             }
-            let whole = (length > 0).then_some(Extent(hash, 0, length));
             self.put(&Record::Body(Body {
                 hash,
-                length,
-                extents: whole.into_iter().collect(),
                 named_by: None,
                 restated_by: None,
             }))?;
-            // An empty body has no range that would name it.
-            self.mark("named", hash)?;
         }
         Ok(())
     }
