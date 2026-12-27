@@ -998,7 +998,15 @@ fn append(
     let batch = source_observation("file", bytes);
     let body = w.archive.prepare_bytes(bytes).unwrap().into();
     let seen = batch.observation.filter(|_| seen);
-    let step = Store::new(batch.input, Op::Append { to, body }, seen);
+    let step = Store::new(
+        batch.input,
+        Op::Append {
+            to,
+            body,
+            end_only: None,
+        },
+        seen,
+    );
     w.writer
         .archive()
         .commit_group(vec![step])?
@@ -1051,7 +1059,11 @@ fn an_append_against_an_older_head_changes_no_stored_fact() {
 #[test]
 fn a_look_made_before_a_newer_revision_is_not_recorded_after_it() {
     let looks: [fn(RevisionPoint) -> Op; 3] = [
-        |over| Op::Seen { over, point: over },
+        |over| Op::Seen {
+            over,
+            point: over,
+            compared: false,
+        },
         |over| Op::Prefix { over, length: 2 },
         |over| Op::Gone { over },
     ];
@@ -1079,6 +1091,7 @@ fn a_look_made_before_a_newer_revision_is_not_recorded_after_it() {
         };
         let now = Some(facts_at(6, 20));
         let seen = Op::Seen {
+            compared: false,
             over: newest,
             point: newest,
         };
@@ -1104,6 +1117,7 @@ fn a_return_to_an_earlier_revision_is_recorded_under_the_newest() {
     let (w, [older, newest]) = grown();
     let batch = source_observation("file", b"");
     let back = Op::Seen {
+        compared: false,
         over: newest,
         point: older,
     };

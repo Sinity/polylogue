@@ -14,6 +14,7 @@ struct SourceRevision {
     mtime_ns: Option<i64>,
     ctime_ns: Option<i64>,
     commit_number: i64,
+    end_only: bool,
     observation: Option<usize>,
 }
 
@@ -55,7 +56,8 @@ fn sources(
     // imported revision excludes the input, even at other locations.
     let mut revisions = conn.prepare_cached(&format!(
         "SELECT input, count(*) FILTER (WHERE kind = 'imported') > 0,
-                chain, length, file_mtime_ns, file_ctime_ns, commit_number, max(number)
+                chain, length, file_mtime_ns, file_ctime_ns, commit_number, max(number),
+                coalesce(compared_length < length, 0)
          FROM inputs.revision {} GROUP BY input",
         selection("input")
     ))?;
@@ -71,6 +73,7 @@ fn sources(
                 mtime_ns: row.get(4)?,
                 ctime_ns: row.get(5)?,
                 commit_number: row.get(6)?,
+                end_only: row.get(8)?,
                 observation: None,
             });
         }
@@ -224,6 +227,7 @@ impl Reader<'_> {
                     facts: seen.observation.facts(owner),
                     chain: revision.map(|r| r.chain),
                     stored: revision.map_or(0, |r| r.length as u64),
+                    end_only: revision.is_some_and(|r| r.end_only),
                     committed_at: revision
                         .map_or(0, |r| r.commit_number)
                         .max(seen.observation.commit_number)

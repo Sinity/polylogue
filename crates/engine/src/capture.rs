@@ -13,7 +13,9 @@
 
 use crate::collect::{self, FoundFile};
 use crate::databases::Databases;
-use crate::file_capture::{CapturedFile, FileCapture, FileWork, Framing, LONG_READ_BYTES, Named};
+use crate::file_capture::{
+    CapturedFile, EndOnly, FileCapture, FileWork, Framing, LONG_READ_BYTES, Named,
+};
 use crate::parse::input_key;
 use crate::pool::{Kind, Pool, Rank, Task};
 use crate::retry::Retries;
@@ -44,10 +46,14 @@ const COMPARE_FOR: Duration = Duration::from_millis(50);
 /// what was last compared, so all its comparisons read a multiple of its
 /// length and not its square.
 const COMPARED_GROWTH: u64 = 16;
+/// The same for one its provider names. Its whole comparison also checks
+/// every stored blob, and its files are the longest.
+const PROVIDER_COMPARED_GROWTH: u64 = 4;
 
-/// How long before the last known write a long file is still compared
-/// whole after a start.
-const RECENT_NS: i128 = 24 * 3600 * 1_000_000_000;
+/// A long file is compared whole at the latest this long after the first
+/// append that only its end was compared for. Later appends do not move
+/// the time, and no event is needed.
+const COMPARED_WITHIN: Duration = Duration::from_secs(5 * 60);
 
 /// The archive's last facts about one watched location.
 pub(crate) struct Location {
@@ -59,9 +65,11 @@ pub(crate) struct Location {
     pub(crate) chain: Option<i64>,
     pub(crate) stored: u64,
     /// How far the file was read and agreed with the archive the last time
-    /// all of it was compared; 0 when an earlier run may have left that to
-    /// do, and `None` when this run has not compared it.
+    /// all of it was compared, and `None` when this run has not compared it.
     pub(crate) compared: Option<u64>,
+    /// All of it is to be compared at the next look, even one that finds it
+    /// unchanged: its time has come, or an earlier run left that to do.
+    pub(crate) due: bool,
     /// The facts a read failed at: the file is tried again only when its
     /// bytes change or the daemon restarts.
     pub(crate) unread: Option<FileFacts>,
@@ -76,6 +84,7 @@ impl Location {
             chain: None,
             stored: 0,
             compared: None,
+            due: false,
             unread: None,
         }
     }
@@ -84,17 +93,20 @@ impl Location {
     /// `size` bytes, grown on its inode, was appended to. Reading a long
     /// file whole for each line added to it costs the square of its length,
     /// so that is done again only once it has grown by a share.
-    fn compared_enough(&self, size: u64) -> bool {
+    fn compared_enough(&self, size: u64, growth: u64) -> bool {
         size > LONG_READ_BYTES
+            && !self.due
             && self
                 .compared
-                .is_some_and(|compared| size - compared.min(size) <= compared / COMPARED_GROWTH)
+                .is_some_and(|compared| size - compared.min(size) < compared / growth)
     }
 
-    /// Bytes were appended with only the end before them compared, and the
-    /// whole file has not been compared since.
-    fn partly_compared(&self) -> bool {
-        self.compared.is_some_and(|compared| compared < self.stored)
+    /// Whether the file found with the facts `now` is the one last seen, and
+    /// longer.
+    fn grown(&self, now: FileFacts) -> bool {
+        self.facts.is_some_and(|last| {
+            (last.device, last.inode) == (now.device, now.inode) && last.size < now.size
+        })
     }
 
     pub(crate) fn never_read(&self) -> bool {
@@ -107,8 +119,6 @@ struct Found {
     file: FoundFile,
     /// It changed, or was read before: it goes ahead of files never read.
     ahead: bool,
-    /// A walk found it; otherwise the watcher named it.
-    walk: bool,
 }
 
 /// A capture as the pool's work.
@@ -272,6 +282,9 @@ pub(crate) struct Capture {
     again: Option<(Instant, BTreeSet<PathBuf>)>,
     walk_wanted: bool,
     last_walk: Option<Instant>,
+    /// When each long file with bytes appended after a look at its end alone
+    /// is compared whole.
+    pub(crate) to_compare: BTreeMap<PathBuf, Instant>,
     /// Files found and not yet compared with the archive.
     found: VecDeque<Found>,
     /// The paths the walk in progress found: a location it did not find is
@@ -334,6 +347,7 @@ impl Capture {
             again: None,
             walk_wanted: true,
             last_walk: None,
+            to_compare: BTreeMap::new(),
             found: VecDeque::new(),
             walked: None,
             waiting: WaitingCaptures::default(),
@@ -384,7 +398,6 @@ impl Capture {
                 self.found.push_back(Found {
                     file: FoundFile { path, origin },
                     ahead: true,
-                    walk: false,
                 });
             }
         }
@@ -477,10 +490,11 @@ impl Capture {
         let walk = self.last_walk.map(|at| at + WALK_EVERY);
         let again = self.again.as_ref().map(|(at, _)| *at);
         let retries = self.retries.next();
+        let to_compare = self.to_compare.values().min().copied();
         let databases = (!self.databases.is_empty())
             .then(|| self.capture_checked.map(|at| at + self.config.live_every))
             .flatten();
-        [walk, again, retries, databases]
+        [walk, again, retries, to_compare, databases]
             .into_iter()
             .flatten()
             .min()
@@ -521,11 +535,22 @@ impl Capture {
         {
             self.again_now();
         }
+        self.compare_whole_at(Instant::now());
         self.collect(report);
         self.look(report, phases)?;
         self.compare(report, phases)?;
         self.dispatch(pool)?;
         Ok(!self.found.is_empty() || self.walked.is_some())
+    }
+
+    /// Names the files whose whole comparison is due by `now` for a look.
+    pub(crate) fn compare_whole_at(&mut self, now: Instant) {
+        for (path, _) in self.to_compare.extract_if(.., |_, at| *at <= now) {
+            if let Some(known) = self.locations.get_mut(&path) {
+                known.due = true;
+                self.changed.insert(path);
+            }
+        }
     }
 
     /// Takes the captures that ended and starts nothing: capture is held
@@ -577,14 +602,7 @@ impl Capture {
         for location in self.locations.values_mut() {
             *location = Location::new(std::mem::take(&mut location.input_id), location.origin);
         }
-        // An earlier run can have stopped before it compared a long file at
-        // rest. That is one written within a day of the last write seen.
-        let now_ns = self.config.clock.now().as_nanosecond();
-        let recent = known
-            .iter()
-            .filter_map(|known| Some(known.facts?.mtime_ns.min(now_ns)))
-            .max()
-            .map(|last| last - RECENT_NS);
+        self.to_compare.clear();
         for mut known in known {
             use std::os::unix::ffi::OsStringExt;
             let path = PathBuf::from(std::ffi::OsString::from_vec(std::mem::take(
@@ -597,17 +615,14 @@ impl Capture {
                 .locations
                 .entry(path)
                 .or_insert_with(|| Location::new(known.input_id.clone(), origin));
-            let to_compare = known.stored > LONG_READ_BYTES
-                && !origin.owned_append_only
-                && known
-                    .facts
-                    .zip(recent)
-                    .is_some_and(|(facts, recent)| facts.mtime_ns >= recent);
+            // An earlier run can have stopped before a whole comparison. A
+            // file found shorter since was compared whole for that.
+            let due = known.end_only && known.facts.is_some_and(|facts| facts.size >= known.stored);
             *location = Location {
                 facts: known.facts,
                 chain: known.chain,
                 stored: known.stored,
-                compared: to_compare.then_some(0),
+                due,
                 ..Location::new(known.input_id, origin)
             };
         }
@@ -840,7 +855,7 @@ impl Capture {
             .into_iter()
             .map(|file| (file, true))
             .chain(new.into_iter().map(|(_, file)| (file, !walk)))
-            .map(|(file, ahead)| Found { file, ahead, walk });
+            .map(|(file, ahead)| Found { file, ahead });
         if walk {
             self.found.extend(found);
             self.walked = Some(seen);
@@ -906,12 +921,11 @@ impl Capture {
         }
         phases.enter("comparing source files");
         let started = Instant::now();
-        while let Some(Found { file, ahead, walk }) = self.found.pop_front() {
+        while let Some(Found { file, ahead }) = self.found.pop_front() {
             activity::progressed();
             if let Ok(meta) = std::fs::metadata(&file.path) {
                 report.inputs_seen += 1;
-                let capture =
-                    self.compare_file(&file, FileFacts::of(&meta), ahead, walk, report)?;
+                let capture = self.compare_file(&file, FileFacts::of(&meta), ahead, report)?;
                 if let Some(capture) = capture {
                     self.queue(capture, ahead, report);
                 }
@@ -956,7 +970,6 @@ impl Capture {
         file: &FoundFile,
         now: FileFacts,
         at_once: bool,
-        walk: bool,
         report: &mut Report,
     ) -> Result<Option<FileCapture>, EngineError> {
         if file.path.is_symlink() {
@@ -1007,7 +1020,7 @@ impl Capture {
                 if known.unread == Some(now) {
                     return Ok(None);
                 }
-                if known.facts == Some(now) {
+                if known.facts == Some(now) && !known.due {
                     self.works(file.path.as_path());
                     return Ok(None);
                 }
@@ -1038,13 +1051,20 @@ impl Capture {
                 self.works(file.path.as_path());
                 return Ok(None);
             };
-            return Ok(Some(self.capture_of(
-                file,
-                now,
-                at_once,
-                input,
-                Named::Provider(id),
-            )));
+            let end_only = self.locations.get(&file.path).and_then(|known| {
+                (!compressed
+                    && known.input_id == input
+                    && known.grown(now)
+                    && known.compared_enough(now.size, PROVIDER_COMPARED_GROWTH))
+                .then_some(EndOnly {
+                    chain: known.chain?,
+                    compared: known.compared,
+                })
+            });
+            let named = Named::Provider(id);
+            return Ok(Some(
+                self.capture_of(file, now, at_once, input, named, end_only),
+            ));
         }
         if !self.locations.contains_key(&file.path) {
             if !collect::recognize(file) {
@@ -1057,23 +1077,14 @@ impl Capture {
         let known = &self.locations[&file.path];
         // Bytes the archive holds are catch-up's to parse. An earlier
         // capture can have stored only part of the file.
-        // A walk that finds a long file at rest compares what its appends
-        // did not. The watcher can name a file twice for one write.
-        let at_rest = known.facts == Some(now) && known.stored >= now.size;
-        if at_rest && !(walk && known.partly_compared()) {
+        if known.facts == Some(now) && known.stored >= now.size && !known.due {
             self.works(file.path.as_path());
             return Ok(None);
         }
         if known.unread == Some(now) {
             return Ok(None);
         }
-        let grown = match known.facts {
-            Some(last) => {
-                (last.device, last.inode) == (now.device, now.inode)
-                    && (last.size < now.size || last == now)
-            }
-            None => false,
-        };
+        let grown = known.grown(now) || known.facts == Some(now);
         if !grown && !self.in_flight.contains_key(&known.input_id) {
             // The same file seen at another spelling of its path.
             let alias = self.watched_alias(&known.input_id, known.origin, &file.path, now)?;
@@ -1098,11 +1109,20 @@ impl Capture {
         let document = origin.native_document(&file.path).is_some();
         let named = Named::Location {
             seen: known.facts.is_some(),
-            tail: grown && !at_rest && !document && (own || known.compared_enough(now.size)),
             document,
         };
+        let enough = own || known.compared_enough(now.size, COMPARED_GROWTH);
+        let end_only = known
+            .chain
+            .filter(|_| grown && !document && enough)
+            .map(|chain| EndOnly {
+                chain,
+                compared: known.compared.filter(|_| !own),
+            });
         let input = known.input_id.clone();
-        Ok(Some(self.capture_of(file, now, at_once, input, named)))
+        Ok(Some(
+            self.capture_of(file, now, at_once, input, named, end_only),
+        ))
     }
 
     fn capture_of(
@@ -1112,6 +1132,7 @@ impl Capture {
         at_once: bool,
         input: String,
         named: Named,
+        end_only: Option<EndOnly>,
     ) -> FileCapture {
         // A stored location keeps the origin its input was stored under.
         let origin = match (named, self.locations.get(&file.path)) {
@@ -1123,6 +1144,7 @@ impl Capture {
             input: input_key(input, origin, false),
             origin,
             named,
+            end_only,
             compressed: compressed::is_compressed(file),
             facts: now,
             at_once,
@@ -1178,7 +1200,12 @@ impl Capture {
         now: FileFacts,
         point: RevisionPoint,
     ) -> Result<(), EngineError> {
-        self.sighted(path, Op::Seen { over: point, point }, Some(now))?;
+        let seen = Op::Seen {
+            over: point,
+            point,
+            compared: false,
+        };
+        self.sighted(path, seen, Some(now))?;
         self.locations
             .get_mut(path)
             .expect("a tracked location")
@@ -1398,11 +1425,20 @@ impl Capture {
             }
             known.stored = reached.length;
             known.chain = Some(reached.chain);
-            // A file only Polylogue appends to has no other writer to
-            // compare it for.
-            let tail = matches!(file.named, Named::Location { tail: true, .. });
-            if !tail || file.origin.owned_append_only {
-                known.compared = Some(reached.length);
+            match file.end_only {
+                Some(EndOnly {
+                    compared: Some(_), ..
+                }) => {
+                    if !known.due && !self.to_compare.contains_key(&file.path) {
+                        let at = Instant::now() + COMPARED_WITHIN;
+                        self.to_compare.insert(file.path.clone(), at);
+                    }
+                }
+                _ => {
+                    known.compared = Some(reached.length);
+                    known.due = false;
+                    self.to_compare.remove(&file.path);
+                }
             }
         }
         let error = match result {

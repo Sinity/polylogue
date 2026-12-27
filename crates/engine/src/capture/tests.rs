@@ -1,6 +1,7 @@
 use super::*;
 use crate::file_capture::LONG_READ_BYTES;
 
+mod long_rollouts;
 mod scheduling;
 
 /// A location found and never read (no facts observed, no failed read,
@@ -72,7 +73,7 @@ fn a_watched_side_recording_can_be_read_by_importing_its_exact_revision() {
         let mut report = Report::default();
         let Some(file) = engine
             .capture
-            .compare_file(&found, facts, false, false, &mut report)
+            .compare_file(&found, facts, false, &mut report)
             .unwrap()
         else {
             panic!("the predecessor's observation should capture a side file");
@@ -319,11 +320,12 @@ fn a_read_that_failed_for_a_passing_cause_is_tried_again() {
         };
         let named = Named::Location {
             seen: true,
-            tail: false,
             document: false,
         };
         let input = engine.capture.location_id(&path);
-        let file = engine.capture.capture_of(&found, facts, true, input, named);
+        let file = engine
+            .capture
+            .capture_of(&found, facts, true, input, named, None);
         let mut captured = crate::file_capture::FileWork::new(file).finish(None);
         captured.result = Err(std::io::Error::new(kind, "a read that failed").into());
         engine.capture.in_flight.insert(
@@ -403,11 +405,12 @@ fn a_capture_that_panicked_waits_for_its_file_to_change() {
     };
     let named = Named::Location {
         seen: true,
-        tail: false,
         document: false,
     };
     let input = engine.capture.location_id(&path);
-    let file = engine.capture.capture_of(&found, facts, true, input, named);
+    let file = engine
+        .capture
+        .capture_of(&found, facts, true, input, named, None);
     let captured = crate::file_capture::FileWork::new(file)
         .finish(Some(crate::pool::Cut::Panicked("a defect".into())));
     engine.capture.in_flight.insert(
@@ -473,7 +476,7 @@ fn an_append_behind_a_long_prefix_is_long_work() {
     engine.capture.locations.get_mut(&path).unwrap().compared = None;
     let queued = engine
         .capture
-        .compare_file(&found, facts, false, false, &mut report)
+        .compare_file(&found, facts, false, &mut report)
         .unwrap();
     assert!(
         queued.is_some_and(|capture| capture.one_long_part()),
@@ -552,7 +555,11 @@ fn a_file_made_anew_after_it_was_gone_is_a_first_revision() {
 #[test]
 fn a_look_overtaken_by_a_newer_revision_is_made_again_without_a_failure() {
     let looks: [fn(RevisionPoint) -> Op; 3] = [
-        |over| Op::Seen { over, point: over },
+        |over| Op::Seen {
+            over,
+            point: over,
+            compared: false,
+        },
         |over| Op::Prefix { over, length: 1 },
         |over| Op::Gone { over },
     ];
@@ -624,7 +631,7 @@ fn an_append_stored_before_a_crash_adds_nothing_after_the_restart() {
         let facts = FileFacts::of(&std::fs::metadata(&path).unwrap());
         let work = engine
             .capture
-            .compare_file(&found, facts, true, false, &mut Report::default())
+            .compare_file(&found, facts, true, &mut Report::default())
             .unwrap()
             .expect("the append is seen");
         // The engine ends at the lost answer, before the loop hears of it.

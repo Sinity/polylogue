@@ -143,6 +143,7 @@ fn a_consistent_archive_has_no_problems_and_counts_every_class() {
         Counts {
             inputs: 2,
             revisions: 4,
+            end_only_revisions: 0,
             extents: 4,
             observations: 4,
             blobs: 4,
