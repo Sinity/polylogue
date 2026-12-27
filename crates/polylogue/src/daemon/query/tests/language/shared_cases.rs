@@ -567,9 +567,10 @@ impl Loaded {
             .get(&(plan.unit.clone(), source.clone()))
             .ok_or_else(|| error(format!("query returned an uninstalled row {source}")))?;
         let mut row = Row::new(&source);
+        // A projection leaves out what its typed output does not name.
         row.fields = metadata
             .fields
-            .iter()
+            .intersection(&plan.fields)
             .map(|name| {
                 let value = value
                     .get(name)

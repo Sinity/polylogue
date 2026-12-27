@@ -283,10 +283,11 @@ fn change_selections_are_output_arrays_not_scalar_operands() {
         "feed where messages > 0",
         "feed | sort by sessions",
         "feed | group by messages | count",
-        "feed | agg sum(messages)",
     ] {
         assert!(compile_err(text).contains("selection array"), "{text}");
     }
+    let summed = compile_err("feed | agg sum(messages)");
+    assert!(summed.contains("sum takes numbers, not a list"), "{summed}");
 }
 
 mod documents;
