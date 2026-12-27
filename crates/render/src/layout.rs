@@ -313,7 +313,10 @@ fn visit_message(
                         &Block::Text {
                             text: payload.to_owned(),
                         },
-                        source,
+                        Source {
+                            text_start: Some(frame.payload_start),
+                            ..source
+                        },
                         *ordinal,
                         options,
                         facts,
@@ -385,6 +388,7 @@ struct AgentFrame<'a> {
     /// The index of the framing text block.
     at: usize,
     payload: Option<&'a str>,
+    payload_start: u64,
 }
 
 impl<'a> AgentFrame<'a> {
@@ -403,6 +407,7 @@ impl<'a> AgentFrame<'a> {
             task,
             sender,
             at,
+            payload_start: (text.len() - payload.len()) as u64,
             payload: (!payload.trim().is_empty()).then_some(payload),
         })
     }
@@ -535,7 +540,7 @@ fn link_edge(row: &polylogue_model::bundle::LinkRecord, source: Source) -> ReadI
 }
 fn block_items(
     block: &Block,
-    source: Source,
+    mut source: Source,
     ordinal: u64,
     options: &ReadOptions,
     facts: &LayoutFacts,
@@ -572,9 +577,13 @@ fn block_items(
     }
     let replacement = alternate_text(block, &source, options, facts)?;
     let kind = match block {
-        Block::Text { text } => ItemKind::Text {
-            text: replacement.unwrap_or_else(|| text.clone()),
-        },
+        Block::Text { text } => {
+            source.text_start = (source.message.is_some() && replacement.is_none())
+                .then_some(source.text_start.unwrap_or(0));
+            ItemKind::Text {
+                text: replacement.unwrap_or_else(|| text.clone()),
+            }
+        }
         Block::Thinking {
             text,
             summary,

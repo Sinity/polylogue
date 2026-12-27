@@ -409,6 +409,15 @@ fn alternates_change_layout_only_and_stale_is_opt_in() {
     assert!(
         items.iter().any(|item| matches!(item,ReadPart::Item(ReadItem{kind:ItemKind::Text{text},..}) if text=="alternate"))
     );
+    let translated = document(layout(
+        original.clone(),
+        &ReadOptions {
+            alternate: Some("en".into()),
+            ..Default::default()
+        },
+        &facts,
+    ));
+    assert!(encode(&translated, Format::Citation).is_empty());
     assert_eq!(projected, original);
 }
 #[test]
@@ -2443,6 +2452,7 @@ fn unbounded_reference_fits_lossless_bounded_frames() {
             reference: format!("message:{}", "λ/native:".repeat(4000)),
             message: Some(MessageId::parse(&"natural:".repeat(3000)).unwrap()),
             block: Some(998),
+            text_start: None,
             source_session: Some(SessionId::parse(&"session:".repeat(3000)).unwrap()),
             inherited: true,
         },
@@ -3996,6 +4006,20 @@ fn a_codex_agent_message_shows_its_routing_not_an_empty_frame() {
             },
         ])
     };
+    let quoted = encode(
+        &document(layout(
+            envelope("λ\n仮"),
+            &ReadOptions::default(),
+            &LayoutFacts::default(),
+        )),
+        Format::Citation,
+    );
+    assert_eq!(quoted.lines().count(), 1);
+    assert!(
+        quoted.contains("span:block:test:session:message#1#b=69-75>"),
+        "{quoted}"
+    );
+    assert!(quoted.contains(&polylogue_model::BlobHash::of("λ\n仮".as_bytes()).to_string()));
     let encrypted = encode(
         &document(layout(
             envelope(""),

@@ -160,7 +160,7 @@ A format encodes a reading or a row table. It never selects content, and it esca
 | `markdown` | the default for `.md` files: `## HH:MM author` headings, tool lines as list items, output in code blocks whose backtick run is longer than any run inside, thinking in `<details>`; in archived text, heading markers at line start (`#`, setext `=` and `-` underlines) are escaped with a backslash and `<`, `>`, `&` are written as entities, so raw HTML stays text; a table cell also escapes `\|` and stays on one line; for a page, its working copy ([page-working-copy.md](page-working-copy.md#the-format)) |
 | `html` | the default for `.html` files: the same structure, all archived text and attributes escaped, no inline handlers or `javascript:` URLs; self-contained (inline CSS, no scripts), honouring `prefers-color-scheme` with the shared visual tokens ([web-shell](https://github.com/Sinity/polylogue-sinex-common/blob/master/crates/web-shell/README.md)), archived Markdown rendered with raw HTML disabled; the web reader embeds the fragment form |
 | `csv` | RFC 4180 tables, also selected by a `.csv` file. A plain message selection or transcript read gives session ID, message ID, recorded role, UTC timestamp and visible text blocks joined by LF. This prose table omits tools, attachments and other non-text items. Use JSONL or a bundle for the full reading. |
-| `citation` | one footnote per nonempty visible text block, with the quotation as a JSON string, source byte span and BLAKE3 hash |
+| `citation` | one footnote per nonempty verbatim message text block (alternate renderings and generated notices are omitted), with the quotation as a JSON string, source byte span and BLAKE3 hash |
 | `jsonl` | one header, item or footer per line for a reading, one object per row for a listing; for a bundle, every record in one file |
 | `json` | directory bundles, one file per session ([Writing out](#writing-out)) |
 | `bytes` | attachments, hash-checked ([Attachments](#attachments)) |
@@ -183,7 +183,7 @@ Compaction indicators carry the event time and its recorded accuracy. Unknown cl
 |---|---|
 | `stdout` | the default off a terminal |
 | `pager` | the default on a terminal for output longer than the screen ([terminal.md](terminal.md#output)) |
-| `FILE` | one document in the named format, else by the file's extension (`.html` or `.htm` HTML with its whole page, `.json`, `.jsonl`, anything else Markdown), encoded as items arrive into a private temporary sibling, then synced and renamed over `FILE` after validated completion; symlinks are resolved and the existing mode stays; a failed read leaves the old file intact |
+| `FILE` | one document in the named format, else by the file's extension (`.html` or `.htm` HTML with its whole page, `.csv` CSV, `.json`, `.jsonl`, anything else Markdown), encoded as items arrive into a private temporary sibling, then synced and renamed over `FILE` after validated completion; symlinks are resolved and the existing mode stays; a failed read leaves the old file intact |
 | `DIR` | a bundle ([Writing out](#writing-out)) |
 
 ### Writing out

@@ -216,16 +216,16 @@ impl<'a, W: Write> Encoder<'a, W> {
             Format::Citation => {
                 if let ItemKind::Text { text } = &item.kind
                     && !text.is_empty()
-                    && item.source.block.is_some()
+                    && let Some(start) = item.source.text_start
+                    && let (Some(message), Some(block)) = (&item.source.message, item.source.block)
                 {
                     self.citations += 1;
                     writeln!(
                         self.out,
-                        "[^{}]: {} <span:{}#b=0-{}> b3:{}",
+                        "[^{}]: {} <span:block:{message}#{block}#b={start}-{}> b3:{}",
                         self.citations,
                         serde_json::to_string(text)?,
-                        item.source.reference,
-                        text.len(),
+                        start + text.len() as u64,
                         polylogue_model::BlobHash::of(text.as_bytes())
                     )?;
                 }

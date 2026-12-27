@@ -206,6 +206,7 @@ impl Reader<'_> {
             reference: reference.to_string(),
             message: Some(message),
             block,
+            text_start: None,
             source_session: Some(session),
             inherited: false,
         }))
