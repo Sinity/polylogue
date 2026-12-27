@@ -9,6 +9,8 @@ use polylogue_model::{
     read::{ReadPage, ReadyCall, View},
 };
 
+pub mod page_view;
+
 /// The navigation's sections, for the one a view belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {

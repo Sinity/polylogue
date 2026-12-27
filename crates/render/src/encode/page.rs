@@ -175,6 +175,38 @@ pub(crate) fn citation_lines(citations: &[Citation]) -> Vec<String> {
     lines
 }
 
+/// What else a statement records: a decision's alternatives and what would
+/// reverse it, what supports the whole statement, and its relations.
+pub(crate) fn fact_lines(facts: &StatementFacts) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (name, values) in [
+        ("instead of", &facts.alternatives),
+        ("constraint", &facts.constraints),
+    ] {
+        lines.extend(values.iter().map(|value| format!("{name}: {value}")));
+    }
+    lines.extend(
+        facts
+            .reverse_if
+            .iter()
+            .map(|reason| format!("reversed if: {reason}")),
+    );
+    lines.extend(facts.evidence.iter().map(|source| {
+        format!(
+            "evidence: {} · {}",
+            source.reference,
+            absent_text(source.state)
+        )
+    }));
+    lines.extend(
+        facts
+            .relations
+            .iter()
+            .map(|relation| format!("{} {}", relation.role.as_str(), relation.reference)),
+    );
+    lines
+}
+
 /// One cell of a query slot's table as text on one line.
 pub(crate) fn cell_text(value: &serde_json::Value) -> String {
     match value {
@@ -308,6 +340,7 @@ impl<W: Write> Encoder<'_, W> {
                 citations,
                 review,
                 accepted,
+                facts,
             } => {
                 if let Some(state) = review {
                     self.line(state.label())?;
@@ -330,6 +363,9 @@ impl<W: Write> Encoder<'_, W> {
                 }
                 self.line(&format!("— {annotation_kind} by {author} · {annotation}"))?;
                 for line in citation_lines(citations) {
+                    self.line(&line)?;
+                }
+                for line in facts.iter().flat_map(|facts| fact_lines(facts)) {
                     self.line(&line)?;
                 }
             }
@@ -443,7 +479,7 @@ impl<W: Write> Encoder<'_, W> {
     }
 }
 
-fn slot_content_kind(shows: &SlotContent) -> &'static str {
+pub(crate) fn slot_content_kind(shows: &SlotContent) -> &'static str {
     match shows {
         SlotContent::Heading { .. } => "heading",
         SlotContent::Text { .. } => "text",

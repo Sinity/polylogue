@@ -352,6 +352,7 @@ fn note(root: &str, text: &str) -> ReadItem {
             review: None,
             accepted: None,
             citations: vec![],
+            facts: None,
         },
     )
 }

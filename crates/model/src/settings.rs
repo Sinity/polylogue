@@ -22,6 +22,7 @@ pub enum Kind {
     Plan,
     Bytes,
     Tokens,
+    Look,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Declaration {
@@ -169,6 +170,15 @@ pub const CATALOG: &[Declaration] = &[
         standalone_only: false,
         operator_only: None,
     },
+    // How the web reader draws a page that names no look in its address.
+    Declaration {
+        key: "page.look",
+        kind: Kind::Look,
+        default: Some("arrange=themes"),
+        scope: Scope::Archive,
+        standalone_only: false,
+        operator_only: None,
+    },
     Declaration {
         key: "plan.*",
         kind: Kind::Plan,
@@ -201,6 +211,7 @@ pub enum Value {
     Bytes(u64),
     /// A whole number of tokens.
     Tokens(u64),
+    Look(crate::page::look::Look),
 }
 // Tagged authored values pass through serde's buffered content. Normalize
 // arbitrary-precision JSON number representations before decoding f64 fields.
@@ -248,6 +259,7 @@ impl Value {
             Self::Plan(value) => serde_json::to_string(value)?,
             Self::Bytes(value) => bytes_text(*value),
             Self::Tokens(value) => value.to_string(),
+            Self::Look(value) => value.to_string(),
         })
     }
 }
@@ -493,6 +505,14 @@ pub fn parse(key: &str, text: &str, mode: SettingMode) -> Result<Value, Error> {
             };
             Value::Tokens(count)
         }
+        Kind::Look => {
+            let Ok(look) = crate::page::look::Look::parse(text) else {
+                return Err(invalid(
+                    "DIMENSION=LEVEL words that a page has, as arrange=split",
+                ));
+            };
+            Value::Look(look)
+        }
         Kind::Plan => {
             let Ok(value) = serde_json::from_str::<Plan>(text) else {
                 return Err(invalid("a typed subscription plan"));
@@ -603,6 +623,16 @@ impl Snapshot {
             _ => Err(Error::Invalid {
                 key: "reading.alternates".into(),
                 expected: "a typed ordered alternate list",
+            }),
+        }
+    }
+    /// How the web reader draws a page.
+    pub fn page_look(&self) -> Result<crate::page::look::Look, Error> {
+        match self.get("page.look")? {
+            Some(Value::Look(value)) => Ok(*value),
+            _ => Err(Error::Invalid {
+                key: "page.look".into(),
+                expected: "a typed page look",
             }),
         }
     }

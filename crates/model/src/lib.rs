@@ -48,6 +48,7 @@ mod message;
 pub mod money;
 pub mod place;
 pub mod price;
+pub mod quotation;
 pub use place::{DirectoryStatement, DirectoryWas, RepositoryIdentity};
 pub mod query_objects;
 mod quota;

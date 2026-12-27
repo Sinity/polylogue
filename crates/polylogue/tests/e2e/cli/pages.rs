@@ -83,8 +83,9 @@ fn words(step: &Value) -> Vec<String> {
     words
 }
 
-/// The page's typed reading: each slot with its own identity and its
-/// writer left out, which is all that differs between two surfaces.
+/// The page's typed reading: each slot with its own identity, its writer
+/// and when it was written left out, which is all that differs between two
+/// surfaces.
 fn slots(env: &crate::Fixture, page: &str, prefix: &str) -> Vec<Value> {
     let out = cli(env, &["--json", &format!("page:{page}"), "read"]);
     assert!(out.status.success(), "{out:?}");
@@ -100,7 +101,10 @@ fn slots(env: &crate::Fixture, page: &str, prefix: &str) -> Vec<Value> {
         slot.remove("author");
         slot.remove("position");
         if slot["shows"]["kind"] == "text" {
-            slot["shows"].as_object_mut().unwrap().remove("author");
+            let shows = slot["shows"].as_object_mut().unwrap();
+            shows.remove("author");
+            let written = shows["facts"].as_object_mut().unwrap().remove("written_at");
+            assert!(written.is_some(), "{shows:?}");
         }
     }
     items

@@ -1,5 +1,6 @@
 //! Locate a written quotation against the pinned source, before storing its link.
 use super::*;
+use polylogue_model::quotation::{compared, folded, pieces};
 
 pub(crate) fn pin(
     original: &rusqlite::Connection,
@@ -22,34 +23,15 @@ pub(crate) fn pin(
     locate(container, &text, written)
 }
 
-fn folded(text: &str) -> impl Iterator<Item = (usize, char)> + '_ {
-    let mut space = false;
-    text.char_indices().filter_map(move |(offset, ch)| {
-        let previous = space;
-        space = ch.is_whitespace();
-        match ch {
-            _ if previous && space => None,
-            _ if space => Some((offset, ' ')),
-            '“' | '”' => Some((offset, '"')),
-            '‘' | '’' => Some((offset, '\'')),
-            _ => Some((offset, ch)),
-        }
-    })
-}
-
 pub(super) fn locate(container: &Reference, text: &str, written: &str) -> Result<Reference> {
     let invalid = |message| StoreError::Selection {
         code: polylogue_model::Code::BadValue,
         message,
     };
     let missing = || invalid(format!("this text is not in {container}"));
-    let normalize = |value: &str| folded(value).map(|(_, ch)| ch).collect::<String>();
-    let haystack = normalize(text);
-    let needle = normalize(written).replace("...", "…");
-    let parts = needle
-        .split('…')
-        .map(str::trim)
-        .filter(|part| !part.is_empty());
+    let haystack = compared(text);
+    let needle = compared(written).replace("...", "…");
+    let parts = pieces(&needle);
     // The earliest possible end and latest possible start bound every
     // valid interval. Equal outer bounds give a unique span, even when
     // several middle fragments could account for the gap.

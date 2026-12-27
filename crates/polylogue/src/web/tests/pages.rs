@@ -157,13 +157,15 @@ fn changed_generation_refuses_content_continuation_and_replaces_change_populatio
 }
 
 #[test]
-fn web_client_authentication_recovery() {
+fn the_browser_scripts_pass_their_own_tests() {
     let output = std::process::Command::new("node")
         .arg("--test")
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/src/web/assets/tests/auth.test.mjs"
-        ))
+        .args(["auth", "page"].map(|name| {
+            format!(
+                "{}/src/web/assets/tests/{name}.test.mjs",
+                env!("CARGO_MANIFEST_DIR")
+            )
+        }))
         .output()
         .expect("Node from the development shell");
     assert!(

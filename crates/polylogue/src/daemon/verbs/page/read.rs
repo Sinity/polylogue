@@ -13,10 +13,11 @@ use polylogue_model::annotation::{
     Annotation, AnnotationFact, AnnotationLink, LinkRole, TargetState,
 };
 use polylogue_model::page::{PlacedSlot, SlotBody, reading_order};
+use polylogue_model::quotation::is_cited;
 use polylogue_model::read::{
-    AcceptedText, AnnotationAt, Card, Citation, Figure, HeaderKind, ItemKind, PageReview,
-    ReadHeader, ReadItem, ReadOptions, SelectionKey, SlotContent, SlotItem, Source, TimeValue,
-    ValueState, View,
+    AcceptedText, AnnotationAt, CapturedPlace, Card, Citation, Figure, HeaderKind, ItemKind,
+    PageReview, ReadHeader, ReadItem, ReadOptions, SelectionKey, SlotContent, SlotItem, Source,
+    StatementFacts, StatementRelation, TimeValue, ValueState, View,
 };
 use polylogue_model::{BlobHash, Code, Reference, RevisionReference, WrittenBy};
 use polylogue_reading::operation::Context;
@@ -202,7 +203,7 @@ fn render(
         selection: SelectionKey::address(&Reference::Page(shown.clone()))
             .map_err(Failure::internal)?,
         address: printed(&shown),
-        version: None,
+        version: Some(version(&reader, &shown, &slots, &unreadable, as_of)?),
     };
     let contents = request.options.view == View::Contents;
     super::super::presentation::render(
@@ -220,6 +221,37 @@ fn render(
             }
         },
     )
+}
+
+/// What a page's cursor rests on: its record, its slots in order and the
+/// revision each of them shows. A long page can so be read to its end while
+/// sessions are being captured; a change to the page itself makes the
+/// cursor stale.
+fn version(
+    reader: &Reader<'_>,
+    page: &RevisionReference,
+    slots: &[PlacedSlot],
+    unreadable: &[(Annotation, String)],
+    as_of: Option<AnnotationAt>,
+) -> Result<BlobHash, Failure> {
+    let mut held = vec![(printed(page), None)];
+    for slot in slots {
+        let shown = match slot.body().ok().and_then(|body| body.target()) {
+            Some(Reference::Annotation(revision)) => reader
+                .annotation_at(revision, as_of)?
+                .map(|found| found.fact.id),
+            _ => None,
+        };
+        held.push((slot.annotation.fact.id.clone(), shown));
+    }
+    held.extend(
+        unreadable
+            .iter()
+            .map(|(slot, _)| (slot.fact.id.clone(), None)),
+    );
+    Ok(BlobHash::of(
+        &serde_json::to_vec(&held).map_err(Failure::internal)?,
+    ))
 }
 
 fn unreadable_item(slot: &Annotation, error: &str) -> ReadItem {
@@ -521,12 +553,28 @@ fn cited_links(fact: &AnnotationFact) -> impl Iterator<Item = &AnnotationLink> {
         .filter(|link| link.role == LinkRole::Cites)
 }
 
+/// The places a text cites, in the order its footnotes cite them.
 fn citations(
     reader: &Reader<'_>,
     fact: &AnnotationFact,
     as_of: Option<AnnotationAt>,
 ) -> Result<Vec<Citation>, Failure> {
-    cited_links(fact)
+    let written = fact
+        .text()
+        .map(polylogue_model::markdown::cited_places)
+        .unwrap_or_default();
+    let mut links: Vec<_> = cited_links(fact).collect();
+    links.sort_by_cached_key(|link| {
+        let exact = link.quote.as_ref().map(|quote| quote.exact.as_str());
+        written
+            .iter()
+            .position(|(place, quotation)| {
+                is_cited(&link.reference, exact, place, quotation.as_deref())
+            })
+            .unwrap_or(written.len())
+    });
+    links
+        .into_iter()
         .map(|link| citation(reader, link, as_of))
         .collect()
 }
@@ -659,7 +707,39 @@ pub(crate) fn annotation_content(
         annotation_kind: fact.kind.as_str().into(),
         author: fact.author.clone(),
         text: annotation_text(fact).into_owned(),
+        facts: facts(reader, fact, as_of)?.map(Box::new),
     })
+}
+
+/// What the record says beside its text. A reply without any of it says
+/// nothing, rather than listing empty fields.
+fn facts(
+    reader: &Reader<'_>,
+    fact: &AnnotationFact,
+    as_of: Option<AnnotationAt>,
+) -> Result<Option<StatementFacts>, Failure> {
+    let mut facts = StatementFacts {
+        written_at: fact.created_at,
+        ..StatementFacts::default()
+    };
+    if let Ok(values::Value::Decision(decision)) = fact.validate()
+        && let values::DecisionValue::Detail(decision) = *decision
+    {
+        facts.alternatives = decision.alternatives.unwrap_or_default();
+        facts.constraints = decision.constraints.unwrap_or_default();
+        facts.reverse_if = decision.reverse_if;
+    }
+    for link in &fact.links {
+        if link.role == LinkRole::Evidence {
+            facts.evidence.push(citation(reader, link, as_of)?);
+        } else if link.role.is_relation() {
+            facts.relations.push(StatementRelation {
+                role: link.role,
+                reference: link.reference.to_string(),
+            });
+        }
+    }
+    Ok((facts != StatementFacts::default()).then_some(facts))
 }
 
 /// Annotation spans name exact revisions. An exact revision can still be
@@ -757,6 +837,7 @@ fn citation(
         cited_under: link.reading_version.clone(),
         read_under: None,
         reason,
+        place: place(reader, target)?.map(Box::new),
     };
     if shown.state == TargetState::Changed {
         if target.message().is_some() {
@@ -800,39 +881,44 @@ fn excerpt(
         Some(seen) if seen != BlobHash::of(text.as_bytes()) => TargetState::Changed,
         _ => TargetState::Current,
     };
-    let message = match target.message() {
-        Some(id) => reader
-            .message_with_block_selection(id)?
-            .map(|found| found.0),
-        None => None,
+    let (author, session, time) = match place(reader, target)? {
+        Some(place) => (place.author, Some(place.session), place.time),
+        None => (ValueState::NotApplicable, None, TimeValue::unknown()),
     };
-    Ok(match message {
-        Some(message) => SlotContent::Excerpt {
-            text,
-            author: match WrittenBy::of(&message) {
-                WrittenBy::Human => ValueState::known("user".into()),
-                WrittenBy::Model => ValueState::known("model".into()),
-                WrittenBy::Harness => ValueState::known(format!("[{}]", message.session.origin())),
-                WrittenBy::Tool => ValueState::known("[tool]".into()),
-                WrittenBy::Unknown => ValueState::Unknown {
-                    reason: Some("author not established by source".into()),
-                },
-            },
-            session: Some(Reference::Session(message.session.clone()).to_string()),
-            time: TimeValue {
-                at: message.at,
-                evidence: message.time_accuracy(),
-            },
-            state,
-        },
-        None => SlotContent::Excerpt {
-            text,
-            author: ValueState::NotApplicable,
-            session: None,
-            time: TimeValue::unknown(),
-            state,
-        },
+    Ok(SlotContent::Excerpt {
+        text,
+        author,
+        session,
+        time,
+        state,
     })
+}
+
+/// Who wrote the message a reference is in, or the message it names, and
+/// when. `None` for a place outside any stored message.
+fn place(reader: &Reader<'_>, target: &Reference) -> Result<Option<CapturedPlace>, Failure> {
+    let Some(id) = target.message() else {
+        return Ok(None);
+    };
+    let Some((message, ..)) = reader.message_with_block_selection(id)? else {
+        return Ok(None);
+    };
+    Ok(Some(CapturedPlace {
+        author: match WrittenBy::of(&message) {
+            WrittenBy::Human => ValueState::known("user".into()),
+            WrittenBy::Model => ValueState::known("model".into()),
+            WrittenBy::Harness => ValueState::known(format!("[{}]", message.session.origin())),
+            WrittenBy::Tool => ValueState::known("[tool]".into()),
+            WrittenBy::Unknown => ValueState::Unknown {
+                reason: Some("author not established by source".into()),
+            },
+        },
+        session: Reference::Session(message.session.clone()).to_string(),
+        time: TimeValue {
+            at: message.at,
+            evidence: message.time_accuracy(),
+        },
+    }))
 }
 
 #[cfg(test)]

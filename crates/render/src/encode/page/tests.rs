@@ -75,6 +75,7 @@ fn page() -> ReadDocument {
                 author: Author::Agent(None),
                 review: None,
                 accepted: None,
+                facts: None,
                 text: "It used `>=`.\n\n# A heading the author wrote".into(),
                 // A cited source shows how it stands; its words are archived
                 // text, escaped like any other.
@@ -87,6 +88,7 @@ fn page() -> ReadDocument {
                         cited_under: Some("codex=3".into()),
                         read_under: Some("codex=4".into()),
                         reason: None,
+                        place: None,
                     },
                     Citation {
                         reference: "url:https://example.org/".into(),
@@ -96,6 +98,7 @@ fn page() -> ReadDocument {
                         cited_under: None,
                         read_under: None,
                         reason: None,
+                        place: None,
                     },
                 ],
             },

@@ -11,6 +11,7 @@ mod connection;
 pub mod pages;
 mod panels;
 use panels::{cost, day, home, today, waiting};
+mod page_view;
 mod reader;
 pub(crate) mod tls;
 
@@ -509,12 +510,14 @@ pub fn router(web: Arc<Web>) -> Router {
         .route("/day", get(today))
         .route("/waiting", get(waiting))
         .route("/assets/reader.js", get(reader_js))
+        .route("/assets/page.js", get(page_js))
         .route("/day/{date}", get(day))
         .route("/rows", get(reader::rows))
         .route("/s/{id}", get(reader::session))
         .route("/d/{id}", get(reader::document))
         .route("/m/{id}", get(reader::message))
         .route("/a/{reference}", get(reader::annotation))
+        .route("/page/{*name}", get(page_view::page))
         .route("/auth", get(auth_page).post(auth_exchange))
         .route("/assets/auth.js", get(auth_js))
         .route("/assets/{*path}", get(asset))
@@ -1123,22 +1126,21 @@ async fn asset(request: HttpRequest) -> HttpResponse {
     web_shell::assets::serve_with_theme(&request, Some(&theme)).map(axum::body::Body::from)
 }
 async fn reader_js() -> HttpResponse {
-    (
-        [
-            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-store"),
-        ],
-        include_str!("web/assets/reader.js"),
-    )
-        .into_response()
+    script(include_str!("web/assets/reader.js"))
+}
+async fn page_js() -> HttpResponse {
+    script(include_str!("web/assets/page.js"))
 }
 async fn auth_js() -> HttpResponse {
+    script(include_str!("web/assets/auth.js"))
+}
+fn script(source: &'static str) -> HttpResponse {
     (
         [
             (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
             (header::CACHE_CONTROL, "no-store"),
         ],
-        include_str!("web/assets/auth.js"),
+        source,
     )
         .into_response()
 }

@@ -68,8 +68,16 @@ macro_rules! verbs {
         /// agent's tool offers it.
         pub fn declarations() -> &'static StepDeclarations {
             fn declare<A: LineVerb>(steps: &mut StepDeclarations) {
-                command_surface::arguments_from_schema(schemars::schema_for!(A).as_value(), false)
-                    .and_then(|arguments| {
+                let schema = schemars::schema_for!(A);
+                command_surface::arguments_from_schema(schema.as_value(), false)
+                    .and_then(|mut arguments| {
+                        // A list of sentences: a comma belongs to its value.
+                        for argument in &mut arguments {
+                            let property = &schema.as_value()["properties"][&argument.name];
+                            if property["whole_values"] == true {
+                                argument.value_delimiter = None;
+                            }
+                        }
                         steps.declare::<A>(A::NAME, A::ACCESS.surface(), arguments)
                     })
                     .and_then(|()| {

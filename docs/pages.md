@@ -93,14 +93,14 @@ Discussion is annotations about a page that are not placed on it: challenges, ca
 
 ## Reading
 
-- **`read`** of a page renders it in the linear layout: the header (its name, title, record, layout, brief, number of slots, the position it was read at, whether it was renamed, and what of it awaits review), then headings and slots in order with what each shows in its form. Citations show as footnotes under their slot. `--at` is the one range a page read takes: other ranges, show and hide words and `--to FILE` are refused as not built.
+- **`read`** of a page renders it in the linear layout: the header (its name, title, record, layout, brief, number of slots, the position it was read at, whether it was renamed, and what of it awaits review), then headings and slots in order with what each shows in its form. Citations show as footnotes under their slot, and in the typed reply each cited place in a session carries its author, session and time. A statement's record is kept with it: when it was written, a decision's alternatives, constraints and reversal, what supports it as a whole, and its relations. `--at` is the one range a page read takes: other ranges, show and hide words and `--to FILE` are refused as not built.
 - **`--view contents`** is the generated contents, an agent's starting point on a page the way `AGENTS.md` is for a repository: each slot with one line (kind, author, title or first line), its review state, its citations and how many of them changed, and the line that reads it. It is computed at each read, never stored or written by hand. Over MCP it is also the resource `polylogue://page/<root>/contents` ([agents.md](agents.md#resources)).
 - **`--format markdown`** of a page is its working copy ([page-working-copy.md](page-working-copy.md#the-format)). `--to DIR` writes the page's records as a bundle, which `import` takes into another archive.
-- **Paging.** A page reads within its budget like any reading; over MCP a page read pages at 4,000 tokens with a cursor. A cursor resumes a slot or the next one under the same read cut. A changed archive requires a fresh Page read. A page with 50,000 slots pages its contents and its rendering by cursor.
+- **Paging.** A page reads within its budget like any reading; over MCP a page read pages at 4,000 tokens with a cursor. A cursor resumes a slot or the next one. It outlives writes elsewhere in the archive; a changed slot, a changed annotation in one, or a changed page record requires a fresh read of the page. A page with 50,000 slots pages its contents and its rendering by cursor.
 
 ### Layouts
 
-A page's `layout` is `linear`, `board` or `table`, and a slot may carry a place on the board (`x`, `y`, `w`, `h`). Every reading renders the page linearly, slots in tree order under their headings, and returns the places with the slots.
+A page's `layout` is `linear`, `board` or `table`, and a slot may carry a place on the board (`x`, `y`, `w`, `h`). Every reading renders the page linearly, slots in tree order under their headings, and returns the places with the slots. The web UI draws the same linear content [by section, by time or as a list](web-views.md#page-pagename); that is a look of the reader, not the page's layout.
 
 ## Queries on pages
 

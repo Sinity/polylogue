@@ -1497,7 +1497,7 @@ Lines: `polylogue 'annotations where kind:value key:order/end | sample 20 seed 7
 
 ### The page routes
 
-The routes are `/pages` (the page list) and `/page/NAME` (one page). The model is [pages.md](pages.md); the page view, citing while reading, editing, moving, proposals and history are [pages on the web](#pages-on-the-web).
+`/page/NAME` is built for reading ([page view](web-views.md#page-pagename)); the page list `/pages`, and the rail, margin, inspector, editing and live updates of one page, are designed here. The model is [pages.md](pages.md); the page view, citing while reading, editing, moving, proposals and history are [pages on the web](#pages-on-the-web).
 
 **`/pages`** is the page list: the unit `pages` with its grounding counts, grouped by name prefix and tag, with **New page** ([pages on the web](#the-page-list)).
 

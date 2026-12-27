@@ -106,8 +106,12 @@ pub(super) fn split(kind: &ItemKind, format: Format) -> Option<Split> {
             };
             let mut later = first.clone();
             later.caption = None;
-            if let SlotContent::Text { citations, .. } = &mut later.shows {
+            if let SlotContent::Text {
+                citations, facts, ..
+            } = &mut later.shows
+            {
                 citations.clear();
+                *facts = None;
             }
             Split {
                 text,

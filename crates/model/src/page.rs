@@ -5,6 +5,7 @@ use crate::annotation::values::{self, Heading, Page, Slot};
 use crate::annotation::{Annotation, AnnotationKind, LinkRole, NewAnnotation, NewAnnotationLink};
 use crate::{Reference, RevisionReference};
 pub use authored::{OrderKey, write_id};
+pub mod look;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A Page append crosses the writer queue only. The accepted line keeps
