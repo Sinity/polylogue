@@ -101,7 +101,7 @@ fn morrow_plain_search_fuses_relevance_and_recency_and_names_the_subagent() {
         &morrow.home,
         &morrow.dir.path().join("config"),
     );
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     let run = |selection: &str| {
         let out = cli(&env, &["--json", selection]);
         assert!(out.status.success(), "{out:?}");
