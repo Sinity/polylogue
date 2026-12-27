@@ -10,17 +10,18 @@ mod revisions;
 
 use polylogue_testkit::activity::{ActivityPart, ToolResult};
 use polylogue_testkit::{
-    Activity, ClaudeHome, Transcript, View, delete_index, index_differences, search_index,
+    Activity, ClaudeHome, File, Transcript, View, delete_index, index_differences, search_index,
     set_index_aside,
 };
 
-use super::generate::{activity, delivered_activity, delivered_files};
+use super::generate::{Providers, activity, delivered_activity, delivered_files};
 use super::{archive_inventory, check_rebuild_archive, settle};
 use polylogue_testkit::schedule::{
     Schedule, ScheduleStep, WHOLE_FILES, deliver, deliver_beside, path_of, store_pass,
 };
 use proptest::prelude::*;
-use proptest::test_runner::FileFailurePersistence;
+use proptest::test_runner::{FileFailurePersistence, TestRunner};
+use std::cell::Cell;
 use std::fs;
 
 /// Two resumes of one session, one copying it whole and one copying a
@@ -254,16 +255,20 @@ fn check_providers(home: &ClaudeHome, model: &super::generate::Providers) -> Vie
     view
 }
 
-proptest! {
-    // Seeds of past failures are kept beside this file; cargo runs
-    // integration tests from the package directory.
-    #![proptest_config(ProptestConfig {
+/// Seeds of past failures are kept beside this file; cargo runs
+/// integration tests from the package directory.
+fn generated_config() -> ProptestConfig {
+    ProptestConfig {
         cases: 16,
         failure_persistence: Some(Box::new(FileFailurePersistence::Direct(
             "tests/engine/properties/generated/oracle-regressions.txt",
         ))),
         ..ProptestConfig::default()
-    })]
+    }
+}
+
+proptest! {
+    #![proptest_config(generated_config())]
 
     /// However the files arrive, the stored view is the expected one; another
     /// pass then reads nothing and changes nothing, and the search index is
@@ -283,37 +288,6 @@ proptest! {
         drop(deliver(&whole, &files, &Schedule::whole(&files)));
         prop_assert_eq!(&View::stored(&whole), &expected);
         prop_assert_eq!(search_index(&home), search_index(&whole));
-    }
-
-    /// Claude Code files, Codex rollouts and an export give the view of a
-    /// delivery of them whole on every schedule, beside a file whose parse
-    /// always fails, and the index rows a build from the stored bytes gives.
-    #[test]
-    fn every_schedule_gives_the_view_of_a_whole_delivery(
-        (files, schedule, model) in delivered_files(),
-        broken in any::<bool>(),
-    ) {
-        let broken = broken.then_some("broken.jsonl");
-        let whole = ClaudeHome::new();
-        drop(deliver_beside(&whole, &files, &Schedule::whole(&files), broken));
-        let expected = check_providers(&whole, &model);
-        prop_assert!(!expected.sessions.iter().any(|session| session.id.ends_with(":broken")));
-        let home = ClaudeHome::new();
-        let (engine, lock) = deliver_beside(&home, &files, &schedule, broken);
-        settle(&engine);
-        drop((engine, lock));
-        prop_assert_eq!(&check_providers(&home, &model), &expected);
-        // Built again, reading other parts, the index has the same rows. The
-        // broken file parses there, so it is left out.
-        if broken.is_none() {
-            let kept = set_index_aside(&home);
-            let (mut engine, lock) = home.engine(1000);
-            store_pass(&mut engine);
-            settle(&engine);
-            drop((engine, lock));
-            prop_assert_eq!(&check_providers(&home, &model), &expected);
-            prop_assert_eq!(index_differences(&kept, &home.index_db()), "");
-        }
     }
 
     /// Deleting the index and storing again gives the expected view, even
@@ -337,4 +311,110 @@ proptest! {
         let removed = if files_gone { files.len() } else { 0 };
         check_rebuild_archive(before, archive_inventory(&home), removed)?;
     }
+}
+
+/// Claude Code files, Codex rollouts and an export give the view of a
+/// delivery of them whole on every schedule, beside a file whose parse
+/// always fails, and the index rows a build from the stored bytes gives.
+/// The parts share the drawn cases out, so that no one test takes the
+/// time of them all.
+mod every_schedule_gives_the_view_of_a_whole_delivery {
+    use super::schedule_part;
+
+    #[test]
+    fn first() {
+        schedule_part(0);
+    }
+    #[test]
+    fn second() {
+        schedule_part(1);
+    }
+    #[test]
+    fn third() {
+        schedule_part(2);
+    }
+    #[test]
+    fn fourth() {
+        schedule_part(3);
+    }
+    #[test]
+    fn fifth() {
+        schedule_part(4);
+    }
+    #[test]
+    fn sixth() {
+        schedule_part(5);
+    }
+    #[test]
+    fn seventh() {
+        schedule_part(6);
+    }
+}
+
+const SCHEDULE_PARTS: usize = 7;
+
+/// Every part draws the same cases, the saved seeds first, and checks each
+/// seventh of them.
+fn schedule_part(part: usize) {
+    let mut runner = TestRunner::new(generated_config());
+    let drawn = Cell::new(0);
+    // Set while a case is checked, and so after one that failed: what
+    // proptest draws then are smaller forms of it, all for this part.
+    let checking = Cell::new(false);
+    let outcome = runner.run(
+        &(delivered_files(), any::<bool>()),
+        |((files, schedule, model), broken)| {
+            let case = drawn.replace(drawn.get() + 1);
+            if case % SCHEDULE_PARTS != part && !checking.get() {
+                return Ok(());
+            }
+            checking.set(true);
+            check_schedule(&files, &schedule, &model, broken)?;
+            checking.set(false);
+            Ok(())
+        },
+    );
+    if let Err(failure) = outcome {
+        panic!("{failure}\n{runner}");
+    }
+}
+
+fn check_schedule(
+    files: &[File],
+    schedule: &Schedule,
+    model: &Providers,
+    broken: bool,
+) -> Result<(), TestCaseError> {
+    let broken = broken.then_some("broken.jsonl");
+    let whole = ClaudeHome::new();
+    drop(deliver_beside(
+        &whole,
+        files,
+        &Schedule::whole(files),
+        broken,
+    ));
+    let expected = check_providers(&whole, model);
+    prop_assert!(
+        !expected
+            .sessions
+            .iter()
+            .any(|session| session.id.ends_with(":broken"))
+    );
+    let home = ClaudeHome::new();
+    let (engine, lock) = deliver_beside(&home, files, schedule, broken);
+    settle(&engine);
+    drop((engine, lock));
+    prop_assert_eq!(&check_providers(&home, model), &expected);
+    // Built again, reading other parts, the index has the same rows. The
+    // broken file parses there, so it is left out.
+    if broken.is_none() {
+        let kept = set_index_aside(&home);
+        let (mut engine, lock) = home.engine(1000);
+        store_pass(&mut engine);
+        settle(&engine);
+        drop((engine, lock));
+        prop_assert_eq!(&check_providers(&home, model), &expected);
+        prop_assert_eq!(index_differences(&kept, &home.index_db()), "");
+    }
+    Ok(())
 }
