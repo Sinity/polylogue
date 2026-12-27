@@ -164,7 +164,7 @@
  "stamp-does-not-rise": {
   "after": [],
   "outcome": "malformed",
-  "says": "two entries of one archive with one stamp",
+  "says": "two entries of one input with one stamp",
   "counts": {}
  },
  "blob-left-out": {
