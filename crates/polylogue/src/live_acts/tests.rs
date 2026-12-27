@@ -533,3 +533,127 @@ fn a_host_record_never_loads_a_stopped_or_unidentified_thread() {
         assert_eq!(methods.try_iter().collect::<Vec<_>>(), expected);
     }
 }
+
+/// A hosted Codex thread's stream is taken without an act: finished items
+/// whole, their deltas as counts, and a lost connection and the next one are both
+/// stated.
+#[test]
+fn a_hosted_threads_stream_states_its_turns_and_its_lost_connection() {
+    use crate::live_events::fake_codex::{FakeCodex, Reply};
+    let fixture = tempfile::tempdir().unwrap();
+    let server = FakeCodex::start(
+        &fixture.path().join("app-server-control.sock"),
+        Vec::new(),
+        |request| -> Reply {
+            let notice = |method: &str, mut params: Value| {
+                params["threadId"] = json!("t1");
+                json!({"jsonrpc": "2.0", "method": method, "params": params})
+            };
+            let status = json!({"type": "idle"});
+            match request["method"].as_str() {
+                Some("thread/start") => json!({"thread": {"id": "t1"}}).into(),
+                Some("thread/read") => json!({"thread": {"id": "t1", "status": status}}).into(),
+                Some("thread/resume") => json!({"thread": {"id": "t1", "turns": []}}).into(),
+                Some("turn/start") => Reply {
+                    answer: Ok(json!({})),
+                    then: vec![
+                        notice("turn/started", json!({"turn": {"id": "u1"}})),
+                        notice(
+                            "item/agentMessage/delta",
+                            json!({"turnId": "u1", "delta": "spoken"}),
+                        ),
+                        notice(
+                            "item/completed",
+                            json!({"turnId": "u1", "item":
+                                {"type": "agentMessage", "id": "msg_1", "text": "spoken"}}),
+                        ),
+                        notice(
+                            "model/rerouted",
+                            json!({"turnId": "u1", "toModel": "other"}),
+                        ),
+                        notice(
+                            "turn/completed",
+                            json!({"turn": {"id": "u1", "status": "completed",
+                            "items": [{"text": "spoken"}]}}),
+                        ),
+                    ],
+                    close: false,
+                },
+                _ => json!({}).into(),
+            }
+        },
+    );
+    let (reports, _received) = std::sync::mpsc::channel();
+    let hosts = fixture.path().join("hosts");
+    std::fs::create_dir_all(&hosts).unwrap();
+    let acts = LiveActs::new(
+        fixture.path().join("mail"),
+        hosts,
+        fixture.path().join("spool"),
+        server.socket.clone(),
+        PathBuf::new(),
+        Vec::new(),
+        reports,
+    );
+    let mut hosted = HostedCodex::create(&server.socket, "/home/op/work").unwrap();
+    let session = acts
+        .record_codex(&hosted, &polylogue_model::Author::Operator, "start")
+        .unwrap();
+    hosted.send("first turn").unwrap();
+    acts.hold(&session, HostedSession::Codex(Box::new(hosted)));
+    let mut lines = Vec::new();
+    let mut until = |event: &str| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !lines.iter().any(|line: &Value| line["event"] == event) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no {event}: {lines:?}"
+            );
+            lines.append(&mut acts.stream_lines());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    until("turn_completed");
+    server.close_connections();
+    until("disconnected");
+    assert!(acts.stream_lines().is_empty(), "the end is stated once");
+    assert_eq!(acts.reattach().len(), 1);
+    lines.append(&mut acts.stream_lines());
+
+    let said: Vec<_> = lines
+        .iter()
+        .map(|line| line["event"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        said,
+        [
+            "connected",
+            "turn_started",
+            "message",
+            "model_rerouted",
+            "turn_completed",
+            "disconnected",
+            "connected"
+        ]
+    );
+    assert_eq!(lines[4]["payload"]["turn_ref"], "u1");
+    assert_eq!(
+        lines[4]["payload"]["not_recorded"],
+        json!({"item_agent_message_delta": 1})
+    );
+    assert!(lines[6]["payload"]["gap"].is_string());
+    assert_ne!(
+        lines[0]["payload"]["connection"],
+        lines[6]["payload"]["connection"]
+    );
+    for line in &lines {
+        assert_eq!(
+            (&line["provider"], &line["session_id"]),
+            (&json!("codex"), &json!("t1"))
+        );
+    }
+    let holding = lines
+        .iter()
+        .filter(|line| line.to_string().contains("spoken"));
+    assert_eq!(holding.count(), 1, "the text is kept once");
+}

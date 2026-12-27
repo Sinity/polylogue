@@ -76,7 +76,7 @@ impl MessageFacts {
 
     pub fn completion(&self, route: Route) -> FinishState {
         match route {
-            Route::PageText | Route::Export => self.export_finish,
+            Route::PageText | Route::Export | Route::Recorded => self.export_finish,
             _ => self.native_finish,
         }
     }

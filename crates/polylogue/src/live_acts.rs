@@ -59,6 +59,11 @@ pub(crate) struct HostedCodex {
     /// Requests awaiting an answer, oldest first: (request ID, method,
     /// parameters).
     requests: VecDeque<(Value, String, Value)>,
+    facts: crate::live_events::StreamFacts,
+    /// Stream lines not taken by [`LiveActs::stream_lines`] yet.
+    stream: Vec<Value>,
+    /// The end of this connection is among them.
+    closed: bool,
 }
 
 impl HostedCodex {
@@ -72,14 +77,9 @@ impl HostedCodex {
             .and_then(Value::as_str)
             .ok_or_else(|| std::io::Error::other("thread/start answered no thread"))?
             .to_owned();
-        Ok(Self {
-            connection,
-            connection_id: polylogue_store::user_writes::new_request_id(),
-            socket: socket.to_owned(),
-            thread,
-            turn: None,
-            requests: VecDeque::new(),
-        })
+        let mut hosted = Self::over(connection, socket, thread, None);
+        hosted.observed("connected", json!({"resumed": false}));
+        Ok(hosted)
     }
 
     /// Connects again to a thread the shared app-server kept, after a
@@ -103,17 +103,101 @@ impl HostedCodex {
             .filter(|item| item["type"] == "userMessage")
             .filter_map(|item| item["clientId"].as_str().map(str::to_owned))
             .collect();
-        Ok((
-            Self {
-                connection,
-                connection_id: polylogue_store::user_writes::new_request_id(),
-                socket: socket.to_owned(),
-                thread: thread.to_owned(),
-                turn,
-                requests: VecDeque::new(),
-            },
-            accepted,
-        ))
+        let mut hosted = Self::over(connection, socket, thread.to_owned(), turn);
+        hosted.observed(
+            "connected",
+            json!({"resumed": true,
+                "gap": "what the app-server sent between the last connection and this one was not received"}),
+        );
+        Ok((hosted, accepted))
+    }
+
+    fn over(
+        connection: CodexConnection,
+        socket: &Path,
+        thread: String,
+        turn: Option<String>,
+    ) -> Self {
+        let connection_id = polylogue_store::user_writes::new_request_id();
+        Self {
+            // The app-server serves many threads, so its process is not the
+            // session's.
+            facts: crate::live_events::StreamFacts::new(
+                polylogue_model::live::channel::HostProtocol::CodexAppServer.as_str(),
+                connection_id.clone(),
+                None,
+            ),
+            connection,
+            connection_id,
+            socket: socket.to_owned(),
+            thread,
+            turn,
+            requests: VecDeque::new(),
+            stream: Vec::new(),
+            closed: false,
+        }
+    }
+
+    fn session(&self) -> Option<SessionId> {
+        SessionId::parse(&format!("codex:{}", self.thread)).ok()
+    }
+
+    /// Records something seen of the connection itself.
+    fn observed(&mut self, name: &str, data: Value) {
+        if let Some(session) = self.session() {
+            let turn = self.turn.clone();
+            let line = self
+                .facts
+                .own(&session, turn.as_deref(), name, "observed", data);
+            self.stream.push(line);
+        }
+    }
+
+    fn sent(&mut self, name: &str, data: Value) {
+        if let Some(session) = self.session() {
+            let turn = self.turn.clone();
+            let line = self
+                .facts
+                .own(&session, turn.as_deref(), name, "sent", data);
+            self.stream.push(line);
+        }
+    }
+
+    /// Records a message. The turn's end carries the counts of the ticks and
+    /// parts that have no line of their own.
+    fn record(&mut self, message: &Value) {
+        let Some(session) = self.session() else {
+            return;
+        };
+        let turn = message
+            .pointer("/params/turnId")
+            .or_else(|| message.pointer("/params/turn/id"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| self.turn.clone());
+        let fact = polylogue_sources::harness_stream::codex_server(message);
+        let mut lines = self.facts.received(&session, turn.as_deref(), fact);
+        if message.str("method") == Some("turn/completed")
+            && let Some(line) = lines.last_mut()
+            && let Some(counted) = self.facts.take_counted()
+        {
+            line["payload"]["not_recorded"] = counted;
+        }
+        self.stream.append(&mut lines);
+    }
+
+    /// Takes in what arrived and gives the stream lines not taken yet.
+    fn take_stream(&mut self) -> Vec<Value> {
+        self.absorb();
+        if !self.closed && !self.connection.is_running() {
+            self.closed = true;
+            let counted = self.facts.take_counted();
+            self.observed(
+                "disconnected",
+                json!({"turn_open": self.turn.is_some(), "not_recorded": counted}),
+            );
+        }
+        std::mem::take(&mut self.stream)
     }
 
     pub(crate) fn thread(&self) -> &str {
@@ -130,7 +214,10 @@ impl HostedCodex {
             let (hosted, _) = Self::reattach(&self.socket, &self.thread).map_err(|error| {
                 std::io::Error::new(error.kind(), format!("connecting again: {error}"))
             })?;
+            let mut stream = self.take_stream();
             *self = hosted;
+            stream.append(&mut self.stream);
+            self.stream = stream;
         }
         Ok(())
     }
@@ -159,6 +246,7 @@ impl HostedCodex {
             if params.str("threadId") != Some(self.thread.as_str()) {
                 continue;
             }
+            self.record(&message);
             match (method, message.get("id")) {
                 ("turn/started", None) => {
                     self.turn = params
@@ -274,8 +362,10 @@ impl HostedCodex {
             })?;
         let (id, method, params) = &self.requests[at];
         let result = answer_result(method, params, approve, text)?;
+        let answered = json!({"request_id": id, "method": method, "approved": approve});
         self.connection.answer(id, result)?;
         self.requests.remove(at);
+        self.sent("answer", answered);
         Ok(())
     }
 
@@ -289,12 +379,12 @@ impl HostedCodex {
         if bound.is_some_and(|id| id != turn) {
             return Err(std::io::Error::other("the bound turn is no longer running"));
         }
-        self.connection
-            .call(
-                "turn/interrupt",
-                json!({"threadId": self.thread, "turnId": turn}),
-            )
-            .map(drop)
+        self.connection.call(
+            "turn/interrupt",
+            json!({"threadId": self.thread, "turnId": turn}),
+        )?;
+        self.sent("interrupt", Value::Null);
+        Ok(())
     }
 }
 
@@ -602,6 +692,8 @@ pub(crate) struct LiveActs {
     /// behind it: one resumed run per session at a time, in order.
     resuming: Mutex<BTreeMap<String, VecDeque<ResumeRun>>>,
     hosted: Mutex<BTreeMap<String, Handle>>,
+    /// Stream lines of connections let go before they were taken.
+    released: Mutex<Vec<Value>>,
     /// Request IDs whose acts run now ([`ActLock`]).
     acting: Mutex<std::collections::BTreeSet<String>>,
     acted: std::sync::Condvar,
@@ -651,6 +743,7 @@ impl LiveActs {
             mail,
             resuming: Mutex::new(BTreeMap::new()),
             hosted: Mutex::new(BTreeMap::new()),
+            released: Mutex::new(Vec::new()),
             acting: Mutex::new(std::collections::BTreeSet::new()),
             acted: std::sync::Condvar::new(),
             permission_hook: OnceLock::new(),
@@ -970,6 +1063,29 @@ impl LiveActs {
         reattached
     }
 
+    /// The stream lines of every hosted Codex thread since the last call.
+    /// A thread an act is using now gives its lines at the next one.
+    pub(crate) fn stream_lines(&self) -> Vec<Value> {
+        let handles: Vec<Handle> = self.hosted.locked().values().cloned().collect();
+        let mut lines = std::mem::take(&mut *self.released.locked());
+        for handle in handles {
+            lines.append(&mut Self::handle_lines(&handle));
+        }
+        lines
+    }
+
+    fn handle_lines(handle: &Handle) -> Vec<Value> {
+        let mut hosted = match handle.try_lock() {
+            Ok(hosted) => hosted,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Vec::new(),
+        };
+        match &mut *hosted {
+            HostedSession::Codex(codex) => codex.take_stream(),
+            HostedSession::Stdio(_) => Vec::new(),
+        }
+    }
+
     /// The sessions Polylogue holds a connection to.
     pub(crate) fn hosted_sessions(&self) -> Vec<SessionId> {
         self.hosted
@@ -1005,7 +1121,11 @@ impl LiveActs {
 
     /// Lets go of a session that ended: its connection and its record.
     pub(crate) fn release_host(&self, session: &SessionId) {
-        self.hosted.locked().remove(&session.to_string());
+        let handle = self.hosted.locked().remove(&session.to_string());
+        if let Some(handle) = handle {
+            let mut lines = Self::handle_lines(&handle);
+            self.released.locked().append(&mut lines);
+        }
         for (key, record) in crate::hosting::records(&self.hosts).into_iter().flatten() {
             if record.session == session.to_string() {
                 crate::hosting::remove(&self.hosts, &key);

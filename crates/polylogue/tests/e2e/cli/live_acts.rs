@@ -149,6 +149,113 @@ fn hosted_start_reports_the_harness_exit_and_records_why_it_ended() {
     }
 }
 
+/// A hosted session whose harness writes no transcript reads from its
+/// native stream, over the CLI and MCP; the transcript that appears later
+/// supplies the same messages and adds only what it alone holds.
+#[test]
+fn a_hosted_session_reads_from_its_stream_before_any_transcript_exists() {
+    let root = tempfile::tempdir().unwrap();
+    let (env, _daemon) = fixture(
+        root.path(),
+        "claude",
+        r#"#!/bin/sh
+while [ "$#" -gt 0 ]; do
+  [ "$1" = --session-id ] && id="$2"
+  shift
+done
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"user"'*)
+      printf '{"type":"system","subtype":"init","cwd":"/work/kettle","uuid":"e1","session_id":"%s"}\n' "$id"
+      printf '{"type":"assistant","uuid":"a1","session_id":"%s","timestamp":"2026-02-01T08:00:00Z","message":{"id":"m1","role":"assistant","model":"synthetic","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls kettle"}}]}}\n' "$id"
+      printf '{"type":"user","uuid":"a2","session_id":"%s","timestamp":"2026-02-01T08:00:01Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"kettle.toml"}]}}\n' "$id"
+      printf '{"type":"assistant","uuid":"a3","session_id":"%s","timestamp":"2026-02-01T08:00:02Z","message":{"id":"m2","role":"assistant","model":"synthetic","content":[{"type":"text","text":"The kettle has one file."}]}}\n' "$id"
+      printf '{"type":"result","subtype":"success","uuid":"e2","session_id":"%s","result":"The kettle has one file.","num_turns":2}\n' "$id" ;;
+  esac
+done
+"#,
+    );
+    let started = cli(
+        &env,
+        &["--json", "start", "List the kettle", "--in", "claude-code"],
+    );
+    assert!(started.status.success(), "{started:?}");
+    let results = |kind: &str| {
+        let query = format!("events where kind:{kind}");
+        query_rows(&env, &["--json", "--fields", "session,kind,data", &query])
+    };
+    wait_status(&env, |status| {
+        status["store"]["messages"] == 4 && results("stream_result")["count"] == 1
+    });
+    let result = results("stream_result");
+    let session = result["rows"][0]["session"].as_str().unwrap().to_owned();
+    assert_eq!(result["rows"][0]["data"]["result_bytes"], 24);
+    let prompt = results("stream_prompt");
+    assert_eq!(prompt["rows"][0]["session"], session.as_str());
+    assert!(prompt.to_string().contains("List the kettle"));
+    let read = || {
+        let out = cli(&env, &[&format!("session:{session}"), "read"]);
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let alone = read();
+    assert!(alone.contains("The kettle has one file."), "{alone}");
+    assert!(alone.contains("ls kettle"), "{alone}");
+
+    let mut mcp = super::query_surfaces::Mcp::start(&env);
+    let reply = mcp.request(
+        "tools/call",
+        json!({"name": "polylogue_read", "arguments": {"operation": "rows", "format": "json",
+            "arguments": {"selection": "events where kind:stream_result",
+                "fields": ["session", "data"]}}}),
+    );
+    let rows = reply["result"]["structuredContent"].to_string();
+    assert!(
+        rows.contains(&session) && rows.contains("num_turns"),
+        "{reply}"
+    );
+
+    let native = session.strip_prefix("claude-code:").unwrap();
+    let mut late = line("p1", native, "List the kettle") + "\n";
+    for (ty, id, message) in [
+        (
+            "assistant",
+            "a1",
+            json!({"id": "m1", "role": "assistant", "model": "synthetic",
+            "stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "t1",
+                "name": "Bash", "input": {"command": "ls kettle"}}]}),
+        ),
+        (
+            "user",
+            "a2",
+            json!({"role": "user", "content": [{"type": "tool_result",
+            "tool_use_id": "t1", "content": "kettle.toml"}]}),
+        ),
+        (
+            "assistant",
+            "a3",
+            json!({"id": "m2", "role": "assistant", "model": "synthetic",
+            "stop_reason": "end_turn", "content": [{"type": "text",
+                "text": "The kettle has one file."}]}),
+        ),
+    ] {
+        let record = json!({"type": ty, "uuid": id, "sessionId": native, "cwd": "/work/kettle",
+            "timestamp": "2026-02-01T08:00:02Z", "message": message});
+        late += &format!("{record}\n");
+    }
+    let transcripts = root.path().join("home/.claude/projects/-morrow");
+    std::fs::write(transcripts.join(format!("{native}.jsonl")), late).unwrap();
+    // Three messages were already there; the prompt is the one it adds.
+    wait_status(&env, |status| status["store"]["messages"] == 5);
+    let both = read();
+    assert_eq!(
+        both.matches("The kettle has one file.").count(),
+        1,
+        "{both}"
+    );
+    assert_eq!(results("stream_result")["count"], 1);
+}
+
 #[test]
 fn a_host_started_without_capture_leaves_the_spool_untouched() {
     let root = tempfile::tempdir().unwrap();

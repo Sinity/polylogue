@@ -845,9 +845,9 @@ fn reading_id(e: &Event) -> Option<String> {
 /// A hook event that carries its own `event_id` is named by its session and
 /// that ID, so copies of one hook invocation whose bytes differ (saved by two
 /// spools, or re-serialized) are one event. Only the hook reader's routed
-/// kinds carry one.
+/// kinds and a harness's native stream carry one.
 fn hook_event_id(e: &Event) -> Option<String> {
-    if !["hook_", "process_", "registry_", "git_"]
+    if !["hook_", "process_", "registry_", "git_", "stream_"]
         .iter()
         .any(|prefix| e.kind.starts_with(prefix))
     {

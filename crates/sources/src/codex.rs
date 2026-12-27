@@ -277,6 +277,79 @@ fn message_id(native: &str) -> Option<MessageId> {
     Some(MessageId::new(origin(), NativeId::new(native).ok()?))
 }
 
+/// States an item Codex's app-server completed as the message the thread's
+/// rollout states under the same ID. `None` when the two share no message
+/// ID: the rollout has a call of its own for a tool item the model called
+/// directly, and names a user message otherwise.
+pub(crate) fn server_item(
+    thread: &str,
+    record: Record<'_>,
+    params: &Json,
+    at: Option<time::SourceTime>,
+    out: &mut Output,
+) -> Option<RecordOutcome> {
+    let item = params.get("item")?;
+    let id = item.text("id")?;
+    let texts = |field: &str, ty: &str| -> Vec<Json> {
+        let texts = item.array(field).into_iter().flatten();
+        texts
+            .filter_map(Json::as_str)
+            .map(|text| serde_json::json!({"type": ty, "text": text}))
+            .collect()
+    };
+    let reader = Rollout {
+        thread: Some(thread.to_owned()),
+    };
+    let state = &mut ParserState::default();
+    let session = reader.own(state)?;
+    let outcome = match item.text("type")? {
+        "agentMessage" => {
+            let mut message = serde_json::json!({"type": "message", "role": "assistant", "id": id,
+                "turn_id": params.get("turnId"),
+                "content": [{"type": "output_text", "text": item.get("text")}]});
+            if let Some(phase) = item.text("phase") {
+                message["phase"] = phase.into();
+            }
+            reader.response_item(state, record, &message, at, false, out)
+        }
+        "reasoning" => {
+            let summary = texts("summary", "summary_text");
+            let content = texts("content", "reasoning_text");
+            if summary.is_empty() && content.is_empty() {
+                return Some(RecordOutcome::skipped("reasoning without readable text"));
+            }
+            let message = serde_json::json!({"type": "reasoning", "id": id,
+                "turn_id": params.get("turnId"), "summary": summary, "content": content});
+            reader.response_item(state, record, &message, at, false, out)
+        }
+        // What a code-mode script ran has no call item, so the rollout
+        // names its message by the item too.
+        ty @ ("commandExecution" | "fileChange" | "mcpToolCall" | "webSearch" | "imageView")
+            if id.starts_with("exec") =>
+        {
+            let mut item = item.clone();
+            let map = item.as_object_mut()?;
+            map.insert("type".into(), (ty[..1].to_uppercase() + &ty[1..]).into());
+            for (server, rollout) in [
+                ("aggregatedOutput", "aggregated_output"),
+                ("exitCode", "exit_code"),
+                ("commandActions", "parsed_cmd"),
+            ] {
+                if let Some(value) = map.remove(server) {
+                    map.insert(rollout.into(), value);
+                }
+            }
+            let completed = serde_json::json!({"turn_id": params.get("turnId"), "item": item});
+            reader.item_completed(state, record, &completed, at, out)
+        }
+        _ => return None,
+    };
+    if !out.sessions.iter().any(|stated| stated.id == session) {
+        out.sessions.push(Session::new(session, SessionKind::Main));
+    }
+    Some(outcome)
+}
+
 pub(crate) struct Rollout {
     pub(crate) thread: Option<String>,
 }

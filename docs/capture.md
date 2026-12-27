@@ -174,6 +174,45 @@ Hooks are a capture channel: the recorder keeps each configured event with its p
 
 In a Claude Code transcript, a prose prompt containing a paste placeholder can also show the submitted prompt. The read uses the same physical session and a unique matching prompt ID in a `UserPromptSubmit` event. It cites the hook event and its source byte ranges alongside the original transcript block. Missing or ambiguous evidence leaves the placeholder alone. Reading never edits the message or its search text.
 
+## Harness event streams
+
+A harness's native event stream is evidence of a session as its transcript is, and a session reads from its stream alone when the transcript is missing, late, partial or was never written. Origin `hosted-stream` is the spool `polylogue/hooks/stream/*.ndjson`, written by whoever holds a session's control connection. Origin `harness-stream` is saved output that is imported (`claude -p --output-format stream-json --verbose | tee run.jsonl`, then `polylogue import run.jsonl`; `codex exec --json` likewise). One reader reads both.
+
+**What is kept.**
+
+| Native message | Kept as |
+|---|---|
+| Claude Code `assistant` and `user` messages | messages, under the UUID the transcript gives them |
+| Codex app-server `item/completed`: agent messages, readable reasoning, and commands, edits, MCP calls and searches a code-mode script ran (IDs that start `exec`) | messages, under the ID the rollout gives them |
+| Codex app-server `item/completed`: every other item, among them prompts and tools the model called directly | `stream_item_completed` events with the whole item. The rollout names these messages otherwise, so stating them as messages would show each twice |
+| `codex exec --json` items | `stream_item_completed` events with the whole item. Their IDs are numbered per run and they have no times, so nothing ties one to the rollout. An item or turn still open at the end of the stream is `stream_item_unfinished` or `stream_turn_unfinished` |
+| ACP (Gemini CLI, Hermes) | `stream_agent_message` and `stream_agent_thought` events, joined from their chunks, and `stream_tool_call` and `stream_tool_call_update` for a call's start and its end |
+| A Claude Code subagent's messages | `stream_subagent_message` events that name the call: the stream gives them the main session's ID |
+| Turn starts and ends, results with cost and duration, settings, permission requests, rate limits, errors | `stream_<name>` events |
+| Deltas, progress ticks, started items | counted by name in `not_recorded` on the line that ends the turn or the connection |
+| Sign-in output (`auth_status`) | counted only, since it can hold a code or address |
+
+A message the transcript also holds is one message: the transcript supplies it whenever it arrives, before or after the stream, and the stream then adds only its events. The stream's token usage and stop reason of a Claude Code message are not read, because the stream states them before the response is finished. The same native event from two copies of a stream is one event, by the harness's own ID where it gives one.
+
+A permission request names its call, and its input is given as a size; the call holds the input. A generated image's bytes are given as a size, beside the file the item names.
+
+**What a spooled line adds.** `connection` identifies the control connection, `turn_ref` the turn, `direction` who sent it (`received`, `sent`, `observed`), and `pid`, `start` and `boot_id` the agent process for a session with a process of its own. The holder also records what it sends: `stream_prompt` with its delivery and text, `stream_answer` with the request and the decision but no answer text, and `stream_interrupt`.
+
+**Gaps are stated.** `stream_unreadable_output` gives the size of a line that is no message of the protocol. `stream_closed` and `stream_disconnected` say why the connection ended and whether a turn was open. `stream_connected` says whether a Codex thread was joined again; what the app-server sent between two connections was not received. Codex lines carry the time the daemon read them, up to about a second late, except items, which carry their own completion time.
+
+**Which sessions have what.**
+
+| Session | Native stream | Harness evidence besides the transcript |
+|---|---|---|
+| Started through Polylogue (`polylogue start`: Claude Code, Codex, Gemini CLI, Hermes) | captured live | hooks, process, registry |
+| `claude -p` or `codex exec` run by a program, output saved | captured on import | hooks, process, registry |
+| Claude Code or Codex in a terminal, whoever launched it (a shell, tmux, a job runner) | none: the harness writes a screen, and no second reader can be attached without taking the session over | hooks: `hook_user_prompt_submit` holds the prompt, `hook_pre_tool_use` and `hook_post_tool_use` the tool's input and response, `hook_stop` and `hook_subagent_stop` the final message; process, registry |
+| A Codex thread on the shared app-server that Polylogue did not start | none: receiving a thread's items needs `thread/resume`, which loads the thread | as above, and its status changes |
+
+Hook events are kept whether or not a transcript exists. They are events and not messages, because a hook names no message ID. They miss what was said between tool calls.
+
+Messages read as any session's do. Read the events with the `events` unit from the CLI or MCP: `polylogue 'events where session:claude-code:ID'` for one session, `polylogue 'events where kind:stream_result'` for one kind.
+
 ## Tool databases
 
 - **A tool's SQLite database is captured as committed rows, never as a database image.** Each capture keeps rows the tool later deleted (a row seen once stays in the archive) and writes no export side file. Uncommitted write-ahead-log rows are not read.
@@ -250,6 +289,7 @@ A mistyped `--origin` gives one `bad_value` error listing the importable origins
 | OpenRouter chat-room export | its JSON shape | `openrouter` |
 | OpenTelemetry GenAI | OTLP-JSON `resourceSpans` | `otel-genai` |
 | ATIF trajectory | a JSON object whose `schema_version` begins with `ATIF-` ([corpora.md](corpora.md#atif)) | `atif`, or `hermes` for a file in Hermes's own layout |
+| Harness event streams | JSONL whose first JSON object is a Claude Code stream-json message (`session_id`, `uuid`) or `thread.started` of `codex exec --json`; notices printed before it are allowed | `harness-stream` ([above](#harness-event-streams)) |
 | TraceLab rounds | JSONL whose first record has `round_id`, `session_id`, `timing_events` and `tools` ([corpora.md](corpora.md#tracelab)) | `tracelab` |
 | OpenAI chat array | only with `--origin openai-chat`, since the shape has no reliable structure | `openai-chat` |
 | aider | `.aider.llm.history` and `.aider.chat.history.md`, together or each on its own (by name and first line) | `aider`: the LLM history is the session, the Markdown a companion document |

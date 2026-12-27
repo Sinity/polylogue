@@ -46,6 +46,7 @@ fn every_spool_lies_in_polylogue_s_state_directory() {
                 "ai-studio-drive-attachment",
                 PathBuf::from("polylogue/drive/ai-studio/attachments"),
             ),
+            ("hosted-stream", PathBuf::from("polylogue/hooks/stream")),
         ]
     );
     for o in ORIGINS.iter().filter(|o| o.arrival == Arrival::Spool) {

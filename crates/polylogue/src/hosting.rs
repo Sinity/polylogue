@@ -400,8 +400,10 @@ pub fn serve(config: &HostConfig) -> std::io::Result<()> {
     };
     for line in BufReader::new(output).split(b'\n') {
         let Ok(line) = line else { break };
-        if let Ok(message) = serde_json::from_slice(&line) {
-            host.locked().absorb(message);
+        match serde_json::from_slice(&line) {
+            Ok(message) => host.locked().absorb(message),
+            Err(_) if line.iter().all(u8::is_ascii_whitespace) => {}
+            Err(_) => host.locked().unreadable(line.len()),
         }
     }
     drop(wake);

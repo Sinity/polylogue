@@ -1,0 +1,44 @@
+{
+  "sessions": [
+    {
+      "id": "codex:0199a1b2-0000-7000-8000-000000000002",
+      "kind": "main",
+      "messages": [
+        {
+          "id": "codex:exec-1",
+          "role": "assistant",
+          "at": "2026-09-21T14:13:23Z",
+          "parent": null,
+          "text": "",
+          "calls": [
+            {
+              "name": "exec_command",
+              "command": "ls",
+              "result": {
+                "outcome": "exit_zero",
+                "text": "kettle.toml"
+              }
+            }
+          ]
+        },
+        {
+          "id": "codex:msg_1",
+          "role": "assistant",
+          "at": "2026-09-21T14:13:24Z",
+          "parent": null,
+          "text": "One file: kettle.toml."
+        }
+      ]
+    }
+  ],
+  "counts": {
+    "records": 5,
+    "used": {
+      "connected": 1,
+      "message": 3,
+      "turn_completed": 1
+    },
+    "skipped": {},
+    "unreadable": {}
+  }
+}
