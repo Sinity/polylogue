@@ -374,6 +374,7 @@ fn main() -> ExitCode {
                 // Only the host supplies this base. Devkit intersects it with
                 // our filter and clears it for children and isolated retries.
                 if merge_base.is_some() {
+                    run.ignored_errors()?;
                     eprintln!(
                         "Pre-release merge check: building affected tests, running {MERGE_TESTS}. Clippy and ordinary Rust tests deferred to scheduled master CI."
                     );

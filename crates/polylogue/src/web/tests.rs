@@ -1494,6 +1494,13 @@ fn pending_summaries_keep_status_busy_across_socket_mcp_and_http() {
     daemon.wait_for(|s| s["caught_up"] == true && s["store"]["messages"] == 2);
 }
 
+fn reader_warning(prefix: &str) -> bool {
+    use polylogue_store::log::{KEPT, Priority, recent};
+    recent(KEPT)
+        .iter()
+        .any(|record| record.priority == Priority::Warning && record.text.starts_with(prefix))
+}
+
 #[test]
 fn failed_accept_is_reported() {
     use std::os::fd::OwnedFd;
@@ -1508,13 +1515,17 @@ fn failed_accept_is_reported() {
         let control = std::net::TcpStream::from(OwnedFd::from(listener.try_clone().unwrap()));
         let inner = tokio::net::TcpListener::from_std(listener).unwrap();
         control.shutdown(std::net::Shutdown::Both).unwrap();
-        let _reader = OwnerListener::start(inner, local, 0, Default::default(), None, None);
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        assert!(
-            polylogue_store::log::recent(20)
-                .iter()
-                .any(|r| r.text.contains("web reader accept failed"))
-        );
+        let warning = "web reader accept failed: ";
+        assert!(!reader_warning(warning));
+        let _reader: OwnerListener =
+            OwnerListener::start(inner, local, 0, Default::default(), None, None);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !reader_warning(warning) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the failed accept should emit a warning");
     });
 }
 
@@ -1529,15 +1540,13 @@ fn failed_connection_registration_is_reported() {
     let (stream, _) = listener.accept().unwrap();
     stream.set_nonblocking(true).unwrap();
     let handle = runtime.handle().clone();
-    let _entered = handle.enter();
+    let _entered: tokio::runtime::EnterGuard<'_> = handle.enter();
     let stream = tokio::net::TcpStream::from_std(stream).unwrap();
     drop(runtime);
-    assert!(
-        connection::Connection::new(connection::Stream::Plain(stream), Default::default()).is_err()
-    );
-    assert!(
-        polylogue_store::log::recent(20)
-            .iter()
-            .any(|r| r.text.contains("web reader connection setup failed"))
-    );
+    let error = connection::Connection::new(connection::Stream::Plain(stream), Default::default())
+        .err()
+        .expect("registration on a stopped runtime should fail");
+    assert!(reader_warning(&format!(
+        "web reader connection setup failed: {error}"
+    )));
 }
