@@ -64,10 +64,12 @@ use crate::archive::{Archive, bump_counter};
 use crate::fixture::changes::{Batch, Change};
 use crate::source::ArchiveSchema;
 use crate::{Result, StoreError};
+#[cfg(any(test, feature = "fixture"))]
+use polylogue_model::BlobHash;
 use polylogue_model::LockExt as _;
 use polylogue_model::{
-    BlobHash, Block, ErrorReason, Event, Json, Link, Message, Output, RecordCounts, Session,
-    SessionId, Timestamp, ToolAction, ToolOutcome,
+    Block, ErrorReason, Event, Json, Link, Message, Output, RecordCounts, Session, SessionId,
+    Timestamp, ToolAction, ToolOutcome,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::collections::{BTreeSet, HashMap, HashSet};
