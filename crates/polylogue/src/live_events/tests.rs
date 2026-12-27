@@ -828,6 +828,11 @@ mod kernel {
             .run("(sleep 600 >/dev/null & echo $!; read go) <&0")
             .parse()
             .unwrap();
+        // The shell prints the ID once it has forked; until the child runs
+        // `sleep` it would be seen as a shell, and then as another program.
+        while std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap() != "sleep\n" {
+            std::thread::yield_now();
+        }
         let instant = Instant::now();
         let of = |lines: Vec<Value>| -> Vec<Value> {
             lines

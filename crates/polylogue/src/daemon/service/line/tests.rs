@@ -1461,7 +1461,7 @@ fn kept_paged_measure_follows_every_page_with_its_original_population() {
     let kept = saved_result(&d, &reports[0]);
     assert_eq!(kept["shape"], "summary", "{kept}");
     assert_eq!(kept["rows"].as_array().unwrap().len(), 1, "{kept}");
-    assert_eq!(kept["rows"][0]["measure"], "compare:origin");
+    assert_eq!(kept["rows"][0]["measure"], "contrast:origin");
     let sessions = kept["rows"][0]["data"]["sessions"].as_array().unwrap();
     assert_eq!(sessions.len(), 31, "{kept}");
     let expected: std::collections::BTreeSet<_> = std::iter::once("claude-code:s1".to_owned())
