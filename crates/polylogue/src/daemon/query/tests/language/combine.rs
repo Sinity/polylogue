@@ -237,20 +237,20 @@ fn combined_words_give_each_row_its_snippet() {
     );
     for (n, (line, expected)) in [
         (
-            "messages where origin:claude-ai chrono | union (messages where origin:claude-code chrono) | sort by id",
+            "messages where parser | union (messages where chrono) | sort by id",
             vec![t1, t2(json!([[0, 6], [15, 21]])), w1.clone()],
         ),
         (
-            "messages where chrono | except (messages where chrono)",
+            "messages where parser | except (messages where chrono)",
             vec![w1.clone()],
         ),
         // Only the left query's words are looked for.
         (
-            "messages where chrono | except (messages where please) | sort by id",
+            "messages where parser | except (messages where please) | sort by id",
             vec![t2(json!([[15, 21]]))],
         ),
         (
-            "messages where chrono | union (messages where role:assistant) | sort by id",
+            "messages where parser | union (messages where role:assistant) | sort by id",
             vec![t2(json!([[15, 21]])), w1, w2],
         ),
     ]

@@ -1702,8 +1702,10 @@ fn a_word_search_takes_added_columns_on_every_surface() {
         "repo",
         "messages",
         "cost",
-        // A ranked search's own last column.
+        // A plain word's own last columns: the fused rank, and the orders
+        // that hold the row.
         "rank",
+        "found_in",
     ];
     assert_eq!(columns(&socket["reply"]), expected);
     assert_eq!(socket["reply"]["rows"][0]["messages"], 1);

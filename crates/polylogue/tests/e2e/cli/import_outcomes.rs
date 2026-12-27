@@ -301,8 +301,9 @@ fn import_prints_a_runnable_next_call() {
     let id = imported.split_whitespace().next().unwrap();
     let text = String::from_utf8(out.stderr).unwrap();
     let next = text
-        .strip_prefix("polylogue: wait again: polylogue ")
-        .unwrap();
+        .lines()
+        .find_map(|line| line.strip_prefix("polylogue: wait again: polylogue "))
+        .unwrap_or_else(|| panic!("{text}"));
     let out = printed_cli(&env, &format!("polylogue --json {next}"));
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     let answer: command_surface::Answer<serde_json::Value> =
