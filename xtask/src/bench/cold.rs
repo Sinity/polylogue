@@ -940,8 +940,8 @@ impl Run {
             last = Some(reply);
             if !unit.running() {
                 return Err(format!(
-                    "the daemon exited at startup: {}",
-                    unit::log_after(&self.log, 0)
+                    "the daemon exited at startup during run {}",
+                    self.id
                 ));
             }
             thread::sleep(Duration::from_millis(100));

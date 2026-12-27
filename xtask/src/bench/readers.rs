@@ -76,7 +76,6 @@ impl Served {
         if run.exists() {
             return Err(format!("{} already exists", run.display()));
         }
-        fs::create_dir_all(&run).map_err(|e| format!("{}: {e}", run.display()))?;
         let copy = super::cold::scratch("readers")?;
         let archive = copy.path().join("archive");
         let index = super::cold::copy_archive(
@@ -115,9 +114,8 @@ impl Served {
             let left = limit.saturating_sub(started.elapsed());
             if left.is_zero() {
                 return Err(format!(
-                    "the daemon of {} did not catch up within {limit:?}: {}",
-                    self.client.archive.display(),
-                    unit::log_after(&self.log, 0)
+                    "the daemon of {} did not catch up within {limit:?}",
+                    self.client.archive.display()
                 ));
             }
             let status = self
@@ -726,6 +724,7 @@ pub(super) fn run(
 ) -> Result<(), String> {
     let comparing = match sides {
         [_] => false,
+        [a, b] if a.label == b.label => return Err("give the two sides different labels".into()),
         [_, _] => true,
         _ => return Err("give --side once, or twice to compare two builds".into()),
     };
@@ -1081,6 +1080,7 @@ mod tests {
         assert!(!copied_index.exists());
         assert!(source.join("index/index.db").is_file());
         assert!(!log.exists());
+        assert!(!out.join("before").exists());
     }
 
     #[test]

@@ -87,10 +87,7 @@ pub fn run(
                 break started.elapsed().as_secs_f64();
             }
             if !unit.running() {
-                return Err(format!(
-                    "the daemon exited before its first read: {}",
-                    unit::log_after(&run.log, 0)
-                ));
+                return Err(format!("the daemon exited before its first {phase} read"));
             }
             if started.elapsed() > Duration::from_secs(600) {
                 return Err("the daemon answered status but no read within 600 s".into());
