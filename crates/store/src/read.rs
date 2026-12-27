@@ -1405,6 +1405,10 @@ impl Reader<'_> {
                 ))
             })?;
             let conn = &started.latest().conn;
+            // Release inspects the attached databases. Running that query
+            // after BEGIN would pin the next snapshot before the writer
+            // we are about to wait for has committed.
+            crate::search::publication::release(conn)?;
             conn.execute_batch("ROLLBACK; BEGIN")?;
             vectors.take();
             self.functions.end_snapshot();
@@ -1414,7 +1418,6 @@ impl Reader<'_> {
             self.annotation_history_ready.borrow_mut().clear();
             self.alternate_session.replace(None);
             self.resident_seen.borrow_mut().clear();
-            crate::search::publication::release(conn)?;
         }
         Ok(())
     }

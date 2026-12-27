@@ -244,6 +244,11 @@ fn nested_readers_keep_distinct_consistent_reads_when_connections_are_reused() {
     let reused = pool.reader().unwrap();
     assert_eq!(reused.status().unwrap().sessions, 1);
     assert_eq!(first.status().unwrap().sessions, 0);
+
+    first.restart().unwrap();
+    fixture.write("later", prose("later", 1, 2_000, "after restart"));
+    assert_eq!(first.status().unwrap().sessions, 2);
+    assert_eq!(reused.status().unwrap().sessions, 1);
 }
 
 #[test]
