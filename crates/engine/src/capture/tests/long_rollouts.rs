@@ -279,8 +279,11 @@ fn a_rewrite_changed_back_is_compared_with_what_was_stored() {
 fn damage_to_stored_bytes_is_reported_by_the_whole_comparison() {
     for restarts in [false, true] {
         let mut long = Long::stored();
+        let number = long.home.count(&format!(
+            "SELECT min(number) AS n FROM inputs.chain WHERE input='{INPUT}'"
+        ));
         let engine = long.engine();
-        let chain = engine.archive.stored_chain(INPUT, 1, 5 << 20).unwrap();
+        let chain = engine.archive.stored_chain(INPUT, number, 5 << 20).unwrap();
         let first = &chain.extents().unwrap()[0];
         let segment = engine.blobs.root().join(first.segment());
         let mut bytes = std::fs::read(&segment).unwrap();

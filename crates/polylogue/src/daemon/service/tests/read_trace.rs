@@ -150,7 +150,7 @@ fn trace_credits_the_exact_conversations_in_an_imported_export() {
     for step in &trace.chain {
         let TraceStep::InputRecord {
             input,
-            chain: 1,
+            chain,
             start,
             end,
             route: Route::Export,
@@ -166,7 +166,9 @@ fn trace_credits_the_exact_conversations_in_an_imported_export() {
             stated_message.as_ref().unwrap().to_string(),
             "chatgpt:shared"
         );
-        let bytes = reader.stored_range(input, 1, *start, *end, &blobs).unwrap();
+        let bytes = reader
+            .stored_range(input, *chain, *start, *end, &blobs)
+            .unwrap();
         let original: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let session = stated_session.as_ref().unwrap().to_string();
         assert_eq!(

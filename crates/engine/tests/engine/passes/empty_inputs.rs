@@ -24,7 +24,7 @@ fn an_older_inputs_parse_prefix_does_not_commit_a_late_append_early() {
     let captured = w.count("SELECT length AS n FROM inputs.revision WHERE kind='appended'");
     assert!(captured > first.len() as i64 && captured <= (first.len() + later.len()) as i64);
     assert_eq!(
-        w.count("SELECT length AS n FROM inputs.revision WHERE number=2"),
+        w.count("SELECT length AS n FROM inputs.revision ORDER BY number DESC LIMIT 1"),
         (first.len() + later.len()) as i64
     );
     let mut expected = vec!["original message"; 10];
@@ -61,7 +61,7 @@ fn empty_live_inputs_keep_observations_and_later_appends_without_empty_extents()
     assert!(e.run_until_idle().unwrap().errors.is_empty());
     assert_eq!(w.texts("empty"), ["first actual message"]);
     assert_eq!(
-        w.count("SELECT count(*) AS n FROM inputs.revision WHERE chain=1"),
+        w.count("SELECT count(*) AS n FROM inputs.revision GROUP BY input, chain"),
         2
     );
     assert_eq!(
@@ -73,7 +73,7 @@ fn empty_live_inputs_keep_observations_and_later_appends_without_empty_extents()
     fs::write(w.file("empty.jsonl"), "").unwrap();
     assert!(e.run_until_idle().unwrap().errors.is_empty());
     assert_eq!(
-        w.count("SELECT count(*) AS n FROM inputs.observation WHERE kind='back' AND revision IS NULL AND chain=1 AND length=0"),
+        w.count("SELECT count(*) AS n FROM inputs.observation WHERE kind='back' AND revision IS NULL AND chain=(SELECT number FROM inputs.chain) AND length=0"),
         1
     );
     assert_eq!(w.count("SELECT count(*) AS n FROM inputs.revision"), 2);
@@ -97,10 +97,11 @@ fn empty_live_inputs_keep_observations_and_later_appends_without_empty_extents()
     let inputs = reader.known_inputs(&e.config.machine).unwrap();
     assert_eq!(inputs.len(), 1);
     let input = &inputs[0];
+    let chain = w.count("SELECT number AS n FROM inputs.chain");
     let store = polylogue_store::paths::HomePaths::of(&w.root).blobs();
     assert_eq!(
         reader
-            .stored_chain(&input.input_id, 1, first.len() as u64)
+            .stored_chain(&input.input_id, chain, first.len() as u64)
             .unwrap()
             .read_range(&store, 0, first.len() as u64)
             .unwrap(),

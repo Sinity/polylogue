@@ -943,26 +943,27 @@ fn a_cut_down_newer_chatgpt_export_keeps_the_fuller_exports_path() {
         );
         let shown = reader
             .query(
-                "SELECT i.id AS input,p.chain,p.message_id,p.session_id
+                "SELECT i.id AS input,p.chain=c.number AS its_chain,p.message_id,p.session_id
                  FROM message m JOIN message_parse p ON p.pk=m.statement_pk
-                 JOIN input_key i ON i.pk=p.input_pk WHERE m.id='chatgpt:answer'",
+                 JOIN input_key i ON i.pk=p.input_pk
+                 JOIN inputs.chain c ON c.input=i.id WHERE m.id='chatgpt:answer'",
                 &[],
             )
             .unwrap();
         assert_eq!(
             shown,
             [
-                json!({"input": cut_input, "chain": 1, "message_id": "chatgpt:answer",
+                json!({"input": cut_input, "its_chain": 1, "message_id": "chatgpt:answer",
                     "session_id": "chatgpt:run"})
             ],
             "{case}"
         );
         let donors = reader
             .query(
-                "SELECT r.field_group,i.id AS input,p.chain,p.message_id,p.session_id
+                "SELECT r.field_group,i.id AS input,p.chain=c.number AS its_chain,p.message_id,p.session_id
                  FROM message m JOIN message_route r ON r.message_pk=m.pk
                  JOIN message_parse p ON p.pk=r.statement_pk
-                 JOIN input_key i ON i.pk=p.input_pk
+                 JOIN input_key i ON i.pk=p.input_pk JOIN inputs.chain c ON c.input=i.id
                  WHERE m.id='chatgpt:answer' ORDER BY r.field_group",
                 &[],
             )
@@ -970,7 +971,7 @@ fn a_cut_down_newer_chatgpt_export_keeps_the_fuller_exports_path() {
         assert_eq!(
             donors,
             [
-                json!({"field_group": "parent", "input": fuller_input, "chain": 1,
+                json!({"field_group": "parent", "input": fuller_input, "its_chain": 1,
                     "message_id": "chatgpt:answer", "session_id": "chatgpt:run"})
             ],
             "{case}"

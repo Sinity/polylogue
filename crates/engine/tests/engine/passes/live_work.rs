@@ -599,7 +599,7 @@ fn files_never_read_are_stored_newest_first_whatever_tool_wrote_them() {
     let order: Vec<i64> = archive
         .prepare(
             "SELECT r.file_mtime_ns / 1000000000 FROM input i
-             JOIN revision r ON r.input = i.id AND r.number = 1
+             JOIN revision r ON r.input = i.id AND r.kind = 'first'
              ORDER BY i.rowid",
         )
         .unwrap()
