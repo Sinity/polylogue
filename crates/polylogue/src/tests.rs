@@ -156,6 +156,9 @@ fn every_catalog_key_changes_an_output() {
             &[("embed.provider", "voyage")],
             provider_output,
         ),
+        ("command.classes", r#"{"cargo test":"review"}"#, &[], |s| {
+            format!("{:?}", s.get("command.classes"))
+        }),
         (
             "plan.claude-code",
             r#"{"name":"max-20x","origin":"claude-code","cycle_anchor_day":1,"price_nusd":200000000000,"budget":null}"#,

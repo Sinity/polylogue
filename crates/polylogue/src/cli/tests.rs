@@ -566,6 +566,7 @@ fn help_for_a_command_and_for_views_answers_without_the_daemon() {
             "tree",
             "changes",
             "live",
+            "time",
             "raw",
             "trace",
             "compare",

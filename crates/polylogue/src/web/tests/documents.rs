@@ -307,8 +307,8 @@ fn the_rows_api_takes_added_columns() {
             .map(|column| column["name"].as_str().unwrap())
             .collect();
         assert_eq!(
-            &columns[columns.len() - 3..],
-            ["messages", "cost", "rank"],
+            &columns[columns.len() - 4..],
+            ["messages", "cost", "rank", "found_in"],
             "{raw}"
         );
         assert_eq!(reply["rows"][0]["messages"], 1, "{raw}");

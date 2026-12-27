@@ -96,7 +96,7 @@ fn a_note_reads_as_its_text_and_leads_to_its_page_target_and_revisions() {
 fn every_view_the_switcher_offers_and_every_item_link_answers() {
     let r = reader();
     rt().block_on(async {
-        for (page, offered) in [("/s/claude-code:s1", 8), ("/m/claude-code:u1", 5)] {
+        for (page, offered) in [("/s/claude-code:s1", 9), ("/m/claude-code:u1", 5)] {
             let body = ok(&r, page).await;
             let views = hrefs_in(&body, "<nav class=\"read-views\"", "</nav>");
             assert_eq!(views.len(), offered, "{page}: {views:?}");

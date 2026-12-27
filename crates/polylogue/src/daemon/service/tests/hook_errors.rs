@@ -9,8 +9,7 @@ fn message_id(item: &ReadItem) -> polylogue_model::MessageId {
     else {
         panic!("message header must name its stored message")
     };
-    // A header's reference is its message; only block sources name a containing message.
-    assert_eq!(item.source.message, None, "{item:?}");
+    assert_eq!(item.source.message.as_ref(), Some(&id), "{item:?}");
     id
 }
 fn mcp_page(archive: &polylogue_store::paths::HomePaths, arguments: serde_json::Value) -> ReadPage {

@@ -320,7 +320,14 @@ fn a_request_deadline_ends_its_vector_wait() {
     let answer = vector_query().within(&limit).answer(&daemon.daemon);
     crate::test_answers::ok(crate::test_answers::listing(loading.finish()));
     assert_eq!(answer.exit_code(), 7, "{answer:?}");
-    assert_eq!(limit.stage(), Some("vector wait"));
+    assert!(
+        limit
+            .stage_timings()
+            .iter()
+            .any(|(stage, spent)| *stage == "vector wait" && *spent >= Duration::from_millis(500)),
+        "{:?}",
+        limit.stage_timings()
+    );
     match answer.outcome {
         command_surface::Outcome::Error(error) => {
             assert_eq!(error.code.as_deref(), Some("deadline_exceeded"));
