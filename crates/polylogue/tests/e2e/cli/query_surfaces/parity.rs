@@ -507,7 +507,7 @@ fn morrow_interval_clocks_agree_across_transports() {
         &morrow.home,
         &morrow.dir.path().join("config"),
     );
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     let mut mcp = Mcp::start(&env);
     let read = request(
         "intervals",
