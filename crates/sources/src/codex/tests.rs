@@ -490,7 +490,7 @@ fn commands_a_script_ran_are_recovered_as_calls() {
     else {
         panic!()
     };
-    assert_eq!(*outcome, ToolOutcome::Ok);
+    assert_eq!(*outcome, ToolOutcome::ExitZero);
     assert_eq!(output.as_deref(), Some("a\nb"));
     let Block::ToolResult { outcome, .. } = &msgs[2].blocks[0] else {
         panic!()
@@ -710,7 +710,7 @@ fn rollouts_from_2025_have_a_header_and_bare_items() {
     let Block::ToolResult { outcome, .. } = &msgs[3].blocks[0] else {
         panic!()
     };
-    assert_eq!(*outcome, ToolOutcome::Ok);
+    assert_eq!(*outcome, ToolOutcome::ExitZero);
     assert_eq!(
         step.output.sessions[0].started,
         polylogue_model::Timestamp::parse_rfc3339("2025-08-11T16:59:28.000Z")
@@ -2215,7 +2215,7 @@ fn a_scripts_command_that_ends_in_a_later_turn_keeps_its_command_and_output() {
         assert!(matches!(&commands[0].blocks[0],
             Block::ToolCall { command: Some(command), .. } if command == "make orchard"));
         assert!(matches!(&commands[0].blocks[1],
-            Block::ToolResult { outcome: ToolOutcome::Ok, output: Some(output), .. } if output == "apples"));
+            Block::ToolResult { outcome: ToolOutcome::ExitZero, output: Some(output), .. } if output == "apples"));
         assert!(
             !messages
                 .iter()

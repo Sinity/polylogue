@@ -6,6 +6,7 @@ use super::running::session_state;
 use crate::daemon::service::{Daemon, Failure, error};
 use crate::hosting::SendFailure;
 use crate::protocol::acts::{ActOutcome, ActReport, NotSentReason};
+use crate::protocol::steps::AnswerStep;
 use command_surface::Answer;
 use polylogue_model::authored::DeliveryFacts;
 use polylogue_model::delivery::Control;
@@ -51,19 +52,49 @@ pub(crate) fn check_allow(
     }))
 }
 
+/// Decide against the question shown on this connection. A free-form
+/// response must never turn into a permission decision or standing grant.
+pub(crate) fn check_answer(
+    d: &Daemon,
+    invocation: &Invocation,
+    session: &SessionId,
+    shown: Option<&crate::live_acts::ShownRequest>,
+    step: &AnswerStep,
+) -> Result<(bool, Option<String>), Failure> {
+    if shown.is_some_and(crate::live_acts::ShownRequest::asks_for_text) {
+        if step.standing || step.reason.is_some() || step.value.trim().is_empty() {
+            return Err(Failure::bad_value(
+                "answer a question with nonempty text without --standing or --reason",
+            ));
+        }
+        check_allow(d, invocation, session, shown)?;
+        return Ok((false, Some(step.value.clone())));
+    }
+    let approve = match step.value.as_str() {
+        "allow" => true,
+        "deny" => false,
+        _ => {
+            return Err(Failure::bad_value(
+                "a permission request takes answer allow or answer deny",
+            ));
+        }
+    };
+    if approve {
+        check_allow(d, invocation, session, shown)?;
+    }
+    Ok((approve, step.reason.clone()))
+}
+
 /// An answer to a session's pending permission request, or, with
 /// `standing`, to the same tool and input whenever it asks next. Accepted
 /// before it reaches the harness; a repeat of the request ID repeats the
 /// accepted answer and its outcome, whatever the session waits on now.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn answer(
     d: &Daemon,
     invocation: &Invocation,
     request_id: &str,
     session: &SessionId,
-    approve: bool,
-    text: Option<String>,
-    standing: bool,
+    step: &AnswerStep,
 ) -> Result<Answer<ActReport>, Failure> {
     let _act: crate::live_acts::ActLock<'_> = d.acts.act_lock(request_id);
     if let Some(record) = accepted_act(d, invocation, request_id, DeliveryEvent::Control)? {
@@ -117,9 +148,8 @@ pub(crate) fn answer(
             None,
         )
     };
-    if approve {
-        check_allow(d, invocation, session, shown.as_ref())?;
-    }
+    let (approve, text) = check_answer(d, invocation, session, shown.as_ref(), step)?;
+    let standing = step.standing;
     if !standing && chosen == Channel::Hook {
         return Ok(error(
             polylogue_model::Code::Refused,

@@ -395,7 +395,7 @@ pub struct SendStep {
     pub attach: Vec<String>,
 }
 
-/// `answer VALUE`: allow or deny what a session is waiting for.
+/// `answer VALUE`: answer a hosted question or decide a permission request.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AnswerStep {

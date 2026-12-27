@@ -579,6 +579,7 @@ fn archived_text_is_escaped_in_the_view() {
     status.notice_rules = Some(crate::protocol::status::NoticeRules::Observed {
         rules: vec![crate::protocol::status::NoticeRule {
             id: "rule-1".into(),
+            held: None,
             name: "\x1b]0;title\x07\x7f".into(),
             query: "since:1d".into(),
             author: "operator".into(),

@@ -113,7 +113,7 @@ The envelope stays nested rather than flattening the arguments into it, so envel
 The server's instructions are [the agent card](../crates/polylogue/src/explain/card.md) from the help renderer, at most
 800 bytes. Each tool's name, access hints, description and input schema are
 generated from the operation table, so the server's `tools/list` reply is
-the exact current list; `help capabilities` gives every operation's reply
+the exact current list (at most 10,000 bytes for the compact JSON array); `help capabilities` gives every operation's reply
 schema. The table above gives what each tool holds.
 
 ### Resources
@@ -151,6 +151,8 @@ When a call carries no `request_id`, the MCP server derives one from `tool ‖ o
 Every reply carries at most three ready calls in `next` chosen from the verb's declared next-call table (the same table the CLI's `next:` lines and the web's actions use, [terminal.md#footers-and-next-lines](terminal.md#footers-and-next-lines)), in the same tool's call shape, to run unchanged. A budgeted page puts its continuation first. An error carries one corrected call plus its candidates. These calls stay under 150 tokens together. A listing's paging calls ([query.md](query.md#replies)) come in addition and are bounded by neither: each holds a cursor as long as the position it resumes.
 
 ## Examples parse
+
+MCP row listings budget 4,000 estimated tokens for projected rows by default. The cost uses compact JSON before formatting, excluding the envelope, references and continuation calls. A single oversized row travels intact. Follow the returned cursor to get the next whole row.
 
 Every MCP call printed anywhere (the server instructions, the tool descriptions, `help` and `help --all`, these pages, footers, and the `next` arrays the end-to-end tasks produce) is parsed by the shared `parse_mcp_call` in one test, and every CLI line printed anywhere by the real line parser. Each operation row's examples (one to four, on the Morrow archive) are the source that help screens and tool descriptions quote.
 

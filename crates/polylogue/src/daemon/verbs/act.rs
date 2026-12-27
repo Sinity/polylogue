@@ -311,7 +311,6 @@ impl Verb for Answer {
     type Step = AnswerStep;
     const ROWS: RowRule = RowRule::Things;
     fn run(step: AnswerStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
-        let approve = approves(&step)?;
         each_session(Self::Step::NAME, selection, call, |session, call| {
             if acts::web_chat::conversation(&session).is_some() {
                 return Ok(acts::web_chat::answer(
@@ -327,15 +326,12 @@ impl Verb for Answer {
                 call.invocation,
                 call.request_id,
                 &session,
-                approve,
-                step.reason.clone(),
-                step.standing,
+                &step,
             )?
             .map(|report| ActReply::Session(Box::new(report))))
         })
     }
     fn would(step: &AnswerStep, selection: &Selection, call: &Call<'_>) -> Result<String, Failure> {
-        let approve = approves(step)?;
         sessions("answer", selection)?
             .iter()
             .map(|session| {
@@ -365,13 +361,9 @@ impl Verb for Answer {
                     if !waiting {
                         return Ok("not waiting on a permission".to_owned());
                     }
-                    let allowed = if approve {
-                        acts::check_allow(call.daemon, call.invocation, session, shown.as_ref())
-                    } else {
-                        Ok(())
-                    };
-                    Ok(match allowed {
-                        Ok(()) => "waiting on a permission".to_owned(),
+                    Ok(match acts::check_answer(call.daemon, call.invocation, session, shown.as_ref(), step) {
+                        Ok(_) if shown.as_ref().is_some_and(crate::live_acts::ShownRequest::asks_for_text) => "waiting on a question".to_owned(),
+                        Ok(_) => "waiting on a permission".to_owned(),
                         Err(refusal) => format!("refused: {}", refusal.error.message),
                     })
                 })?;
@@ -379,17 +371,6 @@ impl Verb for Answer {
             })
             .collect::<Result<Vec<_>, Failure>>()
             .map(|lines| lines.join("\n"))
-    }
-}
-
-/// `allow` approves and `deny` refuses; an answer in words is not built.
-fn approves(step: &AnswerStep) -> Result<bool, Failure> {
-    match step.value.as_str() {
-        "allow" => Ok(true),
-        "deny" => Ok(false),
-        _ => {
-            Err(crate::protocol::not_built("answer with text", "session-control.md#answer").into())
-        }
     }
 }
 

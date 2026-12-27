@@ -332,3 +332,168 @@ fn scope_filters_and_call_addresses_agree_across_transports() {
         assert_eq!(first.snapshot.selection, second.snapshot.selection);
     }
 }
+
+#[test]
+fn morrow_agent_tasks_use_the_three_stdio_tools() {
+    let morrow = polylogue_testkit::Morrow::build(polylogue_testkit::MorrowSet::Main);
+    let env = crate::Fixture::new(
+        &morrow.root,
+        &morrow.home,
+        &morrow.dir.path().join("config"),
+    );
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
+    let mut mcp = Mcp::start(&env);
+    let mut ask = |tool: &str, arguments: Value| {
+        let answer = tool_answer(
+            &mut mcp,
+            tool,
+            json!({"arguments":arguments,"format":"json","deadline":30000}),
+        );
+        assert!(!answer.is_error(), "{answer:?}");
+        value(answer).unwrap()
+    };
+    let read = "polylogue_read";
+    let roots = listing(ask(
+        read,
+        json!({"selection":"sessions where origin:codex","fields":["id"]}),
+    ));
+    assert_eq!(roots["references"], json!([SESSION]));
+    let physical = listing(ask(
+        read,
+        json!({"selection":"sessions where origin:codex physical:true | sort by id","fields":["id"]}),
+    ));
+    assert_eq!(
+        physical["references"],
+        json!([
+            SESSION,
+            "session:codex:01a20000-0006-7000-8000-000000000006"
+        ])
+    );
+    let review = ask(
+        read,
+        json!({"selection":SESSION,"steps":[{"verb":"read","view":"dialogue"}]}),
+    );
+    let page = read_page(review);
+    assert!(
+        read_text(&page.document.items)
+            .contains("Review src/parse.rs for edge cases in weekday handling.")
+    );
+    let errors = listing(ask(
+        read,
+        json!({"selection":"tool_calls where outcome:error"}),
+    ));
+    let failures = errors["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(errors["references"].as_array().unwrap())
+        .map(|(row, reference)| {
+            (
+                row["command"].as_str().unwrap(),
+                reference.as_str().unwrap(),
+            )
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        failures,
+        std::collections::BTreeSet::from([
+            (
+                "cargo test",
+                "block:claude-code:c2000000-0000-4000-8000-000000000008#0"
+            ),
+            (
+                "cargo clippy -- -D warnings",
+                "block:claude-code:c4000000-0000-4000-8000-000000000004#0"
+            ),
+        ])
+    );
+    let finding =
+        json!({"selection":SESSION,"steps":[{"verb":"note","text":"Check the Friday boundary."}]});
+    for repeat in [false, true] {
+        let receipt = ask("polylogue_write", finding.clone());
+        assert_eq!(
+            receipt["reply"]["steps"][0]["outcome"]["reply"]["reply"]["repeat"],
+            repeat
+        );
+    }
+    let notes = listing(ask(
+        read,
+        json!({"selection":"annotations where kind:note"}),
+    ));
+    assert_eq!(notes["count"], 1);
+    // An agent can inspect a proposed action without waking any harness.
+    let preview = ask(
+        "polylogue_act",
+        json!({"selection":SESSION,"dry_run":true,"steps":[{"verb":"send","text":"Review the boundary."}]}),
+    );
+    assert!(preview.to_string().contains("send"), "{preview}");
+    let sent = listing(ask(
+        read,
+        json!({"selection":"deliveries where event:message"}),
+    ));
+    assert_eq!(sent["rows"], json!([]));
+}
+
+#[test]
+fn mcp_listing_budget_pages_at_whole_rows_in_both_directions() {
+    // Each projected text alone is 1,500 tokens. Three exceed the default
+    // budget, while all five fit on a single ordinary 20-row page.
+    let path = |n: usize| format!("/{n}{}", "z".repeat(5998));
+    let dir = tempfile::tempdir().unwrap();
+    let env = crate::Fixture::under(dir.path());
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(home.join(".claude/projects/-p")).unwrap();
+    for n in 1..=5 {
+        let mut event: Value = serde_json::from_str(&polylogue_testkit::claude_user(
+            &format!("m{n}"),
+            &format!("s{n}"),
+            "hello",
+        ))
+        .unwrap();
+        event["cwd"] = json!(path(n));
+        std::fs::write(
+            home.join(format!(".claude/projects/-p/s{n}.jsonl")),
+            format!("{event}\n"),
+        )
+        .unwrap();
+    }
+
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
+    wait_caught_up(&env);
+    let mut mcp = Mcp::start(&env);
+    let mut page = |mut call: Value| {
+        call["format"] = json!("json");
+        let answer = tool_answer(&mut mcp, "polylogue_read", call);
+        listing(value(answer).unwrap())
+    };
+    let mut call = json!({"arguments":{"selection":"sessions | sort by id", "fields":["cwd"]}});
+    let mut pages = Vec::new();
+    for offset in [0, 2, 4] {
+        let reply = page(call.clone());
+        assert_eq!(reply["offset"], offset);
+        let rows = reply["rows"].as_array().unwrap();
+        assert_eq!(
+            rows.len(),
+            if offset == 4 { 1 } else { 2 },
+            "{:?}",
+            rows.iter()
+                .map(|r| r["cwd"].as_str().map(str::len))
+                .collect::<Vec<_>>()
+        );
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row["cwd"], path(offset + i + 1));
+        }
+        call["cursor"] = reply["next"].clone();
+        pages.push(reply);
+    }
+    assert!(call["cursor"].is_null());
+    for i in [2, 1] {
+        call["cursor"] = pages[i]["previous"].clone();
+        assert_eq!(page(call.clone())["rows"], pages[i - 1]["rows"]);
+    }
+    call["cursor"] = Value::Null;
+    call["budget_tokens"] = json!(1);
+    let first = page(call);
+    assert_eq!(first["rows"], json!([{"cwd":path(1)}]));
+    assert!(first["next"].is_string());
+}

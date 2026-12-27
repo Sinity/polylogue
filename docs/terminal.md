@@ -148,6 +148,8 @@ With `--json` the reply has `outcome: "error"` and an `error` object on standard
 
 ## Help
 
+For a command, `polylogue status --help` and `polylogue help status` show the same local topic, including examples. For a nested command use `polylogue dev schema infer -h` or `polylogue help "dev schema infer"`.
+
 `polylogue help` prints the cheatsheet: one terminal screen (at most 24 lines at 100 columns), generated from the operation table and each row's examples; local, in the local class, with no daemon. A verb is shown as it is typed, with the words it takes (`note TEXT`, `edit [TEXT]`); its options are in `help VERB`.
 
 ```text

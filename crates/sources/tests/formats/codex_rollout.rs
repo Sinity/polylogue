@@ -67,7 +67,7 @@ fn outcome(text: &str) -> Value {
 fn exec_output_header_gives_the_exit_code() {
     assert_eq!(
         outcome("Chunk ID: a\nWall time: 1.0 seconds\nProcess exited with code 0\nOutput:\nok"),
-        json!({"kind": "ok"})
+        json!({"kind": "exit_zero"})
     );
     assert_eq!(
         outcome("Chunk ID: a\nWall time: 1.0 seconds\nProcess exited with code 2\nOutput:\nfail"),
@@ -83,7 +83,7 @@ fn exec_output_header_gives_the_exit_code() {
 fn exit_wording_inside_the_command_output_is_not_the_exit_status() {
     let text = "Chunk ID: abc123\nWall time: 5.0 seconds\nProcess exited with code 0\n\
                 Output:\n##[error]Process completed with exit code 1.\nsome CI log tail\n";
-    assert_eq!(outcome(text), json!({"kind": "ok"}));
+    assert_eq!(outcome(text), json!({"kind": "exit_zero"}));
     // No header at all: the marker in the output decides nothing.
     let text = "Chunk ID: a\nWall time: 1.0 seconds\nOutput:\nProcess exited with code 1\n";
     assert_eq!(outcome(text)["kind"], "unknown");
@@ -304,7 +304,7 @@ fn a_structural_timeout_is_an_error() {
 fn json_tool_output_gives_the_exit_code() {
     assert_eq!(
         outcome(r#"{"output":"x","metadata":{"exit_code":0}}"#),
-        json!({"kind": "ok"})
+        json!({"kind": "exit_zero"})
     );
     assert_eq!(
         outcome(r#"{"output":"x","metadata":{"exit_code":3}}"#)["reason"]["detail"],
@@ -342,10 +342,10 @@ fn an_object_output_states_its_status_like_its_string_form() {
             outcome(&value.to_string()),
             "{value}"
         );
-        let failed = value["metadata"]["exit_code"] != json!(0);
+        let zero = value["metadata"]["exit_code"] == json!(0);
         assert_eq!(
-            object_outcome("view_image", value.clone())["kind"] == "ok",
-            !failed,
+            object_outcome("view_image", value.clone())["kind"],
+            if zero { "exit_zero" } else { "error" },
             "{value}"
         );
     }

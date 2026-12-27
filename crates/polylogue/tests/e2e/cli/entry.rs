@@ -175,3 +175,21 @@ fn help_and_version_answer_with_an_unreadable_configuration() {
         assert!(!out.stdout.is_empty(), "{args:?}: {out:?}");
     }
 }
+
+#[test]
+fn command_help_uses_the_topic_with_examples_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = crate::Fixture::under(dir.path());
+    for name in ["status", "dev schema infer", "import"] {
+        let topic = super::cli(&env, &["help", name]);
+        assert!(topic.status.success(), "{topic:?}");
+        assert!(String::from_utf8_lossy(&topic.stdout).contains("Examples:"));
+        for flag in ["--help", "-h"] {
+            let mut args = name.split(' ').collect::<Vec<_>>();
+            args.push(flag);
+            let output = super::cli(&env, &args);
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(output.stdout, topic.stdout, "{args:?}");
+        }
+    }
+}
