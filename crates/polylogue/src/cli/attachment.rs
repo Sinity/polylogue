@@ -16,12 +16,10 @@ use std::process::ExitCode;
 /// `attachment:` reference and its one step is `read`.
 pub(crate) fn reads_attachment(rows: &Rows) -> bool {
     matches!(rows.steps.as_slice(), [Step::Read(_)])
-        && rows.selection.as_deref().is_some_and(|text| {
-            matches!(
-                polylogue_model::Reference::parse(text.trim()),
-                Ok(polylogue_model::Reference::Attachment { .. })
-            )
-        })
+        && rows
+            .selection
+            .as_deref()
+            .is_some_and(crate::protocol::attachment_selection)
 }
 
 /// Reads every range of the attachment and writes it to `path`.

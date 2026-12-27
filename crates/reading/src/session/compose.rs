@@ -491,6 +491,7 @@ fn children(
                     .push(ReadItem {
                         source: Source::record(format!("session:{child}")),
                         kind: ItemKind::Indicator {
+                            time: None,
                             indicator: IndicatorKind::Continues,
                             text: format!("continues {session} ({kind})"),
                             expand: None,
@@ -688,6 +689,7 @@ pub(super) fn runs(
                     reference: format!("message:{original}"),
                     message: Some(original.clone()),
                     block: None,
+                    text_start: None,
                     source_session: Some(part.session.clone()),
                     inherited: part.inherited,
                 }
@@ -773,6 +775,7 @@ pub(super) fn runs(
                             ),
                             message: Some(message),
                             block,
+                            text_start: None,
                             source_session: Some(composed.parts[part].session.clone()),
                             inherited: composed.parts[part].inherited,
                         });

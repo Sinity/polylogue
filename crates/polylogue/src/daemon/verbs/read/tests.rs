@@ -20,21 +20,7 @@ fn an_unknown_format_is_a_bad_value_naming_the_formats() {
         refusal("markdwon"),
         (
             "bad_value".to_owned(),
-            "unknown format `markdwon`; formats are terminal, markdown, html, json and jsonl"
-                .to_owned()
-        )
-    );
-}
-
-/// A designed format whose encoder is not built is refused from the list
-/// of what is not built, naming its page.
-#[test]
-fn a_documented_format_without_an_encoder_is_not_built() {
-    assert_eq!(
-        refusal("citation"),
-        (
-            "not_built".to_owned(),
-            "read --format citation is not built yet; docs/page-text.md#citation-lines designs it"
+            "unknown format `markdwon`; formats are terminal, markdown, html, json, jsonl, csv and citation"
                 .to_owned()
         )
     );

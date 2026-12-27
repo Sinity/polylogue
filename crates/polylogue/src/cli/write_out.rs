@@ -68,7 +68,8 @@ fn default_format(to: Option<&super::line::Destination>) -> Format {
     use super::line::Destination;
     match to {
         Some(Destination::File(path)) => Format::for_file(path),
-        Some(Destination::Dir(_)) => Format::Markdown,
+        Some(Destination::Dir(_)) | Some(Destination::Clipboard) => Format::Markdown,
+        Some(Destination::Browser) => Format::Html,
         _ => Format::Terminal,
     }
 }
@@ -81,11 +82,17 @@ pub(crate) fn line_stream(
     use super::line::Destination;
     let mut call = delivery.request.clone();
     for index in 0..delivery.rows.steps.len() {
-        let (Some(read), Some(to)) = (delivery.read(index), delivery.destination(index)) else {
+        let Some(read) = delivery.read(index) else {
             continue;
         };
+        let to = delivery.destination(index).unwrap_or(&Destination::Stdout);
         let directory = match to {
-            Destination::File(_) => false,
+            Destination::File(_) | Destination::Browser | Destination::Clipboard => false,
+            Destination::Stdout | Destination::Pager
+                if matches!(read.format.as_deref(), Some("csv" | "citation")) =>
+            {
+                false
+            }
             Destination::Dir(_) => true,
             Destination::Stdout | Destination::Pager => continue,
         };
@@ -424,7 +431,9 @@ fn write_read_stream(
                         Format::Jsonl => BundleFormat::Jsonl,
                         Format::Markdown => BundleFormat::Markdown,
                         Format::Html => BundleFormat::Html,
-                        Format::Terminal => return Err(invalid("directory format missing")),
+                        Format::Terminal | Format::Csv | Format::Citation => {
+                            return Err(invalid("a bundle needs json, jsonl, markdown or html"));
+                        }
                     };
                     Sink::Directory(Box::new(
                         bundle::Bundle::new(path, header, package_format).map_err(invalid)?,
@@ -434,7 +443,9 @@ fn write_read_stream(
                         Some(DocumentOutput::File(super::staged_file::StagedFile::new(
                             path,
                         )?))
-                    } else if !json {
+                    } else if !json
+                        || matches!(to, Some(Destination::Browser | Destination::Clipboard))
+                    {
                         // Document stdout stays silent until the stream is validated.
                         Some(DocumentOutput::Stdout(tempfile::tempfile()?))
                     } else {
@@ -559,7 +570,24 @@ fn write_read_stream(
                                 }
                                 DocumentOutput::Stdout(mut output) => {
                                     output.rewind()?;
-                                    io::copy(&mut output, &mut io::stdout().lock())?;
+                                    if let Some(
+                                        to @ (Destination::Browser | Destination::Clipboard),
+                                    ) = delivery.destination(state.offset)
+                                    {
+                                        let html = delivery
+                                            .read(state.offset)
+                                            .and_then(|read| read.format.as_deref())
+                                            .map_or(matches!(to, Destination::Browser), |f| {
+                                                f == "html"
+                                            });
+                                        super::destination::preview(
+                                            to,
+                                            output,
+                                            if html { ".html" } else { ".txt" },
+                                        )?;
+                                    } else {
+                                        io::copy(&mut output, &mut io::stdout().lock())?;
+                                    }
                                 }
                             }
                         }

@@ -92,6 +92,7 @@ fn message_header(annotations: Vec<AnnotationMark>) -> ReadItem {
         source: message_source(None),
         kind: ItemKind::MessageHeader {
             header: Box::new(MessageHeader {
+                role: polylogue_model::Role::Assistant,
                 time: TimeValue::unknown(),
                 author: ValueState::known("model".into()),
                 model: ValueState::NotRecorded,

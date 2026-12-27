@@ -21,6 +21,7 @@ pub(crate) struct Line {
     pub written: Vec<WrittenStep>,
     /// Where the listing goes.
     pub to: Option<Destination>,
+    pub listing_format: Option<polylogue_render::Format>,
     pub stdin: Option<Stdin>,
 }
 /// A step in the order of its words and without the defaults nobody wrote:
@@ -58,23 +59,16 @@ pub(crate) fn first_word_rule(first: &FirstWord) -> (u8, String) {
 pub(crate) enum Destination {
     Stdout,
     Pager,
+    Browser,
+    Clipboard,
     File(PathBuf),
     Dir(PathBuf),
 }
 impl Destination {
     fn parse(text: &str) -> Result<Self, Refusal> {
         Ok(match text {
-            // Destinations the design names, so not file names here.
-            "browser" | "clipboard" => {
-                return Err(Refusal::new(
-                    Code::NotBuilt,
-                    crate::protocol::not_built(
-                        &format!("--to {text}"),
-                        "reading.md#formats-and-destinations",
-                    )
-                    .message,
-                ));
-            }
+            "browser" => Self::Browser,
+            "clipboard" => Self::Clipboard,
             "stdout" => Self::Stdout,
             "pager" => Self::Pager,
             _ if text.ends_with('/') => Self::Dir(text.into()),
@@ -542,6 +536,7 @@ impl Line {
             names_request: false,
             written: vec![],
             to: None,
+            listing_format: None,
             stdin: None,
         }
     }
@@ -673,6 +668,22 @@ pub(crate) fn parse(args: &[String], terminal: bool) -> Result<Line, Refusal> {
     while index < args.len() {
         let listing = parsed.written.is_empty();
         if take_option(args, &mut index, &mut parsed, listing)? {
+            index += 1;
+            continue;
+        }
+        if listing && let ("--format", assigned) = split_option(&args[index]) {
+            let name = value(args, &mut index, assigned)?;
+            parsed.listing_format = Some(match name.as_str() {
+                "csv" => polylogue_render::Format::Csv,
+                "jsonl" => polylogue_render::Format::Jsonl,
+                "html" => polylogue_render::Format::Html,
+                _ => {
+                    return Err(Refusal::new(
+                        Code::BadValue,
+                        "listing formats are csv, jsonl and html",
+                    ));
+                }
+            });
             index += 1;
             continue;
         }
@@ -826,6 +837,45 @@ pub(crate) fn parse(args: &[String], terminal: bool) -> Result<Line, Refusal> {
             Code::BadRequest,
             "standard input can be read once per line",
         ));
+    }
+    use polylogue_render::Format as Output;
+    if parsed.listing_format.is_some() && (!parsed.written.is_empty() || parsed.json()) {
+        return Err(Refusal::new(
+            Code::BadRequest,
+            "put --format after read for a reading, or use it alone on a listing",
+        ));
+    }
+    if parsed.written.is_empty() && !parsed.json() {
+        parsed.listing_format = parsed.listing_format.or_else(|| match parsed.to.as_ref()? {
+            Destination::Browser => Some(Output::Html),
+            Destination::File(path) => match Output::for_file(path) {
+                f @ (Output::Csv | Output::Html | Output::Jsonl) => Some(f),
+                _ => None,
+            },
+            _ => None,
+        });
+        // Only a plain message selection requests prose. Projections and
+        // aggregate queries keep exactly the columns bound by the query.
+        if parsed.listing_format == Some(Output::Csv)
+            && parsed.request.arguments.fields.is_empty()
+            && let Some(selection) = parsed.request.arguments.selection.as_deref()
+            && let Ok(query) = polylogue_query::parse(selection)
+            && matches!(query.source,polylogue_query::ast::Source::Unit{unit,..} if unit=="messages")
+            && query.transforms.is_empty()
+            && query.attach.is_empty()
+        {
+            parsed.request.arguments.steps.push(Step::Read(Box::new(
+                crate::protocol::steps::ReadStep {
+                    format: Some("csv".into()),
+                    ..Default::default()
+                },
+            )));
+            parsed.written.push(WrittenStep {
+                step: serde_json::json!({"verb":"read","format":"csv"}),
+                to: parsed.to.take(),
+            });
+            parsed.listing_format = None;
+        }
     }
     let steps = parsed.request.arguments.steps.as_slice();
     if parsed.first == FirstWord::Verb

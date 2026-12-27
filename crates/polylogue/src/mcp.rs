@@ -306,6 +306,39 @@ async fn run(
     Ok((text, answer))
 }
 
+/// Only a complete, verified raster can be displayed. A continuation
+/// remains an ordinary byte reply, never a partial image.
+fn attachment_image(answer: &Answer<Value>) -> Option<Value> {
+    use base64::Engine as _;
+    let line = answer.value()?;
+    if line["kind"] != "steps" {
+        return None;
+    }
+    let [step] = line["reply"]["steps"].as_array()?.as_slice() else {
+        return None;
+    };
+    let reply = &step["outcome"]["reply"];
+    if reply["kind"] != "attachment" {
+        return None;
+    }
+    let page: crate::protocol::line::BytePage =
+        serde_json::from_value(reply["reply"].clone()).ok()?;
+    if page.offset != 0 || page.next.is_some() || page.size == 0 {
+        return None;
+    }
+    let mime = page.descriptor?.source.media_type?;
+    if !polylogue_render::html::inline_media_type(&mime) {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&page.content_base64)
+        .ok()?;
+    if bytes.len() as u64 != page.size || polylogue_model::BlobHash::of(&bytes) != page.blob {
+        return None;
+    }
+    Some(serde_json::json!({"type":"image","mimeType":mime,"data":page.content_base64}))
+}
+
 /// A tool answer as the MCP result ([`command_surface::mcp_tool_result`]).
 /// A call refused before it reached an operation is a `bad_request` answer
 /// carrying the same text.
@@ -318,7 +351,14 @@ fn tool_result(answer: Result<Reply, String>, format: command_surface::Format) -
         (text, answer)
     });
     let result = command_surface::mcp_tool_result(format, text, &answer);
-    let content = serde_json::from_value(result["content"].clone())
+    let mut blocks = result["content"].clone();
+    if !answer.is_error()
+        && let Some(image) = attachment_image(&answer)
+        && let Some(items) = blocks.as_array_mut()
+    {
+        items.push(image);
+    }
+    let content = serde_json::from_value(blocks)
         .expect("the shared MCP result's content matches the transport schema");
     // The constructors mark the result complete for peers of newer protocols.
     let mut reply = if result["isError"] == true {

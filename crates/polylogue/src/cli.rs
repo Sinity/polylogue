@@ -6,6 +6,7 @@ pub(crate) mod attachment;
 pub(crate) mod calling_process;
 pub mod changes;
 pub(crate) mod completion;
+mod destination;
 pub(crate) mod follow;
 pub(crate) mod line;
 pub mod local;

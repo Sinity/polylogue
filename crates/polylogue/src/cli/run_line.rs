@@ -653,9 +653,9 @@ impl<'a> Delivery<'a> {
         delivery.streaming = !rows.explain
             && !rows.dry_run
             && rows.steps.iter().enumerate().any(|(index, step)| {
-                matches!(step, Step::Read(read) if read.follow
+                matches!(step, Step::Read(read) if read.follow || matches!(read.format.as_deref(),Some("csv"|"citation"))
                     || matches!(delivery.destination(index),
-                        Some(Destination::File(_) | Destination::Dir(_))))
+                        Some(Destination::File(_) | Destination::Dir(_) | Destination::Browser | Destination::Clipboard)))
             });
         delivery.may_rank = !matches!(
             line.first,
@@ -847,10 +847,36 @@ pub(crate) fn output(
     let offset = state.offset;
     match line {
         LineAnswer::Listing(found) => {
+            if let Some(format) = delivery.line.and_then(|line| line.listing_format) {
+                let result = match found.as_ref() {
+                    crate::protocol::query::Answer::Rows(rows) => super::destination::listing(
+                        rows,
+                        answer,
+                        client,
+                        delivery.listing(),
+                        format,
+                    )
+                    .map_err(|error| crate::protocol::failure(Code::Io, error.to_string())),
+                    _ => Err(crate::protocol::failure(
+                        Code::BadRequest,
+                        "table export needs a row selection",
+                    )),
+                };
+                if let Err(error) = result {
+                    super::fail_with(client.output, false, &error, &[]);
+                    return *state.local_exit.get_or_insert(error.kind.exit_code());
+                }
+                return answer.exit_code();
+            }
             let eligible = terminal()
                 && !matches!(
                     delivery.listing(),
-                    Some(Destination::File(_) | Destination::Dir(_))
+                    Some(
+                        Destination::File(_)
+                            | Destination::Dir(_)
+                            | Destination::Browser
+                            | Destination::Clipboard
+                    )
                 );
             if eligible {
                 crate::row_numbers::invalidate(&client.paths, &client.archive);
@@ -1037,6 +1063,10 @@ fn text_output(
                 Code::BadRequest,
                 "a text reply needs a file destination",
             ));
+        }
+        Some(dest @ (Destination::Browser | Destination::Clipboard)) => {
+            super::destination::preview(dest, io::Cursor::new(text.as_bytes()), ".txt")
+                .map(|()| false)
         }
         Some(Destination::Pager) => super::paged::show(text, client, true),
         // On a terminal, output longer than the screen goes to the pager.

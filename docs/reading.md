@@ -122,6 +122,10 @@ A word without a level means its fullest. Tool output cut to head and tail marks
   Logical-root reads reuse these same physical marks for the root and each joined continuation or resume, in the existing composition order. Previously read parts are skipped independently: reading a continuation never consumes an unread root, and a later root append remains unread even when its continuation was already read. An inherited prefix belongs to the physical reading that includes it; it does not consume the ancestor's separate mark. Inline spawned children keep their separate read semantics. Each next/previous call retains the first page's accepted set of bounds, including absent marks, across newer acknowledgements, appends and daemon restart. No logical-root annotation identity is created. Files, pipes, streams and HTTP GETs preserve the same bounds without acknowledging display. Query-row progress and web visibility acknowledgements remain unfinished; the latter is a separate POST behavior.
 - Re-reading what came before the last compaction: `polylogue self read --until compaction`, over MCP `{"arguments": {"selection": "self", "steps": [{"verb": "read", "until": "compaction"}]}}`.
 
+## As it stood
+
+`polylogue session:claude-code:s1 read --at 2026-03-01T10:00:00Z` selects the attached annotations at the specified time. A local read position also works. Inspecting a historical transcript does not advance the current seen mark or add a read run. The transcript still comes from the current composed index. It cannot establish the exact bytes captured by that date or what the model saw.
+
 ## Paging and budgets
 
 | Caller | Default |
@@ -155,19 +159,31 @@ A format encodes a reading or a row table. It never selects content, and it esca
 | `terminal` | the default on a terminal: the 16 ANSI colours only while standard output is a terminal and `NO_COLOR` is unset, control characters escaped (`\x1b`), the terminal's width; piped output has no escape codes |
 | `markdown` | the default for `.md` files: `## HH:MM author` headings, tool lines as list items, output in code blocks whose backtick run is longer than any run inside, thinking in `<details>`; in archived text, heading markers at line start (`#`, setext `=` and `-` underlines) are escaped with a backslash and `<`, `>`, `&` are written as entities, so raw HTML stays text; a table cell also escapes `\|` and stays on one line; for a page, its working copy ([page-working-copy.md](page-working-copy.md#the-format)) |
 | `html` | the default for `.html` files: the same structure, all archived text and attributes escaped, no inline handlers or `javascript:` URLs; self-contained (inline CSS, no scripts), honouring `prefers-color-scheme` with the shared visual tokens ([web-shell](https://github.com/Sinity/polylogue-sinex-common/blob/master/crates/web-shell/README.md)), archived Markdown rendered with raw HTML disabled; the web reader embeds the fragment form |
-| `jsonl` | one message per line for a reading; for a bundle, every record in one file |
+| `csv` | RFC 4180 tables, also selected by a `.csv` file. A plain message selection or transcript read gives session ID, message ID, recorded role, UTC timestamp and visible text blocks joined by LF. This prose table omits tools, attachments and other non-text items. Use JSONL or a bundle for the full reading. |
+| `citation` | one footnote per nonempty verbatim message text block (alternate renderings and generated notices are omitted), with the quotation as a JSON string, source byte span and BLAKE3 hash |
+| `jsonl` | one header, item or footer per line for a reading, one object per row for a listing; for a bundle, every record in one file |
 | `json` | directory bundles, one file per session ([Writing out](#writing-out)) |
 | `bytes` | attachments, hash-checked ([Attachments](#attachments)) |
 
 `--json` on any line is the typed reply itself; `--format json` is the bundle encoding. `help` states the two meanings.
 
-**Destinations** (`--to`, CLI only; MCP and HTTP refuse it with a typed error). A format a destination cannot carry is refused with the reason, never silently re-rendered. `--to` works on the listing too: rows to a file. `--format citation`, `--to clipboard` and `--to browser` are refused as not built.
+**Destinations** (`--to`, CLI only; MCP and HTTP refuse it with a typed error). A format a destination cannot carry is refused with the reason, never silently re-rendered. `--to` works on the listing too: rows to a file. Use `--to clipboard` for local clipboard tools (wl-copy, xclip or pbcopy) or `--to browser` for a private local HTML file opened with xdg-open. The preview path is printed on stderr and stays available after the viewer starts. The CLI passes no archive text as shell commands.
+
+```sh
+polylogue messages --format csv
+polylogue messages --fields role,id,at --to report.csv
+polylogue 'messages where "zone" repo:morrow' read --format citation
+```
+
+Listing exports use the query's ordered columns, including `| fields role,id` or `--fields role,id`. The client follows the returned page calls in order and writes the header once. A failed continuation leaves an existing destination file intact. CSV timestamps use UTC, nested cells use compact JSON, negative numbers remain numeric, and missing and null cells are `\U` and `\N`. Empty text is `""`. A leading apostrophe protects text beginning with a backslash, apostrophe, spreadsheet formula operator (including after whitespace), tab or line break. Remove this one protective character when reading the original text. JSONL preserves the typed values directly.
+
+Compaction indicators carry the event time and its recorded accuracy. Unknown clocks appear as `--:--`.
 
 | Destination | Delivers |
 |---|---|
 | `stdout` | the default off a terminal |
 | `pager` | the default on a terminal for output longer than the screen ([terminal.md](terminal.md#output)) |
-| `FILE` | one document in the named format, else by the file's extension (`.html` or `.htm` HTML with its whole page, `.json`, `.jsonl`, anything else Markdown), encoded as items arrive into a private temporary sibling, then synced and renamed over `FILE` after validated completion; symlinks are resolved and the existing mode stays; a failed read leaves the old file intact |
+| `FILE` | one document in the named format, else by the file's extension (`.html` or `.htm` HTML with its whole page, `.csv` CSV, `.json`, `.jsonl`, anything else Markdown), encoded as items arrive into a private temporary sibling, then synced and renamed over `FILE` after validated completion; symlinks are resolved and the existing mode stays; a failed read leaves the old file intact |
 | `DIR` | a bundle ([Writing out](#writing-out)) |
 
 ### Writing out
@@ -213,7 +229,7 @@ How attachments appear in a transcript is [transcripts.md](transcripts.md#attach
 - When a slot declares several possible bodies, choose one with `--input ID`, even if only one is available here. A refusal lists the available choices. If several revisions of one input match, each choice includes its observation as `ID@OBSERVATION`.
 - A message composed from several statements can draw its blocks from different ones. Each attachment uses the statement that supplied its block and its original block and attachment positions. A cursor follows that same choice and expires if the supplying statement, eligible bodies or their evidence change.
 - On the CLI, `polylogue attachment:claude-code:01JC4F2A#0 read --to ~/tmp/plot.png` reads every range and writes the exact bytes through a temporary file that replaces the target only once the length and hash agree.
-- Over MCP, an image comes back as MCP image content; other bytes come back as base64 pages, each sized so its encoded text fits the budget and each carrying its `next`.
+- Over MCP, a complete hash-checked raster in one byte page also appears as image content. Larger images and other attachments travel as base64 pages with a continuation until the last page.
 - Over HTTP the bytes come back with their media type.
 - Missing or corrupt bodies are refused with the attachment's availability; reading never serves bytes whose hash does not match.
 

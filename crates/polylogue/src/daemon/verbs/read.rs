@@ -175,11 +175,6 @@ pub(super) fn check(step: &ReadStep) -> Result<Option<Format>, Failure> {
         .as_deref()
         .map(|name| {
             Format::parse(name).ok_or_else(|| match name {
-                "citation" => crate::protocol::not_built(
-                    "read --format citation",
-                    "page-text.md#citation-lines",
-                )
-                .into(),
                 "bytes" => Failure::bad_value(
                     "--format bytes reads an attachment's bytes: select attachment:MESSAGE#N",
                 ),
@@ -245,7 +240,11 @@ pub(crate) fn page(
     fixed_run: Option<polylogue_model::RunId>,
     call: &Call<'_>,
 ) -> Result<Answer<ReadPage>, Failure> {
-    let history = if fixed_run.is_none()
+    // Inspecting a past transcript must not advance current reading state.
+    let historical_transcript = request.options.at.is_some()
+        && request.options.view == polylogue_model::read::View::Transcript;
+    let history = if !historical_transcript
+        && fixed_run.is_none()
         && request.cursor.is_none()
         && !polylogue_reading::is_object_read(&request)
     {
@@ -273,7 +272,8 @@ pub(crate) fn page(
     let (page, marks) = polylogue_reading::page(&reader, call.daemon, &request, &context, history)
         .map_err(|error| failure(error, &request, context.invocation().accepted_request()))?;
     use polylogue_model::authorship::Channel;
-    if !marks.is_empty()
+    if !historical_transcript
+        && !marks.is_empty()
         && call.caller.allows_read_effects
         && matches!(call.caller.channel(), Channel::Cli | Channel::Mcp)
     {
