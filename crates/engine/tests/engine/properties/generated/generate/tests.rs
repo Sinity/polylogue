@@ -67,7 +67,7 @@ fn cases(activity: &Activity, files: &[File], schedule: &Schedule) -> BTreeSet<&
                     .flat_map(|r| &r.parts)
                     .filter_map(|p| match p {
                         ActivityPart::Text(t) | ActivityPart::Thinking(t) => Some(t.as_str()),
-                        ActivityPart::Call { .. } => None,
+                        ActivityPart::Call { .. } | ActivityPart::Tool { .. } => None,
                     })
                     .collect(),
                 _ => Vec::new(),

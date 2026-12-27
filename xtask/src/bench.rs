@@ -4,7 +4,9 @@
 //! draws nested, deterministic samples from it. `census` describes a real
 //! archive from a settled index, `slice` draws a checked, representative
 //! part of it from a read-only snapshot (`archive_sample.rs`), and `synth`
-//! writes a synthetic population shaped like a census (`synth.rs`). The workloads (`cold`,
+//! writes a synthetic population shaped like a census (`synth.rs`), or like
+//! the profile `fit` makes of one. `case` writes one pathology at a chosen
+//! size and `exponent` tells how costs grow with it (`case.rs`). The workloads (`cold`,
 //! `restart`, `reindex`, `reparse`, `appends`, `start`) drive the shipped `polylogue`
 //! binary as a black box through its command line and `status --json`, its
 //! daemon in a transient systemd unit under the run's limits. Each run
@@ -17,6 +19,7 @@
 //! through every client.
 mod appends;
 mod archive_sample;
+mod case;
 mod cold;
 mod compare;
 mod hook;
@@ -230,17 +233,30 @@ pub enum BenchCommand {
     /// Read a settled index of an archive and the archive's inputs into a
     /// census: every session's size and shape, which inputs state which
     /// sessions, lineage links, and every input's bytes, history and
-    /// compression (counts and identifiers only). With `--against`, compare
+    /// compression, and the order, timing and sizes of what happens inside
+    /// each session (counts and identifiers only). With `--against`, compare
     /// the census of an index built from a slice with the population's.
     Census(archive_sample::CensusArgs),
     /// Draw a representative slice of an archive from its census, check its
     /// distributions against the population's, and copy it out of a
     /// read-only snapshot into a new archive home without an index.
     Slice(archive_sample::SliceArgs),
+    /// Make a profile that can leave the machine out of a census: only
+    /// aggregates at least five session families support, judged by
+    /// held-out families. Or, with `--against`, check a census against a
+    /// profile, failing when they differ.
+    Fit(archive_sample::FitArgs),
     /// Generate a synthetic population shaped like a census, written as a
     /// source sample in OUT/NAME: Claude Code, Codex and hook spool files
     /// in its home and a ChatGPT export, with neutral text.
     Synth(synth::SynthArgs),
+    /// Write one behaviour that makes readers slow, at a chosen size: a
+    /// growing file, a prefix copied by resumes, one huge output, or one
+    /// image attached again and again.
+    Case(case::CaseArgs),
+    /// How a workload's costs grow with its sample, from runs at two or
+    /// more sizes. Fails when one grows faster than `--limit` allows.
+    Exponent(case::ExponentArgs),
     Cold(cold::ColdArgs),
     Restart(cold::RestartArgs),
     /// Record how the files under a home grow, sizes and times only.
@@ -483,6 +499,26 @@ pub fn execute(options: Bench) -> ExitCode {
             .map(|report| print(&report)),
         BenchCommand::Census(a) => archive_sample::census(&a).map(|v| print(&v)),
         BenchCommand::Slice(a) => archive_sample::slice(&a).map(|v| print(&v)),
+        BenchCommand::Fit(a) => archive_sample::fit(&a).and_then(|(report, differing)| {
+            print(&report);
+            if differing.is_empty() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "differs from the profile: {}",
+                    differing.join(", ")
+                ))
+            }
+        }),
+        BenchCommand::Case(a) => case::run(&a).map(|v| print(&v)),
+        BenchCommand::Exponent(a) => case::exponents(&a).and_then(|(report, above)| {
+            print(&report);
+            if above.is_empty() {
+                Ok(())
+            } else {
+                Err(format!("grows faster than the limit: {}", above.join(", ")))
+            }
+        }),
         BenchCommand::Synth(a) => synth::run(&a).map(|v| print(&v)),
         BenchCommand::Cold(a) => Workload::Cold(a)
             .run(None, None, None)

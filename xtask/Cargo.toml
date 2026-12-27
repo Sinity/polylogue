@@ -12,6 +12,7 @@ hashed-blobs.workspace = true
 devkit.workspace = true
 libc.workspace = true
 notify.workspace = true
+polylogue-model.workspace = true
 polylogue-sandbox.workspace = true
 polylogue-sources.workspace = true
 polylogue-testkit.workspace = true

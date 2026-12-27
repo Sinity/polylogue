@@ -60,16 +60,23 @@ impl Weighted {
 
     /// The smallest value whose cumulative share reaches `q`.
     pub fn quantile(&self, q: f64) -> Option<f64> {
+        self.quantiles(&[q]).first().map(|(_, v)| *v)
+    }
+
+    /// `quantile` for each of `qs`, which are in order. Empty without values.
+    pub fn quantiles(&self, qs: &[f64]) -> Vec<(f64, f64)> {
         let values = self.sorted();
         let total: f64 = values.iter().map(|(_, w)| w).sum();
-        let mut seen = 0.0;
-        for (value, weight) in &values {
-            seen += weight;
-            if seen >= q * total - 1e-9 * total {
-                return Some(*value);
-            }
-        }
-        values.last().map(|(v, _)| *v)
+        let (mut seen, mut i) = (0.0, 0);
+        qs.iter()
+            .filter_map(|&q| {
+                while i + 1 < values.len() && seen + values[i].1 < q * total - 1e-9 * total {
+                    seen += values[i].1;
+                    i += 1;
+                }
+                values.get(i).map(|(v, _)| (q, *v))
+            })
+            .collect()
     }
 }
 

@@ -164,6 +164,11 @@ impl Activity {
 }
 
 fn blocks(body: &Body, results: &BTreeMap<&str, bool>) -> Vec<BlockView> {
+    let outcome = |id: &str| match results.get(id) {
+        Some(false) => CallOutcome::Ok,
+        Some(true) => CallOutcome::Error,
+        None => CallOutcome::Unknown,
+    };
     match body {
         Body::Prompt(text) => vec![BlockView::Text(text.clone())],
         Body::Compaction { summary, .. } => vec![BlockView::Text(summary.clone())],
@@ -177,11 +182,13 @@ fn blocks(body: &Body, results: &BTreeMap<&str, bool>) -> Vec<BlockView> {
                     id: id.clone(),
                     tool: "Bash".into(),
                     command: Some(command.clone()),
-                    outcome: Some(match results.get(id.as_str()) {
-                        Some(false) => CallOutcome::Ok,
-                        Some(true) => CallOutcome::Error,
-                        None => CallOutcome::Unknown,
-                    }),
+                    outcome: Some(outcome(id)),
+                },
+                ActivityPart::Tool { id, name, .. } => BlockView::Call {
+                    id: id.clone(),
+                    tool: name.clone(),
+                    command: None,
+                    outcome: Some(outcome(id)),
                 },
             })
             .collect(),

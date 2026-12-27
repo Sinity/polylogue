@@ -40,7 +40,12 @@ pub(super) fn write(plan: &Plan, chats: &[&Component], out: &mut Out) -> Result<
         let mut mapping = Map::new();
         let mut previous = root.clone();
         let mut ids = vec![root.clone()];
-        let sizes = text::split(&mut rng, session.text_bytes, session.messages as usize);
+        let sizes = {
+            let weights: Vec<f64> = (0..session.messages)
+                .map(|_| text::exponential(&mut rng))
+                .collect();
+            text::split(session.text_bytes, &weights)
+        };
         let mut at = session.start_ms as f64 / 1000.0;
         let mut nodes = Vec::new();
         for (i, size) in sizes.into_iter().enumerate() {

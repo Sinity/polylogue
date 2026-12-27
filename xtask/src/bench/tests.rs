@@ -1414,13 +1414,15 @@ fn replay_waits_for_each_final_file_and_times_only_observed_writes() {
     db.execute_batch(
         "CREATE TABLE observation(
         path_bytes BLOB, file_inode INTEGER, file_length INTEGER, file_ctime_ns INTEGER,
-        length INTEGER, commit_number INTEGER)",
+        length INTEGER, commit_number INTEGER, id TEXT, input TEXT);
+        CREATE TABLE revision(input TEXT, kind TEXT, length INTEGER, file_ctime_ns INTEGER,
+        commit_number INTEGER)",
     )
     .unwrap();
     let capture = |path: &Path, commit: i64| {
         let file = fs::metadata(path).unwrap();
         db.execute(
-            "INSERT INTO observation VALUES (?1, ?2, ?3, ?4, ?3, ?5)",
+            "INSERT INTO observation VALUES (?1, ?2, ?3, ?4, ?3, ?5, NULL, NULL)",
             rusqlite::params![
                 path.as_os_str().as_encoded_bytes(),
                 file.ino() as i64,
