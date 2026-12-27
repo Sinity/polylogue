@@ -820,7 +820,12 @@ fn ranked_pages_continue_over_the_vectors_the_first_page_ranked() {
     let mut cursor = first["next"].as_str().map(str::to_owned);
     // Every other text gains a vector, loaded fresh for each later page.
     let newer = vectors_for(&w, |_| true);
-    assert!(newer.pin().parse::<i64>().unwrap() > first_vectors.pin().parse::<i64>().unwrap());
+    assert!(first_vectors.pinned(&newer.pin()).is_none());
+    assert_eq!(
+        newer.pinned(&first_vectors.pin()).unwrap().pin(),
+        first_vectors.pin()
+    );
+    assert!(cursor.is_some(), "the listing must exercise continuation");
     let near = |_: &str| Ok(std::sync::Arc::clone(&newer));
     while let Some(next) = cursor {
         let mut request = ask(text);

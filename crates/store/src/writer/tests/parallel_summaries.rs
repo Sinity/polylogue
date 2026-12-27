@@ -216,6 +216,15 @@ fn pending_transcript_rejects_a_background_write_from_an_earlier_pending_cycle()
     // Drive the conflicting write directly to exercise the writer's token
     // wait independently of the workers' shared commit.
     let conn = fixture.archive.open_index_read().unwrap();
+    // Reuse the original position and mark count. Moving to an older page
+    // would let the same pass compute the new cycle after rejecting the old one.
+    let (observed, marked): (Option<i64>, i64) = conn
+        .query_row(
+            "SELECT observed_at, marked FROM summary_pending",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
     assert_eq!(
         Pass::for_archive(&fixture.archive)
             .run(
@@ -238,13 +247,22 @@ fn pending_transcript_rejects_a_background_write_from_an_earlier_pending_cycle()
             .unwrap();
     let tx = conn.unchecked_transaction().unwrap();
     tx.execute(
-        "INSERT INTO summary_pending(session_pk, from_order, waiting_since) VALUES (?1, X'', ?2)",
-        params![first.session_pk, i64::MAX],
+        "INSERT INTO summary_pending(session_pk, from_order, observed_at, marked)
+         VALUES (?1, X'', ?2, ?3)",
+        params![first.session_pk, observed, marked],
     )
     .unwrap();
     tx.commit().unwrap();
+    // Queue the next pass before releasing the stale write, so an automatic
+    // pass cannot consume the mark ahead of the counted request.
+    let (reply, result) = sync_channel(1);
+    sender
+        .index
+        .send(IndexWriterMessage::Summarize(reply, None))
+        .unwrap();
+    assert!(sender.flush_rows().unwrap().errors.is_empty());
     background.release();
-    assert_eq!(fixture.writer.summarize().unwrap(), 1);
+    assert_eq!(result.recv().unwrap().unwrap(), 1);
     assert_eq!(read().entries, first.entries);
 }
 
