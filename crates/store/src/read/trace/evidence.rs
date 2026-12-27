@@ -1,5 +1,6 @@
 //! Call and result are distinct observations. Neither binds the source
 //! session to a Git identity or proves which edits reached the index.
+mod git;
 use super::*;
 use crate::places::attribution::Checkouts;
 use crate::row::Columns as _;
@@ -60,10 +61,10 @@ impl Reader<'_> {
                 .collect();
             let direct = !script
                 && stages.len() == 1
-                && matches!(
+                && (matches!(
                     git.first().map(String::as_str),
-                    Some("commit" | "cherry-pick" | "revert" | "show")
-                )
+                    Some("commit" | "cherry-pick" | "revert")
+                ) || command.as_deref().is_some_and(git::inspection))
                 && outcome == "ok"
                 && exit_code.is_none_or(|c| c == 0);
             let pair = if direct {
@@ -80,7 +81,10 @@ impl Reader<'_> {
                     ..
                 }) = result.map(|r| &r.block)
                 && outcome.stored() == CallOutcome::Ok
-                && git.first().is_some_and(|stage| stage != "show")
+                && matches!(
+                    git.first().map(String::as_str),
+                    Some("commit" | "cherry-pick" | "revert")
+                )
             {
                 reported_commits = crate::summary::links::committed(output);
             }
@@ -102,18 +106,22 @@ impl Reader<'_> {
             if direct
                 && let Some(pair) = pair.as_ref()
                 && let Some(result) = result
-                && let Some((command, stdout)) = polylogue_sources::claude_code::blocks::bash_stdout(
-                    &pair.call.block,
-                    &result.block,
+                && let Some((command, stdout)) =
+                    polylogue_sources::claude_code::blocks::bash_stdout(
+                        &pair.call.block,
+                        &result.block,
+                    )
+                    .or_else(|| {
+                        polylogue_sources::codex::exec_output(&pair.call.block, &result.block)
+                    })
+                && let Some(step) = git::observation(
+                    command,
+                    stdout,
+                    source_ref(&pair.call.source)?,
+                    source_ref(&result.source)?,
                 )
-                && let Some((commit, parents)) = inspect_commit(command, stdout)
             {
-                card.chain.push(TraceStep::CommitObject {
-                    call: source_ref(&pair.call.source)?,
-                    result: source_ref(&result.source)?,
-                    commit,
-                    parents,
-                });
+                card.chain.push(step);
             }
             let places = call_directories(
                 ToolAction::from_name(&action).unwrap_or(ToolAction::Other),
@@ -241,25 +249,4 @@ fn matching_patch(call: &Block, result: &Block, line: usize, content: &str) -> O
         }
         _ => None,
     }
-}
-
-fn inspect_commit(command: &str, stdout: &str) -> Option<(String, Vec<String>)> {
-    let id = command.strip_prefix("git show -s --format=%H%x20%P ")?;
-    if !matches!(id.len(), 40 | 64) || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut fields = stdout
-        .strip_suffix('\n')
-        .unwrap_or(stdout)
-        .split_ascii_whitespace();
-    if !fields.next()?.eq_ignore_ascii_case(id) {
-        return None;
-    }
-    let parents = fields
-        .map(|p| {
-            (p.len() == id.len() && p.bytes().all(|b| b.is_ascii_hexdigit()))
-                .then(|| p.to_ascii_lowercase())
-        })
-        .collect::<Option<Vec<_>>>()?;
-    Some((id.to_ascii_lowercase(), parents))
 }

@@ -74,3 +74,68 @@ fn an_appended_codex_prompt_mirror_keeps_its_occurrence_and_rebuilds_identically
         assert_eq!(read(), appended);
     }
 }
+
+#[test]
+fn codex_delivery_changes_only_the_completed_submission_across_reopen_and_rebuild() {
+    use polylogue_model::{PromptKind, WrittenBy};
+    let home = ClaudeHome::new();
+    let dir = home.home.join(".codex/sessions/2026/03/01");
+    fs::create_dir_all(&dir).unwrap();
+    let mut file = fs::File::create(dir.join("rollout-2026-03-01T10-00-00-inbox.jsonl")).unwrap();
+    let session = SessionId::parse("codex:inbox").unwrap();
+    let header = json!({"type":"session_meta","payload":{"id":"inbox","source":"cli"}});
+    let text = "Message from agent:codex:peer (delivery:note-0, annotation:note):\nPlease review.";
+    let prompt = |id: &str| {
+        json!({"type":"response_item","payload":{
+        "type":"message","role":"user","id":id,
+        "internal_chat_message_metadata_passthrough":{"turn_id":"turn","content_item_kinds":["user.text"]},
+        "content":[{"type":"input_text","text":text}]}})
+    };
+    let completion = |id: &str| {
+        json!({"type":"event_msg","payload":{
+        "type":"item_completed","thread_id":"inbox","turn_id":"turn",
+        "item":{"type":"UserMessage","id":"different-item","client_id":id,
+        "content":[{"type":"text","text":text}]},"completed_at_ms":42}})
+    };
+    writeln!(
+        file,
+        "{header}\n{}\n{}\n{}",
+        prompt("paste"),
+        completion("manual"),
+        prompt("queued")
+    )
+    .unwrap();
+    let read = |capture, human: u64| {
+        let (mut engine, _lock) = home.engine(1 << 20);
+        engine.config.captures = capture;
+        let result = engine.run_until_idle().unwrap();
+        assert!(result.errors.is_empty(), "{result:?}");
+        home.read(|reader| {
+            let counts = reader.query(
+                "SELECT message_count,human_prompt_count FROM session WHERE id='codex:inbox'",
+                &[],
+            )?;
+            assert_eq!(
+                counts,
+                [json!({"message_count":2,"human_prompt_count":human})]
+            );
+            reader.messages(&session, false)
+        })
+    };
+    let early = read(true, 2);
+    assert_eq!(early.len(), 2);
+    assert!(early.iter().all(|m| WrittenBy::of(m) == WrittenBy::Human));
+    writeln!(file, "{}", completion("note-0")).unwrap();
+    let after = read(true, 1);
+    assert_eq!(after.len(), 2);
+    assert_eq!(after[0], early[0]);
+    assert_eq!(after[1].id, early[1].id);
+    assert_eq!(after[1].prompt_kind, Some(PromptKind::Model));
+    assert_eq!(after[1].attrs["delivery_id"], "note-0");
+    assert_eq!(
+        after.iter().map(WrittenBy::of).collect::<Vec<_>>(),
+        [WrittenBy::Human, WrittenBy::Model]
+    );
+    delete_index(&home.root);
+    assert_eq!(read(false, 1), after);
+}
