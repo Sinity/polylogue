@@ -34,3 +34,14 @@ fn export_needs_a_paired_cost_increase_with_an_interval() {
     report["figures"][0]["figure"] = json!("messages");
     assert!(!regression(&report));
 }
+
+#[test]
+fn export_distinguishes_failed_status_older_daemons_and_empty_recorders() {
+    let failed = recording(&json!({"outcome":"error","error":{"message":"secret"}})).unwrap_err();
+    assert!(failed.contains("status --details"));
+    assert!(!failed.contains("secret"));
+    let old = recording(&json!({"value":{"pid":7}})).unwrap_err();
+    assert!(old.contains("predate"));
+    let empty = recording(&json!({"value":{"flight":{"samples":[]}}})).unwrap_err();
+    assert!(empty.contains("no samples yet"));
+}

@@ -302,7 +302,7 @@ fn a_read_file_encodes_during_transfer_and_publishes_only_after_completion() {
         ..footer.clone()
     };
     for (ending, failure) in [
-        (None, Some("daemon went away before it answered")),
+        (None, Some("connection closed before the final answer")),
         (Some(&mismatched), Some("counts disagree")),
         (Some(&footer), None),
     ] {

@@ -41,7 +41,19 @@ fn write(out: &Path, name: &str, value: &Value) -> Result<(), String> {
 pub(super) fn flight(out: &Path) -> Result<(), String> {
     let status: Value =
         serde_json::from_reader(std::io::stdin().lock()).map_err(|e| e.to_string())?;
-    capture(out, &status["value"]["flight"])
+    capture(out, recording(&status)?)
+}
+
+fn recording(status: &Value) -> Result<&Value, String> {
+    let value = status.get("value").filter(|v| v.is_object()).ok_or(
+        "no status reply to export. Run `polylogue status --details --json` and check its outcome",
+    )?;
+    let flight = value.get("flight").filter(|v|v.is_object()).ok_or(
+        "no flight recorder in this reply. Run `polylogue status --details --json`. If flight is absent there, the running daemon may predate recording")?;
+    if flight["samples"].as_array().is_some_and(Vec::is_empty) {
+        return Err("the recorder has no samples yet. After more requests, retry `polylogue status --details --json | cargo xtask bench flight --out DIR`".into());
+    }
+    Ok(flight)
 }
 
 pub(super) fn regression(report: &Value) -> bool {
