@@ -31,7 +31,7 @@ pub const SUMMARY_TABLES_VERSION: u32 = 7;
 /// `places.rs`: how statements about directories compose over time.
 pub const PLACES_VERSION: u32 = 1;
 /// `summary/live.rs`: what live events make of running sessions.
-pub const LIVE_VERSION: u32 = 1;
+pub const LIVE_VERSION: u32 = 2;
 /// `writer/capture.rs`, `stored_chains.rs`: what catch-up takes from
 /// inputs.db rows and paths, including which paths an origin reads.
 pub const CAPTURE_FACTS_VERSION: u32 = 4;

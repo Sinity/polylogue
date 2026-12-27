@@ -21,6 +21,8 @@ fn process(
         ended_at: ended,
         role: role.into(),
         tool_call: call.map(str::to_owned),
+        ended_by: ended.map(|_| "exit".into()),
+        used: Err("not read here".into()),
     }
 }
 
@@ -157,6 +159,42 @@ fn the_live_card_states_what_is_absent() {
         panic!("a live card");
     };
     assert_eq!(waits_on, ValueState::known("question".to_owned()));
+}
+
+/// A process the watcher stopped following is not said to have ended, and
+/// its use is shown with storage apart from what its calls moved.
+#[test]
+fn a_process_shows_what_it_used_and_whether_its_exit_was_seen() {
+    let now = 10 * MIN;
+    let used = polylogue_model::read::ProcessUse {
+        counters: polylogue_model::live::usage::Counters {
+            logical_read_bytes: Some(3 << 20),
+            storage_read_bytes: Some(0),
+            ..Default::default()
+        },
+        shared: true,
+        read_at: 9 * MIN,
+    };
+    let left = super::process(
+        &ProcessRow {
+            ended_by: Some("harness_exited".into()),
+            used: Ok(used.clone()),
+            ..process(12, "child", &["serve"], Some(4 * MIN), None)
+        },
+        now,
+    );
+    assert_eq!(
+        left.state,
+        ValueState::known("last watched 6m ago · in /work/tide".to_owned())
+    );
+    assert_eq!(left.used, ValueState::known(used));
+    let unread = super::process(&process(13, "child", &["x"], None, None), now);
+    assert_eq!(
+        unread.used,
+        ValueState::Unavailable {
+            reason: "not read here".into()
+        }
+    );
 }
 
 /// A stale session says why it is stale, with the time the process went.

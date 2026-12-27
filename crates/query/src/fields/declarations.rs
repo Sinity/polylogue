@@ -1174,6 +1174,55 @@ macro_rules! polylogue_field_declarations {
                     "provider-reported tool duration in milliseconds; unknown when absent",
                 )
                 => Rule::NONE.sql("{t}.reported_duration_ms"),
+            ToolCallsLogicalReadBytes = f(
+                    ToolCalls,
+                    "logical_read_bytes",
+                    Number,
+                    "bytes read calls returned, from the page cache, pipes and terminals as well as storage, by the harness process and children it waited for during the call",
+                )
+                => Rule::NONE.sql_fn(|a| tool_call_used(a, "logical_read_bytes")),
+            ToolCallsLogicalWriteBytes = f(
+                    ToolCalls,
+                    "logical_write_bytes",
+                    Number,
+                    "bytes passed to write calls, whatever they went to, by the harness process and children it waited for during the call",
+                )
+                => Rule::NONE.sql_fn(|a| tool_call_used(a, "logical_write_bytes")),
+            ToolCallsStorageReadBytes = f(
+                    ToolCalls,
+                    "storage_read_bytes",
+                    Number,
+                    "bytes the kernel fetched from storage, by the harness process and children it waited for during the call",
+                )
+                => Rule::NONE.sql_fn(|a| tool_call_used(a, "storage_read_bytes")),
+            ToolCallsStorageWriteBytes = f(
+                    ToolCalls,
+                    "storage_write_bytes",
+                    Number,
+                    "bytes it caused to be sent to storage, by the harness process and children it waited for during the call",
+                )
+                => Rule::NONE.sql_fn(|a| tool_call_used(a, "storage_write_bytes")),
+            ToolCallsCpuTime = f(
+                    ToolCalls,
+                    "cpu_time",
+                    Duration,
+                    "processor time of the harness process and children it waited for during the call",
+                )
+                => Rule::NONE.sql_fn(|a| tool_call_used(a, "cpu_ms")),
+            ToolCallsIoAttribution = v(
+                    ToolCalls,
+                    "io_attribution",
+                    &["exclusive", "overlapped", "shared", "unmeasured"],
+                    "what else the figures can include: nothing known, another call of the session, or another session in the same process",
+                )
+                => Rule::NONE.sql_fn(tool_call_io_attribution),
+            ToolCallsIoUnavailable = f(
+                    ToolCalls,
+                    "io_unavailable",
+                    Substring,
+                    "why it has no I/O figures",
+                )
+                => Rule::NONE.sql_fn(tool_call_io_unavailable),
             ToolCallsFirstSeen = f(
                     ToolCalls,
                     "first_seen",
@@ -1538,7 +1587,7 @@ macro_rules! polylogue_field_declarations {
                     "when the watcher first saw it",
                 )
                 => Rule::NONE.sql("{r}.started_at"),
-            ProcessesEndedAt = f(Processes, "ended_at", Time, "when the watcher saw it exit")
+            ProcessesEndedAt = f(Processes, "ended_at", Time, "when it was seen gone or watched no longer (ended_by)")
                 => Rule::NONE.sql("{r}.ended_at"),
             ProcessesRole = v(
                     Processes,
@@ -1554,6 +1603,97 @@ macro_rules! polylogue_field_declarations {
                     "the tool call it started during: between that call's start and its result",
                 )
                 => Rule::NONE.sql_fn(processes_tool_call),
+            ProcessesLogicalReadBytes = f(
+                    Processes,
+                    "logical_read_bytes",
+                    Number,
+                    "bytes read calls returned, from the page cache, pipes and terminals as well as storage; includes children it waited for",
+                )
+                => Rule::NONE.sql_fn(|a| process_used(a, "logical_read_bytes")),
+            ProcessesLogicalWriteBytes = f(
+                    Processes,
+                    "logical_write_bytes",
+                    Number,
+                    "bytes passed to write calls, whatever they went to; includes children it waited for",
+                )
+                => Rule::NONE.sql_fn(|a| process_used(a, "logical_write_bytes")),
+            ProcessesReadCalls = f(
+                    Processes,
+                    "read_calls",
+                    Number,
+                    "read calls made; includes children it waited for",
+                )
+                => Rule::NONE.sql_fn(|a| process_used(a, "read_calls")),
+            ProcessesWriteCalls = f(
+                    Processes,
+                    "write_calls",
+                    Number,
+                    "write calls made; includes children it waited for",
+                )
+                => Rule::NONE.sql_fn(|a| process_used(a, "write_calls")),
+            ProcessesStorageReadBytes = f(
+                    Processes,
+                    "storage_read_bytes",
+                    Number,
+                    "bytes the kernel fetched from storage; includes children it waited for",
+                )
+                => Rule::NONE.sql_fn(|a| process_used(a, "storage_read_bytes")),
+            ProcessesStorageWriteBytes = f(
+                    Processes,
+                    "storage_write_bytes",
+                    Number,
+                    "bytes it caused to be sent to storage; includes children it waited for",
+                )
+                => Rule::NONE.sql_fn(|a| process_used(a, "storage_write_bytes")),
+            ProcessesCancelledWriteBytes = f(
+                    Processes,
+                    "cancelled_write_bytes",
+                    Number,
+                    "storage writes counted but dropped before they were written; includes children it waited for",
+                )
+                => Rule::NONE.sql_fn(|a| process_used(a, "cancelled_write_bytes")),
+            ProcessesCpuTime = f(
+                    Processes,
+                    "cpu_time",
+                    Duration,
+                    "processor time, user and system; includes children it waited for",
+                )
+                => Rule::NONE.sql_fn(|a| process_used(a, "cpu_ms")),
+            ProcessesResidentBytes = f(
+                    Processes,
+                    "resident_bytes",
+                    Number,
+                    "the most memory resident at any reading, not the true peak",
+                )
+                => Rule::NONE.sql_fn(process_resident_bytes),
+            ProcessesCountersAt = f(
+                    Processes,
+                    "counters_at",
+                    Time,
+                    "when its counters were last read",
+                )
+                => Rule::NONE.sql_fn(process_counters_at),
+            ProcessesIoAttribution = v(
+                    Processes,
+                    "io_attribution",
+                    &["exclusive", "shared", "unmeasured"],
+                    "whether its figures are this session's alone or another session ran in the process as well",
+                )
+                => Rule::NONE.sql_fn(process_io_attribution),
+            ProcessesIoUnavailable = f(
+                    Processes,
+                    "io_unavailable",
+                    Substring,
+                    "why it has no I/O figures",
+                )
+                => Rule::NONE.sql_fn(process_io_unavailable),
+            ProcessesEndedBy = v(
+                    Processes,
+                    "ended_by",
+                    &["exit", "harness_exited", "session_ended"],
+                    "whether it was seen gone, or only watched no longer because the harness or the session ended",
+                )
+                => Rule::NONE.sql_fn(|a| a.expand("{r}.ended_by")),
             FeedKind = v(
                     Feed,
                     "kind",
