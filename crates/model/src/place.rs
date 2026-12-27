@@ -229,6 +229,121 @@ pub fn call_directories(
     found
 }
 
+/// The directories a command names for Git: where it starts, every `cd` and
+/// every `git -C`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitDirectories {
+    /// Absolute paths in the order the command names them, each once.
+    pub named: Vec<String>,
+    /// Git runs in a directory the command's text does not give: a variable,
+    /// a substitution, `--git-dir`.
+    pub unresolved: bool,
+}
+
+/// The directories `command`, started in `cwd`, names for Git. This reads
+/// names only: whether anything happened in one is for its own log to say.
+pub fn git_directories(cwd: Option<&str>, command: &str) -> GitDirectories {
+    let mut found = GitDirectories::default();
+    let mut at = cwd.and_then(|cwd| resolve(None, cwd));
+    let mut name = |directory: &Option<String>| {
+        if let Some(directory) = directory
+            && !found.named.contains(directory)
+        {
+            found.named.push(directory.clone());
+        }
+    };
+    name(&at);
+    let mut unresolved = false;
+    for stage in lines_of(command) {
+        match stage.program.as_str() {
+            "cd" | "pushd" => {
+                let target = stage.args.iter().find(|arg| !arg.starts_with('-'));
+                at = target.and_then(|target| resolve(at.as_deref(), target));
+                name(&at);
+            }
+            "popd" => at = None,
+            "git" => {
+                let mut within = at.clone();
+                let mut args = stage.args.iter();
+                while let Some(arg) = args.next().filter(|arg| arg.starts_with('-')) {
+                    match arg.as_str() {
+                        "-C" => {
+                            within = args.next().and_then(|dir| resolve(within.as_deref(), dir));
+                        }
+                        "-c" | "--namespace" => _ = args.next(),
+                        _ if arg.starts_with("--git-dir") || arg.starts_with("--work-tree") => {
+                            within = None;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                unresolved |= within.is_none();
+                name(&within);
+            }
+            _ => {}
+        }
+    }
+    found.unresolved = unresolved;
+    found
+}
+
+/// The stages of a command, those of a script's lines included. Heredoc
+/// bodies are data and are left out.
+fn lines_of(command: &str) -> Vec<PipelineCommand> {
+    if let Line::Stages(_) = parse(command) {
+        return effective_commands(command);
+    }
+    let command = without_heredocs(command);
+    if let Line::Stages(_) = parse(&command) {
+        return effective_commands(&command);
+    }
+    command
+        .split(['\n', ';'])
+        .map(|line| {
+            let mut line = line.trim();
+            while let Some(rest) = ["do ", "then ", "else ", "{", "("]
+                .iter()
+                .find_map(|word| line.strip_prefix(word))
+            {
+                line = rest.trim_start();
+            }
+            line.trim_end_matches([')', '}', ' '])
+        })
+        .flat_map(effective_commands)
+        .collect()
+}
+
+/// A command without its heredocs: neither the bodies nor the redirections.
+/// One whose end is missing is left as it is.
+fn without_heredocs(command: &str) -> String {
+    let mut out = String::new();
+    let mut lines = command.lines();
+    while let Some(line) = lines.next() {
+        let Some((before, rest)) = line.split_once("<<").filter(|(_, r)| !r.starts_with('<'))
+        else {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        };
+        let word = rest.trim_start_matches('-').trim_start();
+        let end = word
+            .find(|c: char| c.is_whitespace() || ";|&)<>".contains(c))
+            .unwrap_or(word.len());
+        let delimiter = word[..end].trim_matches(['\'', '"', '\\']);
+        let mut body = lines.clone();
+        if !delimiter.is_empty() && body.any(|line| line.trim_start_matches('\t') == delimiter) {
+            lines = body;
+            out.push_str(before);
+            out.push_str(&word[end..]);
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
 /// Programs whose arguments that start with `/` are not file paths.
 const TEXT_PROGRAMS: &[&str] = &["echo", "printf", "gh", "curl"];
 /// Programs whose first operand is a pattern or a script.

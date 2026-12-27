@@ -4,8 +4,11 @@
 
 use super::{Cell, Connection, Key, Result, Rows};
 use crate::content::{ContentRange, Reader};
-use crate::summary::live::{SESSION_END, SESSION_ENDED, UsageRow, ended_by, usage_rows};
+use crate::summary::live::{
+    SESSION_END, SESSION_ENDED, UsageRow, ended_by, usage_rows, window_cells,
+};
 use polylogue_model::Json;
+use polylogue_model::live::head_log::OpenWindows;
 use polylogue_model::live::usage::RunningCalls;
 use polylogue_model::live::{self, LiveFacts};
 use rusqlite::params;
@@ -18,6 +21,8 @@ pub(super) struct Live {
     pub processes: Rows,
     pub readings: Rows,
     pub calls: Rows,
+    pub windows: Rows,
+    pub moves: Rows,
 }
 
 /// One process, named by its boot, its PID and its start.
@@ -40,6 +45,9 @@ pub(super) fn live(conn: &Connection, pk: i64) -> Result<Live> {
     let mut running = RunningCalls::default();
     let mut readings = Rows::new();
     let mut calls = Rows::new();
+    let mut open = OpenWindows::default();
+    let mut windows = Rows::new();
+    let mut moves = Rows::new();
     let mut content = Reader::default();
     let mut statement = conn.prepare_cached(&format!(
         "SELECT e.id, e.session_order, e.kind, e.at, s.content_group,
@@ -87,6 +95,18 @@ pub(super) fn live(conn: &Connection, pk: i64) -> Result<Live> {
             let values = cells.split_off(1);
             rows.entry(cells).or_insert(values);
         }
+        for window in open.apply(&kind, at, &data) {
+            let (mut row, entries) = window_cells(&window, &key);
+            let values = row.split_off(2);
+            if windows.contains_key(&row) {
+                continue;
+            }
+            windows.insert(row, values);
+            for mut entry in entries {
+                let values = entry.split_off(3);
+                moves.insert(entry, values);
+            }
+        }
         process(&mut processes, &kind, at, &data, key);
     }
     let text = (facts != LiveFacts::default())
@@ -97,6 +117,8 @@ pub(super) fn live(conn: &Connection, pk: i64) -> Result<Live> {
         intervals,
         readings,
         calls,
+        windows,
+        moves,
         processes: processes
             .into_iter()
             .map(|((boot, pid, start), p)| {

@@ -378,6 +378,11 @@ fn summaries(w: &WriterArchive) -> Json {
              ORDER BY s.id, commit_hash",
         ),
         (
+            "pages",
+            "SELECT s.id, u.url FROM session_url u JOIN session s ON s.pk = u.session_pk
+             ORDER BY s.id, url",
+        ),
+        (
             "pulls",
             "SELECT s.id, l.repo, l.number, l.url, l.evidence FROM pull_request_link l
              JOIN session s ON s.pk = l.session_pk ORDER BY s.id, l.repo, l.number",

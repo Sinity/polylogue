@@ -410,9 +410,9 @@ fn both_prompt_payload_spellings_preserve_the_same_session_and_paste_evidence() 
 
 /// What version 2 stored of a line's fields says what version 3 would, so
 /// the lines written before it are not read again. Version 2's declaration
-/// was this one without the harness's counters.
+/// was this one without the harness's counters and the HEAD logs.
 #[test]
-fn lines_without_harness_counters_take_the_new_version_unread() {
+fn lines_without_what_version_3_keeps_take_it_unread() {
     let line = |extra: Json| {
         let mut line = json!({"event_id":"one","event":"Stop","provider":"codex",
             "session_id":"session","at_ns":1,"boot_id":"boot","later":"unknown",
@@ -437,12 +437,11 @@ fn lines_without_harness_counters_take_the_new_version_unread() {
         let mut held: Vec<bool> = (0..places.len())
             .map(|bit| now.held[bit / 8] & (1 << (bit % 8)) != 0)
             .collect();
-        let added = places
-            .iter()
-            .position(|(path, _)| path == "/harness_usage")
-            .unwrap();
-        places.remove(added);
-        held.remove(added);
+        for added in ["/harness_usage", "/head_log"] {
+            let added = places.iter().position(|(path, _)| path == added).unwrap();
+            places.remove(added);
+            held.remove(added);
+        }
         let mut bits = vec![0_u8; held.len().div_ceil(8)];
         for (bit, _) in held.iter().enumerate().filter(|(_, held)| **held) {
             bits[bit / 8] |= 1 << (bit % 8);
@@ -460,6 +459,13 @@ fn lines_without_harness_counters_take_the_new_version_unread() {
     assert_eq!(held.record_kind, *kind);
     assert_eq!(
         fields.restate(&version_2(&held), unexpected.clone()),
-        Some((held, unexpected))
+        Some((held, unexpected.clone()))
     );
+    // Version 2 kept a line's HEAD logs only as an unexpected value, so such a
+    // line is read again.
+    let (held, _) = line(json!({"head_log": {"logs": []}}));
+    let mut with_log = unexpected;
+    with_log[0].path = "/head_log".into();
+    with_log[0].json_type = polylogue_model::JsonType::Object;
+    assert_eq!(fields.restate(&version_2(&held), with_log), None);
 }
