@@ -153,6 +153,16 @@ impl Archive {
         &self.paths
     }
 
+    /// The last fill of an index measured from empty to its end.
+    pub fn last_fill(&self) -> Result<Option<crate::run_state::Fill>> {
+        crate::run_state::last_fill(&self.paths.run_state())
+    }
+
+    /// Keeps `fill` as the last one.
+    pub fn record_fill(&self, fill: &crate::run_state::Fill) -> Result<()> {
+        crate::run_state::record_fill(&self.paths.run_state(), fill)
+    }
+
     /// The latest recorded discovery walk per machine, outside any index read.
     pub fn source_walks(&self) -> Result<Vec<polylogue_model::capture::FileWalk>> {
         self.paths.source_walks()

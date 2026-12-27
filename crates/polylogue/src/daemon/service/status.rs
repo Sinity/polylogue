@@ -674,6 +674,9 @@ fn compose(
         fill_from_snapshot(d, &mut status, snapshot, details, now, &mut problems);
         status.caught_up = settled && snapshot.commits_read >= d.writer().commits_made();
     }
+    if let Some(fill) = &status.loop_status.slow_fill {
+        problems.push(format!("filling the index will take {}", fill.words()));
+    }
     // First, so the headline says it whatever else is wrong.
     if let Some(stall) = &status.loop_status.capture_stalled {
         problems.insert(0, headline::capture_stalled(stall, now));

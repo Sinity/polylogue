@@ -204,6 +204,32 @@ fn a_problem_that_needs_the_machine_changed_leads_a_rebuild() {
     assert_eq!(of(&status, [note.clone(), denied], 0).words, note);
 }
 
+/// While the full index is built beside the serving one, the headline says
+/// how far that one is.
+#[test]
+fn an_index_built_beside_the_serving_one_leads_with_its_own_progress() {
+    let daemon = crate::test_daemon::start("synthetic source");
+    let words = |left_seconds| {
+        daemon.daemon.status.update(|status| {
+            status.second_index = Some(polylogue_engine::SecondIndex {
+                parsed_bytes: 41_500,
+                stored_bytes: 100_000,
+                left_seconds,
+            });
+        });
+        status_of(&daemon).headline.words
+    };
+    let progress = "building the full index beside the serving one: 41% of the stored bytes parsed";
+    assert_eq!(
+        words(None),
+        format!("{progress} · not enough yet to say how long")
+    );
+    assert_eq!(
+        words(Some(2_100)),
+        format!("{progress} · about 35 min left")
+    );
+}
+
 /// Capture that stands still leads the headline, and nothing is up to date.
 #[test]
 fn stalled_capture_leads_the_headline() {

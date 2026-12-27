@@ -164,6 +164,17 @@ fn needs_hands(status: &Answer) -> Vec<String> {
 fn rebuilding_words(status: &Answer) -> Option<String> {
     use polylogue_model::missing::thousands;
     use polylogue_store::index::file::IndexStart;
+    // The serving index stands at the recent sessions meanwhile.
+    if let Some(second) = &status.loop_status.second_index {
+        let left = second.left_seconds.map_or_else(
+            || NO_TIME.to_owned(),
+            |left| format!("about {} left", polylogue_model::missing::minutes(left)),
+        );
+        return Some(format!(
+            "building the full index beside the serving one: {} of the stored bytes parsed · {left}",
+            share(second.parsed_bytes, second.stored_bytes)
+        ));
+    }
     // The record of why the index started empty is removed without a commit
     // status follows: with nothing left to do no fill is running.
     let store = status
