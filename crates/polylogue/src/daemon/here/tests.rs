@@ -89,3 +89,11 @@ fn here_refuses_a_git_file_that_is_not_a_directory_pointer() {
     let error = paths(temp.path()).unwrap_err();
     assert_eq!(error.error.code.as_deref(), Some("bad_value"));
 }
+
+#[test]
+fn inaccessible_scope_does_not_fall_back_to_an_alias() {
+    let temp = tempfile::tempdir().unwrap();
+    let looping = temp.path().join("loop");
+    std::os::unix::fs::symlink(&looping, &looping).unwrap();
+    assert!(paths(&looping).is_err());
+}

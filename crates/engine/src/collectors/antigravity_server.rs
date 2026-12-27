@@ -412,6 +412,7 @@ fn sync_paths(
         return errors;
     }
     let mut selected = None;
+    let mut refusal = None;
     for server in servers {
         if stop.load(Ordering::Relaxed) {
             return errors;
@@ -446,7 +447,8 @@ fn sync_paths(
                 }
                 return errors;
             }
-            _ => continue,
+            Err(ConversionError::NotConverted(error)) => refusal = Some(error),
+            Ok(_) => refusal = Some("unrecognized SearchConversations response".into()),
         }
     }
     let Some((server, listing)) = selected else {
@@ -462,7 +464,7 @@ fn sync_paths(
                     state,
                     None,
                     "server_unavailable",
-                    None,
+                    refusal.as_deref(),
                     &mut errors,
                 );
             }

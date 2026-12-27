@@ -129,6 +129,15 @@ fn reads_use_the_literal_archive_path() {
 
 #[test]
 fn a_segment_past_its_record_from_a_newer_record_stops_the_open() {
+    check_older_catalog(false);
+}
+
+#[test]
+fn damaged_length_record_preserves_later_bytes() {
+    check_older_catalog(true);
+}
+
+fn check_older_catalog(damaged: bool) {
     let directory = tempfile::tempdir().unwrap();
     let saved = directory.path().join("archive-copy.db");
     {
@@ -154,6 +163,9 @@ fn a_segment_past_its_record_from_a_newer_record_stops_the_open() {
         .unwrap();
     }
     let paths = crate::paths::HomePaths::of(directory.path());
+    if damaged {
+        std::fs::write(paths.segment_committed_length(), [1, 2]).unwrap();
+    }
     let segment = paths.segment(1);
     let length = std::fs::metadata(&segment).unwrap().len();
     for suffix in ["-wal", "-shm"] {
@@ -178,8 +190,9 @@ fn a_segment_past_its_record_from_a_newer_record_stops_the_open() {
         })
         .unwrap();
     assert!(
-        message.contains(&format!("holds {length} bytes"))
-            && message.contains(&format!("names {end}")),
+        (damaged && message.contains("committed-length"))
+            || message.contains(&format!("holds {length} bytes"))
+                && message.contains(&format!("names {end}")),
         "{message}"
     );
     // Nothing was cut off.

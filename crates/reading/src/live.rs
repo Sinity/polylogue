@@ -114,10 +114,9 @@ fn clock_time(at: i64, zone: &jiff::tz::TimeZone) -> Option<String> {
 }
 
 fn process(p: &ProcessRow, now: i64) -> Process {
-    let command = if p.argv.is_empty() {
-        known_or(p.comm.clone(), "no command recorded")
-    } else {
-        ValueState::known(p.argv.join(" "))
+    let command = match p.argv.as_deref() {
+        Some(args) if !args.is_empty() => ValueState::known(args.join(" ")),
+        _ => known_or(p.comm.clone(), "no command recorded"),
     };
     let mut state = match (p.started_at, p.ended_at) {
         (_, Some(ended)) => format!(

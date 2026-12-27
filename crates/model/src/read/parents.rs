@@ -23,6 +23,8 @@ pub enum ParentIssue {
         expected: u64,
         available: u64,
     },
+    #[error("spawned session {child} has no available spawning call in {parent}")]
+    MissingSpawningCall { child: SessionId, parent: SessionId },
     #[error("parent ID {parent} of {child} is invalid")]
     InvalidParent { child: SessionId, parent: String },
     #[error(

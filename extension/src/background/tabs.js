@@ -126,7 +126,12 @@ export async function workTab(chrome, provider) {
   const open = tabs.find((tab) => tab.status === "complete") || tabs[0];
   if (open) return { tab: await loaded(chrome, open.id), opened: false };
   const tab = await chrome.tabs.create({ url: site.home, active: false });
-  return { tab: await loaded(chrome, tab.id), opened: true };
+  try {
+    return { tab: await loaded(chrome, tab.id), opened: true };
+  } catch (error) {
+    await chrome.tabs.remove(tab.id).catch(() => undefined); // The tab may already be gone.
+    throw error;
+  }
 }
 
 /** Every open tab of a supported provider. */

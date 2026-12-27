@@ -140,7 +140,7 @@ impl Missing {
     pub fn sentence(&self) -> String {
         use MissingKind::*;
         let n = self.count.unwrap_or(0);
-        let files = || files_of(self.origin.as_deref(), n);
+        let files = || files_of(self.origin.as_deref(), self.count);
         let left = self.left();
         let many = |one: &str, more: &str| {
             if self.count.is_none() {
@@ -196,7 +196,7 @@ impl Missing {
             IndexBuilding => {
                 let mut said = Vec::new();
                 if self.count.is_some() {
-                    said.push(format!("{} left to parse", files_of(None, n)));
+                    said.push(format!("{} left to parse", files_of(None, self.count)));
                 }
                 if let Some(left) = self.left_seconds {
                     said.push(time_left(left));
@@ -261,7 +261,10 @@ pub fn folded(missing: Vec<Missing>, filling: Option<Option<crate::Timestamp>>) 
         };
         match out.iter_mut().find(|folded| folded.kind == kind) {
             Some(folded) => {
-                folded.count = Some(folded.count.unwrap_or(0) + item.count.unwrap_or(0));
+                folded.count = folded
+                    .count
+                    .zip(item.count)
+                    .and_then(|(a, b)| a.checked_add(b));
                 folded.left_seconds = match (folded.left_seconds, item.left_seconds) {
                     (Some([s, l]), Some([s2, l2])) => Some([s.max(s2), l.max(l2)]),
                     (one, other) => one.or(other),
@@ -335,7 +338,7 @@ fn minutes_bare(seconds: u64, other: u64) -> String {
 }
 
 /// `21 codex files`, `1 codex file`, `2 hook event logs`.
-fn files_of(origin: Option<&str>, n: u64) -> String {
+fn files_of(origin: Option<&str>, n: Option<u64>) -> String {
     let (one, many, prefix) = match origin {
         Some("hook-spool") => ("hook event log", "hook event logs", false),
         Some("browser-capture") => ("browser capture", "browser captures", false),
@@ -344,10 +347,11 @@ fn files_of(origin: Option<&str>, n: u64) -> String {
         }
         _ => ("file", "files", true),
     };
-    let noun = if n == 1 { one } else { many };
+    let noun = if n == Some(1) { one } else { many };
+    let count = n.map_or_else(String::new, |n| format!("{} ", thousands(n)));
     match origin.filter(|_| prefix) {
-        Some(origin) => format!("{} {origin} {noun}", thousands(n)),
-        None => format!("{} {noun}", thousands(n)),
+        Some(origin) => format!("{count}{origin} {noun}"),
+        None => format!("{count}{noun}"),
     }
 }
 

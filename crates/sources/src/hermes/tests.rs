@@ -779,3 +779,16 @@ fn integer_parent_keys_bind_but_fractional_session_keys_are_unreadable() {
     assert_eq!(link.child.to_string(), "hermes:9@profile-work");
     assert_eq!(step.output.messages[0].message.session, link.child);
 }
+
+#[test]
+fn hazard_unreadable_branch_config_keeps_a_diagnostic() {
+    let mut row = session("a", None, None);
+    row["r"]["model_config"] = json!("{");
+    let step = parse(vec![
+        header("default"),
+        row,
+        message(1, "a", "user", "hello"),
+    ]);
+    assert_eq!(step.output.messages.len(), 1);
+    assert_eq!(step.counts.field_faults.values().sum::<u64>(), 1);
+}

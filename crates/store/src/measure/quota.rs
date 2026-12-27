@@ -422,7 +422,7 @@ fn build(
             (rate > 0.0)
                 .then(|| {
                     o.measured_at
-                        .map(|at| at + (left / rate * HOUR as f64) as i64)
+                        .and_then(|at| at.checked_add((left / rate * HOUR as f64) as i64))
                 })
                 .flatten()
                 .filter(|&t| t < end)

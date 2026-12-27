@@ -367,7 +367,10 @@ impl Process {
         }
         // The process can write to either path if identity is temporarily
         // unavailable. Apply newly read events in observation order.
-        events.sort_by_key(|event| event.at().unwrap_or(i128::MIN));
+        // An untimed record is an ordering boundary in its own spool.
+        for run in events.split_mut(|event| event.at().is_none()) {
+            run.sort_by_key(Event::at);
+        }
         for event in events {
             self.observe(event);
         }
@@ -559,6 +562,15 @@ impl Cursor {
             }
             self.offset += bytes as u64;
             let event = serde_json::from_slice::<Event>(&line);
+            if let Err(error) = &event {
+                polylogue_store::log!(
+                    warning,
+                    "invalid hook record for process {} at byte {} ({:?})",
+                    key.pid(),
+                    self.offset,
+                    error.classify()
+                );
+            }
             if lifetime.is_none()
                 && !event.as_ref().is_ok_and(|event| {
                     matches!(

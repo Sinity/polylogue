@@ -1365,3 +1365,32 @@ fn recorded_retries_survive_missing_and_equal_times() {
     assert_eq!(pairs[1].elapsed_ms, None);
     assert_eq!(pairs[1].outcome, "later passed");
 }
+
+#[test]
+fn quota_tiny_burn_lasts_to_reset() {
+    let mut w = WriterArchive::new();
+    let reset = T0 + 3 * 3_600_000;
+    let half_hour = 30 * 60_000;
+    let codex = [12.3, 12.30000000000001]
+        .into_iter()
+        .enumerate()
+        .map(|(i, pct)| {
+            quota_message(
+                "codex:s",
+                &format!("codex:c{i}"),
+                "gpt-5",
+                T0 + i as i64 * half_hour,
+                &tokens(10, 0, None, 10),
+                sample("codex", 300, false, Some(pct), reset, None),
+            )
+        })
+        .collect();
+    w.write_session(session("codex:s"), codex);
+    let pool = w.reads().unwrap();
+    let r = pool.reader().unwrap();
+    let o = quota::quota(&r, T0 + half_hour + 1, KNOWN).unwrap();
+    let cw = &o.tools.iter().find(|t| t.tool == "codex").unwrap().windows[0];
+    assert!(cw.burn_percent_per_hour.unwrap() > 0.0);
+    assert_eq!(cw.exhausted_at, None);
+    assert!(cw.lasts_to_reset);
+}

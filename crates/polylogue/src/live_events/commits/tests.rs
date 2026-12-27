@@ -35,7 +35,7 @@ fn commit_in_the_worktree_names_its_edited_files() {
     let repo = dir.path().join("repo");
     std::fs::create_dir_all(repo.join("src")).unwrap();
     git_in(&repo, &["init", "--initial-branch=main"]);
-    git_in(&repo, &["commit", "--allow-empty", "-m", "root"]);
+
     let a = repo.join("src/a.rs");
     let b = repo.join("src/b.rs");
     std::fs::write(&a, "a").unwrap();

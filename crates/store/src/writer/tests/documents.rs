@@ -817,3 +817,21 @@ fn a_thinking_summary_standing_alone_reads_back_as_a_summary() {
     let reader = pool.reader().unwrap();
     assert_eq!(reader.document(&original.id).unwrap(), Some(original));
 }
+
+#[test]
+fn document_locations_preserve_non_utf8_bytes() {
+    let w = test_archive();
+    let original = document("project:a:doc:native", "body", 1);
+    let mut batch = doc_batch("a", original.clone());
+    let seen = batch.observation.as_mut().unwrap();
+    seen.path_bytes = b"/p/\xff".to_vec();
+    seen.path = "/p/�".into();
+    w.store_reading(batch, Some(&SOURCE_RECORD)).unwrap();
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    let selected = reader.select_document(&original.id).unwrap().unwrap();
+    let location = &selected.sources().unwrap()[0].locations[0];
+    assert_eq!(location["path_hex"], "2f702fff");
+    assert!(location["path"].is_null());
+}

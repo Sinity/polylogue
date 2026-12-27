@@ -137,7 +137,7 @@ fn the_working_directory_is_decoded_from_the_path() {
     };
     assert_eq!(cwd("%2Fhome%2Fop").as_deref(), Some("/home/op"));
     assert_eq!(cwd("plain%zz").as_deref(), Some("plain%zz"));
-    assert_eq!(cwd("%2fx%FF").as_deref(), Some("/x\u{fffd}"));
+    assert_eq!(cwd("%2fx%FF").as_deref(), None);
 }
 
 #[test]
@@ -191,4 +191,17 @@ fn repeated_messages_are_told_apart_by_occurrence() {
     assert_eq!(ids.len(), 2);
     assert!(ids[0].ends_with("-0") && ids[1].ends_with("-1"));
     assert_eq!(ids[0].trim_end_matches("-0"), ids[1].trim_end_matches("-1"));
+}
+
+#[test]
+fn hazard_invalid_directory_keeps_session_without_inventing_a_path() {
+    let source = GrokCli {
+        place: HistoryFilePlace::from_path(Path::new(
+            "/h/.grok/sessions/%FF/abc/chat_history.jsonl",
+        ))
+        .unwrap(),
+    };
+    let step = run(&source, &mut ParserState::default(), &lines(&history()), 0).unwrap();
+    assert!(step.output.sessions[0].cwd.is_empty());
+    assert_eq!(step.counts.field_faults.values().sum::<u64>(), 1);
 }

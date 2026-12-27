@@ -3,7 +3,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("hermes", 6);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("hermes", 7);
 
 pub mod snapshot;
 
@@ -184,6 +184,15 @@ fn decoded(value: &Json, field: &str) -> Option<Json> {
     serde_json::from_str(value.str(field)?).ok()
 }
 
+fn model_config(row: &Json) -> Option<Json> {
+    let value = row.get("model_config")?;
+    if value.is_object() {
+        Some(value.clone())
+    } else {
+        decoded(row, "model_config").filter(Json::is_object)
+    }
+}
+
 impl Database {
     fn sid(&self, native: &str) -> Option<SessionId> {
         session_key(native, self.profile.as_ref()?)
@@ -319,7 +328,7 @@ impl ExportParser for Database {
             };
             let selected = if table == "sessions" {
                 if let Some(id) = database_session(row, "id") {
-                    let config = decoded(row, "model_config").unwrap_or(Json::Null);
+                    let config = model_config(row).unwrap_or(Json::Null);
                     let source = text(row, "source");
                     self.sessions.insert(
                         id,
@@ -501,6 +510,14 @@ impl ExportParser for Database {
         };
         match table {
             "sessions" => {
+                if row.get("model_config").is_some_and(|v| !v.is_null())
+                    && model_config(row).is_none()
+                {
+                    sink.records.field_fault(
+                        table,
+                        "unreadable model_config, branch information unavailable",
+                    );
+                }
                 let Some(raw) = database_session(row, "id") else {
                     sink.records.record(
                         table,

@@ -195,3 +195,22 @@ fn a_count_of_one_reads_in_the_singular() {
         "2 texts are not in the search index yet, so a search can miss matches in them; search fills newest first"
     );
 }
+
+#[test]
+fn hazard_unknown_file_count_is_not_zero() {
+    assert!(
+        Missing::new(MissingKind::FilesNotRead)
+            .sentence()
+            .starts_with("files are")
+    );
+}
+
+#[test]
+fn folding_incomplete_file_counts_keeps_the_total_unknown() {
+    let kind = MissingKind::FilesNotRead;
+    let items = folded(
+        vec![Missing::new(kind), Missing::files(kind, "codex", 2)],
+        None,
+    );
+    assert_eq!(items[0].count, None);
+}

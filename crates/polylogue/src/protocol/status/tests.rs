@@ -47,7 +47,7 @@ fn the_status_line_counts_running_and_the_longest_wait() {
         stall: None,
         open_tool: None,
         task: None,
-        edited_files: 0,
+        edited_files: Some(0),
         cwd: None,
     };
     let now = 10 * 60_000;

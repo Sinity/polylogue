@@ -202,3 +202,50 @@ fn an_interval_ends_at_the_next_line_in_time() {
         ]
     );
 }
+
+#[test]
+fn damaged_process_arguments_are_not_an_empty_command() {
+    let mut w = WriterArchive::new();
+    live_lines(
+        &mut w,
+        &[(
+            "process_started",
+            1,
+            json!({"boot_id":"boot-a","pid":11,"start":7,"argv":["bash"]}),
+        )],
+    );
+    let index = rusqlite::Connection::open(w.archive.paths.index_db()).unwrap();
+    assert_eq!(
+        index
+            .execute("UPDATE live_process SET argv='['", [])
+            .unwrap(),
+        1
+    );
+    let pool = w.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    assert!(reader.live_detail("claude-code:p", MINUTE).is_err());
+}
+
+#[test]
+fn unavailable_process_arguments_do_not_break_the_live_card() {
+    let mut w = WriterArchive::new();
+    live_lines(
+        &mut w,
+        &[(
+            "process_started",
+            1,
+            json!({"boot_id":"boot-a","pid":11,"start":7,"argv":null}),
+        )],
+    );
+    let pool = w.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    assert_eq!(
+        reader
+            .live_detail("claude-code:p", MINUTE)
+            .unwrap()
+            .unwrap()
+            .processes[0]
+            .argv,
+        None
+    );
+}

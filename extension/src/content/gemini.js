@@ -88,10 +88,28 @@
     return { turns };
   }
 
-  // The conversation's row in the list's first page, which holds its title.
+  async function listPage(position) {
+    const { payload, failed } = await call("MaZiqc", [LIST_PAGE, position || null, LIST_OPTIONS]);
+    if (failed) return { failed };
+    if (!Array.isArray(payload)) return { failed: { status: 502, error: "gemini_list_unreadable" } };
+    const rows = Array.isArray(payload[2]) ? payload[2] : [];
+    const next = typeof payload[1] === "string" && payload[1] ? payload[1] : null;
+    return { rows, next };
+  }
+
   async function rowOf(id) {
-    const { payload } = await call("MaZiqc", [LIST_PAGE, null, LIST_OPTIONS]);
-    return (Array.isArray(payload?.[2]) ? payload[2] : []).find((row) => rowId(row) === id) || null;
+    const visited = new Set();
+    let position = null;
+    do {
+      if (visited.has(position)) return { failed: { status: 502, error: "gemini_list_repeated_position" } };
+      visited.add(position);
+      const { rows, next, failed } = await listPage(position);
+      if (failed) return { failed };
+      const row = rows.find((item) => rowId(item) === id);
+      if (row) return { row };
+      position = next;
+    } while (position);
+    return { row: null };
   }
 
   // The page's elements for a prompt and an answer, when the data call failed.
@@ -127,7 +145,8 @@
     const url = site.pageUrl(conversation);
     const { turns, failed } = await turnsOf(conversation);
     if (!failed) {
-      const row = await rowOf(conversation);
+      const { row, failed: listFailure } = await rowOf(conversation);
+      if (listFailure) return listFailure;
       return {
         status: 200,
         info: { id: conversation, temporary: false, url },
@@ -155,16 +174,13 @@
   }
 
   async function list(position) {
-    const { payload, failed } = await call("MaZiqc", [LIST_PAGE, position || null, LIST_OPTIONS]);
+    const { rows, next, failed } = await listPage(position);
     if (failed) return failed;
-    if (!Array.isArray(payload)) return { status: 502, error: "gemini_list_unreadable" };
-    const rows = Array.isArray(payload[2]) ? payload[2] : [];
     const conversations = rows.filter((row) => rowId(row)).map((row) => ({
       id: rowId(row),
       title: typeof row[1] === "string" ? row[1] : null,
       updated_at: updatedAt(row),
     }));
-    const next = typeof payload[1] === "string" && payload[1] ? payload[1] : null;
     return { status: 200, info: { conversations, next, done: !next, newest_first: true } };
   }
 

@@ -247,6 +247,11 @@ fn child_cards(
                 kind: link.kind,
                 order: (composed.after.len(), order),
             });
+        } else if show_spawns && link.kind == "spawn" {
+            composed.issues.push(ParentIssue::MissingSpawningCall {
+                child,
+                parent: session.clone(),
+            });
         }
     }
     if !cards.is_empty() {

@@ -349,20 +349,23 @@ fn settings_offer_declared_keys_and_choices_and_current_values_when_known() {
     let reads = fixture.reads().unwrap();
     let reader = reads.reader().unwrap();
     let authored = reader.completion_setting_keys().unwrap();
-    let current = |key: &str| reader.setting_current(key, "fixture-machine").ok();
-    let keys = settings(None, "browser.", &authored, current);
+    let current = |key: &str| reader.setting_current(key, "fixture-machine").map(Some);
+    let keys = settings(None, "browser.", &authored, current).unwrap();
     let actions = keys
         .iter()
         .find(|candidate| candidate.value == "browser.actions")
         .unwrap();
     assert_eq!(actions.help, "current: on");
     let values: Vec<_> = settings(Some("browser.actions"), "o", &authored, current)
+        .unwrap()
         .into_iter()
         .map(|candidate| candidate.value)
         .collect();
     assert_eq!(values, ["on", "off"]);
     // Without the daemon, the declarations alone.
-    let offline = settings(None, "browser.", &[], |_| None);
+    let offline = settings(None, "browser.", &[], |_| Ok::<_, ()>(None)).unwrap();
+    let bad_key = "browser.nonexistent".to_owned();
+    assert!(settings(None, &bad_key, std::slice::from_ref(&bad_key), current).is_err());
     assert!(
         offline
             .iter()

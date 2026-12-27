@@ -119,7 +119,10 @@ fn version_commit(conn: &Connection, pk: MessagePk, hash: &[u8]) -> Result<Optio
             StoreError::stored(0, format!("negative message source endpoint: {error}"))
         })?;
         let commit = crate::source::committed_through(conn, &parse.input, parse.chain, end)?;
-        latest = latest.max(commit);
+        let Some(commit) = commit else {
+            return Ok(None);
+        };
+        latest = latest.max(Some(commit));
     }
     Ok(latest)
 }

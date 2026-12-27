@@ -878,15 +878,11 @@ fn running(status: &Answer, view: &View<'_>) -> Vec<String> {
                 if let Some(task) = &session.task {
                     detail.push(clean(task));
                 }
-                if session.edited_files > 0 {
+                if let Some(count) = session.edited_files.filter(|count| *count > 0) {
                     detail.push(format!(
                         "{} {} edited",
-                        session.edited_files,
-                        if session.edited_files == 1 {
-                            "file"
-                        } else {
-                            "files"
-                        }
+                        count,
+                        if count == 1 { "file" } else { "files" }
                     ));
                 }
                 let line = format!(
