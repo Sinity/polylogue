@@ -187,7 +187,7 @@ fn check_submitted_paste(hooks_first: bool) {
     let captured = cli(&env, &["daemon", "--until-idle"]);
     assert!(captured.status.success(), "{captured:?}");
     write(!hooks_first);
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     let items = hook_items(&env, "json", "10000");
     use polylogue_model::read::{Card, ItemKind};
     let cards: Vec<_> = items
