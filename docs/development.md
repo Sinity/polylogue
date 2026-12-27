@@ -61,14 +61,14 @@ draft. Push fixes to the same ready PR to requeue it.
 During pre-release the
 host runs `cargo xtask check` in a clean checkout in the locked Nix shell.
 It supplies `DEVKIT_TEST_BASE` for the merge check. Polylogue checks formatting,
-generated files, workspace-hack and schema history on every batch. It skips
+generated files, workspace-hack, schema history and ignored errors on every batch. It skips
 quick Nix and extension checks only for nonempty diffs confined to Rust
 files under `crates/` and `xtask/` (excluding store schema snapshots) and
 Markdown under `docs/`. It builds the affected test targets and runs the affected safety
 cases selected by `MERGE_TESTS` in `xtask/src/main.rs`. These cover archive
 integrity, faults, schema changes, activation and recovery. Keep new safety
 suites in that selection. Scheduled master CI runs
-all-target Clippy (including the ignored-error check) and ordinary Rust
+all-target Clippy and ordinary Rust
 cases. Local `lint` and full `check` still run Clippy.
 The report distinguishes filtered cases from passes. A signed `local-check`
 attests to this merge check on the submitted tree, not a full test run.
