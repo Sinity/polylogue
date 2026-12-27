@@ -649,7 +649,9 @@ fn respond<O: Operation>(
         Ok(policy) => policy,
         Err(failure) => return failure.answer(),
     };
-    if let Err(failure) = refused_options(row, &policy, request) {
+    if let Err(failure) = refused_options(row, &policy, request)
+        .and_then(|()| crate::corpus::check_request(&daemon.config.paths, request))
+    {
         return failure.answer();
     }
     let class = policy.latency(row);

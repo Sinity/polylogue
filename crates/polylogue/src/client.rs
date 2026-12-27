@@ -24,6 +24,8 @@ pub(crate) fn is_down(e: &io::Error) -> bool {
 /// directory, and the archive whose lock says a daemon is still opening it.
 #[derive(Clone, Debug)]
 pub struct Address {
+    /// The corpus the archive belongs to, whose clients start its daemon.
+    pub corpus: Option<crate::corpus::Corpus>,
     pub archive: HomePaths,
     pub socket: PathBuf,
 }
@@ -31,8 +33,19 @@ pub struct Address {
 impl Address {
     pub fn of(paths: &crate::config::Paths, archive: &Path) -> Self {
         Self {
+            corpus: paths.corpus.clone(),
             archive: HomePaths::of(archive),
             socket: paths.socket(archive),
+        }
+    }
+}
+
+impl Address {
+    /// Before a request's budget starts: a corpus's daemon is running.
+    fn ready(&self) -> io::Result<()> {
+        match &self.corpus {
+            Some(corpus) => crate::corpus::ready(corpus, self),
+            None => Ok(()),
         }
     }
 }
@@ -42,6 +55,7 @@ impl Address {
     /// The address of a fixture daemon started with `Config::for_test`.
     pub(crate) fn for_test(archive: &HomePaths) -> Self {
         Self {
+            corpus: None,
             archive: archive.clone(),
             socket: crate::config::test_runtime(archive.home())
                 .join("polylogue")
@@ -434,6 +448,7 @@ impl<'a> Exchange<'a> {
     /// [`Exchange::connect`], then the one answer; a deadline that passes,
     /// starting or answering, is the deadline failure.
     pub(crate) fn call_ready(&self, daemon: &Address) -> io::Result<Answer<Value>> {
+        daemon.ready()?;
         let until = self.deadline();
         let answer = self.single_reply(until, || self.connect(daemon, until));
         match answer {
@@ -682,6 +697,7 @@ impl Exchange<'_> {
         daemon: &Address,
         event: impl FnMut(SseEvent) -> io::Result<bool>,
     ) -> io::Result<Option<Answer<Value>>> {
+        daemon.ready()?;
         let until = self.deadline();
         let line = self.request_line(until)?;
         match self.connect(daemon, until) {

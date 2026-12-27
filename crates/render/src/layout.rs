@@ -675,6 +675,17 @@ fn block_items(
             why: "encrypted by the harness".into(),
             continue_call: None,
         },
+        Block::Other { type_name, data } if type_name == polylogue_model::OMITTED_TEXT => {
+            ItemKind::Omission {
+                count: data["characters"]
+                    .as_u64()
+                    .map(ValueState::known)
+                    .unwrap_or_default(),
+                unit: "characters of text".into(),
+                why: "left out by the source".into(),
+                continue_call: None,
+            }
+        }
         Block::Other { type_name, data } => ItemKind::Other {
             type_name: type_name.clone(),
             data: data.clone(),

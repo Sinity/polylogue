@@ -800,9 +800,9 @@ fn withdrawn(step: &WithdrawStep, selection: &Selection) -> Result<Vec<Reference
                 "steps":[crate::protocol::verbs::Step::Withdraw(step.clone())]}),
             polylogue_reading::operation::new_run_id().to_string(),
         );
-        let line = crate::commands::declarations()
-            .cli_command(&request)
-            .map_err(Failure::from)?;
+        let line =
+            polylogue_render::commands::cli_command(crate::commands::declarations(), &request)
+                .map_err(Failure::from)?;
         return Err(Failure::bad_request(format!(
             "withdraw needs annotations or alternates; {} is one of {} selected rows. To withdraw annotations about that row, use {}",
             polylogue_render::terminal::escape(&address), references.len(),

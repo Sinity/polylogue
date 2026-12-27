@@ -89,6 +89,7 @@ fn contents(root: &std::path::Path) -> std::collections::BTreeMap<std::path::Pat
 fn refused(home: &ClaudeHome, startup: &crate::config::Startup, problem: &str) {
     let before = contents(&home.root);
     let run = crate::daemon::server::DaemonRun {
+        while_used: None,
         captures: false,
         prepared_index: None,
         lifetime: polylogue_engine::Lifetime::UntilIdle,

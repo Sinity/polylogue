@@ -492,6 +492,7 @@ fn a_daemon_run_until_idle_exits_with_its_summary_and_reads_sources_only_when_as
             prepared_index: None,
             captures: false,
             lifetime: polylogue_engine::Lifetime::UntilIdle,
+            while_used: None,
         },
     )
     .result
@@ -511,6 +512,7 @@ fn a_daemon_run_until_idle_exits_with_its_summary_and_reads_sources_only_when_as
             prepared_index: None,
             captures: true,
             lifetime: polylogue_engine::Lifetime::UntilIdle,
+            while_used: None,
         },
     )
     .result
@@ -1413,6 +1415,7 @@ fn finite_run() -> DaemonRun {
         captures: false,
         prepared_index: None,
         lifetime: polylogue_engine::Lifetime::UntilIdle,
+        while_used: None,
     }
 }
 

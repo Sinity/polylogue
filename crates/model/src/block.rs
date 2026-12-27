@@ -80,6 +80,10 @@ pub enum Block {
     },
 }
 
+/// The [`Block::Other`] that stands for text the source says it left out: its
+/// data gives the length as `characters`, null when the source does not say.
+pub const OMITTED_TEXT: &str = "omitted_text";
+
 stored_names! {
     /// A block's alternate without its contents: what the index stores as the
     /// block's kind.

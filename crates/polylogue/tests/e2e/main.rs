@@ -9,6 +9,7 @@
 mod browser_host;
 mod cli;
 mod completion;
+mod corpus;
 mod direct_llm_api;
 mod hook;
 mod onboarding;

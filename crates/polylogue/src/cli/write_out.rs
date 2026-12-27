@@ -242,9 +242,10 @@ fn one_page(
     if let Some(next) = next {
         eprintln!(
             "continue: {}",
-            polylogue_render::terminal::escape(
-                &crate::commands::declarations().cli_command(&next)?
-            )
+            polylogue_render::terminal::escape(&polylogue_render::commands::cli_command(
+                crate::commands::declarations(),
+                &next
+            )?)
         );
     }
     Ok(())

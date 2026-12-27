@@ -311,6 +311,7 @@ fn git_identity_roots_equal_across_products() {
 
 fn paths(root: &Path) -> Paths {
     Paths {
+        corpus: None,
         home: root.into(),
         config: root.join("config"),
         data: root.join("data"),

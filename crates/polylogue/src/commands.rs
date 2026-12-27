@@ -337,6 +337,10 @@ const fn cli(run: CommandRunner) -> Command {
 
 pub const GROUPS: &[Group] = &[
     Group {
+        name: "corpus",
+        help: "Separate archives of other people's traces, selected with --corpus",
+    },
+    Group {
         name: "dev",
         help: "Developer queries, schema descriptions and change feed",
     },
@@ -442,6 +446,31 @@ pub static COMMANDS: &[Command] = &[
         reason: "Measure or redo the parse of one origin's stored inputs on demand",
         writes: true,
         ..cli(CommandRunner::Daemon(daemon::<H::Reparse>()))
+    },
+    Command {
+        name: "corpus create",
+        examples: &[
+            "polylogue corpus create morrow-study",
+            "polylogue corpus create trace-commons --dataset trace-commons",
+        ],
+        help: "Make an empty corpus: an archive for external traces with its own settings and state. Delete its directory to remove it",
+        ..cli(CommandRunner::Local(&Local(
+            crate::corpus::commands::create,
+        )))
+    },
+    Command {
+        name: "corpus list",
+        examples: &["polylogue corpus list --json"],
+        help: "List the corpora with their directory, size and dataset",
+        ..cli(CommandRunner::Local(&Local(crate::corpus::commands::list)))
+    },
+    Command {
+        name: "corpus datasets",
+        examples: &["polylogue corpus datasets trace-commons"],
+        help: "List public trace datasets, each at a pinned revision with its license, size and digests, and the commands that fetch and import one",
+        ..cli(CommandRunner::Local(&Local(
+            crate::corpus::commands::datasets,
+        )))
     },
     Command {
         name: "demo",

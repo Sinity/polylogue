@@ -23,6 +23,7 @@ fn a_missing_daemon_is_answered_as_not_running() {
     assert!(!polylogue_store::paths::HomePaths::of(dir.path()).lock_held());
     let answer = crate::client::call_ready(
         &crate::client::Address {
+            corpus: None,
             archive: polylogue_store::paths::HomePaths::of(dir.path()),
             socket: socket.clone(),
         },
@@ -70,6 +71,7 @@ fn a_starting_daemon_is_waited_for() {
     let mut request = status();
     request.deadline = command_surface::Deadline::Milliseconds(30_000);
     let daemon = crate::client::Address {
+        corpus: None,
         archive,
         socket: dir.path().join("daemon.sock"),
     };
@@ -196,6 +198,7 @@ fn an_answer_frame_without_its_end_is_the_daemon_gone() {
         format: Default::default(),
     };
     let daemon = crate::client::Address {
+        corpus: None,
         archive,
         socket: directory.path().join("daemon.sock"),
     };

@@ -796,6 +796,7 @@ fn isolated_signal_child() {
     super::super::server::serve(
         &startup,
         super::super::server::DaemonRun {
+            while_used: None,
             prepared_index: None,
             captures: true,
             lifetime: polylogue_engine::Lifetime::UntilStopped,

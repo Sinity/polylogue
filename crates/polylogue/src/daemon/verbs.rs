@@ -317,8 +317,7 @@ pub(crate) fn undo_line(
         serde_json::to_value(rows).map_err(Failure::internal)?,
         format!("{request_id}-undo"),
     );
-    crate::commands::declarations()
-        .follow_up(via, &request)
+    polylogue_render::commands::follow_up(crate::commands::declarations(), via, &request)
         .map(Some)
         .map_err(|mut error| {
             error.message = format!(

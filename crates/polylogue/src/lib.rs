@@ -12,6 +12,7 @@ mod client;
 mod commands;
 mod completion;
 mod config;
+mod corpus;
 mod daemon;
 mod demo;
 mod embeddings;
@@ -146,6 +147,11 @@ fn run() -> ExitCode {
             problem,
         ));
     }
+    if invocation.overrides.corpus.is_some()
+        && let Err(error) = corpus::check_command(&invocation.shape)
+    {
+        return start.failed(&error.failure());
+    }
     let words = &invocation.words;
     match &invocation.shape {
         Shape::Completion(completion) => complete(&process, &invocation, completion, &arguments),
@@ -235,14 +241,31 @@ impl Start {
     }
 }
 
+/// The configuration of the archive or corpus the invocation selects, and the
+/// process inputs it was read from.
+fn configured(
+    process: &config::ProcessInputs,
+    invocation: &invocation::Invocation,
+) -> Result<(config::Client, config::ProcessInputs), config::Error> {
+    let Some((process, overrides, corpus)) = corpus::confine(process, &invocation.overrides)?
+    else {
+        let client = config::Client::load(process, invocation.overrides.clone())?;
+        return Ok((client, process.clone()));
+    };
+    let mut client = config::Client::load(&process, overrides)?;
+    client.paths.corpus = Some(corpus);
+    Ok((client, process))
+}
+
 /// The client's configuration: paths, the archive and output settings.
 fn load_client(
     process: &config::ProcessInputs,
     invocation: &invocation::Invocation,
     start: &Start,
 ) -> Result<config::Client, ExitCode> {
-    let client = config::Client::load(process, invocation.overrides.clone())
-        .map_err(|error| start.failed(&error.failure()))?;
+    let client = configured(process, invocation)
+        .map_err(|error| start.failed(&error.failure()))?
+        .0;
     crate::client::remember_this_process(&process.environment);
     Ok(client)
 }
@@ -254,8 +277,8 @@ fn load_startup(
     invocation: &invocation::Invocation,
     start: &Start,
 ) -> Result<config::Startup, ExitCode> {
-    let startup = config::Client::load(process, invocation.overrides.clone())
-        .and_then(|client| config::Startup::extend(client, process))
+    let startup = configured(process, invocation)
+        .and_then(|(client, process)| config::Startup::extend(client, &process))
         .map_err(|error| start.failed(&error.failure()))?;
     crate::client::remember_this_process(&process.environment);
     Ok(startup)
@@ -270,7 +293,9 @@ fn complete(
 ) -> ExitCode {
     client_pipe_signal();
     // Unfinished words complete with what the arguments so far select.
-    let client = config::Client::load(process, invocation.overrides.clone()).ok();
+    let client = configured(process, invocation)
+        .ok()
+        .map(|(client, _)| client);
     cli::completion::capture(cli::completion::Context {
         arguments: completion.arguments.clone(),
         index: completion.index,

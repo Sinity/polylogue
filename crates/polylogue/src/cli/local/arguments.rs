@@ -18,6 +18,10 @@ pub struct Daemon {
     pub no_sources: bool,
     /// Select this prepared index directory inside the archive's index directory
     pub prepared_index: Option<String>,
+    /// Stop once no client has the corpus in use: how a client starts its daemon
+    #[serde(default)]
+    #[schemars(extend("unlisted" = true))]
+    pub until_unused: bool,
 }
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

@@ -1492,6 +1492,30 @@ pub static ORIGINS: &[OriginSpec] = &[
     },
     OriginSpec {
         import: Import {
+            alone: StandaloneRule::Structure("ATIF trajectory"),
+            member: None,
+            holds_package: always,
+        },
+        name: crate::atif::ORIGIN,
+        parts: parts!(crate::atif::PART),
+        recognize: crate::atif::recognize,
+        open: crate::atif::open,
+        ..IMPORTED
+    },
+    OriginSpec {
+        import: Import {
+            alone: StandaloneRule::Structure("TraceLab rounds"),
+            member: None,
+            holds_package: always,
+        },
+        name: crate::tracelab::ORIGIN,
+        parts: parts!(crate::tracelab::PART),
+        recognize_lines: Some(crate::tracelab::recognize_lines),
+        open: crate::tracelab::open,
+        ..IMPORTED
+    },
+    OriginSpec {
+        import: Import {
             alone: StandaloneRule::Structure("OpenRouter room"),
             member: None,
             holds_package: always,

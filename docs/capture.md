@@ -248,6 +248,8 @@ A mistyped `--origin` gives one `bad_value` error listing the importable origins
 | AI Studio archive | prompt JSON members, extensionless ones included | `ai-studio` |
 | OpenRouter chat-room export | its JSON shape | `openrouter` |
 | OpenTelemetry GenAI | OTLP-JSON `resourceSpans` | `otel-genai` |
+| ATIF trajectory | a JSON object whose `schema_version` begins with `ATIF-` ([corpora.md](corpora.md#atif)) | `atif`, or `hermes` for a file in Hermes's own layout |
+| TraceLab rounds | JSONL whose first record has `round_id`, `session_id`, `timing_events` and `tools` ([corpora.md](corpora.md#tracelab)) | `tracelab` |
 | OpenAI chat array | only with `--origin openai-chat`, since the shape has no reliable structure | `openai-chat` |
 | aider | `.aider.llm.history` and `.aider.chat.history.md`, together or each on its own (by name and first line) | `aider`: the LLM history is the session, the Markdown a companion document |
 | Polylogue bundle | the bundle manifest ([reading.md](reading.md#writing-out)) | the bundle's own records |

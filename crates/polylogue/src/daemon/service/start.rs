@@ -236,6 +236,7 @@ pub fn start(
     let mut lock = Archive::begin_open(&deployment.archive, deployment.price_catalog())
         .map_err(std::io::Error::other)?;
     let run = DaemonRun {
+        while_used: None,
         captures: config.captures,
         lifetime,
         prepared_index: None,

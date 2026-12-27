@@ -399,12 +399,27 @@ pub(crate) fn relaunch(
         |name| environment.get_os(name).map(ToOwned::to_owned),
     );
     for (flag, path) in [
-        ("--archive", &overrides.archive),
-        ("--config", &overrides.config_file),
+        ("--corpus", overrides.corpus.as_deref()),
+        (
+            "--archive",
+            // A corpus names its own archive.
+            overrides
+                .archive
+                .as_deref()
+                .filter(|_| overrides.corpus.is_none())
+                .map(std::path::Path::as_os_str),
+        ),
+        (
+            "--config",
+            overrides
+                .config_file
+                .as_deref()
+                .map(std::path::Path::as_os_str),
+        ),
     ] {
         if let Some(path) = path {
             relaunch.arguments.push(flag.into());
-            relaunch.arguments.push(path.as_os_str().to_owned());
+            relaunch.arguments.push(path.to_owned());
         }
     }
     relaunch

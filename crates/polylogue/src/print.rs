@@ -666,17 +666,18 @@ fn resumable(page: &crate::resume::CandidatePage, via: command_surface::Via) -> 
 
 /// A `polylogue` command line holding `words`, as a shell would run it.
 pub(crate) fn shell_line(words: &[String]) -> String {
-    std::iter::once("polylogue".to_owned())
+    let line = std::iter::once("polylogue".to_owned())
         .chain(words.iter().map(|word| polylogue_render::shell_quote(word)))
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" ");
+    polylogue_render::commands::in_this_archive(line)
 }
 
 /// A command line as a shell would run it, in its directory.
 pub(crate) fn command_line(command: &crate::resume::Command) -> String {
     let mut words = vec![shell_quote(&command.program)];
     words.extend(command.args.iter().map(|arg| shell_quote(arg)));
-    let line = words.join(" ");
+    let line = polylogue_render::commands::in_this_archive(words.join(" "));
     match &command.cwd {
         Some(dir) => format!("cd {} && {line}", shell_quote(dir)),
         None => line,

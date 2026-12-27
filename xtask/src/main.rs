@@ -112,7 +112,7 @@ fn build_tests(run: &mut Run) -> devkit::Result {
 // Nextest filters cases after building and listing the affected targets.
 // Keep the safety suites and recovery cases spread across other modules.
 const MERGE_TESTS: &str = concat!(
-    "test(/(^|::)(faults|verify|storage_failures|segments|archive|blobs|authored_records|atomic_write)::/) | ",
+    "test(/(^|::)(faults|verify|storage_failures|segments|archive|blobs|authored_records|atomic_write|corpus)::/) | ",
     "test(/schema|migrat|upgrade|activat|integrity|corrupt|durab|backup|restor|recover/) | ",
     "test(/crash|restart|reopen|interrup|roll_?back|kill|uncommitted|checkpoint/) | ",
     "test(/damag|torn_|truncat|failed_sync|sync_failure|failed_write|failed_final_spool/)",
