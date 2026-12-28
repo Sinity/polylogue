@@ -118,6 +118,68 @@ impl Engine {
     }
 }
 
+/// 256 KiB that share nothing with themselves, a whole number of three-byte
+/// groups.
+fn large_body() -> Vec<u8> {
+    (0..8_193_u32)
+        .flat_map(|n| *blake3::hash(&n.to_le_bytes()).as_bytes())
+        .collect()
+}
+
+/// `bytes`, a whole number of three-byte groups, in base64.
+fn base64(bytes: &[u8]) -> String {
+    let digits = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let (groups, rest) = bytes.as_chunks::<3>();
+    assert!(rest.is_empty());
+    groups
+        .iter()
+        .flat_map(|&[a, b, c]| {
+            let group = u32::from_be_bytes([0, a, b, c]);
+            [18, 12, 6, 0].map(|shift| char::from(digits[(group >> shift) as usize & 63]))
+        })
+        .collect()
+}
+
+/// Stores `bytes` as an import, which cuts them.
+fn import_in_chunks(engine: &Engine, bytes: &[u8]) {
+    let prepared = engine.archive.prepare_bytes(bytes).unwrap();
+    let input = prepared.hash().to_string();
+    let origin = polylogue_sources::origin::by_name("claude-code").unwrap();
+    let step = engine
+        .file_import()
+        .import_step(Path::new("/synthetic/file.bin"), origin, None, prepared)
+        .unwrap();
+    let stored = engine.writer.archive().commit_group(vec![step]).unwrap();
+    stored.outcome.into_iter().for_each(|one| {
+        one.unwrap();
+    });
+    let reader = engine.reads.reader().unwrap();
+    let chain = reader.latest_stored_chain(&input).unwrap().unwrap();
+    let extents: i64 = rusqlite::Connection::open(engine.archive.paths().inputs_db())
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM extent WHERE input = ?1 AND chain = ?2",
+            rusqlite::params![input, chain.chain],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(extents > 1);
+}
+
+/// The body a message names is stored, reads back as `expected`, and the
+/// full check finds nothing wrong.
+fn assert_named_body(engine: &Engine, hash: polylogue_model::BlobHash, expected: &[u8]) {
+    let reader = engine.reads.reader().unwrap();
+    let size = expected.len() as u64;
+    assert_eq!(reader.stored_body(&hash).unwrap(), Some(size));
+    assert!(reader.stored_body_range(&hash, 0, size).unwrap() == expected);
+    drop(reader);
+    let found =
+        polylogue_store::verify::verify(&engine.reads, &engine.blobs, None, &mut |_| Ok(()))
+            .unwrap();
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+}
+
 #[test]
 fn capture_keeps_original_identity_after_the_source_is_rewritten_or_deleted() {
     use polylogue_testkit::{ClaudeHome, claude_user};

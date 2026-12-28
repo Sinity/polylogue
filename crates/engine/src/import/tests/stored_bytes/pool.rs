@@ -491,3 +491,37 @@ fn a_part_handed_to_a_writer_is_counted_once() {
     drop(part);
     assert_eq!(t.pool.figures().0, 0);
 }
+
+/// A message names an attachment by the hash of its whole bytes. An import of
+/// the same bytes is stored in chunks and has no body under that hash; the
+/// message still shows, reads and verifies its own, whichever came first.
+#[test]
+fn an_attachment_is_found_although_an_import_of_its_bytes_is_cut() {
+    let decoded = large_body();
+    let encoded = base64(&decoded);
+    let hash = polylogue_model::BlobHash::of(&decoded);
+    for import_first in [true, false] {
+        let home = ClaudeHome::new();
+        let (mut engine, _lock) = engine(&home, 1 << 20);
+        if import_first {
+            import_in_chunks(&engine, &decoded);
+            assert_catalogued(&engine, &hashed_blobs::Hash(hash.0), false);
+        }
+        let path = home.file("names-a-picture.jsonl");
+        std::fs::write(
+            &path,
+            image_record("image", "names-a-picture", "a picture", &encoded),
+        )
+        .unwrap();
+        engine.run_until_idle().unwrap();
+        if !import_first {
+            import_in_chunks(&engine, &decoded);
+        }
+
+        let named = home.count(&format!(
+            "SELECT count(*) AS n FROM block WHERE lower(hex(blob_hash)) = '{hash}'"
+        ));
+        assert_eq!(named, 1);
+        assert_named_body(&engine, hash, &decoded);
+    }
+}
