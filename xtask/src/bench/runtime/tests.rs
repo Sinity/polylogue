@@ -8,6 +8,8 @@ fn one_new_delivery_has_bounded_work_while_the_scan_grows() {
     assert!(b[1].1 <= 2 * a[1].1);
     assert!(b[2].1 <= 2 * a[2].1);
     assert!(b[3].1 <= 2 * a[3].1);
+    assert!(b[4].1 <= 2 * a[4].1);
+    assert_eq!(b.len(), 5);
 }
 
 #[test]
