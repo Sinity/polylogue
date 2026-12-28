@@ -312,11 +312,24 @@ fn followed_ends_with_the_writer_and_at_a_past_deadline() {
 }
 
 /// Stores `bytes` as the step `change` of input `input` found at `path`.
-pub(crate) fn step(
+fn step(
     archive: &Archive,
     writer: &Writer,
     input: &str,
     path: &str,
+    change: crate::Change,
+    bytes: &[u8],
+    length: u64,
+) -> StoredInput {
+    step_at(archive, writer, input, (path, 0), change, bytes, length)
+}
+
+/// [`step`], seen at a time in milliseconds.
+pub(crate) fn step_at(
+    archive: &Archive,
+    writer: &Writer,
+    input: &str,
+    (path, seen_at_ms): (&str, i64),
     change: crate::Change,
     bytes: &[u8],
     length: u64,
@@ -341,7 +354,7 @@ pub(crate) fn step(
                 mtime_ns: 3,
                 ctime_ns: 4,
             }),
-            seen_at_ms: 0,
+            seen_at_ms,
             import: None,
             container: None,
             database: None,

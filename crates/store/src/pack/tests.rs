@@ -202,35 +202,32 @@ fn an_export_of_imported_packs_restores_the_same_evidence() {
 /// A change planted in one step of a pack.
 type Change<'a> = &'a dyn Fn(&mut StepBytes);
 
-/// A file at a new place can hold exactly what an earlier chain of its input
-/// held. It is `first` there, continues that chain and brings no bytes. A pack
-/// states that, and nothing that only resembles it.
-#[test]
-fn a_first_look_at_an_earlier_chains_bytes_goes_through_a_pack() {
-    let w = WriterArchive::new();
-    let see = |input: &str, path: &str, change, bytes: &[u8]| {
-        crate::archive::writer::tests::commits::step(
-            &w.archive,
-            &w.writer,
-            input,
-            path,
-            change,
-            bytes,
-            bytes.len() as u64,
-        )
+/// Stores one look at `input`, found at `path` at a time in milliseconds.
+fn see(
+    w: &WriterArchive,
+    input: &str,
+    at: (&str, i64),
+    change: crate::Change,
+    bytes: &[u8],
+) -> crate::staging::StoredInput {
+    let from = match change {
+        crate::Change::Appended { from } => from,
+        _ => 0,
     };
-    let start = see("file", "/a", crate::Change::First, b"one\n");
-    see("file", "/a", crate::Change::Rewritten, b"other\n");
-    see("another", "/c", crate::Change::First, b"one\n");
-    let found = see("file", "/b", crate::Change::First, b"one\n");
-    assert_eq!(found.chain, start.chain);
-    let pack = export(&w, "all.pack", &[]);
-    let restored = WriterArchive::new();
-    let report = import_at(&restored, &pack).unwrap();
-    assert_eq!(report.outcomes, BTreeMap::from([(Outcome::Accepted, 4)]));
-    assert_eq!(evidence(&restored), evidence(&w));
+    crate::archive::writer::tests::commits::step_at(
+        &w.archive,
+        &w.writer,
+        input,
+        at,
+        change,
+        bytes,
+        from + bytes.len() as u64,
+    )
+}
 
-    let read = Pack::open(&pack).unwrap();
+/// The entries of a pack that holds nothing else but blobs.
+fn entries(pack: &Path) -> Vec<Entry> {
+    let read = Pack::open(pack).unwrap();
     let mut entries = Vec::new();
     for group in &read.manifest.groups {
         if group.kind == GroupKind::Inputs {
@@ -244,38 +241,89 @@ fn a_first_look_at_an_earlier_chains_bytes_goes_through_a_pack() {
             }
         }
     }
-    let again = entries
-        .iter()
-        .position(|entry| matches!(&entry.step, Step::First(bytes) if bytes.chain != entry.id()));
-    let again = again.unwrap();
-    let foreign = entries
+    entries
+}
+
+/// `pack` written by hand with `blobs`, after `change` to its one step that is
+/// `first` on another entry's chain.
+fn planted(
+    w: &WriterArchive,
+    pack: &Path,
+    name: &str,
+    blobs: &[&[u8]],
+    change: Change<'_>,
+) -> PathBuf {
+    let path = w.archive.paths().home().join(name);
+    let mut writer = PackWriter::create(&path, &w.archive.paths().scratch_dir()).unwrap();
+    let mut changed = 0;
+    for mut entry in entries(pack) {
+        let id = entry.id();
+        if let Step::First(bytes) = &mut entry.step
+            && bytes.chain != id
+        {
+            change(bytes);
+            changed += 1;
+        }
+        writer.record(&Record::Entry(Box::new(entry))).unwrap();
+    }
+    assert_eq!(changed, 1);
+    for blob in blobs {
+        writer.blob(*blob).unwrap();
+    }
+    let requires = Pack::open(pack).unwrap().manifest.requires;
+    writer.finish(exporter(), requires, Vec::new()).unwrap();
+    path
+}
+
+/// Asserts that the pack is refused as malformed for a reason holding `why`,
+/// and leaves `into` as it was.
+fn refused(into: &WriterArchive, pack: &Path, why: &str) {
+    let before = evidence(into);
+    let error = import_at(into, pack).unwrap_err();
+    assert!(
+        matches!(&error, StoreError::Pack(refusal) if refusal.outcome == Outcome::Malformed),
+        "{}: {error}",
+        pack.display()
+    );
+    assert!(
+        error.to_string().contains(why),
+        "{}: {error}",
+        pack.display()
+    );
+    assert_eq!(evidence(into), before, "{}", pack.display());
+}
+
+/// A file at a new place can hold exactly what an earlier chain of its input
+/// held. It is `first` there, continues that chain and brings no bytes. A pack
+/// states that, and nothing that only resembles it.
+#[test]
+fn a_first_look_at_an_earlier_chains_bytes_goes_through_a_pack() {
+    use crate::Change::{First, Rewritten};
+
+    let w = WriterArchive::new();
+    let start = see(&w, "file", ("/a", 1), First, b"one\n");
+    see(&w, "file", ("/a", 2), Rewritten, b"other\n");
+    see(&w, "another", ("/c", 1), First, b"one\n");
+    let found = see(&w, "file", ("/b", 3), First, b"one\n");
+    assert_eq!(found.chain, start.chain);
+    let pack = export(&w, "all.pack", &[]);
+    let restored = WriterArchive::new();
+    let report = import_at(&restored, &pack).unwrap();
+    assert_eq!(report.outcomes, BTreeMap::from([(Outcome::Accepted, 4)]));
+    assert_eq!(evidence(&restored), evidence(&w));
+
+    let blobs = [&b"one\n"[..], b"other\n"];
+    let same = planted(&w, &pack, "same.pack", &blobs, &|_| {});
+    let report = import_at(&WriterArchive::new(), &same).unwrap();
+    assert_eq!(report.outcomes, BTreeMap::from([(Outcome::Accepted, 4)]));
+
+    let foreign = entries(&pack)
         .iter()
         .find(|entry| entry.input.id == "another")
         .unwrap()
         .id();
     let other = polylogue_model::BlobHash(*blake3::hash(b"other\n").as_bytes());
-    let write = |name: &str, change: Change<'_>| {
-        let mut entries = entries.clone();
-        let Step::First(bytes) = &mut entries[again].step else {
-            unreachable!()
-        };
-        change(bytes);
-        let path = w.archive.paths().home().join(name);
-        let mut pack = PackWriter::create(&path, &w.archive.paths().scratch_dir()).unwrap();
-        for entry in entries {
-            pack.record(&Record::Entry(Box::new(entry))).unwrap();
-        }
-        for blob in [&b"one\n"[..], b"other\n"] {
-            pack.blob(blob).unwrap();
-        }
-        pack.finish(exporter(), Vec::new(), Vec::new()).unwrap();
-        path
-    };
-    // Written by hand and unchanged, the pack is good.
-    let same = write("same.pack", &|_| {});
-    let report = import_at(&WriterArchive::new(), &same).unwrap();
-    assert_eq!(report.outcomes, BTreeMap::from([(Outcome::Accepted, 4)]));
-    let refused: [(&str, Change<'_>, &str); 4] = [
+    let changes: [(&str, Change<'_>, &str); 4] = [
         (
             "shorter.pack",
             &|bytes| (bytes.offset, bytes.length) = (3, 3),
@@ -294,24 +342,74 @@ fn a_first_look_at_an_earlier_chains_bytes_goes_through_a_pack() {
         (
             "other-bytes.pack",
             &|bytes| {
-                bytes.offset = 0;
-                bytes.length = 6;
+                (bytes.offset, bytes.length) = (0, 6);
                 bytes.extents = vec![Extent(other, 0, 6)];
             },
             "its chain does not fit its kind",
         ),
     ];
-    for (name, change, why) in refused {
-        let pack = write(name, change);
-        let into = WriterArchive::new();
-        let error = import_at(&into, &pack).unwrap_err();
-        assert!(
-            matches!(&error, StoreError::Pack(refusal) if refusal.outcome == Outcome::Malformed),
-            "{name}: {error}"
-        );
-        assert!(error.to_string().contains(why), "{name}: {error}");
-        assert!(evidence(&into).is_empty(), "{name}");
+    for (name, change, why) in changes {
+        let pack = planted(&w, &pack, name, &blobs, change);
+        refused(&WriterArchive::new(), &pack, why);
     }
+}
+
+/// The same when only the archive holds the chain: a later pack can name a
+/// length the chain had there, and none inside it.
+#[test]
+fn a_later_pack_names_a_length_the_chain_had_in_the_archive() {
+    use crate::Change::{Appended, First, Rewritten};
+
+    let w = WriterArchive::new();
+    see(&w, "file", ("/a", 1), First, b"one\n");
+    see(&w, "file", ("/a", 2), Appended { from: 4 }, b"two\n");
+    see(&w, "file", ("/a", 3), Rewritten, b"other\n");
+    let base = export(&w, "base.pack", &[]);
+    see(&w, "file", ("/b", 4), First, b"one\ntwo\n");
+    let later = export(&w, "later.pack", &[&base]);
+    assert_eq!(entries(&later).len(), 1);
+
+    let restored = WriterArchive::new();
+    import_at(&restored, &base).unwrap();
+    let inside = planted(&w, &later, "inside.pack", &[], &|bytes| {
+        (bytes.offset, bytes.length) = (6, 6);
+    });
+    refused(&restored, &inside, "ends at byte 6");
+    let report = import_at(&restored, &later).unwrap();
+    assert_eq!(report.outcomes, BTreeMap::from([(Outcome::Accepted, 1)]));
+    assert_eq!(evidence(&restored), evidence(&w));
+}
+
+/// Two archives read on in one file. Where the longer reading came first, the
+/// shorter is kept as a record, and a later look at its length names it.
+#[test]
+fn a_later_pack_names_a_length_kept_beside_a_longer_reading() {
+    use crate::Change::{Appended, First, Rewritten};
+
+    let longer = WriterArchive::new();
+    see(&longer, "file", ("/a", 1), First, b"one\n");
+    let base = export(&longer, "base.pack", &[]);
+    let shorter = WriterArchive::new();
+    import_at(&shorter, &base).unwrap();
+    see(&longer, "file", ("/a", 2), Appended { from: 4 }, b"two\n");
+    let on = export(&longer, "on.pack", &[&base]);
+    see(&shorter, "file", ("/a", 3), Appended { from: 4 }, b"tw");
+    see(&shorter, "file", ("/a", 4), Rewritten, b"other\n");
+    let beside = export(&shorter, "beside.pack", &[&base]);
+    see(&shorter, "file", ("/b", 5), First, b"one\ntw");
+    let last = export(&shorter, "last.pack", &[&base, &beside]);
+    assert_eq!(entries(&last).len(), 1);
+
+    let both = WriterArchive::new();
+    for pack in [&base, &on, &beside, &last] {
+        let report = import_at(&both, pack).unwrap();
+        assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+    }
+    let again = import_at(&both, &last).unwrap();
+    assert_eq!(
+        again.outcomes.keys().collect::<Vec<_>>(),
+        [&Outcome::Repeated]
+    );
 }
 
 /// A stored blob no input names is an original too. Leaving its record out

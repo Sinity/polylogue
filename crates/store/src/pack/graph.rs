@@ -272,7 +272,9 @@ impl Contents {
             let id = EntryId(row.get(2)?, row.get(3)?);
             let input: String = row.get(4)?;
             let (start, length) = (row.get::<_, i64>(5)? as u64, row.get::<_, i64>(6)? as u64);
-            // Whether the archive has the chain up to where this step begins.
+            // Whether the archive has the chain up to where this step begins. It
+            // can have more of it: another archive read on in the same file.
+            // Admission then compares the bytes both state.
             let reaches_here = || {
                 archive.exists(
                     "SELECT EXISTS(SELECT 1 FROM inputs.recorder n
@@ -280,6 +282,23 @@ impl Contents {
                          JOIN inputs.revision p ON p.input = c.input AND p.chain = c.chain
                          WHERE n.id = ?1 AND c.input = ?3 AND c.number = c.chain
                            AND p.length >= ?4)",
+                    params![chain.0, chain.1, input, start as i64],
+                )
+            };
+            // Whether a step in the archive ended exactly there. One that ended
+            // inside what the archive held already is kept as a record.
+            let ended_here = || {
+                archive.exists(
+                    "SELECT EXISTS(SELECT 1 FROM inputs.recorder n
+                         JOIN inputs.revision c ON c.recorder = n.pk AND c.sequence = ?2
+                         JOIN inputs.revision p ON p.input = c.input AND p.chain = c.chain
+                         WHERE n.id = ?1 AND c.input = ?3 AND c.number = c.chain
+                           AND p.length = ?4)
+                     OR EXISTS(SELECT 1 FROM inputs.pack_record k WHERE k.kind = 'entry'
+                           AND k.record ->> '$.step.chain[0]' = ?1
+                           AND k.record ->> '$.step.chain[1]' = ?2
+                           AND k.record ->> '$.input.id' = ?3
+                           AND k.record ->> '$.step.length' = ?4)",
                     params![chain.0, chain.1, input, start as i64],
                 )
             };
@@ -318,7 +337,7 @@ impl Contents {
             }
             // A step without bytes of its own is at a length the chain had, not
             // somewhere inside it.
-            if id != chain && start == length && !ends.contains(&start) && !reaches_here()? {
+            if id != chain && start == length && !ends.contains(&start) && !ended_here()? {
                 return Err(malformed(
                     id,
                     format!("no step of its chain, {chain}, ends at byte {start}"),
