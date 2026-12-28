@@ -1,8 +1,7 @@
 use super::*;
 use polylogue_model::{Attachment, AttachmentDirection, OutputFile};
 
-#[test]
-fn has_attachments_includes_media_returned_by_a_tool() {
+fn archive() -> WriterArchive {
     let media = Attachment {
         media_type: Some("image/png".into()),
         direction: AttachmentDirection::Output,
@@ -22,7 +21,7 @@ fn has_attachments_includes_media_returned_by_a_tool() {
         name: "output.txt".into(),
     });
     let message = |session, id, block| message_in(session, id, Role::User, 1_000, vec![block]);
-    let fixture = archive_of(vec![
+    archive_of(vec![
         (
             "test:tool",
             vec![
@@ -57,7 +56,12 @@ fn has_attachments_includes_media_returned_by_a_tool() {
                 Block::File(Attachment::default()),
             )],
         ),
-    ]);
+    ])
+}
+
+#[test]
+fn has_attachments_includes_media_returned_by_a_tool() {
+    let fixture = archive();
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let ids = |query: &str| {
@@ -79,4 +83,73 @@ fn has_attachments_includes_media_returned_by_a_tool() {
         ids("messages where NOT has:attachments"),
         ["test:bare", "test:output", "test:prompt"]
     );
+}
+
+#[test]
+fn checking_one_session_skips_unrelated_blocks() {
+    let mut options = options();
+    options.fields = vec!["id".into()];
+    let program = crate::query::compile(
+        r#"sessions where id = "test:target" NOT has:attachments"#,
+        &options,
+    )
+    .unwrap();
+    let steps = |unrelated| {
+        let other = message_in(
+            "test:other",
+            "test:other-message",
+            Role::User,
+            1_000,
+            vec![
+                Block::Text {
+                    text: "unrelated".into()
+                };
+                unrelated
+            ],
+        );
+        let fixture = archive_of(vec![("test:other", vec![other]), one_prompt("test:target")]);
+        let pool = fixture.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let (rows, steps) = crate::fixture::steps(reader.conn().unwrap(), |_| {
+            reader.query_rows(&program).unwrap()
+        });
+        assert_eq!(rows[0]["id"], "test:target");
+        steps
+    };
+    let small = steps(10);
+    let large = steps(1_000);
+    assert!(
+        large <= 2 * small,
+        "checking one session took {small} then {large} steps"
+    );
+}
+
+#[test]
+fn has_attachments_requires_only_the_selected_tool_result_bodies() {
+    let fixture = archive();
+    let conn =
+        crate::archive::open_write(&fixture.archive.index_db(), crate::archive::cache::SETUP)
+            .unwrap();
+    crate::content::poison_bodies(&conn, "block", "1", []).unwrap();
+    drop(conn);
+
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let mut options = options();
+    options.fields = vec!["id".into()];
+    let rows = |query: &str| reader.query_rows(&crate::query::compile(query, &options).unwrap());
+    for (unit, direct, tool) in [
+        ("sessions", "test:file", "test:tool"),
+        ("messages", "test:document", "test:returned"),
+    ] {
+        let query = format!(r#"{unit} where id = "{direct}" has:attachments"#);
+        assert_eq!(rows(&query).unwrap()[0]["id"], direct);
+        for filter in ["has:attachments", "NOT has:attachments"] {
+            let query = format!(r#"{unit} where id = "{tool}" {filter}"#);
+            assert_eq!(
+                rows(&query).unwrap_err().code(),
+                polylogue_model::Code::Store
+            );
+        }
+    }
 }
