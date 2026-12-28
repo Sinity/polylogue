@@ -12,7 +12,9 @@
 //! The units are split by a seeded order; the profile is made from one part
 //! and compared with the other. Values inside one unit depend on each other,
 //! so every test counts units, not values, and a test too weak to notice a
-//! difference of `BLIND` answers `too_few`, never `matches`.
+//! difference of `BLIND` answers `too_few`, never `matches`. A comparison in
+//! which no measure could be judged is `no_result`, and fails like one that
+//! found a difference.
 use super::census::Census;
 use super::distribution::{Weighted, ks_distance, ks_limit};
 use super::draw::{self, Distributions, Selection, Units};
@@ -58,7 +60,7 @@ pub struct FitArgs {
     )]
     pub out: Option<PathBuf>,
     /// Compare the census with this profile instead of making one. Fails
-    /// when a measure differs.
+    /// when a measure differs or none could be judged.
     #[arg(long)]
     pub against: Option<PathBuf>,
     /// Where the census's sessions come from.
@@ -258,14 +260,99 @@ fn verdict(distance: f64, limit: f64) -> &'static str {
     }
 }
 
-/// Every per-origin measure, and the link kinds, of `sessions` against a
-/// profile.
+/// The table holding one value for each session of an origin.
+const SESSIONS: &str = ":session.messages";
+
+/// How sessions divide among the origins both sides have. An origin only one
+/// side has is named by `origins`: the generator does not write them all.
+fn origin_mix(
+    profile: &Value,
+    sessions: &Distributions,
+    limit: impl Fn(f64, f64) -> f64,
+) -> Option<Value> {
+    // Per origin: sessions and units of the profile, then of the census.
+    let mut both: BTreeMap<&str, [f64; 4]> = BTreeMap::new();
+    for (name, table) in profile["distributions"].as_object()? {
+        if let (Some(origin), Some(found)) =
+            (name.strip_suffix(SESSIONS), sessions.numeric.get(name))
+        {
+            let own: f64 = found.0.iter().map(|(_, w, _)| w).sum();
+            let figures = [
+                table["count"].as_f64()?,
+                table["units"].as_f64()?,
+                own,
+                found.effective_size(),
+            ];
+            both.insert(origin, figures);
+        }
+    }
+    if both.len() < 2 {
+        return None;
+    }
+    let sum = |i: usize| both.values().map(|f| f[i]).sum::<f64>();
+    let totals = [sum(0), sum(1), sum(2), sum(3)];
+    let gap = |f: &[f64; 4]| f[0] / totals[0] - f[2] / totals[2];
+    let distance = both.values().map(|f| gap(f).abs()).sum::<f64>() / 2.0;
+    let limit = limit(totals[3], totals[1]);
+    let widest = both
+        .iter()
+        .max_by(|a, b| gap(a.1).abs().total_cmp(&gap(b.1).abs()))
+        .map(|(o, f)| json!([o, round2(f[0] / totals[0]), round2(f[2] / totals[2])]));
+    Some(json!({
+        "measure": "origin.sessions", "verdict": verdict(distance, limit),
+        "distance": round2(distance), "limit": round2(limit),
+        "units": [totals[1], round2(totals[3])], "widest": widest,
+    }))
+}
+
+/// The origins both sides have, and those only one has.
+fn origins(rows: &[Value]) -> Value {
+    let mut of: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for row in rows {
+        let name = row["measure"]
+            .as_str()
+            .and_then(|m| m.strip_suffix(SESSIONS));
+        if let (Some(origin), Some(verdict)) = (name, row["verdict"].as_str()) {
+            let side = match verdict {
+                "absent" => "only_in_profile",
+                "not_in_profile" => "only_in_census",
+                _ => "compared",
+            };
+            of.entry(side).or_default().insert(origin);
+        }
+    }
+    json!(of)
+}
+
+/// Whether the rows show agreement, a difference or neither. Sessions of
+/// unlike tools can have the same kinds and compression, so only a measure of
+/// one origin shows agreement.
+fn outcome(rows: &[Value]) -> &'static str {
+    let of_origin = |r: &Value| r["measure"].as_str().is_some_and(|m| m.contains(':'));
+    if rows.iter().any(|r| r["verdict"] == "differs") {
+        "differs"
+    } else if rows
+        .iter()
+        .any(|r| r["verdict"] == "matches" && of_origin(r))
+    {
+        "agrees"
+    } else {
+        "no_result"
+    }
+}
+
+/// Every per-origin measure, and those of the whole population a profile
+/// states, of `sessions` against a profile.
 fn compare(profile: &Value, sessions: &Distributions) -> Result<Vec<Value>, String> {
     let compared = |name: &str| {
         (name.contains(':') && !name.contains("_by_"))
             || matches!(
                 name,
-                "link.kind" | "session.children" | "component.messages"
+                "link.kind"
+                    | "session.kind"
+                    | "session.children"
+                    | "component.messages"
+                    | "input.compression"
             )
     };
     let measures = ["distributions", "shares"]
@@ -278,7 +365,7 @@ fn compare(profile: &Value, sessions: &Distributions) -> Result<Vec<Value>, Stri
     // names any difference, not one for each measure.
     let limit =
         |a: f64, b: f64| ks_limit(a, b) * critical(0.01 / measures.max(1) as f64) / critical(0.01);
-    let mut rows = Vec::new();
+    let mut rows: Vec<Value> = origin_mix(profile, sessions, limit).into_iter().collect();
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     for (name, table) in profile["distributions"].as_object().into_iter().flatten() {
         if !compared(name) {
@@ -461,7 +548,8 @@ fn report(rows: &[Value]) -> Value {
         }
     }
     let differing: Vec<&Value> = rows.iter().filter(|r| r["verdict"] == "differs").collect();
-    json!({"verdicts": verdicts, "answers": answers(rows), "differing": differing})
+    json!({"outcome": outcome(rows), "origins": origins(rows), "verdicts": verdicts,
+           "answers": answers(rows), "differing": differing})
 }
 
 /// Makes a profile or compares with one. The second value names the
@@ -471,7 +559,7 @@ pub fn run(args: &FitArgs) -> Result<(Value, Vec<String>), String> {
         return Err("--holdout is a share between 0 and 1, both excluded".into());
     }
     let census = Census::load(&args.census)?;
-    let units = Units::of(&census, super::DEFAULT_HUB);
+    let units = Units::families(&census, super::DEFAULT_HUB);
     let measured = |selection: &Selection| {
         draw::distributions(&census, &units, selection, &units.split)
             .with_steps(&census, &units, selection)

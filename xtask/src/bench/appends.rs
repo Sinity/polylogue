@@ -476,6 +476,7 @@ pub fn run(
         limits,
         wrapper,
     )?;
+    results::begin(&run.out, &run.id)?;
     let mut clone_seconds = None;
     if let Some((archive, home)) = &base {
         let cloning = Instant::now();
@@ -693,6 +694,12 @@ pub fn run(
             .complete_at
             .map(|end| end - replay_started.duration_since(started).as_secs_f64()),
     );
+    let answers = if !exited && delivery.complete_at.is_some() {
+        let file = run.out.join(format!("{}.answers", run.id));
+        super::answers::write(&run.archive.join("index/index.db"), &file)?
+    } else {
+        Value::Null
+    };
     let results = Results {
         workload: "appends",
         run: run.id.clone(),
@@ -721,6 +728,7 @@ pub fn run(
             "changes_left_out": plan.left_out, "writes_observed": seen.len(),
             "unconfirmed_final_paths": delivery.remaining(),
             "unobserved_intermediate_writes": plan.events.len() - seen.len() - delivery.remaining(),
+            "answers": answers,
             "appended_bytes": appended, "most_behind_schedule_seconds": lag,
             "reads": reads,
             "exports": "not imported: this workload measures watched files",

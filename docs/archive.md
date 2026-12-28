@@ -222,7 +222,7 @@ A released numbered SQL file is never edited. A change is one of two things:
 
 `cargo xtask schema-history --base REV` refuses an edited or removed numbered file and a lowered rule, on every pull request and staging commit. Comments and spacing do not count.
 
-The Nix package states what a release opens in `share/polylogue/formats.json`. The `durable` object maps archive files to their versions. The `rebuild` object maps index groups to their rule versions. Release tools can compare these objects without opening an archive or running the new reader.
+The Nix package states what a release opens in `share/polylogue/formats.json`. The `durable` object maps archive files to their versions. The `rebuild` object maps index groups to their rule versions, and the `index` object maps them to how many numbered SQL files they have. A release runs the files that an index lacks in place. It cannot use a group made by more files than it has: it starts an empty index when that group is `base` or `parse`, and otherwise makes the group and its dependents again. This can happen when an older release opens an index that a newer one used. Release tools can compare these objects without opening an archive or running the new reader.
 
 ## Parsing
 

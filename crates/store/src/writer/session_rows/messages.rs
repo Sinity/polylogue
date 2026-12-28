@@ -10,6 +10,7 @@ use polylogue_model::bundle::BlockUnion;
 use polylogue_model::read::{MessagePlace, measured_message_entries};
 use rusqlite::types::{ToSql, ToSqlOutput};
 use std::borrow::Cow;
+use std::collections::hash_map::Entry;
 use std::rc::Rc;
 
 #[cfg(test)]
@@ -381,9 +382,12 @@ fn text_sequence(existing: &MessageStatement) -> Result<Vec<i64>> {
 
 /// Eligibility needs only an edge endpoint, even when many inputs
 /// state that endpoint. An ancestry dispute reads the actual edges.
+/// `stating` keeps the sessions that state each name while one message is
+/// composed: its statements, one for each fork, mostly name the same parent.
 fn parent_is_stated(
     tx: &Connection,
     ids: &mut Identities<'_>,
+    stating: &mut HashMap<String, HashSet<String>>,
     session: &str,
     id: &str,
 ) -> Result<bool> {
@@ -392,14 +396,22 @@ fn parent_is_stated(
         if ids.named_in(session, &name)? != shown {
             continue;
         }
-        for stated in ids.stated(session)? {
-            if tx.exists(
-                "SELECT EXISTS(SELECT 1 FROM message_parse
-                  WHERE message_id=?1 AND session_id=?2)",
-                params![name, stated],
-            )? {
-                return Ok(true);
+        let sessions = match stating.entry(name) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(unknown) => {
+                let sessions = tx
+                    .prepare_cached("SELECT session_id FROM message_parse WHERE message_id=?1")?
+                    .query_map([unknown.key()], |row| row.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                unknown.insert(sessions)
             }
+        };
+        if ids
+            .stated(session)?
+            .iter()
+            .any(|stated| sessions.contains(stated))
+        {
+            return Ok(true);
         }
     }
     Ok(false)
@@ -2574,6 +2586,7 @@ impl<'c> Reducer<'c> {
                 let reader = std::cell::RefCell::new(&mut self.reader);
                 let known = &mut self.stated_parents;
                 let mut resolved = BTreeMap::new();
+                let mut stating = HashMap::new();
                 let mut main_texts = None;
                 let mut twins = HashMap::new();
                 compose::message::<StoreError>(
@@ -2594,7 +2607,13 @@ impl<'c> Reducer<'c> {
                         if let Some(&answer) = resolved.get(&key) {
                             return Ok(answer);
                         }
-                        let answer = parent_is_stated(tx, &mut ids.borrow_mut(), key.1, &key.0)?;
+                        let answer = parent_is_stated(
+                            tx,
+                            &mut ids.borrow_mut(),
+                            &mut stating,
+                            key.1,
+                            &key.0,
+                        )?;
                         resolved.insert(key, answer);
                         Ok(answer)
                     },

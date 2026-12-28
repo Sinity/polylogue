@@ -37,20 +37,23 @@ let
     }
   );
   # What a release says of the layouts it opens: each archive file's version,
-  # which is how many numbered SQL files it has, and each index group's rule.
-  # A store test holds both to what the binary does.
+  # which is how many numbered SQL files it has, and each index group's rule
+  # and how many numbered SQL files it has. A store test holds them to what
+  # the binary does.
   schema = ../crates/store/src/schema;
   numbered =
     directory:
     lib.count (name: builtins.match "[0-9]{4}.*\\.sql" name != null) (
       builtins.attrNames (builtins.readDir directory)
     );
+  indexRules = builtins.fromJSON (builtins.readFile (schema + "/index/rules.json"));
   formats = pkgs.writeText "polylogue-formats.json" (
     builtins.toJSON {
       durable = lib.genAttrs [ "inputs" "authored" "queries" "vectors" ] (
         name: numbered (schema + "/${name}")
       );
-      rebuild = builtins.fromJSON (builtins.readFile (schema + "/index/rules.json"));
+      rebuild = indexRules;
+      index = lib.mapAttrs (name: _: numbered (schema + "/index/${name}")) indexRules;
     }
   );
   # The binary runs the git it finds on PATH. The system-service wrapper
@@ -103,7 +106,8 @@ let
     formats = pkgs.runCommand "polylogue-release-formats" { } ''
       ${pkgs.jq}/bin/jq -e '
         (.durable | length == 4) and (.rebuild | length > 0) and
-        (all(.durable[], .rebuild[]; type == "number" and . > 0))
+        (.index | keys) == (.rebuild | keys) and
+        (all(.durable[], .rebuild[], .index[]; type == "number" and . > 0))
       ' ${formats}
       cp ${formats} "$out"
     '';

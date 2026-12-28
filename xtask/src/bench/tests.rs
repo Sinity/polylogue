@@ -926,6 +926,7 @@ fn recorded(cpu: f64, wall: f64) -> results::BenchResults {
     results::BenchResults {
         final_status: Value::Null,
         reads: Value::Null,
+        answers: Value::Null,
         path: PathBuf::from(format!("/r/{cpu}")),
         workload: "cold".into(),
         sample: json!({"manifest_hash": "h"}),

@@ -266,3 +266,10 @@ fn figures_are_written_whole_with_what_was_rejected() {
     assert_eq!(value["problems"], serde_json::json!([]));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_run_ends_with_the_largest_size_it_was_given() {
+    assert_eq!(sizes_to(1_000), SMALL);
+    assert_eq!(sizes_to(3_400), [10, 100, 1_000, 3_400]);
+    assert_eq!(sizes_to(100), [10, 100]);
+}
