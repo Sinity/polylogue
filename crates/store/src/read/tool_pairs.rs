@@ -214,6 +214,10 @@ row! {
         result_version: Option<Vec<u8>>,
         result_original_blocks: Option<String>,
         matched: Option<bool>,
+        outcome: String,
+        outcome_reason: Option<String>,
+        exit_code: Option<i64>,
+        reported_duration_ms: Option<u64>,
     }
     statements {
         const OF_BLOCK = concat!(
@@ -222,7 +226,8 @@ row! {
             ", ",
             block_columns!("rb", "rm", "rs", "rp", "result_"),
             ", rb.kind='tool_result' AND rb.session_pk=t.session_pk AND rm.session_pk=t.session_pk
-              AND rm.duplicate_of IS NULL AND cb.call_id IS NOT NULL AND rb.call_id=cb.call_id AS matched
+              AND rm.duplicate_of IS NULL AND cb.call_id IS NOT NULL AND rb.call_id=cb.call_id AS matched,
+              t.outcome, t.outcome_reason, t.exit_code, t.reported_duration_ms
             FROM tool_call t
             JOIN block cb ON cb.pk=t.call_block_pk AND cb.session_pk=t.session_pk AND cb.kind='tool_call'
             JOIN message cm ON cm.pk=cb.message_pk AND cm.session_pk=t.session_pk
@@ -285,6 +290,9 @@ impl BlockFact {
 struct PairFact {
     call: BlockFact,
     result: Option<BlockFact>,
+    /// How the call ended, as its row says.
+    outcome: Option<ToolOutcome>,
+    reported_duration_ms: Option<u64>,
 }
 impl Reader<'_> {
     /// The whole output a result names, from the file its tool keeps beside
@@ -437,26 +445,24 @@ impl Reader<'_> {
         if let Some(result) = &result {
             indexed_as(&result.block, &fact.call.call_id, true)?;
         }
-        let duration_ms = match result.as_ref().map(|result| &result.block) {
-            Some(Block::ToolResult {
-                reported_duration_ms: Some(duration),
-                ..
-            }) => ValueState::known(*duration),
-            _ => ValueState::Unknown {
+        let duration_ms = match fact.reported_duration_ms {
+            Some(duration) => ValueState::known(duration),
+            None => ValueState::Unknown {
                 reason: Some("no reported duration".into()),
             },
         };
         // The conflict between the error flag and exit 0 is its own line; any
         // other failure shows the output line that names it. A collapsed read
         // leaves output unread, except to name a failure.
-        let error_line = match (&fact.result, result.as_ref().map(|result| &result.block)) {
+        let error_line = match (
+            &fact.result,
+            result.as_ref().map(|result| &result.block),
+            &fact.outcome,
+        ) {
             (
                 Some(result_fact),
-                Some(Block::ToolResult {
-                    outcome: ToolOutcome::Error { reason },
-                    output,
-                    ..
-                }),
+                Some(Block::ToolResult { output, .. }),
+                Some(ToolOutcome::Error { reason }),
             ) if *reason != Some(ErrorReason::ExitCode(0)) => {
                 let output = if full_result {
                     output.clone()
@@ -474,6 +480,7 @@ impl Reader<'_> {
             emit_at: call.source.reference.clone(),
             call,
             result,
+            outcome: fact.outcome,
             duration_ms,
             error_line,
             output_file: None,
@@ -575,6 +582,11 @@ fn tool_pair_fact(
         return Ok(None);
     };
     let matched_row = pair.matched.unwrap_or(false);
+    let outcome = crate::writer::session_rows::outcome_of(
+        &pair.outcome,
+        pair.outcome_reason.as_deref(),
+        pair.exit_code,
+    );
     let result = match (
         pair.result_pk,
         pair.result_position,
@@ -624,6 +636,8 @@ fn tool_pair_fact(
     Ok(Some(PairFact {
         call,
         result: result.filter(|_| matched),
+        outcome,
+        reported_duration_ms: pair.reported_duration_ms,
     }))
 }
 

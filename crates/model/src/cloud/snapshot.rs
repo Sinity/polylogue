@@ -52,6 +52,44 @@ pub struct Completeness {
     pub end: Extent,
 }
 
+impl Completeness {
+    /// What is known of the record, in words: `completeness unknown`,
+    /// `complete`, or each part by what is known of it (`start missing,
+    /// middle and end unknown`).
+    pub fn describe(self) -> String {
+        let parts = [
+            ("start", self.start),
+            ("middle", self.middle),
+            ("end", self.end),
+        ];
+        let known = |extent| {
+            let parts: Vec<&str> = parts
+                .iter()
+                .filter(|(_, of)| *of == extent)
+                .map(|(part, _)| *part)
+                .collect();
+            let (last, others) = parts.split_last()?;
+            let parts = match others {
+                [] => (*last).to_owned(),
+                others => format!("{} and {last}", others.join(", ")),
+            };
+            Some(format!("{parts} {}", extent.as_str()))
+        };
+        if self.start == self.middle && self.middle == self.end {
+            match self.end {
+                Extent::Complete => return "complete".to_owned(),
+                Extent::Unknown => return "completeness unknown".to_owned(),
+                Extent::Missing => {}
+            }
+        }
+        [Extent::Missing, Extent::Complete, Extent::Unknown]
+            .into_iter()
+            .filter_map(known)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
 /// One description, read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
@@ -195,6 +233,26 @@ impl RecordFile {
             .iter()
             .any(|turn| turn.status.as_deref() == Some(IN_PROGRESS))
     }
+}
+
+/// What all records retrieved of a session say of it together, which is what
+/// a reading shows at its head.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Retrieval {
+    pub records: u64,
+    pub first_at: Timestamp,
+    pub last_at: Timestamp,
+    /// The state of the session at `last_history_at`, when the last record
+    /// was retrieved that holds its history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_history_at: Option<Timestamp>,
+    pub running: bool,
+    pub disconnected: bool,
+    pub completeness: Completeness,
+    /// The records of which nothing is read, each by the format it is in or
+    /// by why it is not read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_read: Vec<String>,
 }
 
 /// The status of a turn that goes on.

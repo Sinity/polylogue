@@ -14,9 +14,7 @@ use crate::export::{
 use crate::parse::{Output, ParseStep};
 use crate::{RecordOutcome, Records};
 use polylogue_model::cloud::{CLOUD_RECORD_EVENT, Provider, RecordFile};
-use polylogue_model::{
-    Event, IdKind, Json, JsonExt as _, MessageId, Session, SessionId, SessionKind,
-};
+use polylogue_model::{Event, IdKind, Json, JsonExt as _, MessageId, SessionId};
 
 const RECORD: &str = "retrieved record";
 
@@ -108,9 +106,7 @@ impl ExportParser for Record {
         let mut records = Records::default();
         let mut sink = Sink::new(&mut output, &mut records, 0..length);
         let session = &self.place.session;
-        sink.out
-            .sessions
-            .push(Session::new(session.clone(), SessionKind::Main));
+        super::declare(session, &mut sink);
         match &mut self.body {
             Body::Unread => {}
             Body::History(history) => {

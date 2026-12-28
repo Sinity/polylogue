@@ -1,8 +1,9 @@
 //! Encoders for a read document: JSON and JSONL records, HTML, terminal text
 //! and Markdown, each with the archive notice and its own escaping.
 use crate::{Format, html, live, terminal};
+use polylogue_model::cloud::Retrieval;
 use polylogue_model::read::*;
-use serde::Serialize;
+use serde::{Deserialize as _, Serialize};
 use std::{
     fmt::Display,
     io::{self, Write},
@@ -1614,6 +1615,11 @@ pub(crate) fn session_figure_lines(header: &ReadHeader) -> Option<Vec<String>> {
     }
 
     let mut lines = vec![place.join(" · "), counts.join(" · ")];
+    lines.extend(
+        known("retrieved")
+            .and_then(|value| Retrieval::deserialize(value).ok())
+            .map(|retrieval| retrieval_line(&retrieval, &zone)),
+    );
     // As a listing's `count deferred`: what was left out, and the command
     // that computes it.
     if !deferred.is_empty() {
@@ -1647,6 +1653,43 @@ pub(crate) fn session_figure_lines(header: &ReadHeader) -> Option<Vec<String>> {
             .map(str::to_owned),
     );
     Some(lines)
+}
+
+/// How far what was retrieved of a cloud session goes. Nothing after that
+/// time is known, and what the records may lack is said, not assumed.
+fn retrieval_line(retrieval: &Retrieval, zone: &jiff::tz::TimeZone) -> String {
+    let moment = |at| {
+        format!(
+            "{} {}",
+            polylogue_model::local_day(at, zone),
+            polylogue_model::local_clock(at, zone)
+        )
+    };
+    let records = match retrieval.records {
+        1 => "1 record".to_owned(),
+        n => format!("{n} records"),
+    };
+    let mut parts = vec![format!("retrieved from the cloud: {records}")];
+    match retrieval.last_history_at {
+        Some(at) => {
+            parts.push(format!("history as of {}", moment(at)));
+            if retrieval.running {
+                parts.push("still running then".into());
+            }
+            if retrieval.disconnected {
+                parts.push("the connection was lost".into());
+            }
+            parts.push(retrieval.completeness.describe());
+        }
+        None => parts.push(format!(
+            "last {}, no history among them",
+            moment(retrieval.last_at)
+        )),
+    }
+    if !retrieval.not_read.is_empty() {
+        parts.push(format!("not read: {}", retrieval.not_read.join(", ")));
+    }
+    parts.join(" · ")
 }
 
 /// The mark an indicator line starts with.

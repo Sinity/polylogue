@@ -7,6 +7,7 @@ use crate::Error;
 use polylogue_model::Reason;
 use polylogue_model::{MessageId, SessionId, read::*};
 use polylogue_store::Reader;
+use polylogue_store::cloud::RetrievedRecord;
 use polylogue_store::items::{ItemLookup, ItemVersions};
 use polylogue_store::requests::RequestAttribution;
 use std::collections::{HashMap, HashSet};
@@ -19,6 +20,8 @@ pub(super) struct SessionIndex {
     pub versions: ItemVersions,
     pub entries: u64,
     pub counts: ItemCounts,
+    /// The records retrieved of a cloud session.
+    pub retrieved: Vec<RetrievedRecord>,
 }
 
 /// A session's index, or `None` when the session is not stored.
@@ -26,14 +29,16 @@ pub(super) fn session_index(
     reader: &Reader<'_>,
     session: &SessionId,
 ) -> Result<Option<Arc<SessionIndex>>, Error> {
-    Ok(reader.item_state(session)?.map(|state| {
-        Arc::new(SessionIndex {
-            pk: state.session_pk,
-            versions: state.versions,
-            entries: state.entries,
-            counts: state.counts,
-        })
-    }))
+    let Some(state) = reader.item_state(session)? else {
+        return Ok(None);
+    };
+    Ok(Some(Arc::new(SessionIndex {
+        pk: state.session_pk,
+        versions: state.versions,
+        entries: state.entries,
+        counts: state.counts,
+        retrieved: reader.retrieved_records(session)?,
+    })))
 }
 
 /// A card shown after one entry: a fork at its branch point, a spawned

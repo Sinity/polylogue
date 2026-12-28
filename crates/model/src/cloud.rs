@@ -30,10 +30,10 @@ pub use line::{
 pub use receipt::{Counted, Measured, Receipt, ReportedAmount, Scope, Unpriceable};
 pub use snapshot::{
     CLOUD_RECORD_EVENT, CLOUD_SNAPSHOT_EVENT, Completeness, Extent, IN_PROGRESS, OpenTurn,
-    RecordFile, SNAPSHOT_SCHEMA, SNAPSHOT_SCHEMA_NAME, Snapshot,
+    RecordFile, Retrieval, SNAPSHOT_SCHEMA, SNAPSHOT_SCHEMA_NAME, Snapshot,
 };
 
-use crate::{SessionId, is_uuid, session_url_of};
+use crate::{Precision, SessionId, SourceTime, Timestamp, is_uuid, session_url_of};
 
 /// The event kind that holds one line as written.
 pub const CLOUD_SESSION_EVENT: &str = "cloud_session";
@@ -85,6 +85,22 @@ impl Provider {
             _ => None,
         }
     }
+}
+
+/// When a Codex thread was made, which its ID says: a version 7 UUID begins
+/// with the millisecond it was made in. The ID of a Claude session says
+/// nothing of the kind.
+pub fn created(id: &SessionId) -> Option<SourceTime> {
+    let (Provider::Codex, thread) = Provider::of(id)? else {
+        return None;
+    };
+    let digits: String = thread.split('-').collect();
+    let (ms, rest) = digits.split_at(12);
+    let made = i64::from_str_radix(ms, 16)
+        .ok()
+        .and_then(Timestamp::from_unix_ms)?;
+    rest.starts_with('7')
+        .then_some(SourceTime::intrinsic(made, Precision::Instant))
 }
 
 /// The last part of a page's address: the session's ID.

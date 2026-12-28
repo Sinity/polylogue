@@ -327,6 +327,14 @@ pub(super) fn figures(
         }),
         unit: Some("ms".into()),
     });
+    if let Some(retrieval) = polylogue_store::cloud::retrieval(&reader.retrieved_records(session)?)
+    {
+        figures.push(Figure {
+            name: "retrieved".into(),
+            value: ValueState::known(serde_json::json!(retrieval)),
+            unit: None,
+        });
+    }
     let tags: Vec<String> = super::layout_facts::annotations(
         reader,
         &polylogue_model::Reference::Session(session.clone()),

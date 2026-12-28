@@ -6,9 +6,11 @@
 //! file turned out to be. The statements of its items are its own input's.
 
 use crate::content::{ContentRange, Reader as Content};
-use crate::{ConnExt as _, Result};
-use polylogue_model::Json;
-use polylogue_model::cloud::{CLOUD_RECORD_EVENT, CLOUD_SNAPSHOT_EVENT, RecordFile, Snapshot};
+use crate::{ConnExt as _, Reader, Result};
+use polylogue_model::cloud::{
+    CLOUD_RECORD_EVENT, CLOUD_SNAPSHOT_EVENT, RecordFile, Retrieval, Snapshot, thread,
+};
+use polylogue_model::{Json, MessageId, SessionId};
 use polylogue_sources::cloud_snapshot::ORIGIN;
 use rusqlite::{Connection, params};
 use std::collections::BTreeMap;
@@ -25,6 +27,8 @@ pub struct RetrievedRecord {
     /// before the other.
     pub description: Option<Snapshot>,
     pub file: Option<RecordFile>,
+    /// The event that keeps the description.
+    pub(crate) event: Option<String>,
     /// The parses that state what the file holds.
     pub(crate) parses: Vec<Parse>,
 }
@@ -35,32 +39,138 @@ impl RetrievedRecord {
         let file = self.file.as_ref()?;
         file.schema.as_deref().filter(|_| file.unread.is_none())
     }
+
+    /// Whether the record holds the session's history, as far as it goes,
+    /// and that is read.
+    pub fn is_history(&self) -> bool {
+        self.schema() == Some(thread::HISTORY_SCHEMA)
+    }
+
+    /// Whether the session was still at work when the record was retrieved.
+    pub fn is_running(&self) -> bool {
+        let described = self.description.as_ref().and_then(|it| it.running);
+        described == Some(true) || self.file.as_ref().is_some_and(RecordFile::is_running)
+    }
 }
 
-/// Whether anything was retrieved of the session.
-pub(crate) fn retrieved_any(conn: &Connection, session_pk: i64) -> Result<bool> {
-    conn.exists(
-        "SELECT EXISTS (SELECT 1 FROM session_name n
-             CROSS JOIN session_parse p ON p.session_id = n.stated_id
-             CROSS JOIN input_key i ON i.pk = p.input_pk
-             WHERE n.session_pk = ?1 AND i.origin = ?2)",
-        params![session_pk, ORIGIN],
-    )
+/// What the records retrieved of a session say of it together; `None` when
+/// nothing was retrieved.
+pub fn retrieval(records: &[RetrievedRecord]) -> Option<Retrieval> {
+    let described: Vec<_> = records
+        .iter()
+        .filter_map(|record| Some((record, record.description.as_ref()?)))
+        .collect();
+    let (_, first) = described.first()?;
+    let (_, last) = described.last()?;
+    let history = described
+        .iter()
+        .rev()
+        .find(|(record, _)| record.is_history());
+    let files = records.iter().filter_map(|record| record.file.as_ref());
+    let mut not_read: Vec<String> = files
+        .filter_map(|file| {
+            let why = file.unread.as_ref()?;
+            Some(file.schema.clone().unwrap_or_else(|| why.clone()))
+        })
+        .collect();
+    not_read.sort_unstable();
+    not_read.dedup();
+    Some(Retrieval {
+        records: records.len() as u64,
+        first_at: first.retrieved_at,
+        last_at: last.retrieved_at,
+        last_history_at: history.map(|(_, description)| description.retrieved_at),
+        running: history.is_some_and(|(record, _)| record.is_running()),
+        disconnected: history.is_some_and(|(_, it)| it.disconnected == Some(true)),
+        completeness: history
+            .map(|(_, description)| description.completeness)
+            .unwrap_or_default(),
+        not_read,
+    })
+}
+
+/// Where a call stands that was decoded from an entry of a history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecodedCall {
+    /// In the place of the entry.
+    InPlace,
+    /// At its own time: the history it was decoded from is not here.
+    WithoutHistory,
+    /// At its own time: that history has no such entry there.
+    WithoutEntry,
+}
+
+impl Reader<'_> {
+    /// The records retrieved of a cloud session, the earliest first; none
+    /// of any other session.
+    pub fn retrieved_records(&self, session: &SessionId) -> Result<Vec<RetrievedRecord>> {
+        let conn = self.conn()?;
+        self.session_pk(session)?
+            .map_or_else(|| Ok(Vec::new()), |pk| retrieved(conn, pk.0))
+    }
+
+    /// Where a decoded call stands; `None` for any other message.
+    pub fn decoded_call(
+        &self,
+        session: &SessionId,
+        call: &MessageId,
+    ) -> Result<Option<DecodedCall>> {
+        let call = call.to_string();
+        let Some(stamp) = thread::stamp_of_call(&call) else {
+            return Ok(None);
+        };
+        let conn = self.conn()?;
+        // The entry has the call's stamp, and gives way to the call.
+        let entries = thread::unsupported_with(stamp);
+        if conn.exists(
+            "SELECT EXISTS (SELECT 1 FROM message
+                 WHERE id >= ?1 AND id < ?2 AND duplicate_of = ?3)",
+            params![entries.start, entries.end, call],
+        )? {
+            return Ok(Some(DecodedCall::InPlace));
+        }
+        let parses = conn
+            .prepare_cached(
+                "SELECT input_pk, chain FROM message_parse
+                 WHERE message_pk = (SELECT pk FROM message WHERE id = ?1)",
+            )?
+            .query_map([&call], |row| Parse::try_from(row))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let records = self.retrieved_records(session)?;
+        let base = |record: &RetrievedRecord| record.description.as_ref()?.base_digest;
+        let digest = |record: &RetrievedRecord| Some(record.description.as_ref()?.digest);
+        let here = records
+            .iter()
+            .filter(|record| record.parses.iter().any(|parse| parses.contains(parse)))
+            .filter_map(base)
+            .any(|base| records.iter().any(|record| digest(record) == Some(base)));
+        Ok(Some(match here {
+            true => DecodedCall::WithoutEntry,
+            false => DecodedCall::WithoutHistory,
+        }))
+    }
 }
 
 /// The records retrieved of the session: the earliest first, and those of
-/// one moment by their names.
+/// one moment by their names. Any other session costs the reading of the
+/// inputs that state it.
 pub(crate) fn retrieved(conn: &Connection, session_pk: i64) -> Result<Vec<RetrievedRecord>> {
+    // Both events are about a whole file, so they begin where it does.
     let mut statement = conn.prepare_cached(
-        "SELECT p.kind, p.input_pk, p.chain, p.content_group,
-                p.content_start + p.content_length, p.data_length
+        "SELECT e.kind, e.input_pk, e.chain, e.content_group,
+                e.content_start + e.content_length, e.data_length,
+                coalesce(e.shown_as, e.event_id)
          FROM session_name n
-         CROSS JOIN event_parse p INDEXED BY event_parse_session ON p.session_id = n.stated_id
-         WHERE n.session_pk = ?1 AND p.kind IN (?2, ?3)
-         ORDER BY p.input_pk, p.chain",
+         CROSS JOIN session_parse p ON p.session_id = n.stated_id
+         CROSS JOIN input_key i ON i.pk = p.input_pk
+         CROSS JOIN event_parse e INDEXED BY event_parse_source
+           ON e.input_pk = p.input_pk AND e.chain = p.chain AND e.source_start = 0
+         WHERE n.session_pk = ?1 AND i.origin = ?2 AND e.kind IN (?3, ?4)
+         ORDER BY e.input_pk, e.chain",
     )?;
     let mut rows = statement.query(params![
         session_pk,
+        ORIGIN,
         CLOUD_RECORD_EVENT,
         CLOUD_SNAPSHOT_EVENT
     ])?;
@@ -92,6 +202,7 @@ pub(crate) fn retrieved(conn: &Connection, session_pk: i64) -> Result<Vec<Retrie
                 .is_none_or(|known| known.retrieved_at < description.retrieved_at)
             {
                 record.description = Some(description);
+                record.event = Some(row.get(6)?);
             }
         }
     }

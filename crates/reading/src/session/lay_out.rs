@@ -660,6 +660,13 @@ pub(super) fn lay_out(
     {
         return Ok(laid);
     }
+    let transcript = matches!(options.view, View::Transcript | View::Context);
+    let event_kind = entry.entry.event_kind.as_deref();
+    // What the file of a retrieved record turned out to be is told with its
+    // retrieval.
+    if transcript && event_kind == Some(polylogue_model::cloud::CLOUD_RECORD_EVENT) {
+        return Ok(laid);
+    }
     let inherited = composed.parts[entry.part].inherited;
     let key = match &entry.entry.key {
         EntryKey::Message { message, .. } => EntryKey::header(message),
@@ -681,6 +688,13 @@ pub(super) fn lay_out(
                 LayoutFacts::default(),
             ),
         };
+        if transcript && let Record::Event(row) = &record {
+            let retrieved = &composed.indexes[entry.part].retrieved;
+            match layout_facts::retrieval_notes(&row.event, retrieved) {
+                Some(notes) => facts.notes = notes,
+                None => return Ok(laid),
+            }
+        }
         let mut items: std::collections::HashMap<EntryKey, Vec<ReadItem>> = Default::default();
         let mut attachments = None;
         let record = if options.view == View::Raw {

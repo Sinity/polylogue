@@ -46,6 +46,11 @@ pub struct ToolPair {
     pub call: SourceBlock,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<SourceBlock>,
+    /// How the call ended by everything that states it. A result can stand
+    /// where a call went on, and another record can say more than the result
+    /// shown does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<crate::ToolOutcome>,
     #[serde(default)]
     pub duration_ms: ValueState<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -55,6 +60,26 @@ pub struct ToolPair {
     pub output_file: Option<super::OutputFileRead>,
 }
 impl ToolPair {
+    /// Leaves of the call's end only what its result says, which is what the
+    /// model was given.
+    pub fn as_answered(&mut self) {
+        self.outcome = None;
+        let answered = self.result.as_ref().map(|result| &result.block);
+        let (failed, duration) = match answered {
+            Some(crate::Block::ToolResult {
+                outcome,
+                reported_duration_ms,
+                ..
+            }) => (
+                matches!(outcome, crate::ToolOutcome::Error { .. }),
+                *reported_duration_ms,
+            ),
+            _ => (false, None),
+        };
+        self.duration_ms = duration.map(ValueState::known).unwrap_or_default();
+        self.error_line = self.error_line.take().filter(|_| failed);
+    }
+
     pub fn validate(&self) -> Result<(), ReadError> {
         if !matches!(self.call.block, crate::Block::ToolCall { .. })
             || self
@@ -130,6 +155,9 @@ pub struct LayoutFacts {
     pub alternates: PresentationMap,
     #[serde(default)]
     pub cards: Vec<Card>,
+    /// What other rows say of this record, a phrase each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     #[serde(default)]
     pub raw: Vec<RawRecord>,
 }

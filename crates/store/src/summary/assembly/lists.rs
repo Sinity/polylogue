@@ -27,18 +27,26 @@ pub(super) enum Item {
 /// message an event follows and then the event's own.
 type Place = (i64, Option<(i64, i64)>);
 
-/// An event as a history states it.
+/// An event among a history's messages.
 struct Between {
     event: Item,
-    after: Option<String>,
+    after: After,
     place: (i64, i64),
+}
+
+/// What an event follows in its list.
+enum After {
+    Nothing,
+    Message(String),
+    /// The whole list: the retrieval that brought it.
+    Everything,
 }
 
 pub(super) struct Lists<'a> {
     conn: &'a Connection,
     session_pk: i64,
     rows: &'a HashMap<Item, Row>,
-    /// The earliest record first.
+    /// The earliest first.
     records: &'a [RetrievedRecord],
     histories: Vec<Parse>,
     /// The files of calls decoded from entries of the histories.
@@ -155,13 +163,26 @@ impl<'a> Lists<'a> {
             let Some(&event) = shown.get(id.as_str()) else {
                 continue;
             };
+            let after: Option<String> = row.get(3)?;
             self.events.entry(parse).or_default().push(Between {
                 event,
-                after: row.get(3)?,
+                after: after.map_or(After::Nothing, After::Message),
                 place: (row.get(4)?, row.get(5)?),
             });
             let last = self.last_event.entry(event).or_insert(n);
             *last = n.max(*last);
+        }
+        for record in self.records.iter().filter(|record| record.is_history()) {
+            let retrieved = record.event.as_deref().and_then(|id| shown.get(id));
+            for (&event, &parse) in retrieved.into_iter().zip(&record.parses) {
+                self.events.entry(parse).or_default().push(Between {
+                    event,
+                    after: After::Everything,
+                    place: (0, 0),
+                });
+                let n = self.histories.iter().position(|it| *it == parse);
+                self.last_event.extend(n.map(|n| (event, n)));
+            }
         }
         Ok(())
     }
@@ -195,8 +216,11 @@ impl<'a> Lists<'a> {
                 .map(|(_, id, position)| (id.as_str(), *position))
                 .collect();
             list.extend(events.iter().map(|between| {
-                let after = between.after.as_deref();
-                let after = after.and_then(|after| positions.get(after)).copied();
+                let after = match &between.after {
+                    After::Nothing => None,
+                    After::Message(id) => positions.get(id.as_str()).copied(),
+                    After::Everything => Some(i64::MAX),
+                };
                 ((after.unwrap_or(-1), Some(between.place)), between.event)
             }));
         }

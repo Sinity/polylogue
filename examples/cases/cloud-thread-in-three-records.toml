@@ -119,9 +119,10 @@ calls = [
   "exec_command: error exit_code exit 2 24000 ms in /workspace/app",
   "exec_command: ok exit 0 10 ms in /workspace/app",
 ]
-# A turn's beginning and end once each. The first record was taken while the
-# tests ran, so it comes before the compaction that followed them; the files
-# themselves have no time and come last.
+# A turn's beginning and end once each, and each retrieval after the last
+# entry of what it brought: the first was made while the tests ran, before the
+# compaction that followed them. The files themselves have no time and come
+# last.
 events = [
   "task_started",
   "task_complete",
@@ -129,8 +130,8 @@ events = [
   "cloud_snapshot",
   "compaction",
   "task_complete",
-  "task_started",
   "cloud_snapshot",
+  "task_started",
   "task_complete",
   "cloud_snapshot",
   "cloud_record",

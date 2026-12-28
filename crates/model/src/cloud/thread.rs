@@ -43,6 +43,14 @@ pub fn unsupported(stamp: &str, n: u64) -> String {
     format!("{stamp}{UNSUPPORTED}{n}")
 }
 
+/// The IDs of all [`unsupported`] entries with one stamp, as text sorts.
+pub fn unsupported_with(stamp: &str) -> std::ops::Range<String> {
+    let entries = format!("{stamp}{UNSUPPORTED}");
+    // The character after the colon that the names go on from.
+    let end = format!("{};", entries.trim_end_matches(':'));
+    entries..end
+}
+
 /// The name of a call decoded from an entry with this stamp: `content`
 /// stands for what it holds, `n` for its place among equal ones.
 pub fn call(stamp: &str, content: &str, n: u64) -> String {

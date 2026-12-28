@@ -4,12 +4,13 @@
 //! ([`polylogue_model::cloud::Snapshot`], docs/capture.md, cloud sessions).
 //!
 //! `claude/SESSION_ID/NAME.jsonl` is a Claude Code transcript,
-//! `codex/SESSION_ID/NAME.jsonl` the item stream of one `codex exec` run and
-//! `codex/SESSION_ID/NAME.md` a conversation the Codex client exported. The
-//! description of each has its full name and `.json`. It is written last and
-//! says whose record the file is, which an export does not say itself. So a
-//! file is read once its description agrees with its place and its bytes,
-//! and until then it waits where the coverage of the directory shows it.
+//! `codex/SESSION_ID/NAME.jsonl` a record that says in its `schema` what
+//! format it is in, and `codex/SESSION_ID/NAME.md` a conversation the Codex
+//! client exported. The description of each has its full name and `.json`. It
+//! is written last and says whose record the file is, which an export does
+//! not say itself. So a file is read once its description agrees with its
+//! place and its bytes, and until then it waits where the coverage of the
+//! directory shows it.
 //!
 //! What a file holds is read by the parser of its format. This module reads
 //! the description and knows where each kind lies.
@@ -246,9 +247,7 @@ impl Description {
         if snapshot.session != *session {
             return RecordOutcome::unreadable("the description names another session");
         }
-        sink.out
-            .sessions
-            .push(Session::new(session.clone(), SessionKind::Main));
+        declare(session, sink);
         sink.push_event(Event::new(
             Some(session.clone()),
             CLOUD_SNAPSHOT_EVENT,
@@ -260,6 +259,13 @@ impl Description {
         ));
         RecordOutcome::Used
     }
+}
+
+/// States the session a record and its description are about.
+fn declare(session: &SessionId, sink: &mut Sink<'_>) {
+    let mut declared = Session::new(session.clone(), SessionKind::Main);
+    declared.set_time(polylogue_model::cloud::created(session));
+    sink.out.sessions.push(declared);
 }
 
 #[cfg(test)]

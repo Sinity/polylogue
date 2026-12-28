@@ -20,7 +20,9 @@ use crate::change_summary::ChangeSummary;
 use crate::row::Columns as _;
 use polylogue_model::read::BlockMetrics;
 use polylogue_model::statement as compose;
-use polylogue_model::{FieldGroup, FinishState, MessageId, Route, SessionKind};
+use polylogue_model::{
+    CallOutcome, FieldGroup, FinishState, MessageId, Route, SessionKind, UnknownReason,
+};
 use rusqlite::types::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -1644,6 +1646,33 @@ pub(crate) fn outcome_columns(o: &ToolOutcome) -> (&'static str, Option<String>,
         ToolOutcome::Unknown { reason } => (Some(name(reason)), None),
     };
     (o.stored().as_str(), reason, exit)
+}
+
+/// The outcome [`outcome_columns`] gives these columns for; `None` where the
+/// row says nothing of how the call ended.
+pub(crate) fn outcome_of(
+    outcome: &str,
+    reason: Option<&str>,
+    exit: Option<i64>,
+) -> Option<ToolOutcome> {
+    Some(match (CallOutcome::from_name(outcome)?, reason, exit) {
+        (CallOutcome::Ok, _, Some(0)) => ToolOutcome::ExitZero,
+        (CallOutcome::Ok, ..) => ToolOutcome::Ok,
+        (CallOutcome::Error, reason, exit) => ToolOutcome::Error {
+            reason: match (reason, exit) {
+                (_, Some(code)) => Some(ErrorReason::ExitCode(code)),
+                (Some("interrupted"), _) => Some(ErrorReason::Interrupted),
+                (Some("timed_out"), _) => Some(ErrorReason::TimedOut),
+                (Some(reason), _) => reason
+                    .strip_prefix("denied:")
+                    .map(|label| ErrorReason::Denied(label.to_owned())),
+                (None, _) => None,
+            },
+        },
+        (CallOutcome::Unknown | CallOutcome::Pending, reason, _) => ToolOutcome::Unknown {
+            reason: UnknownReason::from_name(reason?)?,
+        },
+    })
 }
 
 pub(crate) fn name<T: serde::Serialize>(v: &T) -> String {
