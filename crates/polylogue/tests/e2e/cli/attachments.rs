@@ -960,7 +960,7 @@ fn an_absent_body_and_a_wrong_size_read_alike_through_every_route() {
     };
 
     let first = crate::Fixture::under(&root.join("first"));
-    let _first = start_daemon(&first);
+    let _daemon: Daemon = start_daemon(&first);
     import(&first, &capture);
     check(&first);
 
@@ -1008,7 +1008,7 @@ fn an_absent_body_and_a_wrong_size_read_alike_through_every_route() {
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     for (name, source) in [("bundle", root.join("bundle")), ("pack", pack)] {
         let env = crate::Fixture::under(&root.join(format!("from-{name}")));
-        let _daemon = start_daemon(&env);
+        let _daemon: Daemon = start_daemon(&env);
         import(&env, &source);
         check(&env);
         assert_eq!(export(&env, &format!("again-{name}")), written);
