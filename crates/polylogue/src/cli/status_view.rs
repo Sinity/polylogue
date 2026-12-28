@@ -78,6 +78,14 @@ pub(crate) fn render(status: &Answer, view: &View<'_>) -> String {
         ("RULES", rules(status, view)),
         ("PENDING", pending(status)),
         (
+            "WRITES",
+            status
+                .writes_held
+                .iter()
+                .map(|held| view.warning(held))
+                .collect(),
+        ),
+        (
             "CONTEXT",
             status
                 .session_starts_without_context

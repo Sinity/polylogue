@@ -244,11 +244,11 @@ fn the_base_credits_each_field_to_the_statement_that_supplied_it() {
     assert_eq!(first_seen(&reader), Some(A_SEEN));
     let found = trace(&reader);
     let expected = [
-        statement("b", 1, (40, 45), true, "s"),
-        statement("a", 1, (10, 15), false, "s"),
+        statement("b", B_SEEN * 1000, (40, 45), true, "s"),
+        statement("a", A_SEEN * 1000, (10, 15), false, "s"),
         Statement {
             credited: vec![FieldGroup::Usage],
-            ..statement(&export_id(), 1, (70, 75), false, "t")
+            ..statement(&export_id(), B_SEEN * 1000, (70, 75), false, "t")
         },
     ];
     assert_eq!(found[0], expected[0]);

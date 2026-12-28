@@ -218,7 +218,11 @@ fn rolled_back_prefix(fail_suffix: bool) {
     fault::clear();
     assert_eq!(
         engine.catch_up.retries.keys().cloned().collect::<Vec<_>>(),
-        [(input.clone(), 1, None)]
+        [(
+            input.clone(),
+            home.count("SELECT number AS n FROM inputs.chain"),
+            None
+        )]
     );
     assert!(engine.catch_up.wakes_at().is_some());
     assert_eq!(engine.pending(&input).unwrap().unwrap().from, 0);
@@ -298,6 +302,7 @@ fn publication_delayed_failure_waits_for_the_admitted_prefix() {
     let input = engine.capture.locations[&home.file("delayed.jsonl")]
         .input_id
         .clone();
+    let chain = home.count("SELECT number AS n FROM inputs.chain");
     let stored = std::fs::metadata(home.file("delayed.jsonl")).unwrap().len();
     assert!(engine.writer.flush_rows().unwrap().errors.is_empty());
     fault::arm("write.batch_commit", "", Action::Hold, 0, 1);
@@ -326,7 +331,10 @@ fn publication_delayed_failure_waits_for_the_admitted_prefix() {
     assert!(engine.pool.idle());
     assert!(report.errors.is_empty(), "{report:?}");
     let reader = engine.reads.reader().unwrap();
-    assert_eq!(reader.chain_state(&input, 1).unwrap(), ChainState::Unparsed);
+    assert_eq!(
+        reader.chain_state(&input, chain).unwrap(),
+        ChainState::Unparsed
+    );
     let session = polylogue_model::SessionId::parse("claude-code:delayed").unwrap();
     assert!(reader.messages(&session, false).unwrap().is_empty());
     drop(reader);
@@ -343,7 +351,7 @@ fn publication_delayed_failure_waits_for_the_admitted_prefix() {
         .reads
         .reader()
         .unwrap()
-        .chain_state(&input, 1)
+        .chain_state(&input, chain)
         .unwrap();
     assert!(
         matches!(&failed, ChainState::Failed { failure, .. } if failure.detail.contains("injected panic")),

@@ -624,6 +624,7 @@ impl Worker {
         };
         let entries = crate::text_rows::pending_entries(
             index,
+            Some(&self.queue.location),
             self.batch_bytes,
             after,
             through,

@@ -51,7 +51,12 @@ pub(super) fn register(conn: &Connection) -> Result<()> {
             let conn = unsafe { ctx.get_connection()? };
             let text =
                 crate::text_rows::read(&conn, id).map_err(crate::cancellation::function_error)?;
-            Ok(words.matches(&text))
+            // A word this long that the text lacks stood in the file its
+            // entry also holds.
+            Ok(words.matches(&text)
+                || crate::text_rows::entry_source(&conn, id)
+                    .map_err(crate::cancellation::function_error)?
+                    .is_some_and(|source| source.has_file()))
         },
     )?;
     conn.create_aggregate_function(

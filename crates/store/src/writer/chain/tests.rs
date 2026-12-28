@@ -41,7 +41,7 @@ fn callback(hash: BlobHash) -> ParsePart {
 }
 
 #[test]
-fn a_message_keeps_the_version_it_was_read_at_whichever_files_are_stored() {
+fn a_message_keeps_the_version_it_was_read_at_and_the_body_it_names() {
     let hash = BlobHash::of(b"hello");
     let mut original = callback(hash);
     let source_version = original.output.messages[0].message.content_hash().unwrap();
@@ -51,37 +51,29 @@ fn a_message_keeps_the_version_it_was_read_at_whichever_files_are_stored() {
             block_count: 2,
             block_ordinals: vec![0, 1],
         });
-    for available in [None, Some(5)] {
-        let prepared = original.clone().prepare(|_| Ok(available)).unwrap();
-        assert_eq!(prepared.rows.messages[0].1.hash, source_version.0);
-        let message = prepared.rows.message_value(0).unwrap();
-        let attachment = &message.blocks[1].attachments()[0];
-        assert_eq!(attachment.blob, available.map(|_| hash));
-        assert_eq!(attachment.size, available.or(Some(42)));
-    }
+    let prepared = original.clone().prepare().unwrap();
+    assert_eq!(prepared.rows.messages[0].1.hash, source_version.0);
+    let message = prepared.rows.message_value(0).unwrap();
+    let attachment = &message.blocks[1].attachments()[0];
+    assert_eq!((attachment.blob, attachment.size), (Some(hash), Some(42)));
     original.output.messages[0].message.blocks[1].attachments_mut()[0].blob = None;
-    assert!(original.prepare(|_| Ok(None)).is_err());
+    assert!(original.prepare().is_err());
 }
 
 #[test]
-fn replacement_uses_one_catalog_snapshot_and_keeps_its_delivery_numbers() {
+fn replacement_keeps_its_delivery_numbers() {
     let fixture = WriterArchive::new();
-    let writer = fixture.writer.sender();
     let input = InputKey {
         id: "fixture".into(),
         format: "fixture".into(),
         route: Route::Export,
     };
-    let (mut spool, _wait) = Replacement::of(&writer, input, 1, 2).unwrap();
-    let mut first = callback(BlobHash::of(b"unavailable"));
-    first.delivery = Some(0);
-    spool.push(first).unwrap();
-    let hash = writer
-        .store_blob(fixture.archive.prepare_bytes(&b"hello"[..]).unwrap())
-        .unwrap();
-    let mut second = callback(hash);
-    second.delivery = Some(1);
-    spool.push(second.clone()).unwrap();
+    let (mut spool, _wait) = Replacement::of(&fixture.writer.sender(), input, 1, 2).unwrap();
+    for delivery in [0, 1] {
+        let mut part = callback(BlobHash::of(b"unavailable"));
+        part.delivery = Some(delivery);
+        spool.push(part).unwrap();
+    }
     spool.finish().unwrap();
     let mut seen = Vec::new();
     spool
@@ -93,20 +85,11 @@ fn replacement_uses_one_catalog_snapshot_and_keeps_its_delivery_numbers() {
                     text: "early text".into()
                 }
             );
-            assert_eq!(message.blocks[1].attachments()[0].blob, None);
             seen.push(part.delivery);
             Ok(true)
         })
         .unwrap();
     assert_eq!(seen, [Some(0), Some(1)]);
-
-    let mut snapshot = attachments::Snapshot::default();
-    let later = second
-        .prepare(|hash| snapshot.available(Some(&writer), hash))
-        .unwrap();
-    let message = later.rows.message_value(0).unwrap();
-    let file = &message.blocks[1].attachments()[0];
-    assert_eq!((file.blob, file.size), (Some(hash), Some(5)));
 }
 
 #[test]

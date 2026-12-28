@@ -47,7 +47,7 @@ fn known_inputs_choose_the_latest_usable_observation() {
     let fixture = WriterArchive::new();
     // `watched`: 10 bytes, 10 more at the same file, the file gone, then
     // seen back holding them at another path.
-    fixture.store_step(rollout(
+    let first = fixture.store_step(rollout(
         "watched",
         Change::First,
         observed("m", SESSION, 100, Some((1, 2, 10, 3, 4))),
@@ -121,7 +121,7 @@ fn known_inputs_choose_the_latest_usable_observation() {
         0,
         19,
     );
-    parse.change = Change::Reparse { chain: 1 };
+    parse.change = Change::Reparse { chain: first.chain };
     parse.observation = None;
     parse.parse = vec![crate::writer::ParsePart::new(
         Default::default(),
@@ -142,7 +142,7 @@ fn known_inputs_choose_the_latest_usable_observation() {
         .unwrap();
     assert_eq!(gone.input_id, "watched");
     assert!(gone.facts.is_none());
-    assert_eq!(gone.chain, Some(1));
+    assert_eq!(gone.chain, Some(first.chain));
     assert_eq!(gone.stored, 20);
     assert_eq!(
         reader
@@ -165,7 +165,7 @@ fn known_inputs_choose_the_latest_usable_observation() {
     assert_eq!((facts.mtime_ns, facts.ctime_ns), (11, 12));
     assert_eq!(
         (renamed.input_id, renamed.chain, renamed.stored),
-        ("watched".into(), Some(1), 20)
+        ("watched".into(), Some(first.chain), 20)
     );
     let all = reader.known_inputs("m").unwrap();
     assert_eq!(all.len(), 3);
@@ -341,7 +341,7 @@ fn watched_positions_keep_byte_paths_and_apply_appends_at_the_same_inode() {
         });
         Some(o)
     };
-    fixture.store_step(rollout("a", Change::First, at(old, 3), b"abc", 3));
+    let first = fixture.store_step(rollout("a", Change::First, at(old, 3), b"abc", 3));
     fixture.store_step(rollout("a", Change::Disappeared, at(old, 3), b"", 3));
     fixture.store_step(rollout("a", Change::Unchanged, at(new, 3), b"", 3));
     fixture.store_step(rollout(
@@ -371,7 +371,7 @@ fn watched_positions_keep_byte_paths_and_apply_appends_at_the_same_inode() {
     for (path, facts) in [(old, None), (new, Some(appended))] {
         let input = known.iter().find(|i| i.path_bytes == path).unwrap();
         assert_eq!(input.facts, facts);
-        assert_eq!((input.chain, input.stored), (Some(1), 5));
+        assert_eq!((input.chain, input.stored), (Some(first.chain), 5));
         assert_eq!(
             reader.known_watched_input_at("m", path).unwrap().as_ref(),
             Some(input)
@@ -398,7 +398,7 @@ fn watched_rollout_aliases_follow_rewrites_with_only_recorded_file_facts() {
         b"",
         3,
     ));
-    fixture.store_step(rollout(
+    let second = fixture.store_step(rollout(
         "rollout",
         Change::Rewritten,
         observed("m", live, 4, Some((1, 4, 6, 14, 15))),
@@ -411,7 +411,7 @@ fn watched_rollout_aliases_follow_rewrites_with_only_recorded_file_facts() {
         let positions = reader.known_watched_inputs("m").unwrap();
         assert_eq!(positions.len(), 2);
         for position in &positions {
-            assert_eq!((position.chain, position.stored), (Some(2), 6));
+            assert_eq!((position.chain, position.stored), (Some(second.chain), 6));
             assert_eq!(
                 reader
                     .known_watched_input_at("m", &position.path_bytes)
@@ -445,7 +445,7 @@ fn watched_rollout_aliases_follow_rewrites_with_only_recorded_file_facts() {
     assert_eq!(positions[1].path, live);
     assert_eq!(positions[1].facts, None);
     for position in &positions {
-        assert_eq!((position.chain, position.stored), (Some(2), 7));
+        assert_eq!((position.chain, position.stored), (Some(second.chain), 7));
         assert_eq!(
             reader
                 .known_watched_input_at("m", &position.path_bytes)

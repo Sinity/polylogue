@@ -358,3 +358,35 @@ fn a_sole_result_does_not_take_metadata_naming_another_call() {
         }
     );
 }
+
+#[test]
+fn a_result_over_the_limit_names_the_file_that_keeps_it() {
+    let named = |content: &str| {
+        let item = json!({"type":"tool_result","tool_use_id":"t","content":content});
+        match block(&json!({"sessionId":"s1"}), &item, true, &mut Vec::new()) {
+            Block::ToolResult { output_file, .. } => {
+                output_file.map(|file| (file.session.to_string(), file.name))
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+    let path = "/home/op/.claude/projects/-w/s1/tool-results/mcp-notes-1.txt";
+    let kept = Some(("claude-code:s1".to_owned(), "mcp-notes-1.txt".to_owned()));
+    assert_eq!(
+        named(&format!(
+            "Error: result (91,204 characters) exceeds maximum allowed tokens. Output has been saved to {path}.\nFormat: JSON with schema: {{}}"
+        )),
+        kept
+    );
+    assert_eq!(
+        named(&format!(
+            "<persisted-output>\nOutput too large (38KB). Full output saved to: {path}\n\nPreview (first 2KB):\none\n</persisted-output>"
+        )),
+        kept
+    );
+    // A result that only speaks of such a file is whole itself.
+    assert_eq!(
+        named(&format!("The log says: Output has been saved to {path}.\n")),
+        None
+    );
+}

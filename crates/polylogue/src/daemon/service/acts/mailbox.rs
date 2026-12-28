@@ -105,6 +105,9 @@ pub(super) fn transfer(
 /// size before the daemon serves. Otherwise only sessions whose flag is up
 /// are looked at. Items already handed out are left to their hook or run.
 pub(crate) fn finish_ended(d: &Daemon, now: i64, starting: bool) {
+    if !starting && d.archive.write_hold().held() {
+        return;
+    }
     let invocation = worker(d, "mailbox");
     if let Err(error) = finish_pending(d, &invocation, now, starting) {
         d.acts

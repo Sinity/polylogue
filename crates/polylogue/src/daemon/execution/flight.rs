@@ -51,12 +51,20 @@ impl Request {
         let wall = self.start.elapsed();
         let cpu_us = self.cpu.and_then(|start| thread_us()?.checked_sub(start));
         let slow = timed.is_some_and(|(_, budget)| wall >= *budget);
+        let parts_us: Vec<_> = timed
+            .map(|(limit, _)| limit.part_timings())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(part, time)| (part.to_owned(), time.as_micros() as u64))
+            .collect();
         let Some(id) = observe(
             &mut FLIGHT.locked(),
             operation,
             outcome,
             wall.as_micros() as u64,
-            slow,
+            // An answer read in parts is always kept: it is rare, and only
+            // its own record says which part took the time.
+            slow || !parts_us.is_empty(),
         ) else {
             return;
         };
@@ -67,6 +75,7 @@ impl Request {
             start_us: self.start.duration_since(*EPOCH).as_micros() as u64,
             wall_us: wall.as_micros() as u64,
             cpu_us,
+            parts_us,
             sqlite_steps: timed.map(|(limit, _)| limit.sqlite_steps()),
             busy_us: timed.map(|(limit, _)| limit.busy_time().as_micros() as u64),
             intervals_us: timed

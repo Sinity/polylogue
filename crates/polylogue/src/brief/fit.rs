@@ -412,15 +412,11 @@ impl<'a> Fitter<'a> {
     ) -> Option<T> {
         match reader
             .check()
-            .and_then(|()| ReadLimit::during_stage(what, work))
+            .and_then(|()| ReadLimit::timed(what, || ReadLimit::during_stage(what, work)))
         {
             Ok(value) => Some(value),
             Err(StoreError::ReadDeadlineExceeded) => {
-                self.late.push(what);
-                self.left_out.push(LeftOut {
-                    item: what.into(),
-                    reason: "deadline".into(),
-                });
+                self.missed(what);
                 None
             }
             Err(error) => {
@@ -433,6 +429,15 @@ impl<'a> Fitter<'a> {
                 None
             }
         }
+    }
+
+    /// Names a part the deadline left out.
+    pub fn missed(&mut self, what: &'static str) {
+        self.late.push(what);
+        self.left_out.push(LeftOut {
+            item: what.into(),
+            reason: "deadline".into(),
+        });
     }
 
     pub fn section<E: Entry + 'a>(
@@ -490,11 +495,14 @@ impl<'a> Fitter<'a> {
         self.sections.is_empty() && self.pointers.is_empty() && self.late.is_empty()
     }
 
-    pub fn finish(
-        mut self,
-        event: DeliveryEvent,
-        closing: &str,
-    ) -> Result<PreparedBrief, StoreError> {
+    /// The brief of what was collected; reads the entries that fit.
+    pub fn finish(self, event: DeliveryEvent, closing: &str) -> Result<PreparedBrief, StoreError> {
+        ReadLimit::timed("reading the entries that fit", || {
+            self.fitted(event, closing)
+        })
+    }
+
+    fn fitted(mut self, event: DeliveryEvent, closing: &str) -> Result<PreparedBrief, StoreError> {
         let too_small = |part: &str| StoreError::from(Reason::BudgetTooSmall { part: part.into() });
         let mut tail = String::new();
         for pointer in &self.pointers {

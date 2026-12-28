@@ -357,11 +357,7 @@ impl ExportParser for AiStudio {
                 .and_then(|v| v.text("model"))
                 .map(|m| m.strip_prefix("models/").unwrap_or(m).to_owned());
         }
-        Ok(Some(crate::parse::ParseStep::whole(
-            out,
-            records.finish().map_err(|e| e.to_string())?,
-            length,
-        )))
+        crate::parse::ParseStep::begin(out, records, length)
     }
 
     fn item(
@@ -949,11 +945,7 @@ impl ExportParser for Listing {
         }
         let mut records = Records::default();
         records.record("listing", &RecordOutcome::unreadable("no files array"));
-        Ok(Some(crate::parse::ParseStep::whole(
-            Output::default(),
-            records.finish().map_err(|e| e.to_string())?,
-            length,
-        )))
+        crate::parse::ParseStep::begin(Output::default(), records, length)
     }
     fn item(
         &mut self,

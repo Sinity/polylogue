@@ -19,7 +19,7 @@ use crate::OptionExt as _;
 use crate::{Result, StoreError};
 use polylogue_model::authored::{AuthoredEffect, DeliveryChange, PreparedRequest};
 use polylogue_model::user::{UserOutcome, UserRequest, UserWrite};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 /// Live events take effect in archive commit order. Transferred history can
 /// arrive in any order, so its event times and request IDs order its display.
@@ -307,7 +307,7 @@ pub(crate) fn insert_new_deliveries(
 /// Restores a request a bundle carried. Its records keep their author and
 /// state, and the actions among them never run on this host.
 pub(crate) fn restore(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     prepared: &PreparedRequest,
     counter: i64,
 ) -> Result<UserOutcome> {

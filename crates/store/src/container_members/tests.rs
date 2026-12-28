@@ -59,7 +59,7 @@ fn stage_as(
             path: format!("/synthetic/{member}"),
             path_bytes: format!("/synthetic/{member}").into_bytes(),
             facts: None,
-            seen_at_ms: 1,
+            seen_at_ms: 0,
             container: zip,
             database: None,
             import: Some(ImportMember {

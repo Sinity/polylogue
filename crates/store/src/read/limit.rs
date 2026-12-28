@@ -106,6 +106,8 @@ struct ReadStages {
     timeline: Option<std::collections::VecDeque<(&'static str, Instant, Instant)>>,
     current: Option<(&'static str, Instant)>,
     totals: Vec<(&'static str, Duration)>,
+    /// What [`ReadLimit::timed`] measured, whatever stages the work entered.
+    parts: Vec<(&'static str, Duration)>,
 }
 
 impl ReadStages {
@@ -135,6 +137,8 @@ pub struct ReadLimit {
     deadline: Option<Instant>,
     /// An earlier stop set after the limit was made, shared by its clones.
     earlier: Arc<Mutex<Option<Instant>>>,
+    /// When the work run by [`Self::until`] stops; `None` while none runs.
+    part_until: Arc<Mutex<Option<Instant>>>,
     /// When work the answer can go without must end: see [`Self::optional_until`].
     optional_until: Option<Instant>,
     steps: Arc<AtomicU64>,
@@ -187,6 +191,7 @@ impl ReadLimit {
         Self {
             deadline,
             earlier: Default::default(),
+            part_until: Default::default(),
             optional_until: None,
             cancellation,
             steps: Arc::new(AtomicU64::new(0)),
@@ -215,10 +220,14 @@ impl ReadLimit {
 
     /// When this request's reads stop, when they have a deadline.
     pub fn deadline(&self) -> Option<Instant> {
-        match *self.earlier.locked() {
-            Some(earlier) => Some(self.deadline.map_or(earlier, |at| at.min(earlier))),
-            None => self.deadline,
-        }
+        [
+            self.deadline,
+            *self.earlier.locked(),
+            *self.part_until.locked(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Brings the deadline forward to `at` for this limit and every clone
@@ -278,6 +287,27 @@ impl ReadLimit {
             limit.change_stage(previous);
         }
         result
+    }
+
+    /// Runs one named part of an answer and adds its wall time to that
+    /// part, also when it fails. Stages the work enters do not end it.
+    pub fn timed<T>(part: &'static str, work: impl FnOnce() -> T) -> T {
+        let began = Instant::now();
+        let result = work();
+        if let Some(limit) = Self::current() {
+            let spent = began.elapsed();
+            let parts = &mut limit.stages.locked().parts;
+            match parts.iter_mut().find(|(name, _)| *name == part) {
+                Some((_, total)) => *total += spent,
+                None => parts.push((part, spent)),
+            }
+        }
+        result
+    }
+
+    /// The time of each part [`Self::timed`] ran, in first-run order.
+    pub fn part_timings(&self) -> Vec<(&'static str, Duration)> {
+        self.stages.locked().parts.clone()
     }
 
     fn still_reading(&self) -> bool {
@@ -486,6 +516,37 @@ impl ReadLimit {
             Ok(value) => Ok(Some(value)),
             // This allowance, not an enclosing one, stopped the work.
             Err(_) if stop < outer && self.steps.load(Ordering::Relaxed) > stop => {
+                self.check()?;
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Runs work the answer can go without until `at`, on the readers this
+    /// request already holds: `None` when it needed longer, so that the
+    /// answer says what is missing. An earlier bound, deadline or
+    /// cancellation reached meanwhile is still the request's error.
+    pub fn until<T, E>(
+        &self,
+        at: Instant,
+        work: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> std::result::Result<Option<T>, E>
+    where
+        E: From<StoreError>,
+    {
+        let outer = {
+            let mut part = self.part_until.locked();
+            let outer = *part;
+            *part = Some(outer.map_or(at, |outer| outer.min(at)));
+            outer
+        };
+        let result = work();
+        let stopped = Instant::now() >= at;
+        *self.part_until.locked() = outer;
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(_) if stopped => {
                 self.check()?;
                 Ok(None)
             }

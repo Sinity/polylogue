@@ -358,6 +358,9 @@ impl Progress {
     ) {
         use crate::protocol::wire::Displayed;
         use polylogue_store::writer::SubmitOutcome;
+        if daemon.archive.write_hold().held() {
+            self.candidates.clear();
+        }
         for (_, request) in self
             .candidates
             .extract_if(.., |(index, _)| match displayed {

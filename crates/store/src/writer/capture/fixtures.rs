@@ -30,7 +30,7 @@ impl WriterSender {
                 length: batch.length,
             };
             return self.index.send(IndexWriterMessage::Batch(ParsedGroup {
-                batches: vec![ParsedBatch::prepare(self, source, parts, release, &[])?],
+                batches: vec![ParsedBatch::prepare(source, parts, release)?],
                 atomic: false,
                 replay: true,
                 waits: Waits::Nobody,
@@ -73,13 +73,11 @@ impl WriterSender {
         let atomic = is_atomic_capture_group(&group);
         let replays = |item: &PreparedBatch| matches!(item.batch().change, Change::Reparse { .. });
         let replay = group.iter().all(replays);
-        let mut snapshot = attachments::Snapshot::default();
-        snapshot.pending(group.iter().flat_map(PreparedBatch::files));
         let mut readings = Vec::new();
         for (at, item) in group.iter_mut().enumerate() {
             let original = item.batch_mut();
             let parts = std::mem::take(&mut original.parse);
-            let parts = prepare_parts(self, &original.input.id, parts, &mut snapshot)?;
+            let parts = prepare_parts(&original.input.id, parts)?;
             if !parts.is_empty() {
                 // The payload and its memory charge stay together up to
                 // commit to the index transaction.
@@ -87,7 +85,6 @@ impl WriterSender {
                 readings.push((at, original.input.clone(), parts, release));
             }
         }
-        drop(snapshot);
         let position = self.archive.committed_position();
         let (position, stored) = if replay {
             // What a parse decoded is stored before its rows, as with any parse.

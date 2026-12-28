@@ -104,6 +104,13 @@ pub enum Group {
     /// Container entries no stored input carries: refused members and the
     /// directories of a container none of whose members was stored.
     UnstoredMembers(Vec<crate::UnstoredMember>),
+    /// Records of a pack whose blobs are stored, in an order in which each
+    /// follows those it builds on.
+    PackRecords(crate::pack::PackRecords),
+    /// Authored records of a pack, for the authored writer.
+    PackAuthored(Vec<crate::pack::Record>),
+    /// Queries and runs of a pack, for the query writer.
+    PackQueries(Vec<crate::pack::Record>),
     /// A request recorded by another archive, as its bundle states it, for
     /// the authored writer.
     RestoredRequest(Box<polylogue_model::authored::PreparedRequest>),
@@ -125,6 +132,8 @@ pub struct Committed<T> {
 /// What a [`Group`] wrote.
 #[derive(Debug)]
 pub enum Outcome {
+    /// What each record of a [`Group::PackRecords`] became.
+    Admitted(Vec<crate::pack::Outcome>),
     /// Where each captured batch's bytes are, in the order given.
     Stored(Vec<StoredInput>),
     Restored(UserOutcome),
@@ -536,18 +545,25 @@ impl ArchiveSender {
     pub fn commit(&self, group: Group) -> Result<Committed<Outcome>> {
         let (reply, wait) = sync_channel(1);
         match group {
-            Group::UnstoredMembers(_) => self.send_capture(Capture::Commit(Box::new(group), reply)),
-            Group::RestoredRequest(_) | Group::RestoredAnnotation { .. } => self
-                .0
-                .authored
-                .locked()
-                .as_ref()
-                .ok_or_else(|| self.0.gone())?
-                .send(Signal::Restored(Box::new(group), reply))
-                .map_err(|std::sync::mpsc::SendError(..)| self.0.gone()),
+            Group::UnstoredMembers(_) | Group::PackRecords(_) => {
+                self.send_capture(Capture::Commit(Box::new(group), reply))
+            }
+            Group::RestoredRequest(_)
+            | Group::RestoredAnnotation { .. }
+            | Group::PackAuthored(_) => self.send_restored(Queue::Authored, group, reply),
+            Group::PackQueries(_) => self.send_restored(Queue::Queries, group, reply),
         }?;
         wait.recv()
             .map_err(|std::sync::mpsc::RecvError| self.0.gone())?
+    }
+
+    fn send_restored(&self, queue: Queue, group: Group, reply: Reply) -> Result<()> {
+        self.signal(queue)
+            .locked()
+            .as_ref()
+            .ok_or_else(|| self.0.gone())?
+            .send(Signal::Restored(Box::new(group), reply))
+            .map_err(|std::sync::mpsc::SendError(..)| self.0.gone())
     }
 
     /// Records container entries no stored input carries: the refused
@@ -593,6 +609,7 @@ impl ArchiveSender {
         step: Option<polylogue_model::authored::LineStep>,
         limit: Option<&crate::read::limit::ReadLimit>,
     ) -> WriteOutcome {
+        self.0.location.write_hold().check()?;
         let slot = self.0.users.reserve(limit)?;
         let (reply, wait) = sync_channel(1);
         slot.push(UserMsg::Request(Box::new(submission), step, reply))?;
@@ -610,6 +627,7 @@ impl ArchiveSender {
     /// Queues a user request without waiting for its commit or for room. A
     /// full queue hands the complete submission back as [`SubmitOutcome::Full`].
     pub fn try_submit(&self, submission: impl Into<CheckedRequest>) -> Result<SubmitOutcome> {
+        self.0.location.write_hold().check()?;
         let (reply, wait) = sync_channel(1);
         match self.0.users.try_push(UserMsg::Request(
             Box::new(submission.into().map_write(StepWrite::Ready)),
@@ -640,6 +658,7 @@ impl ArchiveSender {
         &self,
         submission: impl Into<CheckedRequest>,
     ) -> Result<Receiver<WriteOutcome>> {
+        self.0.location.write_hold().check()?;
         let submission = submission.into();
         if !is_delivery(&submission.request.write) {
             return Err(StoreError::Internal(
@@ -712,6 +731,7 @@ impl ArchiveSender {
         request: UserRequest<MailRequest>,
         parent: Option<Arc<ParentLifetime>>,
     ) -> Result<Taken> {
+        self.0.location.write_hold().check()?;
         let (reply, wait) = sync_channel(1);
         self.send_user(
             Queue::Authored,
@@ -960,6 +980,18 @@ impl WriterThread {
                     outcome: Outcome::Recorded,
                 })
             }
+            Group::PackRecords(records) => {
+                self.admit_records(&records).map(|committed| Committed {
+                    position: committed.position,
+                    outcome: Outcome::Admitted(committed.outcome),
+                })
+            }
+            Group::PackAuthored(records) => {
+                self.admit_restored(&records, crate::completion::CommittedParts::AUTHORED)
+            }
+            Group::PackQueries(records) => {
+                self.admit_restored(&records, crate::completion::CommittedParts::QUERY_RECORDS)
+            }
             Group::RestoredAnnotation { fact, import } => self
                 .restore_annotation(*fact, import)
                 .map(|committed| Committed {
@@ -983,6 +1015,53 @@ impl WriterThread {
             member.record(&tx, seq)?;
         }
         self.commit_capture(tx, seq)
+    }
+
+    /// Admits records of a pack in one commit, and answers what each became.
+    /// Records that are all here already make no commit.
+    fn admit_records(
+        &mut self,
+        group: &crate::pack::PackRecords,
+    ) -> Result<Committed<Vec<crate::pack::Outcome>>> {
+        let blobs = self.shared.location.blobs()?;
+        let tx = self.begin()?;
+        let seq = self.bump(&tx)?;
+        let before = tx.total_changes();
+        let outcome = group.admit(&tx, &blobs, seq)?;
+        let position = if tx.total_changes() == before {
+            tx.rollback()?;
+            self.position()?
+        } else {
+            self.commit_capture(tx, seq)?
+        };
+        Ok(Committed { position, outcome })
+    }
+
+    /// Admits records of a pack into this writer's file in one commit.
+    fn admit_restored(
+        &self,
+        records: &[crate::pack::Record],
+        what: crate::completion::CommittedParts,
+    ) -> Result<Committed<Outcome>> {
+        let mut tx = self.begin()?;
+        let number = self.bump(&tx)?;
+        let before = tx.total_changes();
+        let mut outcomes = Vec::with_capacity(records.len());
+        for record in records {
+            self.stop.check()?;
+            outcomes.push(crate::pack::admit(&mut tx, record, number)?);
+        }
+        crate::fault::check("pack.restored", self.schema.name())?;
+        let position = if tx.total_changes() == before {
+            tx.rollback()?;
+            self.position()?
+        } else {
+            self.commit(tx, number, what)?
+        };
+        Ok(Committed {
+            position,
+            outcome: Outcome::Admitted(outcomes),
+        })
     }
 
     /// The position as it stands, for a request that writes nothing.

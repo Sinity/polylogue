@@ -17,7 +17,7 @@ jiff.workspace = true
 polylogue = { path = "../crates/polylogue" }
 polylogue-engine = { workspace = true, features = ["fixture"] }
 polylogue-model.workspace = true
-polylogue-store.workspace = true
+polylogue-store = { workspace = true, features = ["fixture"] }
 tempfile.workspace = true
 workspace-hack = { version = "0.1", path = "../crates/workspace-hack" }
 

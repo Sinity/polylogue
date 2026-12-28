@@ -164,11 +164,7 @@ impl ExportParser for Export {
                 RecordOutcome::unreadable("Grok export has no conversations array")
             },
         );
-        Ok(Some(ParseStep::whole(
-            Output::default(),
-            records.finish().map_err(|error| error.to_string())?,
-            length,
-        )))
+        ParseStep::begin(Output::default(), records, length)
     }
 
     fn item(

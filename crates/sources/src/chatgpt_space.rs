@@ -535,6 +535,7 @@ fn source_attachment(
         name: reference.clone(),
         media_type: Some(inline_mime.unwrap_or("application/octet-stream").into()),
         size: None,
+        stated_size: None,
         blob: None,
         failure: None,
         url: None,
@@ -573,6 +574,7 @@ fn reference_blocks(record: &Json, sink: &mut Sink<'_>) -> Vec<Block> {
                     "application/octet-stream".into()
                 }),
                 size: None,
+                stated_size: None,
                 blob: None,
                 failure: None,
                 url: resource

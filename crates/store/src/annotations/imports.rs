@@ -16,6 +16,26 @@ pub(crate) fn record(
     Ok(())
 }
 
+/// The imports that carried one annotation.
+pub(crate) fn of(conn: &Connection, id: &str) -> Result<Vec<ImportAttribution>> {
+    use crate::row::Columns as _;
+    let mut query = conn.prepare_cached("SELECT input,chain,machine,actor,imported_at FROM authored.annotation_source WHERE annotation=?1 ORDER BY machine,input,chain,actor")?;
+    let mut rows = query.query([id])?;
+    let mut imports = Vec::new();
+    while let Some(row) = rows.next()? {
+        let at: i64 = row.get(4)?;
+        imports.push(ImportAttribution {
+            input: row.get(0)?,
+            chain: row.get(1)?,
+            machine: row.get(2)?,
+            actor: row.id(3)?,
+            at: Timestamp::from_unix_ms(at)
+                .ok_or_else(|| StoreError::stored(4, "import time is out of range"))?,
+        });
+    }
+    Ok(imports)
+}
+
 impl crate::Reader<'_> {
     /// Locally recorded source memberships never supply an original authored time.
     #[cfg(any(test, feature = "fixture"))]
@@ -23,25 +43,10 @@ impl crate::Reader<'_> {
         &self,
         reference: &RevisionReference,
     ) -> Result<Option<Vec<ImportAttribution>>> {
-        use crate::row::Columns as _;
         let Some(annotation) = self.annotation(reference)? else {
             return Ok(None);
         };
-        let conn = self.conn()?;
-        let mut query = conn.prepare_cached("SELECT input,chain,machine,actor,imported_at FROM authored.annotation_source WHERE annotation=?1 ORDER BY machine,input,chain,actor")?;
-        let mut rows = query.query([annotation.fact.id])?;
-        let mut imports = Vec::new();
-        while let Some(row) = rows.next()? {
-            let at: i64 = row.get(4)?;
-            imports.push(ImportAttribution {
-                input: row.get(0)?,
-                chain: row.get(1)?,
-                machine: row.get(2)?,
-                actor: row.id(3)?,
-                at: Timestamp::from_unix_ms(at)
-                    .ok_or_else(|| StoreError::stored(4, "import time is out of range"))?,
-            });
-        }
+        let imports = of(self.conn()?, &annotation.fact.id)?;
         self.check()?;
         Ok(Some(imports))
     }

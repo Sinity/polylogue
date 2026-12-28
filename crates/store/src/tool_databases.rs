@@ -277,7 +277,7 @@ row! {
                  file_mtime_ns AS mtime_ns, file_ctime_ns AS ctime_ns, details_json
              FROM inputs.observation
              WHERE input=?1 AND machine=?2 AND path_bytes=?3
-             ORDER BY commit_number DESC, id DESC LIMIT 1";
+             ORDER BY id DESC LIMIT 1";
     }
 }
 

@@ -12,6 +12,7 @@ use std::collections::HashSet;
 mod authored;
 pub(crate) mod exports;
 mod package;
+mod packs;
 mod recognition;
 #[cfg(any(test, feature = "fixture"))]
 mod whole;
@@ -148,6 +149,10 @@ impl FileImport {
         for path in paths {
             check()?;
             self.archive.stop().check()?;
+            if polylogue_store::pack::is_pack(path) {
+                packs::import(self, path, options, &mut report, &check, &mut received)?;
+                continue;
+            }
             let mut current = None;
             let mut failed = None;
             let walked =
@@ -249,6 +254,7 @@ impl FileImport {
             .filter(|(file, _)| file.has_parse() || file.asset().is_some())
             .map(|(file, _)| file.path.clone())
             .collect::<Vec<_>>();
+        let pending = [packs::unread(&report), pending].concat();
         if !pending.is_empty() {
             report.readable = Readable::Incomplete {
                 pending,

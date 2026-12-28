@@ -72,7 +72,7 @@ fn continuation_authenticates_question_clock_seed_and_read_context() {
         .map(|key| row_values[&key.column].clone())
         .collect();
     assert_eq!(
-        check(&opened, &program, &options, false).unwrap(),
+        place(&opened, &program, &options, false).unwrap(),
         Place {
             position: Some(expected_after.clone()),
             before: false,
@@ -83,7 +83,7 @@ fn continuation_authenticates_question_clock_seed_and_read_context() {
     let back = beside_row(&program, &row_values, &paging, true, 40).unwrap();
     let back = open(&back, &seal, query_id, &position(), (1, 2), &options).unwrap();
     assert_eq!(
-        check(&back, &program, &options, false).unwrap(),
+        place(&back, &program, &options, false).unwrap(),
         Place {
             position: Some(expected_after),
             before: true,
@@ -213,7 +213,7 @@ fn authenticated_retired_context_and_changed_definitions_refuse_continuation() {
             .versions
             .insert("compiler".into(), compiler.into());
         assert_eq!(
-            check(&retired, &program, &options, false)
+            place(&retired, &program, &options, false)
                 .unwrap_err()
                 .code(),
             "stale_cursor"
@@ -225,7 +225,7 @@ fn authenticated_retired_context_and_changed_definitions_refuse_continuation() {
         revision: "new-revision".into(),
     });
     assert_eq!(
-        check(&continuation, &changed, &options, false)
+        place(&continuation, &changed, &options, false)
             .unwrap_err()
             .code(),
         "stale_cursor"
@@ -233,7 +233,7 @@ fn authenticated_retired_context_and_changed_definitions_refuse_continuation() {
     let mut changed = options.clone();
     changed.fields = vec!["title".into()];
     assert_eq!(
-        check(&continuation, &program, &changed, false)
+        place(&continuation, &program, &changed, false)
             .unwrap_err()
             .code(),
         "invalid_query"
@@ -271,7 +271,7 @@ fn definition_order_does_not_retire_the_same_question() {
         .versions
         .insert(OFFSET.into(), "0".into());
     program.definitions.reverse();
-    check(&continuation, &program, &options, false).unwrap();
+    place(&continuation, &program, &options, false).unwrap();
 }
 
 #[test]
@@ -293,12 +293,188 @@ fn resolution_vector_size_does_not_grow_the_authenticated_continuation() {
     let seal = CursorSeal::new([7; 32]);
     let token = seal.seal(&continuation).unwrap();
     assert!(token.as_str().len() < 4096);
-    check(&continuation, &program, &options, false).unwrap();
+    place(&continuation, &program, &options, false).unwrap();
     program.resolved_times[1].expression = "another expression".into();
     assert_eq!(
-        check(&continuation, &program, &options, false)
+        place(&continuation, &program, &options, false)
             .unwrap_err()
             .code(),
         "stale_cursor"
     );
+}
+
+/// Every way a listing can be refused, each with its own reason, and what
+/// may change without refusing it.
+#[test]
+fn a_listing_goes_on_or_is_refused_with_the_reason() {
+    const PRICES: &str = polylogue_store::selection::PRICES_VERSION;
+    let options = options();
+    type Change = fn(&mut CursorContext, &mut BTreeMap<String, String>, &mut Option<&'static str>);
+    let settings = Some("the settings or data used by this query changed");
+    let ranking = Some("the full-text ranking changed since the first page");
+    let ranked = "messages where walrus";
+    let measured = "sessions | measure facets:deep";
+    // (what changes, query, refusal of a cursor, refusal of a waiting listing)
+    type Case = (
+        &'static str,
+        &'static str,
+        Change,
+        Option<&'static str>,
+        Option<&'static str>,
+    );
+    let cases: [Case; 12] = [
+        ("nothing", ranked, |_, _, _| {}, None, None),
+        (
+            "the settings",
+            "sessions",
+            |_, operation, _| {
+                operation.insert("operation_context".into(), "b".into());
+            },
+            settings,
+            settings,
+        ),
+        (
+            "the ranking provider",
+            "sessions",
+            |_, operation, _| {
+                operation.insert("ranking_identity".into(), "b".into());
+            },
+            settings,
+            settings,
+        ),
+        (
+            "the prices",
+            "sessions",
+            |now, _, _| {
+                now.versions.insert(PRICES.into(), "b".into());
+            },
+            Some("the price catalog changed"),
+            Some("the price catalog changed"),
+        ),
+        (
+            "rows written since",
+            "sessions",
+            |now, _, _| {
+                now.read_positions.insert("index".into(), "4".into());
+            },
+            None,
+            None,
+        ),
+        (
+            "rows written since, measured",
+            measured,
+            |now, _, _| {
+                now.read_positions.insert("index".into(), "4".into());
+            },
+            Some("the measurement population changed"),
+            None,
+        ),
+        (
+            "authored records since, measured",
+            measured,
+            |now, _, _| {
+                now.read_positions.insert("authored".into(), "3".into());
+            },
+            Some("the measurement population changed"),
+            None,
+        ),
+        (
+            "saved queries since, measured",
+            measured,
+            |now, _, _| {
+                now.read_positions.insert("queries".into(), "3".into());
+            },
+            None,
+            None,
+        ),
+        (
+            "search text, ranked by relevance",
+            ranked,
+            |_, _, search| *search = Some("later"),
+            ranking,
+            None,
+        ),
+        (
+            "search text, in a stated order",
+            "messages where walrus | sort by id",
+            |_, _, search| *search = Some("later"),
+            None,
+            None,
+        ),
+        (
+            "search text gone, ranked by relevance",
+            ranked,
+            |_, _, search| *search = None,
+            ranking,
+            None,
+        ),
+        (
+            "search text, not read",
+            "sessions",
+            |_, _, search| *search = Some("later"),
+            None,
+            None,
+        ),
+    ];
+    for (change, text, apply, of_cursor, of_waiting) in cases {
+        let program = polylogue_store::query::compile(text, &options).unwrap();
+        let query_id = identity(text, &options).unwrap();
+        let mut first =
+            context(query_id, &position(), (1, 2), &options, &program, 9, false).unwrap();
+        let mut operation = BTreeMap::from([("operation_context".to_owned(), "a".to_owned())]);
+        first.versions.extend(operation.clone());
+        first.versions.insert(PRICES.into(), "a".into());
+        first.versions.insert(OFFSET.into(), "40".into());
+        let mut prepared = first.clone();
+        seal_search_position(&mut first, Some("first".into()));
+        let arity = match &program.measure {
+            Some(measure) => crate::daemon::measure::find_checked(&measure.what)
+                .unwrap()
+                .0
+                .paging()
+                .map_or(0, |paging| paging.arity()),
+            None => program.order.len(),
+        };
+        let cursor = Continuation {
+            context: first,
+            after: OrderPosition {
+                values: vec![Value::Null; arity],
+                row_identity: "row-a".into(),
+            },
+        };
+        let mut search = Some("first");
+        apply(&mut prepared, &mut operation, &mut search);
+        let now = Now {
+            operation: &operation,
+            prepared: &prepared,
+            search,
+            program: &program,
+            options: &options,
+            why: false,
+        };
+        for (began, refusal, offset) in [
+            (Began::Cursor(&cursor), of_cursor, 40),
+            (Began::Waiting(&cursor.context.versions), of_waiting, 0),
+        ] {
+            match (go_on(began, &now), refusal) {
+                (Ok(place), None) => assert_eq!(place.offset, offset, "{change}"),
+                (Err(failure), Some(reason)) => {
+                    assert_eq!(failure.code(), "stale_cursor", "{change}");
+                    assert_eq!(failure.message, reason, "{change}");
+                }
+                (outcome, _) => panic!("{change}: {outcome:?}, expected {refusal:?}"),
+            }
+        }
+        let mut earlier = cursor.context.versions.clone();
+        earlier.remove(PRICES);
+        let operation = BTreeMap::from([("operation_context".to_owned(), "a".to_owned())]);
+        let now = Now {
+            operation: &operation,
+            ..now
+        };
+        assert_eq!(
+            go_on(Began::Waiting(&earlier), &now).unwrap_err().message,
+            "the index generation changed"
+        );
+    }
 }

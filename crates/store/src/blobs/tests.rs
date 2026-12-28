@@ -6,11 +6,7 @@ use super::*;
 #[test]
 fn the_committed_segment_end_only_grows() {
     let conn = rusqlite::Connection::open_in_memory().unwrap();
-    crate::authored_records::test_db::attach(
-        &conn,
-        "inputs",
-        &crate::schema::INPUTS.steps.concat(),
-    );
+    crate::authored_records::test_db::attach(&conn, &crate::schema::INPUTS);
     let segment = crate::paths::segment_name(1);
     let end = |conn: &rusqlite::Connection| -> i64 {
         conn.query_row(

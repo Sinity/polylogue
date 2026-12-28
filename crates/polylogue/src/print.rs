@@ -235,8 +235,55 @@ pub(crate) fn explained(
             step.access.as_str()
         ));
     }
+    for session in &explained.sessions {
+        text.push_str(&session_steps(session));
+    }
     if let Some(plan) = &explained.plan {
         text.push_str(&format!("plan:\n{}\n", json(plan, style)));
+    }
+    text
+}
+
+/// How far each step has one session, with the positions compared.
+fn session_steps(steps: &polylogue_store::read::SessionSteps) -> String {
+    use polylogue_render::terminal::escape;
+    let mut text = format!("session:    {}, ", escape(&steps.session));
+    if steps.behind.is_empty() {
+        text.push_str("up to date\n");
+    } else {
+        let behind: Vec<&str> = steps.behind.iter().map(|step| step.as_str()).collect();
+        text.push_str(&format!("waits for {}\n", behind.join(", ")));
+    }
+    for file in &steps.files {
+        let on_disk = file
+            .on_disk
+            .map_or_else(String::new, |length| format!("{length} bytes on disk, "));
+        text.push_str(&format!(
+            "  file:     {}: {on_disk}{} stored, {} looked at, {} in whole records ({})\n",
+            escape(&file.path),
+            file.stored,
+            file.seen_to,
+            file.parsed_to,
+            file.state.as_str()
+        ));
+    }
+    if steps.texts_waiting > 0 {
+        text.push_str(&format!(
+            "  search:   {} texts not searchable yet\n",
+            steps.texts_waiting
+        ));
+    }
+    if let Some(place) = &steps.place {
+        let time = |at: Option<polylogue_model::Timestamp>| {
+            at.map_or_else(|| "no time".to_owned(), |at| at.to_string())
+        };
+        text.push_str(&format!(
+            "  listed:   as {} at {}; last active {} at {}\n",
+            escape(&place.root),
+            time(place.listed_at),
+            escape(&place.latest),
+            time(place.latest_at)
+        ));
     }
     text
 }
@@ -580,6 +627,14 @@ pub fn sent(report: &protocol::acts::SendReport, _style: TextStyle) -> String {
 }
 
 /// What `start`, `answer`, `interrupt` or `resume --in` did to one session.
+pub fn writes_accepted(accepted: &protocol::status::WritesAccepted, _style: TextStyle) -> String {
+    if accepted.were_held {
+        "this archive now accepts authored writes\n".into()
+    } else {
+        "this archive already accepted authored writes\n".into()
+    }
+}
+
 pub fn act(acted: &protocol::acts::ActReply, _style: TextStyle) -> String {
     use protocol::acts::ActReply;
     let mut out = String::new();
@@ -724,10 +779,44 @@ pub fn import(answer: &protocol::import::Answer, style: TextStyle) -> String {
                     writeln!(out, "{label}: {}", path.display()).expect("writing to a String");
                 }
             }
+            for pack in &report.packs {
+                let mut say = |line: String| {
+                    writeln!(out, "  {line}").expect("writing to a String");
+                };
+                say(format!("pack {}", pack.pack));
+                say(format!("holds {}", counted(&pack.records)));
+                if !pack.outcomes.is_empty() {
+                    say(format!("records {}", counted(&pack.outcomes)));
+                }
+                for left_out in &pack.omissions {
+                    say(format!("left out by its exporter: {left_out}"));
+                }
+            }
             polylogue_render::terminal::escape(&out)
         }
         protocol::import::Answer::Provider(job) => import_job_answer(job, style),
     }
+}
+
+fn counted(counts: &std::collections::BTreeMap<String, u64>) -> String {
+    let counts = counts.iter().map(|(name, count)| format!("{count} {name}"));
+    counts.collect::<Vec<_>>().join(", ")
+}
+
+/// `dev pack`: the file, what it holds and what it lacks.
+pub fn pack(written: &protocol::pack::Written, _: TextStyle) -> String {
+    let mut out = format!(
+        "wrote {}: {} bytes\n  pack {}\n  holds {}\n",
+        written.file.display(),
+        written.bytes,
+        written.pack,
+        counted(&written.records)
+    );
+    for left_out in &written.omissions {
+        writeln!(out, "  left out by an earlier exporter: {left_out}")
+            .expect("writing to a String");
+    }
+    polylogue_render::terminal::escape(&out)
 }
 
 /// `import PROVIDER`: the job's line.
@@ -999,6 +1088,7 @@ pub fn verification(found: &polylogue_store::verify::Verification, _style: TextS
         found.blobs.checked, found.blobs.bytes, found.blobs.stored_bytes, found.blobs.mismatched
     )
     .expect("writing to a String");
+    out.push_str("not looked for: bodies named only by files inside tool results\n");
     let timing = &found.timings;
     writeln!(
         out,

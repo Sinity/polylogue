@@ -996,6 +996,194 @@ fn gemini_context_output_matches_the_harness_protocol() {
     );
 }
 
+/// What a stand-in daemon does with one connection.
+enum StandIn {
+    Answers(fn(&Value) -> command_surface::Answer<Value>),
+    Closes,
+}
+
+/// A daemon that takes one connection for each of `exchanges` and gives the
+/// requests back. It waits a bounded time for each, so it always ends, and
+/// whatever fails in it is its result.
+fn stand_in(
+    listener: std::os::unix::net::UnixListener,
+    exchanges: Vec<StandIn>,
+) -> std::thread::JoinHandle<std::io::Result<Vec<Value>>> {
+    use std::io::{BufRead as _, BufReader, ErrorKind};
+    const LIMIT: Duration = Duration::from_secs(10);
+    std::thread::spawn(move || {
+        listener.set_nonblocking(true)?;
+        let mut requests = Vec::new();
+        for exchange in exchanges {
+            let until = std::time::Instant::now() + LIMIT;
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == ErrorKind::WouldBlock
+                            && std::time::Instant::now() < until =>
+                    {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
+            stream.set_nonblocking(false)?;
+            stream.set_read_timeout(Some(LIMIT))?;
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line)?;
+            let request: Value = serde_json::from_str(&line)?;
+            if let StandIn::Answers(answer) = exchange {
+                let answer = serde_json::to_string(&answer(&request))?;
+                write!(stream, "event: answer\ndata: {answer}\n\n")?;
+            }
+            requests.push(request);
+        }
+        Ok(requests)
+    })
+}
+
+fn a_prepared_brief(request: &Value) -> command_surface::Answer<Value> {
+    let delivery = format!("{}-1", request["request_id"].as_str().unwrap_or("none"));
+    command_surface::Answer::ok(json!({
+        "kind":"steps", "reply":{"resolved":null, "steps":[{
+            "verb":"brief", "request_id":delivery,
+            "outcome":{"status":"done", "reply":{"kind":"brief", "reply":{
+                "delivery":delivery, "prepared":{
+                    "event":"session_brief", "empty":false, "text":"Synthetic context",
+                    "refs":[], "left_out":[]
+                }
+            }}}
+        }]}
+    }))
+}
+
+/// One Gemini event against a daemon that does `exchanges`, with time that
+/// a busy host does not use up: the daemon's requests, and what is written
+/// for Gemini. The daemon has ended when this returns.
+fn gemini_exchange(
+    event: &str,
+    payload: &Value,
+    exchanges: Vec<StandIn>,
+) -> std::io::Result<(Vec<Value>, Value)> {
+    let dir = tempfile::tempdir()?;
+    let setup = Setup::for_test(&engine(), dir.path());
+    let daemon = stand_in(crate::socket::bind(&daemon_socket(&setup))?, exchanges);
+    let ample = Duration::from_secs(30);
+    let context = respond(
+        Harness::GeminiCli,
+        event,
+        payload,
+        &setup,
+        ready_now() + ample,
+    );
+    let mut output = Vec::new();
+    if let Some(context) = &context {
+        assert!(write_context(
+            &mut output,
+            Harness::GeminiCli,
+            event,
+            &context.text
+        ));
+        for receipt in &context.deliveries {
+            delivered(&setup, receipt, HookDeadline::after(ample));
+        }
+    }
+    let requests = daemon.join().expect("the stand-in daemon panicked")?;
+    Ok((requests, serde_json::from_slice(&output)?))
+}
+
+/// Each event asks for its context once, hands Gemini what the daemon
+/// answers, and reports that delivery.
+#[test]
+fn daemon_answers_reach_gemini() {
+    for (event, payload, step) in [
+        (
+            "SessionStart",
+            json!({"session_id":"current","cwd":"/synthetic/project","source":"resume"}),
+            json!({"verb":"brief", "cwd":"/synthetic/project","for":"gemini-cli:current","source":"resume"}),
+        ),
+        (
+            "BeforeAgent",
+            json!({"session_id":"current","prompt":"Continue https://chatgpt.com/c/previous and inspect src/parser.rs"}),
+            json!({"verb":"brief", "mentions":["session:chatgpt:previous"], "for":"gemini-cli:current"}),
+        ),
+    ] {
+        let (requests, output) = gemini_exchange(
+            event,
+            &payload,
+            vec![
+                StandIn::Answers(a_prepared_brief),
+                StandIn::Answers(|_| command_surface::Answer::ok(json!({}))),
+            ],
+        )
+        .unwrap();
+        let [asked, reported] = &requests[..] else {
+            panic!("{requests:?}")
+        };
+        assert_eq!(asked["operation"], "rows");
+        assert_eq!(asked["arguments"], json!({"steps": [step]}));
+        let id = asked["request_id"].as_str().unwrap();
+        assert!(!id.is_empty());
+        assert_eq!(reported["operation"], "internal delivery-event");
+        assert_eq!(reported["arguments"]["delivery"], format!("{id}-1"));
+        assert_eq!(reported["arguments"]["outcome"], "delivered");
+        assert_eq!(
+            output,
+            json!({"hookSpecificOutput":{"hookEventName":event,"additionalContext":"Synthetic context"}})
+        );
+    }
+}
+
+/// A connection closed on either side fails the exchange above: neither the
+/// hook's silence nor the stand-in daemon's failed write passes for one.
+#[test]
+fn a_closed_connection_fails_the_gemini_exchange() {
+    let payload = json!({"session_id":"current","cwd":"/synthetic/project","source":"resume"});
+    gemini_exchange("SessionStart", &payload, vec![StandIn::Closes])
+        .expect_err("a daemon that closes without an answer");
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("daemon.sock");
+    let listener = crate::socket::bind(&socket).unwrap();
+    let mut client = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+    writeln!(client, "{}", json!({"request_id":"gone"})).unwrap();
+    drop(client);
+    let failed = stand_in(listener, vec![StandIn::Answers(a_prepared_brief)])
+        .join()
+        .unwrap()
+        .expect_err("a client that has left");
+    assert_eq!(failed.kind(), std::io::ErrorKind::BrokenPipe);
+}
+
+/// A process that came to run too late says so and asks nothing.
+#[test]
+fn a_gemini_hook_older_than_its_limit_reports_the_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let setup = Setup::for_test(&engine(), dir.path());
+    let listener = crate::socket::bind(&daemon_socket(&setup)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let reply = respond(
+        Harness::GeminiCli,
+        "SessionStart",
+        &json!({"session_id":"current","cwd":"/synthetic/project","source":"resume"}),
+        &setup,
+        deadline_of_a_process(CONTEXT_BUDGET),
+    );
+    assert_eq!(
+        reply,
+        Some(HookContext {
+            deliveries: Vec::new(),
+            text: TIMEOUT_NOTICE.into(),
+            session_start: false,
+        })
+    );
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
 #[test]
 fn decoded_hook_context_has_visible_terminal_controls() {
     let text = "\x1b]8;;https://example.test\x1b\\link\x1b]8;;\x1b\\\x7f\u{202e}\n\tcontext";

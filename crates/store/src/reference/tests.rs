@@ -544,3 +544,70 @@ fn a_container_quote_pins_original_bytes_and_refuses_even_overlapping_matches() 
             .contains("this text is not in")
     );
 }
+
+/// A note about a session or a message names it. That its thinking text was
+/// not recorded leaves only the hash of its text unknown. A place inside the
+/// text that is not there is refused.
+#[test]
+fn a_note_names_a_session_whose_thinking_text_was_not_recorded() {
+    let mut archive = WriterArchive::new();
+    archive.write(
+        "s",
+        vec![
+            source(
+                "asked",
+                vec![Block::Text {
+                    text: "a question".into(),
+                }],
+            ),
+            source(
+                "thought",
+                vec![Block::Thinking {
+                    summary: None,
+                    text: None,
+                    signature: Some("opaque".into()),
+                    redacted: true,
+                }],
+            ),
+        ],
+    );
+    let about = |reference: Reference| {
+        use polylogue_model::annotation::{
+            AnnotationKind, LinkRole, NewAnnotation, NewAnnotationLink,
+        };
+        archive.user(polylogue_model::user::UserWrite::Assert {
+            annotations: vec![NewAnnotation {
+                kind: AnnotationKind::from_name("note").unwrap(),
+                key: None,
+                value: Some(serde_json::json!("checked")),
+                valid_until: None,
+                links: vec![NewAnnotationLink {
+                    role: LinkRole::About,
+                    reference,
+                }],
+            }],
+        })
+    };
+    for (target, hashed) in [
+        ("session:claude-code:s", false),
+        ("message:claude-code:s-thought", false),
+        ("message:claude-code:s-asked", true),
+    ] {
+        let id = about(r(target)).unwrap();
+        let seen: Option<Vec<u8>> =
+            crate::archive::open_read(&archive.archive.paths().authored_db())
+                .unwrap()
+                .query_row(
+                    "SELECT seen_hash FROM annotation_link WHERE annotation = ?1",
+                    [&id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+        assert_eq!(seen.is_some(), hashed, "{target}");
+    }
+    let inside = r("span:message:claude-code:s-thought#b=0-1");
+    assert!(matches!(
+        about(inside),
+        Err(StoreError::ReferenceUnavailable { .. })
+    ));
+}

@@ -717,9 +717,12 @@ impl Scope {
                 }
                 StatementKind::CallOutcome => self.affect_call_outcomes(tx, touched)?,
                 StatementKind::Event => {
-                    let shown = "coalesce(t.shown_as, t.event_id), NULL";
-                    for (event, _) in declared.read(tx, self, shown)? {
+                    let shown = "coalesce(t.shown_as, t.event_id), t.without_id_key";
+                    for (event, without_id) in declared.read(tx, self, shown)? {
                         touched.events.extend(text(event));
+                        if let Value::Integer(key) = without_id {
+                            touched.names_without_id.insert(key);
+                        }
                     }
                     // An active path ends where its input's latest chain
                     // says, though the events that say so keep their rows.

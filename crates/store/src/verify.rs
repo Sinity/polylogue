@@ -67,6 +67,23 @@ row! {
          FROM inputs.extent e
          WHERE NOT EXISTS (SELECT 1 FROM inputs.blob b WHERE b.hash = e.blob)
          ORDER BY e.input, e.chain, e.chain_offset";
+        const BODIES_MISSING = "WITH named(owner, input_pk, chain, hash) AS (
+             SELECT 'message:' || m.id, p.input_pk, p.chain, b.blob_hash
+             FROM block b JOIN message m ON m.pk = b.message_pk
+             JOIN message_parse p ON p.pk = m.statement_pk
+             WHERE b.blob_hash IS NOT NULL
+             UNION ALL
+             SELECT 'document:' || d.id, d.input_pk, d.source_chain, b.blob_hash
+             FROM document_block b JOIN document d ON d.pk = b.document_pk
+             WHERE b.blob_hash IS NOT NULL)
+         SELECT DISTINCT named.owner AS subject,
+                'body ' || lower(hex(named.hash)) || ' named by ' || i.id || '/' || named.chain AS detail
+         FROM named JOIN input_key i ON i.pk = named.input_pk
+         WHERE NOT EXISTS (SELECT 1 FROM inputs.blob b WHERE b.hash = named.hash)
+           AND lower(hex(named.hash)) NOT IN (
+             SELECT record ->> '$.hash' FROM inputs.pack_record
+             WHERE kind = 'external' AND record ->> '$.hash' IS NOT NULL)
+         ORDER BY subject, detail";
         const EXTENTS_OUTSIDE_BLOBS = "SELECT e.input || '/' || e.chain || '@' || e.chain_offset AS subject,
                 'bytes ' || e.blob_offset || '..' || (e.blob_offset + e.length)
                 || ' of a blob of ' || b.length AS detail
@@ -287,6 +304,10 @@ pub enum ProblemKind {
     RevisionUncovered,
     /// A revision's bytes could not be read while writing the manifest.
     RevisionUnreadable,
+    /// A shown message or document names a body that is neither stored nor
+    /// recorded as kept elsewhere. Files inside tool results are not looked
+    /// at.
+    BodyMissing,
     /// SQLite's `quick_check` reported something.
     Database,
     /// An archive file's tables, indexes, views or triggers differ from the
@@ -390,10 +411,10 @@ fn rows(pool: &ReadPool, found: &mut Verification) -> Result<Option<i64>> {
         inputs: count(one("SELECT count(*) FROM inputs.input")?),
         revisions: count(one("SELECT count(*) FROM inputs.revision")?),
         end_only_revisions: count(one(
-            "SELECT count(*) FROM inputs.revision r WHERE r.compared_length < r.length
+            "SELECT count(*) FROM inputs.revision r WHERE r.compared_length < r.length AND r.agreed IS NULL
              AND NOT EXISTS (SELECT 1 FROM inputs.revision l
                  WHERE l.input = r.input AND l.chain = r.chain AND l.number > r.number
-                   AND coalesce(l.compared_length, l.length) >= r.length)",
+                   AND (l.agreed = 1 OR coalesce(l.compared_length, l.length) >= r.length))",
         )?),
         extents: count(one("SELECT count(*) FROM inputs.extent")?),
         observations: count(one("SELECT count(*) FROM inputs.observation")?),
@@ -437,6 +458,7 @@ fn rows(pool: &ReadPool, found: &mut Verification) -> Result<Option<i64>> {
             ProblemKind::RevisionUncovered,
             &ProblemRow::UNCOVERED_REVISIONS,
         ),
+        (ProblemKind::BodyMissing, &ProblemRow::BODIES_MISSING),
     ] {
         for ProblemRow { subject, detail } in conn.all(statement, [])? {
             found.problem(kind, subject, detail);

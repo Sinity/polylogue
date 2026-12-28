@@ -10,7 +10,8 @@
 //! Layout: a flags number, a byte with the kind (and on a unit's first
 //! entry the author), then the fields the flags name, in the order of the
 //! flags. Numbers are unsigned LEB128; signed ones are zigzag-mapped first.
-//! Text is a length and its UTF-8. A compaction's facts are JSON, since
+//! Text is a length and its UTF-8. The digest of a block or an event is four
+//! bytes, little-endian, before its token counts. A compaction's facts are JSON, since
 //! they carry the provider's replacement history as it was recorded.
 use crate::{Result, StoreError};
 use polylogue_model::read::{Boundary, EntryKey, EntryKind, IndexEntry};
@@ -35,7 +36,6 @@ const ACTIVE_PATH_KNOWN: u32 = 1 << 10;
 const ON_ACTIVE_PATH: u32 = 1 << 11;
 const BRANCH_POINT: u32 = 1 << 12;
 const AT: u32 = 1 << 13;
-const UNKNOWN_BODY: u32 = 1 << 14;
 
 /// Whose entry a stored row holds, from the row and its unit.
 pub(crate) enum EntryOf<'a> {
@@ -111,6 +111,11 @@ fn malformed() -> StoreError {
     StoreError::stored_data("malformed session item entry")
 }
 
+/// Every entry but a message's header has one.
+fn has_digest(key: &EntryKey) -> bool {
+    !matches!(key, EntryKey::Message { block: None, .. })
+}
+
 /// The stored bytes of `entry`. `header` is the message header when
 /// `entry` is one of the message's later entries; those must share the
 /// header's message, author, prompt kind, placement and time, which only
@@ -148,7 +153,6 @@ pub(crate) fn encode(entry: &IndexEntry, header: Option<&IndexEntry>) -> Result<
         }
     };
     set(BLOCK, block.is_some());
-    set(UNKNOWN_BODY, entry.body_bytes.is_none());
     set(OUTPUT_LINES, entry.output_lines != 0);
     set(ACTION, entry.action.is_some());
     set(TARGET, entry.target.is_some());
@@ -183,8 +187,8 @@ pub(crate) fn encode(entry: &IndexEntry, header: Option<&IndexEntry>) -> Result<
     if let Some(block) = block {
         number(&mut out, block);
     }
-    if let Some(bytes) = entry.body_bytes {
-        number(&mut out, bytes);
+    if has_digest(&entry.key) {
+        out.extend(entry.digest.to_le_bytes());
     }
     number(&mut out, entry.tokens_line);
     // The full form is rarely smaller than the line; wrapping keeps every
@@ -290,10 +294,10 @@ pub(crate) fn decode(
         (_, Some(message)) => EntryKey::Message { message, block },
         (_, None) => return Err(malformed()),
     };
-    let body_bytes = if has(UNKNOWN_BODY) {
-        None
+    let digest = if has_digest(&key) {
+        u32::from_le_bytes([input.byte()?, input.byte()?, input.byte()?, input.byte()?])
     } else {
-        Some(input.number()?)
+        0
     };
     let tokens_line = input.number()?;
     let extra = input.number()?;
@@ -352,9 +356,9 @@ pub(crate) fn decode(
         active_path,
         branch_point,
         at,
-        body_bytes,
         tokens_line,
         tokens_full,
+        digest,
         output_lines,
         action,
         target,

@@ -68,8 +68,8 @@ fn appends_verify_the_prefix_and_a_partial_line_waits() {
     );
 }
 
-/// A file is one changed input and one stored revision however many parts
-/// its parse takes, and one more of each when it grows. While its last line
+/// A file is one changed input however many parts it is stored and parsed
+/// in, and one more when it grows, by one revision for its one new part. While its last line
 /// is still being written it is no work, nor after a restart.
 #[test]
 fn a_waiting_line_costs_nothing_until_it_grows() {
@@ -83,16 +83,17 @@ fn a_waiting_line_costs_nothing_until_it_grows() {
     {
         let (mut e, _lock) = w.engine(300);
         assert_eq!(e.run_until_idle().unwrap().inputs_changed, 1);
-        assert_eq!((w.texts("s1").len(), revisions()), (39, 1));
+        assert_eq!(w.texts("s1").len(), 39);
         let quiet = e.run_until_idle().unwrap();
         assert_eq!((quiet.inputs_changed, quiet.bytes_read), (0, 0));
     }
+    let before = revisions();
     let (mut e, _lock) = w.engine(300);
     let quiet = e.run_until_idle().unwrap();
     assert_eq!((quiet.inputs_changed, quiet.bytes_read), (0, 0));
     w.append("s1.jsonl", rest);
     assert_eq!(e.run_until_idle().unwrap().inputs_changed, 1);
-    assert_eq!((w.texts("s1").len(), revisions()), (40, 2));
+    assert_eq!((w.texts("s1").len(), revisions()), (40, before + 1));
 }
 
 #[test]

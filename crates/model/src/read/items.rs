@@ -716,26 +716,77 @@ pub enum Card {
     Change {
         edit: EditView,
     },
-    Live {
-        state: ValueState<String>,
-        waits_on: ValueState<String>,
-        call: ValueState<String>,
-        task: ValueState<String>,
-        peers: Vec<String>,
-        processes: Vec<Process>,
-    },
+    Live(Box<LiveCard>),
     Delegation {
         card: Box<DelegationCard>,
     },
 }
+/// A session's live state as it was observed. It carries states and
+/// instants; how long something has lasted is worded where it is shown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LiveCard {
+    /// When the state was observed.
+    pub at: Timestamp,
+    pub state: crate::live::LiveState,
+    /// When the state began, as far as the events say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<Timestamp>,
+    /// Whether the session's process is known alive or known gone; absent
+    /// when it was not observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_alive: Option<bool>,
+    /// When the session's process was seen gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_gone_at: Option<Timestamp>,
+    /// What the harness gave as the reason of the end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_because: Option<String>,
+    /// The harness registry's own word for the session, verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_says: Option<String>,
+    /// What it waits for from the operator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_on: Option<crate::live::WaitingOn>,
+    /// What it waits on other than the operator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall: Option<crate::live::Stall>,
+    /// The tool call open now; absent when none is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<RunningCall>,
+    pub task: ValueState<String>,
+    pub peers: Vec<String>,
+    /// The harness first, then its children.
+    pub processes: Vec<Process>,
+}
+/// A tool call that has started and not finished.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunningCall {
+    pub tool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<Timestamp>,
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Process {
-    pub reference: String,
+    /// `harness` or `child`.
+    pub role: String,
+    pub pid: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent: Option<String>,
+    pub parent: Option<i64>,
     pub command: ValueState<String>,
-    pub state: ValueState<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<Timestamp>,
+    /// Its exit was seen. An end without it is when it was last watched.
+    pub exit_seen: bool,
+    /// The tool call it started during.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
     pub used: ValueState<ProcessUse>,
 }
 /// What a process used while its session ran in it.

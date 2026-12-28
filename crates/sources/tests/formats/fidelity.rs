@@ -141,6 +141,33 @@ fn agent_progress_embedded_transcript_keeps_native_message_and_spawn_identity() 
     assert_eq!(parsed["counts"]["used"]["progress/agent_progress"], 1);
 }
 
+/// The parent's copy of an agent's result names the same output file as the
+/// agent's own transcript, whichever of the two is shown.
+#[test]
+fn a_copied_agent_result_names_its_output_file() {
+    let note = "<persisted-output>\nOutput too large (38KB). Full output saved to: /home/op/.claude/projects/-w/morrow/tool-results/toolu_1.txt\n\nPreview (first 2KB):\none\n</persisted-output>";
+    let result = json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":note}]});
+    let copy = parse(
+        "claude-code",
+        "projects/-w/morrow.jsonl",
+        &jsonl(&[
+            json!({"type":"progress","sessionId":"morrow","uuid":"p","parentToolUseID":"spawn","timestamp":"2026-10-01T12:00:00Z","data":{"type":"agent_progress","agentId":"child","message":{"type":"user","uuid":"r","timestamp":"2026-10-01T12:00:00Z","message":result}}}),
+        ]),
+    );
+    let own = parse(
+        "claude-code",
+        "projects/-w/morrow/subagents/agent-child.jsonl",
+        &jsonl(&[
+            json!({"type":"user","isSidechain":true,"agentId":"child","sessionId":"morrow","uuid":"r","timestamp":"2026-10-01T12:00:00Z","message":result}),
+        ]),
+    );
+    let file = json!({"session":"claude-code:morrow","name":"toolu_1.txt"});
+    for parsed in [&copy, &own] {
+        assert_eq!(message(parsed, ":r")["session"], "claude-code:agent-child");
+        assert_eq!(message(parsed, ":r")["blocks"][0]["output_file"], file);
+    }
+}
+
 #[test]
 fn nested_export_record_accounts_unknown_leaf_once_at_its_record_path() {
     let parsed = parse("chatgpt", "one.json", br#"{"conversation_id":"morrow","mapping":{"u":{"id":"u","message":{"id":"u","author":{"role":"user"},"content":{"content_type":"text","parts":["Hi"],"future":{"leaf":1}}}}}}"#);

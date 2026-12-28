@@ -262,7 +262,7 @@ fn each_kind_of_drift_is_told_with_its_last_record() {
     );
     let new = report.fields.iter().find(|field| field.path == "/new");
     let last = &new.unwrap().last;
-    assert_eq!((last.end, last.observed_at), (2, Some(1)));
+    assert_eq!((last.end, last.observed_at), (2, Some(0)));
     assert!(last.observation.is_some());
     assert_eq!(report.fields.len(), 5);
 }

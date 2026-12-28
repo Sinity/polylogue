@@ -1300,9 +1300,12 @@ fn ai_studio_folder_keeps_extensionless_zip_upload_with_its_original_locator() {
         panic!("expected one original upload membership");
     };
     let input = row["input"].as_str().unwrap();
+    let chain = home.count(&format!(
+        "SELECT min(number) AS n FROM inputs.chain WHERE input='{input}'"
+    ));
     let blobs = HomePaths::of(&home.root).blobs();
     assert_eq!(
-        home.read(|reader| reader.stored_range(input, 1, 0, upload.len() as u64, &blobs)),
+        home.read(|reader| reader.stored_range(input, chain, 0, upload.len() as u64, &blobs)),
         upload
     );
     assert_eq!(

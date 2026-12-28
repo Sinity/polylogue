@@ -163,6 +163,7 @@ Hooks are a capture channel: the recorder keeps each configured event with its p
   ```
 
   - `event_id` names this invocation, so equal payloads at the same time stay two events; `at_ns` is when the hook ran, in nanoseconds; `provider` is the harness's origin.
+  - **One event written twice.** From July to September 2026 the recorder wrote each event to two files: one line with an `event_id` and one without, and neither names the harness process. The line with the ID counts. A line without an ID that is equal to it in session, event, time and payload is stored as another statement of that event, not shown as an event of its own. If it equals several such events, it goes with the one whose name sorts first, so that they stay as many events as there are IDs. A line without an ID that has no such partner is an event, and a line that names its process never has a second recording.
   - `harness_pid`, `harness_start` and `boot_id` are the **process identity**: the hook's parent (the harness runs the hook directly), the process start time, and the kernel's boot ID. PID reuse and reboots never let a new process inherit an old session.
   - `harness_usage` is that process's resource counters when the hook ran: numbers only, or why they could not be read ([process and I/O use](live-sessions.md#live-state)).
   - `payload` is the hook's input as the harness sent it. When the wrapper omits the session ID, the reader uses the payload’s `session_id` or `sessionId`. An input that is not JSON is kept instead as `unreadable_payload` with its bytes in base64 and the reason.
@@ -282,6 +283,7 @@ A mistyped `--origin` gives one `bad_value` error listing the importable origins
 
 | Structure | Recognized by | Origin |
 |---|---|---|
+| Polylogue [pack](archive.md#packs) | its first bytes | as each input states |
 | ChatGPT export, every vintage | `conversations.json` or `conversations-NNN.json` shards, with `chat.html`, `user.json`, asset members, `conversation_asset_file_names.json`, `library_files.json`, `codex.json` | `chatgpt`, `codex-cloud` |
 | ChatGPT single conversation | the conversation API shape (`mapping`, `current_node`, `conversation_id`) | `chatgpt` |
 | ChatGPT Space connector capture | a `*.chatgpt-space.json` file with the versioned response envelope described below | `chatgpt-space` |

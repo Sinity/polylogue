@@ -62,6 +62,38 @@ pub fn daemon(arguments: arguments::Daemon, call: &LocalCall<'_>) -> Result<Exit
     Ok(ExitCode::from(outcome.exit))
 }
 
+/// Records in the stopped archive that its authored writes are held.
+pub fn hold_writes(
+    _: crate::protocol::NoArguments,
+    call: &LocalCall<'_>,
+) -> Result<ExitCode, ExitCode> {
+    let startup = (call.startup)()?;
+    let json = call.parsed.json;
+    let root = &startup.config.archive;
+    polylogue_store::Archive::begin_open(root, startup.config.price_catalog())
+        .and_then(|lock| lock.hold_authored_writes())
+        .map_err(|error| {
+            crate::cli::fail_with(
+                call.output,
+                json,
+                &crate::protocol::store_failure(&error),
+                &[],
+            )
+        })?;
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({"archive": root, "authored_writes": "held"})
+        );
+    } else {
+        println!(
+            "{} holds authored writes from its next start; `polylogue accept-writes` ends that",
+            root.display()
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 pub fn mcp(_: crate::protocol::NoArguments, call: &LocalCall<'_>) -> Result<ExitCode, ExitCode> {
     let client = (call.client)()?;
     let target = crate::client::Target::of(&client, client.mcp_socket.as_deref());

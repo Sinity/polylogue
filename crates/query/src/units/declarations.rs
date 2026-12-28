@@ -224,7 +224,8 @@ macro_rules! polylogue_unit_declarations {
                          sum(ft.action = 'file_read') AS reads, sum(ft.action = 'file_write') AS writes, \
                          sum(ft.action = 'file_edit') AS edits, min(ft.at) AS first_at, max(ft.at) AS last_at \
                          FROM tool_call ft WHERE ft.path IS NOT NULL \
-                         AND ft.action IN ('file_read', 'file_write', 'file_edit') GROUP BY ft.session_pk, ft.path) {r} \
+                         AND +ft.action IN ('file_read', 'file_write', 'file_edit'){within} \
+                         GROUP BY ft.session_pk, ft.path) {r} \
                          JOIN session {s} ON {s}.pk = {r}.session_pk",
                     ),
                     key: "{r}.pk",

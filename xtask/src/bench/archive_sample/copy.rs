@@ -24,15 +24,24 @@ enum Rule {
     Whole,
     /// Rows whose `input` column names a kept input.
     ByInput(&'static str),
+    /// Rows whose `(recorder, sequence)` names an entry of a kept input.
+    ByEntry,
+    /// No row, and the result says how many there were. A pack and what is
+    /// kept of it beside the entries belong to no input.
+    LeftOut,
     /// Rows derived by the copy itself.
     Rebuilt,
 }
 
 fn rule(table: &str) -> Option<Rule> {
     Some(match table {
-        "meta" | "machine" | "commit_identity" => Rule::Whole,
+        // A recorder's last sequence number stays, so what the copy records
+        // later takes none that an input left out had.
+        "meta" | "machine" | "commit_identity" | "recorder" => Rule::Whole,
         "input" => Rule::ByInput("id"),
         "revision" | "chain" | "extent" | "observation" => Rule::ByInput("input"),
+        "assembled" => Rule::ByEntry,
+        "pack" | "pack_record" => Rule::LeftOut,
         "container" | "container_member" | "blob" | "segment_file" => Rule::Rebuilt,
         _ => return None,
     })
@@ -178,6 +187,7 @@ fn inputs_db(source: &Path, kept: &BTreeSet<String>, destination: &Path) -> Resu
             insert.execute([id]).map_err(sql)?;
         }
     }
+    let mut left_out = serde_json::Map::new();
     for table in &tables {
         match rule(table).ok_or_else(|| {
             format!("inputs.db table {table} has no copy rule; add one before sampling")
@@ -192,6 +202,24 @@ fn inputs_db(source: &Path, kept: &BTreeSet<String>, destination: &Path) -> Resu
                 ),
                 [],
             ),
+            Rule::ByEntry => conn.execute(
+                &format!(
+                    "INSERT INTO main.{table} SELECT t.* FROM src.{table} t
+                     WHERE EXISTS (SELECT 1 FROM src.revision r JOIN kept k ON k.id=r.input
+                         WHERE r.recorder=t.recorder AND r.sequence=t.sequence)
+                       OR EXISTS (SELECT 1 FROM src.observation o JOIN kept k ON k.id=o.input
+                         WHERE o.recorder=t.recorder AND o.sequence=t.sequence)"
+                ),
+                [],
+            ),
+            Rule::LeftOut => conn
+                .query_row(&format!("SELECT count(*) FROM src.{table}"), [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .map(|rows| {
+                    left_out.insert(table.clone(), rows.into());
+                    0
+                }),
             Rule::Rebuilt => Ok(0),
         }
         .map_err(|e| format!("copying {table}: {e}"))?;
@@ -274,16 +302,18 @@ fn inputs_db(source: &Path, kept: &BTreeSet<String>, destination: &Path) -> Resu
         "blobs": blobs,
         "containers": count("SELECT count(*) FROM container")?,
         "containers_left_out_with_members_kept": partial,
+        "rows_left_out": left_out,
     }))
 }
 
-/// Copies the encoded frames of every blob a kept extent names into new
-/// segments, in the order they had in the source, and records them.
+/// Copies the encoded frames of every blob a kept extent or entry names into
+/// new segments, in the order they had in the source, and records them.
 fn segments(conn: &Connection, source: &Path, destination: &Path) -> Result<Value, String> {
     let mut blobs: Vec<(Vec<u8>, i64, i64, hashed_blobs::Extent)> = conn
         .prepare(
             "SELECT b.hash, b.length, b.stored_length, b.location FROM src.blob b
-             WHERE b.hash IN (SELECT blob FROM main.extent)",
+             WHERE b.hash IN (SELECT blob FROM main.extent
+               UNION SELECT sources FROM main.assembled WHERE sources IS NOT NULL)",
         )
         .map_err(sql)?
         .query_map([], |r| {

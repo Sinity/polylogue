@@ -1,79 +1,79 @@
 use super::*;
-use crate::writer::attachments::size;
+use crate::assets::AttachmentState;
 use polylogue_model::Attachment;
 
+/// The order in which a message and the body it names arrive makes no
+/// difference: the statement keeps the name, and a read finds the body.
 #[test]
-fn absent_and_present_blobs_keep_other_prepared_values() {
-    let archive = Connection::open_in_memory().unwrap();
-    archive
-        .execute_batch(
-            "ATTACH DATABASE ':memory:' AS inputs;
-             CREATE TABLE inputs.blob(hash BLOB, length INTEGER)",
+fn a_body_that_arrives_after_the_message_naming_it_is_found() {
+    let w = test_archive();
+    let body = b"hello";
+    let hash = BlobHash::of(body);
+    let mut message = text_message("m", "s", Role::User, "see the file", None);
+    message.blocks.push(Block::File(Attachment {
+        blob: Some(hash),
+        size: Some(9),
+        ..Attachment::default()
+    }));
+    let version = message.content_hash().unwrap();
+    // The version of the message as a record shows it, and its two sizes.
+    let shown = |file: Attachment| {
+        let sizes = (file.size, file.stated_size);
+        let mut shown = message.clone();
+        shown.blocks[1] = Block::File(file);
+        (shown.content_hash().unwrap(), sizes)
+    };
+    w.store_reading(
+        batch("i", Route::Live, 0, vec![row(0, message.clone())], &["s"]),
+        Some(&SOURCE_RECORD),
+    )
+    .unwrap();
+    w.writer.flush().unwrap();
+    let missing = || {
+        let pool = ReadPool::open(&w.archive).unwrap();
+        crate::verify::verify(
+            &pool,
+            &Arc::new(w.archive.blobs().unwrap()),
+            None,
+            &mut |_| Ok(()),
         )
-        .unwrap();
-    let present = BlobHash::of(b"hello");
-    archive
-        .execute("INSERT INTO inputs.blob VALUES (?1, 5)", [&present.0[..]])
-        .unwrap();
-    let mut message = text_message("m", "s", Role::Assistant, "text", Some("end_turn"));
-    message.blocks.push(Block::ToolCall {
-        written_text: None,
-        call_id: Some("call".into()),
-        tool: Some("Bash".into()),
-        action: ToolAction::Shell,
-        input: serde_json::json!({"command":"printf hello"}),
-        command: None,
-        path: None,
-        run_by_script: false,
-    });
-    message.blocks.push(Block::ToolResult {
-        reported_duration_ms: None,
-        call_id: Some("call".into()),
-        outcome: ToolOutcome::Ok,
-        output: Some("hello".into()),
-        data: Some(serde_json::json!({"answer":42})),
-        attachments: vec![
-            Attachment {
-                blob: Some(BlobHash::of(b"absent")),
-                ..Attachment::default()
-            },
-            Attachment {
-                blob: Some(present),
-                ..Attachment::default()
-            },
-        ],
-        output_file: None,
-    });
-    message.blocks.push(Block::Other {
-        type_name: "detail".into(),
-        data: serde_json::json!({"kept":true}),
-    });
-    let mut original = batch(
-        "input1",
-        Route::Live,
-        1,
-        vec![row(0, message.clone())],
-        &["s"],
-    );
-    let step = original
-        .parse
-        .remove(0)
-        .prepare(|hash| size(&archive, hash))
-        .unwrap();
-    let actual = step.rows.message_value(0).unwrap();
-    if let Block::ToolResult {
-        reported_duration_ms: None,
-        attachments,
-        ..
-    } = &mut message.blocks[2]
-    {
-        attachments[0].blob = None;
-        attachments[1].size = Some(5);
-    }
-    assert_eq!(actual, message);
-    assert_eq!(actual.session, sid("s"));
+        .unwrap()
+        .problems
+        .into_iter()
+        .filter(|problem| problem.kind == crate::verify::ProblemKind::BodyMissing)
+        .map(|problem| (problem.subject, problem.detail))
+        .collect::<Vec<_>>()
+    };
+    let resolve = || {
+        let pool = ReadPool::open(&w.archive).unwrap();
+        let reader = pool.reader().unwrap();
+        reader.attachment(&message.id, 1, 0).unwrap()
+    };
+
+    let absent = resolve();
+    assert_eq!(absent.state, AttachmentState::Unavailable);
+    assert_eq!(absent.source.blob, Some(hash));
+    assert_eq!(absent.inline_blob(), None);
     assert_eq!(
-        step.rows.messages[0].1.hash,
-        message.content_hash().unwrap().0
+        absent.refusals,
+        [format!("the body it names is not stored: {hash}")]
     );
+    assert_eq!(shown(absent.source), (version, (Some(9), Some(Some(9)))));
+    let named = missing();
+    assert_eq!(named.len(), 1);
+    assert_eq!(named[0].0, format!("message:{}", message.id));
+    assert!(
+        named[0].1.starts_with(&format!("body {hash} named by i/")),
+        "{named:?}"
+    );
+
+    let sender = w.writer.sender();
+    sender
+        .store_blob(w.archive.prepare_bytes(&body[..]).unwrap())
+        .unwrap();
+    let present = resolve();
+    assert_eq!(present.state, AttachmentState::Available);
+    assert_eq!(present.inline_blob(), Some(hash));
+    assert_eq!(shown(present.source), (version, (Some(5), Some(Some(9)))));
+    assert_eq!(missing(), []);
 }

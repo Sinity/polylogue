@@ -574,6 +574,14 @@ impl Reader<'_> {
         Ok(Some((row, text)))
     }
 
+    /// Whether another archive accepted this delivery: it is history here.
+    pub fn delivery_is_history(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .conn()?
+            .prepare_cached("SELECT 1 FROM authored.delivery WHERE id=?1 AND execution=?2")?
+            .exists([id, polylogue_model::authored::RunsHere::Historical.as_str()])?)
+    }
+
     /// The references recorded with a delivery, without reading its body.
     pub fn delivery_refs(&self, id: &str) -> Result<Option<Vec<String>>> {
         let refs: Option<String> = self

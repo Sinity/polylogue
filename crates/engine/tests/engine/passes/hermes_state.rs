@@ -207,9 +207,14 @@ fn hermes_snapshots_merge_with_the_profile_database_and_restore_from_the_record(
                 )
                 .unwrap();
             assert_eq!(recorded[0]["origin"], origin);
+            let chain = reader
+                .latest_chain(&captured.input_id)
+                .unwrap()
+                .unwrap()
+                .chain;
             assert_eq!(
                 reader
-                    .stored_range(&captured.input_id, 1, 0, expected.len() as u64, &store)
+                    .stored_range(&captured.input_id, chain, 0, expected.len() as u64, &store)
                     .unwrap(),
                 expected
             );

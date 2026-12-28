@@ -124,6 +124,8 @@ pub(crate) fn validate_record(
         ) else {
             return Err(BundleError::InvalidAttachmentBinding);
         };
+        // A body the source names by its hash can be absent, so the evidence
+        // for a file of the same ID may stand beside the name.
         let attachment = record
             .message
             .blocks
@@ -132,9 +134,7 @@ pub(crate) fn validate_record(
             .attachments()
             .get(index)
             .ok_or(BundleError::InvalidAttachmentBinding)?;
-        if attachment.blob.is_some()
-            || attachment.source_id.as_deref() != Some(binding.source_id.as_str())
-        {
+        if attachment.source_id.as_deref() != Some(binding.source_id.as_str()) {
             return Err(BundleError::InvalidAttachmentBinding);
         }
     }

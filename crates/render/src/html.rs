@@ -1,5 +1,6 @@
 //! Maud fragments shared by the web reader and script-free HTML exports.
 use crate::encode::value_text;
+use crate::live;
 use command_surface::{Failure, FailureKind, OperationDeclarations};
 use maud::{Markup, PreEscaped, html};
 use polylogue_model::read::*;
@@ -384,7 +385,7 @@ fn card(card: &Card, rendering: &Rendering<'_>) -> Result<Markup, Failure> {
             }
         },
         Card::Change { edit:e } => { (edit(e)) },
-        Card::Live { state,waits_on,call,task,peers,processes } => { dl { dt { "State" } dd { (value(state)) } dt { "Waits on" } dd { (value(waits_on)) } dt { "Call" } dd { (value(call)) } dt { "Task" } dd { (value(task)) } } p { "Peers: " (peers.join(", ")) } ul { @for process in processes { li { code { (&process.reference) } " (parent " (process.parent.as_deref().unwrap_or("unknown")) ") · " (value(&process.command)) " · " (value(&process.state)) " · " (crate::encode::process_use(&process.used)) } } } },
+        Card::Live(card) => { dl { dt { "State" } dd { (value(&live::state(card, zone))) } dt { "Waits on" } dd { (value(&live::waits_on(card))) } dt { "Call" } dd { (value(&live::call(card))) } dt { "Task" } dd { (value(&card.task)) } } p { "Peers: " (card.peers.join(", ")) } ul { @for process in &card.processes { @let (name, parent) = live::process_name(process); li { code { (name) } " (parent " (parent) ") · " (value(&process.command)) " · " (value(&live::process_state(process, card.at))) " · " (crate::encode::process_use(&process.used)) } } } },
         Card::Delegation { card } => { h3 { "→ " (&card.child) } dl { dt { "Objective" } dd { (value(&card.objective)) } dt { "Result" } dd { (value(&card.result)) } dt { "Duration (ms)" } dd { (value(&card.duration_ms)) } dt { "Cost" } dd { (value(&card.cost)) } dt { "Result use" } dd { (value(&card.result_use)) } } p { "Retries: " (card.retries.join(", ")) } @if let Some(call)=&card.open { (ready(call, rendering.reader, commands)?) } },
     } } })
 }

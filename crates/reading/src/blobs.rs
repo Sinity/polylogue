@@ -1,6 +1,6 @@
 //! Inline attachment bytes share one bounded transfer and disk-backed dedup.
-//! An attachment whose recorded size differs from its stored bytes is
-//! unavailable: the read says so in an omission and continues without them.
+//! An attachment whose bytes are not stored is unavailable: the read says so
+//! in an omission and continues without them.
 use super::output::Stream;
 use crate::Error;
 use base64::Engine as _;
@@ -42,8 +42,12 @@ impl<'reader, 'pool> Blobs<'reader, 'pool> {
                     // Only inline bytes stated by the message are portable.
                     // A locally compatible capture is not a declaration.
                     for slot in export.slots.values() {
-                        if slot.inline_blob().is_some() {
-                            self.attachment(&slot.source, stream, check)?;
+                        let inline = slot.stored.is_none() || slot.inline_blob().is_some();
+                        if let Some(hash) = slot.source.blob
+                            && inline
+                            && slot.matches.is_empty()
+                        {
+                            self.blob(hash, stream, check)?;
                         }
                     }
                     for (&hash, asset) in &export.bodies {
@@ -104,7 +108,7 @@ impl<'reader, 'pool> Blobs<'reader, 'pool> {
     ) -> Result<(), Error> {
         for change in &effect.deliveries {
             for attachment in (change.delivery.prepared.chat.iter()).flat_map(|c| &c.attachments) {
-                self.blob(attachment.blob, Some(attachment.size), stream, check)?;
+                self.blob(attachment.blob, stream, check)?;
             }
         }
         Ok(())
@@ -129,14 +133,13 @@ impl<'reader, 'pool> Blobs<'reader, 'pool> {
         check: &dyn Fn() -> Result<(), Error>,
     ) -> Result<(), Error> {
         if let Some(hash) = attachment.blob {
-            self.blob(hash, attachment.size, stream, check)?;
+            self.blob(hash, stream, check)?;
         }
         Ok(())
     }
     fn blob(
         &mut self,
         hash: BlobHash,
-        size: Option<u64>,
         stream: &mut Stream<'_>,
         check: &dyn Fn() -> Result<(), Error>,
     ) -> Result<(), Error> {
@@ -144,8 +147,7 @@ impl<'reader, 'pool> Blobs<'reader, 'pool> {
         if self.sent(hash)? {
             return Ok(());
         }
-        let extent = self.source.extent(&hashed_blobs::Hash(hash.0))?;
-        if let Some(recorded) = size.filter(|size| *size != extent.decoded_len) {
+        let Some(size) = self.reader.stored_body(&hash)? else {
             return stream.record(&ReadRecord::Presentation {
                 parts: vec![ReadPart::Item(ReadItem {
                     source: Source::record(format!("blob:{hash}")),
@@ -153,15 +155,14 @@ impl<'reader, 'pool> Blobs<'reader, 'pool> {
                         count: ValueState::known(1),
                         unit: "attachment".into(),
                         why: format!(
-                            "unavailable: the attachment records {recorded} bytes and its stored bytes are {}",
-                            extent.decoded_len
+                            "unavailable: {}",
+                            polylogue_store::assets::not_stored(&hash)
                         ),
                         continue_call: None,
                     },
                 })],
             });
-        }
-        let size = extent.decoded_len;
+        };
         let mut bytes = self
             .source
             .read_plain(&hashed_blobs::Hash(hash.0), size, || Ok(()))?;

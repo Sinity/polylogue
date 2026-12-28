@@ -1,7 +1,7 @@
 //! Hydrate stored rows lazily after the shared selector has resolved refs.
 use crate::Error;
 use polylogue_model::{
-    SessionId,
+    Block, SessionId,
     bundle::*,
     read::{BranchState, LayoutFacts, ReadOptions, ReadRecordKind, ReadTarget, View},
 };
@@ -82,6 +82,7 @@ pub(super) fn reference(
             reader
                 .find_document_files(&mut document)
                 .map_err(Error::from)?;
+            show_stored_sizes(reader, &mut document.blocks)?;
             let reference = format!("document:{id}");
             let commit =
                 required_commit(reader.document_commit(id).map_err(Error::from)?, &reference)?;
@@ -306,14 +307,22 @@ fn session(
     result
 }
 
+fn show_stored_sizes(reader: &Reader<'_>, blocks: &mut [Block]) -> Result<(), Error> {
+    for file in blocks.iter_mut().flat_map(Block::attachments_mut) {
+        *file = reader.sized(file).map_err(Error::from)?;
+    }
+    Ok(())
+}
+
 /// Preserve sidecars independently of immutable message bytes and original ordinals.
 pub(super) fn message_record(
     reader: &Reader<'_>,
-    message: polylogue_model::Message,
+    mut message: polylogue_model::Message,
     block_selection: ShownBlocks,
     commit: u64,
     order: u64,
 ) -> Result<Record, Error> {
+    show_stored_sizes(reader, &mut message.blocks)?;
     let mut injections = reader
         .injection_evidence(&message.id, block_selection.source_version)
         .map_err(Error::from)?;
