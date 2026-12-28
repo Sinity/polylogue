@@ -83,6 +83,19 @@ impl Runtime {
         Ok(())
     }
 
+    /// Ends the live event worker, and with it the sweeps of pending messages
+    /// it makes after commits, and waits for it.
+    pub(crate) fn stop_live_events(&mut self) -> std::io::Result<()> {
+        if let Some(stop) = self.live_events_stop.take() {
+            // A closed receiver means the worker exited. Its join reports why.
+            stop.send(()).ok();
+        }
+        match self.live_events.take() {
+            Some(worker) => join_worker(worker, "live event worker").flatten(),
+            None => Ok(()),
+        }
+    }
+
     /// Refuses new requests and makes the archive's stop request, before
     /// transports and workers are joined. The stop ends every read and wait
     /// in progress, the loop's pass and parsing, the signal worker and the
@@ -156,13 +169,9 @@ impl Runtime {
             steps.next("status worker");
             ended(worker.shutdown());
         }
-        if let Some(stop) = self.live_events_stop.take() {
-            // A closed receiver means the worker exited. Its join reports why.
-            stop.send(()).ok();
-        }
-        if let Some(worker) = self.live_events.take() {
+        if self.live_events.is_some() {
             steps.next("live event worker");
-            ended(join_worker(worker, "live event worker").flatten());
+            ended(self.stop_live_events());
         }
         if let Some(worker) = self.acts.take() {
             steps.next("acts worker");

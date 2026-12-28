@@ -296,6 +296,12 @@ impl TestDaemon {
         self.runtime.pause_notices().unwrap();
     }
 
+    /// Ends the live event worker, so that pending messages are swept only
+    /// when the test does it.
+    pub(crate) fn stop_live_events(&mut self) {
+        self.runtime.stop_live_events().unwrap();
+    }
+
     /// Waits until a caught-up `status` satisfies `ok` and the sessions
     /// stored by then are summarized.
     pub(crate) fn wait_for(&self, ok: impl Fn(&serde_json::Value) -> bool) {
