@@ -73,7 +73,7 @@ fn a_transcript_copied_out_of_a_cloud_vm_opens_by_its_page_and_shows_it() {
     let id = format!("claude-code:{SESSION}");
     let environment_spelling = PAGE.replace("session_", "cse_");
     for name in [PAGE, &environment_spelling] {
-        assert_eq!(sessions(&env, name), [id.clone()], "{name}");
+        assert_eq!(sessions(&env, name), std::slice::from_ref(&id), "{name}");
     }
     let page = read_page(json(&cli(
         &env,
