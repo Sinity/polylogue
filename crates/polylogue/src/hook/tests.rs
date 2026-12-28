@@ -1583,7 +1583,7 @@ fn capture_only_records_start_and_prompt_without_preparing_context() {
     for (event, payload) in [
         (
             "SessionStart",
-            json!({"session_id":session.native(), "cwd":"/home/op/morrow", "source":"setup"}),
+            json!({"session_id":session.native(), "cwd":"/home/op/morrow", "source":"startup"}),
         ),
         (
             "UserPromptSubmit",
@@ -1638,7 +1638,8 @@ fn a_morrow_session_start_without_context_is_stored_and_counted_after_daemon_sta
         std::fs::read_to_string(path).unwrap()
     };
     let session = polylogue_testkit::session(1);
-    let payload = json!({"session_id":session.native(), "cwd":"/home/op/morrow", "source":"setup"});
+    let payload =
+        json!({"session_id":session.native(), "cwd":"/home/op/morrow", "source":"startup"});
     assert_eq!(
         run_event(
             Harness::ClaudeCode,

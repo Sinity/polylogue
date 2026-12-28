@@ -40,7 +40,7 @@ fn the_hook_writes_exactly_the_line_shapes_the_rollback_fixture_holds() {
     });
     let start = json!({
         "cwd": "/home/op/project", "hook_event_name": "SessionStart",
-        "session_id": "rollback-claude", "source": "setup",
+        "session_id": "rollback-claude", "source": "startup",
     });
     let invocation = append_to_spool(
         dir.path(),
