@@ -226,3 +226,115 @@ fn merging_the_statements_of_one_relation() {
         ],
     );
 }
+
+const CONFLICTS: Family<'_> = Family {
+    name: "lineage.conflicts",
+    size: "pairs of a branch point and a call",
+    costs: &[(INSTRUCTIONS, Growth::Linear)],
+};
+
+/// Statements of `size` pairs of a branch point and a call, by input. Input
+/// 1 states whole pairs, inputs 2 and 3 only the call or only the point of
+/// each, and input 4 points nobody gives a call for.
+fn conflicting_statements(size: u64) -> Vec<LinkStatement> {
+    let mut statements = Vec::new();
+    for n in 0..size {
+        let point = || Some(format!("test:point-{n:06}"));
+        let call = || Some(format!("call-{n:06}"));
+        for (input_pk, branch_point, spawning_call) in [
+            (4, Some(format!("test:lone-{n:06}")), None),
+            (3, point(), None),
+            (2, None, call()),
+            (1, point(), call()),
+        ] {
+            statements.push(LinkStatement {
+                branch_point,
+                spawning_call,
+                copies_prefix: input_pk == 1,
+                evidence: format!("evidence-{input_pk}"),
+                source_chain: 1,
+                input_pk,
+            });
+        }
+    }
+    statements
+}
+
+/// What they give: with the whole pairs, a relation for each pair and each
+/// lone point. Without them nothing says which point and call belong
+/// together, so each stands by itself.
+fn conflicting_relations(size: u64, whole_pairs: bool) -> Vec<Relation> {
+    let of = |point: Option<&'static str>, call: bool, input_pk| {
+        (0..size).map(move |n| Relation {
+            branch_point: point.map(|name| format!("test:{name}-{n:06}")),
+            spawning_call: call.then(|| format!("call-{n:06}")),
+            copies_prefix: whole_pairs,
+            evidence: format!("evidence-{}", if whole_pairs { 1 } else { 2 }),
+            source_chain: 1,
+            input_pk,
+        })
+    };
+    let calls = of(None, true, 2).take(if whole_pairs { 0 } else { size as usize });
+    calls
+        .chain(of(Some("lone"), false, 4))
+        .chain(of(Some("point"), whole_pairs, 3))
+        .collect()
+}
+
+/// Merges all statements, then those left when input 1 is retracted.
+fn merge_and_retract(
+    size: u64,
+    work: &mut Work,
+    merge: impl Fn(&[LinkStatement]) -> Vec<Relation>,
+) {
+    let mut statements = conflicting_statements(size);
+    let found = work.measure(|| merge(&statements));
+    work.answer(&found, &conflicting_relations(size, true));
+    statements.retain(|statement| statement.input_pk != 1);
+    let found = work.measure(|| merge(&statements));
+    work.answer(&found, &conflicting_relations(size, false));
+}
+
+#[test]
+fn merging_statements_that_conflict() {
+    CONFLICTS.check(
+        |size, work| merge_and_retract(size, work, relations),
+        &[
+            Control {
+                name: "looks for what completes a statement among all of them",
+                fails: Fails::Grows(INSTRUCTIONS),
+                run: &|size, work| {
+                    merge_and_retract(size, work, |statements| {
+                        let completed = statements.iter().filter(|part| {
+                            statements.iter().any(|whole| {
+                                whole.spawning_call.is_some()
+                                    && whole.branch_point == part.branch_point
+                            })
+                        });
+                        std::hint::black_box(completed.count());
+                        relations(statements)
+                    });
+                },
+            },
+            Control {
+                name: "keeps a statement that another completes",
+                fails: Fails::Answers,
+                run: &|size, work| {
+                    merge_and_retract(size, work, |statements| {
+                        let mut found = relations(statements);
+                        let partial = statements.iter().filter(|s| s.input_pk == 3);
+                        found.extend(partial.map(|s| Relation {
+                            branch_point: s.branch_point.clone(),
+                            spawning_call: None,
+                            copies_prefix: s.copies_prefix,
+                            evidence: s.evidence.clone(),
+                            source_chain: s.source_chain,
+                            input_pk: s.input_pk,
+                        }));
+                        found
+                    });
+                },
+            },
+        ],
+    );
+}

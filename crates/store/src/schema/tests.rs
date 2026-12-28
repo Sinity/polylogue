@@ -273,7 +273,8 @@ fn a_changed_rule_recreates_that_group_and_its_dependents_only() {
 /// open path leaves the file as it was, every row and version in place.
 #[test]
 fn a_changed_base_or_parse_group_starts_the_index_empty_and_leaves_the_file_alone() {
-    let changes: [(&str, fn(&mut GroupVersion)); 3] = [
+    type Change = fn(&mut GroupVersion);
+    let changes: [(&str, Change); 3] = [
         ("base", |v| v.rule += 1),
         ("parse", |v| v.rule += 1),
         ("parse", |v| v.steps += 1),

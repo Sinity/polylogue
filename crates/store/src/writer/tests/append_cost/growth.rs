@@ -3,8 +3,9 @@
 //! in the middle or at the end, and an append that is rolled back and
 //! stored again (docs/testing.md).
 //!
-//! The text of every earlier prompt is made unreadable first, so a step
-//! that decodes one fails.
+//! Before an append, the text of every earlier prompt is made unreadable,
+//! so a step that decodes one fails. An edit reads them: its summaries go on
+//! from the last state stored before the changed row (docs/measures.md).
 use super::*;
 use crate::fixture::changes::PreparedBatch;
 use crate::fixture::writer::{batch, row};
@@ -20,14 +21,20 @@ const COSTS: &[(&str, Growth)] = &[
     (PAGES, Growth::Constant),
 ];
 
+const LINEAR: &[(&str, Growth)] = &[
+    (STEPS, Growth::Linear),
+    (FOLDED, Growth::Linear),
+    (PAGES, Growth::Linear),
+];
+
 fn prompt(n: u64, text: &str) -> Vec<Message> {
     let n = u32::try_from(n).unwrap();
     prose("s", n, 1_000 + i64::from(n) * 20, text)
 }
 
 /// A session of `length` prompts, read by a writer that has only just
-/// started, none of whose texts can be decoded except the one at `readable`.
-fn session(length: u64, readable: Option<u64>) -> WriterArchive {
+/// started. No text in it can be decoded unless it is `readable`.
+fn session(length: u64, readable: bool) -> WriterArchive {
     crate::activity::enable_writer_profile();
     let mut w = WriterArchive::new();
     w.write(
@@ -35,11 +42,11 @@ fn session(length: u64, readable: Option<u64>) -> WriterArchive {
         (0..length).flat_map(|n| prompt(n, "a question")).collect(),
     );
     w.writer.finish_search().unwrap();
-    let readable = readable.map_or(-1, |n| w.message_pk(&format!("claude-code:s-p{n}")));
-    let conn =
-        crate::archive::open_write(&w.archive.index_db(), crate::archive::cache::SETUP).unwrap();
-    crate::content::poison_bodies(&conn, "block", "message_pk<>?1", [readable]).unwrap();
-    drop(conn);
+    if !readable {
+        let index = w.archive.index_db();
+        let conn = crate::archive::open_write(&index, crate::archive::cache::SETUP).unwrap();
+        crate::content::poison_bodies(&conn, "block", "1", []).unwrap();
+    }
     w.restart();
     w
 }
@@ -107,6 +114,7 @@ fn whole_again(w: &mut WriterArchive, length: u64) {
 
 const WHOLE: &str = "states the whole session again";
 
+/// What one appended prompt takes.
 fn family(name: &'static str) -> Family<'static> {
     Family {
         name,
@@ -119,14 +127,16 @@ fn family(name: &'static str) -> Family<'static> {
 fn an_appended_prompt() {
     let run = |size, work: &mut Work, step: &dyn Fn(&mut WriterArchive)| {
         check(
-            &mut session(size, None),
+            &mut session(size, false),
             work,
             (size + 1, size, "one more question"),
             |w| step(w),
         );
     };
-    let append =
-        |size| move |w: &mut WriterArchive| w.write("s", prompt(size, "one more question"));
+    // The fixture's check of the summaries would read the earlier prompts.
+    let append = |size| {
+        move |w: &mut WriterArchive| w.write_underived("s", prompt(size, "one more question"))
+    };
     family("writer.append").check(
         |size, work| run(size, work, &append(size)),
         &[
@@ -143,33 +153,51 @@ fn an_appended_prompt() {
             Control {
                 name: "stores other words",
                 fails: Fails::Answers,
-                run: &|size, work| run(size, work, &|w| w.write("s", prompt(size, "one more"))),
+                run: &|size, work| {
+                    run(size, work, &|w| {
+                        w.write_underived("s", prompt(size, "one more"));
+                    });
+                },
             },
         ],
     );
 }
 
-/// Checks a prompt stated again at the place `at` gives for a length.
+/// Rows between two stored states of a session's summaries.
+const STATES_APART: u64 = 512;
+
+/// Checks a prompt stated again at the place `at` gives for a length. Its
+/// summaries read the rows from the stored state before it.
 fn edited(name: &'static str, at: fn(u64) -> u64) {
     let run = |size, work: &mut Work, whole: bool| {
         let place = at(size);
         check(
-            &mut session(size, Some(place)),
+            &mut session(size, true),
             work,
             (size, place, "another question"),
             |w| {
                 if whole {
                     whole_again(w, size);
                 }
+                let before = crate::summary::rows_summarized();
                 w.write_snapshot_at("s", place, prompt(place, "another question"));
+                let read = crate::summary::rows_summarized() - before;
+                assert!(
+                    whole || read <= size - place + STATES_APART,
+                    "{read} rows read for prompt {place} of {size}"
+                );
             },
         );
     };
-    family(name).check(
+    Family {
+        costs: LINEAR,
+        ..family(name)
+    }
+    .check(
         |size, work| run(size, work, false),
         &[Control {
             name: WHOLE,
-            fails: Fails::Grows(STEPS),
+            fails: Fails::CostsMore(STEPS),
             run: &|size, work| run(size, work, true),
         }],
     );
@@ -190,13 +218,46 @@ fn the_last_prompt_edited() {
     edited("writer.edit-last", |length| length - 1);
 }
 
+/// The rows an edit of the prompt at `place` in a long session has the
+/// summaries read, with the states stored for them or without.
+fn rows_for_an_edit(length: u64, place: u64, states: bool) -> u64 {
+    let mut w = session(length, true);
+    w.writer.summarize().unwrap();
+    if !states {
+        let index = w.archive.index_db();
+        let conn = crate::archive::open_write(&index, crate::archive::cache::SETUP).unwrap();
+        assert!(conn.execute("DELETE FROM summary_resume", []).unwrap() > 0);
+        drop(conn);
+        w.restart();
+    }
+    let before = crate::summary::rows_summarized();
+    w.write_snapshot_at("s", place, prompt(place, "another question"));
+    w.writer.summarize().unwrap();
+    crate::summary::rows_summarized() - before
+}
+
+/// In a session longer than the states lie apart, an edit reads what follows
+/// it and never the whole. Without the states it does, and the bound says so.
+#[test]
+fn an_edit_reads_the_rest_and_not_the_whole_session() {
+    const LENGTH: u64 = 3_000;
+    for place in [LENGTH / 2, LENGTH - 1] {
+        let rest = LENGTH - place;
+        let bound = rest + STATES_APART;
+        let read = rows_for_an_edit(LENGTH, place, true);
+        assert!((rest..=bound).contains(&read), "{read} rows for {place}");
+        let read = rows_for_an_edit(LENGTH, place, false);
+        assert!(read > bound, "{read} rows for {place} without states");
+    }
+}
+
 /// The step fails after its rows are written, so all of them are rolled
 /// back. The same reading is stored again.
 #[test]
 fn an_append_rolled_back_and_stored_again() {
     let run = |size: u64, work: &mut Work, whole: bool| {
         check(
-            &mut session(size, None),
+            &mut session(size, false),
             work,
             (size + 1, size, "one more question"),
             |w| {
@@ -241,13 +302,14 @@ fn transcript(w: &WriterArchive, session: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// A share of a session's prompts is stated again with other words. The
+/// A run of prompts in a session is stated again with other words. The
 /// answer is the transcript of an archive that only ever saw the result.
 #[test]
 fn a_transcript_after_more_of_it_changed() {
     const LENGTH: u64 = 1_000;
+    let first = |size: u64| (LENGTH - size) / 2;
     let text = |n: u64, size: u64| {
-        if n % (LENGTH / size) == 0 {
+        if (first(size)..first(size) + size).contains(&n) {
             "another question"
         } else {
             "a question"
@@ -256,11 +318,7 @@ fn a_transcript_after_more_of_it_changed() {
     let linear = Family {
         name: "transcript.changed",
         size: "prompts changed of 1,000",
-        costs: &[
-            (STEPS, Growth::Linear),
-            (FOLDED, Growth::Linear),
-            (PAGES, Growth::Linear),
-        ],
+        costs: LINEAR,
     };
     let run = |size: u64, work: &mut Work, missed: u64, whole: bool| {
         // The larger sizes change every prompt there is.
@@ -276,11 +334,9 @@ fn a_transcript_after_more_of_it_changed() {
                 w.write_snapshot("s", all(&|n| text(n, size)));
                 return;
             }
-            let changed: Vec<_> = (missed..LENGTH)
-                .filter(|n| text(*n, size) == "another question")
-                .flat_map(|n| prompt(n, "another question"))
-                .collect();
-            w.write_snapshot("s", changed);
+            let from = first(size) + missed;
+            let changed = (from..first(size) + size).flat_map(|n| prompt(n, "another question"));
+            w.write_snapshot_at("s", from, changed.collect());
         });
         let mut fresh = WriterArchive::new();
         fresh.write("s", all(&|n| text(n, size)));
@@ -316,15 +372,19 @@ fn a_parent_that_goes_on_after_many_resumed_it() {
             let own = prose(&format!("r{n}"), 0, 500_000, "its own question");
             shared().chain(own).collect::<Vec<_>>()
         };
-        for n in 0..size {
-            w.write_underived(&format!("r{n}"), child(n));
-        }
+        // Together: the fixture checks the whole index after each write.
+        let resumed = (0..size).map(|n| {
+            let id = crate::fixture::writer::sid(&format!("r{n}"));
+            let session = polylogue_model::Session::new(id, polylogue_model::SessionKind::Main);
+            (session, child(n))
+        });
+        w.write_many(resumed.collect());
         w.writer.summarize().unwrap();
         w.restart();
         count(&mut w, work, |w| {
             w.write("s", prompt(3, "one more question"));
             if again {
-                for n in 0..size {
+                for n in 0..size / 10 {
                     w.write_snapshot(&format!("r{n}"), child(n));
                 }
             }
@@ -352,7 +412,7 @@ fn a_parent_that_goes_on_after_many_resumed_it() {
     .check(
         |size, work| run(size, work, false),
         &[Control {
-            name: "states every resumed session again",
+            name: "states every tenth resumed session again",
             fails: Fails::Grows(STEPS),
             run: &|size, work| run(size, work, true),
         }],

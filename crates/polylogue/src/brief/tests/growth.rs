@@ -111,7 +111,11 @@ fn check(brief: &PreparedBrief, candidates: &[Candidate], budget: u64) -> Result
         count(Seen::Shortened),
         count(Seen::Omitted)
     );
-    if !text.contains(&map) {
+    // Without candidates there is no section to count.
+    if text.contains("- claims:") == candidates.is_empty() {
+        return Err(format!("a map that does not fit its sections: {text}"));
+    }
+    if !candidates.is_empty() && !text.contains(&map) {
         return Err(format!("no line {map:?} in {text}"));
     }
     let mut cited = Vec::new();
@@ -127,6 +131,33 @@ fn check(brief: &PreparedBrief, candidates: &[Candidate], budget: u64) -> Result
         return Err(format!("cites {:?}, not {cited:?}", brief.refs));
     }
     Ok(shown)
+}
+
+/// The check fails for a brief above its budget, one that cites less than
+/// it shows and one whose map counts an entry more.
+fn rejects_what_is_wrong(brief: &mut PreparedBrief, candidates: &[Candidate], budget: u64) {
+    let below = (brief.text.len() as u64 - 1) / 4;
+    let error = check(brief, candidates, below).unwrap_err();
+    assert!(
+        error.contains(&format!("bytes for {below} tokens")),
+        "{error}"
+    );
+    if let Some(cited) = brief.refs.pop() {
+        let error = check(brief, candidates, budget).unwrap_err();
+        assert!(error.starts_with("cites"), "{error}");
+        brief.refs.push(cited);
+    }
+    if let Some(line) = brief.text.find("- claims:") {
+        let count = line + brief.text[line..].find(" omitted").unwrap() - 1;
+        brief.text.replace_range(count..=count, "9");
+    } else {
+        brief.text.push_str("- claims: 1 whole");
+    }
+    let error = check(brief, candidates, budget * 2).unwrap_err();
+    assert!(
+        error.contains("map") || error.starts_with("no line"),
+        "{error}"
+    );
 }
 
 /// Every body from one byte to past the first two forms, for up to three
@@ -147,9 +178,10 @@ fn every_small_case_keeps_its_budget_order_and_evidence() {
             for budget in (20..900).step_by(5) {
                 let bodies: Vec<_> = candidates.iter().map(|c| c.body.len()).collect();
                 match brief(&candidates, budget, false, &Cell::default()) {
-                    Ok(brief) => {
+                    Ok(mut brief) => {
                         let shown = check(&brief, &candidates, budget)
                             .unwrap_or_else(|e| panic!("{bodies:?} within {budget}: {e}"));
+                        rejects_what_is_wrong(&mut brief, &candidates, budget);
                         last = Some(shown);
                     }
                     Err(StoreError::Refused(polylogue_model::Reason::BudgetTooSmall {
