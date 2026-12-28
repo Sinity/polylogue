@@ -199,6 +199,121 @@ fn an_export_of_imported_packs_restores_the_same_evidence() {
     );
 }
 
+/// A change planted in one step of a pack.
+type Change<'a> = &'a dyn Fn(&mut StepBytes);
+
+/// A file at a new place can hold exactly what an earlier chain of its input
+/// held. It is `first` there, continues that chain and brings no bytes. A pack
+/// states that, and nothing that only resembles it.
+#[test]
+fn a_first_look_at_an_earlier_chains_bytes_goes_through_a_pack() {
+    let w = WriterArchive::new();
+    let see = |input: &str, path: &str, change, bytes: &[u8]| {
+        crate::archive::writer::tests::commits::step(
+            &w.archive,
+            &w.writer,
+            input,
+            path,
+            change,
+            bytes,
+            bytes.len() as u64,
+        )
+    };
+    let start = see("file", "/a", crate::Change::First, b"one\n");
+    see("file", "/a", crate::Change::Rewritten, b"other\n");
+    see("another", "/c", crate::Change::First, b"one\n");
+    let found = see("file", "/b", crate::Change::First, b"one\n");
+    assert_eq!(found.chain, start.chain);
+    let pack = export(&w, "all.pack", &[]);
+    let restored = WriterArchive::new();
+    let report = import_at(&restored, &pack).unwrap();
+    assert_eq!(report.outcomes, BTreeMap::from([(Outcome::Accepted, 4)]));
+    assert_eq!(evidence(&restored), evidence(&w));
+
+    let read = Pack::open(&pack).unwrap();
+    let mut entries = Vec::new();
+    for group in &read.manifest.groups {
+        if group.kind == GroupKind::Inputs {
+            for line in read.group(group, "test").unwrap().split(|b| *b == b'\n') {
+                if !line.is_empty() {
+                    match serde_json::from_slice::<Record>(line).unwrap() {
+                        Record::Entry(entry) => entries.push(*entry),
+                        other => panic!("{other:?}"),
+                    }
+                }
+            }
+        }
+    }
+    let again = entries
+        .iter()
+        .position(|entry| matches!(&entry.step, Step::First(bytes) if bytes.chain != entry.id()));
+    let again = again.unwrap();
+    let foreign = entries
+        .iter()
+        .find(|entry| entry.input.id == "another")
+        .unwrap()
+        .id();
+    let other = polylogue_model::BlobHash(*blake3::hash(b"other\n").as_bytes());
+    let write = |name: &str, change: Change<'_>| {
+        let mut entries = entries.clone();
+        let Step::First(bytes) = &mut entries[again].step else {
+            unreachable!()
+        };
+        change(bytes);
+        let path = w.archive.paths().home().join(name);
+        let mut pack = PackWriter::create(&path, &w.archive.paths().scratch_dir()).unwrap();
+        for entry in entries {
+            pack.record(&Record::Entry(Box::new(entry))).unwrap();
+        }
+        for blob in [&b"one\n"[..], b"other\n"] {
+            pack.blob(blob).unwrap();
+        }
+        pack.finish(exporter(), Vec::new(), Vec::new()).unwrap();
+        path
+    };
+    // Written by hand and unchanged, the pack is good.
+    let same = write("same.pack", &|_| {});
+    let report = import_at(&WriterArchive::new(), &same).unwrap();
+    assert_eq!(report.outcomes, BTreeMap::from([(Outcome::Accepted, 4)]));
+    let refused: [(&str, Change<'_>, &str); 4] = [
+        (
+            "shorter.pack",
+            &|bytes| (bytes.offset, bytes.length) = (3, 3),
+            "ends at byte 3",
+        ),
+        (
+            "longer.pack",
+            &|bytes| (bytes.offset, bytes.length) = (5, 5),
+            "its chain ends at 4",
+        ),
+        (
+            "foreign.pack",
+            &|bytes| bytes.chain = foreign.clone(),
+            "is of another",
+        ),
+        (
+            "other-bytes.pack",
+            &|bytes| {
+                bytes.offset = 0;
+                bytes.length = 6;
+                bytes.extents = vec![Extent(other, 0, 6)];
+            },
+            "its chain does not fit its kind",
+        ),
+    ];
+    for (name, change, why) in refused {
+        let pack = write(name, change);
+        let into = WriterArchive::new();
+        let error = import_at(&into, &pack).unwrap_err();
+        assert!(
+            matches!(&error, StoreError::Pack(refusal) if refusal.outcome == Outcome::Malformed),
+            "{name}: {error}"
+        );
+        assert!(error.to_string().contains(why), "{name}: {error}");
+        assert!(evidence(&into).is_empty(), "{name}");
+    }
+}
+
 /// A stored blob no input names is an original too. Leaving its record out
 /// would lose it without a trace.
 #[test]

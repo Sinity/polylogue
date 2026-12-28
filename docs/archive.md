@@ -130,7 +130,7 @@ A pack is one file that carries an archive's evidence to another archive: the in
 
 | Record | What it states |
 |---|---|
-| `entry` | one acquisition: its recorder, sequence number and stamp, the input, the step, the place, and when they apply the rule or program that arranged the bytes. A step is `first`, `imported`, `appended` or `rewritten` with a byte range of a chain and the blob ranges that fill it, `seen` with the entry it found again, or `gone` |
+| `entry` | one acquisition: its recorder, sequence number and stamp, the input, the step, the place, and when they apply the rule or program that arranged the bytes. A step is `first`, `imported`, `appended` or `rewritten` with a byte range of a chain and the blob ranges that fill it (none when `first` or `rewritten` found exactly what an earlier chain of the input held at one of its lengths), `seen` with the entry it found again, or `gone` |
 | `container`, `member` | the rows of the same names |
 | `body` | a stored body no input holds, by its hash, which is one whole blob |
 | `external` | an original the pack relies on and does not carry, with the reason |

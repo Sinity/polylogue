@@ -312,7 +312,7 @@ fn followed_ends_with_the_writer_and_at_a_past_deadline() {
 }
 
 /// Stores `bytes` as the step `change` of input `input` found at `path`.
-fn step(
+pub(crate) fn step(
     archive: &Archive,
     writer: &Writer,
     input: &str,

@@ -542,12 +542,13 @@ impl Entry {
         }
         let starts = bytes.chain == self.id();
         let fits = match &self.step {
-            Step::First(_) => starts,
+            // A file found at another place can hold an earlier chain's exact
+            // bytes, as a rewrite can. Neither adds any.
+            Step::First(_) | Step::Rewritten(_) => starts || bytes.extents.is_empty(),
             // An import is named by its bytes, so a second one is only seen.
             Step::Imported(_) => starts,
             Step::Appended(_) => !starts,
-            // A rewrite back to an earlier chain's exact bytes adds none.
-            _ => starts || bytes.extents.is_empty(),
+            Step::Seen { .. } | Step::Gone { .. } => false,
         };
         if !fits || (starts && bytes.offset != 0) {
             return wrong("its chain does not fit its kind");

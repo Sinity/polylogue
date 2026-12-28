@@ -467,6 +467,6 @@ fn literal_deliveries_preserve_variant_reads_without_rebuilding_other_work() {
     assert_eq!(read(), before);
 }
 
-mod commits;
+pub(crate) mod commits;
 mod saved;
 mod text_links;

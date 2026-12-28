@@ -265,11 +265,24 @@ impl Contents {
         )?;
         let mut steps = steps.query([])?;
         let mut open: Option<(EntryId, String, u64)> = None;
+        // Where the steps of the open chain ended.
+        let mut ends = std::collections::BTreeSet::new();
         while let Some(row) = steps.next()? {
             let chain = EntryId(row.get(0)?, row.get(1)?);
             let id = EntryId(row.get(2)?, row.get(3)?);
             let input: String = row.get(4)?;
             let (start, length) = (row.get::<_, i64>(5)? as u64, row.get::<_, i64>(6)? as u64);
+            // Whether the archive has the chain up to where this step begins.
+            let reaches_here = || {
+                archive.exists(
+                    "SELECT EXISTS(SELECT 1 FROM inputs.recorder n
+                         JOIN inputs.revision c ON c.recorder = n.pk AND c.sequence = ?2
+                         JOIN inputs.revision p ON p.input = c.input AND p.chain = c.chain
+                         WHERE n.id = ?1 AND c.input = ?3 AND c.number = c.chain
+                           AND p.length >= ?4)",
+                    params![chain.0, chain.1, input, start as i64],
+                )
+            };
             match &open {
                 Some((known, of, end)) if *known == chain => {
                     if *of != input {
@@ -291,24 +304,27 @@ impl Contents {
                         format!("it is stamped before {chain}, its chain"),
                     ));
                 }
+                _ if reaches_here()? => {}
                 _ => {
-                    let point = archive.exists(
-                        "SELECT EXISTS(SELECT 1 FROM inputs.recorder n
-                             JOIN inputs.revision c ON c.recorder = n.pk AND c.sequence = ?2
-                             JOIN inputs.revision p ON p.input = c.input AND p.chain = c.chain
-                             WHERE n.id = ?1 AND c.input = ?3 AND c.number = c.chain
-                               AND p.length >= ?4)",
-                        params![chain.0, chain.1, input, start as i64],
-                    )?;
-                    if !point {
-                        return Err(refuse(
-                            Outcome::Missing,
-                            id,
-                            format!("no step here ends its chain, {chain}, at byte {start}"),
-                        ));
-                    }
+                    return Err(refuse(
+                        Outcome::Missing,
+                        id,
+                        format!("no step here ends its chain, {chain}, at byte {start}"),
+                    ));
                 }
             }
+            if !matches!(&open, Some((known, ..)) if *known == chain) {
+                ends.clear();
+            }
+            // A step without bytes of its own is at a length the chain had, not
+            // somewhere inside it.
+            if id != chain && start == length && !ends.contains(&start) && !reaches_here()? {
+                return Err(malformed(
+                    id,
+                    format!("no step of its chain, {chain}, ends at byte {start}"),
+                ));
+            }
+            ends.insert(length);
             let reach = match &open {
                 Some((known, _, end)) if *known == chain => length.max(*end),
                 _ => length,
