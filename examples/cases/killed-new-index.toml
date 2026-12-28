@@ -51,7 +51,22 @@ steps = [
   { write = { file = "seventh" } },
   "store",
   { shows = 7 },
+]
+
+[[way]]
+name = "replaced without a kill, then a seventh arrives"
+steps = [
+  { write = { file = "first" } },
+  { write = { file = "second" } },
+  { write = { file = "third" } },
+  { write = { file = "fourth" } },
+  { write = { file = "fifth" } },
+  { write = { file = "sixth" } },
+  "store",
   "new_index",
+  { shows = 6 },
+  { write = { file = "seventh" } },
+  "store",
   { shows = 7 },
 ]
 

@@ -132,6 +132,7 @@ enum Step {
     FutureTime(String),
     Import(String),
     ImportInterrupted(String),
+    ImportKilledAt(ImportPoint),
     FailsAt(Point),
     KilledAt(Point),
     NewIndexKilledAt(Point),
@@ -177,6 +178,15 @@ struct Point {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ImportPoint {
+    file: String,
+    point: String,
+    #[serde(default)]
+    skip: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Held {
     point: String,
     #[serde(default)]
@@ -188,7 +198,7 @@ struct Held {
 pub(super) fn read(path: &Path) -> Result<Case, String> {
     let shown = path.display();
     let text = bounded(path).map_err(|error| format!("{shown}: {error}"))?;
-    let text = String::from_utf8(text).map_err(|_| format!("{shown}: not UTF-8"))?;
+    let text = String::from_utf8(text).map_err(|error| format!("{shown}: {error}"))?;
     let case: CaseFile = toml::from_str(&text).map_err(|error| format!("{shown}: {error}"))?;
     build(path, &text, case).map_err(|error| format!("{shown}: {error}"))
 }
@@ -494,6 +504,11 @@ fn schedule_step(
         Step::ImportInterrupted(name) => To::Import {
             file: file(name)?,
             interrupted: true,
+        },
+        Step::ImportKilledAt(at) => To::ImportKilledAt {
+            file: file(&at.file)?,
+            point: point(&at.point)?,
+            skip: at.skip,
         },
         Step::FailsAt(at) => To::FailsAt {
             point: point(&at.point)?,

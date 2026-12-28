@@ -297,6 +297,8 @@ pub enum Defect {
     ReadsTheLeftArchive,
     /// A brief that was delivered is sent once more.
     SendsAgain,
+    /// An index whose building was killed is served.
+    ServesAnUnfinishedIndex,
 }
 
 static PLANTED: Mutex<Option<Defect>> = Mutex::new(None);
@@ -327,6 +329,23 @@ pub(crate) fn defect_before_leaving(home: &ClaudeHome, engine: &Engine) {
         }
         _ => {}
     }
+}
+
+/// The planted defect's part after the building of a new index was killed.
+pub(crate) fn defect_after_a_killed_index(home: &ClaudeHome) {
+    if *PLANTED.locked() != Some(Defect::ServesAnUnfinishedIndex) {
+        return;
+    }
+    let serving = polylogue_store::paths::HomePaths::of(&home.root).index_db();
+    let target = std::fs::read_link(&serving).expect("the serving index is a link");
+    let directory = serving.parent().expect("the index directory");
+    let unfinished = std::fs::read_dir(directory)
+        .expect("the index directory")
+        .map(|entry| Path::new(&entry.expect("an entry").file_name()).join("index.db"))
+        .find(|index| *index != target && directory.join(index).exists())
+        .expect("an unfinished index");
+    std::fs::remove_file(&serving).expect("remove the link");
+    std::os::unix::fs::symlink(unfinished, &serving).expect("link the unfinished index");
 }
 
 /// The planted defect's part after an empty archive took the export.

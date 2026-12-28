@@ -51,6 +51,9 @@ without facts are errors.
     write } }`: a store held there while a file grows. `{ new_index_killed_at =
     { point, skip } }`: a new index beside the serving one, in a process that
     is killed. A point that is not reached is a failure.
+  - `{ import = NAME }` may come in any order and more than once.
+    `{ import_killed_at = { file, point, skip } }`: that import, in a process
+    that is killed. It is asked again later in the way, or at its end.
   - `{ append_lines = { file, from, to } }` writes the lines after the first
     `from` one at a time and stores each before the next.
   - `{ shows = N }` changes nothing: N sessions with a transcript are shown.

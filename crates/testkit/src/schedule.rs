@@ -142,6 +142,13 @@ pub enum ScheduleStep {
     /// As [`KilledAt`](ScheduleStep::KilledAt), building a new index beside
     /// the serving one.
     NewIndexKilledAt { point: &'static str, skip: u32 },
+    /// Imports a file in a child process that is killed at `point`. It counts
+    /// as not imported: a later step or the end of the delivery asks again.
+    ImportKilledAt {
+        file: usize,
+        point: &'static str,
+        skip: u32,
+    },
     /// Nothing happens: so many sessions with a transcript are shown.
     Shows { sessions: usize },
     /// A store held at `point` while a file grows to an end.
@@ -666,6 +673,11 @@ impl Delivery<'_> {
             }
             ScheduleStep::NewIndexKilledAt { point, skip } => {
                 self.killed_at(point, skip, serde_json::json!({"new_index": true}));
+                authored::defect_after_a_killed_index(self.home);
+            }
+            ScheduleStep::ImportKilledAt { file, point, skip } => {
+                let path = self.place_export(file);
+                self.killed_at(point, skip, serde_json::json!({"import": path}));
             }
             ScheduleStep::Shows { sessions } => {
                 let shown = self
@@ -881,7 +893,8 @@ impl Delivery<'_> {
         assert_eq!(ended.signal(), Some(libc::SIGKILL));
     }
 
-    fn import(&mut self, file: usize, interrupted: bool) {
+    /// The path of an export, which is written there when it is not yet.
+    fn place_export(&mut self, file: usize) -> PathBuf {
         let f = &self.files[file];
         let path = path_of(self.home, f);
         if self.written[file] == 0 {
@@ -889,6 +902,11 @@ impl Delivery<'_> {
             std::fs::write(&path, &f.bytes).unwrap();
             self.written[file] = f.bytes.len();
         }
+        path
+    }
+
+    fn import(&mut self, file: usize, interrupted: bool) {
+        let path = self.place_export(file);
         if interrupted {
             fault::arm("export.delivery", "", Action::Fail, 1, 1);
             // Model process loss before the caller observes success or failure.

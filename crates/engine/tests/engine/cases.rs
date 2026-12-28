@@ -15,6 +15,26 @@ fn every_case_file_gives_its_facts() {
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
 
+/// The case of a killed index fails when the unfinished one is served.
+#[test]
+fn serving_an_unfinished_index_fails_its_case() {
+    use polylogue_testkit::authored::{Defect, plant};
+    store_children_run_as(&["--exact", "cases::case_store_child", "--ignored"]);
+    let cases = cases(&case_dir()).unwrap_or_else(|errors| panic!("{}", errors.join("\n")));
+    let case = cases.iter().find(|case| case.name == "killed-new-index");
+    plant(Some(Defect::ServesAnUnfinishedIndex));
+    let failure = case.expect("the case").run();
+    plant(None);
+    let failure = failure.expect_err("the defect passes").to_string();
+    for part in [
+        "sessions shown at this step",
+        "right: 6",
+        "delivered: killed",
+    ] {
+        assert!(failure.contains(part), "{part}: {failure}");
+    }
+}
+
 #[test]
 #[ignore = "the process a case kills"]
 fn case_store_child() {
