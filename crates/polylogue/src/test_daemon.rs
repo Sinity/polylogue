@@ -105,6 +105,8 @@ fn wait_summarizing(daemon: &Daemon, done: &dyn Fn() -> bool) {
         if done() {
             return;
         }
+        // `done` may read the status snapshot, as a caller of `status --wait` does.
+        daemon.status_snapshot.want(daemon.writer().commits_made());
         daemon.status.wait_past(
             seen,
             std::time::Instant::now() + Duration::from_secs(60),

@@ -19,6 +19,7 @@ impl StatusWorker {
         worker_events: tokio::sync::watch::Sender<Option<&'static str>>,
     ) -> std::io::Result<Self> {
         let stop = daemon.archive.stop().child();
+        daemon.status_snapshot.read_by(subscription.wake_handle());
         let commits = CommitWait::new(subscription, &stop);
         let thread = polylogue_model::spawn_named("polylogue-status", move || {
             let ended = Arc::new(AtomicBool::new(false));

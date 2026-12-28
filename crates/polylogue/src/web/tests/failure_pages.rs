@@ -172,6 +172,7 @@ fn listings_and_read_pages_name_an_unparsed_file() {
     let commits = d.writer().commits_made();
     let until = Instant::now() + Duration::from_secs(30);
     let mut seen = d.status.changes();
+    d.status_snapshot.want(commits);
     while d.status_snapshot.due_at(commits).is_some() {
         assert!(Instant::now() < until, "status did not cover capture");
         seen = d.status.wait_past(seen, until, None);
