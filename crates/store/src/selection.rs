@@ -669,7 +669,7 @@ impl Reader<'_> {
     /// The provider page of a session: the conversation page its origin
     /// declares for its ID, else the last page its own records came to. A
     /// page named in a message, a commit or a pointer file is not its own.
-    pub fn provider_page(&self, session: &SessionId) -> Result<ProviderPage> {
+    pub fn provider_page(&self, session: &SessionId) -> Result<ProviderPage, StoreError> {
         if let Some(url) = polylogue_sources::origin::conversation_url(session) {
             return Ok(ProviderPage::Known(url));
         }
