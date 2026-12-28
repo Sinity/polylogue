@@ -29,7 +29,9 @@ stored_names! {
 }
 
 /// Token counts as the provider reported them.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema,
+)]
 pub struct Receipt {
     pub scope: Scope,
     /// By the provider's names. One it did not report is absent.
@@ -42,7 +44,9 @@ pub struct Receipt {
 
 /// An amount a provider or client reported. Kinds are never added to each
 /// other or to a calculated cost.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema,
+)]
 pub struct ReportedAmount {
     /// `billed`, `allowance` or `estimate`.
     pub kind: String,
@@ -293,112 +297,160 @@ impl Turn {
     }
 }
 
-/// What a session's receipts add up to.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Counted<'s> {
+/// What a session's receipts add up to: which of them count, by the turns
+/// that have them, so that no use counts twice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Counted {
     /// The provider's total of the session up to the end of one turn. It
     /// includes turns no line lists, and nothing says which turn used what.
-    SessionTotal {
-        turn: &'s Turn,
-        receipt: &'s Receipt,
-    },
+    SessionTotal { turn: String },
     /// Receipts of single turns, each counted once.
-    Turns(Vec<(&'s Turn, &'s Receipt)>),
+    Turns { turns: Vec<String> },
     /// No receipt, or none whose scope is known.
     Nothing,
     /// Receipts that contradict each other. None is counted.
-    Conflicting(Vec<Conflict>),
+    Conflicting { conflicts: Vec<Conflict> },
+}
+
+/// Why a turn's use is in nothing counted, where its line gives no reason.
+mod uncounted {
+    pub const CONFLICT: &str = "conflict";
+    pub const UNKNOWN_SCOPE: &str = "unknown_scope";
+    pub const UNKNOWN: &str = "unknown";
 }
 
 impl CloudSession {
     /// The turns with a receipt, in the session's order of turns.
     pub fn receipts(&self) -> impl Iterator<Item = (&Turn, &Receipt)> {
-        self.turns
-            .iter()
-            .filter_map(|turn| Some((turn, turn.usage.as_ref()?)))
+        receipts(&self.turns)
     }
 
-    /// What of the receipts can be counted without counting any use twice. A
-    /// turn whose receipts differ has none that stands: it is a gap like any
-    /// other, and what its neighbours state still counts.
-    pub fn counted(&self) -> Counted<'_> {
-        let of = |scope: Scope| -> Vec<(&Turn, &Receipt)> {
-            self.receipts()
-                .filter(|(_, receipt)| receipt.scope == scope)
-                .collect()
-        };
-        let totals = of(Scope::SessionTotal);
-        let turns = of(Scope::Turn);
-        let mut conflicts = Vec::new();
-        if !totals.is_empty() && !turns.is_empty() {
-            conflicts.push(Conflict::Scopes {
-                session_totals: totals.iter().map(|(turn, _)| turn.id.clone()).collect(),
-                turns: turns.iter().map(|(turn, _)| turn.id.clone()).collect(),
-            });
-        }
-        let ids: Vec<&str> = totals.iter().map(|(turn, _)| turn.id.as_str()).collect();
-        let last = match self.in_order(&ids) {
-            Some(order) => {
-                let ordered: Vec<(&Turn, &Receipt)> = order
-                    .iter()
-                    .filter_map(|id| totals.iter().find(|(turn, _)| turn.id == *id).copied())
-                    .collect();
-                conflicts.extend(decreasing(&ordered));
-                ordered.last().copied()
-            }
-            None => {
-                conflicts.push(Conflict::Order {
-                    turns: ids.iter().map(|id| (*id).to_owned()).collect(),
-                });
-                None
-            }
-        };
-        match (conflicts.is_empty(), last) {
-            (false, _) => Counted::Conflicting(conflicts),
-            (true, Some((turn, receipt))) => Counted::SessionTotal { turn, receipt },
-            (true, None) if turns.is_empty() => Counted::Nothing,
-            (true, None) => Counted::Turns(turns),
-        }
+    /// The receipts that count.
+    pub fn counted_receipts(&self) -> impl Iterator<Item = (&Turn, &Receipt)> {
+        self.receipts().filter(|(turn, _)| match &self.counted {
+            Counted::SessionTotal { turn: id } => turn.id == *id,
+            Counted::Turns { turns } => turns.contains(&turn.id),
+            Counted::Nothing | Counted::Conflicting { .. } => false,
+        })
     }
 
-    /// `turns` from the first to the last, when that is known: from one
-    /// store that lists them all, else from when each ended. `None` when
-    /// neither says, or when they contradict each other.
-    fn in_order(&self, turns: &[&str]) -> Option<Vec<String>> {
-        let listed = |order: &Vec<String>| -> Vec<String> {
-            order
+    /// Why what the turn used is in no receipt that counts, or `None` when
+    /// it is. A session total covers the turns listed up to its own.
+    pub fn uncounted<'s>(&'s self, turn: &'s Turn) -> Option<&'s str> {
+        let place = |id: &str| self.turns.iter().position(|turn| turn.id == id);
+        let covered = match &self.counted {
+            Counted::SessionTotal { turn: last } => place(&turn.id) <= place(last),
+            Counted::Turns { turns } => turns.contains(&turn.id),
+            Counted::Nothing | Counted::Conflicting { .. } => false,
+        };
+        if covered {
+            return None;
+        }
+        Some(match &turn.usage {
+            Some(_) if matches!(self.counted, Counted::Conflicting { .. }) => uncounted::CONFLICT,
+            Some(_) => uncounted::UNKNOWN_SCOPE,
+            None => turn
+                .gaps
+                .get("usage")
+                .map_or(uncounted::UNKNOWN, String::as_str),
+        })
+    }
+}
+
+fn receipts(turns: &[Turn]) -> impl Iterator<Item = (&Turn, &Receipt)> {
+    turns
+        .iter()
+        .filter_map(|turn| Some((turn, turn.usage.as_ref()?)))
+}
+
+/// What of the receipts can be counted without counting any use twice. A turn
+/// whose receipts differ has none that stands: it is a gap like any other,
+/// and what its neighbours state still counts. `orders` has the turns as each
+/// line lists them.
+pub(super) fn counted(turns: &[Turn], orders: &BTreeSet<Vec<String>>) -> Counted {
+    let of = |scope: Scope| -> Vec<(&Turn, &Receipt)> {
+        receipts(turns)
+            .filter(|(_, receipt)| receipt.scope == scope)
+            .collect()
+    };
+    let ids = |of: &[(&Turn, &Receipt)]| -> Vec<String> {
+        of.iter().map(|(turn, _)| turn.id.clone()).collect()
+    };
+    let totals = of(Scope::SessionTotal);
+    let single = of(Scope::Turn);
+    if totals.is_empty() {
+        return if single.is_empty() {
+            Counted::Nothing
+        } else {
+            Counted::Turns {
+                turns: ids(&single),
+            }
+        };
+    }
+    let mut conflicts = Vec::new();
+    if !single.is_empty() {
+        conflicts.push(Conflict::Scopes {
+            session_totals: ids(&totals),
+            turns: ids(&single),
+        });
+    }
+    match in_order(&totals, orders) {
+        Some(ordered) => {
+            conflicts.extend(decreasing(&ordered));
+            if let (true, Some((turn, _))) = (conflicts.is_empty(), ordered.last()) {
+                return Counted::SessionTotal {
+                    turn: turn.id.clone(),
+                };
+            }
+        }
+        None => conflicts.push(Conflict::Order {
+            turns: ids(&totals),
+        }),
+    }
+    Counted::Conflicting { conflicts }
+}
+
+/// Session totals from the first to the last, when that is known: from one
+/// line that lists all their turns, else from when each ended. `None` when
+/// neither says, or when they contradict each other.
+fn in_order<'t>(
+    totals: &[(&'t Turn, &'t Receipt)],
+    orders: &BTreeSet<Vec<String>>,
+) -> Option<Vec<(&'t Turn, &'t Receipt)>> {
+    let place = |id: &String| totals.iter().position(|(turn, _)| turn.id == *id);
+    // Each line's own order of these turns.
+    let listed: BTreeSet<Vec<usize>> = orders
+        .iter()
+        .map(|order| order.iter().filter_map(place).collect())
+        .collect();
+    let mut whole = listed.iter().filter(|order| order.len() == totals.len());
+    let order = match (whole.next(), whole.next()) {
+        (Some(order), None) => order.clone(),
+        (Some(_), Some(_)) => return None,
+        (None, _) => {
+            let mut ended: Vec<(&CloudTime, usize)> = totals
                 .iter()
-                .filter(|id| turns.contains(&id.as_str()))
-                .cloned()
-                .collect()
-        };
-        let orders: BTreeSet<Vec<String>> = self.orders.iter().map(listed).collect();
-        let mut whole = orders.iter().filter(|order| order.len() == turns.len());
-        let order = match (whole.next(), whole.next()) {
-            (Some(order), None) => order.clone(),
-            (Some(_), Some(_)) => return None,
-            (None, _) => {
-                let mut ended: Vec<(&CloudTime, &str)> = turns
-                    .iter()
-                    .map(|id| {
-                        let turn = self.turns.iter().find(|turn| turn.id == *id)?;
-                        Some((turn.ended.as_ref()?, *id))
-                    })
-                    .collect::<Option<_>>()?;
-                ended.sort();
-                if ended.windows(2).any(|pair| pair[0].0.at == pair[1].0.at) {
-                    return None;
-                }
-                ended.into_iter().map(|(_, id)| id.to_owned()).collect()
+                .enumerate()
+                .map(|(place, (turn, _))| Some((turn.ended.as_ref()?, place)))
+                .collect::<Option<_>>()?;
+            ended.sort();
+            if ended.windows(2).any(|pair| pair[0].0.at == pair[1].0.at) {
+                return None;
             }
-        };
-        // Every store's own order of the turns it lists has to agree.
-        let place = |id: &String| order.iter().position(|turn| turn == id);
-        orders
+            ended.into_iter().map(|(_, place)| place).collect()
+        }
+    };
+    let agrees = |listed: &Vec<usize>| {
+        listed
             .iter()
-            .all(|listed| listed.iter().map(place).is_sorted())
-            .then_some(order)
-    }
+            .map(|turn| order.iter().position(|place| place == turn))
+            .is_sorted()
+    };
+    listed
+        .iter()
+        .all(agrees)
+        .then(|| order.iter().map(|place| totals[*place]).collect())
 }
 
 /// Every counter that is smaller in a later total. A counter one of them

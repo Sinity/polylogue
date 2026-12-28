@@ -51,6 +51,14 @@ fn cloud(n: u32) -> String {
 
 const CODEX: &str = "codex:019b8d99-6900-7000-8000-00000000000";
 
+fn only_counted(session: &CloudSession) -> (&Turn, &Receipt) {
+    let counted: Vec<_> = session.counted_receipts().collect();
+    let [one] = counted[..] else {
+        panic!("{:?}: {counted:?}", session.counted);
+    };
+    one
+}
+
 #[test]
 fn the_shared_lines_say_the_same_in_every_order_and_however_often_they_arrive() {
     let lines = shared();
@@ -84,9 +92,8 @@ fn the_shared_lines_say_the_same_in_every_order_and_however_often_they_arrive() 
 #[test]
 fn the_last_total_of_a_session_counts_once_and_no_turn_gets_a_difference() {
     let session = session(&shared()[..4]);
-    let Counted::SessionTotal { turn, receipt } = session.counted() else {
-        panic!("{:?}", session.counted());
-    };
+    let (turn, receipt) = only_counted(&session);
+    assert_eq!(session.counted, Counted::SessionTotal { turn: cloud(2) });
     assert_eq!(turn.id, cloud(2));
     let measured = receipt.measured();
     assert_eq!(
@@ -115,7 +122,8 @@ fn missing_counts_keep_their_reason_and_are_never_zero() {
     let reason = |id: &str| {
         let turn = &all[id].turns[0];
         assert_eq!(turn.usage, None);
-        assert_eq!(all[id].counted(), Counted::Nothing);
+        assert_eq!(all[id].counted, Counted::Nothing);
+        assert_eq!(all[id].uncounted(turn), Some(turn.gaps["usage"].as_str()));
         turn.gaps["usage"].clone()
     };
     assert_eq!(reason(&format!("{CODEX}2")), "stream_lost");
@@ -174,12 +182,16 @@ fn two_stores_each_add_what_the_other_does_not_know() {
     assert!(!session.gaps.contains_key("base"));
     assert_eq!(session.gaps["created"], "not_reported");
 
-    let Counted::Turns(counted) = session.counted() else {
-        panic!("{:?}", session.counted());
-    };
-    let [(turn, receipt)] = counted[..] else {
-        panic!("{counted:?}");
-    };
+    assert_eq!(
+        session.counted,
+        Counted::Turns {
+            turns: vec![cloud(8)]
+        }
+    );
+    let reasons: Vec<Option<&str>> = session.turns.iter().map(|t| session.uncounted(t)).collect();
+    let none = Some("not_reported");
+    assert_eq!(reasons, [none, none, none, None]);
+    let (turn, receipt) = only_counted(session);
     assert_eq!(turn.requested_model.as_deref(), Some("example-large"));
     assert_eq!(turn.observed_model.as_deref(), Some("example-small"));
     let measured = receipt.measured();
@@ -201,15 +213,23 @@ fn a_smaller_total_after_a_later_turn_is_a_conflict_and_counts_nothing() {
     line["turns"][1]["usage"]["counters"]["output_tokens"] = json!(700);
     let session = session(&[line]);
     assert_eq!(
-        session.counted(),
-        Counted::Conflicting(vec![Conflict::Decreasing {
-            counter: "output_tokens".into(),
-            earlier: cloud(1),
-            before: 800,
-            later: cloud(2),
-            after: 700,
-        }])
+        session.counted,
+        Counted::Conflicting {
+            conflicts: vec![Conflict::Decreasing {
+                counter: "output_tokens".into(),
+                earlier: cloud(1),
+                before: 800,
+                later: cloud(2),
+                after: 700,
+            }]
+        }
     );
+    assert_eq!(session.counted_receipts().count(), 0);
+    // Both receipts are kept, and each turn says why it counts nothing.
+    assert_eq!(session.receipts().count(), 2);
+    for turn in &session.turns {
+        assert_eq!(session.uncounted(turn), Some("conflict"));
+    }
 }
 
 #[test]
@@ -218,11 +238,13 @@ fn a_session_total_and_a_single_turn_are_never_added() {
     line["turns"][0]["usage"]["scope"] = json!("turn");
     let session = session(&[line]);
     assert_eq!(
-        session.counted(),
-        Counted::Conflicting(vec![Conflict::Scopes {
-            session_totals: vec![cloud(2)],
-            turns: vec![cloud(1)],
-        }])
+        session.counted,
+        Counted::Conflicting {
+            conflicts: vec![Conflict::Scopes {
+                session_totals: vec![cloud(2)],
+                turns: vec![cloud(1)],
+            }]
+        }
     );
     // A scope in a word not known here is kept and not counted.
     let mut line = followed_up();
@@ -233,7 +255,8 @@ fn a_session_total_and_a_single_turn_are_never_added() {
         session.turns[1].usage.as_ref().unwrap().scope,
         Scope::Unknown
     );
-    assert_eq!(session.counted(), Counted::Nothing);
+    assert_eq!(session.counted, Counted::Nothing);
+    assert_eq!(session.uncounted(&session.turns[1]), Some("unknown_scope"));
 }
 
 /// The follow-up as a second store states it, which lists no other turn.
@@ -255,20 +278,67 @@ fn totals_from_two_stores_are_ordered_by_when_their_turns_ended() {
     ] {
         let session = session(&lines);
         assert_eq!(turn_ids(&session), [cloud(1), cloud(2)]);
-        let Counted::SessionTotal { turn, .. } = session.counted() else {
-            panic!("{:?}", session.counted());
-        };
-        assert_eq!(turn.id, cloud(2));
+        assert_eq!(session.counted, Counted::SessionTotal { turn: cloud(2) });
     }
     let mut untimed = second;
     untimed["turns"][0]["times"]["ended"] = Json::Null;
     let session = session(&[first, untimed]);
     assert_eq!(
-        session.counted(),
-        Counted::Conflicting(vec![Conflict::Order {
-            turns: vec![cloud(1), cloud(2)],
-        }])
+        session.counted,
+        Counted::Conflicting {
+            conflicts: vec![Conflict::Order {
+                turns: vec![cloud(1), cloud(2)],
+            }]
+        }
     );
+}
+
+#[test]
+fn a_turn_the_launching_store_never_saw_is_in_the_total_and_gets_no_share_of_it() {
+    let launched = followed_up();
+    let mut elsewhere = launched.clone();
+    elsewhere["store"] = json!("00000000000000000000000000000002");
+    let unseen = &mut elsewhere["turns"][1];
+    unseen["id"] = json!(cloud(3));
+    unseen["times"] = json!({"requested": {"at": "2026-01-05T10:25:00Z", "source": "local"},
+        "ended": {"at": "2026-01-05T10:30:00Z", "source": "local"}});
+    unseen["usage"] = Json::Null;
+    unseen["gaps"]["usage"] = json!("not_observed");
+    let mut after = unseen.clone();
+    after["id"] = json!(cloud(4));
+    after["times"] = json!({"requested": {"at": "2026-01-05T11:30:00Z", "source": "local"}});
+    elsewhere["turns"].as_array_mut().unwrap().push(after);
+
+    let alone = session(std::slice::from_ref(&launched));
+    let both = session(&[elsewhere, launched]);
+    assert_eq!(turn_ids(&both), [cloud(1), cloud(3), cloud(2), cloud(4)]);
+    // The provider's total is the same one, once, however many turns it
+    // turns out to cover.
+    assert_eq!(only_counted(&both).1, only_counted(&alone).1);
+    assert_eq!(both.counted, Counted::SessionTotal { turn: cloud(2) });
+    let reasons: Vec<Option<&str>> = both.turns.iter().map(|t| both.uncounted(t)).collect();
+    assert_eq!(reasons, [None, None, None, Some("not_observed")]);
+    assert_eq!(both.turns[1].usage, None);
+}
+
+#[test]
+fn a_joined_session_reads_back_as_it_was_stored() {
+    let mut conflicting = followed_up();
+    conflicting["turns"][0]["usage"]["scope"] = json!("turn");
+    conflicting["turns"][0]["provider_ref"] = json!({"kind": "message", "id": "msg-example"});
+    let mut restored = conflicting.clone();
+    restored["turns"][1]["outcome"] = json!("failed");
+    let conflicting = session(&[conflicting, restored]);
+    assert_eq!(conflicting.conflicts.len(), 2);
+    let mut all: Vec<CloudSession> = sessions(&shared()).into_values().collect();
+    all.push(conflicting);
+    for session in all {
+        let stored = serde_json::to_string(&session).unwrap();
+        assert_eq!(
+            serde_json::from_str::<CloudSession>(&stored).unwrap(),
+            session
+        );
+    }
 }
 
 #[test]
@@ -342,11 +412,10 @@ fn values_two_lines_state_differently_do_not_stand() {
     assert_eq!(session.turns[1].gaps["outcome"], "conflict");
     assert_eq!(session.turns[0].usage, None);
     assert_eq!(session.turns[0].gaps["usage"], "conflict");
-    // Both agree on the total after the later turn, which stands.
-    let Counted::SessionTotal { turn, .. } = session.counted() else {
-        panic!("{:?}", session.counted());
-    };
-    assert_eq!(turn.id, two);
+    // Both agree on the total after the later turn, which stands and covers
+    // what the earlier one used.
+    assert_eq!(session.counted, Counted::SessionTotal { turn: two });
+    assert_eq!(session.uncounted(&session.turns[0]), None);
 }
 
 #[test]

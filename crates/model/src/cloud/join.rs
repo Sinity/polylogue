@@ -11,14 +11,14 @@
 //! lacks a turn another one has. Both are conflicts, and every turn stays.
 
 use super::line::{Activity, Base, Delivery, Gaps, Line, PullRequest, Turn};
-use super::receipt::Receipt;
+use super::receipt::{Counted, Receipt, counted};
 use super::{CloudTime, Provider};
 use crate::{Json, SessionId, Timestamp};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What its lines say of one session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CloudSession {
     pub provider: Provider,
     pub session: SessionId,
@@ -36,18 +36,20 @@ pub struct CloudSession {
     /// What the session was last seen doing, which is not its state now.
     pub activity: Option<Activity>,
     pub deliveries: Vec<Delivery>,
+    /// What of the turns' receipts counts.
+    pub counted: Counted,
     /// Why what is missing is missing, by field.
-    #[serde(skip_serializing_if = "Gaps::is_empty")]
+    #[serde(default, skip_serializing_if = "Gaps::is_empty")]
     pub gaps: Gaps,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    /// What the lines disagree about, beside their usage.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conflicts: Vec<Conflict>,
-    /// The turns in the order each line has them.
-    #[serde(skip)]
-    pub(super) orders: BTreeSet<Vec<String>>,
 }
 
 /// One store's knowledge of the session: the revision that stands.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema,
+)]
 pub struct Store {
     pub store: String,
     pub revision: u64,
@@ -57,7 +59,7 @@ pub struct Store {
 }
 
 /// Statements that cannot all be true.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Conflict {
     /// Lines of one store state different things under one revision.
@@ -275,10 +277,11 @@ impl CloudSession {
                     .map(|activity| (seen(activity.observed.as_ref()), activity.clone())),
             ),
             deliveries: join.deliveries(&standing),
+            counted: Counted::Nothing,
             gaps: Gaps::new(),
             conflicts: Vec::new(),
-            orders,
         };
+        session.counted = counted(&session.turns, &orders);
         let missing = [
             ("created", session.created.is_none()),
             ("project", session.projects.is_empty()),

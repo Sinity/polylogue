@@ -5,7 +5,7 @@
 use super::receipt::{Receipt, ReportedAmount};
 use super::{Provider, SCHEMA, gap};
 use crate::{Json, JsonExt as _, SessionId, Timestamp};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Why each value a line does not have is missing, by the field's name with
@@ -42,7 +42,9 @@ pub struct Line {
 
 /// A time and whose clock gave it: the writer's (`local`), the provider's
 /// (`provider`), or the one inside a session ID (`session_id`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, schemars::JsonSchema)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, schemars::JsonSchema,
+)]
 pub struct CloudTime {
     pub at: Timestamp,
     pub source: Option<String>,
@@ -50,7 +52,16 @@ pub struct CloudTime {
 
 /// What the session was started from.
 #[derive(
-    Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema,
+    Debug,
+    Clone,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    schemars::JsonSchema,
 )]
 pub struct Base {
     pub branch: Option<String>,
@@ -58,7 +69,9 @@ pub struct Base {
 }
 
 /// One submitted message and what became of it.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema,
+)]
 pub struct Turn {
     /// The writer's own ID of the submission, one in every store.
     pub id: String,
@@ -83,12 +96,14 @@ pub struct Turn {
     pub provider_ref: Option<ProviderRef>,
     pub usage: Option<Receipt>,
     pub amounts: Vec<ReportedAmount>,
-    #[serde(skip_serializing_if = "Gaps::is_empty")]
+    #[serde(default, skip_serializing_if = "Gaps::is_empty")]
     pub gaps: Gaps,
 }
 
 /// The agent session on the writer's machine that submitted a turn.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema,
+)]
 pub struct LaunchedBy {
     pub harness: String,
     pub session_id: String,
@@ -108,7 +123,9 @@ impl LaunchedBy {
 
 /// What the provider calls a turn, or a part of it, inside the session. It
 /// links the two and does not say that both measure the same work.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema,
+)]
 pub struct ProviderRef {
     /// `turn`, `message` or `request`.
     pub kind: String,
@@ -117,7 +134,9 @@ pub struct ProviderRef {
 
 /// What the session was doing when somebody looked. It is history as soon as
 /// it is written, never the state now.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema,
+)]
 pub struct Activity {
     pub state: String,
     pub reason: Option<String>,
@@ -126,7 +145,9 @@ pub struct Activity {
 }
 
 /// A branch the session's work goes to.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema,
+)]
 pub struct Delivery {
     pub branch: String,
     /// Who said that the branch is this session's: the launch `request` or
@@ -145,13 +166,17 @@ pub struct Delivery {
     pub checks: Option<Checks>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema,
+)]
 pub struct Change {
     pub head: String,
     pub observed: Option<CloudTime>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema,
+)]
 pub struct PullRequest {
     pub number: u64,
     /// `open`, `closed` or `merged`.
@@ -159,7 +184,9 @@ pub struct PullRequest {
 }
 
 /// The checks of exactly one commit.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema,
+)]
 pub struct Checks {
     pub commit: String,
     /// `passing`, `failing`, `pending` or `none`.
