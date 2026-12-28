@@ -187,8 +187,8 @@ fn a_recent_period_bounds_only_rows_that_one_file_decides() {
     for text in [
         "messages where role:user",
         "messages where until:2026-03-01",
-        "messages where (since:2026-03-01 or role:user)",
-        "messages where not since:2026-03-01",
+        "messages where (since:2026-03-01 OR role:user)",
+        "messages where NOT since:2026-03-01",
         "messages where since:2026-03-01 session.repo:synthetic",
         "messages where since:2026-03-01 | group by role | count",
         "messages where since:2026-03-01 | sessions",
