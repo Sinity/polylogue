@@ -214,6 +214,13 @@ pub(crate) struct Location<'a> {
     pub inode: Option<i64>,
 }
 
+/// What a step stores as a new revision.
+pub(crate) struct NewRevision {
+    pub kind: RevisionKind,
+    pub point: RevisionPoint,
+    pub compared_length: Option<u64>,
+}
+
 /// A new revision. It carries when its bytes were read and the file's
 /// times then: what the next look at an unchanged location compares with,
 /// since an append there writes no observation. `compared_length` is given
@@ -221,9 +228,7 @@ pub(crate) struct Location<'a> {
 pub(crate) fn revision(
     tx: &Connection,
     input: &str,
-    kind: RevisionKind,
-    point: RevisionPoint,
-    compared_length: Option<u64>,
+    new: NewRevision,
     seen: Option<&Observation>,
     entry: EntryNumber,
     seq: i64,
@@ -233,14 +238,14 @@ pub(crate) fn revision(
         &RevisionRow::INSERT,
         &RevisionRow {
             input: input.into(),
-            number: point.number,
-            kind,
-            chain: point.chain,
-            length: crate::to_i64(point.length, "input exceeds archive address space")?,
+            number: new.point.number,
+            kind: new.kind,
+            chain: new.point.chain,
+            length: crate::to_i64(new.point.length, "input exceeds archive address space")?,
             seen_at: seen.map(|seen| seen.seen_at_ms),
             file_mtime_ns: facts.map(|facts| facts.mtime_ns as i64),
             file_ctime_ns: facts.map(|facts| facts.ctime_ns as i64),
-            compared_length: compared_length.map(|length| length as i64),
+            compared_length: new.compared_length.map(|length| length as i64),
             recorder: entry.recorder,
             sequence: entry.sequence,
             commit_number: seq,

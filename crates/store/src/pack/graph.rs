@@ -638,8 +638,8 @@ impl Reading<'_> {
     fn blob(&self, blob: CatalogBlob, name: &str) -> Result<()> {
         let place: Place = blob.place();
         within(place, i64::MAX as u64, name)?;
-        let length =
-            i64::try_from(blob.length).map_err(|_| malformed(name, "a length is out of range"))?;
+        let length = i64::try_from(blob.length)
+            .map_err(|error| malformed(name, format!("a length is out of range: {error}")))?;
         let new = self
             .found
             .prepare_cached(
@@ -663,8 +663,8 @@ impl Reading<'_> {
     }
 
     fn reach(&self, blob: BlobHash, reach: u64, kept: bool, name: &str) -> Result<()> {
-        let reach =
-            i64::try_from(reach).map_err(|_| malformed(name, "a length is out of range"))?;
+        let reach = i64::try_from(reach)
+            .map_err(|error| malformed(name, format!("a length is out of range: {error}")))?;
         self.found
             .prepare_cached(
                 "INSERT INTO need VALUES (?1, ?2, ?3, ?4) ON CONFLICT(blob) DO UPDATE

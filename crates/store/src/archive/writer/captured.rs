@@ -491,7 +491,12 @@ fn store_item(
     };
     if let Some(kind) = new {
         input_rows::input(tx, input, &item.input.format)?;
-        input_rows::revision(tx, input, kind, point, compared_length, seen, entry, seq)?;
+        let stored = input_rows::NewRevision {
+            kind,
+            point,
+            compared_length,
+        };
+        input_rows::revision(tx, input, stored, seen, entry, seq)?;
         if kind != RevisionKind::Appended && point.chain == point.number {
             input_rows::chain(tx, input, point.number, seq)?;
         }

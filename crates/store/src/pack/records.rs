@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Record {
-    Entry(Entry),
+    Entry(Box<Entry>),
     Container(Container),
     Member(Member),
     Body(Body),

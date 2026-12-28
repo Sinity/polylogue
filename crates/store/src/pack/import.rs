@@ -254,7 +254,7 @@ impl Archive {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
         let room =
-            rustix::fs::statvfs(&self.paths().segments_dir()).map_err(std::io::Error::from)?;
+            rustix::fs::statvfs(self.paths().segments_dir()).map_err(std::io::Error::from)?;
         let needed = contents.stored_bytes()?;
         if room.f_bavail.saturating_mul(room.f_frsize) < needed {
             return Err(StoreError::Io(std::io::Error::new(

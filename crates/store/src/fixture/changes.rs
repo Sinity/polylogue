@@ -243,13 +243,12 @@ impl crate::archive::writer::ArchiveSender {
                 heads.insert(
                     batch.input.id.clone(),
                     Some(RevisionPoint {
-                        number: number,
+                        number,
                         chain: to.chain,
                         length: to.length + body.len(),
                     }),
                 );
             } else if let Op::Replace { body, .. } = &op {
-                let number = number;
                 heads.insert(
                     batch.input.id.clone(),
                     Some(RevisionPoint {

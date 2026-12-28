@@ -7,7 +7,7 @@ use crate::StoreError;
 use crate::fixture::writer::WriterArchive;
 use rusqlite::Connection;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(serde::Deserialize)]
 struct Case {
@@ -24,7 +24,7 @@ fn vector(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("src/pack/vectors/{name}.pack"))
 }
 
-fn import_at(w: &WriterArchive, pack: &PathBuf) -> crate::Result<Imported> {
+fn import_at(w: &WriterArchive, pack: &Path) -> crate::Result<Imported> {
     let (_, report) = w
         .archive
         .import_pack(w.writer.archive(), pack, &|| Ok(()))?;
@@ -238,7 +238,7 @@ fn what_was_left_out_is_stated_by_every_later_pack() {
         .archive
         .export_pack(&path, &selection, "test", 1, &|| Ok(()))
         .unwrap();
-    assert_eq!(first.omissions, [left_out.clone()]);
+    assert_eq!(first.omissions, std::slice::from_ref(&left_out));
     let next = WriterArchive::new();
     import_at(&next, &path).unwrap();
     let second = Pack::open(&export(&next, "second.pack", &[])).unwrap();

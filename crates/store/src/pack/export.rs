@@ -349,7 +349,7 @@ impl Export<'_> {
             }
             check()?;
             let entry = entry_at(inputs, &id)?.or_stored("an entry's rows are gone")?;
-            self.put(&Record::Entry(entry))?;
+            self.put(&Record::Entry(Box::new(entry)))?;
         }
         // Entries no row states: they are kept as their recorder stated them.
         let mut kept = inputs.prepare(

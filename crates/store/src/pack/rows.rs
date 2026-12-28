@@ -141,7 +141,7 @@ fn kept(conn: &Connection, id: &EntryId) -> Result<Option<Entry>> {
     )?;
     match line.map(|line| serde_json::from_str(&line)).transpose()? {
         None => Ok(None),
-        Some(Record::Entry(entry)) => Ok(Some(entry)),
+        Some(Record::Entry(entry)) => Ok(Some(*entry)),
         Some(_) => Err(StoreError::stored(
             0,
             format!("{id} is kept as another record"),
@@ -521,7 +521,7 @@ impl Admission<'_> {
                 let (chain, from) = match self.placed(entry, bytes)? {
                     Placed::Follows(chain) => (chain, bytes.offset),
                     Placed::Overlaps { chain, held } => {
-                        self.keep(&Record::Entry(entry.clone()), false)?;
+                        self.keep(&Record::Entry(Box::new(entry.clone())), false)?;
                         (chain, held)
                     }
                     Placed::Within => return Ok(Admitted::Kept),
