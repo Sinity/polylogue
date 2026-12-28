@@ -55,7 +55,18 @@ pub fn fold(text: &str) -> String {
 /// The comparison key of one token: stroke-folded, accents removed,
 /// case-folded, as the index compares it. The index's tokenizer folds a
 /// final sigma to sigma, which lower-casing alone leaves apart.
+///
+/// The index writer calls this for the command and path of every tool call,
+/// and most are ASCII, where only the case can differ.
 pub fn key(token: &str) -> String {
+    if token.is_ascii() {
+        return token.to_ascii_lowercase();
+    }
+    key_of_any(token)
+}
+
+/// [`key`] for text in any script.
+fn key_of_any(token: &str) -> String {
     fold(token)
         .nfd()
         .filter(|c| !is_combining_mark(*c))
