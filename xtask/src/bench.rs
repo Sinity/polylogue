@@ -508,13 +508,19 @@ pub fn execute(options: Bench) -> ExitCode {
         BenchCommand::Slice(a) => archive_sample::slice(&a).map(|v| print(&v)),
         BenchCommand::Fit(a) => archive_sample::fit(&a).and_then(|(report, differing)| {
             print(&report);
-            if differing.is_empty() {
-                Ok(())
-            } else {
+            if !differing.is_empty() {
                 Err(format!(
                     "differs from the profile: {}",
                     differing.join(", ")
                 ))
+            } else if report["outcome"] == "no_result" {
+                Err(
+                    "no result: no measure of these sessions could be judged by the profile; \
+                     `origins` names what each side has"
+                        .into(),
+                )
+            } else {
+                Ok(())
             }
         }),
         BenchCommand::Case(a) => case::run(&a).map(|v| print(&v)),

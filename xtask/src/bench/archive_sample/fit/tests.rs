@@ -251,3 +251,100 @@ fn fit_reports_a_large_difference_however_few_the_units() {
     assert_eq!(verdict(0.04, 0.02), "matches");
     assert_eq!(verdict(0.06, 0.02), "differs");
 }
+
+fn profiled(census: &Census, dir: &Path, name: &str) -> PathBuf {
+    let census_dir = dir.join(format!("{name}-census"));
+    census.write(&census_dir).unwrap();
+    let path = dir.join(format!("{name}.json"));
+    fit(&census_dir, &path).expect("a profile");
+    path
+}
+
+/// The same sessions under another origin's name.
+fn renamed(mut census: Census, origin: &str) -> Census {
+    for session in &mut census.sessions {
+        session.id = format!("{origin}:{}", session.id);
+        session.origin = origin.into();
+    }
+    for input in &mut census.inputs {
+        input.id = format!("{origin}{}", input.id);
+        input.origin = origin.into();
+    }
+    for edge in &mut census.edges {
+        edge.session = format!("{origin}:{}", edge.session);
+        edge.input = format!("{origin}{}", edge.input);
+    }
+    census
+}
+
+/// A profile of other tools' sessions says nothing about these, and too few
+/// sessions say nothing either. Neither may look like agreement.
+#[test]
+fn fit_gives_no_result_where_nothing_can_be_judged() {
+    let dir = tempfile::tempdir().unwrap();
+    let codex = profiled(
+        &renamed(synthetic_census(400), "codex"),
+        dir.path(),
+        "codex",
+    );
+    let claude = profiled(&synthetic_census(400), dir.path(), "claude");
+    // Everything but the origin is the same.
+    let (report, differing) = against(&dir.path().join("claude-census"), &codex);
+    assert_eq!(differing, Vec::<String>::new(), "{report:#}");
+    assert_eq!(report["outcome"], "no_result");
+    assert_eq!(report["origins"]["compared"], Value::Null, "{report:#}");
+    assert_eq!(report["origins"]["only_in_profile"][0], "codex");
+    assert_eq!(report["origins"]["only_in_census"][0], "claude-code");
+    let mut few = synthetic_census(400);
+    let mut place = 0;
+    few.sessions.retain(|_| {
+        place += 1;
+        place % 50 == 0
+    });
+    few.inputs.truncate(8);
+    few.write(&dir.path().join("few")).unwrap();
+    let (report, _) = against(&dir.path().join("few"), &claude);
+    assert_eq!(report["outcome"], "no_result", "{report:#}");
+
+    let (report, differing) = against(&dir.path().join("claude-census"), &claude);
+    assert_eq!(differing, Vec::<String>::new(), "{report:#}");
+    assert_eq!(report["outcome"], "agrees");
+}
+
+#[test]
+fn fit_compares_how_sessions_divide_among_origins() {
+    let dir = tempfile::tempdir().unwrap();
+    let mix = |claude: usize, codex: usize| {
+        let mut both = synthetic_census(claude);
+        let other = renamed(synthetic_census(codex), "codex");
+        both.sessions.extend(other.sessions);
+        both.inputs.extend(other.inputs);
+        both.edges.extend(other.edges);
+        both
+    };
+    let profile = profiled(&mix(600, 600), dir.path(), "even");
+    let (_, differing) = against(&dir.path().join("even-census"), &profile);
+    assert!(!differing.contains(&"origin.sessions".to_owned()));
+    mix(1_000, 200).write(&dir.path().join("uneven")).unwrap();
+    let (report, differing) = against(&dir.path().join("uneven"), &profile);
+    assert!(
+        differing.contains(&"origin.sessions".to_owned()),
+        "{report:#}"
+    );
+}
+
+/// One file holding a whole dataset does not make its sessions one family.
+#[test]
+fn fit_counts_unrelated_sessions_of_one_file_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut census = synthetic_census(400);
+    census.inputs.truncate(1);
+    let file = census.inputs[0].id.clone();
+    for edge in &mut census.edges {
+        edge.input.clone_from(&file);
+    }
+    census.write(&dir.path().join("census")).unwrap();
+    let (report, _) = fit(&dir.path().join("census"), &dir.path().join("p.json")).expect("a fit");
+    assert_eq!(report["units"], json!({"fitted": 200, "held_out": 200}));
+    assert_eq!(report["answers"]["claude-code"]["session sizes"], "yes");
+}
