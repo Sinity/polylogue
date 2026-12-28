@@ -33,7 +33,7 @@ pub use snapshot::{
     RecordFile, Retrieval, SNAPSHOT_SCHEMA, SNAPSHOT_SCHEMA_NAME, Snapshot,
 };
 
-use crate::{Precision, SessionId, SourceTime, Timestamp, is_uuid, session_url_of};
+use crate::{Precision, SessionId, SourceTime, Timestamp, is_uuid, session_url, session_url_of};
 
 /// The event kind that holds one line as written.
 pub const CLOUD_SESSION_EVENT: &str = "cloud_session";
@@ -85,6 +85,15 @@ impl Provider {
             _ => None,
         }
     }
+}
+
+/// What Claude Code writes into each record it copied out of a cloud session,
+/// and the attribute of the messages those records are.
+pub const COPIED_OUT: &str = "remoteSourced";
+
+/// The Claude session whose page `url` is the address of.
+pub fn session_of_page(url: &str) -> Option<SessionId> {
+    Provider::Claude.session(page_id(&session_url(url)?))
 }
 
 /// When a Codex thread was made, which its ID says: a version 7 UUID begins

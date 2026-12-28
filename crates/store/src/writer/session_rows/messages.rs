@@ -1989,6 +1989,25 @@ struct Candidate<'a> {
     fullness: Option<compose::Fullness>,
 }
 
+/// The cloud session a record belongs to, when a copy of it says that it
+/// came out of one: the transcripts of that session's own machine say so
+/// nowhere, and each names the record in a session of its own. A copy whose
+/// cloud session is known goes before one that names none.
+fn cloud_owner(candidates: &[Candidate<'_>]) -> Option<String> {
+    let (_, session) = candidates
+        .iter()
+        .filter(|claim| {
+            let attrs = &claim.header.message.attrs;
+            attrs.contains_key(polylogue_model::cloud::COPIED_OUT)
+        })
+        .map(|claim| {
+            let session = &claim.header.session;
+            (claim.statement.session == *session, session)
+        })
+        .min()?;
+    Some(session.clone())
+}
+
 impl Candidate<'_> {
     /// A compactor's replay can complete a native Claude Code response, but
     /// its own session and parent describe the replay's placement.
@@ -2507,38 +2526,42 @@ impl<'c> Reducer<'c> {
         Ok(false)
     }
 
-    /// Finds how full each reading of a cloud session's item is, where
-    /// records of the session disagree on it.
+    /// Finds how full each reading of a cloud session's item is, where they
+    /// disagree on it: retrieved records of the session and the copies made
+    /// of it repeat its items, each as the item stood or as much of it as the
+    /// copying program kept.
     fn measure_readings(
         &mut self,
         candidates: &mut [Candidate<'_>],
         versions: &SparseVersions<'_>,
     ) -> Result<()> {
-        let mut readings = Vec::new();
-        for (n, candidate) in candidates.iter().enumerate() {
-            if self
-                .facts
-                .is_cloud_snapshot(self.conn, candidate.statement.input_pk)?
-            {
-                readings.push(n);
-            }
-        }
-        if readings
+        if candidates
             .windows(2)
-            .all(|pair| candidates[pair[0]].statement.hash == candidates[pair[1]].statement.hash)
+            .all(|pair| pair[0].statement.blocks_hash == pair[1].statement.blocks_hash)
         {
             return Ok(());
         }
+        let mut of_cloud = false;
+        for candidate in candidates.iter() {
+            let attrs = &candidate.header.message.attrs;
+            of_cloud |= attrs.contains_key(polylogue_model::cloud::COPIED_OUT)
+                || self
+                    .facts
+                    .is_cloud_snapshot(self.conn, candidate.statement.input_pk)?;
+        }
+        if !of_cloud {
+            return Ok(());
+        }
         let mut known = HashMap::new();
-        for n in readings {
-            let fullness = match known.entry(candidates[n].statement.hash.clone()) {
+        for candidate in candidates {
+            let fullness = match known.entry(candidate.statement.blocks_hash.as_ref()) {
                 std::collections::hash_map::Entry::Occupied(found) => *found.get(),
                 std::collections::hash_map::Entry::Vacant(unknown) => {
-                    let body = self.body(candidates[n].statement, versions)?;
+                    let body = self.body(candidate.statement, versions)?;
                     *unknown.insert(compose::Fullness::of(&body.message.blocks))
                 }
             };
-            candidates[n].fullness = Some(fullness);
+            candidate.fullness = Some(fullness);
         }
         Ok(())
     }
@@ -2611,14 +2634,15 @@ impl<'c> Reducer<'c> {
                 });
             }
             self.measure_readings(&mut candidates, &versions)?;
-            let owner = if id.starts_with("chatgpt:")
-                && candidates
-                    .iter()
-                    .any(|claim| claim.header.session != candidates[0].header.session)
+            let owner = if candidates
+                .iter()
+                .all(|claim| claim.header.session == candidates[0].header.session)
             {
+                None
+            } else if id.starts_with("chatgpt:") {
                 self.chatgpt_owner(id, &candidates)?
             } else {
-                None
+                cloud_owner(&candidates)
             };
             let composed = {
                 let inputs: Vec<_> = candidates.iter().map(Candidate::parse).collect();

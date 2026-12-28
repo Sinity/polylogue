@@ -71,6 +71,9 @@ fn parser_outputs_match_the_hand_written_facts() {
         if facts.get("attachments").is_some() {
             parsed["attachments"] = attachments(&step.output);
         }
+        if facts.get("aliases").is_some() {
+            parsed["aliases"] = aliases(&step.output);
+        }
         if facts.get("unknown_kinds").is_some() {
             parsed["unknown_kinds"] = json!(
                 step.counts
@@ -218,6 +221,20 @@ fn projection(output: &Output, origin: &str, with_events: bool, attributes: &[St
         facts.insert("directories".into(), json!(output.directories));
     }
     Value::Object(facts)
+}
+
+/// The names of other sessions that each session claims. Part of the parse
+/// only when the facts list aliases.
+fn aliases(output: &Output) -> Value {
+    let mut claimed = BTreeMap::<String, std::collections::BTreeSet<String>>::new();
+    for session in output.sessions.iter().filter(|s| !s.aliases.is_empty()) {
+        let names = session.aliases.iter().map(ToString::to_string);
+        claimed
+            .entry(session.id.to_string())
+            .or_default()
+            .extend(names);
+    }
+    json!(claimed)
 }
 
 /// Every message attachment in source order: its name, media type, the size

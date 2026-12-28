@@ -10,6 +10,32 @@
       "kind": "main",
       "messages": [
         {
+          "id": "claude-code:t-u2",
+          "role": "user",
+          "at": "2026-03-05T09:00:10Z",
+          "parent": "claude-code:t-a1",
+          "text": "Continue here.",
+          "attributes": {
+            "entrypoint": "cli"
+          }
+        },
+        {
+          "id": "claude-code:t-a3",
+          "role": "assistant",
+          "at": "2026-03-05T09:00:20Z",
+          "parent": "claude-code:t-u2",
+          "text": "Continuing.",
+          "attributes": {
+            "entrypoint": "cli"
+          }
+        }
+      ]
+    },
+    {
+      "id": "claude-code:77aa0000-0000-4000-8000-0000000000a1~cloud",
+      "kind": "main",
+      "messages": [
+        {
           "id": "claude-code:t-u1",
           "role": "user",
           "at": "2026-03-04T08:00:01.25Z",
@@ -31,46 +57,48 @@
             "remoteSourced": true,
             "requestSessionId": "0c5b1f7e-0000-5000-8000-0000000000a1"
           }
-        },
-        {
-          "id": "claude-code:t-u2",
-          "role": "user",
-          "at": "2026-03-05T09:00:10Z",
-          "parent": "claude-code:t-a1",
-          "text": "Continue here.",
-          "attributes": {
-            "entrypoint": "cli"
-          }
-        },
-        {
-          "id": "claude-code:t-a3",
-          "role": "assistant",
-          "at": "2026-03-05T09:00:20Z",
-          "parent": "claude-code:t-u2",
-          "text": "Continuing.",
-          "attributes": {
-            "entrypoint": "cli"
-          }
         }
       ]
+    },
+    {
+      "id": "claude-code:session_01SyntheticTeleportDemo1",
+      "kind": "main",
+      "messages": []
     }
   ],
+  "aliases": {
+    "claude-code:session_01SyntheticTeleportDemo1": [
+      "claude-code:77aa0000-0000-4000-8000-0000000000a1~cloud"
+    ]
+  },
   "events": [
     {
-      "session": "claude-code:77aa0000-0000-4000-8000-0000000000a1",
+      "session": "claude-code:77aa0000-0000-4000-8000-0000000000a1~cloud",
       "kind": "attachment",
       "at": "2026-03-05T09:00:00Z"
     },
     {
-      "session": "claude-code:77aa0000-0000-4000-8000-0000000000a1",
+      "session": "claude-code:77aa0000-0000-4000-8000-0000000000a1~cloud",
       "kind": "session_url",
       "at": "2026-03-05T09:00:00Z"
+    }
+  ],
+  "links": [
+    {
+      "kind": "resume",
+      "parent": "claude-code:77aa0000-0000-4000-8000-0000000000a1~cloud",
+      "child": "claude-code:77aa0000-0000-4000-8000-0000000000a1"
+    },
+    {
+      "kind": "resume",
+      "parent": "claude-code:77aa0000-0000-4000-8000-0000000000a1~cloud",
+      "child": "claude-code:77aa0000-0000-4000-8000-0000000000a1"
     }
   ],
   "directories": [
     {
       "path": "/home/me/demo",
-      "at": "2026-03-04T08:00:01.25Z",
+      "at": "2026-03-05T09:00:10Z",
       "until": "2026-03-05T09:00:20Z",
       "was": {
         "inside": {}

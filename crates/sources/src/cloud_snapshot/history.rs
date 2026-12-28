@@ -424,9 +424,7 @@ impl History {
 
     /// An event's identity in every file of the thread.
     fn event_name(&self, kind: &str, name: &str) -> String {
-        blake3::hash(format!("{SCHEMA}\0{}\0{kind}\0{name}", self.session).as_bytes())
-            .to_hex()
-            .to_string()
+        crate::content_ids::shared_event_id(&[SCHEMA, &self.session.to_string(), kind, name])
     }
 }
 

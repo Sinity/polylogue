@@ -780,8 +780,9 @@ fn page_is_shared(session_pk: &str) -> String {
 pub(crate) fn counted_in_another_copy(m: &str) -> String {
     let place = |x: &str, session: &str| {
         format!(
-            "(coalesce(json_extract({x}.attrs_json,'$.attrs.remoteSourced'),0), {x}.at IS NULL,
-              coalesce({x}.at,0), {session}.id, {x}.id)"
+            "(coalesce(json_extract({x}.attrs_json,'$.attrs.{}'),0), {x}.at IS NULL,
+              coalesce({x}.at,0), {session}.id, {x}.id)",
+            polylogue_model::cloud::COPIED_OUT
         )
     };
     format!(

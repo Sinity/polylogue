@@ -192,6 +192,7 @@ type FieldOrder<'a> = (
     bool,
     u8,
     Reverse<Option<Fullness>>,
+    bool,
     CreditOrder<'a>,
 );
 
@@ -201,9 +202,10 @@ type FieldOrder<'a> = (
 /// holds its early usage and no stop reason, and the finished record of the
 /// same blocks holds the final ones. Finished and unknown rank alike: a route that records no
 /// stop reason says nothing of the finish, so it neither outranks nor
-/// yields to one that does. Between parses of equal rank the later export
-/// wins (a newer export of the conversation over an older one), and only
-/// then the content hash, so the result never depends on arrival order.
+/// yields to one that does. A record that says it was copied out of a cloud
+/// session yields to the original. Between parses of equal rank the later
+/// export wins (a newer export of the conversation over an older one), and
+/// only then the content hash, so the result never depends on arrival order.
 fn field_order<'a>(parse: &StatedMessage<'a>, group: FieldGroup) -> FieldOrder<'a> {
     let present = match group {
         FieldGroup::Content => parse.has_content,
@@ -215,6 +217,7 @@ fn field_order<'a>(parse: &StatedMessage<'a>, group: FieldGroup) -> FieldOrder<'
         parse.completion == FinishState::InProgress,
         group.rank(parse.route),
         Reverse(parse.fullness),
+        parse.message.attrs.contains_key(crate::cloud::COPIED_OUT),
         credited_source_order(parse.observed, parse.hash, parse.input),
     )
 }
@@ -244,10 +247,12 @@ pub fn message<E>(
 ) -> Result<Option<Composition>, E> {
     let rank = |n: usize| {
         let statement = &parses[n];
-        let (absent, main, running, route, fullness, (observed, _)) =
+        let (absent, main, running, route, fullness, copied_out, (observed, _)) =
             field_order(statement, FieldGroup::Content);
         let inferred = matches!(statement.kind, None | Some(SessionKind::Compaction));
-        (inferred, absent, main, running, route, fullness, observed)
+        (
+            inferred, absent, main, running, route, fullness, copied_out, observed,
+        )
     };
     let tie_break = |n: usize| structural_source_order(parses[n].hash, parses[n].input);
     // Stable ties follow source order.
