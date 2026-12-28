@@ -137,6 +137,36 @@ fn a_daemon_over_an_index_from_another_format_says_it_rebuilds_until_it_has() {
         ]
     );
 
+    // A name the index does not have is no statement about the archive yet,
+    // whether a stored file holds it or none does. What does not come from
+    // stored files is missing at once.
+    let named = |selection: &str, steps: serde_json::Value| {
+        test_daemon::Call::new("rows", json!({"selection": selection, "steps": steps}))
+            .answer(&d.daemon)
+    };
+    let read = json!([{"verb": "read"}]);
+    for (selection, steps) in [
+        ("session:claude-code:older-b", &read),
+        ("session:claude-code:older-b", &json!([])),
+        ("session:claude-code:no-such-session", &read),
+    ] {
+        let answer = named(selection, steps.clone());
+        let failure = answer.failure().unwrap_or_else(|| panic!("{answer:?}"));
+        assert_eq!(
+            failure.code.as_deref(),
+            Some("not_yet_available"),
+            "{failure:?}"
+        );
+        assert!(failure.retryable, "{failure:?}");
+        assert!(failure.message.ends_with(sentence), "{failure:?}");
+    }
+    let absent = named("page:no-such-page", read.clone());
+    assert_eq!(
+        absent.failure().unwrap().code.as_deref(),
+        Some("not_found"),
+        "{absent:?}"
+    );
+
     let path = d.dir.path().join("admitted-during-rebuild.jsonl");
     let bytes = polylogue_testkit::claude_user(
         "admitted-message",
@@ -240,6 +270,13 @@ fn a_daemon_over_an_index_from_another_format_says_it_rebuilds_until_it_has() {
     );
     let found = crate::test_answers::ok(query("\"harbour lantern\" until:2026-03-02"));
     assert_eq!(found["reply"]["count"], 2, "{found}");
+    crate::test_answers::line(named("session:claude-code:older-b", read.clone()));
+    let absent = named("session:claude-code:no-such-session", read);
+    assert_eq!(
+        absent.failure().unwrap().code.as_deref(),
+        Some("not_found"),
+        "{absent:?}"
+    );
     let imported = crate::test_answers::ok(query("messages where \"copper beacon\""));
     assert_eq!(imported["reply"]["count"], 1, "{imported}");
     let tables: Vec<String> = rusqlite::Connection::open(&index)

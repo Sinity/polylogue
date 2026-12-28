@@ -151,9 +151,11 @@ impl Operation for Line {
                 _ => {}
             }
         }
+        let named = given.named_rows().map(<[_]>::to_vec).unwrap_or_default();
         if rows.steps.is_empty() {
-            let given = expand_sessions(given, exact_send, call)?;
-            return listing(rows, given, call);
+            return expand_sessions(given, exact_send, call)
+                .and_then(|given| listing(rows, given, call))
+                .map_err(|failure| not_indexed_yet(failure, &named, call));
         }
         let limit = ReadLimit::current();
         let (selection, accepted_line) = match prepare(&rows, given, exact_send, call) {
@@ -167,7 +169,7 @@ impl Operation for Line {
                 }
                 return Ok(answer);
             }
-            result => result?,
+            result => result.map_err(|failure| not_indexed_yet(failure, &named, call))?,
         };
         let call = &Call {
             accepted_line,
@@ -1284,6 +1286,46 @@ impl Stream<'_> {
     }
 }
 
+/// A line that names something of a session or document the index does not
+/// have: while stored files are not all in the index, that says nothing about
+/// the archive, so the answer is `not_yet_available` with what is missing.
+fn not_indexed_yet(failure: Failure, named: &[Reference], call: &Call<'_>) -> Failure {
+    use polylogue_model::missing::{MissingKind, sentences};
+    let indexed = |reference: &Reference| {
+        matches!(
+            reference,
+            Reference::Document(_) | Reference::Event(_) | Reference::MessageRange { .. }
+        ) || reference.session().is_some()
+            || reference.message().is_some()
+    };
+    if !failure.is(Code::NotFound) || !named.iter().any(indexed) {
+        return failure;
+    }
+    let missing = call
+        .reader()
+        .and_then(|reader| Ok(call.daemon.missing(&reader)?));
+    let Ok(mut missing) = missing else {
+        return failure;
+    };
+    missing.retain(|item| {
+        matches!(
+            item.kind,
+            MissingKind::IndexBuilding
+                | MissingKind::FilesNotRead
+                | MissingKind::FilesBeingCounted
+                | MissingKind::FoldersBeingChecked
+        )
+    });
+    if missing.is_empty() {
+        return failure;
+    }
+    Failure::not_yet_available(format!(
+        "{}: not in the index so far; {}",
+        failure.error.message,
+        sentences(&missing).join("; ")
+    ))
+}
+
 /// Selection, step identities, failures and outcomes are handled once for
 /// finite and streamed delivery. A stream only changes where read records go.
 fn execute_steps(
@@ -1381,7 +1423,8 @@ fn execute_steps(
                     envelope.notes.extend(notes);
                     error
                 } else {
-                    failure.error
+                    let named = selection.given.named_rows().unwrap_or_default();
+                    not_indexed_yet(failure, named, call).error
                 };
                 // Keep the same failure on the step and the line, beside earlier reports.
                 outcome = Outcome::ErrorAfter {
