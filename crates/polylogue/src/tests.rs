@@ -104,6 +104,7 @@ fn every_catalog_key_changes_an_output() {
                 )
             )
         }),
+        ("page.look", "arrange=split", &[], page_output),
         ("reading.alternates", r#"["translation:pl"]"#, &[], |s| {
             format!("{:?}", s.reading_alternates())
         }),
@@ -174,6 +175,39 @@ fn every_catalog_key_changes_an_output() {
                 &crate::embeddings::Credentials::new(None)
             )
         )
+    }
+    /// A page without statements, as an address that names no look draws it.
+    fn page_output(snapshot: &Snapshot) -> String {
+        use polylogue_model::read::{HeaderKind, ReadDocument, ReadHeader, ValueState, View};
+        let look = snapshot.page_look().unwrap();
+        let document = ReadDocument {
+            header: ReadHeader {
+                target: "page:synthetic".into(),
+                view: View::Transcript,
+                title: ValueState::known("Synthetic".into()),
+                kind: HeaderKind::Record {
+                    record_type: "page".into(),
+                },
+                figures: vec![],
+                zone: Some("UTC".into()),
+                snapshot: None,
+                options: None,
+            },
+            items: vec![],
+            footer: Default::default(),
+        };
+        let address = polylogue_render::web::page_view::Address {
+            page: "synthetic",
+            kept: &[],
+            look,
+            usual: look,
+            chosen: false,
+            selected: None,
+        };
+        let commands = crate::commands::declarations();
+        polylogue_render::web::page_view::body(&document, &address, commands)
+            .unwrap()
+            .into_string()
     }
     for declaration in CATALOG {
         let covered = cases.iter().any(|(key, ..)| {

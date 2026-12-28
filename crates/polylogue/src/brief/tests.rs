@@ -873,8 +873,50 @@ fn a_brief_fits_its_budget_and_names_what_it_left_out() {
     }
 }
 
+/// The sessions the entry map says a brief leaves out.
+fn sessions_omitted(text: &str) -> usize {
+    text.lines()
+        .find_map(|line| line.strip_prefix("- recent sessions: "))
+        .and_then(|counts| counts.split_once(" omitted")?.0.rsplit(' ').next())
+        .map_or(0, |count| count.parse().unwrap())
+}
+
+/// What is wrong with the brief of a directory with `sessions` sessions, the
+/// one numbered `n` titled `title(n)`. How many it lists depends on the length
+/// of the manual before them, so the rule is that each one listed has its
+/// whole title, the others are counted, and no other whole line would fit.
+fn listing_fault(text: &str, sessions: usize, title: impl Fn(usize) -> String) -> Option<String> {
+    let (mut listed, mut longest) = (0, 0);
+    for line in text
+        .lines()
+        .filter(|line| line.contains("session:claude-code:many-"))
+        .filter(|line| line.starts_with("- "))
+    {
+        let reference = line.split("  ").last().unwrap();
+        let Ok(Reference::Session(id)) = Reference::parse(reference) else {
+            return Some(format!("no session reference: {line}"));
+        };
+        let n = id.to_string()["claude-code:many-".len()..].parse().unwrap();
+        if !line.contains(&format!("  {}  ", title(n))) {
+            return Some(format!("not the whole title: {line}"));
+        }
+        listed += 1;
+        longest = longest.max(line.len() + 1);
+    }
+    let omitted = sessions_omitted(text);
+    if listed + omitted != sessions {
+        return Some(format!("{listed} listed and {omitted} omitted"));
+    }
+    let Some(unused) = (DEFAULT_BUDGET as usize * 4).checked_sub(text.len()) else {
+        return Some(format!("{} bytes", text.len()));
+    };
+    // The entry map keeps room for its longest line, so a little more than
+    // one session's line can be left.
+    (unused >= 2 * longest).then(|| format!("{listed} listed with {unused} bytes unused"))
+}
+
 /// A hundred sessions of one directory: every one listed has its whole
-/// title and a reference that names it.
+/// title and a reference that names it, and they fill the brief.
 #[test]
 fn a_directory_of_many_sessions_lists_whole_titles() {
     let mut f = WriterArchive::new();
@@ -905,22 +947,24 @@ fn a_directory_of_many_sessions_lists_whole_titles() {
         Default::default(),
     )
     .unwrap();
-    let mut listed = 0;
-    for line in brief
+    let fault = |text: &str| listing_fault(text, 100, title);
+    assert_eq!(fault(&brief.text), None, "{}", brief.text);
+    // A cut title, and a session left out although it fits, are both seen.
+    let last = brief
         .text
         .lines()
-        .filter(|line| line.contains("session:claude-code:many-"))
-        .filter(|line| line.starts_with("- "))
-    {
-        let reference = line.split("  ").last().unwrap();
-        let Ok(Reference::Session(id)) = Reference::parse(reference) else {
-            panic!("no session reference: {line}");
-        };
-        let n = id.to_string()["claude-code:many-".len()..].parse().unwrap();
-        assert!(line.contains(&format!("  {}  ", title(n))), "{line}");
-        listed += 1;
-    }
-    assert!(listed >= 40, "{listed} listed:\n{}", brief.text);
+        .rfind(|line| line.contains("  session:claude-code:many-"))
+        .unwrap();
+    let cut = last.replace("is long enough", "is…");
+    let faulty = fault(&brief.text.replace(last, &cut)).unwrap();
+    assert!(faulty.starts_with("not the whole title"), "{faulty}");
+    let omitted = sessions_omitted(&brief.text);
+    let fewer = brief.text.replace(&format!("{last}\n"), "").replace(
+        &format!("{omitted} omitted"),
+        &format!("{} omitted", omitted + 1),
+    );
+    let faulty = fault(&fewer).unwrap();
+    assert!(faulty.ends_with("bytes unused"), "{faulty}");
     // What a session said is marked as data; its title is not.
     assert!(
         brief

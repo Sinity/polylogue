@@ -125,6 +125,19 @@ pkgs.testers.runNixOSTest {
     environment.systemPackages = [ pkgs.python3 ];
   };
   testScript = ''
+    import json
+
+
+    def catches_up():
+        """The restarted daemon has nothing left to read, and nothing is wrong
+        but the unusable token, once its collector has come to it."""
+        _, reply = machine.execute(${builtins.toJSON withXdg} + " ${home}/.nix-profile/bin/polylogue --json status --wait 60s")
+        value = json.loads(reply)["value"]
+        assert value["caught_up"], reply
+        token = ${builtins.toJSON "ai-studio collector: Drive token ${expected.XDG_STATE_HOME}/polylogue/drive/token.json: "}
+        assert all(p.startswith(token) for p in value["headline"].get("problems", [])), reply
+
+
     machine.start()
     machine.wait_for_unit("multi-user.target")
     machine.wait_for_unit("user@1000.service")
@@ -167,10 +180,10 @@ pkgs.testers.runNixOSTest {
         machine.wait_until_succeeds("test $(" + systemctl + " show --value --property=NRestarts polylogue-main.service) -gt " + str(restarts), timeout=120)
         machine.wait_until_succeeds(systemctl + " is-active polylogue-main.service", timeout=120)
         pid = int(machine.succeed(systemctl + " show --value --property=MainPID polylogue-main.service"))
-        machine.succeed(${builtins.toJSON withXdg} + " ${home}/.nix-profile/bin/polylogue --json status --wait 60s | grep -qE '\"caught_up\": ?true'")
+        catches_up()
         machine.succeed(systemctl + " daemon-reexec")
         machine.wait_until_succeeds(systemctl + " is-active polylogue-main.service polylogue-second.service", timeout=120)
-        machine.succeed(${builtins.toJSON withXdg} + " ${home}/.nix-profile/bin/polylogue --json status --wait 60s | grep -qE '\"caught_up\": ?true'")
+        catches_up()
         pid = int(machine.succeed(systemctl + " show --value --property=MainPID polylogue-main.service"))
     finally:
         machine.succeed(systemctl + " stop polylogue-main.service polylogue-second.service")
