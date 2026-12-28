@@ -94,13 +94,13 @@ fn a_mixed_capture_group_keeps_each_inputs_own_earlier_chain() {
 fn revision_and_observation_commit_together_across_restart() {
     let directory = tempfile::tempdir().unwrap();
     let head = {
-        let (archive, _lock) = Archive::open_or_create(directory.path()).unwrap();
+        let (archive, _lock) = crate::fixture::writer::open_counting(directory.path()).unwrap();
         let writer = Writer::start(&archive).unwrap();
         capture(&archive, &writer, "first", b"first synthetic file");
         capture(&archive, &writer, "second", b"second synthetic file");
         writer.archive_position().inputs
     };
-    let (archive, _lock) = Archive::open_or_create(directory.path()).unwrap();
+    let (archive, _lock) = crate::fixture::writer::open_counting(directory.path()).unwrap();
     let writer = Writer::start(&archive).unwrap();
     assert_eq!(writer.archive_position().inputs, head);
     capture(&archive, &writer, "third", b"third synthetic file");

@@ -37,7 +37,7 @@ fn append(archive: &Archive, writer: &Writer, input: &str, bytes: &[u8]) -> Resu
 #[test]
 fn group_commits_one_sync_and_one_blob_for_equal_bytes() {
     let directory = tempfile::tempdir().unwrap();
-    let (archive, _lock) = Archive::open_or_create(directory.path()).unwrap();
+    let (archive, _lock) = crate::fixture::writer::open_counting(directory.path()).unwrap();
     let writer = Writer::start(&archive).unwrap();
     let mut group = Vec::new();
     for input in ["first", "second", "third"] {
@@ -101,7 +101,8 @@ fn segment_crash_child() {
         return;
     };
     let point = std::env::var("POLYLOGUE_SEGMENT_CRASH_POINT").unwrap();
-    let (archive, _lock) = Archive::open_or_create(std::path::Path::new(&root)).unwrap();
+    let (archive, _lock) =
+        crate::fixture::writer::open_counting(std::path::Path::new(&root)).unwrap();
     if point == "index.after_suffix" {
         crate::fault::arm(&point, "", crate::fault::Action::StopProcess, 0, 1);
         let writer = Writer::start(&archive).unwrap();
@@ -154,7 +155,7 @@ fn crash_leaves_only_a_tail_at_each_product_commit_boundary() {
     let second = b"second immutable source\n";
     let uninterrupted = {
         let directory = tempfile::tempdir_in(polylogue_sandbox::disk_scratch()).unwrap();
-        let (archive, _lock) = Archive::open_or_create(directory.path()).unwrap();
+        let (archive, _lock) = crate::fixture::writer::open_counting(directory.path()).unwrap();
         let writer = Writer::start(&archive).unwrap();
         append(&archive, &writer, "first", first).unwrap();
         append(&archive, &writer, "second", second).unwrap();
@@ -169,7 +170,7 @@ fn crash_leaves_only_a_tail_at_each_product_commit_boundary() {
     ] {
         let directory = tempfile::tempdir_in(polylogue_sandbox::disk_scratch()).unwrap();
         let original = {
-            let (archive, _lock) = Archive::open_or_create(directory.path()).unwrap();
+            let (archive, _lock) = crate::fixture::writer::open_counting(directory.path()).unwrap();
             let writer = Writer::start(&archive).unwrap();
             append(&archive, &writer, "first", first).unwrap();
             archive
@@ -179,7 +180,7 @@ fn crash_leaves_only_a_tail_at_each_product_commit_boundary() {
                 .unwrap()
         };
         kill_at(directory.path(), point);
-        let (archive, _lock) = Archive::open_or_create(directory.path()).unwrap();
+        let (archive, _lock) = crate::fixture::writer::open_counting(directory.path()).unwrap();
         let writer = Writer::start(&archive).unwrap();
         let blobs = archive.blobs().unwrap();
         assert_eq!(
@@ -290,7 +291,7 @@ fn first_fill_resumes_after_kill_at_suffix_publication() {
     }
     std::fs::remove_file(paths.index_db()).unwrap();
     kill_at(dir.path(), "index.after_suffix");
-    let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+    let (archive, _lock) = crate::fixture::writer::open_counting(dir.path()).unwrap();
     let index = archive.open_index_read().unwrap();
     let inputs = || {
         index

@@ -314,7 +314,8 @@ fn a_defect_in_the_way_through_packs_fails_for_its_own_reason() {
 }
 
 /// The case holds what it is there for: a file first seen at another path
-/// with the bytes of an earlier chain, which adds none.
+/// with the bytes of an earlier chain, which adds none. The archive that was
+/// left and the new one each read it that way, by clocks that stood still.
 #[test]
 fn a_file_seen_through_another_path_returns_to_its_earlier_chain() {
     let case = Case::read(&case_dir().join("restore-by-pack.toml")).unwrap();
@@ -323,10 +324,14 @@ fn a_file_seen_through_another_path_returns_to_its_earlier_chain() {
     let (engine, _lock) =
         crate::schedule::deliver_all(&home, &case.files, &case.authored, &case.ways[0].1, None);
     drop(engine);
-    assert_eq!(
-        home.count(
-            "SELECT count(*) AS n FROM inputs.revision WHERE kind = 'first' AND chain <> number"
-        ),
-        1
-    );
+    for recorder in [1, 2] {
+        assert_eq!(
+            home.count(&format!(
+                "SELECT count(*) AS n FROM inputs.revision
+                 WHERE kind = 'first' AND chain <> number AND recorder = {recorder}"
+            )),
+            1,
+            "{recorder}"
+        );
+    }
 }

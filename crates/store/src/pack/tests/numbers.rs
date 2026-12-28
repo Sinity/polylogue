@@ -69,6 +69,8 @@ fn joined(digits_alike: bool) {
         see(&left, input, ("/f", STILL), crate::Change::First, b"start ");
     }
     let base = export(&left, "base.pack", &[]);
+    // A pack made since `base` goes where `base` was imported, here too.
+    import_at(&left, &base).unwrap();
     let right = recording_as(&right_id);
     import_at(&right, &base).unwrap();
     let went_on = |w: &WriterArchive, own: &str| {
@@ -114,7 +116,7 @@ fn joined(digits_alike: bool) {
             Vec::<String>::new()
         );
         assert_eq!(contents(&again, "apart").last(), apart.last());
-        for pack in [&left_pack, &right_pack] {
+        for pack in [&base, &left_pack, &right_pack] {
             let known = import_at(&again, pack).unwrap();
             assert_eq!(
                 known.outcomes.keys().collect::<Vec<_>>(),
@@ -144,7 +146,7 @@ fn archives_that_number_alike_still_show_every_entry() {
 #[test]
 fn a_number_ends_with_the_digits_of_its_archive() {
     use crate::input_rows::EntryNumber;
-    let number = |newest, at| EntryNumber::number(newest, at, 42);
+    let number = |newest, at| EntryNumber::number(newest, at, Some(42));
     assert_eq!(number(0, Some(7)), 7_042);
     assert_eq!(number(7_042, Some(7)), 8_042);
     assert_eq!(number(7_041, Some(7)), 7_042);

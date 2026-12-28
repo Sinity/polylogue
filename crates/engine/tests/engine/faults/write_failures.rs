@@ -335,8 +335,15 @@ fn scenario_record(w: &ClaudeHome) -> ScenarioRecord {
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .unwrap();
+    // Numbers end with digits of each archive's own ID, so revisions and
+    // chains are compared by their place in their input.
     let revisions = inputs
-        .prepare("SELECT number, chain, length FROM revision ORDER BY length, number, chain")
+        .prepare(
+            "SELECT (SELECT count(*) FROM revision w WHERE w.input = v.input AND w.number <= v.number),
+                 (SELECT count(*) FROM chain c WHERE c.input = v.input AND c.number <= v.chain),
+                 v.length
+             FROM revision v ORDER BY v.length, 1, 2",
+        )
         .unwrap()
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
         .unwrap()

@@ -12,7 +12,7 @@ struct Stored {
 impl Stored {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let (archive, lock) = Archive::open_or_create(dir.path()).unwrap();
+        let (archive, lock) = crate::fixture::writer::open_counting(dir.path()).unwrap();
         let writer = Writer::start(&archive).unwrap();
         Self {
             archive,

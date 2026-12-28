@@ -112,10 +112,15 @@ pub(crate) fn open(paths: &HomePaths) -> Result<ArchiveJson> {
         }
         return Ok(json);
     }
+    create(paths, ArchiveId(uuid::Uuid::new_v4().simple().to_string()))
+}
+
+/// Writes the record of a new archive that has no files yet.
+pub(crate) fn create(paths: &HomePaths, archive_id: ArchiveId) -> Result<ArchiveJson> {
     let json = ArchiveJson {
         polylogue_archive: VERSION,
         mode: REQUESTED,
-        archive_id: ArchiveId(uuid::Uuid::new_v4().simple().to_string()),
+        archive_id,
         files: BTreeSet::new(),
         authored_writes: None,
     };

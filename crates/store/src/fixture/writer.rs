@@ -522,18 +522,58 @@ pub fn many_sessions(
         .collect()
 }
 
+/// Records a new archive at `root` whose entries without times are numbered
+/// 1, 2, 3 ([`crate::input_rows::COUNTING`]), so that a test can name them.
+/// An archive already there stays as it is.
+fn count(root: &std::path::Path) {
+    let paths = crate::paths::HomePaths::of(root);
+    if let Ok(None) = crate::archive::metadata::read(&paths) {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let id = format!("{}{}", crate::input_rows::COUNTING, &id[8..]);
+        crate::archive::metadata::create(&paths, crate::archive::metadata::ArchiveId(id))
+            .expect("record the archive");
+    }
+}
+
+/// [`Archive::open_or_create`] of an archive that counts its entries.
+pub(crate) fn open_counting(
+    root: &std::path::Path,
+) -> crate::Result<(Archive, crate::ArchiveLock)> {
+    count(root);
+    Archive::open_or_create(root)
+}
+
 impl WriterArchive {
     pub fn new() -> Self {
         Self::with_archive(|archive| archive)
+    }
+
+    /// An archive that numbers its entries as a product archive does, ending
+    /// with the digits of its own random ID.
+    #[cfg(test)]
+    pub(crate) fn with_digits() -> Self {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let root = dir.path().join("archive");
+        crate::archive::metadata::open(&crate::paths::HomePaths::of(&root))
+            .expect("record the archive");
+        Self::serving(dir, &root, |archive| archive)
     }
 
     /// A serving archive whose open `adjust` changes before the writer starts.
     pub(crate) fn with_archive(adjust: impl FnOnce(Archive) -> Archive) -> Self {
         let dir = tempfile::tempdir().expect("temporary directory");
         let root = dir.path().join("archive");
+        Self::serving(dir, &root, adjust)
+    }
+
+    fn serving(
+        dir: tempfile::TempDir,
+        root: &std::path::Path,
+        adjust: impl FnOnce(Archive) -> Archive,
+    ) -> Self {
         let archive = Self::open(
             dir,
-            &root,
+            root,
             polylogue_model::Catalog::builtin_shared(),
             adjust,
         );
@@ -548,7 +588,7 @@ impl WriterArchive {
     pub(crate) fn preparing() -> Self {
         let dir = tempfile::tempdir().expect("temporary directory");
         let root = dir.path().join("archive");
-        let (archive, lock) = Archive::open_or_create(&root).expect("open the archive");
+        let (archive, lock) = open_counting(&root).expect("open the archive");
         let writer = Writer::start_preparing(&archive).expect("start the writer");
         Self::with_writer(dir, archive, lock, writer)
     }
@@ -595,6 +635,7 @@ impl WriterArchive {
         catalog: std::sync::Arc<polylogue_model::Catalog>,
         adjust: impl FnOnce(Archive) -> Archive,
     ) -> Self {
+        count(root);
         let (archive, lock, _) = Archive::open_with_prepared_index(root, None, catalog, |_| {})
             .expect("open the archive");
         // The archive's open created its empty index; the writer catches up

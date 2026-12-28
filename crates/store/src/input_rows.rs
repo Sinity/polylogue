@@ -57,10 +57,15 @@ impl EntryNumber {
         })
     }
 
-    /// The last three digits of every number this archive gives.
-    pub fn digits(conn: &Connection) -> Result<i64> {
+    /// The last three digits of every number this archive gives. `None` only
+    /// in a test archive that counts ([`COUNTING`]).
+    pub fn digits(conn: &Connection) -> Result<Option<i64>> {
         let id: String = conn.scalar("SELECT id FROM inputs.recorder WHERE pk = ?1", [HERE])?;
-        Ok(digits_of(&id))
+        #[cfg(any(test, feature = "fixture"))]
+        if id.starts_with(COUNTING) {
+            return Ok(None);
+        }
+        Ok(Some(digits_of(&id)))
     }
 
     /// The number of the newest entry of `input`; 0 before the first.
@@ -81,11 +86,12 @@ impl EntryNumber {
     /// back. Two archives that share the newest entry then number their next
     /// ones apart. Other inputs have no part in it, so a file captured alone
     /// or among others is numbered alike.
-    pub fn number(newest: i64, seen_at_ms: Option<i64>, digits: i64) -> i64 {
-        let time = seen_at_ms
-            .unwrap_or(0)
-            .saturating_mul(1000)
-            .saturating_add(digits);
+    pub fn number(newest: i64, seen_at_ms: Option<i64>, digits: Option<i64>) -> i64 {
+        let time = seen_at_ms.unwrap_or(0).saturating_mul(1000);
+        let Some(digits) = digits else {
+            return time.max(newest + 1);
+        };
+        let time = time.saturating_add(digits);
         if time > newest {
             time
         } else {
@@ -100,6 +106,11 @@ impl EntryNumber {
         Ok(())
     }
 }
+
+/// How the ID of a test archive starts that ends its numbers with no digits
+/// of its own: without times its entries are 1, 2, 3.
+#[cfg(any(test, feature = "fixture"))]
+pub(crate) const COUNTING: &str = "c0c0c0c0";
 
 /// The three digits that end the numbers the archive `id` gives.
 pub(crate) fn digits_of(id: &str) -> i64 {
