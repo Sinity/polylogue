@@ -215,6 +215,23 @@ fn record(conn: &Connection, versions: &BTreeMap<String, GroupVersion>) {
     crate::meta_set(conn, "group_versions", json).unwrap();
 }
 
+/// Leaves the index as it was before `step`, the last SQL file of `group`:
+/// without what the file creates, and recorded with one file fewer.
+fn take_back(
+    conn: &Connection,
+    versions: &mut BTreeMap<String, GroupVersion>,
+    group: &str,
+    step: &str,
+) {
+    for line in step.lines().filter(|line| line.starts_with("CREATE ")) {
+        let mut words = line.split(' ').skip(1);
+        let (kind, name) = (words.next().unwrap(), words.next().unwrap());
+        conn.execute_batch(&format!("DROP {kind} {name}")).unwrap();
+    }
+    versions.get_mut(group).unwrap().steps -= 1;
+    record(conn, versions);
+}
+
 /// An SQL file the index lacks under the same rule runs in place, even in the
 /// `parse` group, whose recreation would start the index empty.
 #[test]
@@ -225,15 +242,13 @@ fn a_group_gains_a_later_file_and_keeps_its_rows() {
         "INSERT INTO content_group(id, hash, length, body) VALUES (1, randomblob(32), 1, x'00');",
     )
     .unwrap();
-    let last = GROUPS[1].steps.last().unwrap();
-    for line in last.lines().filter(|line| line.starts_with("CREATE ")) {
-        let mut words = line.split(' ').skip(1);
-        let (kind, name) = (words.next().unwrap(), words.next().unwrap());
-        conn.execute_batch(&format!("DROP {kind} {name}")).unwrap();
-    }
+    take_back(
+        &conn,
+        &mut versions,
+        "parse",
+        GROUPS[1].steps.last().unwrap(),
+    );
     assert_ne!(schema_rows(&conn, "main").unwrap(), whole);
-    versions.get_mut("parse").unwrap().steps -= 1;
-    record(&conn, &versions);
     assert_eq!(check_groups(&conn).unwrap(), GroupCheck::Current);
     assert_eq!(schema_rows(&conn, "main").unwrap(), whole);
     let kept: i64 = conn
@@ -329,4 +344,134 @@ fn requesting_a_reread_keeps_the_visible_parser_provenance() {
     );
     crate::parse_state::write(&conn, 1, 1, &recorded, None, 1).unwrap();
     assert_eq!(crate::parse_state::state(&conn, 1, 1).unwrap(), recorded);
+}
+
+/// An index from before side files were counted as they are written and the
+/// changes of quota reports were counted: opening it runs the two files it
+/// lacks, keeps every row and its identity, queues no work, and status has
+/// the right figures at once and after the next write.
+#[test]
+fn an_index_from_before_the_status_totals_is_kept_and_counts_at_once() {
+    use crate::fixture::writer::{WriterArchive, event, prose};
+    use crate::measure::quota::{CurrentUse, current_cached};
+    use polylogue_model::{QuotaLimit, QuotaReport, QuotaSample, QuotaWindow, Timestamp};
+
+    const T0: i64 = 1_790_000_000_000;
+    const HOUR: i64 = 3_600_000;
+    let report = |at: i64, used: f64| {
+        let mut stated = event("claude-code:watched", "quota_report", at, None);
+        stated.data = serde_json::to_value(QuotaReport {
+            report_id: format!("report-{at}"),
+            sample: QuotaSample {
+                windows: vec![QuotaWindow {
+                    limit: QuotaLimit {
+                        limit: "seven_day".into(),
+                        minutes: polylogue_model::WEEK_MINUTES,
+                        from_first_response: false,
+                    },
+                    used_percent: Some(used),
+                    resets_at: Timestamp::from_unix_ms(T0 + 24 * HOUR),
+                    status: None,
+                }],
+                ..Default::default()
+            },
+            measured_at: None,
+        })
+        .unwrap();
+        stated
+    };
+    let side_files = |conn: &Connection, sql: &str| {
+        conn.execute_batch(&format!(
+            "INSERT INTO side_file(input,origin,kind,session_id) VALUES {sql}"
+        ))
+        .unwrap();
+    };
+    let status = |archive: &WriterArchive| {
+        let reads = archive.reads().unwrap();
+        let reader = reads.reader().unwrap();
+        let side: Vec<_> = reader
+            .side_files()
+            .unwrap()
+            .into_iter()
+            .map(|side| (side.origin, side.kind, side.count, side.in_sessions))
+            .collect();
+        let used: Vec<_> = current_cached(&reader, T0 + HOUR, &[], &mut Default::default())
+            .unwrap()
+            .into_iter()
+            .map(|window| match window.state {
+                CurrentUse::Measured { used_percent, .. } => used_percent,
+                other => panic!("no reading: {other:?}"),
+            })
+            .collect();
+        (side, used)
+    };
+    let kept = |path: &Path| {
+        let conn = crate::archive::open_read(path).unwrap();
+        let counts: Vec<i64> = ["side_file", "event", "event_parse", "message", "session"]
+            .iter()
+            .map(|table| {
+                conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                    .unwrap()
+            })
+            .collect();
+        (counts, crate::meta_get(&conn, "index_instance").unwrap())
+    };
+
+    let mut archive = WriterArchive::new();
+    archive.events = vec![report(T0, 20.0), report(T0 - HOUR, 90.0)];
+    archive.write("watched", prose("watched", 0, T0, "a question"));
+    let before = std::cell::RefCell::new(None);
+    let mut archive = archive.reopen_after(|path| {
+        let conn = crate::archive::open_write(path, 16).unwrap();
+        side_files(
+            &conn,
+            "('a','codex','task',NULL),('b','codex','task','codex:s'),('c','codex','plan',NULL)",
+        );
+        let stored = crate::meta_get(&conn, "group_versions").unwrap().unwrap();
+        let mut versions = serde_json::from_str(&stored).unwrap();
+        for (group, step) in [
+            (
+                "capture_facts",
+                include_str!("index/capture_facts/0002-side_file_totals.sql"),
+            ),
+            ("parse", include_str!("index/parse/0005-quota_reports.sql")),
+        ] {
+            take_back(&conn, &mut versions, group, step);
+        }
+        let left: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_schema
+                 WHERE name LIKE 'side_file_totals%' OR name LIKE 'quota_report%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0);
+        drop(conn);
+        *before.borrow_mut() = Some(kept(path));
+    });
+
+    let index = archive.archive.paths().index_db();
+    assert_eq!(Some(kept(&index)), before.take());
+    let rows = kept(&index).0;
+    assert!(rows[0] == 3 && rows[1..].iter().all(|n| *n > 0), "{rows:?}");
+    let conn = crate::archive::open_read(&index).unwrap();
+    let queue = crate::meta_get(&conn, groups::RECOMPUTE_QUEUE).unwrap();
+    assert_eq!(queue.as_deref(), Some("[]"));
+    assert_eq!(check_groups(&conn).unwrap(), GroupCheck::Current);
+    drop(conn);
+    let task = |count, in_sessions| ("codex".to_owned(), "task".to_owned(), count, in_sessions);
+    let plan = ("codex".to_owned(), "plan".to_owned(), 1, 0);
+    assert_eq!(
+        status(&archive),
+        (vec![task(2, 1), plan.clone()], vec![20.0])
+    );
+
+    side_files(
+        &crate::archive::open_write(&index, 16).unwrap(),
+        "('d','codex','task','codex:s')",
+    );
+    archive.events = vec![report(T0 + 1, 30.0)];
+    archive.write("watched", prose("watched", 1, T0 + 1, "another"));
+    assert_eq!(status(&archive), (vec![task(3, 2), plan], vec![30.0]));
 }
