@@ -1463,6 +1463,43 @@ fn replay_waits_for_each_final_file_and_times_only_observed_writes() {
     assert_eq!(delivery.delays, [1.0, 1.5, 2.25]);
 }
 
+/// An append counts as indexed once its own bytes are read, also while a
+/// later one waits, and a file that cannot be read holds nothing back.
+#[test]
+fn the_index_says_through_which_commit_everything_is_read() {
+    let index = rusqlite::Connection::open_in_memory().unwrap();
+    index
+        .execute_batch(
+            "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE stored_chain(input TEXT, chain INTEGER, reads INTEGER, refused INTEGER,
+            failure TEXT, stored INTEGER, seen_to INTEGER, PRIMARY KEY (input, chain));
+        CREATE INDEX stored_chain_unread ON stored_chain(input, chain) WHERE seen_to < stored;
+        ATTACH ':memory:' AS inputs;
+        CREATE TABLE inputs.extent(input TEXT, chain INTEGER, chain_offset INTEGER,
+            length INTEGER, commit_number INTEGER);
+        INSERT INTO meta VALUES ('inputs_commit', '9');
+        INSERT INTO extent VALUES ('a', 1, 0, 10, 5), ('a', 1, 10, 10, 7), ('a', 1, 20, 10, 9),
+            ('refused', 1, 0, 10, 2), ('failed', 1, 0, 10, 3), ('unread', 1, 0, 10, 4);
+        INSERT INTO stored_chain VALUES ('a', 1, 1, 0, '', 30, 10),
+            ('refused', 1, 1, 1, '', 10, 0), ('failed', 1, 1, 0, 'format', 10, 0),
+            ('unread', 1, 0, 0, '', 10, 0);",
+        )
+        .unwrap();
+    let after = |seen: i64| {
+        index
+            .execute(
+                "UPDATE stored_chain SET seen_to = ?1 WHERE input = 'a'",
+                [seen],
+            )
+            .unwrap();
+        appends::read_through(&index).unwrap()
+    };
+    assert_eq!(after(10), 6);
+    assert_eq!(after(20), 8);
+    assert_eq!(after(25), 8);
+    assert_eq!(after(30), 9);
+}
+
 /// A serving run replays on a base or keeps one; it cannot do both, and
 /// a base's index is its own.
 #[test]
