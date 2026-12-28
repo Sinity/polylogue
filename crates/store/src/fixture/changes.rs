@@ -237,7 +237,11 @@ impl crate::archive::writer::ArchiveSender {
                     new.insert(EntryNumber::newest(&conn, &batch.input.id)?)
                 }
             };
-            *newest = EntryNumber::number(*newest, seen.as_ref().map(|seen| seen.seen_at_ms));
+            *newest = EntryNumber::number(
+                *newest,
+                seen.as_ref().map(|seen| seen.seen_at_ms),
+                EntryNumber::digits(&conn)?,
+            );
             let number = *newest;
             if let Op::Append { to, body, .. } = &op {
                 heads.insert(

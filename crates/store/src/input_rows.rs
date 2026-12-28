@@ -53,8 +53,14 @@ impl EntryNumber {
         Ok(Self {
             recorder: HERE,
             sequence: sequence + 1,
-            number: Self::number(Self::newest(conn, input)?, seen_at_ms),
+            number: Self::number(Self::newest(conn, input)?, seen_at_ms, Self::digits(conn)?),
         })
+    }
+
+    /// The last three digits of every number this archive gives.
+    pub fn digits(conn: &Connection) -> Result<i64> {
+        let id: String = conn.scalar("SELECT id FROM inputs.recorder WHERE pk = ?1", [HERE])?;
+        Ok(digits_of(&id))
     }
 
     /// The number of the newest entry of `input`; 0 before the first.
@@ -70,11 +76,21 @@ impl EntryNumber {
     }
 
     /// The number of an entry whose input's newest is `newest`: its time in
-    /// microseconds, raised above that so it orders them even when the clock
-    /// went back. Other inputs have no part in it, so a file captured alone
+    /// milliseconds followed by the archive's three `digits`, raised above
+    /// that by whole milliseconds so it orders them even when the clock went
+    /// back. Two archives that share the newest entry then number their next
+    /// ones apart. Other inputs have no part in it, so a file captured alone
     /// or among others is numbered alike.
-    pub fn number(newest: i64, seen_at_ms: Option<i64>) -> i64 {
-        seen_at_ms.unwrap_or(0).saturating_mul(1000).max(newest + 1)
+    pub fn number(newest: i64, seen_at_ms: Option<i64>, digits: i64) -> i64 {
+        let time = seen_at_ms
+            .unwrap_or(0)
+            .saturating_mul(1000)
+            .saturating_add(digits);
+        if time > newest {
+            time
+        } else {
+            newest + 1 + (digits - (newest + 1)).rem_euclid(1000)
+        }
     }
 
     /// Makes this the last entry this archive recorded.
@@ -83,6 +99,12 @@ impl EntryNumber {
             .execute(params![self.recorder, self.sequence])?;
         Ok(())
     }
+}
+
+/// The three digits that end the numbers the archive `id` gives.
+pub(crate) fn digits_of(id: &str) -> i64 {
+    let hash = polylogue_model::BlobHash::of(id.as_bytes()).0;
+    i64::from(u32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]]) % 1000)
 }
 
 /// What one observation found, with the revision or the chain it names and
