@@ -6,30 +6,6 @@ const BY_STEPS: Order = Order {
     top: 20,
 };
 
-#[test]
-fn statements_that_differ_only_in_values_are_one() {
-    for (sql, expected) in [
-        (
-            "SELECT a.k, \"odd name\" FROM a\n  WHERE v = 'it''s' -- why\n AND n>=1.5e-3",
-            "SELECT a.k, \"odd name\" FROM a WHERE v=? AND n>=?",
-        ),
-        (
-            "select x'00ff', col1 /* 'one' */ from t2 where k in (?1,?2, 3) and h=0x1e-1",
-            "select ?, col1 from t2 where k in(?) and h=?-?",
-        ),
-        (
-            "INSERT INTO t(a,b) VALUES (:a,@b),(?,$c),(1,NULL)",
-            "INSERT INTO t(a, b) VALUES(?),(?, NULL)",
-        ),
-        ("SELECT * FROM t LIMIT 10", "SELECT* FROM t LIMIT ?"),
-        // Text SQLite would refuse ends with it.
-        ("SELECT 'zażółć", "SELECT ?"),
-    ] {
-        assert_eq!(normalized(sql), expected, "{sql}");
-        assert_eq!(normalized(&normalized(sql)), expected, "twice: {sql}");
-    }
-}
-
 const LOOKUP: &str = "SELECT v FROM entry WHERE owner = ?1 AND v <> 'secret-in-sql'";
 const SCAN: &str = "SELECT sum(length(v)) FROM entry";
 

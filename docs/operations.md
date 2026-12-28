@@ -150,7 +150,7 @@ collects the writer report on flush. It may lag during a long pass.
 
 The JSON from `status --details` includes `flight`. Its latency histograms
 count requests through the daemon dispatcher from entry through the send
-attempt. Declared operation and outcome select the row. Bucket i counts wall
+attempt. Declared operation, kind of client (`channel`) and outcome select the row. Bucket i counts wall
 times in [2^i, 2^(i+1)) microseconds, with shorter times in bucket zero and
 overflow in bucket 31. Counters start with the process. The latest 64 samples
 cover missed finite read budgets, unsuccessful or degraded replies, every
@@ -170,6 +170,16 @@ Brief preparation ends early to leave time for delivery. Its separate stop
 and cancellation still charge work to the request. Stage totals include
 repeated visits and give no ordering. The ring stores no supplied request ID,
 argument, binding, SQL or answer text. See [export](testing.md#runtime-diagnostics).
+
+`POLYLOGUE_FLIGHT` on the daemon's process sets how much is recorded: `off`,
+`counters` (the histograms), `samples` (the default, with the samples) or
+`triggered`. With `triggered`, a request that misses its budget or deadline
+asks for a **capture**: the next request of the same operation from the same
+kind of client also keeps its statements, up to 32 with their runs, SQLite
+steps, scan steps, sorts and time. Their SQL holds no literal and no value.
+At most one capture is made every 10 seconds; one that was due sooner is
+counted in `captures_refused` and waits for a later request. The latest 16
+are kept. The slow request itself has no statements, only its sample.
 
 When a paged read with a default or caller-supplied deadline (including a waiting listing) reaches its class budget or fails at its deadline, the daemon writes a slow read record to its journal and recent log (`polylogue status --log`). The record gives the operation, request identifier or a short hash of a caller-supplied identifier, whether the reply failed or was degraded, total daemon time, SQLite steps and the total time in each named stage, longest first. Checkout is named apart from its parts: `waiting for a free reader` when every reader is taken, and `opening a reader connection` when no idle one can be reused. Time a line spends outside its steps' named stages is named after the step's verb (`send`, `note`, `read`), and before the steps `resolving the selection`. Opening the snapshot is measured at its first use. Query history acknowledgements include waiting for the query writer to accept and commit the record. Encoding and sending the final reply have their own stages. A failed send counts as a failure. SQLite steps count virtual machine work. Stage times include any waits within the stage and do not identify their cause. The daemon also keeps the latest 32 slow reads in memory, the record's fields without its statements; `status` returns them as `slow_reads`, and its view shows them under `SLOW READS` with `--details` or `--log`, newest first, in the record's words.
 

@@ -88,7 +88,7 @@ pub fn run(
         ));
     }
     if blocked || tool == ProfileTool::Heaptrack {
-        check_recorder(wrapper).map_err(|e| format!("the profiler fails its own check: {e}"))?;
+        check_recorder(&wrapper).map_err(|e| format!("the profiler fails its own check: {e}"))?;
     }
     let results = workload.run(None, Some(wrapper), None)?;
     report(&results)?;
@@ -165,7 +165,7 @@ fn thread_cpu() -> Duration {
 
 /// Records the planted program as a daemon is recorded, and fails unless
 /// the recording shows what it does.
-fn check_recorder(wrapper: unit::Wrapper) -> Result<(), String> {
+fn check_recorder(wrapper: &unit::Wrapper) -> Result<(), String> {
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let mut command = wrapper.prefix(dir.path(), 0).into_iter();
     let recorder = command.next().ok_or("no recorder")?;
@@ -178,7 +178,7 @@ fn check_recorder(wrapper: unit::Wrapper) -> Result<(), String> {
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
     }
-    if wrapper != unit::Wrapper::Heaptrack {
+    if *wrapper != unit::Wrapper::Heaptrack {
         return read_blocked(&dir.path().join("perf.data-0"))?.check_planted();
     }
     let report = fold_heap(dir.path())?;

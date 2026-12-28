@@ -84,7 +84,30 @@ pub fn main() -> ExitCode {
     polylogue_store::log::set_performance_enabled(
         std::env::var_os("POLYLOGUE_LOG_PERFORMANCE").as_deref() == Some(std::ffi::OsStr::new("1")),
     );
+    // Any other word keeps the usual level: a mistake in a diagnostic
+    // setting must not stop the daemon.
+    if let Some(level) = std::env::var_os("POLYLOGUE_FLIGHT") {
+        match flight_level(&level) {
+            Some(level) => daemon::execution::flight::collect(level),
+            None => polylogue_store::log!(
+                warning,
+                "POLYLOGUE_FLIGHT is off, counters, samples or triggered; recording samples"
+            ),
+        }
+    }
     run_with_writer_profile()
+}
+
+/// What `POLYLOGUE_FLIGHT` asks the daemon to record of its requests.
+fn flight_level(text: &std::ffi::OsStr) -> Option<protocol::status::Collection> {
+    use protocol::status::Collection;
+    Some(match text.to_str()? {
+        "off" => Collection::Off,
+        "counters" => Collection::Counters,
+        "samples" => Collection::Samples,
+        "triggered" => Collection::Triggered,
+        _ => return None,
+    })
 }
 
 fn run_with_writer_profile() -> ExitCode {

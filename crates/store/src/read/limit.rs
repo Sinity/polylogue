@@ -13,6 +13,8 @@ thread_local! {
     /// Counters of this thread's running statements when each began, by
     /// statement, while tracing is enabled.
     static STARTED: RefCell<Vec<(usize, StatementCounters)>> = const { RefCell::new(Vec::new()) };
+    /// Whether the limits this thread makes trace their statements.
+    static TRACING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// SQLite's counters for one statement: virtual machine steps, steps of full
@@ -199,7 +201,7 @@ impl ReadLimit {
             step_stop: Arc::new(AtomicU64::new(u64::MAX)),
             stages: Default::default(),
             stage_changed: Default::default(),
-            statements: crate::log::performance_enabled().then(Default::default),
+            statements: (TRACING.get() || crate::log::performance_enabled()).then(Default::default),
             scopes: Default::default(),
             programs: Default::default(),
         }
@@ -393,6 +395,19 @@ impl ReadLimit {
     pub fn with_statement_costs(mut self) -> Self {
         self.statements.get_or_insert_with(Default::default);
         self
+    }
+
+    /// Runs `work` with every limit this thread makes in it keeping its
+    /// statements' costs when `traced`, without changing process-wide logging.
+    pub fn tracing<T>(traced: bool, work: impl FnOnce() -> T) -> T {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                TRACING.set(self.0);
+            }
+        }
+        let _restore: Restore = Restore(TRACING.replace(traced || TRACING.get()));
+        work()
     }
 
     /// VM steps of completed statements, including short and cached runs.
