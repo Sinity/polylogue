@@ -41,6 +41,24 @@ fn a_transcript_copied_out_of_a_cloud_vm_opens_by_its_page_and_shows_it() {
     let copied = dir.path().join("copied/.claude");
     let transcript = copied.join(format!("projects/-home-user-demo/{SESSION}.jsonl"));
     write(&transcript, TRANSCRIPT);
+    // An agent the session started repeats the session's page in its own
+    // transcript, under the session's ID.
+    let agent = transcript
+        .with_extension("")
+        .join("subagents/agent-h1.jsonl");
+    write(
+        &agent,
+        &format!(
+            "{}\n{}\n",
+            serde_json::json!({"type":"user","uuid":"g1","isSidechain":true,"agentId":"h1",
+                "sessionId":SESSION,"timestamp":"2026-03-04T08:00:04Z","entrypoint":"remote",
+                "message":{"role":"user","content":"Read the parser."}}),
+            serde_json::json!({"type":"attachment","uuid":"g2","parentUuid":"g1",
+                "isSidechain":true,"agentId":"h1","sessionId":SESSION,
+                "timestamp":"2026-03-04T08:00:04Z","entrypoint":"remote",
+                "attachment":{"type":"remote_session_change","url":PAGE}}),
+        ),
+    );
     // What lies beside the transcripts in a VM's home is not all evidence.
     for name in [".credentials.json", ".claude.json", "sessions/371.demo.key"] {
         write(&copied.join(name), "{\"token\":\"synthetic-secret\"}");
@@ -48,10 +66,9 @@ fn a_transcript_copied_out_of_a_cloud_vm_opens_by_its_page_and_shows_it() {
     let _daemon = start_daemon(&env);
 
     let report = import(&env, &copied);
-    assert_eq!(
-        report.imported.as_slice(),
-        std::slice::from_ref(&transcript)
-    );
+    let mut imported = report.imported.clone();
+    imported.sort();
+    assert_eq!(imported, [agent, transcript.clone()]);
 
     let id = format!("claude-code:{SESSION}");
     let environment_spelling = PAGE.replace("session_", "cse_");
