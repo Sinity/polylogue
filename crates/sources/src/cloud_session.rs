@@ -27,6 +27,16 @@ pub const ORIGIN: &str = "cloud-session";
 /// change here changes the rows a parser yields.
 pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("cloud-session", 1);
 
+/// Where the launching program writes: a setting of Polylogue's own, by
+/// default below its state directory.
+pub const ROOT: crate::origin::Root = crate::origin::Root {
+    env: Some("POLYLOGUE_CLOUD_SESSIONS_DIR"),
+    default: ".local/state/polylogue/cloud/sessions",
+};
+/// The program names its files `PROVIDER/SESSION_ID/STORE.jsonl`. Each line
+/// says what it is about, so nothing is read from a name.
+pub(crate) const LOCATIONS: &[&str] = &["**/*.jsonl"];
+
 /// The first JSON object decides, in any version of the schema: a file in one
 /// this build does not read is kept for one that does.
 pub fn recognize_lines(_path: &Path, input: &mut dyn BufRead) -> std::io::Result<bool> {

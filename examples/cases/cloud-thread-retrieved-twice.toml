@@ -1,0 +1,99 @@
+about = "The same history and the same decoded calls retrieved again add no message, no call and no turn"
+
+[[file]]
+name = "history"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000a7/20260304T080500Z-000000000001.jsonl"
+text = '''
+{"schema":"codex-typed-history/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000a7","version":"rust-v0.180.0",
+ "turns":[{"id":"turn-1","status":"Completed","started_at":1772611200,"completed_at":1772611260,"duration_ms":60000,"error":null}],
+ "items":[
+  {"turn_id":"turn-1","started_at_ms":1772611200100,"completed_at_ms":1772611200100,"item":{"type":"user","id":"item-1","client_id":null,"content":[{"text":"Again."}]}},
+  {"turn_id":"turn-1","started_at_ms":1772611200200,"completed_at_ms":1772611200200,"item":{"type":"user","id":"item-2","client_id":null,"content":[{"text":"Again."}]}},
+  {"turn_id":"turn-1","started_at_ms":1772611201000,"completed_at_ms":1772611201500,"unsupported_category":"mcp","item":{"type":"unsupported"}},
+  {"turn_id":"turn-1","started_at_ms":1772611202000,"completed_at_ms":1772611203000,"item":{"type":"file_change","id":"item-3","status":"Completed","changes":[{"kind":"update","path":"notes.md","to":null,"diff":"-a\n+b\n"}]}},
+  {"turn_id":"turn-1","started_at_ms":1772611259000,"completed_at_ms":1772611260000,"item":{"type":"assistant","id":"item-4","text":"Done again.","phase":"FinalAnswer"}}]}'''
+
+[[file]]
+name = "history, described"
+describes = { record = "history", retrieved_at = "2026-03-04T08:05:00Z" }
+
+[[file]]
+name = "calls"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000a7/20260304T080600Z-000000000002.jsonl"
+text = '''{"schema":"codex-mcp-observed/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000a7","status":"inferred_fields","items":[{"ordinal":2,"turn_id":"turn-1","started_at_ms":1772611201000,"completed_at_ms":1772611201500,"category":"mcp","server":"tracker","tool":"search","arguments":{"query":"export"},"content":[{"type":"text","text":"none"}],"structured":null}]}'''
+
+[[file]]
+name = "calls, described"
+describes = { record = "calls", retrieved_at = "2026-03-04T08:06:00Z", base = "history" }
+
+[[file]]
+name = "history again"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000a7/20260305T080500Z-000000000001.jsonl"
+text = '''
+{"schema":"codex-typed-history/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000a7","version":"rust-v0.180.0",
+ "turns":[{"id":"turn-1","status":"Completed","started_at":1772611200,"completed_at":1772611260,"duration_ms":60000,"error":null}],
+ "items":[
+  {"turn_id":"turn-1","started_at_ms":1772611200100,"completed_at_ms":1772611200100,"item":{"type":"user","id":"item-1","client_id":null,"content":[{"text":"Again."}]}},
+  {"turn_id":"turn-1","started_at_ms":1772611200200,"completed_at_ms":1772611200200,"item":{"type":"user","id":"item-2","client_id":null,"content":[{"text":"Again."}]}},
+  {"turn_id":"turn-1","started_at_ms":1772611201000,"completed_at_ms":1772611201500,"unsupported_category":"mcp","item":{"type":"unsupported"}},
+  {"turn_id":"turn-1","started_at_ms":1772611202000,"completed_at_ms":1772611203000,"item":{"type":"file_change","id":"item-3","status":"Completed","changes":[{"kind":"update","path":"notes.md","to":null,"diff":"-a\n+b\n"}]}},
+  {"turn_id":"turn-1","started_at_ms":1772611259000,"completed_at_ms":1772611260000,"item":{"type":"assistant","id":"item-4","text":"Done again.","phase":"FinalAnswer"}}]}'''
+
+[[file]]
+name = "history again, described"
+describes = { record = "history again", retrieved_at = "2026-03-05T08:05:00Z" }
+
+[[file]]
+name = "calls again"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000a7/20260305T080600Z-000000000002.jsonl"
+text = '''{"schema":"codex-mcp-observed/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000a7","status":"inferred_fields","items":[{"ordinal":2,"turn_id":"turn-1","started_at_ms":1772611201000,"completed_at_ms":1772611201500,"category":"mcp","server":"tracker","tool":"search","arguments":{"query":"export"},"content":[{"type":"text","text":"none"}],"structured":null}]}'''
+
+[[file]]
+name = "calls again, described"
+describes = { record = "calls again", retrieved_at = "2026-03-05T08:06:00Z", base = "history again" }
+
+[[way]]
+name = "one retrieval after the other"
+steps = [
+  { write = { file = "history" } }, { write = { file = "history, described" } }, "store",
+  { write = { file = "calls" } }, { write = { file = "calls, described" } }, "store", "restart",
+  { write = { file = "history again" } }, { write = { file = "history again, described" } }, "store",
+  { write = { file = "calls again" } }, { write = { file = "calls again, described" } }, "store",
+]
+
+[facts]
+sessions = ["codex:019b8d99-6900-7000-8000-0000000000a7"]
+
+# The entry nobody could name stays in the archive, not in the session.
+[facts.counts]
+messages = 8
+tool_calls = 2
+events = 10
+
+[[facts.session]]
+id = "codex:019b8d99-6900-7000-8000-0000000000a7"
+holds = [
+  "user: Again.",
+  "user: Again.",
+  'call mcp__tracker__search: {"query":"export"}',
+  "result: none",
+  "call file_change: notes.md",
+  "result",
+  "assistant: Done again.",
+]
+calls = [
+  "mcp__tracker__search: unknown status_field_unreadable",
+  "file_change: ok",
+]
+events = [
+  "task_started",
+  "task_complete",
+  "cloud_snapshot",
+  "cloud_snapshot",
+  "cloud_snapshot",
+  "cloud_snapshot",
+  "cloud_record",
+  "cloud_record",
+  "cloud_record",
+  "cloud_record",
+]

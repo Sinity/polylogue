@@ -300,22 +300,31 @@ struct ParseFacts {
     export_observed: HashMap<(i64, i64), Option<i64>>,
     kinds: HashMap<(i64, i64), HashMap<String, Option<SessionKind>>>,
     chatgpt_starts: HashMap<(i64, i64, String), Option<Timestamp>>,
-    captures: HashMap<i64, bool>,
+    origins: HashMap<i64, String>,
 }
 
 impl ParseFacts {
+    fn origin(&mut self, tx: &Connection, input: i64) -> Result<&str> {
+        Ok(match self.origins.entry(input) {
+            std::collections::hash_map::Entry::Occupied(known) => known.into_mut(),
+            std::collections::hash_map::Entry::Vacant(unknown) => unknown.insert(
+                tx.prepare_cached("SELECT origin FROM input_key WHERE pk=?1")?
+                    .query_row([input], |row| row.get(0))?,
+            ),
+        })
+    }
+
     /// Whether an input is a browser capture, whose repeats of other
     /// sources' turns are marked (`summary::duplicates`).
     fn is_capture(&mut self, tx: &Connection, input: i64) -> Result<bool> {
-        if let Some(&capture) = self.captures.get(&input) {
-            return Ok(capture);
-        }
-        let origin: String = tx
-            .prepare_cached("SELECT origin FROM input_key WHERE pk=?1")?
-            .query_row([input], |row| row.get(0))?;
-        let capture = origin == crate::summary::duplicates::CAPTURE;
-        self.captures.insert(input, capture);
-        Ok(capture)
+        Ok(self.origin(tx, input)? == crate::summary::duplicates::CAPTURE)
+    }
+
+    /// Whether an input is a retrieved record of a cloud session. The
+    /// records of one session repeat its items, each as the item stood when
+    /// the record was made.
+    fn is_cloud_snapshot(&mut self, tx: &Connection, input: i64) -> Result<bool> {
+        Ok(self.origin(tx, input)? == polylogue_sources::cloud_snapshot::ORIGIN)
     }
 
     fn recency(&mut self, tx: &Connection, input: i64, chain: i64) -> Result<i64> {
@@ -622,7 +631,7 @@ impl<'c> CompositionWork<'_, 'c> {
             names_without_id: _,
             hook_rows: _,
             named_sessions: _,
-            newly_stated,
+            remarked,
             links,
             origin_links,
             documents,
@@ -750,10 +759,10 @@ impl<'c> CompositionWork<'_, 'c> {
         for session in session_work {
             self.settle_session(&session)?;
         }
-        for stated in newly_stated {
+        for stated in remarked {
             let shown = self.reducer.ids.session(&stated)?;
             if let Some(pk) = self.session_pk(&shown)? {
-                self.context.changes.newly_stated(pk);
+                self.context.changes.remarked(pk);
             }
         }
         // Whatever composition found changed or unchanged in their rows,
@@ -1165,9 +1174,10 @@ impl<'c> CompositionWork<'_, 'c> {
         Ok(())
     }
 
-    /// The background outcome the parses of a session state for a call:
-    /// each input's newest chain's last statement, then route precedence,
-    /// then the first input ID.
+    /// What the parses of a session state of a call's outcome beside its
+    /// result: each input's newest chain's last statement, then route
+    /// precedence, then the first input ID. Readings of the call's own item
+    /// are taken together.
     fn background_outcome(
         &mut self,
         session: &str,
@@ -1207,15 +1217,29 @@ impl<'c> CompositionWork<'_, 'c> {
         self.reducer
             .facts
             .keep_newest_chains(self.context.tx, &mut found, |o| (o.0, o.1))?;
-        let best = found.into_iter().min_by(|a, b| {
+        found.sort_by(|a, b| {
             (FieldGroup::Content.rank(a.4), &a.3, std::cmp::Reverse(a.2)).cmp(&(
                 FieldGroup::Content.rank(b.4),
                 &b.3,
                 std::cmp::Reverse(b.2),
             ))
         });
-        best.map(|(.., body)| Ok(serde_json::from_str(&body)?))
-            .transpose()
+        let mut stated = found
+            .iter()
+            .map(|(.., body)| serde_json::from_str::<polylogue_model::BackgroundUpdate>(body));
+        let Some(first) = stated.next().transpose()? else {
+            return Ok(None);
+        };
+        if !first.of_item {
+            return Ok(Some(first));
+        }
+        // Several records can each give a reading of the call's own item.
+        let mut readings = vec![first];
+        for reading in stated {
+            readings.push(reading?);
+        }
+        readings.retain(|reading| reading.of_item);
+        Ok(polylogue_model::statement::call_reading(readings))
     }
 
     /// Composes one shown document from the available source versions.
@@ -1386,8 +1410,9 @@ impl Pairing {
     }
 
     /// The pairing of a call with its first result, a (message ID, block
-    /// index, what the result block says, message time), and with the
-    /// outcome learned after it for a call run in the background, which wins.
+    /// index, what the result block says, message time), and with what was
+    /// learned of its outcome beside that, which wins: after it, for a call
+    /// run in the background, or from all records of the call's own item.
     fn of(
         result: Option<(String, i64, Option<ResultOutcome>, Option<i64>)>,
         background: Option<&polylogue_model::BackgroundUpdate>,
@@ -1422,8 +1447,8 @@ impl Pairing {
         {
             columns.reason = None;
         }
-        columns.background =
-            background.is_some() || columns.reason.as_deref() == Some("running_in_background");
+        columns.background = background.is_some_and(|update| !update.of_item)
+            || columns.reason.as_deref() == Some("running_in_background");
         columns
     }
 

@@ -217,9 +217,9 @@ fn an_origin_claims_a_located_file_by_its_first_bytes() {
         "rollout-2026-11-21T10-34-04-019a0000-0000-7000-8000-0000000000aa.jsonl",
         "not json\n",
     );
-    assert!(claude.claims(&transcript).unwrap());
-    assert!(!claude.claims(&broken).unwrap());
-    assert!(codex.claims(&rollout).unwrap());
+    assert_eq!(claude.claims(&transcript).unwrap(), Claim::Taken);
+    assert_eq!(claude.claims(&broken).unwrap(), Claim::OtherFormat);
+    assert_eq!(codex.claims(&rollout).unwrap(), Claim::Taken);
     assert!(
         claude
             .claims(&dir.join("5f0c1d2e-0000-4000-8000-00000000000c.jsonl"))

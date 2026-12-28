@@ -463,6 +463,26 @@ macro_rules! parts {
 
 type RecognizeLines = fn(&Path, &mut dyn std::io::BufRead) -> std::io::Result<bool>;
 
+/// Whether an origin takes a file found at one of its locations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Claim {
+    Taken,
+    /// What the file holds is not of the origin's format.
+    OtherFormat,
+    /// The file is not read for this reason, which a later delivery can end.
+    Withheld(&'static str),
+}
+
+/// How files are read that arrive with a description beside each.
+pub struct DescribedFiles {
+    /// The file that a description at this path is about: it is looked at
+    /// again when its description arrives.
+    pub described: fn(&Path) -> Option<PathBuf>,
+    /// Why neither the file at this path nor its description is read, or
+    /// `None` when they agree.
+    pub withheld: fn(&Path) -> std::io::Result<Option<&'static str>>,
+}
+
 /// One origin's whole declaration: where its files live, how they are
 /// recognized, parsed, resumed and collected.
 pub struct OriginSpec {
@@ -491,6 +511,8 @@ pub struct OriginSpec {
     pub recognize: fn(&Path, &crate::document::Head<'_>) -> bool,
     /// For line formats whose valid records may follow unreadable ones.
     recognize_lines: Option<RecognizeLines>,
+    /// For files that are read only with the description beside them.
+    pub described_files: Option<DescribedFiles>,
     /// For JSON documents, inspect their shape when the prefix is inconclusive.
     pub recognize_shape: bool,
     /// The parser for one input, which also says whether the input is read
@@ -757,15 +779,27 @@ impl OriginSpec {
 
     /// Whether this origin claims a file found at one of its locations: a
     /// row dump, or a file its provider names by the ID it records, by the
-    /// location alone (capture names or refuses it); any other file when
-    /// its content identifies the declared format. A read failure is returned
-    /// to the caller. Discovery and capture both use it.
-    pub fn claims(&self, path: &Path) -> std::io::Result<bool> {
+    /// location alone (capture names or refuses it); a file delivered with a
+    /// description when the two agree; any other file when its content
+    /// identifies the declared format. A read failure is returned to the
+    /// caller. Discovery and capture both use it.
+    pub fn claims(&self, path: &Path) -> std::io::Result<Claim> {
         if self.is_row_dump(path)
             || matches!(self.input_identity, InputIdentity::ProviderId(id) if (id.named)(path))
         {
-            return Ok(true);
+            return Ok(Claim::Taken);
         }
+        if let Some(files) = &self.described_files {
+            return Ok((files.withheld)(path)?.map_or(Claim::Taken, Claim::Withheld));
+        }
+        Ok(if self.holds_its_format(path)? {
+            Claim::Taken
+        } else {
+            Claim::OtherFormat
+        })
+    }
+
+    fn holds_its_format(&self, path: &Path) -> std::io::Result<bool> {
         use crate::document::{Head, Kind, Shape, read_head};
         use std::io::Seek;
 
@@ -900,6 +934,7 @@ const LIVE: OriginSpec = OriginSpec {
     capture: Capture::Bytes,
     recognize: recognizes_nothing,
     recognize_lines: None,
+    described_files: None,
     recognize_shape: false,
     open: opens_nothing,
     quota: None,
@@ -1566,9 +1601,28 @@ pub static ORIGINS: &[OriginSpec] = &[
         },
         name: crate::cloud_session::ORIGIN,
         parts: parts!(crate::cloud_session::PART),
+        route: Route::Recorded,
+        root: crate::cloud_session::ROOT,
+        locations: crate::cloud_session::LOCATIONS,
         recognize_lines: Some(crate::cloud_session::recognize_lines),
         open: crate::cloud_session::open,
-        ..IMPORTED
+        ..LIVE
+    },
+    OriginSpec {
+        // Its files say whose they are only with the description beside
+        // them, which an import does not look for.
+        import: Import::NOT_IMPORTED,
+        name: crate::cloud_snapshot::ORIGIN,
+        parts: parts!(crate::cloud_snapshot::PART),
+        route: Route::Capture,
+        root: crate::cloud_snapshot::ROOT,
+        locations: crate::cloud_snapshot::LOCATIONS,
+        described_files: Some(DescribedFiles {
+            described: crate::cloud_snapshot::described,
+            withheld: crate::cloud_snapshot::withheld,
+        }),
+        open: crate::cloud_snapshot::open,
+        ..LIVE
     },
     OriginSpec {
         import: Import {

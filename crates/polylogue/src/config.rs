@@ -460,8 +460,19 @@ struct FileConfig {
     /// The directory Polylogue's state directory is under, in place of
     /// `$XDG_STATE_HOME`.
     state_home: Option<PathBuf>,
+    cloud: Option<CloudFile>,
     http: Option<HttpFile>,
     day: Option<DayFile>,
+}
+/// Where another program leaves what it retrieved of coding sessions that
+/// run at a provider.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CloudFile {
+    /// `hosted-session/1` files.
+    sessions: Option<PathBuf>,
+    /// The providers' own records, each with a description beside it.
+    snapshots: Option<PathBuf>,
 }
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -679,14 +690,43 @@ impl Client {
             let dir = setting.resolve(&paths.home, &tool_dirs, tool_setting);
             tool_dirs.insert(variable.to_string(), dir);
         }
-        tool_dirs.insert(
-            state_variable.to_owned(),
-            state_home.unwrap_or_else(|| paths.archive_state_home(&archive)),
-        );
+        let state_home = state_home.unwrap_or_else(|| paths.archive_state_home(&archive));
+        // The file's own word, then the variable, then a directory below the
+        // state directory this archive uses.
+        let mut named = BTreeSet::new();
+        let cloud = file.cloud.unwrap_or_default();
+        for (root, configured, default) in [
+            (
+                polylogue_sources::cloud_session::ROOT,
+                cloud.sessions,
+                "sessions",
+            ),
+            (
+                polylogue_sources::cloud_snapshot::ROOT,
+                cloud.snapshots,
+                "snapshots",
+            ),
+        ] {
+            let variable = root.env.expect("a setting has a variable");
+            if let Some(path) = configured {
+                tool_dirs.insert(variable.to_owned(), absolute(path, &base));
+            }
+            match tool_dirs.get(variable) {
+                Some(directory) => {
+                    named.insert(directory.clone());
+                }
+                None => {
+                    let state = state_home.join(polylogue_sources::origin::STATE_DIR);
+                    tool_dirs.insert(variable.to_owned(), state.join("cloud").join(default));
+                }
+            }
+        }
+        tool_dirs.insert(state_variable.to_owned(), state_home);
         let client = Self {
             roots: polylogue_engine::Roots {
                 home: paths.home.clone(),
                 tool_dirs,
+                named,
             },
             programs: process
                 .environment

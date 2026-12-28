@@ -692,11 +692,14 @@ impl Capture {
         // metadata event then comes from a parent watch, or from the
         // recovered path, without the active-root flag. Only a new walk
         // can replace the published coverage and clear the walk failure.
+        // A directory on the way to an unreadable path that appears can
+        // bring that path with it.
         self.walk_wanted |= changes.full
-            || changes
-                .paths
-                .iter()
-                .any(|path| self.unreadable.contains(path));
+            || changes.paths.iter().any(|path| {
+                self.unreadable
+                    .iter()
+                    .any(|unreadable| unreadable.starts_with(path))
+            });
         let mut errors = changes.errors;
         let refreshed = retry_watch || due || changes.full || !changes.paths.is_empty();
         if refreshed {

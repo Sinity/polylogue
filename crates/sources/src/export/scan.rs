@@ -54,6 +54,20 @@ pub(crate) fn scan_array_or_values(
     reader.end()
 }
 
+/// The field `name` of the document's first object, by which a caller can
+/// tell which reader the document needs. The input is then read from its
+/// beginning again.
+pub(crate) fn first_field(
+    reader: &mut dyn super::Input,
+    name: &str,
+) -> Result<Option<Json>, ScanError> {
+    let value = Reader::new(&mut *reader)?.field(name)?;
+    reader
+        .rewind()
+        .map_err(|error| ScanError::Input(serde_json::Error::io(error)))?;
+    Ok(value)
+}
+
 /// A named array, with the rest of the document as metadata.
 pub(crate) fn scan_nested(
     reader: impl Read,

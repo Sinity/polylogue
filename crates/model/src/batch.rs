@@ -329,6 +329,11 @@ pub struct BackgroundUpdate {
     /// Where the task's full output was written, when the notice says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_file: Option<String>,
+    /// A reading of the call's own item, which the agent waited for, and not
+    /// of a task that went on without it. The readings different records
+    /// give of one item complete each other.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub of_item: bool,
 }
 
 /// Where a message sits in its session. A session reads in this order:

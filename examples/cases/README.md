@@ -33,6 +33,10 @@ without facts are errors.
   `after = NAME` the contents follow those of an earlier entry. A second
   entry with the same `at` is the file saved later. A file under `exports/`
   is imported.
+  In place of `at` and contents, `describes = { record, retrieved_at, base,
+  with }` is the description beside a retrieved record of a cloud session,
+  which names that entry's session and digest, the digest of the entry `base`
+  it was made from, and the further keys of `with`.
 - `[[note]]` (`name`, `about`, `text`) and `[[brief]]` (`name`, `session`,
   `text`): what is written into the archive itself, at its step or when the
   files are complete. A brief was sent and delivered.
@@ -84,7 +88,11 @@ without facts are errors.
   `notes` (`"ABOUT: TEXT"`) and `briefs` (`"SESSION: TEXT"`) list what was
   authored, in the order of its time.
 - `[[facts.session]]`: `id` and any of `title`, `texts`, `with_parents`,
-  `events` and `responses` (how many its own usage sums).
+  `events` and `responses` (how many its own usage sums). `holds` lists its
+  own messages block by block (`user: TEXT`, `assistant: TEXT`, `thought:
+  TEXT`, `call TOOL: COMMAND`, `result: OUTPUT`, `missing: WHAT`), and `calls`
+  how each call ended (`TOOL: OUTCOME REASON exit CODE N ms in DIRECTORY`,
+  without what is unknown).
 - `[facts.counts]`: `messages`, `tool_calls`, `events`.
 - `[facts.usage]`: what `measure usage` sums over every session, `responses`,
   `input_tokens`, `output_tokens` and `api_cost_nusd` (in nano-USD).

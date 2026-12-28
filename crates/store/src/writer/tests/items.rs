@@ -773,6 +773,7 @@ fn settling_an_old_call_rewrites_none_of_its_session_lines() {
                 reason: Some(ErrorReason::ExitCode(1)),
             },
             output_file: None,
+            of_item: false,
         };
         let mut next = message("next", Role::User, "new question");
         next.at = Timestamp::from_unix_ms(100_000);

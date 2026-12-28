@@ -26,6 +26,7 @@ blake3 = { workspace = true, optional = true }
 clap = { workspace = true, optional = true, features = ["derive"] }
 command-surface.workspace = true
 crossbeam-channel = { workspace = true, optional = true }
+hex.workspace = true
 libc.workspace = true
 notify = { workspace = true, optional = true }
 polylogue-engine = { workspace = true, optional = true, features = ["faults", "fixture"] }
@@ -37,6 +38,7 @@ polylogue-store = { workspace = true, optional = true, features = ["faults", "fi
 rusqlite = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json.workspace = true
+sha2 = "0.10"
 tempfile.workspace = true
 toml = { workspace = true, optional = true }
 workspace-hack = { version = "0.1", path = "../workspace-hack" }

@@ -4,6 +4,7 @@
 
 use super::{ScanError, ScanStats};
 use crate::document::BYTE_ORDER_MARK;
+use polylogue_model::Json;
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
 use std::io::{self, BufRead, BufReader, Read};
@@ -113,6 +114,26 @@ impl<R: Read> Reader<R> {
             reader.mark(b":", "`:`")?;
             each(reader, key)
         })
+    }
+
+    /// The value of the field `name` of the object that follows. Reads no
+    /// further than that value.
+    pub(super) fn field(&mut self, name: &str) -> Result<Option<Json>, ScanError> {
+        self.mark(b"{", "an object")?;
+        if self.peek()? == Some(b'}') {
+            return Ok(None);
+        }
+        loop {
+            let key = self.key()?;
+            self.mark(b":", "`:`")?;
+            if key == name {
+                return self.value().map(Some);
+            }
+            self.skip()?;
+            if self.mark(b",}", "`,` or `}`")? == b'}' {
+                return Ok(None);
+            }
+        }
     }
 
     fn collection(

@@ -1773,6 +1773,7 @@ impl Parser for ClaudeCode {
                         call_id,
                         outcome,
                         output_file,
+                        of_item: false,
                     });
                 }
                 self.event(parser_state, decoded, "queue", out)

@@ -22,6 +22,7 @@ pub(crate) mod chatgpt_space;
 pub(crate) mod claude_ai;
 pub mod claude_code;
 pub mod cloud_session;
+pub mod cloud_snapshot;
 pub mod codex;
 pub(crate) mod codex_cloud;
 pub mod content_ids;
@@ -58,7 +59,7 @@ pub(crate) mod tracelab;
 mod walk;
 
 pub use lines::Record;
-pub use origin::{Arrival, Capture, InputIdentity, ORIGINS, OriginSpec, Root, Support};
+pub use origin::{Arrival, Capture, Claim, InputIdentity, ORIGINS, OriginSpec, Root, Support};
 pub use parse::{
     BackgroundUpdate, DocumentParser, ExtractedBlob, MessageRow, Output, Parse, ParseError,
     ParseStep, Parser, run,

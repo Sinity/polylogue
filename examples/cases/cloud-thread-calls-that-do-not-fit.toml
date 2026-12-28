@@ -1,0 +1,104 @@
+about = "A decoded call that names no unread entry of its history, or whose history is not there, stays at its own time, and a record in an unknown format is only named"
+
+[[file]]
+name = "history"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000a5/20260304T080500Z-000000000001.jsonl"
+text = '''
+{"schema":"codex-typed-history/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000a5","version":"rust-v0.180.0",
+ "turns":[{"id":"turn-1","status":"Completed","started_at":1772611200,"completed_at":1772611260,"duration_ms":60000,"error":null}],
+ "items":[
+  {"turn_id":"turn-1","started_at_ms":1772611200000,"completed_at_ms":1772611200000,"item":{"type":"user","id":"item-1","client_id":null,"content":[{"text":"Look it up."}]}},
+  {"turn_id":"turn-1","started_at_ms":1772611210000,"completed_at_ms":1772611211000,"item":{"type":"command","id":"item-2","command":"ls","cwd":"/workspace/app","output":"notes.md","duration_ms":1000,"exit_code":0,"source":"Agent","status":"Completed"}},
+  {"turn_id":"turn-1","started_at_ms":1772611220000,"completed_at_ms":1772611221000,"unsupported_category":"mcp","item":{"type":"unsupported"}},
+  {"turn_id":"turn-1","started_at_ms":1772611259000,"completed_at_ms":1772611260000,"item":{"type":"assistant","id":"item-3","text":"Done.","phase":"FinalAnswer"}}]}'''
+
+[[file]]
+name = "history, described"
+describes = { record = "history", retrieved_at = "2026-03-04T08:05:00Z" }
+
+# The first names the command, the second ended at another moment than the
+# entry in its place, and the third names no entry of the history.
+[[file]]
+name = "calls"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000a5/20260304T080600Z-000000000002.jsonl"
+text = '''
+{"schema":"codex-mcp-observed/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000a5","status":"inferred_fields",
+ "items":[
+  {"ordinal":1,"turn_id":"turn-1","started_at_ms":1772611210000,"completed_at_ms":1772611211000,"category":"mcp","server":"tracker","tool":"one","arguments":{},"content":[],"structured":null},
+  {"ordinal":2,"turn_id":"turn-1","started_at_ms":1772611220000,"completed_at_ms":1772611225000,"category":"mcp","server":"tracker","tool":"two","arguments":{},"content":[],"structured":null},
+  {"ordinal":9,"turn_id":"turn-1","started_at_ms":1772611230000,"completed_at_ms":1772611231000,"category":"mcp","server":"tracker","tool":"three","arguments":{},"content":[],"structured":null}]}'''
+
+[[file]]
+name = "calls, described"
+describes = { record = "calls", retrieved_at = "2026-03-04T08:06:00Z", base = "history" }
+
+# This one fits the entry, and says it was decoded from another history.
+[[file]]
+name = "calls of another history"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000a5/20260304T080700Z-000000000003.jsonl"
+text = '''
+{"schema":"codex-mcp-observed/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000a5","status":"inferred_fields",
+ "items":[
+  {"ordinal":2,"turn_id":"turn-1","started_at_ms":1772611220000,"completed_at_ms":1772611221000,"category":"mcp","server":"tracker","tool":"four","arguments":{},"content":[],"structured":null}]}'''
+
+[[file]]
+name = "calls of another history, described"
+describes = { record = "calls of another history", retrieved_at = "2026-03-04T08:07:00Z", with = { base_digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000" } }
+
+[[file]]
+name = "another format"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000a5/20260304T080800Z-000000000004.jsonl"
+text = '''{"schema":"codex-opaque-tools/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000a5","items":[{"ordinal":2,"value":"AAEC"}]}'''
+
+[[file]]
+name = "another format, described"
+describes = { record = "another format", retrieved_at = "2026-03-04T08:08:00Z", base = "history" }
+
+# Of another thread nothing else has arrived.
+[[file]]
+name = "alone"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000a6/20260304T080800Z-000000000005.jsonl"
+text = '''{"schema":"codex-opaque-tools/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000a6","items":[]}'''
+
+[[file]]
+name = "alone, described"
+describes = { record = "alone", retrieved_at = "2026-03-04T08:08:00Z" }
+
+[[way]]
+name = "the history last"
+steps = [
+  { write = { file = "another format" } }, { write = { file = "another format, described" } }, "store",
+  { write = { file = "calls of another history" } }, { write = { file = "calls of another history, described" } }, "store",
+  { write = { file = "calls" } }, { write = { file = "calls, described" } }, "store",
+  { write = { file = "alone" } }, { write = { file = "alone, described" } }, "store",
+  { write = { file = "history" } }, { write = { file = "history, described" } }, "store",
+]
+
+[facts]
+# The other thread is there, with nothing that is read.
+sessions = [
+  "codex:019b8d99-6900-7000-8000-0000000000a5",
+  "codex:019b8d99-6900-7000-8000-0000000000a6",
+]
+
+[[facts.session]]
+id = "codex:019b8d99-6900-7000-8000-0000000000a5"
+holds = [
+  "user: Look it up.",
+  "call exec_command: ls",
+  "result: notes.md",
+  "call mcp__tracker__one: {}",
+  "result",
+  "missing: MCP tool call",
+  "call mcp__tracker__four: {}",
+  "result",
+  "call mcp__tracker__two: {}",
+  "result",
+  "call mcp__tracker__three: {}",
+  "result",
+  "assistant: Done.",
+]
+
+[[facts.session]]
+id = "codex:019b8d99-6900-7000-8000-0000000000a6"
+events = ["cloud_snapshot", "cloud_record"]

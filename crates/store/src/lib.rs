@@ -26,6 +26,7 @@ pub mod cancellation;
 mod cell;
 mod change_summary;
 pub(crate) mod chat_turns;
+pub mod cloud;
 mod commit_positions;
 pub mod completion;
 mod container_members;

@@ -77,8 +77,8 @@ pub struct ScanStats {
 
 pub use scan::scan;
 pub(crate) use scan::{
-    FieldShape, scan_array_or_nested, scan_array_or_object, scan_array_or_values, scan_map,
-    scan_nested, scan_nested_unique, scan_objects, scan_path,
+    FieldShape, first_field, scan_array_or_nested, scan_array_or_object, scan_array_or_values,
+    scan_map, scan_nested, scan_nested_unique, scan_objects, scan_path,
 };
 pub use state::MemoryState;
 

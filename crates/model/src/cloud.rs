@@ -11,10 +11,16 @@
 //! A line states what its writer observed. A field it leaves out stays
 //! unknown and keeps the writer's reason; a value two lines state
 //! differently is a [`Conflict`], and neither stands.
+//!
+//! What was said in a session is in the provider's own record of it. A
+//! program can retrieve that record and leave a [`Snapshot`] beside it, a
+//! description in the format `hosted-snapshot/1`.
 
 mod join;
 mod line;
 mod receipt;
+mod snapshot;
+pub mod thread;
 
 pub use join::{CloudSession, Conflict, Store};
 pub use line::{
@@ -22,6 +28,10 @@ pub use line::{
     PullRequest, Turn,
 };
 pub use receipt::{Counted, Measured, Receipt, ReportedAmount, Scope, Unpriceable};
+pub use snapshot::{
+    CLOUD_RECORD_EVENT, CLOUD_SNAPSHOT_EVENT, Completeness, Extent, IN_PROGRESS, OpenTurn,
+    RecordFile, SNAPSHOT_SCHEMA, SNAPSHOT_SCHEMA_NAME, Snapshot,
+};
 
 use crate::{SessionId, is_uuid, session_url_of};
 

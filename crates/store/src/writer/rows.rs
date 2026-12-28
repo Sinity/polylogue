@@ -135,6 +135,9 @@ pub(crate) fn write_append(
         p,
         touched,
     )?;
+    if b.input.format == polylogue_sources::cloud_snapshot::ORIGIN {
+        touched.remarked.extend(p.rows.stated_sessions());
+    }
     crate::unexpected_fields::write(tx, input_pk, chain, p)?;
     let latest_revision = crate::parse_state::latest_revision(w.inputs, &b.input.id, chain)?;
     // A replacement can change names without moving the parser cursor.

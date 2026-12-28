@@ -1986,6 +1986,7 @@ struct Candidate<'a> {
     header: Rc<MessageHeader>,
     kind: Option<SessionKind>,
     observed: Option<i64>,
+    fullness: Option<compose::Fullness>,
 }
 
 impl Candidate<'_> {
@@ -2048,6 +2049,7 @@ impl Candidate<'_> {
             session: &self.header.session,
             observed: self.observed,
             completion: self.statement.completion,
+            fullness: self.fullness,
             hash: &self.statement.hash,
             blocks: match &self.header.sparse {
                 Some(summary) => summary.blocks.as_ref().map(|hash| hash.as_slice()),
@@ -2505,6 +2507,42 @@ impl<'c> Reducer<'c> {
         Ok(false)
     }
 
+    /// Finds how full each reading of a cloud session's item is, where
+    /// records of the session disagree on it.
+    fn measure_readings(
+        &mut self,
+        candidates: &mut [Candidate<'_>],
+        versions: &SparseVersions<'_>,
+    ) -> Result<()> {
+        let mut readings = Vec::new();
+        for (n, candidate) in candidates.iter().enumerate() {
+            if self
+                .facts
+                .is_cloud_snapshot(self.conn, candidate.statement.input_pk)?
+            {
+                readings.push(n);
+            }
+        }
+        if readings
+            .windows(2)
+            .all(|pair| candidates[pair[0]].statement.hash == candidates[pair[1]].statement.hash)
+        {
+            return Ok(());
+        }
+        let mut known = HashMap::new();
+        for n in readings {
+            let fullness = match known.entry(candidates[n].statement.hash.clone()) {
+                std::collections::hash_map::Entry::Occupied(found) => *found.get(),
+                std::collections::hash_map::Entry::Vacant(unknown) => {
+                    let body = self.body(candidates[n].statement, versions)?;
+                    *unknown.insert(compose::Fullness::of(&body.message.blocks))
+                }
+            };
+            candidates[n].fullness = Some(fullness);
+        }
+        Ok(())
+    }
+
     /// Resolve a message at the accepted statement set before changing its row.
     fn reduce_message<'a>(
         &mut self,
@@ -2569,8 +2607,10 @@ impl<'c> Reducer<'c> {
                     header,
                     kind: self.facts.kind(tx, existing)?,
                     observed: self.facts.export_activity_at(tx, existing)?,
+                    fullness: None,
                 });
             }
+            self.measure_readings(&mut candidates, &versions)?;
             let owner = if id.starts_with("chatgpt:")
                 && candidates
                     .iter()

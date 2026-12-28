@@ -22,7 +22,10 @@
 //! depends only on the stored rows, never on which input arrived first.
 //! Hermes' snapshot has no shared ID for a plain text message. Only unique,
 //! identical message content in the same order pairs with the state database.
+//! What the records retrieved of a cloud session repeat is found with the
+//! order of that session ([`super::assembly`]).
 
+use super::assembly::Assembly;
 use crate::Result;
 use polylogue_model::Block;
 use rusqlite::{Connection, params};
@@ -35,6 +38,7 @@ const PAGE_TEXT: &str = "page_text";
 /// The route of an export's message.
 const EXPORT: &str = "export";
 const HERMES_SNAPSHOT: &str = "hermes-snapshot";
+const CLOUD_SNAPSHOT: &str = polylogue_sources::cloud_snapshot::ORIGIN;
 const HERMES_DATABASE: &str = "hermes";
 
 /// Why the export's message is shown over a page-text capture's.
@@ -81,19 +85,75 @@ struct Reply {
 }
 
 /// A repeated message's shown message and why that one is shown.
-type Mark = (String, &'static str);
+pub(super) type Mark = (String, &'static str);
 /// A message, and its new mark (`None`: shown).
 pub(super) type Change = (i64, Option<Mark>);
 
-/// The session's messages whose repeat mark changes, each with its new one.
-pub(super) fn compute(conn: &Connection, session_pk: i64) -> Result<Vec<Change>> {
+/// The formats whose inputs can repeat what another input of their session
+/// holds without a shared ID. Which of them state a session is one look at
+/// its few inputs, not at its messages.
+#[derive(Default)]
+struct Repeating {
+    capture: bool,
+    hermes_snapshot: bool,
+    cloud_snapshot: bool,
+}
+
+impl Repeating {
+    fn of(conn: &Connection, session_pk: i64) -> Result<Self> {
+        // CROSS JOIN keeps the session's inputs the outer loop; the planner
+        // would otherwise scan every input of the format.
+        // The session's stated IDs include the copies shown as it, whose
+        // parses name the copy.
+        let mut statement = conn.prepare_cached(
+            "SELECT DISTINCT r.origin FROM session_name x
+             CROSS JOIN session_parse p ON p.session_id = x.stated_id
+             CROSS JOIN input_key r ON r.pk = p.input_pk
+             WHERE x.session_pk = ?1 AND r.origin IN (?2, ?3, ?4)",
+        )?;
+        let mut rows = statement.query(params![
+            session_pk,
+            CAPTURE,
+            HERMES_SNAPSHOT,
+            CLOUD_SNAPSHOT
+        ])?;
+        let mut found = Self::default();
+        while let Some(row) = rows.next()? {
+            match row.get::<_, String>(0)?.as_str() {
+                CAPTURE => found.capture = true,
+                HERMES_SNAPSHOT => found.hermes_snapshot = true,
+                _ => found.cloud_snapshot = true,
+            }
+        }
+        Ok(found)
+    }
+}
+
+/// The session's messages whose repeat mark changes, each with its new one,
+/// and the order of a session whose records list its messages.
+pub(super) fn compute(
+    conn: &Connection,
+    session_pk: i64,
+) -> Result<(Vec<Change>, Option<Assembly>)> {
     let marked: HashMap<i64, (String, Option<String>)> = conn
         .prepare_cached(
             "SELECT pk, duplicate_of, duplicate_reason FROM message INDEXED BY message_marked WHERE session_pk = ?1 AND duplicate_of IS NOT NULL",
         )?
         .query_map([session_pk], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
         .collect::<rusqlite::Result<_>>()?;
-    let wanted = repeated(conn, session_pk)?;
+    let formats = Repeating::of(conn, session_pk)?;
+    let mut wanted = HashMap::new();
+    let mut assembly = None;
+    if formats.cloud_snapshot {
+        assembly = Assembly::of(conn, session_pk)?;
+        wanted.extend(assembly.iter_mut().flat_map(Assembly::take_marks));
+    }
+    if formats.hermes_snapshot {
+        let pairs = hermes(conn, session_pk)?.into_iter();
+        wanted.extend(pairs.map(|(pk, of)| (pk, (of, HERMES_REASON))));
+    } else if formats.capture {
+        wanted.extend(captured(conn, session_pk)?);
+    }
     let mut changed: Vec<Change> = marked
         .keys()
         .filter(|pk| !wanted.contains_key(pk))
@@ -110,7 +170,7 @@ pub(super) fn compute(conn: &Connection, session_pk: i64) -> Result<Vec<Change>>
             .map(|(pk, mark)| (pk, Some(mark))),
     );
     changed.sort_unstable();
-    Ok(changed)
+    Ok((changed, assembly))
 }
 
 pub(super) fn apply(tx: &Connection, marks: &[Change]) -> Result<()> {
@@ -124,32 +184,10 @@ pub(super) fn apply(tx: &Connection, marks: &[Change]) -> Result<()> {
     Ok(())
 }
 
-/// Each repeated message of the session, with the message it repeats.
-fn repeated(conn: &Connection, session_pk: i64) -> Result<HashMap<i64, Mark>> {
+/// The turns of a session with a capture that another input repeats, each
+/// message with the one it repeats.
+fn captured(conn: &Connection, session_pk: i64) -> Result<HashMap<i64, Mark>> {
     let mut wanted = HashMap::new();
-    // Through the inputs parsed into the session, not its messages: a
-    // session without a capture input costs one look at its few inputs.
-    // CROSS JOIN keeps the session's inputs the outer loop; the planner
-    // would otherwise scan every input of the format.
-    // The session's stated IDs include the copies shown as it, whose
-    // parses name the copy.
-    let origin: Option<String> = conn
-        .prepare_cached(
-            "SELECT (SELECT r.origin FROM session_name x CROSS JOIN session_parse p ON p.session_id = x.stated_id
-                     CROSS JOIN input_key r ON r.pk = p.input_pk
-                     WHERE x.session_pk = ?1 AND r.origin IN (?2, ?3) LIMIT 1)",
-        )?
-        .query_row(params![session_pk, CAPTURE, HERMES_SNAPSHOT], |r| r.get(0))?;
-    match origin.as_deref() {
-        Some(HERMES_SNAPSHOT) => {
-            return Ok(hermes(conn, session_pk)?
-                .into_iter()
-                .map(|(pk, of)| (pk, (of, HERMES_REASON)))
-                .collect());
-        }
-        Some(CAPTURE) => {}
-        _ => return Ok(wanted),
-    }
     let messages = conn
         .prepare_cached(
             "SELECT pk, id, role FROM message WHERE session_pk = ?1 ORDER BY session_order, id",

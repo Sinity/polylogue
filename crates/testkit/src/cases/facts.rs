@@ -2,7 +2,7 @@
 //! shows something else. Every value comes through the public reader.
 
 use crate::{ClaudeHome, authored};
-use polylogue_model::{Message, SessionId};
+use polylogue_model::{Block, Message, SessionId};
 use polylogue_store::measure::Selection;
 use serde::Deserialize;
 use std::fmt::Display;
@@ -37,6 +37,11 @@ pub struct SessionFacts {
     pub texts: Option<Stated<Vec<String>>>,
     /// The texts with the history it copied from other sessions.
     pub with_parents: Option<Stated<Vec<String>>>,
+    /// What its own messages hold, block by block, in order ([`held`]).
+    pub holds: Option<Stated<Vec<String>>>,
+    /// How its shown calls ended, in order: `TOOL: OUTCOME`, then what is
+    /// known of the reason, the exit code, the duration and the directory.
+    pub calls: Option<Stated<Vec<String>>>,
     /// The kinds of its events, in order. A repeated event is there twice.
     pub events: Option<Stated<Vec<String>>>,
     /// How many responses its own usage sums.
@@ -97,6 +102,8 @@ impl Facts {
                 s.title.is_none()
                     && s.texts.is_none()
                     && s.with_parents.is_none()
+                    && s.holds.is_none()
+                    && s.calls.is_none()
                     && s.events.is_none()
                     && s.responses.is_none()
             })
@@ -111,6 +118,8 @@ impl Facts {
             let lists = [
                 &mut session.texts,
                 &mut session.with_parents,
+                &mut session.holds,
+                &mut session.calls,
                 &mut session.events,
             ];
             for fact in lists.into_iter().flatten() {
@@ -212,6 +221,21 @@ impl SessionFacts {
         texts_differ(&self.texts, "the texts", false)
             .or_else(|| texts_differ(&self.with_parents, "the texts with inherited history", true))
             .or_else(|| {
+                let fact = self.holds.as_ref()?;
+                let messages = home.read(|reader| reader.messages(&id, false));
+                let shown: Vec<_> = messages.iter().flat_map(held).collect();
+                list(&what("what it holds"), fact.line(), fact.value(), &shown)
+            })
+            .or_else(|| {
+                let fact = self.calls.as_ref()?;
+                list(
+                    &what("the calls"),
+                    fact.line(),
+                    fact.value(),
+                    &calls(home, &self.id),
+                )
+            })
+            .or_else(|| {
                 let fact = self.events.as_ref()?;
                 let events = home.read(|reader| reader.events(&id));
                 let kinds: Vec<_> = events.into_iter().map(|event| event.kind).collect();
@@ -231,6 +255,61 @@ impl SessionFacts {
                 )
             })
     }
+}
+
+/// One line for each block of a message: who says a text, what was thought,
+/// called and answered, and what is known to be missing.
+fn held(message: &Message) -> Vec<String> {
+    let line = |block: &Block| {
+        if let Some((what, _)) = block.omission() {
+            return format!("missing: {what}");
+        }
+        match block {
+            Block::Text { text } => format!("{}: {text}", message.role.as_str()),
+            Block::Thinking { .. } => format!("thought: {}", block.text().unwrap_or("not given")),
+            Block::ToolCall {
+                tool,
+                command,
+                path,
+                input,
+                ..
+            } => {
+                let of = command.as_ref().or(path.as_ref());
+                format!(
+                    "call {}: {}",
+                    tool.as_deref().unwrap_or("?"),
+                    of.map_or_else(|| input.to_string(), Clone::clone)
+                )
+            }
+            Block::ToolResult { output, data, .. } => match (output, data) {
+                (Some(output), _) => format!("result: {output}"),
+                (None, Some(data)) => format!("result: {data}"),
+                (None, None) => "result".to_owned(),
+            },
+            Block::Image { .. } => "image".to_owned(),
+            Block::File { .. } => "file".to_owned(),
+            Block::Encrypted { .. } => "encrypted".to_owned(),
+            Block::Other { type_name, .. } => format!("other: {type_name}"),
+        }
+    };
+    message.blocks.iter().map(line).collect()
+}
+
+fn calls(home: &ClaudeHome, session: &str) -> Vec<String> {
+    let sql = format!(
+        "SELECT concat_ws(' ', t.tool || ':', t.outcome, t.outcome_reason,
+                'exit ' || t.exit_code, t.reported_duration_ms || ' ms',
+                'in ' || t.directory) AS call
+         FROM tool_call t JOIN block b ON b.pk = t.call_block_pk
+         JOIN message m ON m.pk = b.message_pk
+         JOIN session s ON s.pk = m.session_pk
+         WHERE s.id = '{session}' AND m.duplicate_of IS NULL
+         ORDER BY m.session_order, m.id, b.position"
+    );
+    home.read(|reader| reader.query(&sql, &[]))
+        .iter()
+        .map(|row| row["call"].as_str().expect("a line").to_owned())
+        .collect()
 }
 
 impl UsageFacts {

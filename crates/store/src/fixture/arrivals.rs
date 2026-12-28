@@ -975,6 +975,7 @@ pub fn reading(
                 ToolOutcome::Ok
             },
             output_file: None,
+            of_item: false,
         }
     }));
     let repositories = part.repository.iter();

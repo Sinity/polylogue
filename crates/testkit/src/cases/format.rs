@@ -40,7 +40,7 @@ fn yes() -> bool {
 struct Written {
     name: String,
     /// Its path under the home.
-    at: PathBuf,
+    at: Option<PathBuf>,
     /// The earlier entry whose bytes these follow.
     after: Option<String>,
     text: Option<String>,
@@ -49,6 +49,23 @@ struct Written {
     json_lines: Option<Vec<toml::Value>>,
     claude: Option<Vec<ClaudeRecord>>,
     hooks: Option<Vec<HookLine>>,
+    /// In place of `at` and contents: what stands beside a record of a
+    /// cloud session that another program retrieved.
+    describes: Option<Describes>,
+}
+
+/// The description of a retrieved record. Its session and digest are those
+/// of the record's place and bytes.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Describes {
+    record: String,
+    retrieved_at: String,
+    /// The record this one was made from, for `base_digest`.
+    base: Option<String>,
+    /// Further keys, as they are.
+    #[serde(default)]
+    with: toml::Table,
 }
 
 /// A note written into the archive itself.
@@ -284,11 +301,24 @@ fn build(path: &Path, text: &str, case: CaseFile) -> Result<Case, String> {
             Some(earlier) => files[index(&names, earlier)?].bytes.clone(),
         };
         let name = written.name.clone();
-        let at = written.at.clone();
+        let at = match (&written.at, &written.describes) {
+            (Some(at), None) => {
+                let at = at.clone();
+                bytes.extend(
+                    contents(dir, written, &mut assets)
+                        .map_err(|error| format!("{name}: {error}"))?,
+                );
+                at
+            }
+            (None, Some(describes)) => {
+                let (at, description) = description(describes, &names, &files)
+                    .map_err(|error| format!("{name}: {error}"))?;
+                bytes.extend(description.to_string().into_bytes());
+                at
+            }
+            _ => return Err(format!("{name}: give either `at` or `describes`")),
+        };
         inside(&at).map_err(|error| format!("{name}: {error}"))?;
-        bytes.extend(
-            contents(dir, written, &mut assets).map_err(|error| format!("{name}: {error}"))?,
-        );
         names.push(name);
         files.push(File { path: at, bytes });
     }
@@ -368,6 +398,30 @@ fn authored(
         }
     }
     Ok((names, records))
+}
+
+/// Where a description lies, and what it says.
+fn description(
+    describes: &Describes,
+    names: &[String],
+    files: &[File],
+) -> Result<(PathBuf, serde_json::Value), String> {
+    let record = &files[index(names, &describes.record)?];
+    let path = record.path.to_str().expect("a case's path is text");
+    let mut from_name = path.rsplitn(4, '/');
+    let mut part = || from_name.next().ok_or("no record of a cloud session");
+    let (name, session, provider) = (part()?, part()?, part()?);
+    let mut more = json_of(&toml::Value::Table(describes.with.clone()))?;
+    if let Some(base) = &describes.base {
+        more["base_digest"] = crate::cloud::digest(&files[index(names, base)?].bytes).into();
+    }
+    let described = crate::cloud::description(
+        &format!("{provider}/{session}/{name}"),
+        &describes.retrieved_at,
+        &record.bytes,
+        &more,
+    );
+    Ok((PathBuf::from(format!("{path}.json")), described))
 }
 
 /// Refuses a path that leaves the directory it is meant for.

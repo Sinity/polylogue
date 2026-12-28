@@ -23,9 +23,11 @@ pub(crate) struct ChangedNames {
     /// ([`ChangedNames::compose_whole`]). Used when a change can affect
     /// every statement in the session, such as a new alias.
     pub whole: BTreeSet<String>,
-    /// Sessions a chain began to state before any message of theirs, as
-    /// stated.
-    pub newly_stated: BTreeSet<String>,
+    /// Sessions whose repeated messages are marked again even if no message
+    /// they show changed, as stated: a chain began to state one before any
+    /// message of it, or a record retrieved of a cloud session repeats what
+    /// others hold, and the session's order follows from all of them.
+    pub remarked: BTreeSet<String>,
     /// Messages whose statements changed, by stated message ID.
     pub messages: BTreeMap<String, super::session_rows::ChangedMessage>,
     /// Disposable projections accepted by this unit or its successful predecessors.
@@ -96,7 +98,7 @@ impl ChangedNames {
         self.counter = unit.counter;
         self.sessions.extend(unit.sessions);
         self.whole.extend(unit.whole);
-        self.newly_stated.extend(unit.newly_stated);
+        self.remarked.extend(unit.remarked);
         self.prepared.merge(unit.prepared);
         for (id, change) in unit.messages {
             self.messages.entry(id).or_default().merge(change);
@@ -610,7 +612,7 @@ fn write_sessions(
                     params![chain.input_pk, chain.chain, id],
                 )?
             {
-                touched.newly_stated.insert(id.clone());
+                touched.remarked.insert(id.clone());
             } else {
                 touched.compose_whole(tx, &id)?;
             }

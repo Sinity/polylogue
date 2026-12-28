@@ -107,13 +107,13 @@ fn data_url(url: &str) -> Option<(&str, Option<&str>)> {
 /// prompt, and an item of other parts only (goal context, instructions,
 /// notices) is the harness's. Otherwise the text's opening decides.
 pub fn prompt_kind(item: &Json) -> PromptKind {
-    let first = item
-        .array("content")
-        .and_then(|items| items.iter().find_map(|c| c.str("text")))
-        .map(str::trim_start)
-        .unwrap_or("");
-    if first.starts_with("<user_shell_command>") {
-        return PromptKind::Command;
+    let opening = opening_kind(
+        item.array("content")
+            .and_then(|items| items.iter().find_map(|c| c.str("text")))
+            .unwrap_or(""),
+    );
+    if opening == PromptKind::Command {
+        return opening;
     }
     let mut kinds = item
         .pointer("/internal_chat_message_metadata_passthrough/content_item_kinds")
@@ -122,12 +122,21 @@ pub fn prompt_kind(item: &Json) -> PromptKind {
         .flatten()
         .filter_map(Json::as_str)
         .peekable();
-    let harness = if kinds.peek().is_some() {
-        !kinds.any(|kind| matches!(kind, "user.text" | "user.image"))
+    if kinds.peek().is_none() {
+        opening
+    } else if kinds.any(|kind| matches!(kind, "user.text" | "user.image")) {
+        PromptKind::Prose
     } else {
-        HARNESS_PREFIXES.iter().any(|m| first.starts_with(m))
-    };
-    if harness {
+        PromptKind::Harness
+    }
+}
+
+/// What a user message is by the opening of its first text.
+pub(crate) fn opening_kind(text: &str) -> PromptKind {
+    let text = text.trim_start();
+    if text.starts_with("<user_shell_command>") {
+        PromptKind::Command
+    } else if HARNESS_PREFIXES.iter().any(|m| text.starts_with(m)) {
         PromptKind::Harness
     } else {
         PromptKind::Prose
