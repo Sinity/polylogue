@@ -70,6 +70,11 @@ pub enum Filter {
         id: String,
         span: Span,
     },
+    /// A page a session says it has: the one session whose transcript does.
+    SessionUrl {
+        url: String,
+        span: Span,
+    },
     /// A reference to rows by their natural key (`block:…`, `message:a..b`).
     Rows {
         reference: Box<polylogue_model::Reference>,
@@ -736,6 +741,9 @@ impl Binder<'_> {
                 message: "@N requires an interactive listing context".into(),
                 position: span.start,
             });
+        }
+        if let Some(url) = polylogue_model::session_url(text) {
+            return Ok(Filter::SessionUrl { url, span });
         }
         if text.starts_with("http://") || text.starts_with("https://") {
             let invalid = || QueryError::Invalid {

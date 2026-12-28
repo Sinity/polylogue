@@ -760,7 +760,10 @@ fn mailbox_rollback_close_and_replayed_claim() {
         request.authorship.via = polylogue_model::authorship::Channel::Hook;
         writer.consume(request, None)
     };
-    let mail = || Mailbox::Mail { anchor: None };
+    let mail = || Mailbox::Mail {
+        anchor: None,
+        unanswered: vec![],
+    };
     deliver("b", Some(Channel::Hook));
     deliver("a", Some(Channel::Hook));
     deliver("declined", None);

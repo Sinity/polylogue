@@ -408,11 +408,11 @@ fn both_prompt_payload_spellings_preserve_the_same_session_and_paste_evidence() 
     }
 }
 
-/// What version 2 stored of a line's fields says what version 3 would, so
-/// the lines written before it are not read again. Version 2's declaration
-/// was this one without the harness's counters.
+/// What version 3 stored of a line's fields says what version 4 would, so
+/// the lines written before it are not read again. Version 3's declaration
+/// was this one without the HEAD logs.
 #[test]
-fn lines_without_harness_counters_take_the_new_version_unread() {
+fn lines_without_head_logs_take_the_new_version_unread() {
     let line = |extra: Json| {
         let mut line = json!({"event_id":"one","event":"Stop","provider":"codex",
             "session_id":"session","at_ns":1,"boot_id":"boot","later":"unknown",
@@ -432,14 +432,14 @@ fn lines_without_harness_counters_take_the_new_version_unread() {
             step.counts.unexpected_fields,
         )
     };
-    let version_2 = |now: &polylogue_model::HeldFields| {
+    let version_3 = |now: &polylogue_model::HeldFields| {
         let mut places: Vec<(String, Json)> = serde_json::from_str(&now.declaration).unwrap();
         let mut held: Vec<bool> = (0..places.len())
             .map(|bit| now.held[bit / 8] & (1 << (bit % 8)) != 0)
             .collect();
         let added = places
             .iter()
-            .position(|(path, _)| path == "/harness_usage")
+            .position(|(path, _)| path == "/head_log")
             .unwrap();
         places.remove(added);
         held.remove(added);
@@ -459,7 +459,14 @@ fn lines_without_harness_counters_take_the_new_version_unread() {
     let (held, unexpected) = line(json!({}));
     assert_eq!(held.record_kind, *kind);
     assert_eq!(
-        fields.restate(&version_2(&held), unexpected.clone()),
-        Some((held, unexpected))
+        fields.restate(&version_3(&held), unexpected.clone()),
+        Some((held, unexpected.clone()))
     );
+    // Version 3 kept a line's HEAD logs only as an unexpected value, so such a
+    // line is read again.
+    let (held, _) = line(json!({"head_log": {"logs": []}}));
+    let mut with_log = unexpected;
+    with_log[0].path = "/head_log".into();
+    with_log[0].json_type = polylogue_model::JsonType::Object;
+    assert_eq!(fields.restate(&version_3(&held), with_log), None);
 }

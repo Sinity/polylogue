@@ -237,7 +237,7 @@ How attachments appear in a transcript is [transcripts.md](transcripts.md#attach
 
 An alternate is another rendering of content: a translation, transliteration, simplification or summary, written with `note --as` and stored as its own record ([annotations.md](annotations.md#alternates)). On the reading side:
 
-- **Enabled alternates are a setting every reading takes up** (`polylogue set reading.alternates translation:pl`): the terminal, the web and bundles alike. Where an enabled alternate exists its text replaces the original's, each such message header carries a visible mark (`≈ pl`), and the reading starts with the indicator `alternate: translation:pl (from revision R)`.
+- **Enabled alternates are a setting every reading takes up** (`polylogue set reading.alternates '["translation:pl"]'`): the terminal, the web and bundles alike. Where an enabled alternate exists its text replaces the original's, each such message header carries a visible mark (`≈ pl`), and the reading starts with the indicator `alternate: translation:pl (from revision R)`.
 - The setting is resolved once, on a reading's first page; its cursor carries the alternates, so later pages render the same ones even if the setting changes meanwhile.
 - `--alternate translation:pl` chooses one for this reading; `--alternate none` shows originals; `--beside` shows the alternate and its original side by side, aligned by mapped part.
 - An alternate made from an older revision than the one shown is marked "alternate of an earlier text" and shown only when asked for by name.

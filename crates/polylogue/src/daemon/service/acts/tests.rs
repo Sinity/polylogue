@@ -283,6 +283,122 @@ fn a_lost_claim_reply_is_never_answered_with_the_text_again() {
     assert_eq!(outcome(&d, "message-a"), "unknown");
 }
 
+/// A hook that states it never got the answer to an earlier claim is given
+/// what that claim took, until a receipt says that it arrived.
+#[test]
+fn a_claim_stated_unanswered_is_given_again_until_its_receipt() {
+    let d = test_daemon::start_with_clock("mailbox", at("2026-03-01T10:05:00Z"));
+    prepared(&d, "message-a", "first");
+    prepared(&d, "message-b", "second");
+    let claim = |request: &str, unanswered: &[&str]| {
+        crate::test_answers::json(
+            crate::test_daemon::Call::new(
+                "internal mail-claim",
+                json!({"session": s1(), "unanswered": unanswered}),
+            )
+            .id(request)
+            .authorship(invocation(&d).authorship)
+            .channel(command_surface::Via::Hook)
+            .answer(&d.daemon),
+        )
+    };
+    let ids = |claimed: &Value| {
+        let deliveries = claimed["deliveries"].as_array().unwrap();
+        deliveries
+            .iter()
+            .map(|delivery| delivery["id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&claim("lost", &[])), ["message-a", "message-b"]);
+    let again = claim("second", &["lost", "never-arrived"]);
+    assert_eq!(ids(&again), ["message-a", "message-b"]);
+    assert_eq!(again["deliveries"][0]["text"], "first");
+    assert_eq!(again["settled"], json!(["lost"]));
+    crate::test_answers::ok(
+        crate::test_daemon::Call::new(
+            "internal delivery-event",
+            json!({"delivery": "message-a", "outcome": "delivered", "detail": "written"}),
+        )
+        .channel(command_surface::Via::Hook)
+        .answer(&d.daemon),
+    );
+    assert_eq!(ids(&claim("third", &["lost"])), ["message-b"]);
+    assert_eq!(outcome(&d, "message-a"), "delivered");
+}
+
+/// The daemon records a claim and its answer comes after the hook's
+/// deadline: the message comes with the next hook, once.
+#[test]
+fn a_message_whose_claim_was_answered_too_late_comes_with_the_next_hook() {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::time::{Duration, Instant};
+    let d = test_daemon::start_with_clock("mailbox", at("2026-03-01T10:05:00Z"));
+    prepared(&d, "message-a", "the text of the message");
+    let dir = tempfile::tempdir().unwrap();
+    let setup = crate::hook::Setup::for_test(
+        &test_daemon::engine_config(dir.path().join("home")),
+        &dir.path().join("archive"),
+    );
+    let mailbox = crate::mailbox::dir(&setup.paths, &setup.archive);
+    crate::mailbox::raise(&mailbox, &s1()).unwrap();
+    let socket = setup.paths.socket(&setup.archive);
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let listener = crate::socket::bind(&socket).unwrap();
+    let hook = |time: Duration| {
+        let mut printed = None;
+        crate::hook::run_event(
+            crate::hook::Harness::ClaudeCode,
+            "PostToolUse",
+            json!({"session_id": "s1", "tool_name": "Read"}),
+            &setup,
+            Instant::now() + time,
+            |_, _, text| {
+                printed = Some(text.to_owned());
+                true
+            },
+        );
+        printed
+    };
+    let (ended, first_ended) = mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let daemon = &d.daemon;
+        scope.spawn(move || {
+            // The late claim, the second claim and its receipt.
+            for turn in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let request = crate::protocol::wire::incoming(&line).unwrap().request;
+                let answer = test_daemon::Call::from_request(&request)
+                    .channel(command_surface::Via::Hook)
+                    .answer(daemon);
+                if turn == 0 {
+                    first_ended.recv().unwrap();
+                }
+                let mut frame = Vec::new();
+                crate::protocol::stream::event(
+                    &mut frame,
+                    crate::protocol::stream::ANSWER_EVENT,
+                    &answer,
+                )
+                .unwrap();
+                // The first hook is gone, and a receipt is not waited for long.
+                stream.write_all(&frame).ok();
+            }
+        });
+        assert_eq!(hook(Duration::from_millis(300)), None);
+        // The daemon lowers the flag when it takes the mail.
+        crate::mailbox::lower(&mailbox, &s1()).unwrap();
+        ended.send(()).unwrap();
+        let printed = hook(Duration::from_secs(20)).expect("the message comes now");
+        assert!(printed.contains("the text of the message"), "{printed}");
+        // Nothing is left to ask for; the peer would take no fourth call.
+        assert_eq!(hook(Duration::from_secs(20)), None);
+        assert!(!crate::mailbox::has_open_claim(&mailbox, &s1()));
+    });
+    assert_eq!(outcome(&d, "message-a"), "delivered");
+}
+
 /// A message is refused, and the refusal recorded, when no channel reaches
 /// the session: a live message to a session that ended, or a session whose
 /// harness shows no hook.

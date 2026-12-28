@@ -2,8 +2,8 @@
 //! <Event> [--harness NAME]`, the event's JSON on stdin), for Claude Code
 //! (the default), Codex, Gemini CLI and Hermes.
 //!
-//! Each harness process writes one line per event to its hook spool segments
-//! and syncs the bytes before the hook returns. The record names the harness,
+//! Each harness process writes one line per event to its hook spool segments,
+//! before the hook asks the daemon for anything. The record names the harness,
 //! session and process identity (pid, start time and boot), which the live-state
 //! update uses as its session's root process. Some events also ask for context:
 //!
@@ -24,7 +24,6 @@ pub(crate) mod open_calls;
 mod spool;
 
 use crate::brief::StartSource;
-use crate::config::Startup;
 use crate::protocol::ProductCode as _;
 use base64::Engine as _;
 use polylogue_model::DeliveryOutcome;
@@ -45,11 +44,15 @@ use std::time::{Duration, Instant};
 /// deadline, so the hook gets the sections ready in time rather than
 /// nothing; session start never waits longer than this.
 const CONTEXT_BUDGET: Duration = Duration::from_millis(1_500);
+/// How long an event's line waits for what the hook reads of the repository.
+const OBSERVATION_BUDGET: Duration = Duration::from_millis(750);
 const TIMEOUT_NOTICE: &str =
     "Polylogue context timed out; continue with the current task and local instructions.";
 /// How long the hook waits to hand a delivery's outcome to the daemon,
 /// which queues it and answers at once.
 const DELIVERED_BUDGET: Duration = Duration::from_millis(20);
+/// After this long a claim the daemon has not recorded never reached it.
+const CLAIM_LOST: Duration = Duration::from_secs(600);
 
 /// A harness that calls the hook command.
 #[derive(
@@ -92,6 +95,31 @@ impl Harness {
     }
 }
 
+/// What a hook reads of the deployment. It leaves out what only the daemon
+/// needs (the listener, its token, the archive's mode, notices, prices, the
+/// logical day), so neither a file a hook does not use nor the time it takes
+/// to read one can keep an event from being recorded.
+pub struct Setup {
+    pub paths: crate::config::Paths,
+    pub archive: PathBuf,
+    pub roots: polylogue_engine::Roots,
+    pub host: String,
+    pub clock: polylogue_model::WallClock,
+    pub inputs: Inputs,
+}
+
+impl Setup {
+    /// The directory of the hook spool.
+    fn spool(&self) -> PathBuf {
+        self.roots.spool_dir(polylogue_sources::hook_spool::ORIGIN)
+    }
+
+    /// The socket of the archive's daemon.
+    fn socket(&self) -> PathBuf {
+        self.paths.socket(&self.archive)
+    }
+}
+
 /// Terminal adapter facts resolved from the binary's captured environment.
 #[derive(Debug, Clone)]
 pub struct Inputs {
@@ -109,7 +137,7 @@ fn append_to_spool(
     event: &str,
     payload: &Value,
     observed: &Value,
-    startup: &Startup,
+    setup: &Setup,
 ) -> std::io::Result<String> {
     append_record(
         dir,
@@ -117,8 +145,8 @@ fn append_to_spool(
         event,
         RecordedPayload::Json(payload),
         observed,
-        event_session(EventUse::Capture, harness, payload, startup),
-        startup,
+        event_session(EventUse::Capture, harness, payload, setup),
+        setup,
     )
 }
 
@@ -134,7 +162,7 @@ fn append_record(
     payload: RecordedPayload<'_>,
     observed: &Value,
     session: Option<SessionId>,
-    startup: &Startup,
+    setup: &Setup,
 ) -> std::io::Result<String> {
     let caller = crate::client::this_process();
     let process = caller
@@ -146,7 +174,7 @@ fn append_record(
                 .is_some_and(|caller_harness| caller_harness.as_str() == harness.origin())
         })
         .unwrap_or_else(std::os::unix::process::parent_id);
-    let at = startup.client.clock.now();
+    let at = setup.clock.now();
     let ns = at.as_nanosecond();
     let event_id = request_id(at)?;
     let proc_identity = crate::live_events::identity(process);
@@ -204,7 +232,7 @@ struct EmissionRecorder<'a> {
     invocation: Option<&'a str>,
     session: Option<SessionId>,
     observed: &'a Value,
-    startup: &'a Startup,
+    setup: &'a Setup,
 }
 impl EmissionRecorder<'_> {
     fn emit(
@@ -236,7 +264,7 @@ impl EmissionRecorder<'_> {
                         RecordedPayload::Json(&payload),
                         self.observed,
                         Some(session.clone()),
-                        self.startup,
+                        self.setup,
                     )
                 });
             if let Err(error) = record {
@@ -406,18 +434,14 @@ fn exchange(
 
 /// Sends one request with a time budget for the whole exchange.
 fn ask_daemon(
-    startup: &Startup,
+    setup: &Setup,
     operation: &str,
     arguments: Value,
     request_id: String,
     deadline: HookDeadline,
 ) -> Result<Value, HookNoAnswer> {
     let request = deadline.request(operation, arguments, request_id);
-    exchange(
-        &startup.config.paths.socket(&startup.config.archive),
-        &request,
-        deadline,
-    )
+    exchange(&setup.socket(), &request, deadline)
 }
 
 fn report(what: &str, cause: &impl std::fmt::Display) {
@@ -451,7 +475,7 @@ pub(crate) fn hermes_session(
 }
 
 /// The session a hook payload names, as Polylogue names it.
-fn session_of(harness: Harness, payload: &Value, startup: &Startup) -> Option<SessionId> {
+fn session_of(harness: Harness, payload: &Value, setup: &Setup) -> Option<SessionId> {
     let id = payload["session_id"].as_str().filter(|id| !id.is_empty())?;
     match harness {
         Harness::Hermes => {
@@ -460,7 +484,7 @@ fn session_of(harness: Harness, payload: &Value, startup: &Startup) -> Option<Se
                 .locations
                 .iter()
                 .find(|location| **location == "state.db")?;
-            let state_db = startup.engine.root(origin.root).join(location);
+            let state_db = setup.roots.root(origin.root).join(location);
             polylogue_sources::hermes::session_at(&state_db, id)
         }
         _ => SessionId::parse(&format!("{}:{id}", harness.origin())).ok(),
@@ -473,9 +497,9 @@ fn event_session(
     purpose: EventUse,
     harness: Harness,
     payload: &Value,
-    startup: &Startup,
+    setup: &Setup,
 ) -> Option<SessionId> {
-    let root = session_of(harness, payload, startup)?;
+    let root = session_of(harness, payload, setup)?;
     event_session::session_for(purpose, harness, root, payload["agent_id"].as_str())
 }
 
@@ -528,14 +552,12 @@ fn pasted_sessions(prompt: &str) -> Vec<String> {
 
 /// A session-start result uses the same stored input as the hook event.
 fn record_start_context(
-    startup: &Startup,
+    setup: &Setup,
     harness: Harness,
     session: Option<SessionId>,
     payload: Value,
 ) {
-    let spool = startup
-        .engine
-        .spool_dir(polylogue_sources::hook_spool::ORIGIN);
+    let spool = setup.spool();
     if let Err(error) = append_record(
         &spool,
         harness,
@@ -543,7 +565,7 @@ fn record_start_context(
         RecordedPayload::Json(&payload),
         &json!({}),
         session.clone(),
-        startup,
+        setup,
     ) {
         spool_error(
             &format!(
@@ -693,7 +715,7 @@ impl Context {
 /// One context request to the daemon within `allowance`. A stopped daemon
 /// with no archive at the configured path is reported as a wrong path.
 fn ask_for_context(
-    startup: &Startup,
+    setup: &Setup,
     operation: &str,
     arguments: Value,
     request_id: String,
@@ -704,8 +726,8 @@ fn ask_for_context(
     if let Some(tokens) = budget_tokens {
         request.budget_tokens = command_surface::TokenBudget::Tokens(tokens);
     }
-    let archive = HomePaths::of(&startup.config.archive);
-    let socket = startup.config.paths.socket(&startup.config.archive);
+    let archive = HomePaths::of(&setup.archive);
+    let socket = setup.socket();
     exchange(&socket, &request, deadline).map_err(|cause| {
         if matches!(cause, HookNoAnswer::NotRunning(_)) && !archive.archive_json().is_file() {
             HookNoAnswer::ArchiveUnavailable(archive.home().to_path_buf())
@@ -718,7 +740,7 @@ fn ask_for_context(
 /// A file advisory for a prompt: one pointer line, or nothing. It waits at
 /// most its own cap and never reports a timeout.
 fn advisory(
-    startup: &Startup,
+    setup: &Setup,
     prompt: &str,
     cwd: &str,
     session: &SessionId,
@@ -728,7 +750,7 @@ fn advisory(
     if deadline.allowance.is_zero() {
         return None;
     }
-    let request_id = match request_id(startup.client.clock.now()) {
+    let request_id = match request_id(setup.clock.now()) {
         Ok(id) => id,
         Err(error) => {
             report("no context", &error);
@@ -736,7 +758,7 @@ fn advisory(
         }
     };
     let answer = ask_for_context(
-        startup,
+        setup,
         "internal advisory",
         json!({"prompt": prompt, "cwd": cwd, "session": session}),
         request_id,
@@ -761,7 +783,7 @@ fn advisory(
 /// hands it to the harness. A brief that cannot be had is none, and the
 /// hook says why on its standard error; a timeout gives the timeout notice.
 fn context(
-    startup: &Startup,
+    setup: &Setup,
     ask: BriefAsk,
     budget_tokens: Option<u32>,
     until: Instant,
@@ -783,7 +805,7 @@ fn context(
                 return;
             };
             record_start_context(
-                startup,
+                setup,
                 harness,
                 session.clone(),
                 json!({
@@ -792,7 +814,7 @@ fn context(
             );
         }
     };
-    let request_id = match request_id(startup.client.clock.now()) {
+    let request_id = match request_id(setup.clock.now()) {
         Ok(id) => id,
         Err(error) => {
             unavailable("request", error.to_string());
@@ -819,7 +841,7 @@ fn context(
         return Some(Context::timed_out());
     }
     let answer = ask_for_context(
-        startup,
+        setup,
         "rows",
         arguments,
         request_id.clone(),
@@ -879,9 +901,8 @@ fn brief_of(data: Value) -> Result<crate::brief::BriefReply, HookNoAnswer> {
 /// Hands the daemon the receipt of a delivery the hook has written: with
 /// its record for context prepared for this hook, which is recorded only
 /// now.
-fn delivered(startup: &Startup, receipt: &HookDelivery, budget: Duration) {
-    let deadline = HookDeadline::after(budget);
-    let accepted = request_id(startup.client.clock.now())
+fn delivered(setup: &Setup, receipt: &HookDelivery, deadline: HookDeadline) {
+    let accepted = request_id(setup.clock.now())
         .map_err(HookNoAnswer::Exchange)
         .and_then(|request_id| {
             let mut arguments = json!({
@@ -894,7 +915,7 @@ fn delivered(startup: &Startup, receipt: &HookDelivery, budget: Duration) {
                     .map_err(|error| HookNoAnswer::Exchange(std::io::Error::other(error)))?;
             }
             ask_daemon(
-                startup,
+                setup,
                 "internal delivery-event",
                 arguments,
                 request_id,
@@ -941,14 +962,14 @@ fn start(
     harness: Harness,
     payload: &Value,
     source: StartSource,
-    startup: &Startup,
+    setup: &Setup,
     until: Instant,
 ) -> Option<Context> {
     let Some(cwd) = payload["cwd"].as_str().map(PathBuf::from) else {
         record_start_context(
-            startup,
+            setup,
             harness,
-            event_session(EventUse::Context, harness, payload, startup),
+            event_session(EventUse::Context, harness, payload, setup),
             json!({
                 "outcome":"not_given", "cause":"directory", "detail":"the hook payload names no working directory",
             }),
@@ -956,10 +977,10 @@ fn start(
         return None;
     };
     context(
-        startup,
+        setup,
         BriefAsk::SessionStart {
             cwd,
-            session: event_session(EventUse::Context, harness, payload, startup),
+            session: event_session(EventUse::Context, harness, payload, setup),
             source,
         },
         None,
@@ -971,7 +992,7 @@ fn prompt_context(
     harness: Harness,
     payload: &Value,
     prompt: &str,
-    startup: &Startup,
+    setup: &Setup,
     until: Instant,
 ) -> Option<Context> {
     // The IDs in a composed message are its envelope's: the sender, the
@@ -983,10 +1004,10 @@ fn prompt_context(
     };
     if !sessions.is_empty() {
         return context(
-            startup,
+            setup,
             BriefAsk::Mentions {
                 sessions,
-                for_session: event_session(EventUse::Context, harness, payload, startup),
+                for_session: event_session(EventUse::Context, harness, payload, setup),
             },
             None,
             until,
@@ -995,9 +1016,9 @@ fn prompt_context(
     if crate::advisory::paths(prompt).is_empty() {
         return None;
     }
-    let session = event_session(EventUse::Context, harness, payload, startup)?;
+    let session = event_session(EventUse::Context, harness, payload, setup)?;
     let cwd = payload.str("cwd")?;
-    advisory(startup, prompt, cwd, &session, until)
+    advisory(setup, prompt, cwd, &session, until)
 }
 
 #[derive(Debug, PartialEq)]
@@ -1012,7 +1033,7 @@ fn respond(
     harness: Harness,
     event: &str,
     payload: &Value,
-    startup: &Startup,
+    setup: &Setup,
     until: Instant,
 ) -> Option<HookContext> {
     let (reply, session_start) = match (harness, role(harness, event)?) {
@@ -1023,18 +1044,12 @@ fn respond(
                 return None;
             }
             (
-                start(harness, payload, StartSource::parse(source), startup, until),
+                start(harness, payload, StartSource::parse(source), setup, until),
                 true,
             )
         }
         (Harness::ClaudeCode | Harness::Codex | Harness::GeminiCli, HookRole::Prompt) => (
-            prompt_context(
-                harness,
-                payload,
-                payload["prompt"].as_str()?,
-                startup,
-                until,
-            ),
+            prompt_context(harness, payload, payload["prompt"].as_str()?, setup, until),
             false,
         ),
         // Hermes's first turn may carry both its start brief and pasted sessions.
@@ -1042,12 +1057,12 @@ fn respond(
             let extra = &payload["extra"];
             let prompt = extra["user_message"].as_str().unwrap_or("");
             let brief = (extra["is_first_turn"].as_bool() == Some(true))
-                .then(|| start(harness, payload, StartSource::Startup, startup, until))
+                .then(|| start(harness, payload, StartSource::Startup, setup, until))
                 .flatten();
             let pasted = if brief.as_ref().is_some_and(|brief| brief.timed_out) {
                 None
             } else {
-                prompt_context(harness, payload, prompt, startup, until)
+                prompt_context(harness, payload, prompt, setup, until)
             };
             let session_start = brief.as_ref().is_some_and(|brief| !brief.timed_out);
             let reply = match (brief, pasted) {
@@ -1065,8 +1080,8 @@ fn respond(
     })
 }
 
-pub fn run(harness: Harness, event: &str, startup: &Startup) -> ExitCode {
-    let until = ready_now() + CONTEXT_BUDGET;
+pub fn run(harness: Harness, event: &str, setup: &Setup) -> ExitCode {
+    let until = deadline_of_a_process(crate::live_events::own_age().unwrap_or_default());
     let mut input = Vec::new();
     let payload = std::io::stdin()
         .read_to_end(&mut input)
@@ -1076,12 +1091,10 @@ pub fn run(harness: Harness, event: &str, startup: &Startup) -> ExitCode {
                 .map_err(|error| format!("hook payload is not JSON: {error}"))
         });
     let reason = match payload {
-        Ok(payload) => return run_event(harness, event, payload, startup, until, emit),
+        Ok(payload) => return run_event(harness, event, payload, setup, until, emit),
         Err(reason) => reason,
     };
-    let spool = startup
-        .engine
-        .spool_dir(polylogue_sources::hook_spool::ORIGIN);
+    let spool = setup.spool();
     let record = append_record(
         &spool,
         harness,
@@ -1092,7 +1105,7 @@ pub fn run(harness: Harness, event: &str, startup: &Startup) -> ExitCode {
         },
         &Value::Null,
         None,
-        startup,
+        setup,
     );
     if let Err(error) = record {
         spool_error(
@@ -1108,25 +1121,41 @@ pub fn run(harness: Harness, event: &str, startup: &Startup) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn run_event(
+/// The deadline of a hook whose process has existed for `age`. The harness
+/// counts from there, so a hook that came to run late records its event and
+/// asks for nothing.
+fn deadline_of_a_process(age: Duration) -> Instant {
+    Instant::now() + CONTEXT_BUDGET.saturating_sub(age)
+}
+
+pub(crate) fn run_event(
     harness: Harness,
     event: &str,
     payload: Value,
-    startup: &Startup,
+    setup: &Setup,
     until: Instant,
     output: impl FnOnce(Harness, &str, &str) -> bool,
 ) -> ExitCode {
-    let observed = environment::snapshot(
+    let observing = until.min(Instant::now() + OBSERVATION_BUDGET);
+    let mut observed = environment::snapshot(
         role(harness, event),
         &payload,
-        &environment::Environment::observe(&startup.config.identity.host, &startup.hook),
-        &startup.config.paths,
-        until,
+        &environment::Environment::observe(&setup.host, &setup.inputs),
+        &setup.paths,
+        observing,
     );
-    let spool = startup
-        .engine
-        .spool_dir(polylogue_sources::hook_spool::ORIGIN);
-    let invocation = match append_to_spool(&spool, harness, event, &payload, &observed, startup) {
+    let when = match role(harness, event) {
+        Some(HookRole::ToolStart) => Some(head_log::When::Before),
+        Some(HookRole::ToolEnd | HookRole::ToolFailure) => Some(head_log::When::After {
+            now: setup.clock.now().as_second(),
+        }),
+        _ => None,
+    };
+    if let Some(logs) = when.and_then(|when| head_log::read(&payload, when, observing)) {
+        observed[polylogue_model::live::head_log::HEAD_LOG] = json!(logs);
+    }
+    let spool = setup.spool();
+    let invocation = match append_to_spool(&spool, harness, event, &payload, &observed, setup) {
         Ok(invocation) => invocation,
         Err(error) => {
             spool_error(
@@ -1141,13 +1170,13 @@ fn run_event(
         }
     };
     if role(harness, event) == Some(HookRole::Permission)
-        && let Some(asking) = event_session(EventUse::StandingAnswer, harness, &payload, startup)
+        && let Some(asking) = event_session(EventUse::StandingAnswer, harness, &payload, setup)
     {
-        permission(startup, &asking, &payload, &invocation, until);
+        permission(setup, &asking, &payload, &invocation, until);
         return ExitCode::SUCCESS;
     }
-    let addressee = event_session(EventUse::Context, harness, &payload, startup);
-    let dir = crate::mailbox::dir(&startup.config.paths, &startup.config.archive);
+    let addressee = event_session(EventUse::Context, harness, &payload, setup);
+    let dir = crate::mailbox::dir(&setup.paths, &setup.archive);
     if harness == Harness::ClaudeCode
         && let Some(session) = &addressee
         && crate::mailbox::raised(&crate::mailbox::observing(&dir), session)
@@ -1156,7 +1185,7 @@ fn run_event(
         // This hook cannot infer inclusion from its own output. Wait for
         // the daemon to publish any new independent transcript evidence.
         if let Err(error) = ask_daemon(
-            startup,
+            setup,
             "internal mail-claim",
             json!({"session":session,"observe_only":true}),
             polylogue_store::user_writes::new_request_id(),
@@ -1165,7 +1194,7 @@ fn run_event(
             report("could not observe mail delivery", &error);
         }
     }
-    if startup.hook.capture_only {
+    if setup.inputs.capture_only {
         return ExitCode::SUCCESS;
     }
     let recorder = EmissionRecorder {
@@ -1175,43 +1204,47 @@ fn run_event(
         invocation: Some(&invocation),
         session: addressee.clone(),
         observed: &observed,
-        startup,
+        setup,
     };
     let mail = addressee
         .as_ref()
         .filter(|_| accepts_mail(harness, event))
-        .filter(|s| crate::mailbox::raised(&dir, s))
+        .filter(|s| crate::mailbox::raised(&dir, s) || crate::mailbox::has_open_claim(&dir, s))
         .and_then(|s| {
             claim(
-                startup,
+                setup,
                 s,
                 addressee_transcript(harness, &payload),
                 &invocation,
                 until,
             )
         });
-    let responded = respond(harness, event, &payload, startup, until);
+    let responded = respond(harness, event, &payload, setup, until);
     let mut receipts: Vec<HookDelivery> = Vec::new();
     let mut texts: Vec<String> = Vec::new();
     if let Some(context) = &responded {
         receipts.extend(context.deliveries.iter().cloned());
         texts.push(context.text.clone());
     }
-    if let Some((claimed, text)) = &mail {
-        receipts.extend(claimed.iter().map(|id| HookDelivery {
+    if let Some(mail) = &mail {
+        receipts.extend(mail.ids.iter().map(|id| HookDelivery {
             id: id.clone(),
             record: None,
         }));
-        texts.push(text.clone());
+        texts.push(mail.text.clone());
     }
     let ids: Vec<String> = receipts.iter().map(|receipt| receipt.id.clone()).collect();
     let emitted = !texts.is_empty() && recorder.emit(&ids, &texts.join("\n\n"), output);
+    if emitted && let Some(mail) = mail {
+        // Before anything else: from here on the text must not come again.
+        finish(mail.claims);
+    }
     if responded
         .as_ref()
         .is_some_and(|context| context.session_start)
     {
         record_start_context(
-            startup,
+            setup,
             harness,
             addressee.clone(),
             json!({
@@ -1222,8 +1255,10 @@ fn run_event(
         );
     }
     if emitted {
+        // One allowance for all of them: the harness is waiting.
+        let deadline = HookDeadline::after(DELIVERED_BUDGET);
         for receipt in &receipts {
-            delivered(startup, receipt, DELIVERED_BUDGET);
+            delivered(setup, receipt, deadline);
         }
     }
     ExitCode::SUCCESS
@@ -1274,46 +1309,103 @@ fn role(harness: Harness, event: &str) -> Option<HookRole> {
     Some(harness.declaration().hook_event(event)?.role)
 }
 
-/// Takes the session's pending messages and notices from the daemon: their
-/// delivery IDs and their texts joined.
+/// What a hook took for its session and has still to hand over.
+struct Mail {
+    ids: Vec<String>,
+    text: String,
+    claims: Vec<crate::mailbox::OpenClaim>,
+}
+
+fn finish(claims: Vec<crate::mailbox::OpenClaim>) {
+    for claim in claims {
+        if let Err(error) = claim.finish() {
+            report("could not finish a mail claim", &error);
+        }
+    }
+}
+
+/// Takes the session's pending messages and notices from the daemon, and
+/// again those of an earlier hook that ended without handing them over: that
+/// hook's claim is still open. A claim is finished once its text is written.
 fn claim(
-    startup: &Startup,
+    setup: &Setup,
     session: &SessionId,
     transcript: Option<PathBuf>,
     invocation: &str,
     until: Instant,
-) -> Option<(Vec<String>, String)> {
+) -> Option<Mail> {
+    use crate::mailbox::OpenClaim;
     let deadline = HookDeadline::before(until);
     if deadline.allowance.is_zero() {
         return None;
     }
+    let mailbox = crate::mailbox::dir(&setup.paths, &setup.archive);
+    let earlier = OpenClaim::abandoned(&mailbox, session);
+    let own = match OpenClaim::begin(&mailbox, session, invocation) {
+        Ok(own) => own,
+        // Without it a late answer would lose the messages. They stay
+        // pending for the next hook.
+        Err(error) => {
+            report("no mail claimed", &error);
+            return None;
+        }
+    };
+    let unanswered: Vec<&str> = earlier.iter().map(OpenClaim::id).collect();
     let data = match ask_daemon(
-        startup,
+        setup,
         "internal mail-claim",
-        json!({ "session": session, "transcript":transcript }),
+        json!({ "session": session, "transcript": transcript, "unanswered": unanswered }),
         invocation.to_owned(),
         deadline,
-    ) {
+    )
+    .and_then(|data| {
+        serde_json::from_value::<crate::protocol::acts::ClaimedDeliveries>(data)
+            .map_err(|error| HookNoAnswer::Undecodable(error.to_string()))
+    }) {
         Ok(data) => data,
         Err(cause) => {
             report("no mail claimed", &cause);
             return None;
         }
     };
-    let items = data["deliveries"].as_array()?;
-    let ids: Vec<String> = items
-        .iter()
-        .filter_map(|i| i["id"].as_str().map(str::to_owned))
-        .collect();
-    let texts: Vec<&str> = items.iter().filter_map(|i| i["text"].as_str()).collect();
-    (!ids.is_empty()).then(|| (ids, texts.join("\n\n")))
+    let now = setup.clock.now();
+    let mut claims = vec![own];
+    claims.extend(earlier.into_iter().filter(|claim| {
+        data.settled.iter().any(|settled| settled == claim.id()) || lost(claim.id(), now)
+    }));
+    if data.deliveries.is_empty() {
+        finish(claims);
+        return None;
+    }
+    let (ids, texts): (Vec<_>, Vec<_>) = data
+        .deliveries
+        .into_iter()
+        .map(|delivery| (delivery.id, delivery.text))
+        .unzip();
+    Some(Mail {
+        ids,
+        text: texts.join("\n\n"),
+        claims,
+    })
+}
+
+/// Whether the claim `id` is so old that it cannot reach the daemon any more.
+/// The ID holds its time ([`request_id`]).
+fn lost(id: &str, now: jiff::Timestamp) -> bool {
+    let made = uuid::Uuid::parse_str(id)
+        .ok()
+        .and_then(|id| id.get_timestamp())
+        .and_then(|at| i64::try_from(at.to_unix().0).ok());
+    made.is_none_or(|made| {
+        now.as_second().saturating_sub(made) > CLAIM_LOST.as_secs().cast_signed()
+    })
 }
 
 /// Claude Code's synchronous permission hook: a decision given ahead for
 /// the same tool and input is returned at once; with none, nothing is
 /// printed and the harness shows its own prompt.
 fn permission(
-    startup: &Startup,
+    setup: &Setup,
     session: &SessionId,
     payload: &Value,
     invocation: &str,
@@ -1329,7 +1421,7 @@ fn permission(
         return;
     }
     let data = match ask_daemon(
-        startup,
+        setup,
         "internal permission",
         json!({
             "session": session,
@@ -1361,7 +1453,7 @@ fn permission(
                 id: delivery.to_owned(),
                 record: None,
             };
-            delivered(startup, &receipt, DELIVERED_BUDGET);
+            delivered(setup, &receipt, HookDeadline::after(DELIVERED_BUDGET));
         }
     }
 }
@@ -1387,6 +1479,7 @@ fn permission_output(data: &Value) -> Option<Value> {
 
 pub(crate) mod environment;
 pub(crate) mod event_session;
+mod head_log;
 use event_session::EventUse;
 pub(crate) mod handed_over;
 mod settings;

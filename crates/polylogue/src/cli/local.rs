@@ -87,11 +87,11 @@ pub fn mcp(_: crate::protocol::NoArguments, call: &LocalCall<'_>) -> Result<Exit
 }
 
 pub fn hook(arguments: arguments::Hook, call: &LocalCall<'_>) -> Result<ExitCode, ExitCode> {
-    let startup = (call.startup)()?;
+    let setup = (call.hook)()?;
     Ok(crate::hook::run(
         arguments.harness,
         &arguments.event,
-        &startup,
+        &setup,
     ))
 }
 

@@ -72,7 +72,10 @@ pub const GROUPS: &[Group] = &[
     },
     Group {
         name: "summary",
-        steps: &[include_str!("index/summary/0001.sql")],
+        steps: &[
+            include_str!("index/summary/0001.sql"),
+            include_str!("index/summary/0002-session_url.sql"),
+        ],
         rule: SUMMARY_TABLES_VERSION,
         depends_on: &["parse"],
     },
@@ -96,7 +99,10 @@ pub const GROUPS: &[Group] = &[
     },
     Group {
         name: "live",
-        steps: &[include_str!("index/live/0001.sql")],
+        steps: &[
+            include_str!("index/live/0001.sql"),
+            include_str!("index/live/0002-head_log.sql"),
+        ],
         rule: LIVE_VERSION,
         depends_on: &["parse"],
     },

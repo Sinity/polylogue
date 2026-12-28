@@ -248,7 +248,7 @@ fn captured_stated_facts_survive_spooling_and_parsing() {
         "Stop",
         &payload,
         &captured,
-        &super::super::tests::startup(),
+        &super::super::tests::setup(),
     )
     .unwrap();
     let path = super::super::tests::one_spool_file(dir.path());
@@ -606,4 +606,16 @@ u UU N... 100644 100644 100644 100644 cccc dddd eeee conflict.rs\0\
     assert_eq!(entries_only["head"], Value::Null);
     assert_eq!(entries_only["branch"], "main");
     assert_eq!(state["status_digest"], entries_only["status_digest"]);
+}
+
+/// A reading that never returns, as from a disk that does not answer, is
+/// given up soon after its deadline.
+#[test]
+fn a_reading_that_never_returns_is_given_up() {
+    let (_open, never) = std::sync::mpsc::channel::<()>();
+    let started = Instant::now();
+    let read = within(started + Duration::from_millis(20), move || never.recv());
+    assert!(read.is_none());
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(within(Instant::now(), || 7), Some(7));
 }

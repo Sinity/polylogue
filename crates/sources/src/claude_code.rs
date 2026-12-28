@@ -17,7 +17,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-code", 12);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-code", 13);
 pub const ORIGIN: &str = "claude-code";
 
 pub mod blocks;
@@ -707,6 +707,23 @@ impl ClaudeCode {
                 }
                 None => invalid = Some("failedMcpServers is not an array"),
             }
+        }
+        // Without a URL the record says that the page was given up.
+        if let Some(url) = v
+            .get("attachment")
+            .filter(|a| a.str("type") == Some("remote_session_change"))
+            .and_then(|a| polylogue_model::session_url(a.str("url")?))
+        {
+            out.push_event(Event {
+                after: parser_state.last.clone(),
+                range: Some(record.range()),
+                ..Event::new(
+                    Some(session.clone()),
+                    polylogue_model::SESSION_URL_EVENT,
+                    at,
+                    serde_json::json!({ "url": url }),
+                )
+            });
         }
         if let Some((prompt, prompt_kind)) = queued_prompt(v) {
             let blocks = blocks::blocks(v, prompt, &mut out.blobs);

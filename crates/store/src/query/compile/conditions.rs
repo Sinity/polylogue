@@ -106,6 +106,9 @@ impl<'a> Compiler<'a> {
                 )?,
                 Filter::SessionWord { word, span } => self.reference_word(word, scope, *span)?,
                 Filter::Session { id, span } => self.session_ref(id, scope, *span)?,
+                Filter::SessionUrl { url, span } => {
+                    self.session_named(scope, *span, |c, id| c.declared_url(id, url))?
+                }
                 Filter::Kept { result, .. } => self.kept_rows(result, scope),
                 Filter::Rows { reference, span } => {
                     self.reference_membership(reference, scope, *span)?
@@ -221,7 +224,10 @@ impl<'a> Compiler<'a> {
         let simple = |filter: &Filter| {
             matches!(
                 filter,
-                Filter::Field(_) | Filter::Related { .. } | Filter::Session { .. }
+                Filter::Field(_)
+                    | Filter::Related { .. }
+                    | Filter::Session { .. }
+                    | Filter::SessionUrl { .. }
             )
         };
         let places: Vec<usize> = (0..conjuncts.len())
@@ -683,19 +689,49 @@ impl<'a> Compiler<'a> {
         scope: &RowContext,
         span: Span,
     ) -> Result<String, QueryError> {
+        self.session_named(scope, span, |c, column| {
+            c.session_reference(column, "id", id, true)
+        })
+    }
+
+    /// `column` is the ID of the one session that states it has the page.
+    fn declared_url(&mut self, column: &str, url: &str) -> String {
+        let of = |url: &str| {
+            format!(
+                "SELECT us.id FROM session_url u JOIN session us ON us.pk = u.session_pk \
+                 WHERE u.url = {url}"
+            )
+        };
+        self.id_checks.push(IdCheck {
+            word: url.to_owned(),
+            reference: true,
+            sql: format!("{} LIMIT 5", of("?1")),
+            params: vec![Param::Text(url.to_owned())],
+        });
+        let url = self.text_param(url);
+        format!("{column} = ({} LIMIT 1)", of(&url))
+    }
+
+    /// The rows of the one session that `named` gives a condition on the ID of.
+    fn session_named(
+        &mut self,
+        scope: &RowContext,
+        span: Span,
+        named: impl FnOnce(&mut Self, &str) -> String,
+    ) -> Result<String, QueryError> {
         let s = self.session_alias(scope, span)?;
         let key = if scope.unit == Unit::Sessions {
             format!("{s}.pk")
         } else {
             match units::spec(scope.unit).session_pk {
                 "" | "NULL" => {
-                    return Ok(self.session_reference(&format!("{s}.id"), "id", id, true));
+                    return Ok(named(self, &format!("{s}.id")));
                 }
                 template => scope.a.expand(template),
             }
         };
         // Resolve the reference once, so the row's own session key can use its index.
-        let resolved = self.session_reference("rs.id", "id", id, true);
+        let resolved = named(self, "rs.id");
         // One resolved session has at most one non-null key. For tool calls,
         // IS preserves a miss as false and lets SQLite prefer the session
         // index over the action index, whose common actions span the archive.

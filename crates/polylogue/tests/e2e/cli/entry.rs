@@ -142,10 +142,22 @@ fn hook_with_unusable_configuration_exits_0_after_valued_globals() {
         .stdin(Stdio::null())
         .output()
         .unwrap();
+    // A hook reads no token, so a missing one does not stop it; the empty
+    // input is what it reports.
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("payload is not JSON"), "{stderr}");
+    let out = crate::command(dir.path())
+        .args(["--deadline", "100", "--config"])
+        .arg(dir.path().join("missing-deployment.toml"))
+        .args(["internal", "hook", "--harness", "claude-code", "Stop"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(0), "{stderr}");
     assert!(stderr.starts_with("polylogue hook: "), "{stderr}");
-    assert!(stderr.contains("missing-token"), "{stderr}");
+    assert!(stderr.contains("missing-deployment.toml"), "{stderr}");
 }
 
 /// Help and the version are what a person runs when the configuration is

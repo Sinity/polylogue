@@ -45,6 +45,11 @@ pub struct Claim {
     pub session: SessionId,
     /// The addressed Claude Code transcript, before any hook output.
     pub transcript: Option<PathBuf>,
+    /// Earlier claims of this session whose answer their hook never handed
+    /// over, by request ID: it came after the hook's deadline, or the hook
+    /// was stopped. What they took is given again.
+    #[serde(default)]
+    pub unanswered: Vec<String>,
     /// A later hook can request a visibility barrier without taking mail.
     #[serde(default)]
     pub observe_only: bool,
@@ -196,11 +201,15 @@ pub enum ActReply {
     WebChat(ChatAnswer),
 }
 
-/// The messages and notices a hook takes for its session, each once.
+/// The messages and notices a hook takes for its session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ClaimedDeliveries {
     pub deliveries: Vec<ClaimedDelivery>,
+    /// The `unanswered` claims the daemon had recorded. The others took
+    /// nothing so far.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settled: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

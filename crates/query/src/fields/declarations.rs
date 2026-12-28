@@ -1223,6 +1223,33 @@ macro_rules! polylogue_field_declarations {
                     "why it has no I/O figures",
                 )
                 => Rule::NONE.sql_fn(tool_call_io_unavailable),
+            ToolCallsHeadCommit = sp(
+                    ToolCalls,
+                    "head_commit",
+                    "a commit that appeared in a HEAD log while the call ran (ID prefix, 7+ hex digits); see head_attribution",
+                )
+                => Rule::NONE.custom(custom::head_commit),
+            ToolCallsHeadCommits = f(
+                    ToolCalls,
+                    "head_commits",
+                    Substring,
+                    "the commits that appeared in the HEAD logs of the worktrees it names while it ran, by full ID",
+                )
+                => Rule::NONE.sql_fn(tool_call_head_commits),
+            ToolCallsHeadAttribution = v(
+                    ToolCalls,
+                    "head_attribution",
+                    &["reported", "during", "overlapped", "none", "unmeasured"],
+                    "how far those commits are the call's: its output reported them, they appeared while it ran and no other recorded call had them, or another call had or may have had them too",
+                )
+                => Rule::NONE.sql_fn(tool_call_head_attribution),
+            ToolCallsHeadUnavailable = f(
+                    ToolCalls,
+                    "head_unavailable",
+                    Substring,
+                    "why it is not known whether a commit appeared while it ran",
+                )
+                => Rule::NONE.sql_fn(tool_call_head_unavailable),
             ToolCallsFirstSeen = f(
                     ToolCalls,
                     "first_seen",

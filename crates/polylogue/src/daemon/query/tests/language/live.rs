@@ -699,3 +699,297 @@ fn processes_and_tool_calls_answer_what_they_used() {
         [json!(["unmeasured"])]
     );
 }
+
+const LOG: &str = "/synthetic/tree/.git/logs/HEAD";
+
+/// A commit ID of one repeated digit.
+fn commit(digit: char) -> String {
+    digit.to_string().repeat(40)
+}
+
+/// The hook lines of `(session, call, start minute, end minute)`, whose window
+/// on [`LOG`] holds the commits `made`, each at the byte its digit gives.
+fn head_window(
+    session: &'static str,
+    call: &str,
+    minutes: (i64, i64),
+    made: &[char],
+) -> [(&'static str, &'static str, i64, Json); 2] {
+    let entries: Vec<Json> = made
+        .iter()
+        .map(|digit| {
+            json!({"position": 100 + i64::from(u32::from(*digit)), "before": commit('0'),
+                   "after": commit(*digit), "at": 1, "action": "commit"})
+        })
+        .collect();
+    let line = |log: Json| json!({"tool_use_id": call, "head_log": {"logs": [log]}});
+    let start = json!({"log": LOG, "directory": "/synthetic/tree", "size": 100});
+    let end = json!({"log": LOG, "directory": "/synthetic/tree", "size": 900, "from": 0,
+                     "entries": entries});
+    [
+        (session, "hook_pre_tool_use", minutes.0, line(start)),
+        (session, "hook_post_tool_use", minutes.1, line(end)),
+    ]
+}
+
+/// A session whose one message makes the shell calls `ids`.
+fn shell_calls(n: &str, ids: &[&str]) -> Vec<polylogue_model::Message> {
+    vec![crate::test_daemon::archives::message_in(
+        &sid(n).to_string(),
+        &format!("claude-code:{n}-calls"),
+        polylogue_model::Role::Assistant,
+        T0,
+        ids.iter()
+            .map(|id| polylogue_model::Block::ToolCall {
+                written_text: None,
+                run_by_script: false,
+                call_id: Some((*id).to_owned()),
+                tool: Some("Bash".into()),
+                action: polylogue_model::ToolAction::Shell,
+                input: Json::Null,
+                command: Some("git commit -q".into()),
+                path: None,
+            })
+            .collect(),
+    )]
+}
+
+const HEAD: [&str; 4] = ["id", "head_attribution", "head_commits", "head_unavailable"];
+
+/// What a call is shown with is what appeared while it ran. Another recorded
+/// call that had the same entry, or may have, leaves neither as its maker.
+#[test]
+fn a_commit_is_one_calls_only_while_no_other_call_can_have_made_it() {
+    let lines = [
+        // Alone: a quiet commit, and nothing.
+        head_window("a", "alone", (1, 2), &['1']),
+        head_window("a", "still", (3, 4), &[]),
+        // A second session only read the log while the first committed.
+        head_window("a", "commits", (10, 11), &['2']),
+        head_window("b", "reads", (9, 12), &['2']),
+        // A third ran Git in a directory it did not name.
+        head_window("a", "beside", (20, 21), &['3']),
+        // A fourth failed and has no end line, only its turn has.
+        head_window("a", "meanwhile", (31, 32), &['6']),
+    ];
+    let unnamed = |call: &str| json!({"tool_use_id": call, "head_log": {"unresolved": true}});
+    let others = [
+        ("c", "hook_pre_tool_use", 19, unnamed("unnamed")),
+        ("c", "hook_post_tool_use", 22, unnamed("unnamed")),
+        head_window("c", "failed", (30, 0), &[])[0].clone(),
+        ("c", "hook_stop", 33, json!({})),
+        // Its start was never seen, and its end carries an old entry.
+        (
+            "c",
+            "hook_post_tool_use",
+            40,
+            head_window("c", "half", (39, 40), &['1'])[1].3.clone(),
+        ),
+    ];
+    let mut in_order: Vec<_> = lines.into_iter().flatten().chain(others).collect();
+    let expected = [
+        json!(["tool:claude-code:a#alone", "during", commit('1'), null]),
+        json!(["tool:claude-code:a#still", "none", null, null]),
+        json!([
+            "tool:claude-code:a#commits",
+            "overlapped",
+            commit('2'),
+            null
+        ]),
+        json!(["tool:claude-code:a#beside", "overlapped", commit('3'), null]),
+        json!([
+            "tool:claude-code:a#meanwhile",
+            "overlapped",
+            commit('6'),
+            null
+        ]),
+        json!([
+            "tool:claude-code:a#unhooked",
+            "unmeasured",
+            null,
+            "no hook read a HEAD log around it"
+        ]),
+        json!(["tool:claude-code:b#reads", "overlapped", commit('2'), null]),
+        json!([
+            "tool:claude-code:c#unnamed",
+            "unmeasured",
+            null,
+            "the command runs Git in a directory it does not name outright"
+        ]),
+        json!([
+            "tool:claude-code:c#failed",
+            "unmeasured",
+            null,
+            "no hook line reported the call's end"
+        ]),
+        json!([
+            "tool:claude-code:c#half",
+            "unmeasured",
+            null,
+            "the HEAD log was not read at the call's start"
+        ]),
+    ];
+    for _ in 0..2 {
+        let mut w = WriterArchive::new();
+        w.write(
+            "a",
+            shell_calls(
+                "a",
+                &[
+                    "alone",
+                    "still",
+                    "commits",
+                    "beside",
+                    "meanwhile",
+                    "unhooked",
+                ],
+            ),
+        );
+        w.write("b", shell_calls("b", &["reads"]));
+        w.write("c", shell_calls("c", &["unnamed", "failed", "half"]));
+        for line in &in_order {
+            append_live_lines(&mut w, std::slice::from_ref(line));
+        }
+        assert_eq!(
+            fields_of(&w, "tool_calls | sort by session, idx", &HEAD),
+            expected
+        );
+        assert_eq!(
+            fields_of(
+                &w,
+                "tool_calls where head_commit:2222222 | sort by session",
+                &["id"]
+            ),
+            [
+                json!(["tool:claude-code:a#commits"]),
+                json!(["tool:claude-code:b#reads"])
+            ]
+        );
+        // Lines can arrive in any order.
+        in_order.reverse();
+    }
+}
+
+/// A call whose output reported the ID is the one that made the commit,
+/// whatever else ran.
+#[test]
+fn a_reported_commit_is_the_reporting_calls() {
+    let mut w = WriterArchive::new();
+    let mut messages = shell_calls("a", &["says"]);
+    messages.push(crate::test_daemon::archives::message_in(
+        &sid("a").to_string(),
+        "claude-code:a-result",
+        polylogue_model::Role::User,
+        T0 + MIN,
+        vec![polylogue_model::Block::ToolResult {
+            call_id: Some("says".into()),
+            output: Some("[topic 4444444] synthetic".into()),
+            outcome: polylogue_model::ToolOutcome::Ok,
+            reported_duration_ms: None,
+            data: None,
+            attachments: Vec::new(),
+            output_file: None,
+        }],
+    ));
+    w.write("a", messages);
+    w.write("b", shell_calls("b", &["reads"]));
+    append_live_lines(
+        &mut w,
+        &[
+            head_window("a", "says", (1, 2), &['4']),
+            head_window("b", "reads", (1, 2), &['4']),
+        ]
+        .concat(),
+    );
+    assert_eq!(
+        fields_of(&w, "tool_calls | sort by session", &HEAD[..2]),
+        [
+            json!(["tool:claude-code:a#says", "reported"]),
+            json!(["tool:claude-code:b#reads", "overlapped"])
+        ]
+    );
+}
+
+/// A subagent's hook lines name the session that spawned it. The commit is
+/// shown with the call that ran, in the subagent.
+#[test]
+fn a_subagents_commit_is_shown_with_its_own_call() {
+    let mut w = WriterArchive::new();
+    w.write("main", shell_calls("main", &["other"]));
+    w.write("sub", shell_calls("sub", &["inner"]));
+    w.append_output("links", "claude-code", "links.jsonl", 1, |_| Output {
+        links: vec![polylogue_store::fixture::writer::link(
+            polylogue_model::LinkKind::Spawn,
+            "claude-code:main",
+            "claude-code:sub",
+        )],
+        ..Output::default()
+    });
+    append_live_lines(&mut w, &head_window("main", "inner", (1, 2), &['5']));
+    assert_eq!(
+        fields_of(
+            &w,
+            "tool_calls where head_commit:5555555",
+            &["session", "head_attribution"]
+        ),
+        [json!(["claude-code:sub", "during"])]
+    );
+}
+
+/// The link a commit message carries opens the session whose transcript says
+/// the page is its own.
+#[test]
+fn a_session_page_names_the_one_session_that_states_it() {
+    const URL: &str = "https://claude.ai/code/session_0synthetic";
+    let mut w = WriterArchive::new();
+    w.write("a", shell_calls("a", &["x"]));
+    w.write("b", shell_calls("b", &["y"]));
+    let states = |w: &mut WriterArchive, n: &str| {
+        let event = Event::new(
+            Some(sid(n)),
+            polylogue_model::SESSION_URL_EVENT,
+            None,
+            json!({"url": URL}),
+        );
+        w.append_output(n, "claude-code", &format!("{n}.jsonl"), 1, |start| {
+            let mut output = Output::default();
+            output.push_event(Event {
+                range: Some((start, start + 1)),
+                ..event
+            });
+            output
+        });
+    };
+    let failure = |w: &WriterArchive| {
+        run(
+            &ReadPool::open(&w.archive).unwrap().reader().unwrap(),
+            ask(URL, T0),
+        )
+        .unwrap_err()
+    };
+    let none = failure(&w);
+    assert_eq!(none.code(), "not_found");
+    assert_eq!(
+        none.message,
+        format!("no recorded session says that {URL} is its page")
+    );
+    states(&mut w, "a");
+    for text in [
+        URL.to_owned(),
+        format!("{URL}/"),
+        format!("{URL}?from=commit#top"),
+    ] {
+        assert_eq!(
+            fields_of(&w, &text, &["id"]),
+            [json!(["claude-code:a"])],
+            "{text}"
+        );
+    }
+    assert_eq!(
+        fields_of(&w, &format!("tool_calls where {URL}"), &["id"]),
+        [json!(["tool:claude-code:a#x"])]
+    );
+    // A resumed copy can state the same page.
+    states(&mut w, "b");
+    assert_eq!(failure(&w).code(), "ambiguous");
+}

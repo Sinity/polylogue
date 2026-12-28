@@ -36,12 +36,12 @@ use polylogue_model::JsonExt;
 pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("hook-spool", 3);
 /// Hook-file framing and envelope interpretation, used only by the spool reader.
 pub const ENVELOPE_PART: crate::origin::ParserPart =
-    crate::origin::ParserPart::new("hook-envelope", 3);
-/// Version 3 keeps the harness's resource counters, which no line written
+    crate::origin::ParserPart::new("hook-envelope", 4);
+/// Version 4 keeps the HEAD logs around a tool call, which no line written
 /// before it held.
 pub(crate) const ENVELOPE_CHANGE: crate::origin::NarrowChange = crate::origin::NarrowChange {
     part: ENVELOPE_PART,
-    from: 2,
+    from: 3,
     prompt: |_| false,
     fields: &[("record", &FIELDS)],
 };
@@ -74,6 +74,7 @@ const WRAPPER_FIELDS: &[&str] = &[
     "boot_id",
     "unstated",
     polylogue_model::live::usage::HARNESS_READING,
+    polylogue_model::live::head_log::HEAD_LOG,
 ];
 
 pub(crate) const LOCATIONS: &[&str] = &[
@@ -170,6 +171,10 @@ static FIELDS: Fields = Fields::new(
         (
             polylogue_model::live::usage::HARNESS_READING,
             Rule::Kept("the harness process's resource counters when the hook ran"),
+        ),
+        (
+            polylogue_model::live::head_log::HEAD_LOG,
+            Rule::Kept("the HEAD logs of the worktrees a tool call names"),
         ),
         (
             "unstated",

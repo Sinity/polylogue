@@ -1428,6 +1428,7 @@ fn keep_before_recent(tx: &Connection, session: &SessionWrite) -> Result<()> {
             UNION ALL SELECT min(row_key) FROM pull_request_link
                 WHERE session_pk = ?1 AND evidence = 'gh-output' AND row_key > ?2
             UNION ALL SELECT min(row_key) FROM issue_link WHERE session_pk = ?1 AND row_key > ?2
+            UNION ALL SELECT min(row_key) FROM session_url WHERE session_pk = ?1 AND row_key > ?2
         )",
         )?
         .query_row(params![session.pk, folded.after.0], |r| r.get(0))?;

@@ -155,7 +155,7 @@ CREATE TABLE commit_link (
   session_pk        INTEGER NOT NULL REFERENCES session(pk),
   commit_hash       TEXT NOT NULL,
   evidence_block_pk INTEGER REFERENCES block(pk) ON DELETE CASCADE,
-  evidence          TEXT NOT NULL,           -- commit-output | trailer | codex-git
+  evidence          TEXT NOT NULL,           -- commit-output
   row_key           BLOB,
   PRIMARY KEY (session_pk, commit_hash)
 ) STRICT, WITHOUT ROWID;

@@ -44,7 +44,7 @@ The query field holds the selection of a line. The daemon reads it by the first-
 
 Unknown is never `$0`, and a column never mixes money kinds ([measures.md](measures.md#cost-and-usage)).
 
-Lines: `polylogue 'sessions since:2026-10-01 | measure usage'`, `polylogue 'sessions since:2026-10-01 | measure daily:api_cost'`.
+Lines: `polylogue 'sessions where since:2026-10-01 | measure usage'`, `polylogue 'sessions where since:2026-10-01 | measure daily:api_cost'`.
 
 ## Day `/day/DATE`
 
@@ -64,7 +64,7 @@ Open `/day` for Today in the configured logical day or choose a date. The logica
 
 Switching from a message's neighborhood to **Context** anchors the context at that message.
 
-Lines: `polylogue claude-code:7f3a2c10 read --view dialogue --show tools:full`, `polylogue message:01JB7Q2M read --around 5`, `polylogue claude-code:7f3a2c10 read --view context --diff compaction`.
+Lines: `polylogue claude-code:7f3a2c10 read --view transcript --show tools:full`, `polylogue message:codex:019d0f2a:m42 read --around 5`, `polylogue claude-code:7f3a2c10 read --view context --diff compaction`.
 
 ## Document, message and note pages
 
