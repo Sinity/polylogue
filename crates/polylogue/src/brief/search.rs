@@ -112,7 +112,14 @@ pub(super) fn recall_brief(
             zone: context.clock.day.zone(),
         })
         .partition(|hit| hit.entry.by_a_person());
-    let mut fit = Fitter::new(budget, found.opening(text_in, brief.delivery_id));
+    let mut opening = found.opening(text_in, brief.delivery_id);
+    if found.hits.is_empty()
+        && let Some(unread) =
+            crate::daemon::query::outputs_not_read(reader.unread_outputs(None)?, false)
+    {
+        writeln!(opening, "{unread}.").expect("writing to a String");
+    }
+    let mut fit = Fitter::new(budget, opening);
     for &what in &found.late {
         fit.missed(what);
     }

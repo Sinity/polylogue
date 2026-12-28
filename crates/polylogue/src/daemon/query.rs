@@ -924,6 +924,16 @@ fn answer(
         .collect::<Result<_, _>>()?;
     let mut notes = program.notes.clone();
     notes.extend(moved_note);
+    let mut incomplete = program.incomplete.clone();
+    // What a search did not read explains rows, and leaves an answer
+    // without any open.
+    if let Some(unread) = unread_output(reader, program)? {
+        if rows.is_empty() {
+            incomplete.push(unread);
+        } else {
+            notes.push(unread);
+        }
+    }
     let mut unknown = std::collections::BTreeMap::new();
     if program.counts_near {
         unknown.insert("similar".into(), None);
@@ -954,7 +964,7 @@ fn answer(
             next,
             ranked: program.ranked,
             notes,
-            incomplete: program.incomplete.clone(),
+            incomplete,
             resolved,
             definitions: program.definitions.clone(),
             unknown,
@@ -963,6 +973,69 @@ fn answer(
         })),
         measure_notes: Vec::new(),
     })
+}
+
+/// The tool results whose whole output a search for words in tool output did
+/// not read, where it could have been: in the session the query names, or
+/// anywhere. A listing of sessions can cover others than the one it names.
+pub(crate) fn unread_output(
+    reader: &Reader<'_>,
+    program: &Program,
+) -> Result<Option<String>, Failure> {
+    if !program.searches_output() {
+        return Ok(None);
+    }
+    let named = match program.id_checks.as_slice() {
+        [named]
+            if program.unit != polylogue_query::ast::Unit::Sessions
+                && super::execution::names_session(&program.query) =>
+        {
+            Some(named)
+        }
+        _ => None,
+    };
+    Ok(outputs_not_read(
+        reader.unread_outputs(named)?,
+        named.is_some(),
+    ))
+}
+
+/// Says which tool results a search did not read whole.
+pub(crate) fn outputs_not_read(
+    unread: polylogue_store::read::UnreadOutputs,
+    one_session: bool,
+) -> Option<String> {
+    let place = if one_session {
+        "this session"
+    } else {
+        "the archive"
+    };
+    let one_or = |results: u64, one: &str, more: &str| match results {
+        0 => None,
+        1 => Some(format!("1 tool result in {place} {one}")),
+        _ => Some(format!("{results} tool results in {place} {more}")),
+    };
+    let said: Vec<String> = [
+        one_or(
+            unread.absent,
+            "names an output file the archive does not hold; a search reads only the part in the transcript",
+            "name output files the archive does not hold; a search reads only the parts in the transcripts",
+        ),
+        one_or(
+            unread.part,
+            "has an output file of which a search reads only a part",
+            "have output files of which a search reads only a part",
+        ),
+        one_or(
+            unread.binary,
+            "has an output file that is not text, which a search does not read",
+            "have output files that are not text, which a search does not read",
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!said.is_empty()).then(|| said.join("; "))
 }
 
 /// A page read on from a cursor after the archive changed says so. Keys

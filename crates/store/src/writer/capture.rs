@@ -219,11 +219,16 @@ pub(crate) fn take_in_inputs(tx: &Connection, after: u64, through: u64) -> Resul
         };
         let changed = tx
             .prepare_cached(
-                "INSERT INTO side_file(input, origin, kind, session_id) VALUES (?1, ?2, ?3, ?4)
+                "INSERT INTO side_file(input, origin, kind, session_id, file, revision)
+             VALUES (?1, ?2, ?3, ?4, ?5, iif(?5 IS NULL, NULL,
+                 (SELECT max(number) FROM inputs.revision WHERE input = ?1)))
              ON CONFLICT(input) DO UPDATE SET origin = excluded.origin, kind = excluded.kind,
-                 session_id = excluded.session_id
+                 session_id = excluded.session_id, file = excluded.file,
+                 revision = excluded.revision
              WHERE side_file.origin <> excluded.origin OR side_file.kind <> excluded.kind
-                OR side_file.session_id IS NOT excluded.session_id",
+                OR side_file.session_id IS NOT excluded.session_id
+                OR side_file.file IS NOT excluded.file
+                OR side_file.revision IS NOT excluded.revision",
             )?
             .execute(params![
                 input,
@@ -231,6 +236,7 @@ pub(crate) fn take_in_inputs(tx: &Connection, after: u64, through: u64) -> Resul
                 side.tool,
                 side.kind.as_str(),
                 side.session.as_ref().map(SessionId::to_string),
+                crate::output_files::key_of(&side, &path),
             ])?;
         side_files_changed |= changed != 0;
     }

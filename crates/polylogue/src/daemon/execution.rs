@@ -193,7 +193,7 @@ fn slow_read(
 }
 
 /// Whether every row of `query` is of a session it names.
-fn names_session(query: &str) -> bool {
+pub(super) fn names_session(query: &str) -> bool {
     use polylogue_query::ast::{ConditionKind, Source};
     let Ok(parsed) = polylogue_query::parse(query) else {
         return false;

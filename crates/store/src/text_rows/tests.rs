@@ -415,20 +415,34 @@ fn computed_entries_apply_only_to_the_queue_and_text_they_were_read_from() {
     let walrus = text(&conn, "walrus");
     let narwhal = text(&conn, "narwhal");
     // The writer indexed the queue itself after the search thread read it.
-    let stale =
-        pending_entries(&conn, SEARCH_BYTES, FIRST_SEARCH_KEY, LAST_SEARCH_KEY, None).unwrap();
+    let stale = pending_entries(
+        &conn,
+        None,
+        SEARCH_BYTES,
+        FIRST_SEARCH_KEY,
+        LAST_SEARCH_KEY,
+        None,
+    )
+    .unwrap();
     assert_eq!(index_pending(&conn).unwrap(), 2);
-    assert_eq!(apply_entries(&conn, &stale).unwrap(), 0);
+    assert_eq!(apply_entries(&conn, stale).unwrap(), 0);
     assert_eq!(entries(&conn), 2);
 
     // A text removed and its key given to other content after the read.
     let orca = text(&conn, "orca");
-    let stale =
-        pending_entries(&conn, SEARCH_BYTES, FIRST_SEARCH_KEY, LAST_SEARCH_KEY, None).unwrap();
+    let stale = pending_entries(
+        &conn,
+        None,
+        SEARCH_BYTES,
+        FIRST_SEARCH_KEY,
+        LAST_SEARCH_KEY,
+        None,
+    )
+    .unwrap();
     release(&conn, orca);
     insert_alone(&conn, Some(orca), b"beluga-hash", "beluga");
     block(&conn, 100, "tool_result", orca);
-    assert_eq!(apply_entries(&conn, &stale).unwrap(), 0);
+    assert_eq!(apply_entries(&conn, stale).unwrap(), 0);
     assert_eq!(count(&conn, "SELECT count(*) FROM output_pending"), 1);
     assert_eq!(index_pending(&conn).unwrap(), 1);
     assert_eq!(matching(&conn, Some("beluga"))[0], orca);

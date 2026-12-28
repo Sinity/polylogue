@@ -1,11 +1,11 @@
 {
   "base": 1,
-  "parse": 2,
+  "parse": 3,
   "summary": 1,
   "work_indexes": 1,
   "spawn_cards": 1,
   "places": 1,
   "live": 1,
-  "capture_facts": 1,
+  "capture_facts": 2,
   "search": 2
 }

@@ -108,6 +108,7 @@ fn column_expression(table: &str, column: &str, entries: Entries) -> Option<Stri
             "revision" | "chain",
         )
         | ("parse_state", "latest_revision")
+        | ("side_file", "revision")
             if entries == Entries::Places =>
         {
             named("(t.{c} IS NOT NULL)")
@@ -156,7 +157,7 @@ fn column_expression(table: &str, column: &str, entries: Entries) -> Option<Stri
         (_, "content_group" | "group_id") => {
             named("(SELECT hex(hash) FROM content_group WHERE id = t.{c})")
         }
-        (_, "call_block_pk" | "evidence_block_pk") => named(
+        (_, "block_pk" | "call_block_pk" | "evidence_block_pk") => named(
             "(SELECT (SELECT id FROM message WHERE pk = b.message_pk) || '#' || b.position
               FROM block b WHERE b.pk = t.{c})",
         ),

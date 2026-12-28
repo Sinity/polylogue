@@ -525,7 +525,7 @@ impl<'a> Compiler<'a> {
             };
             Population {
                 ctes,
-                from: self.from_grouping(scope, None, &parts.grouped_calls),
+                from: self.grouped_from(scope, None, &parts.grouped_calls),
                 condition: and_all(&parts.where_sql),
                 counted_by_hits: match &parts.ranking {
                     Some(Ranking::Text(text)) if parts.counted_by_hits => Some(format!(
@@ -569,7 +569,7 @@ impl<'a> Compiler<'a> {
     ) -> Result<Relation, QueryError> {
         let scope = &parts.scope;
         let ranking = parts.ranking.as_ref();
-        let from = self.from_grouping(scope, ranking, &parts.grouped_calls);
+        let from = self.grouped_from(scope, ranking, &parts.grouped_calls);
         let wh = and_all(&parts.where_sql);
         if let Some(rel) = parts.matched.take() {
             let mut result = Relation::new(
@@ -1231,11 +1231,11 @@ impl<'a> Compiler<'a> {
 
     /// The FROM clause of a unit, joining the ranking its rows read.
     pub(super) fn from(&self, scope: &RowContext, ranking: Option<&Ranking>) -> String {
-        self.from_grouping(scope, ranking, "")
+        self.grouped_from(scope, ranking, "")
     }
 
     /// [`Self::from`] with [`Self::grouped_calls`].
-    fn from_grouping(&self, scope: &RowContext, ranking: Option<&Ranking>, calls: &str) -> String {
+    fn grouped_from(&self, scope: &RowContext, ranking: Option<&Ranking>, calls: &str) -> String {
         let mut from = match calls {
             "" => self.base_from(scope.unit, &scope.a),
             calls => units::spec(scope.unit).from_within(&scope.a, calls),

@@ -91,6 +91,18 @@ fn is_zero(n: &u64) -> bool {
     *n == 0
 }
 
+/// How many tool results have an output file that a search does not read
+/// whole.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UnreadOutputs {
+    /// The archive does not hold the file.
+    pub absent: u64,
+    /// Only its beginning is read.
+    pub part: u64,
+    /// It is not text.
+    pub binary: u64,
+}
+
 /// Every stored file's state by origin.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FileCounts {
@@ -230,6 +242,39 @@ impl Reader<'_> {
         }
         token.check()?;
         Ok(missing)
+    }
+
+    /// How many tool results have an output file that a search does not read
+    /// whole, of the sessions `named` finds or else of all.
+    pub fn unread_outputs(
+        &self,
+        named: Option<&crate::query::compile::IdCheck>,
+    ) -> Result<UnreadOutputs> {
+        let conn = self.conn()?;
+        // `s.id IN` finds the sessions; of all sessions one row counts.
+        let (sessions, params) = match named {
+            Some(named) => (
+                format!("SELECT pk FROM main.session WHERE id IN ({})", named.sql),
+                crate::selection::values(&named.params),
+            ),
+            None => ("SELECT 0".to_owned(), Vec::new()),
+        };
+        let mut statement = conn.prepare(&format!(
+            "SELECT coalesce(sum(results) FILTER (WHERE state = 'absent'), 0),
+                    coalesce(sum(results) FILTER (WHERE state = 'part'), 0),
+                    coalesce(sum(results) FILTER (WHERE state = 'binary'), 0)
+             FROM main.output_unread WHERE session_pk IN ({sessions})"
+        ))?;
+        Ok(
+            statement.query_row(rusqlite::params_from_iter(params), |row| {
+                let count = |column| row.get::<_, i64>(column).map(i64::unsigned_abs);
+                Ok(UnreadOutputs {
+                    absent: count(0)?,
+                    part: count(1)?,
+                    binary: count(2)?,
+                })
+            })?,
+        )
     }
 
     /// Whether this index is still being filled from empty: it records why

@@ -32,7 +32,9 @@ mod object;
 pub use object::{ObjectRead, ObjectRecord};
 pub(crate) mod completeness;
 mod pending_chains;
-pub use completeness::{COUNT_BOUND, FileCount, FileCounts, FileState, ParserContract};
+pub use completeness::{
+    COUNT_BOUND, FileCount, FileCounts, FileState, ParserContract, UnreadOutputs,
+};
 mod captured;
 mod session_steps;
 pub use session_steps::{SessionFile, SessionPlace, SessionStep, SessionSteps};

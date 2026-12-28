@@ -74,6 +74,18 @@ WHEN OLD.role = 2 AND OLD.text_id IS NOT NULL
   INSERT INTO output_pending(text_id, wanted) VALUES (OLD.text_id, 0)
     ON CONFLICT (text_id) DO UPDATE SET wanted = 0;
 END;
+-- Results of one text can name different files, or none: the entry holds
+-- the file of one that does, so it follows each of them.
+CREATE TRIGGER output_text_file_added AFTER INSERT ON output_file
+WHEN NEW.state <> 'absent' AND NEW.text_id IS NOT NULL BEGIN
+  INSERT INTO output_pending(text_id, wanted) VALUES (NEW.text_id, 1)
+    ON CONFLICT (text_id) DO UPDATE SET wanted = 1;
+END;
+CREATE TRIGGER output_text_file_removed AFTER DELETE ON output_file
+WHEN OLD.state <> 'absent' AND EXISTS(SELECT 1 FROM block WHERE text_id = OLD.text_id AND role = 2) BEGIN
+  INSERT INTO output_pending(text_id, wanted) VALUES (OLD.text_id, 1)
+    ON CONFLICT (text_id) DO UPDATE SET wanted = 1;
+END;
 
 -- What the prose index holds of a block: its text, and the fields of its
 -- message a search filters and orders by.

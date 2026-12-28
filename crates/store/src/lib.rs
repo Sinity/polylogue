@@ -63,6 +63,7 @@ pub mod authored_records;
 pub mod measure;
 pub mod notices;
 mod ordered_blocks;
+mod output_files;
 pub mod pack;
 mod parse_state;
 pub mod paths;

@@ -84,7 +84,7 @@ impl WriteHold {
         let shared = Arc::clone(&self.0);
         let _wake: crate::cancellation::CancellationWake = stop.on_cancel(move || {
             // Under the lock, so a waiter that has just looked is woken.
-            let _gate = shared.gate.locked();
+            let _gate: std::sync::MutexGuard<'_, Gate> = shared.gate.locked();
             shared.changed.notify_all();
         });
         let mut gate = self.0.gate.locked();

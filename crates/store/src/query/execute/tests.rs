@@ -8,6 +8,7 @@ mod hidden_totals;
 mod lineage;
 mod many_conditions;
 mod orders;
+mod output_files;
 mod saved_fields;
 mod search;
 mod shared_rules;

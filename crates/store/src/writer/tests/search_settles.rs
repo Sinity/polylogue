@@ -723,6 +723,7 @@ fn prepare_written_entry(w: &TestArchive) -> (i64, crate::text_rows::WrittenEntr
     let index = crate::archive::open_read(&w.archive.index_db()).unwrap();
     let entries = crate::text_rows::pending_entries(
         &index,
+        None,
         crate::text_rows::SEARCH_BYTES,
         crate::text_rows::FIRST_SEARCH_KEY,
         crate::text_rows::LAST_SEARCH_KEY,

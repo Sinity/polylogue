@@ -231,6 +231,8 @@ pub struct Program {
 pub(crate) struct Reads {
     /// The full-text files.
     pub postings: bool,
+    /// The words of tool output.
+    pub output: bool,
     /// Their relevance scores, which any change to the files can move.
     pub ranks: bool,
     /// The query archive (queries.db).
@@ -241,6 +243,11 @@ impl Program {
     /// Whether changes to the full-text files can change this population.
     pub fn uses_search_postings(&self) -> bool {
         self.reads.postings
+    }
+
+    /// Whether it looks for words in tool output.
+    pub fn searches_output(&self) -> bool {
+        self.reads.output
     }
 
     /// Whether a cursor must keep the original full-text publication.
@@ -744,6 +751,7 @@ impl<'a> Compiler<'a> {
         let theirs = part.reads.get();
         self.record_reads(|reads| {
             reads.postings |= theirs.postings;
+            reads.output |= theirs.output;
             reads.ranks |= theirs.ranks;
             reads.queries |= theirs.queries;
         });

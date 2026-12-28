@@ -373,7 +373,15 @@ impl Reader<'_> {
                         ));
                     }
                 };
-                let (text, marks) = cut(text, &words[query]);
+                let (mut text, mut marks) = cut(text, &words[query]);
+                if marks.is_empty()
+                    && let polylogue_model::Block::ToolResult {
+                        output: Some(part), ..
+                    } = &block
+                    && let Some(whole) = self.whole_output(block_pk, part)?
+                {
+                    (text, marks) = cut(&whole, &words[query]);
+                }
                 for index in indices {
                     let hit = hits[index].as_ref().expect("chosen hit index");
                     snippets[index] = Some(Snippet {
