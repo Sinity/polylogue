@@ -1242,8 +1242,8 @@ fn files_that_could_not_be_parsed_are_one_problem() {
 
 /// The snapshot follows commits on a cadence, not after each one: commits
 /// that come right after a read wait for one pause after that read ended,
-/// however many there are, four times the read's length and at most
-/// `REFRESH_GAP`; none is owed while the snapshot shows every commit
+/// however many there are, four times the read's length, at least a second
+/// unless a caller waits for them, and at most `REFRESH_GAP`; none is owed while the snapshot shows every commit
 /// (docs/operations.md#status).
 #[test]
 fn commits_after_a_snapshot_read_wait_for_a_pause_in_proportion_to_the_read() {
@@ -1273,11 +1273,39 @@ fn commits_after_a_snapshot_read_wait_for_a_pause_in_proportion_to_the_read() {
     };
     assert_eq!(
         read_of(std::time::Duration::from_millis(30)),
+        end + std::time::Duration::from_secs(1)
+    );
+    assert_eq!(
+        read_of(std::time::Duration::from_millis(500)),
+        end + std::time::Duration::from_secs(2)
+    );
+    assert_eq!(
+        read_of(std::time::Duration::from_secs(2)),
+        end + REFRESH_GAP
+    );
+
+    // Commits the snapshot shows change nothing; one it lacks lifts only the
+    // pause of a second.
+    snapshot.want(commits);
+    assert_eq!(
+        read_of(std::time::Duration::from_millis(30)),
+        end + std::time::Duration::from_secs(1)
+    );
+    snapshot.want(commits + 1);
+    assert_eq!(
+        read_of(std::time::Duration::from_millis(30)),
         end + std::time::Duration::from_millis(120)
     );
     assert_eq!(
         read_of(std::time::Duration::from_secs(2)),
         end + REFRESH_GAP
+    );
+    // Read again, it shows them, and the next commit waits as before.
+    snapshot.refresh(d, &d.reads.reader().unwrap(), commits + 1);
+    *snapshot.read_end.lock().unwrap() = Some((end, std::time::Duration::from_millis(30)));
+    assert_eq!(
+        snapshot.due_at(commits + 2),
+        Some(end + std::time::Duration::from_secs(1))
     );
 }
 

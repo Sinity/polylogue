@@ -66,6 +66,7 @@ pub const GROUPS: &[Group] = &[
             include_str!("index/parse/0002-unexpected_field.sql"),
             include_str!("index/parse/0003-session.sql"),
             include_str!("index/parse/0004-text_holds.sql"),
+            include_str!("index/parse/0005-quota_reports.sql"),
         ],
         rule: PARSE_ROWS_VERSION,
         depends_on: &["base"],
@@ -108,7 +109,10 @@ pub const GROUPS: &[Group] = &[
     },
     Group {
         name: "capture_facts",
-        steps: &[include_str!("index/capture_facts/0001.sql")],
+        steps: &[
+            include_str!("index/capture_facts/0001.sql"),
+            include_str!("index/capture_facts/0002-side_file_totals.sql"),
+        ],
         rule: CAPTURE_FACTS_VERSION,
         depends_on: &["parse"],
     },

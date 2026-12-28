@@ -83,3 +83,27 @@ fn a_letter_and_its_lower_case_have_one_key() {
         assert_eq!(key(&written), key(&written.to_lowercase()), "{c:?}");
     }
 }
+
+/// ASCII text takes a shorter way to the same key, whatever its length and
+/// characters, and one letter outside ASCII is enough to leave it.
+#[test]
+fn ascii_text_has_the_key_that_text_in_any_script_has() {
+    let ascii: String = (0..=127u8).map(char::from).collect();
+    assert_eq!(key(&ascii), key_of_any(&ascii));
+    assert_eq!(key("A Path/To\u{0}\u{7f}\t"), "a path/to\u{0}\u{7f}\t");
+    for length in 0..=ascii.len() {
+        for start in [0, 1, 31, 64, 127] {
+            let text: String = ascii.chars().cycle().skip(start).take(length).collect();
+            assert_eq!(key(&text), key_of_any(&text), "{text:?}");
+            let accented = format!("{text}\u{c9}");
+            assert_eq!(key(&accented), format!("{}e", text.to_ascii_lowercase()));
+        }
+    }
+}
+
+proptest::proptest! {
+    #[test]
+    fn any_ascii_text_has_one_key(text in "[\\x00-\\x7f]{0,400}") {
+        proptest::prop_assert_eq!(key(&text), key_of_any(&text));
+    }
+}

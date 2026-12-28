@@ -18,9 +18,11 @@ use polylogue_store::activity::Stage;
 /// reader on an earlier state of the index log nearly all the time during
 /// a re-parse, and the writer's copy of the log waited for it; a pause in
 /// proportion to the read keeps the reader on the log for at most a fifth
-/// of the time, and a read that takes milliseconds is not held back by
-/// seconds.
+/// of the time. An archive in use commits several times a second, so even a
+/// read of milliseconds is followed by a pause of `REFRESH_LEAST`, unless a
+/// caller waits for commits the snapshot does not show ([`StatusSnapshot::want`]).
 pub(crate) const REFRESH_GAP: std::time::Duration = std::time::Duration::from_secs(5);
+const REFRESH_LEAST: std::time::Duration = std::time::Duration::from_secs(1);
 const REFRESH_PAUSES: u32 = 4;
 
 /// The responses of unknown cost are read again at most this often: on a
@@ -184,6 +186,10 @@ pub(crate) struct StatusSnapshot {
     progress: std::sync::Mutex<super::time_left::Samples>,
     /// When the last read ended, and how long it took.
     read_end: std::sync::Mutex<Option<(std::time::Instant, std::time::Duration)>>,
+    /// The commits a waiting caller's answer is to show.
+    wanted: std::sync::atomic::AtomicU64,
+    /// Wakes the worker that reads the snapshot; none before it starts.
+    worker: std::sync::OnceLock<std::sync::mpsc::SyncSender<()>>,
 }
 
 /// A stored file can still be waiting to be parsed. Until then a missing
@@ -220,6 +226,8 @@ impl Default for StatusSnapshot {
             quota: Default::default(),
             progress: Default::default(),
             read_end: Default::default(),
+            wanted: Default::default(),
+            worker: Default::default(),
         }
     }
 }
@@ -262,20 +270,50 @@ impl StatusSnapshot {
 
     /// When the snapshot is to be read again: once the writer has made more
     /// than the `commits_made` commits the snapshot shows, `REFRESH_PAUSES`
-    /// times the last read's length after it ended, at most [`REFRESH_GAP`];
-    /// never while it shows them all, and at once while none is read.
+    /// times the last read's length after it ended, at least `REFRESH_LEAST`
+    /// unless a caller waits for commits it lacks ([`Self::want`]), and at
+    /// most [`REFRESH_GAP`]; never while it shows them all, and at once while
+    /// none is read.
     pub(crate) fn due_at(&self, commits_made: u64) -> Option<std::time::Instant> {
         match self.latest() {
             LatestSnapshot::Read(snapshot) if snapshot.commits_read >= commits_made => None,
-            LatestSnapshot::Read(_) => Some(
-                self.read_end
-                    .locked()
-                    .map_or_else(std::time::Instant::now, |(end, took)| {
-                        end + (took * REFRESH_PAUSES).min(REFRESH_GAP)
-                    }),
-            ),
+            LatestSnapshot::Read(snapshot) => {
+                let wanted = self.wanted.load(std::sync::atomic::Ordering::Acquire);
+                let least = if snapshot.commits_read < wanted {
+                    std::time::Duration::ZERO
+                } else {
+                    REFRESH_LEAST
+                };
+                Some(
+                    self.read_end
+                        .locked()
+                        .map_or_else(std::time::Instant::now, |(end, took)| {
+                            end + (took * REFRESH_PAUSES).clamp(least, REFRESH_GAP)
+                        }),
+                )
+            }
             LatestSnapshot::NotRead(_) => Some(std::time::Instant::now()),
         }
+    }
+
+    /// Has a snapshot that shows `commits_made` commits read without the
+    /// pause of `REFRESH_LEAST`, for a caller that waits for it. A reply
+    /// that does not wait never asks.
+    pub(crate) fn want(&self, commits_made: u64) {
+        let before = self
+            .wanted
+            .fetch_max(commits_made, std::sync::atomic::Ordering::AcqRel);
+        if before < commits_made
+            && let Some(worker) = self.worker.get()
+        {
+            // A full queue already wakes the worker; a closed one has none.
+            worker.try_send(()).ok();
+        }
+    }
+
+    /// Names what wakes the worker that reads the snapshot.
+    pub(crate) fn read_by(&self, worker: std::sync::mpsc::SyncSender<()>) {
+        self.worker.set(worker).ok();
     }
 
     /// Whether stored files are still being read: never read, read again by
@@ -937,6 +975,10 @@ pub(super) fn wait(
             || (after.is_none_or(|after| seen > after) && current_enough)
         {
             return Ok(current);
+        }
+        if !current_enough && at_rest(&status.loop_status) {
+            let snapshot = &call.daemon.status_snapshot;
+            snapshot.want(held.unwrap_or_else(|| call.daemon.writer().commits_made()));
         }
         ReadLimit::set_stage("status wait");
         call.daemon

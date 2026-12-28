@@ -58,7 +58,7 @@ pub(crate) use pending_chains::reads_path;
 pub use pending_chains::{FailedChain, PendingChain};
 pub(crate) use tool_pairs::tool_result_reference;
 mod notices;
-pub use notices::LastFirings;
+pub use notices::{LastFirings, UnsentBriefs};
 mod order;
 pub(crate) mod outliers;
 mod rows;
@@ -331,7 +331,6 @@ pub struct ReadPool {
     max_readers: usize,
     cache_kib: i64,
     counts: Mutex<crate::query::execute::CountCache>,
-    side_files: snapshot_cache::SnapshotCache<(i64, Vec<SideFiles>)>,
     outliers: Arc<outliers::Cache>,
     session_counts: snapshot_cache::SnapshotCache<session_counts::Count>,
     /// Wakes waiting checkouts when the access scope changes.
@@ -491,9 +490,6 @@ fn search_pending(conn: &Connection, bound: u64) -> Result<(u64, bool)> {
     let found: u64 = conn.scalar(SEARCH_PENDING_COUNT, [limit])?;
     Ok((found.min(bound), found > bound))
 }
-
-/// Changes in the transaction that inserts or reclassifies side files.
-pub(crate) const SIDE_FILES_POSITION: &str = "side_files_position";
 
 /// The capture counts as status shows them.
 #[derive(Debug)]
@@ -683,7 +679,6 @@ impl ReadPool {
             max_readers,
             cache_kib,
             counts: Mutex::default(),
-            side_files: Default::default(),
             outliers: Default::default(),
             session_counts: Default::default(),
             _scope_wake: scope_wake,

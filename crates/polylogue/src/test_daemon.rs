@@ -105,6 +105,8 @@ fn wait_summarizing(daemon: &Daemon, done: &dyn Fn() -> bool) {
         if done() {
             return;
         }
+        // `done` may read the status snapshot, as a caller of `status --wait` does.
+        daemon.status_snapshot.want(daemon.writer().commits_made());
         daemon.status.wait_past(
             seen,
             std::time::Instant::now() + Duration::from_secs(60),
@@ -294,6 +296,12 @@ impl TestDaemon {
 
     pub(crate) fn pause_notices(&mut self) {
         self.runtime.pause_notices().unwrap();
+    }
+
+    /// Ends the live event worker, so that pending messages are swept only
+    /// when the test does it.
+    pub(crate) fn stop_live_events(&mut self) {
+        self.runtime.stop_live_events().unwrap();
     }
 
     /// Waits until a caught-up `status` satisfies `ok` and the sessions

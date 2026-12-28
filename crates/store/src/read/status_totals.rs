@@ -39,7 +39,7 @@ impl Reader<'_> {
 }
 
 /// Side files of one origin and kind, and how many of them are linked to
-/// the session their path names (index table `side_file`).
+/// the session their path names (index table `side_file_totals`).
 #[derive(
     Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
 )]
@@ -66,16 +66,10 @@ pub struct OriginSessions {
 impl Reader<'_> {
     /// Side files by origin and kind, with the count linked to sessions.
     pub fn side_files(&self) -> Result<Vec<SideFiles>> {
-        self.pool
-            .side_files
-            .at_position(self, super::SIDE_FILES_POSITION, || self.read_side_files())
-    }
-
-    fn read_side_files(&self) -> Result<Vec<SideFiles>> {
         let conn = self.conn()?;
         let mut statement = conn.prepare_cached(
-            "SELECT origin, kind, count(*), count(session_id) FROM main.side_file
-             GROUP BY origin, kind ORDER BY origin, count(*) DESC, kind",
+            "SELECT origin, kind, files, in_sessions FROM main.side_file_totals
+             ORDER BY origin, files DESC, kind",
         )?;
         let rows = statement.query_map([], |row| {
             Ok(SideFiles {

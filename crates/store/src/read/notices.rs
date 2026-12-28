@@ -25,6 +25,16 @@ impl Reader<'_> {
     }
 }
 
+/// The authored commit `through` names, if this read continues from it: the
+/// index is the same and the read is not at an earlier commit.
+fn followed(
+    through: Option<&(String, i64)>,
+    position: &polylogue_model::ReadPosition,
+) -> Option<i64> {
+    let (instance, through) = through?;
+    (instance == &position.index_instance && *through <= position.authored).then_some(*through)
+}
+
 /// All deliveries of a commit become visible together. Their notice metadata
 /// is immutable, even when receipts arrive or historical deliveries are imported.
 /// Keep the maxima for one evaluator, advancing only after reading the entire cut.
@@ -40,10 +50,7 @@ impl LastFirings {
         reader: &Reader<'_>,
     ) -> Result<&std::collections::BTreeMap<String, i64>> {
         let position = reader.read_position()?;
-        let after = self.through.as_ref().and_then(|(instance, through)| {
-            (instance == &position.index_instance && *through <= position.authored)
-                .then_some(*through)
-        });
+        let after = followed(self.through.as_ref(), &position);
         if after == Some(position.authored) {
             return Ok(&self.times);
         }
@@ -68,5 +75,35 @@ impl LastFirings {
         }
         self.through = Some((position.index_instance, position.authored));
         Ok(&self.times)
+    }
+}
+
+/// The session and search briefs with a stored `not_sent` event. No other
+/// brief can have that outcome, and time alone never gives it one; an event
+/// that outranks it can still give a brief here another outcome. Events are
+/// only ever added, so each is read once.
+#[derive(Default)]
+pub struct UnsentBriefs {
+    through: Option<(String, i64)>,
+    ids: std::collections::BTreeSet<String>,
+}
+
+impl UnsentBriefs {
+    pub fn read(&mut self, reader: &Reader<'_>) -> Result<&std::collections::BTreeSet<String>> {
+        let position = reader.read_position()?;
+        let after = followed(self.through.as_ref(), &position);
+        if after == Some(position.authored) {
+            return Ok(&self.ids);
+        }
+        let new: Vec<String> = reader.conn()?.values(
+            include_str!("notices/unsent_briefs.sql"),
+            [after.unwrap_or(-1)],
+        )?;
+        if after.is_none() {
+            self.ids.clear();
+        }
+        self.ids.extend(new);
+        self.through = Some((position.index_instance, position.authored));
+        Ok(&self.ids)
     }
 }

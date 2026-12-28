@@ -1348,3 +1348,128 @@ fn status_rules_remain_live_during_an_index_fill() {
     assert!(pending[0].metadata.delivery.decision.interrupts());
     assert_eq!(pending[0].metadata.notice.command_hint, "polylogue status");
 }
+
+fn delivery(event: polylogue_model::DeliveryEvent) -> polylogue_model::user::Delivery {
+    polylogue_model::user::Delivery {
+        recipient_kind: "session".into(),
+        recipient_id: Some("claude-code:s1".into()),
+        sender: polylogue_model::DeliverySender::Hook,
+        event,
+        cwd: None,
+        text: "a brief".into(),
+        refs: vec![],
+        left_out: vec![],
+        read_position: None,
+        channel: None,
+        control: None,
+        chat: None,
+    }
+}
+
+/// The rule for lost briefs asks only of briefs with a `not_sent` event.
+/// That names the same deliveries as its whole query does, whatever their
+/// IDs hold and whatever came after, and a restart tells nothing again.
+#[test]
+fn a_lost_brief_is_told_once_whatever_else_was_delivered() {
+    use polylogue_model::{DeliveryEvent, DeliveryOutcome};
+    let mut fixture = crate::test_daemon::start("synthetic");
+    fixture.pause_notices();
+    let d = &fixture.daemon;
+    let write = |id: &str, write| {
+        d.writer()
+            .archive()
+            .user(operation(d).unwrap().invocation().request(id.into(), write))
+            .unwrap();
+    };
+    let outcome = |id: &str, delivery: &str, outcome| {
+        write(
+            id,
+            UserWrite::DeliveryEvent {
+                delivery: delivery.into(),
+                outcome,
+                channel: None,
+                reason: None,
+                detail: None,
+            },
+        );
+    };
+    let told = |worker: &mut evaluate::Worker| {
+        let pending = worker.refresh(d, operation(d).unwrap()).unwrap().1;
+        pending
+            .into_iter()
+            .map(|told| told.record.text)
+            .collect::<Vec<_>>()
+    };
+    let mut worker = evaluate::Worker::default();
+    assert!(told(&mut worker).is_empty());
+
+    write(
+        "sent",
+        UserWrite::Deliver(delivery(DeliveryEvent::SessionBrief)),
+    );
+    outcome("sent-first", "sent", DeliveryOutcome::NotSent);
+    outcome("sent-then", "sent", DeliveryOutcome::Delivered);
+    write("turn", UserWrite::Deliver(delivery(DeliveryEvent::Message)));
+    outcome("turn-failed", "turn", DeliveryOutcome::NotSent);
+    write(
+        "open",
+        UserWrite::Deliver(delivery(DeliveryEvent::SearchBrief)),
+    );
+    assert!(told(&mut worker).is_empty());
+
+    let odd = r#"cue:a "b" \c|d"#;
+    write(
+        odd,
+        UserWrite::Deliver(delivery(DeliveryEvent::SearchBrief)),
+    );
+    outcome("odd-failed", odd, DeliveryOutcome::NotSent);
+    assert_eq!(told(&mut worker), [format!("brief lost · delivery:{odd}")]);
+    outcome("open-failed", "open", DeliveryOutcome::NotSent);
+    assert_eq!(told(&mut worker), ["brief lost · delivery:open"]);
+    assert!(told(&mut worker).is_empty());
+    assert!(told(&mut evaluate::Worker::default()).is_empty());
+}
+
+/// The steps of evaluating the rules after a commit, on an archive that
+/// holds this many old briefs, each one delivered.
+fn steps_after_a_commit(briefs: u32) -> u64 {
+    let mut fixture = crate::test_daemon::start("synthetic");
+    fixture.pause_notices();
+    let d = &fixture.daemon;
+    rusqlite::Connection::open(d.archive.paths().authored_db())
+        .unwrap()
+        .execute_batch(&format!(
+            "BEGIN;
+             UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='commit_number';
+             CREATE TEMP TABLE at AS SELECT CAST(value AS INTEGER) AS n FROM meta
+               WHERE key='commit_number';
+             WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<{briefs})
+             INSERT INTO delivery(id,recipient_kind,sender,event,at,content_hash,bytes,body,
+                 refs_json,execution,commit_number)
+               SELECT 'old-'||x,'operator','hook','session_brief',x,x'00',0,x'00','[]','live',
+                 (SELECT n FROM temp.at) FROM n;
+             INSERT INTO delivery_event(delivery,outcome,at,request,commit_number)
+               SELECT id,'delivered',at,'request-'||id,commit_number FROM delivery
+               WHERE id LIKE 'old-%';
+             COMMIT;"
+        ))
+        .unwrap();
+    let mut worker = evaluate::Worker::default();
+    worker.refresh(d, operation(d).unwrap()).unwrap();
+    let context = operation(d).unwrap();
+    let limit = polylogue_store::read::limit::ReadLimit::without_deadline(Default::default())
+        .with_statement_costs();
+    let (_, pending) = limit.scope(|| worker.refresh(d, context)).unwrap();
+    assert!(pending.is_empty());
+    limit.statement_steps()
+}
+
+#[test]
+fn old_deliveries_are_not_read_again_after_a_commit() {
+    let (few, many) = (steps_after_a_commit(100), steps_after_a_commit(10_000));
+    assert!(few > 0);
+    assert!(
+        many < 2 * few && many < 20_000,
+        "{few} steps with 100 old briefs, {many} with 10,000"
+    );
+}

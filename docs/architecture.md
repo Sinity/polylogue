@@ -719,7 +719,7 @@ needs, and the open path does only that work:
 | `places` | what each directory was over time, composed from the statements about it | `parse` |
 | `live` | live intervals, processes and their resource counters | `parse` |
 | `search` | text folding and tokenization, search membership, the tool-call trigram index, alternate text, the prose index and the full-text files | `parse` |
-| `capture_facts` | inputs' activity order, each archived chain beside how far it is parsed with totals of those rows, side files and the sessions they belong to, import members | `parse` |
+| `capture_facts` | inputs' activity order, each archived chain beside how far it is parsed with totals of those rows, side files and the sessions they belong to with their totals, import members | `parse` |
 
 What a change costs:
 

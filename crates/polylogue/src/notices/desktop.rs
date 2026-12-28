@@ -5,6 +5,7 @@ use super::*;
 use shared_signals::notifications::NotificationState;
 use signal_delivery::{Deliverer, NotificationRequest, NotificationUpdate};
 use tokio::sync::mpsc;
+use tokio::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 async fn connect(d: &Daemon) -> Option<zbus::Connection> {
@@ -108,6 +109,50 @@ pub(super) async fn wait_until(due: Option<i64>, now: i64) {
     }
 }
 
+/// The least time between the end of one evaluation and one that follows a
+/// commit. An archive in use commits several times a second, and every
+/// evaluation reads each rule's rows again.
+const BETWEEN_EVALUATIONS: Duration = Duration::from_secs(1);
+
+/// When the rules are evaluated for the commits since the last evaluation.
+/// A rule's own time is not held back by this.
+#[derive(Default)]
+struct Pace {
+    ended: Option<Instant>,
+    due: Option<Instant>,
+}
+
+impl Pace {
+    /// A commit came at `now`: the first after a quiet time is evaluated at
+    /// once, and those that come close together share one evaluation.
+    fn committed(&mut self, now: Instant) {
+        self.due.get_or_insert_with(|| {
+            self.ended
+                .map_or(now, |ended| now.max(ended + BETWEEN_EVALUATIONS))
+        });
+    }
+
+    /// The time to evaluate has come, whether or not the rules can be read.
+    fn taken(&mut self) {
+        self.due = None;
+    }
+
+    /// An evaluation that saw every commit so far ended at `now`.
+    fn evaluated(&mut self, now: Instant) {
+        *self = Self {
+            ended: Some(now),
+            due: None,
+        };
+    }
+
+    async fn wait(&self) {
+        match self.due {
+            Some(at) => tokio::time::sleep_until(at).await,
+            None => std::future::pending().await,
+        }
+    }
+}
+
 async fn drive(
     d: &Arc<Daemon>,
     stop: &CancellationToken,
@@ -158,6 +203,7 @@ async fn drive(
     let mut evaluator = evaluate::Worker::default();
     let mut due = None;
     let mut evaluate = true;
+    let mut pace = Pace::default();
     let mut failure = None;
     let mut worker_ended = false;
     loop {
@@ -190,6 +236,7 @@ async fn drive(
                 Err(error) => report(d, &error),
             }
             evaluate = false;
+            pace.evaluated(Instant::now());
         }
         tokio::select! {
             update=returned.recv()=>{
@@ -211,6 +258,10 @@ async fn drive(
                     }
                     break;
                 }
+                pace.committed(Instant::now());
+            }
+            _=pace.wait()=>{
+                pace.taken();
                 evaluate=true;
             }
             _=wait_until(due, d.config.requests.now().unix_ms())=>{

@@ -15,6 +15,8 @@ pub(super) const SOURCE_UNREADABLE: &str = "source unreadable";
 
 pub(super) const SLOW_FILL: &str = "slow index fill";
 
+const BRIEF_LOST: &str = "brief lost";
+
 pub(super) fn status_rule(id: &str) -> bool {
     matches!(
         id.strip_prefix("builtin:"),
@@ -31,7 +33,7 @@ pub(super) fn defaults() -> Vec<ActiveRule> {
             false,
         ),
         (
-            "brief lost",
+            BRIEF_LOST,
             "deliveries where (event:session_brief OR event:search_brief) outcome:not_sent",
             0,
             false,
@@ -213,10 +215,11 @@ fn observe(
     context: &Arc<Context>,
     evaluator: &Evaluator,
     active: &ActiveRule,
+    query: &str,
 ) -> Result<Evaluation, HeldNoticeBody> {
-    let ask = crate::daemon::query::QueryRequest::new(&active.rule.query, Arc::clone(context));
+    let ask = crate::daemon::query::QueryRequest::new(query, Arc::clone(context));
     let options = crate::daemon::query::execution_options(reader, &ask, 0)?;
-    let selection = reader.prepare_query_selection(&active.rule.query, &options)?;
+    let selection = reader.prepare_query_selection(query, &options)?;
     let program = selection.program();
     if !program.incomplete.is_empty() {
         return Err(program.incomplete.join(", ").into());
@@ -293,6 +296,20 @@ fn observe(
     })
 }
 
+/// The shipped query for lost briefs, asked only of the briefs that can
+/// match it; `None` when there are none. Its outcome condition alone would
+/// decide the outcome of every delivery ever made, after each commit.
+fn lost_briefs(query: &str, unsent: &BTreeSet<String>) -> Option<String> {
+    if unsent.is_empty() {
+        return None;
+    }
+    let ids = unsent
+        .iter()
+        .map(|id| format!("\"{}\"", id.replace('\\', "\\\\").replace('"', "\\\"")))
+        .collect::<Vec<_>>();
+    Some(format!("{query} id:({})", ids.join("|")))
+}
+
 pub(super) fn advance(
     checkpoint: &mut Checkpoint,
     rules: Vec<ActiveRule>,
@@ -334,6 +351,7 @@ pub(super) struct Worker {
     empty: Option<Evaluator>,
     health: Health,
     firings: polylogue_store::read::LastFirings,
+    unsent: polylogue_store::read::UnsentBriefs,
 }
 
 fn next_due(checkpoint: &Checkpoint) -> Option<i64> {
@@ -469,7 +487,23 @@ impl Worker {
                 held.push(held_rule(&active.version.id));
                 continue;
             }
-            match observe(&reader, &context, &checkpoint.evaluator, active) {
+            let shipped_lost = active.author == Author::Shipped && active.rule.name == BRIEF_LOST;
+            let query = if shipped_lost {
+                lost_briefs(&active.rule.query, self.unsent.read(&reader)?)
+            } else {
+                Some(active.rule.query.clone())
+            };
+            let Some(query) = query else {
+                observations.push(Evaluation {
+                    rule: active.version.clone(),
+                    at: now,
+                    complete: true,
+                    rows: vec![],
+                    value: None,
+                });
+                continue;
+            };
+            match observe(&reader, &context, &checkpoint.evaluator, active, &query) {
                 Ok(observation) => observations.push(observation),
                 Err(error) if error.during_stop(d) => return Err(error),
                 Err(error) => held.push(HeldNotice {

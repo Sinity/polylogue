@@ -3163,7 +3163,7 @@ fn an_empty_mailbox_sweep_opens_no_archive_snapshot() {
 #[test]
 fn the_start_sweep_raises_flags_and_closes_nothing() {
     use polylogue_model::live::LiveState;
-    let d = test_daemon::start_with_clock("start sweep", at("2026-03-01T10:20:00Z"));
+    let mut d = test_daemon::start_with_clock("start sweep", at("2026-03-01T10:20:00Z"));
     let now = d.daemon.clock.now_ms();
     hook_events(
         &d.config,
@@ -3179,6 +3179,9 @@ fn the_start_sweep_raises_flags_and_closes_nothing() {
                 .unwrap()
                 .is_some_and(|s| s.view.state == LiveState::Ended && s.stopped())
     });
+    // The index has caught up and the session has ended, so the live worker's
+    // own sweep would rightly close the message as soon as its flag is up.
+    d.stop_live_events();
     prepared(&d, "left-at-stop", "rebase");
     crate::mailbox::lower(d.daemon.acts.mail(), &s1()).unwrap();
     super::finish_ended(&d.daemon, now, true);
