@@ -136,7 +136,18 @@ impl Contents {
         while let Some(row) = rows.next()? {
             let id: String = row.get(0)?;
             let (first, last, count): (i64, i64, i64) = (row.get(1)?, row.get(2)?, row.get(3)?);
-            if stated.remove(&id) != Some((first, last)) || last - first + 1 != count {
+            let range = last - first + 1;
+            if count < range {
+                return Err(malformed(
+                    "manifest",
+                    format!(
+                        "{} of the {range} entries {id} recorded from {first} to {last} are \
+                         missing: the archive this pack was made from held only a part of them",
+                        range - count
+                    ),
+                ));
+            }
+            if stated.remove(&id) != Some((first, last)) || count != range {
                 return Err(malformed(
                     "manifest",
                     format!("the entries of {id} are not the range its cut states"),

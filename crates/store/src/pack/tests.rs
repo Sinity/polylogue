@@ -317,6 +317,20 @@ fn a_first_look_at_an_earlier_chains_bytes_goes_through_a_pack() {
     let report = import_at(&WriterArchive::new(), &same).unwrap();
     assert_eq!(report.outcomes, BTreeMap::from([(Outcome::Accepted, 4)]));
 
+    // An archive cut down to some of its inputs has gaps in what it recorded.
+    let gap = w.archive.paths().home().join("gap.pack");
+    let mut writer = PackWriter::create(&gap, &w.archive.paths().scratch_dir()).unwrap();
+    for entry in entries(&pack) {
+        if entry.input.id != "another" {
+            writer.record(&Record::Entry(Box::new(entry))).unwrap();
+        }
+    }
+    for blob in blobs {
+        writer.blob(blob).unwrap();
+    }
+    writer.finish(exporter(), Vec::new(), Vec::new()).unwrap();
+    refused(&WriterArchive::new(), &gap, "1 of the 4 entries");
+
     let foreign = entries(&pack)
         .iter()
         .find(|entry| entry.input.id == "another")
