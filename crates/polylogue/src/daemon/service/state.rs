@@ -330,6 +330,21 @@ impl Daemon {
         self.reply_missing(reader, missing)
     }
 
+    /// What of `missing` a reply lacks whose rows all come at or after
+    /// `since`, in milliseconds, each from one file: the files still to parse
+    /// count only when one of them can hold such a row.
+    pub(crate) fn missing_since(
+        &self,
+        reader: &polylogue_store::Reader<'_>,
+        missing: &[polylogue_model::missing::Missing],
+        since: i64,
+    ) -> polylogue_store::Result<Option<Vec<polylogue_model::missing::Missing>>> {
+        let rest = polylogue_model::missing::without_files_to_parse(missing);
+        Ok((rest.len() < missing.len()
+            && reader.parsed_since(&polylogue_engine::parser_contracts(), since)?)
+        .then_some(rest))
+    }
+
     /// [`Self::missing`] for a reply to `session` itself, which is being
     /// written as it asks: its own pending summary is left out.
     pub(crate) fn missing_leaving_out(

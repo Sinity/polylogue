@@ -220,6 +220,11 @@ pub struct Program {
     /// recorded times and identity, so a row never moves in the listing.
     #[serde(skip)]
     pub order_fixed: bool,
+    /// The time in milliseconds none of its rows can come before, when each
+    /// row depends only on the file that says it
+    /// ([`QueryBinding::rows_since`]).
+    #[serde(skip)]
+    pub rows_since: Option<i64>,
     /// The files outside the index its rows and count depend on.
     #[serde(skip)]
     pub(crate) reads: Reads,
@@ -558,6 +563,9 @@ fn compile_plan(
     let (clauses, of, defaults) = std::mem::take(&mut compiler.why);
     let mut program = compiler.finish_answer(relation, plan.read_as());
     program.asked = plan.bindings().asked.keys().cloned().collect();
+    program.rows_since = bound
+        .rows_since()
+        .map(|since| crate::query::time::floor_ms(since.start()));
     let mut used: Vec<Definition> = plan
         .definitions()
         .iter()
@@ -896,6 +904,7 @@ impl<'a> Compiler<'a> {
             measure: relation.measure,
             order_fixed: relation.fixed_order.as_ref() == Some(&relation.order),
             order: relation.order,
+            rows_since: None,
             reads: self.reads.get(),
         }
     }

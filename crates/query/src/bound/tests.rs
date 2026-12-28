@@ -165,3 +165,36 @@ fn deeply_nested_queries_bind_once_each() {
     }
     assert_eq!(levels, depth);
 }
+
+/// Only rows that one file decides alone have a time none of them comes
+/// before: a condition, stage or attachment another file can change takes
+/// it away.
+#[test]
+fn a_recent_period_bounds_only_rows_that_one_file_decides() {
+    let since = |text: &str| bound(text).rows_since().map(|at| at.start().to_string());
+    let day = Some("2026-03-01T04:00:00Z".to_owned());
+    for text in [
+        "messages where since:2026-03-01",
+        "messages where since:2026-03-01 until:2026-04-01 role:user parser",
+        "messages where since:2026-03-01 | where role:user | limit 5",
+        "messages where since:2026-03-01 origin:codex",
+        "messages where since:2026-03-01 | count",
+        "blocks where since:2026-03-01 kind:text",
+        "events where since:2026-03-01",
+    ] {
+        assert_eq!(since(text), day, "{text}");
+    }
+    for text in [
+        "messages where role:user",
+        "messages where until:2026-03-01",
+        "messages where (since:2026-03-01 or role:user)",
+        "messages where not since:2026-03-01",
+        "messages where since:2026-03-01 session.repo:synthetic",
+        "messages where since:2026-03-01 | group by role | count",
+        "messages where since:2026-03-01 | sessions",
+        "tool_calls where since:2026-03-01",
+        "sessions where since:2026-03-01",
+    ] {
+        assert_eq!(since(text), None, "{text}");
+    }
+}

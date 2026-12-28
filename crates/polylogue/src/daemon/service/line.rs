@@ -1481,6 +1481,10 @@ pub(super) fn listing_wait(wait: &str, channel: Channel) -> Result<Duration, Fai
     })
 }
 
+/// Why a reply over a recent period is whole while older files are parsed.
+const PERIOD_PARSED: &str = "every stored file that can hold rows of this period is parsed; \
+     older files are still being parsed";
+
 /// The listing's page of rows, with the ranking the archive's settings
 /// allow, and whether an empty page should wait for another read. Only
 /// a terminal page hands over to the optional count.
@@ -1496,7 +1500,6 @@ fn rows_page<'daemon>(
     let d = call.daemon;
     // Every missing item ends by itself, so waiting for rows always can.
     let missing = d.missing(&reader)?;
-    let current = missing.is_empty();
     crate::daemon::query::with_ranking(
         &reader,
         &d.warm,
@@ -1513,6 +1516,14 @@ fn rows_page<'daemon>(
             };
             crate::daemon::query::listing(&reader, ask, call, fixed, started, |prepared| {
                 let wait_again = rows.wait.is_some() && prepared.is_empty();
+                let of_period = prepared
+                    .rows_since
+                    .map(|since| d.missing_since(&reader, &missing, since))
+                    .transpose()?
+                    .flatten();
+                let period_parsed = of_period.is_some();
+                let missing = of_period.as_deref().unwrap_or(&missing);
+                let current = missing.is_empty();
                 let mut answer = if wait_again {
                     prepared.without_exact_count()?
                 } else {
@@ -1592,7 +1603,10 @@ fn rows_page<'daemon>(
                 Ok(polylogue_reading::execution::InvocationResult {
                     value: (
                         {
-                            let mut found = super::query_outcome(answer, &missing);
+                            let mut found = super::query_outcome(answer, missing);
+                            if period_parsed {
+                                found.envelope.notes.push(PERIOD_PARSED.to_owned());
+                            }
                             found.envelope.count = count.map(|value| command_surface::Count {
                                 value,
                                 lower_bound: !exact,

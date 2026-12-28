@@ -419,3 +419,62 @@ fn files_are_counted_alike_in_whatever_order_commits_and_parses_come() {
         "{after:?}"
     );
 }
+
+/// A period is parsed once no file that can hold a row of it waits: files
+/// last written well before it do not count, files without a time do, and
+/// neither an export's nor a database's time says what it holds.
+#[test]
+fn a_period_is_parsed_while_older_files_wait() {
+    const DAY: i64 = 24 * 60 * 60 * 1000;
+    let since = 100 * DAY;
+    let parsed = |cases: &[Case], times: &[(&str, Option<i64>)], new_lines: bool| {
+        let contracts = contracts(cases);
+        let (_archive, index, last) = archive_of(cases);
+        write_parses(&index, cases);
+        take_in(&index, 0, i64::try_from(last).unwrap()).unwrap();
+        for (input, at) in times {
+            index
+                .execute(
+                    "INSERT INTO catch_up_order(input, format, observed_at) VALUES (?1, ?1, ?2)",
+                    params![input, at],
+                )
+                .unwrap();
+        }
+        let parsed = parsed_since(&index, &contracts, since, new_lines).unwrap();
+        // While the index takes in which files are stored, none is known.
+        crate::meta_set(&index, "inputs_taking_in", format!("{last} 1")).unwrap();
+        assert!(!parsed_since(&index, &contracts, since, new_lines).unwrap());
+        parsed
+    };
+    let unread = |origin| case(origin, TWENTY, vec![], vec![]);
+    let read = |origin, to| case(origin, TWENTY, vec![(1, read_to("v", to, to))], vec![]);
+
+    let waiting = [unread("claude-code"), read("codex", 20)];
+    let codex = ("codex", Some(since + DAY));
+    for (at, whole) in [
+        (Some(since - 2 * DAY), true),
+        (Some(since - DAY / 2), false),
+        (Some(since + DAY), false),
+        (None, false),
+    ] {
+        assert_eq!(
+            parsed(&waiting, &[("claude-code", at), codex], false),
+            whole,
+            "an unread file last written at {at:?}"
+        );
+    }
+
+    let grown = [unread("claude-code"), read("codex", 10)];
+    let times = [("claude-code", Some(since - 2 * DAY)), codex];
+    assert!(parsed(&grown, &times, false));
+    assert!(!parsed(&grown, &times, true), "new lines count when asked");
+
+    for origin in ["chatgpt", "codex-database"] {
+        assert!(!parsed(
+            &[unread(origin)],
+            &[(origin, Some(since - 50 * DAY))],
+            false
+        ));
+        assert!(parsed(&[read(origin, 20)], &[(origin, Some(since))], false));
+    }
+}

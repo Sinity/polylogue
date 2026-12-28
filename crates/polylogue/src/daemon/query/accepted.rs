@@ -370,7 +370,14 @@ pub(in crate::daemon) fn accept_selection(
         page::search_position(reader, prepared.program())?,
     );
     let current = history
-        .map(|daemon| daemon.missing(reader))
+        .map(|daemon| {
+            let missing = daemon.missing(reader)?;
+            let of_period = match prepared.program().rows_since {
+                Some(since) => daemon.missing_since(reader, &missing, since)?,
+                None => None,
+            };
+            Ok::<_, polylogue_store::StoreError>(of_period.unwrap_or(missing))
+        })
         .transpose()?
         .is_none_or(|missing| !polylogue_model::missing::gaps(&missing));
     binding

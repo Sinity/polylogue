@@ -8,10 +8,11 @@
 use crate::{
     QueryError,
     ast::*,
-    filter::{Binder, Filter, bind_unit},
+    fields::FieldId,
+    filter::{Binder, FieldTest, Filter, Test, TimeTest, bind_unit},
     nested::Nested,
     predicate::{ScalarPredicate, expression_reads},
-    selection::{Selection, contains_order, top_level_refs},
+    selection::{FieldSelection, Selection, contains_order, top_level_refs},
 };
 use query_language::{
     bind::BoundQuery,
@@ -140,6 +141,35 @@ pub enum RelationLeaf {
     Native {
         fields: Vec<String>,
     },
+}
+
+/// Whether the file that says a row decides alone if it matches `filter`.
+fn reads_its_file(filter: &Filter) -> bool {
+    use FieldId::*;
+    query_language::depth::deeper(|| match filter {
+        Filter::All(parts) | Filter::Any(parts) => parts.iter().all(reads_its_file),
+        Filter::Not(inner) => reads_its_file(inner),
+        Filter::Word(_) => true,
+        Filter::Related { target, filter, .. } => {
+            *target == Unit::Sessions && reads_its_file(filter)
+        }
+        Filter::Field(test) => matches!(
+            test.field,
+            SessionsOrigin
+                | MessagesSince
+                | MessagesUntil
+                | MessagesRole
+                | MessagesModel
+                | BlocksSince
+                | BlocksUntil
+                | BlocksKind
+                | EventsSince
+                | EventsUntil
+                | EventsKind
+                | EventsOrigin
+        ),
+        _ => false,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -284,6 +314,57 @@ impl QueryBinding {
 
     pub fn query(&self) -> &Query {
         self.syntax.query()
+    }
+
+    /// The time none of this query's rows can come before, when nothing but
+    /// what one file says decides whether a row is among them: messages,
+    /// blocks or events with a top-level `since:`, listed or counted. Their
+    /// other conditions read the row itself or its session's origin, which
+    /// no other file changes. A session can be joined, and a tool call
+    /// answered, by a file of another time, so those have none.
+    pub fn rows_since(&self) -> Option<query_language::time::Time> {
+        let selection = self.selection.as_ref()?;
+        let since = match selection.unit {
+            Unit::Messages => FieldId::MessagesSince,
+            Unit::Blocks => FieldId::BlocksSince,
+            Unit::Events => FieldId::EventsSince,
+            _ => return None,
+        };
+        let filter = selection.filter.as_ref()?;
+        let lists_or_counts = self
+            .query()
+            .transforms
+            .iter()
+            .skip(selection.stages_from)
+            .all(|transform| match &transform.kind {
+                TransformKind::Limit { .. } | TransformKind::Offset { .. } => true,
+                TransformKind::Aggregate { aggregates } => aggregates.iter().all(|aggregate| {
+                    aggregate.function == AggregateFunction::Count && aggregate.arguments.is_empty()
+                }),
+                _ => false,
+            });
+        if !lists_or_counts
+            || self.source_condition.is_some()
+            || selection.semantic.is_some()
+            || selection.measured
+            || !selection.attach.is_empty()
+            || selection.field_selection != FieldSelection::Default
+            || !reads_its_file(filter)
+        {
+            return None;
+        }
+        let top: &[Filter] = match filter {
+            Filter::All(parts) => parts,
+            one => std::slice::from_ref(one),
+        };
+        top.iter().find_map(|part| match part {
+            Filter::Field(FieldTest {
+                field,
+                test: Test::Time(TimeTest::Within(at)),
+                ..
+            }) if *field == since => Some(at.value),
+            _ => None,
+        })
     }
 
     pub fn output_field(&self, name: &str) -> Option<query_language::catalog::Field> {

@@ -159,6 +159,8 @@ pub struct PreparedQuery<'read, 'pool> {
     query_id: query_language::identity::QueryId,
     here: Option<polylogue_model::query_objects::HereScope>,
     count_program: Option<Program>,
+    /// [`Program::rows_since`] of the page's program.
+    pub(super) rows_since: Option<i64>,
     /// The counts that explain the answer, when `--why` or an empty first
     /// page asks for them.
     explanations: Option<Explanations>,
@@ -666,6 +668,7 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
             }
             _ => false,
         };
+        let rows_since = program.rows_since.filter(|_| fixed.is_none());
         let count_program = if fixed.is_some()
             || (call.is_some() && ask.cursor.is_some())
             || counted
@@ -681,6 +684,7 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
             query_id,
             here: preview_seed.and_then(|_| opts.here.clone()),
             count_program,
+            rows_since,
             explanations,
             why,
             empty,

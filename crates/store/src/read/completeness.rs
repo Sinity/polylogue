@@ -283,6 +283,15 @@ impl Reader<'_> {
         Ok(crate::index::file::IndexStart::recorded(self.conn()?)?.is_some())
     }
 
+    /// Whether no stored file still to parse can hold a row at or after
+    /// `since`, in milliseconds. While the index is filled from empty, a
+    /// file read in part counts as still to parse.
+    pub fn parsed_since(&self, contracts: &[ParserContract], since: i64) -> Result<bool> {
+        check_contracts(contracts)?;
+        let filling = self.index_filling()?;
+        crate::stored_chains::parsed_since(self.conn()?, contracts, since, filling)
+    }
+
     /// Whether this read's snapshot holds everything the archive held at
     /// `position`: the index has taken in its commits, and every byte
     /// committed by then is parsed.

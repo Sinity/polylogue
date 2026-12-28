@@ -246,6 +246,84 @@ fn missing_index_serves_committed_rows_during_replay_and_resumes_them() {
     resumed.shutdown().unwrap();
 }
 
+/// While an old file still waits to be parsed, a list of recent messages is
+/// whole; one that reaches back to the file's time is not, and neither is a
+/// list of sessions, which an older file can join.
+#[test]
+fn recent_messages_are_whole_while_an_older_file_waits() {
+    use crate::test_daemon;
+    use serde_json::json;
+
+    let mut original = test_daemon::start_with_sources_and_workers(
+        "first needle",
+        &|home| {
+            let path = home.join(".claude/projects/-p/old.jsonl");
+            std::fs::write(
+                &path,
+                polylogue_testkit::claude_user("old-message", "old", "old needle"),
+            )
+            .unwrap();
+            let written = std::time::UNIX_EPOCH + Duration::from_secs(1_767_225_600);
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(written))
+                .unwrap();
+        },
+        1,
+        1,
+    );
+    original.stop().unwrap();
+    let root = original.dir.path().join("archive");
+    polylogue_testkit::delete_index(&root);
+    let mut config = original.config.clone();
+    config.captures = false;
+
+    fault::clear();
+    fault::arm("parse", "", Action::Hold, 1, 1);
+    let mut runtime = crate::daemon::service::start(
+        crate::config::Config::for_test(&config, &root),
+        config,
+        polylogue_engine::Lifetime::UntilStopped,
+        Vec::new(),
+        &Default::default(),
+    )
+    .unwrap();
+    let _release: polylogue_store::cancellation::CancellationWake =
+        runtime.daemon.archive.stop().on_cancel(fault::release);
+    assert!(fault::wait_held_within(Duration::from_secs(30)));
+    let ask = |selection: &str| {
+        let reply = test_daemon::call(&runtime.daemon, "rows", json!({"selection": selection}));
+        let rows = reply
+            .value()
+            .and_then(|data| data["reply"]["rows"].as_array().map(Vec::len));
+        (reply.exit_code(), rows, format!("{reply:?}"))
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let (code, rows, said) = ask("messages where since:2026-03-01");
+        if code == 0 && rows == Some(1) {
+            assert!(
+                said.contains("older files are still being parsed"),
+                "{said}"
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "never whole: {said}");
+        std::thread::yield_now();
+    }
+    for partial in [
+        "messages where since:2025-12-01",
+        "sessions where since:2026-03-01",
+    ] {
+        let (code, _, said) = ask(partial);
+        assert_eq!(code, 5, "{partial}: {said}");
+    }
+    runtime.shutdown().unwrap();
+    fault::clear();
+}
+
 /// A new archive submits captures newest first across tools and serves
 /// already completed reads while the declared parent's parse is held.
 #[test]

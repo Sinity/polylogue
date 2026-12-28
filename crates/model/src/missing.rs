@@ -294,6 +294,17 @@ pub fn folded(missing: Vec<Missing>, filling: Option<Option<crate::Timestamp>>) 
     out
 }
 
+/// What a reply over a period lacks when no file still to parse can hold a
+/// row of it: `missing` without those files.
+pub fn without_files_to_parse(missing: &[Missing]) -> Vec<Missing> {
+    use MissingKind::*;
+    missing
+        .iter()
+        .filter(|item| !matches!(item.kind, FilesNotRead | FilesReadAgain | IndexBuilding))
+        .cloned()
+        .collect()
+}
+
 /// Whether a reply missing these may lack something.
 pub fn gaps(missing: &[Missing]) -> bool {
     missing.iter().any(Missing::leaves_gap)

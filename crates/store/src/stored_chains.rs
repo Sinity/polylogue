@@ -199,6 +199,15 @@ fn unfollowed(conn: &Connection) -> Result<Option<(u64, u64)>> {
     Ok((last.saturating_sub(after) <= UNFOLLOWED_COMMITS).then_some((after, last)))
 }
 
+/// The rows of `chains`, each as the total of one chain.
+fn as_totals(chains: &str) -> Statement<ChainTotal> {
+    Statement::built(format!(
+        "SELECT format, reads, refused, finished, parsed, parser_version, failure,
+            seen_to < stored AS grew, parsed_to < seen_to AS waits, 1 AS chains, stored,
+            stored - parsed_to AS unread FROM ({chains})"
+    ))
+}
+
 /// Every stored file's state by origin, judged against `contracts`, in
 /// `conn`'s snapshot: the totals, with the chains of the last commits the
 /// index has not taken in yet in place of what the totals hold of them.
@@ -221,13 +230,6 @@ pub(crate) fn file_counts(conn: &Connection, contracts: &[ParserContract]) -> Re
     if let Some((after, through)) = unfollowed
         && after < through
     {
-        let as_totals = |chains: &str| {
-            Statement::<ChainTotal>::built(format!(
-                "SELECT format, reads, refused, finished, parsed, parser_version, failure,
-                    seen_to < stored AS grew, parsed_to < seen_to AS waits, 1 AS chains, stored,
-                    stored - parsed_to AS unread FROM ({chains})"
-            ))
-        };
         let now = chains_of_commits();
         let before = format!(
             "SELECT c.* FROM ({now}) t CROSS JOIN main.stored_chain c
@@ -328,6 +330,83 @@ pub(crate) fn pending_inputs(
         rusqlite::params![lagging, crate::assets::RULES],
     )?;
     Ok(Some(inputs))
+}
+
+/// The files whose activity time is looked at to tell whether a period is
+/// parsed; a period of more is not told apart from the rest.
+const PERIOD_FILES: u64 = 20_000;
+
+/// How long before a period a file's time still counts as within it: a
+/// message's time can be a whole day, and the clocks that wrote the message
+/// and the file can differ.
+const PERIOD_MARGIN_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// Whether no stored file still to parse can hold a row at or after `since`:
+/// those left are plain files a tool last wrote before it
+/// ([`polylogue_sources::OriginSpec::file_time_ends_contents`]). New lines of
+/// a file read before count as still to parse when `new_lines`, as while the
+/// index is filled from empty. `false` also when that is not known: chains
+/// are not counted yet, or the period holds more files than are looked at.
+pub(crate) fn parsed_since(
+    conn: &Connection,
+    contracts: &[ParserContract],
+    since: i64,
+    new_lines: bool,
+) -> Result<bool> {
+    let waits = |state: FileState| match state {
+        FileState::NotRead | FileState::ReadAgain => true,
+        FileState::NewLines => new_lines,
+        _ => false,
+    };
+    let contract = |total: &ChainTotal| {
+        contracts
+            .iter()
+            .find(|contract| contract.origin() == total.format)
+    };
+    let Some((after, through)) = unfollowed(conn)? else {
+        return Ok(false);
+    };
+    if after < through {
+        let now = as_totals(&chains_of_commits());
+        for total in conn.all(&now, [after as i64, through as i64])? {
+            if waits(total.state(contract(&total))?) {
+                return Ok(false);
+            }
+        }
+    }
+    for total in conn.all(&ChainTotal::ALL, [])? {
+        let timed = || {
+            polylogue_sources::origin::by_name(&total.format)
+                .is_some_and(|origin| origin.file_time_ends_contents())
+        };
+        if waits(total.state(contract(&total))?) && !timed() {
+            return Ok(false);
+        }
+    }
+    let Some(waiting) = alike(conn, contracts, waits)? else {
+        return Ok(true);
+    };
+    let from = since.saturating_sub(PERIOD_MARGIN_MS);
+    // The files of the period and those without a time, each a range of the
+    // order's index.
+    let files = "SELECT input FROM main.catch_up_order WHERE observed_at >= ?1
+                 UNION ALL SELECT input FROM main.catch_up_order WHERE observed_at IS NULL";
+    let many: bool = conn.scalar(
+        &format!("SELECT count(*) > ?2 FROM (SELECT 1 FROM ({files}) LIMIT ?2 + 1)"),
+        rusqlite::params![from, PERIOD_FILES],
+    )?;
+    if many {
+        return Ok(false);
+    }
+    let left: bool = conn.scalar(
+        &format!(
+            "SELECT EXISTS (SELECT 1 FROM ({}) f
+                 CROSS JOIN main.stored_chain c ON c.input = f.input WHERE {ALIKE})",
+            files.replace("?1", "?2")
+        ),
+        rusqlite::params![waiting, from],
+    )?;
+    Ok(!left)
 }
 
 /// The files of `origin` still to parse under `contracts` whose name or path

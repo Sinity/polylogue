@@ -705,6 +705,16 @@ impl OriginSpec {
         self.native_documents && self.support == Support::NoParser
     }
 
+    /// Whether a file of this origin was last written after everything it
+    /// says: a tool's own plain file. A database's file can be older than
+    /// what its log holds, and an export or a spooled capture can replace an
+    /// earlier one at its path.
+    pub fn file_time_ends_contents(&self) -> bool {
+        self.arrival == Arrival::Live
+            && matches!(self.route, Route::Live)
+            && !self.capture.is_row_dump()
+    }
+
     /// The parser version of this origin's chains: its parts' names and
     /// numbers in declaration order (`record-readers=1,…,codex=4`).
     pub fn parse_version(&self) -> String {
