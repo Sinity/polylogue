@@ -163,6 +163,7 @@ Store: **row** (a column on a parsed row), **session** (stored at session grain)
 | Failing checks | `measure failing` | read | exact |
 | Survival | `measure survival`, `measure survival:turns`, `measure unanswered` | read | parameterized |
 | Service interruptions | `api_error` events | row, read | extracted |
+| Hook coverage | `measure hooks` | read | exact |
 | Commit and pull-request links | `commit_link`, `pull_request_link`; `commit:`, `pr:` | session | extracted |
 | Live state | rank, waiting state, open call, task, peers | read | exact |
 | Facet counts with IDF and lift | `measure facets` | read | exact |
@@ -397,6 +398,8 @@ On Morrow the independent label for this query is #2, `toolu_0206` followed by `
 **Survival.** Three measures give Kaplan-Meier estimates with Greenwood error over session spans: `| measure survival` (time to the first failed tool call, in minutes), `| measure survival:turns` (the same, in human prompts) and `| measure unanswered` (time to ending on an unanswered prompt: `ends_with: human_prompt` and quiet for 6 hours at reading, censored otherwise). Live sessions are censored at now; untimed sessions are unmeasured.
 
 **Service interruptions.** Events of kind `api_error` with the provider's error kind (overload, rate-limit refusals, API errors).
+
+**Hook coverage.** `| measure hooks` lists each harness's hook events over the selected sessions: whether Polylogue's installer declares the event, how often it was seen at all and in the last seven days, when it was last seen, and in how many of the harness's sessions. An event the installer declares is listed even when it was never seen, so a hook that stopped firing shows as a gap. Whether the event stands in the harness's settings is not read.
 
 ## Sessions, work and comparison
 

@@ -37,7 +37,6 @@ Designs for behaviour Polylogue does not have. Every other page here describes t
 |---|---|---|
 | `polylogue page:NAME brief` | the brief of a page | the page's contents view, open items and decision box, then its text with its citations and its slots' targets in budgeted depth; a page from the `bundle` template is a named context bundle ([pages.md](pages.md#pages-elsewhere)) |
 
-- **`--to clipboard`** writes the brief to the clipboard.
 - **`--for operator`** writes the brief for the operator to read rather than for a model ([Briefs for the operator](#briefs-for-the-operator)).
 - the repository state of the sessions it covers ("HEAD is N commits past <recorded commit>");
 
@@ -219,7 +218,7 @@ Every surface refuses these as unknown options until they are built.
 
 | Concept | Name | Where |
 |---|---|---|
-| where the CLI writes | `--to clipboard\|browser` | `brief`, `help` |
+| where the CLI writes | `--to FILE\|browser` | `help` |
 | document encoding | `--format F` | `help` |
 | keep printing until the session is idle | `--until-idle` | `read --follow` |
 
@@ -271,7 +270,6 @@ Labelled samples are private judgment notes and saved results in the operator's 
 | Cost of a failure | per fail-then-pass pair | read | exact |
 | Landed work | landed and not landed commits | read | exact |
 | Delegations | per `spawn` link | read | exact |
-| Hook coverage | `measure hooks` | read | exact |
 | Open items | the `open_items` unit | read | exact or extracted per item kind |
 | Repeated instructions | repeated sentences | read | exact |
 | Rework | re-edits, re-reads | read | parameterized |
@@ -288,7 +286,7 @@ Labelled samples are private judgment notes and saved results in the operator's 
 |---|---|---|
 | `first_check_pass_at` | first `ok` run of a `test`-class command | NULL |
 
-**Turn fields** also hold `reply_gap` (turn end to next human prompt), `interrupted` (the harness's interrupt record), `corrected` (a current correction annotation), and `unanswered` (the turn ended the session with no reply).
+**Turn fields** also hold `reply_gap` (turn end to next human prompt) and `interrupted` (the harness's interrupt record).
 
 **Concurrency.** For each instant, the number of sessions whose clustered intervals contain it, split by main and spawned sessions and by repository; per hour, the time-weighted mean and the maximum. Sessions without intervals are counted apart. Parameterized by the clustering gap.
 
@@ -302,7 +300,7 @@ An origin that records no tool calls shows "no tool data", never 0.
 
 **Failing checks.** `| measure failing` covers only the check-class runs, labelled extracted through the command class.
 
-**Survival.** `| measure survival` gives Kaplan-Meier estimates with Greenwood error over session spans, with one option naming the event: `survival:failure` (the default; time to the first failed tool call, in minutes), `survival:failure-turns` (the same, in human prompts) and `survival:unanswered` (time to ending on an unanswered prompt: `ends_with: human_prompt` and quiet for 6 hours at reading, censored otherwise). Time to the first passing test-class run is, labelled "first ok run of a test command", never "solved". Live sessions are censored at now; untimed sessions are unmeasured.
+**Survival.** Time to the first passing test-class run joins the [survival measures](measures.md#sessions-work-and-comparison), labelled "first ok run of a test command", never "solved".
 
 **Operator interventions.** Per turn and session: interrupts (harness interrupt records), rejected tool calls (with the operator's typed reason when present), prompts queued while the agent was busy (Claude Code `queue-operation` enqueue records), permission answers (hook events) and corrections (correction annotations, at read). Each marker is a row flag or event kind set by the parser, declared per harness version beside it; sums are computed at read. Rates are per clustered agent hour and per 100 model turns, each named; they are figures in reports and on the web cost and contrast pages, not brief content. A harness that records none of the markers reports "not recorded" from its origin declaration. Evidence: a recorded example of each marker per harness, and marker counts by harness version, so a version that stopped writing one shows as a gap rather than a quiet month.
 
@@ -314,7 +312,7 @@ An origin that records no tool calls shows "no tool data", never 0.
 
 **Delegations.** Per `spawn` link: the parent and its spawning call, the child, the instruction, the model requested and used, the child's final message and the parent's tool result, the outcome, the child's cost and wall time, `retry_of`, `result_use`, and how the link was made. Read-time; [agents.md](agents.md) and the delegation card read it.
 
-**Hook coverage.** `| measure hooks`: per harness and hook event, whether the event is declared in the harness's settings, whether it was seen recently, and when it was last seen, so a hook that stopped firing shows as a gap. How hooks are installed is [installing.md](installing.md#installing).
+**Hook coverage.** [`| measure hooks`](measures.md#sessions-work-and-comparison) also says whether each event stands in the harness's settings now. How hooks are installed is [installing.md](installing.md#installing).
 
 **Open items.** Per repository: tasks claimed and not closed (task linkage, [agents.md](agents.md)); todo and plan items whose last recorded state is not completed; sessions ending on an unanswered prompt; calls without results in ended sessions; background tasks never reported. Each item has `opened_by`, `state` (`open`, `resolved`, `superseded`) and `resolved_by` (the later structural record: the explicit task close or release, the later todo state, the reply to the prompt). Read-time, so a later arrival resolves an item with nothing to invalidate. Every form of the brief reads this one unit. Each item kind declares its own validity.
 
@@ -406,7 +404,7 @@ The proposed extension to [block citations](page-text.md#citation-lines) would g
 [^1]: "next friday evaluated on a Friday returns the same day" — model, codex:01a20000-0005, 5 Oct 2026 16:25 CEST <span:message:codex:01a20000-0005:msg_01a20000a11#c=12-66> b3:71c3e0a8
 ```
 
-`polylogue @2-4 read --format citation --to clipboard` would put three on the clipboard. `polylogue 'messages where "zone" repo:morrow' read --format citation` would give one per hit, which is how an agent gathers what it will cite ([reading.md](reading.md#formats-and-destinations)).
+`polylogue @2-4 read --format citation --to clipboard` puts such lines for three rows on the clipboard, and `polylogue 'messages where "zone" repo:morrow' read --format citation` gives them for each hit, which is how an agent gathers what it will cite ([reading.md](reading.md#formats-and-destinations)).
 
 ### Embeds in text
 
@@ -680,10 +678,6 @@ removed citation: slot 7q2m [^1] (codex:01a20000-0005)
 ignored: edits in 1 generated region; edit page:morrow/architecture#parser there
 ```
 
-The reply also prints an undo command carrying the exact written references on standard input to `polylogue - withdraw --all`.
-
-Reading a page out and checking it in unchanged writes nothing. Per-element refusal is the same per-line refusal annotation lines get ([annotations.md](annotations.md#annotation-lines)).
-
 ### Conflicts
 
 Two current revisions of one annotation (written on two machines from one base, [annotations.md](annotations.md#current-revisions)) are written into the working copy as a conflict region:
@@ -714,9 +708,7 @@ Each law is a property with a test on the Morrow archive through the real daemon
 |---|---|
 | checkout-checkin | `read --to`, an edit of one element and `import` write one revision; with that element's base moved it alone is refused `conflict`; a moved slot comment becomes a move, a new paragraph a note slot |
 | working-copy-roundtrip | reading a page to Markdown and checking it in unchanged writes nothing; every form in [The format](#the-full-working-copy-format) survives the round trip |
-| excerpt-trim-narrows | trimming an excerpt's quote in the working copy narrows the span; adding a word not in the source is refused |
 | edit-opens-editor | `edit` with no text on a terminal checks in what the editor saved and reopens refused elements with their reasons; off a terminal it is refused with the `read --to` and `import` lines |
-| markdown-import | a plain Markdown file with headings, a wikilink and a footnote becomes a page with sections, a red link and an outside citation |
 
 ## Pages
 
@@ -828,7 +820,6 @@ An agent sees how its text fared in `read` and in its next brief: `your 6 paragr
 | wanted pages: names linked or placed that no page carries, with how many link to each | `polylogue wanted` |
 | orphaned pages: no page places, includes or links them | `polylogue 'pages where linked_from:0'` |
 | pages whose citations changed, and agent text with no citation | `polylogue changed-sources` · `polylogue uncited` |
-| pages that mention words, in titles or in the text they show | `polylogue 'pages where "zone change"'` |
 | what links to, places or cites a page or anything else | `polylogue 'links where target:page:flaky-ci'` · `polylogue 'pages where shows:codex:019d0f2a'` |
 | templates | `polylogue 'pages where name:template/*'` |
 
@@ -884,7 +875,7 @@ Each law is a property with a test on the Morrow archive through the real daemon
 
 ## Query language
 
-- `word~` is an approximate text term ([search.md](search.md)), and `similar:REF` ranks by a reference's own stored vectors.
+- `word~` is an approximate text term ([search.md](search.md)).
 
 ### Units
 
@@ -920,7 +911,7 @@ The neighbouring sessions of a session are a query too, not a view: the query te
 
 | Destination | Delivers |
 |---|---|
-| `clipboard` | Markdown, through the host's tool: `wl-copy` first on Wayland, then `xclip` or `xsel` on X11, `pbcopy` on macOS; with none available it fails naming the tools tried and the session type detected |
+| `clipboard` | also through `xsel` on X11; with no tool available it fails naming the session type detected beside the tools tried |
 | `browser` | HTML: the live web UI page for the reading when the daemon serves the web (`/s/SESSION?view=…`), otherwise a self-contained file under `$XDG_RUNTIME_DIR/polylogue/<key>/read/`, opened in the browser; Polylogue removes its own files there older than one day at the next use. The chosen view carries over |
 
 ### Alignments of the compare view
@@ -929,7 +920,7 @@ The `compare` view shows facts in its column headers and takes three more alignm
 
 ### Further traces
 
-- for a quote or paste, the earlier messages the same text first appeared in, and its later occurrences;
+- for a paste, the earlier messages the same text first appeared in, and its later occurrences, as [for a message or span](reading.md#trace);
 - for a file line, the diff of the edit that last wrote it, and the calls before it that touched the line.
 
 ## References
@@ -1069,7 +1060,7 @@ Tab completes every position · polylogue help is one screen
 ```
 
 - The screen is the built-in page `page:home` rendered for a terminal ([pages.md](#page-templates-and-built-in-pages)); revising that page changes the screen. Rows new since the reader's seen mark ([reading.md](reading.md#ranges)) are marked.
-- **Pages changed since you looked** (`edits` with `since:seen`) and **Open items** (`open`) follow `recent here` when they have rows ([page-templates.md](#built-in-pages-and-templates)).
+- **Pages changed since you looked** (`edits` with `since:seen`) and **Open items** (`open`) follow `recent here` when they have rows ([built-in pages](#built-in-pages-and-templates)).
 - Each section is a built-in saved query's listing (`waiting`, `running` and `recent`, the last narrowed to `here`; [saved-queries.md](saved-queries.md#built-in-saved-queries)), so the same rows are one word away; rows are numbered, so row numbers work at once.
 - The `next:` line is built from what is on screen: answer the first waiting session, follow the first running one, this repository this week. With nothing waiting it offers a recent session's `read` and the `brief` of a recent phrase.
 - The last line shows while the archive has recorded fewer than about twenty runs by the operator, counted from the `runs` unit with no separate state.
@@ -1140,12 +1131,10 @@ The web UI is the web interface the daemon serves: reading, searching, measuring
 - **Live, never polling.** Views update from the daemon's committed changes ([live behaviour](#live-behaviour)).
 - **Every visible fact shows its source.** A chip, figure or line opens where it came from ([inspector](#inspector-and-source)).
 - **State that must last lives in the archive.** The browser holds only view state in progress ([what the browser holds](#what-the-browser-holds)).
-- **Verified by running it.** Checks drive a real browser against the real daemon.
-- **Stored text is shown as it is.** No view masks, flags or reveals spans, and there is no delete action, because Polylogue has no deletion ([architecture.md](architecture.md#deletion)).
 - **No dependency on one desktop.** Desktop integration (opening an editor, a file manager, a terminal, the clipboard) goes through the desktop's own services; a desktop or window manager named on this page is an example of a deployment.
 
 ### Technology
-Each view is HTML rendered by the daemon with `maud` from the same typed reply the CLI renders as text, so a reloaded row and a live row come from one function. One TypeScript shell from `web-shell`, and no second library, handles keys, the palette, copying, forms, server-sent-event fragments, windowed lists for long readers, and the timeline. `web-shell` has only the keys, the palette and copying; the mechanism for posted forms, for fragments, for windowed lists and for the timeline is each built with the first page that uses it. There is no single-page application, no WebAssembly and no third-party runtime script, and every route carries a strict content security policy (`script-src 'self'`, `style-src 'self'`). Web comes first and there is no native application: an installed app window gets the desktop's notification, shortcut and window services, and the typed replies keep a native or terminal front end a thin later addition.
+Each view is HTML rendered by the daemon with `maud` from the same typed reply the CLI renders as text, so a reloaded row and a live row come from one function. One TypeScript shell from `web-shell`, and no second library, handles keys, the palette, copying, forms, server-sent-event fragments, windowed lists for long readers, and the timeline. `web-shell` has the keys, the palette, copying, completion in the query field and the rails that close on a narrow window. Posted forms and fragments are in the reader's own script. The mechanism for windowed lists and for the timeline is each built with the first page that uses it. There is no single-page application, no WebAssembly and no third-party runtime script, and every route carries a strict content security policy (`script-src 'self'`, `style-src 'self'`). Web comes first and there is no native application: an installed app window gets the desktop's notification, shortcut and window services, and the typed replies keep a native or terminal front end a thin later addition.
 
 ### Web frame
 ```
@@ -1199,7 +1188,7 @@ A workspace is several targets open at once: sessions, pages, saved results and 
 
 ### Web keys
 
-Navigation, the palette, help and the copy menu keys come from the shared key table in `web-shell`; the key that marks rows (`x`) is added to it with the selection bar. The picker and the web use the same letter for the same act wherever both offer it, except marking and rejecting ([terminal.md](terminal.md#keys)): the picker's `Ctrl-r` read, `Ctrl-y` copy and `Ctrl-e` query are the web's `r`, `y` and `e` ([terminal.md](terminal.md#keys)). The picker needs the Ctrl forms because its prompt takes letters; the web binds the bare letters. Single-character keys can be switched off (a setting), are ignored in inputs and while text is selected, and move real DOM focus, which live updates never steal.
+Navigation, the palette, help and the copy menu keys come from the shared key table in `web-shell`; the key that marks rows (`x`) is added to it with the selection bar. The picker and the web use the same letter for the same act wherever both offer it, except marking and rejecting ([terminal.md](terminal.md#keys)): the picker's `Ctrl-r` read, `Ctrl-y` copy and `Ctrl-e` query are the web's `r`, `y` and `e` ([terminal.md](terminal.md#keys)). The picker needs the Ctrl forms because its prompt takes letters; the web binds the bare letters. `web-shell` reserves `g n` for the notices list in both products, so Notes needs another key than the one below. Single-character keys can be switched off (a setting), are ignored in inputs and while text is selected, and move real DOM focus, which live updates never steal.
 
 | Key | Action | Line it runs | Scope |
 |---|---|---|---|
@@ -1300,40 +1289,21 @@ In primary mode every view adds the Sinex state: `Sinex blocked` (writes waiting
 
 Only view state in progress: focus, open disclosures within a view, live reading on or off, marked rows, the tab's active page and section, and unsent editor text (in page memory, kept across live updates). Everything a person expects to persist (density, show/hide defaults, rail and panel state per view, the key switch, theme) is a setting in the archive, written with `set`, authored and with history ([Settings](#status-and-settings-status-settings)). Browser storage is not used for product state.
 
-The HTTP API carries the same operations as the CLI and MCP, with the same argument names ([interfaces.md](interfaces.md#operation-table)):
-
-| Route | Carries |
-|---|---|
-| `POST /api/v1/rows` | the `rows` arguments (`selection`, `steps`, `all`, `dry_run`, `explain`) in the shared envelope with a client `request_id`; any line, writes and acts included |
-| `GET /api/v1/rows?selection=…&steps=read&view=…` | a listing or a single `read` or `brief` with its own named fields (`show`, `around`, `cwd`, …). A complete request can carry several ordered read steps in the JSON `arguments` field |
-| `/api/v1/<command>` | a command: `status`, `help`, `set`, `import`, `start`, `embed`, `dev/sql`, `dev/schema/infer`, `dev/schema/unread`, `dev/feed`; GET for those that only read, POST for the rest |
-
-- **One reply, two renderings.** The API returns the typed reply as JSON, or as a stream once it has events. The reader route `/rows?…` executes the same complete request as `GET /api/v1/rows`, including its request ID, deadline, budget, freshness and continuation. It renders a finite reply and its `next` calls as links and buttons: a read page in the reader, any other line as its text in the frame. A ready call is a link only when a GET runs it (its steps read); a call that writes, such as a saved query's re-save, is shown as its command. References in a reading link to their pages (`/s/`, `/d/`, `/m/`, `/a/`, or the reference read as a line). A search whose reply is not rows (a measure) shows the report the command line prints. A listing asked at `/rows` renders as the search page's table. Result pages go both ways from the reply alone: the page shows `Rows N–M` from the listing's `offset` with **First**, **Previous** and **Next**, where **Previous** and **Next** are the same request with the reply's `previous` and `next` cursor ([query.md](query.md#paging)); a results link carries one cursor and no record of the pages before it. A section of another view (Home's sessions, a day's sessions) continues in the search page with the listing options its cursor was issued with (`why`, `page_size`). A view's HTML is that rendering inside the frame.
-- **Actions on results.** Open follows the reference of that row, even when its columns show only projected text. A cell links independently when its column declares a reference. A group or aggregate can have linked cells without a row action.
-- **Restarting.** A stale listing restarts with its original selection, fields, page size, explanation and envelope options. A stale authored Page restarts the read step alone. Both start with a new request ID and no expired cursor.
-- **Live reading.** A GET with `follow=true` on a `read` step streams `read --follow` with the shared server-sent-event framing until the client closes it; it is the transport of [live behaviour](#live-behaviour).
-- **The calling session** for HTTP callers is an envelope field, not a query argument. HTTP callers follow MCP's rule for request IDs: a POST without one gets an ID derived from its arguments ([agents.md](agents.md#mcp-server)).
-- **Not over HTTP**, as over MCP: `pick` and row numbers (they need a terminal), `--to` (the browser saves what the route returns), `status --verify`, `web`, `install`, `demo`, `daemon`, `mcp`. Each is refused with the CLI line that does it.
-
-The web UI's view routes are presentation over those operations. A **reader route** (`/s/SESSION`, `/d/DOCUMENT`, `/a/REFERENCE` for an annotation by its natural reference, `/page/NAME`) passes its selection and read options as the `read` step's argument names in the query string (`/s/codex:019d0f2a?view=dialogue&show=tools:full&around=message:…`); the reader renders the typed read reply, with no message selection, parent walk or cursor handling of its own, and its next and previous links are that reply's `next` calls. Changing the view starts a new read with a fresh request ID and no cursor. It keeps the selection and request options and removes any read options that the new view cannot display. When switching between transcript, dialogue, raw and changes, a continued page keeps its starting message (`--from`). Context ends at the selected message even if the neighborhood has paged past it. Whole-session views and trace take no range. Trace reads original evidence for a message, block, tool call or a span within one of them. A named alternate excludes trace. Runs offer their card and raw record. Authored Pages and readable spans link through the ordinary `/rows` read. The query field holds the selection exactly as sent, so sending it unchanged asks the same question; only a character a field cannot show is written as its `\uXXXX` escape. `/m/MESSAGE` reads the message the same way. A **collection route** (`/`, `/running`, `/waiting`, `/search`, `/notes`, `/review`, `/judge`, `/pages`, `/saved`, `/cost`, …) renders a listing; a **workspace route** (`/w/MODE`) holds its open targets in the query string until saved as a page ([Workspaces](#workspaces)); its `layout` parameter (list, table, chart, calendar) changes the presentation and never the rows. Each view's line is in the table of [Web views](#web-views-and-routes). Every view uses the common `web-shell` frame, styles and browser script.
+[Routes](web.md#routes) describes the HTTP API and the reader routes that are served. Beside them come `/page/NAME` as a reader route and the live reading of a view, whose transport is a `read` step with `follow` ([live behaviour](#live-behaviour)). A **collection route** (`/`, `/running`, `/waiting`, `/search`, `/notes`, `/review`, `/judge`, `/pages`, `/saved`, `/cost`, …) renders a listing; a **workspace route** (`/w/MODE`) holds its open targets in the query string until saved as a page ([Workspaces](#workspaces)); its `layout` parameter (list, table, chart, calendar) changes the presentation and never the rows. Each view's line is in the table of [Web views](#web-views-and-routes). Every view uses the common `web-shell` frame, styles and browser script.
 
 Facet editing in Search and the query field uses the parsed query with spans that `explain: true` returns: editing a facet rewrites the span of its condition and leaves the rest of the query as typed ([terminal.md](terminal.md#explain)).
 
-Unknown view paths answer with HTTP 404 in the reader frame, naming the path and linking the available pages through the navigation. Every view shows the answer's missing reasons, notes and next calls together above its content. Degraded answers label their results as partial. Failed reads use the failure's HTTP status and show its code, message, hint, suggestion and the command that reproduces the view. A next call or suggested request that a GET runs, such as the same read without its deadline, is a link to follow with its command line beside it. Home reports the status reply's index rebuild state or the reason archive totals could not be read.
-
 ### Web performance targets
+
+Beside the [targets of the served views](web.md#performance-targets):
 
 | Target | Budget |
 |---|---|
-| A view's first readable paint, warm | ≤ 1 s; reads within the `read` class (≤ 100 ms to the first screen) |
 | Reader first, middle and last page of a 100,000-message session | each within the `read` class, scrolling without loading the whole session |
-| Search view | the `search` class (≤ 250 ms) |
 | Cost, analysis and report figures | the `aggregate` class (≤ 400 ms by default); a figure that times out offers **Run without the time limit** (`--deadline none`), never a refusal |
 | Heatmap counts by logical day, warm | ≤ 50 ms |
 | From a harness's file append or hook line to its fragment in an open reader or Running; a note written from the CLI or MCP to an open view | ≤ 1 s at p95 on a warm daemon |
 | Keyboard and local interaction | ≤ 100 ms |
-
-A missed budget is a defect. Figures are paired benchmark runs ([testing.md](testing.md#benchmarks)); no test asserts elapsed time.
 
 ### Visual design
 
@@ -1370,10 +1340,10 @@ Parts of MK3.1 that do not bind: the redaction policy, redacted paths and "copy 
 | facets `provider`, `repo`, `has: tool_use · thinking · paste`, saved queries in the facet rail | MK2; scoped counts from MK3.1 02 |
 | side panel tabs messages · raw · source | MK2 for the tab set (Outline · Raw · Source); MK3.1 08 for the panels inside |
 | source panel: arrival route, source path, byte cursor, hash, derived facts | MK2. The privacy line reads "local archive only"; derived facts never include guessed phases |
-| reader header actions star and note, with the equivalent CLI line beside them | MK2; starring is `tag star`; the keys are the [keys](web.md#keys) table's |
+| reader header actions star and note, with the equivalent CLI line beside them | MK2; starring is `tag star`; the keys are the [web keys](#web-keys) table's |
 | status strip: daemon uptime, live lag per source, capture connection, index pending, key hints | MK2 |
-| `⌘K` and `:` palette, `g a` for annotations | MK2 for the palette keys; the go-to keys are the [keys](web.md#keys) table's (`g n` is Notes); MK3.1 16 for the palette |
-| one keymap across web, CLI picker and palette ("Same verbs, same letters") | MK2 keymap, as the [keys](web.md#keys) table. A delete key does not exist (Polylogue has no deletion) |
+| `⌘K` and `:` palette, `g a` for annotations | MK2 for the palette keys; the go-to keys are the [web keys](#web-keys) table's; MK3.1 16 for the palette |
+| one keymap across web, CLI picker and palette ("Same verbs, same letters") | MK2 keymap, as the [web keys](#web-keys) table. A delete key does not exist (Polylogue has no deletion) |
 | empty, loading, degraded and failure states on every surface; calm persistent status, never a blocking modal; the way out is always a line the user could run | MK2 for the rule; MK3.1 17 for the matrix. The ways out are everyday lines; there are no repair commands ([architecture.md](architecture.md#principles)) |
 | the daemon counting its own use, local only, readable from every surface: query runs, reader opens by surface, time spent per session, per-component lag | MK2 telemetry, as Status's own-use panel. The counters live with the query runs in `archive/queries.db`, and nothing is purged |
 | status panels: archive counts, sources with lag, capture, recent, diagnostics | MK2's terminal cockpit, as the [Status](#status-and-settings-status-settings) view and the status strip. No terminal UI is built now, and diagnostics suggest everyday commands only |
@@ -1407,7 +1377,7 @@ Parts of MK3.1 that do not bind: the redaction policy, redacted paths and "copy 
 | [Settings](#status-and-settings-status-settings) | MK3.1 18 |
 
 Parts of the canvas boards and mockups that do not bind, because the text decides otherwise:
-- The navigation on the boards lists Home, Running, Cost and Pages; the full navigation is in the [frame](web.md#frame).
+- The navigation on the boards lists Home, Running, Cost and Pages; the full navigation is in the [web frame](#web-frame).
 - On the page boards, the composer that addresses a session and its list of sent messages are the send composer (`send … --page --section`), and the table of contents is the contents view ([Pages](#the-page-routes)). The boards draw no citations, margin, Backlinks panel, proposals or in-place editing; those follow [web-views.md](#pages-on-the-web).
 - The share board flags paths under the home directory and lists `has:secret` blocks; sharing writes stored text unchanged with nothing flagged ([share](#share-an-excerpt-ssessionshare)).
 - Tool durations show on shell and subagent calls only; a duration on a file read in a mockup does not bind.
@@ -1454,7 +1424,7 @@ The sections of bare `polylogue` ([terminal.md](terminal.md#the-start-screen)), 
 4. **Recent** (the rows of `recent`): logical sessions ([sessions.md](sessions.md#logical-sessions)), each expandable into its physical sessions; columns last active · session · title · links (`fork of …`, `continues …`, `1 subagent`, `⑂ 1 abandoned branch`) · messages · cost (own cost, with `+ $X sub` muted beside it; the header names the money kind) · notes and tags · the provider URL when known. A browser has no working directory, so where the terminal shows recent sessions *here*, the web shows all recent ones with a repository filter.
 5. **Next:** the actions bare `polylogue` offers as `next:` (answer the first waiting session, read the first running one live, this week's sessions), as buttons.
 
-Below the sections, **Pages changed since you looked** and **Open items** (`page:home`'s remaining sections, [page-templates.md](#built-in-pages-and-templates)) show when they have rows; then cards **Last 14 days** (prompts, tool calls, errors), **Known cost** (with its money kind and the unknown count) and **Notices** (the rows of `notices`, only when there is one); **Recent notes** (time · kind · text · author · target); **Sources** (source · location · inputs · sessions · last new; unrecognised record types and parse problems). On wide screens the inspector lists saved queries.
+Below the sections, **Pages changed since you looked** and **Open items** (`page:home`'s remaining sections, [built-in pages](#built-in-pages-and-templates)) show when they have rows; then cards **Last 14 days** (prompts, tool calls, errors), **Known cost** (with its money kind and the unknown count) and **Notices** (the rows of `notices`, only when there is one); **Recent notes** (time · kind · text · author · target); **Sources** (source · location · inputs · sessions · last new; unrecognised record types and parse problems). On wide screens the inspector lists saved queries.
 
 Every number links to the query that produced it.
 
@@ -1658,8 +1628,6 @@ The most important surface. Message rendering, views and show/hide are [reading.
 
 **Reading pages.** The reader reads a session in pages through `read` with a budget ([reading.md](reading.md#paging-and-budgets)); a page is that table's default size. Paging links are First · Previous · Next · Latest, taken from the reply's `next` calls; a message's permalink is `/s/SESSION?from=message:MID`; changing the view or a show/hide word starts a new read at the page's first message. The content cursor and the flow panel's cursor are independent URL parameters; the outline is the session's `turns` listing, and the failure of an optional panel is shown beside the content. A stale cursor offers "Read changed · refresh from this message"; pages are never joined across a stale cursor. Long sessions keep a window of the DOM and read by position when scrolling past it.
 
-Switching from a message's neighborhood to **Context** anchors the context at that message.
-
 **Interactions.**
 - **Action rail** per message on hover and focus: **Copy**, **Note**, **Decision** (`note --as decision`), **Tag**, **Star**, **Pin** (`save page:pinned`), **+ page** (`+`: the message as an excerpt on the active page's current section), **Add to page or context bundle** (`save page:NAME --section S`, choosing page, section and form), **Compare from here**, **Resume from here in another harness** (`resume --in HARNESS --at MESSAGE`), **Trace** (`read --view trace`), **Raw**, **Source**, **Permalink**.
 - **Text selection:** selecting text in a message opens the selection toolbar: **Highlight**, **Note**, **Claim**, **Send** and **+ page**, which places the selected text as a span excerpt on the active page (`polylogue 'span:message:codex:01a20000-0005:msg_01a20000a11#c=0-96' save page:flaky-ci --section Evidence`). Copying a selection also carries its span reference, so pasting it into a page paragraph offers to cite it ([pages on the web](#copy-and-paste)).
@@ -1672,7 +1640,7 @@ Switching from a message's neighborhood to **Context** anchors the context at th
 
 **Resume and brief** ([session-control.md](session-control.md#resume), [agent-context.md](agent-context.md#brief)):
 - **Resume** reopens the session in its own harness in the directory where it ran. The browser is not a terminal, so the reader shows the command `resume` would run, with **Copy** and **Open in terminal** (through the desktop's services). A running session is not reopened: the reader offers live reading and the composer instead.
-- **Fork** (`resume --fork`) will open the harness's own fork of the session, a new session sharing its history up to now that the archive links to it as a `fork`; like Resume, the reader shows the command with **Copy** and **Open in terminal**, and works on running and ended sessions. A harness with no fork of its own disables it with the reason and offers **Resume in another harness**. Where the harness allows a running session to be opened in a second client, **Resume anyway** (`resume --anyway`) will be offered beside live reading.
+- **Fork** (`resume --fork`, which the command line has) opens the harness's own fork of the session, a new session sharing its history up to now that the archive links to it as a `fork`; like Resume, the reader will show the command with **Copy** and **Open in terminal**, and works on running and ended sessions. A harness with no fork of its own disables it with the reason and offers **Resume in another harness**. Where the harness allows a running session to be opened in a second client, **Resume anyway** (`resume --anyway`) will be offered beside live reading.
 - **Resume in another harness** (`resume --in HARNESS`, from a message with `--at MESSAGE`; **Directory** sets `--cwd`; **Stop the source** sets `--stop-source`) starts a new hosted session of that harness briefed with this session's brief and the message to continue from. It first shows what it would send and through which channel (the step's dry run), then starts on confirmation. The new session records what it was briefed from; it is never labelled a resume and creates no lineage link by itself.
 - **Brief** shows this session's brief in the form that takes it over (`brief of a session: takeover of …`), with **For** to name the session that will continue (`--for SESSION`) and **Copy as prompt**. Copy as prompt copies the brief's text (`brief --to clipboard` on the CLI): in the browser the view reads the brief and copies its text. A brief the operator asks for records no delivery.
 
