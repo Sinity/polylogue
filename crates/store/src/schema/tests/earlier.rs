@@ -119,10 +119,10 @@ fn an_archive_with_rows_in_its_first_version_keeps_them_in_this_one() {
         );
         assert!(lines(&conn, "PRAGMA foreign_key_check").is_empty());
         assert_eq!(lines(&conn, "PRAGMA integrity_check"), ["ok"]);
-        assert_eq!(
-            lines(&conn, "SELECT name FROM pragma_database_list"),
-            ["main"]
-        );
+        // Nothing a step worked with is left on the connection.
+        let attached = "SELECT name FROM pragma_database_list WHERE name NOT IN ('main', 'temp')";
+        assert!(lines(&conn, attached).is_empty());
+        assert!(lines(&conn, "SELECT name FROM temp.sqlite_schema").is_empty());
         drop(conn);
         assert!(!inspect(&path, file, true, &id()).unwrap().is_older());
         opened.push(open(&path, file, true).unwrap());
