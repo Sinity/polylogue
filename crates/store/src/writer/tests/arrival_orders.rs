@@ -952,7 +952,8 @@ fn case() -> impl Strategy<Value = Generated> {
 /// The world stored in the generated order, under the generated schedule
 /// and with the summaries derived after every arrival, and in the reverse
 /// of its inputs' order without a flush between, holds the rows of one
-/// build of its final parses.
+/// build of its final parses. So does an archive whose entries have other
+/// numbers, which end with the digits of its own ID.
 fn same_rows_in_any_order(
     (world, priorities, flush, derive, recompute): Generated,
 ) -> std::result::Result<(), TestCaseError> {
@@ -979,6 +980,16 @@ fn same_rows_in_any_order(
         let found = differences(&reference, &other);
         prop_assert!(found.is_empty(), "{:?}, {:?}\n{}", order, schedule, found);
     }
+    let order = world.ops_by(&priorities);
+    let numbered = stored_in(
+        TestArchive::with_digits(),
+        &world,
+        &order,
+        &Schedule::committed(false),
+        &mut |_, _| {},
+    );
+    let found = differences(&reference, &numbered);
+    prop_assert!(found.is_empty(), "other numbers: {:?}\n{}", order, found);
     Ok(())
 }
 

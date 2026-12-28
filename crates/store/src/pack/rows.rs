@@ -473,21 +473,14 @@ impl Admission<'_> {
             }));
         }
         let input = entry.input.id.as_str();
-        let number = entry.stamp;
-        let taken = tx.scalar::<bool>(
-            "SELECT EXISTS(SELECT 1 FROM inputs.revision WHERE input = ?1 AND number = ?2)
-                 OR EXISTS(SELECT 1 FROM inputs.observation WHERE id = ?3)
-                 OR EXISTS(SELECT 1 FROM inputs.input WHERE id = ?1 AND origin <> ?4)",
-            params![
-                input,
-                number,
-                crate::input_rows::observation_id(number, input),
-                entry.input.origin
-            ],
+        let of_another_origin = tx.scalar::<bool>(
+            "SELECT EXISTS(SELECT 1 FROM inputs.input WHERE id = ?1 AND origin <> ?2)",
+            params![input, entry.input.origin],
         )?;
-        if taken {
+        if of_another_origin {
             return CONFLICTING;
         }
+        let number = self.number(entry)?;
         // What the entry adds, all known before the first row is written.
         let mut revision = None;
         let (class, held, chain, length) = match &entry.step {
@@ -519,7 +512,7 @@ impl Admission<'_> {
             }
             step => {
                 let bytes = step.bytes().expect("a step that stores");
-                let (chain, from) = match self.placed(entry, bytes)? {
+                let (chain, from) = match self.placed(entry, number, bytes)? {
                     Placed::Follows(chain) => (chain, bytes.offset),
                     Placed::Overlaps { chain, held } => {
                         self.keep(&Record::Entry(Box::new(entry.clone())), false)?;
@@ -540,6 +533,10 @@ impl Admission<'_> {
             }
         };
 
+        if number != entry.stamp {
+            // It states its own number wherever it goes from here.
+            self.keep(&Record::Entry(Box::new(entry.clone())), false)?;
+        }
         let recorder = self.recorder(entry)?;
         crate::input_rows::input(tx, input, &entry.input.origin)?;
         if let Some((kind, chain, bytes, from)) = revision {
@@ -586,6 +583,7 @@ impl Admission<'_> {
             if !still {
                 self.observed(
                     entry,
+                    number,
                     place,
                     path_bytes,
                     recorder,
@@ -615,11 +613,44 @@ impl Admission<'_> {
         Ok(Admitted::As(Outcome::Accepted))
     }
 
+    /// The number an entry gets here: the one it states, unless another
+    /// archive that ends its numbers with the same digits gave its own entry
+    /// of the input that number. Then the archive with the smaller ID comes
+    /// first, whichever arrived first.
+    fn number(&self, entry: &Entry) -> Result<i64> {
+        let input = entry.input.id.as_str();
+        let holder = |number: i64| -> Result<Option<String>> {
+            self.tx.value(
+                "SELECT n.id FROM (
+                     SELECT recorder FROM inputs.revision WHERE input = ?1 AND number = ?2
+                     UNION ALL SELECT recorder FROM inputs.observation WHERE id = ?3) h
+                 JOIN inputs.recorder n ON n.pk = h.recorder LIMIT 1",
+                params![
+                    input,
+                    number,
+                    crate::input_rows::observation_id(number, input)
+                ],
+            )
+        };
+        let stated = entry.stamp;
+        let Some(other) = holder(stated)? else {
+            return Ok(stated);
+        };
+        if entry.recorder < other && stated > 1 && holder(stated - 1)?.is_none() {
+            return Ok(stated - 1);
+        }
+        let mut number = stated + 1;
+        while holder(number)?.is_some() {
+            number += 1;
+        }
+        Ok(number)
+    }
+
     /// How a step's bytes fit the chain they belong to.
-    fn placed(&self, entry: &Entry, bytes: &StepBytes) -> Result<Placed> {
+    fn placed(&self, entry: &Entry, number: i64, bytes: &StepBytes) -> Result<Placed> {
         let (tx, input) = (self.tx, entry.input.id.as_str());
         if bytes.chain == entry.id() {
-            return Ok(Placed::Follows(entry.stamp));
+            return Ok(Placed::Follows(number));
         }
         let Some(start) = revision_of(tx, input, &bytes.chain)? else {
             return Ok(Placed::Differs);
@@ -632,7 +663,7 @@ impl Admission<'_> {
             )?
             .query_row(params![input, chain], |row| Ok((row.get(0)?, row.get(1)?)))?;
         let held = length_of(held.or_stored("a chain has no revision")?)?;
-        let newest = last.is_some_and(|last| last < entry.stamp);
+        let newest = last.is_some_and(|last| last < number);
         if chain != start.number || held < bytes.offset {
             return Ok(Placed::Differs);
         }
@@ -685,6 +716,7 @@ impl Admission<'_> {
     fn observed(
         &self,
         entry: &Entry,
+        number: i64,
         place: &PlaceSeen,
         path_bytes: Vec<u8>,
         recorder: i64,
@@ -702,8 +734,8 @@ impl Admission<'_> {
         self.tx.insert(
             &ObservationRow::INSERT,
             &ObservationRow {
-                id: crate::input_rows::observation_id(entry.stamp, &entry.input.id),
-                number: entry.stamp,
+                id: crate::input_rows::observation_id(number, &entry.input.id),
+                number,
                 recorder,
                 sequence: entry.sequence,
                 input: entry.input.id.clone(),

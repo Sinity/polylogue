@@ -49,7 +49,7 @@ polylogue_read {"arguments": {"selection": "tool_calls where outcome:error since
 - **Cited and linked** lists current, unexpired annotations that cite, mention or embed the addressed record. The footer gives the role and exact revision without copying note text. Hiding annotations hides these links too.
 
 - **Documents** open with the stored title when present, purpose, recorded authorship and source time, then their blocks, with no chat roles. Asked for `dialogue`, `overview`, `tree`, `changes` or `live`, a document replies that the view does not fit, offering `transcript` and `raw`; in a mixed selection it is an omission line with the same offer. **Events** show their payload, their session and the stored input they were read from; they have no `raw` or `context` view. **Annotations, saved queries and deliveries** show the record, then the references it points at as quotations from the archive.
-- A message off the active path renders its branch with the indicator "on an abandoned branch". A missing reference is `not_found`.
+- A message off the active path renders its branch with the indicator "on an abandoned branch". A missing reference is `not_found`. While stored files are not all in the index, a line naming a session, message, document or event the index does not have answers `not_yet_available`, retryable, with the sentence a search gives.
 
 ## Views
 

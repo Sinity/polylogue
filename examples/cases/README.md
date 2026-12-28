@@ -36,6 +36,8 @@ without facts are errors.
 - `[[note]]` (`name`, `about`, `text`) and `[[brief]]` (`name`, `session`,
   `text`): what is written into the archive itself, at its step or when the
   files are complete. A brief was sent and delivered.
+- `[[body]]` (`name`, `text`, `count`): a body stored by its hash alone, which
+  no file holds; with `count` that many, each with its number after the text.
 - `[[way]]`: `name`, `chunk` (the most one part of a parse reads) and `steps`.
   - `"store"`, `"restart"`, `"rebuild"`, `"older_parser"`, `"new_index"`,
     `"new_index_fails_once"`, `"fails_once"`
@@ -57,7 +59,15 @@ without facts are errors.
   - `{ append_lines = { file, from, to } }` writes the lines after the first
     `from` one at a time and stores each before the next.
   - `{ shows = N }` changes nothing: N sessions with a transcript are shown.
-  - `{ author = NAME }` writes a note or a brief. `"leave_archive"` exports
+  - `"other_spelling"` reaches the home by another path from here on.
+  - `{ pack = { name, since } }` writes a pack of the archive as it is, with
+    `since` one that holds what the named pack does not.
+    `{ import_pack = { name } }` after `"leave_archive"` imports it; once it is
+    here, a further import must add nothing. `killed_at` or `fails_at` in
+    either stops it at a fault point, and it must then be asked again.
+    `{ pack_refused = NAME }`: the pack it builds on is not here, so it is
+    refused. An archive restored from packs must not lack a body it names.
+  - `{ author = NAME }` writes a note, a brief or a body. `"leave_archive"` exports
     what was authored and goes on in an empty archive over the same files; a
     read of the archive that was left is a failure. `"bring_authored"`
     imports the export, and fails if a brief could then be sent again.

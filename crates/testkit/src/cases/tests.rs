@@ -270,3 +270,68 @@ fn a_defect_in_the_way_to_a_new_archive_fails_for_its_own_reason() {
         );
     }
 }
+
+/// The case of two packs fails for its own reason when a record is repeated,
+/// a brief is sent again, the archive that was left is read, or a pack lacks
+/// a body that a message names.
+#[test]
+fn a_defect_in_the_way_through_packs_fails_for_its_own_reason() {
+    use crate::authored::{Defect, plant};
+    let case = Case::read(&case_dir().join("restore-by-pack.toml")).unwrap();
+    for (defect, says) in [
+        (
+            Defect::RepeatsARecord,
+            &["the notes, entry", "only this entry was added"][..],
+        ),
+        (
+            Defect::SendsAgain,
+            &[
+                "the briefs sent, entry 2 (stated 1, shown 2)",
+                "only this entry was added",
+            ],
+        ),
+        (
+            Defect::ReadsTheLeftArchive,
+            &["the archive that was left was read: {\"index/generation-"],
+        ),
+        (
+            Defect::LacksABody,
+            &[
+                "the restored archive is not whole:\n  BodyMissing message:chatgpt:",
+                "body 1f7f4989fd253744027bcf2543ca271171ff2a75488870c84144365bfb00c481 named by",
+            ],
+        ),
+    ] {
+        plant(Some(defect));
+        let failure = case.run();
+        plant(None);
+        let failure = failure.expect_err(&format!("{defect:?}")).to_string();
+        for part in says {
+            assert!(failure.contains(part), "{defect:?}: {failure}");
+        }
+        assert!(failure.contains("delivered: two packs"), "{failure}");
+    }
+}
+
+/// The case holds what it is there for: a file first seen at another path
+/// with the bytes of an earlier chain, which adds none. The archive that was
+/// left and the new one each read it that way, by clocks that stood still.
+#[test]
+fn a_file_seen_through_another_path_returns_to_its_earlier_chain() {
+    let case = Case::read(&case_dir().join("restore-by-pack.toml")).unwrap();
+    let mut home = crate::ClaudeHome::new();
+    home.root = home.dir.path().join("archive-0");
+    let (engine, _lock) =
+        crate::schedule::deliver_all(&home, &case.files, &case.authored, &case.ways[0].1, None);
+    drop(engine);
+    for recorder in [1, 2] {
+        assert_eq!(
+            home.count(&format!(
+                "SELECT count(*) AS n FROM inputs.revision
+                 WHERE kind = 'first' AND chain <> number AND recorder = {recorder}"
+            )),
+            1,
+            "{recorder}"
+        );
+    }
+}

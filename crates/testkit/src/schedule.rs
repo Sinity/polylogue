@@ -165,6 +165,24 @@ pub enum ScheduleStep {
     /// Imports what was exported when the archive was left. With `stops`
     /// the import ends at a declared fault point, and must be asked again.
     BringAuthored { stops: Option<(Stop, &'static str)> },
+    /// From here on the home is reached by another path to it, so every
+    /// file is seen at a place it was not seen at before.
+    OtherSpelling,
+    /// Writes pack `pack` of the archive as it is, beside the engine. With
+    /// `since` it holds what that pack and those under it do not.
+    Pack {
+        pack: usize,
+        since: Option<usize>,
+        stops: Option<(Stop, &'static str)>,
+    },
+    /// Imports pack `pack`; once it is here, a further import of it must add
+    /// nothing. With `stops` the import must be asked again.
+    ImportPack {
+        pack: usize,
+        stops: Option<(Stop, &'static str)>,
+    },
+    /// Imports a pack whose predecessor is not here, which must be refused.
+    PackRefused { pack: usize },
 }
 
 /// How work ends at a fault point.
@@ -265,12 +283,18 @@ pub fn store_child() -> ! {
         authored: &[],
         authored_written: Vec::new(),
         left: None,
+        packs: Vec::new(),
+        spelled: request["spelled"].as_str().map(PathBuf::from),
     };
     delivery.engine();
     let skip = request["skip"].as_u64().expect("skip") as u32;
     fault::arm(point, "", Action::StopProcess, skip, 1);
     if let Some(export) = request["import"].as_str() {
         delivery.engine().import(&[export.into()]).ok();
+    } else if let Some(pack) = request["pack"].as_str() {
+        let since = request["since"].as_array().into_iter().flatten();
+        let since = since.map(|path| path.as_str().expect("a path").into());
+        write_pack(delivery.engine(), pack.as_ref(), since.collect()).ok();
     } else if request["new_index"] == true {
         run(delivery.engine(), Run::NewIndex);
     } else {
@@ -278,6 +302,19 @@ pub fn store_child() -> ! {
     }
     // The parent kills the process before this.
     std::process::exit(NOT_REACHED)
+}
+
+/// Writes a pack of the engine's archive beside it, with fixed facts about
+/// who wrote it and when.
+fn write_pack(engine: &Engine, path: &Path, since: Vec<PathBuf>) -> polylogue_store::Result<()> {
+    let selection = polylogue_store::pack::Selection {
+        since,
+        ..Default::default()
+    };
+    let archive = &engine.archive;
+    archive
+        .export_pack(path, &selection, "test", 1_790_000_000_000, &|| Ok(()))
+        .map(drop)
 }
 
 /// The child's exit status when its store never reached the point.
@@ -382,6 +419,7 @@ impl Schedule {
             | ScheduleStep::LeaveArchive
             | ScheduleStep::Shows { .. }
             | ScheduleStep::BringAuthored { .. }
+            | ScheduleStep::PackRefused { .. }
             | ScheduleStep::Import {
                 interrupted: false, ..
             } => true,
@@ -454,6 +492,17 @@ struct Delivery<'a> {
     /// The archive that was left, and whether what was authored there is
     /// here by now.
     left: Option<(LeftArchive, bool)>,
+    packs: Vec<PackFile>,
+    /// Another path to the home, once files are looked for through it.
+    spelled: Option<PathBuf>,
+}
+
+/// A pack that was written, the packs it builds on, and whether it was
+/// imported whole into the archive that is written now.
+struct PackFile {
+    path: PathBuf,
+    since: Vec<PathBuf>,
+    imported: bool,
 }
 
 impl Delivery<'_> {
@@ -469,6 +518,9 @@ impl Delivery<'_> {
     /// parses wait for room and tasks are taken only when their part fits.
     fn engine_of(&self, workers: Option<usize>) -> (Engine, ArchiveLock) {
         let mut config = self.home.config(self.chunk);
+        if let Some(spelled) = &self.spelled {
+            config.roots = polylogue_engine::Roots::new(spelled.clone());
+        }
         if self.chunk < WHOLE_FILES {
             config.bytes_in_flight = 2 * self.chunk;
         }
@@ -695,6 +747,19 @@ impl Delivery<'_> {
                 self.left = Some((LeftArchive::leave(home), false));
             }
             ScheduleStep::BringAuthored { stops } => self.bring_authored(stops),
+            ScheduleStep::OtherSpelling => {
+                self.engine = None;
+                let spelled = self.home.root.with_extension("home");
+                std::os::unix::fs::symlink(&self.home.home, &spelled).expect("link the home");
+                self.spelled = Some(spelled);
+            }
+            ScheduleStep::Pack { pack, since, stops } => self.pack(pack, since, stops),
+            ScheduleStep::ImportPack { pack, stops } => self.import_pack(pack, stops),
+            ScheduleStep::PackRefused { pack } => {
+                let path = self.packs[pack].path.clone();
+                let home = self.home;
+                authored::refuse_pack(home, self.engine(), &path);
+            }
             ScheduleStep::HeldAt { point, skip, write } => {
                 self.engine();
                 let mut reached = false;
@@ -833,19 +898,73 @@ impl Delivery<'_> {
                     &self.authored_written,
                 );
             }
-            Some((Stop::Killed, point)) => {
-                self.killed_at(point, 0, serde_json::json!({"import": export}));
+            Some(stop) => self.import_stopped(&export, stop),
+        }
+    }
+
+    /// Begins to import `path` and is stopped at a fault point.
+    fn import_stopped(&mut self, path: &Path, (stop, point): (Stop, &'static str)) {
+        if stop == Stop::Killed {
+            return self.killed_at(point, 0, serde_json::json!({"import": path}));
+        }
+        fault::arm(point, "", Action::Fail, 0, 1);
+        self.engine().import(&[path.to_owned()]).ok();
+        self.engine = None;
+        assert!(
+            !fault::recorded(point).is_empty(),
+            "the import never reached {point}"
+        );
+        self.disarm();
+    }
+
+    fn pack(&mut self, pack: usize, since: Option<usize>, stops: Option<(Stop, &'static str)>) {
+        assert!(self.left.is_none(), "packs are written before leaving");
+        if pack == self.packs.len() {
+            let path = self.home.root.with_extension(format!("{pack}.pack"));
+            let since = since.map_or_else(Vec::new, |since| {
+                let base = &self.packs[since];
+                [&base.since[..], std::slice::from_ref(&base.path)].concat()
+            });
+            self.packs.push(PackFile {
+                path,
+                since,
+                imported: false,
+            });
+        }
+        let (path, since) = (
+            self.packs[pack].path.clone(),
+            self.packs[pack].since.clone(),
+        );
+        match stops {
+            None => write_pack(self.engine(), &path, since).expect("write a pack"),
+            Some((stop, point)) => {
+                if stop == Stop::Killed {
+                    self.killed_at(point, 0, serde_json::json!({"pack": path, "since": since}));
+                } else {
+                    fault::arm(point, "", Action::Fail, 0, 1);
+                    write_pack(self.engine(), &path, since).expect_err("a stopped export");
+                    self.disarm();
+                }
+                assert!(!path.exists(), "a pack stopped at {point} has its name");
             }
-            Some((Stop::Fails, point)) => {
-                fault::arm(point, "", Action::Fail, 0, 1);
-                self.engine().import(&[export]).ok();
-                self.engine = None;
-                assert!(
-                    !fault::recorded(point).is_empty(),
-                    "the import never reached {point}"
-                );
-                self.disarm();
-            }
+        }
+    }
+
+    fn import_pack(&mut self, pack: usize, stops: Option<(Stop, &'static str)>) {
+        assert!(self.left.is_some(), "a pack is imported after leaving");
+        let path = self.packs[pack].path.clone();
+        if let Some(stop) = stops {
+            return self.import_stopped(&path, stop);
+        }
+        let home = self.home;
+        let again = self.packs[pack].imported;
+        authored::bring_pack(home, self.engine(), &path, again);
+        self.packs[pack].imported = true;
+        if !again && self.packs.iter().all(|pack| pack.imported) {
+            let engine = &self.engine.as_ref().expect("an engine").0;
+            let (left, brought) = self.left.as_mut().expect("an archive was left");
+            *brought = true;
+            authored::defect_after_bringing(engine, left, self.authored, &self.authored_written);
         }
     }
 
@@ -863,6 +982,7 @@ impl Delivery<'_> {
         let mut request = instead;
         request["home"] = serde_json::json!(self.home.home);
         request["root"] = serde_json::json!(self.home.root);
+        request["spelled"] = serde_json::json!(self.spelled);
         request["chunk"] = self.chunk.into();
         request["point"] = point.into();
         request["skip"] = skip.into();
@@ -1007,6 +1127,8 @@ pub(crate) fn deliver_all(
             authored,
             authored_written: vec![false; authored.len()],
             left: None,
+            packs: Vec::new(),
+            spelled: None,
         };
         delivery.disarm();
         if let Some(broken) = broken {
@@ -1052,7 +1174,11 @@ pub(crate) fn deliver_all(
         }
         fault::clear();
         delivery.engine();
-        delivery.engine.take().expect("an engine")
+        let (engine, lock) = delivery.engine.take().expect("an engine");
+        if !delivery.packs.is_empty() {
+            authored::assert_whole(home, &engine);
+        }
+        (engine, lock)
     }
 }
 

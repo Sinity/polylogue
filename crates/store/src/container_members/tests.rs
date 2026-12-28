@@ -101,7 +101,7 @@ fn linked(archive: &Archive, import_id: &str, duplicates: bool) -> Vec<PreparedB
 #[test]
 fn linked_duplicate_bytes_keep_every_observation_and_member_position() {
     let dir = tempfile::tempdir().unwrap();
-    let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+    let (archive, _lock) = crate::fixture::writer::open_counting(dir.path()).unwrap();
     let writer = Writer::start(&archive).unwrap();
     for import_id in ["one", "two"] {
         let outcomes = writer
@@ -151,7 +151,7 @@ mod durability;
 #[test]
 fn a_containers_directory_entries_are_recorded_without_inputs() {
     let dir = tempfile::tempdir().unwrap();
-    let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+    let (archive, _lock) = crate::fixture::writer::open_counting(dir.path()).unwrap();
     let writer = Writer::start(&archive).unwrap();
     let mut place = in_zip(ORIGINAL, 1, "folder/first.dat");
     place.directories = vec![ContainerDirectory {
@@ -182,7 +182,7 @@ fn a_containers_directory_entries_are_recorded_without_inputs() {
 #[test]
 fn a_container_in_one_import_can_be_a_real_member_in_another() {
     let dir = tempfile::tempdir().unwrap();
-    let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+    let (archive, _lock) = crate::fixture::writer::open_counting(dir.path()).unwrap();
     let writer = Writer::start(&archive).unwrap();
     let outer = b"synthetic outer container representation";
     // The inner container is an attachment member of the outer one, and in
@@ -225,7 +225,7 @@ fn a_container_in_one_import_can_be_a_real_member_in_another() {
 #[test]
 fn historical_observation_requires_the_stored_revision_point_and_has_no_new_bytes() {
     let dir = tempfile::tempdir().unwrap();
-    let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+    let (archive, _lock) = crate::fixture::writer::open_counting(dir.path()).unwrap();
     let writer = Writer::start(&archive).unwrap();
     let result = writer
         .store_group(vec![stage(&archive, ORIGINAL, "one", "source", None)])
@@ -277,7 +277,7 @@ fn historical_observation_requires_the_stored_revision_point_and_has_no_new_byte
 #[test]
 fn a_standalone_file_has_no_member_and_only_one_receipt() {
     let dir = tempfile::tempdir().unwrap();
-    let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+    let (archive, _lock) = crate::fixture::writer::open_counting(dir.path()).unwrap();
     let writer = Writer::start(&archive).unwrap();
     for _ in 0..2 {
         let mut item = stage(&archive, MEMBER, "unused", "standalone", None);
@@ -299,7 +299,7 @@ fn a_standalone_file_has_no_member_and_only_one_receipt() {
 #[test]
 fn parallel_imports_write_one_receipt_per_equal_occurrence() {
     let dir = tempfile::tempdir().unwrap();
-    let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+    let (archive, _lock) = crate::fixture::writer::open_counting(dir.path()).unwrap();
     let writer = Writer::start(&archive).unwrap();
     let left = writer.sender();
     let right = writer.sender();
@@ -347,7 +347,7 @@ fn parallel_imports_write_one_receipt_per_equal_occurrence() {
 #[test]
 fn incompatible_formats_conflict_inside_one_package_and_after_commit() {
     let dir = tempfile::tempdir().unwrap();
-    let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+    let (archive, _lock) = crate::fixture::writer::open_counting(dir.path()).unwrap();
     let writer = Writer::start(&archive).unwrap();
     let first = || stage_as(&archive, MEMBER, "one", "same.dat", None, "claude-code");
     let competing = || stage_as(&archive, MEMBER, "one", "same.dat", None, "codex");
@@ -376,7 +376,7 @@ fn incompatible_formats_conflict_inside_one_package_and_after_commit() {
 #[test]
 fn old_ambiguous_positions_keep_their_ids_when_a_new_read_binds_each_position() {
     let dir = tempfile::tempdir().unwrap();
-    let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+    let (archive, _lock) = crate::fixture::writer::open_counting(dir.path()).unwrap();
     let group = || {
         let nested = b"synthetic identical inner archive";
         let nested_member = |position| {

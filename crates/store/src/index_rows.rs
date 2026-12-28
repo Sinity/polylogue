@@ -78,6 +78,22 @@ impl Entries {
     }
 }
 
+impl Entries {
+    /// The name of the event in the row of `event_parse` aliased `p`. The ID
+    /// of an event about its input holds the number of the chain.
+    fn event(self, p: &str) -> String {
+        match self {
+            Self::Numbers => format!("{p}.event_id"),
+            Self::Places => format!(
+                "iif({p}.session_id IS NOT NULL, {p}.event_id,
+                     json_array((SELECT id FROM input_key WHERE pk = {p}.input_pk), {},
+                         {p}.position, {p}.source_start, {p}.source_length, {p}.kind, hex({p}.hash)))",
+                self.chain(&format!("{p}.input_pk"), &format!("{p}.chain"))
+            ),
+        }
+    }
+}
+
 /// How one column enters a row: left out, or as this SQL expression over
 /// the table aliased `t`.
 fn column_expression(table: &str, column: &str, entries: Entries) -> Option<String> {
@@ -127,9 +143,15 @@ fn column_expression(table: &str, column: &str, entries: Entries) -> Option<Stri
             entries.chain("p.input_pk", "p.chain")
         )),
         ("event", "statement_pk") => named(&format!(
-            "(SELECT json_array(i.id,{},p.event_id)
+            "(SELECT json_array(i.id,{},{})
                FROM event_parse p JOIN input_key i ON i.pk=p.input_pk WHERE p.pk=t.{{c}})",
-            entries.chain("p.input_pk", "p.chain")
+            entries.chain("p.input_pk", "p.chain"),
+            entries.event("p")
+        )),
+        ("event_parse", "event_id") => Some(entries.event("t")),
+        ("event", "id") => Some(format!(
+            "coalesce((SELECT {} FROM event_parse p WHERE p.pk = t.statement_pk), t.id)",
+            entries.event("p")
         )),
         (_, "prefix_pk") => named(&format!(
             "(SELECT json_array(i.id,{},p.parent_id,p.child_id,p.mode,
@@ -147,7 +169,11 @@ fn column_expression(table: &str, column: &str, entries: Entries) -> Option<Stri
         (_, "input_pk") => named("(SELECT id FROM input_key WHERE pk = t.{c})"),
         (_, "session_pk") => named("(SELECT id FROM session WHERE pk = t.{c})"),
         (_, "message_pk") => named("(SELECT id FROM message WHERE pk = t.{c})"),
-        (_, "event_pk") => named("(SELECT id FROM event WHERE pk = t.{c})"),
+        (_, "event_pk") => named(&format!(
+            "(SELECT coalesce((SELECT {} FROM event_parse p WHERE p.pk = e.statement_pk), e.id)
+              FROM event e WHERE e.pk = t.{{c}})",
+            entries.event("p")
+        )),
         (_, "document_pk") => named("(SELECT id FROM document WHERE pk = t.{c})"),
         (_, "text_id") => named("(SELECT hex(hash) FROM text WHERE id = t.{c})"),
         ("message_parse" | "document_parse", "text_keys") => named(
