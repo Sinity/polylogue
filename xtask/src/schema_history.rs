@@ -114,12 +114,14 @@ pub(crate) fn check(base: &str) -> Result<(), String> {
     check_transition(Path::new("."), base, "HEAD")
 }
 
-/// A queue batch may publish any prefix. An ordinary commit has one transition.
-pub(crate) fn check_head(root: &Path) -> Result<(), String> {
+/// A queue batch may publish any prefix. A branch is published as one squash
+/// on `merge_base`, so its own commits in between do not count. Without a
+/// merge base, HEAD is a published commit.
+pub(crate) fn check_head(root: &Path, merge_base: Option<&str>) -> Result<(), String> {
     if git(root, &["show", "-s", "--format=%ae", "HEAD"])?.trim() == QUEUE_AUTHOR {
         check_staging(root)
     } else {
-        check("HEAD^1")
+        check_transition(root, merge_base.unwrap_or("HEAD^1"), "HEAD")
     }
 }
 

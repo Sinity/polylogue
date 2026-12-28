@@ -70,46 +70,67 @@ fn a_later_file_a_raised_rule_and_another_comment_go_forward() {
     assert!(steps_back(&Layouts::default(), &head).is_empty());
 }
 
+const PERSON: &str = "Example <example@example.invalid>";
+const MADE: &str = "CREATE TABLE a (b INTEGER);";
+
+/// Commits a tree with the parse group's `rule` and its one SQL file.
+fn commit(root: &Path, rule: u64, sql: &str, author: &str) -> String {
+    let schema = root.join(SCHEMA);
+    std::fs::create_dir_all(schema.join("index/parse")).unwrap();
+    std::fs::write(schema.join(RULES), format!(r#"{{"parse": {rule}}}"#)).unwrap();
+    std::fs::write(schema.join("index/parse/0001.sql"), sql).unwrap();
+    git(root, &["add", "."]).unwrap();
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Example",
+            "-c",
+            "user.email=example@example.invalid",
+            "commit",
+            "--no-gpg-sign",
+            "--allow-empty",
+            "--author",
+            author,
+            "-qm",
+            "record parse layout",
+        ],
+    )
+    .unwrap();
+    git(root, &["rev-parse", "HEAD"]).unwrap().trim().to_owned()
+}
+
+#[test]
+fn a_branch_is_checked_as_the_one_change_it_publishes() {
+    let edited = "CREATE TABLE a (b INTEGER, c INTEGER);";
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    git(root, &["init", "-q"]).unwrap();
+    let base = commit(root, 1, MADE, PERSON);
+    commit(root, 1, edited, PERSON);
+    // An edit stays refused behind a later commit, which alone changes nothing.
+    commit(root, 1, edited, PERSON);
+    check_head(root, None).unwrap();
+    assert!(check_head(root, Some(&base)).is_err());
+    // A branch that took its edit back publishes none, though its last commit
+    // alone is an edit.
+    commit(root, 1, MADE, PERSON);
+    check_head(root, Some(&base)).unwrap();
+    assert!(check_head(root, None).is_err());
+}
+
 #[test]
 fn a_staging_batch_checks_intermediate_schema_transitions() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path();
     git(root, &["init", "-q"]).unwrap();
-    let commit = |rule, author| {
-        let schema = root.join(SCHEMA);
-        std::fs::create_dir_all(schema.join("index/parse")).unwrap();
-        std::fs::write(schema.join(RULES), format!(r#"{{"parse": {rule}}}"#)).unwrap();
-        std::fs::write(
-            schema.join("index/parse/0001.sql"),
-            format!("CREATE TABLE made_by_{rule} (a INTEGER);"),
-        )
-        .unwrap();
-        git(root, &["add", "."]).unwrap();
-        git(
-            root,
-            &[
-                "-c",
-                "user.name=Example",
-                "-c",
-                "user.email=example@example.invalid",
-                "commit",
-                "--no-gpg-sign",
-                "--author",
-                author,
-                "-qm",
-                "record parse rule",
-            ],
-        )
-        .unwrap();
-        git(root, &["rev-parse", "HEAD"]).unwrap().trim().to_owned()
-    };
-    let base = commit(1, "Example <example@example.invalid>");
+    let base = commit(root, 1, MADE, PERSON);
     let queue = format!("Landing queue <{QUEUE_AUTHOR}>");
-    let raised = commit(3, &queue);
+    let raised = commit(root, 3, MADE, &queue);
     check_staging(root).unwrap();
 
-    let lowered = commit(2, &queue);
-    let final_head = commit(4, &queue);
+    let lowered = commit(root, 2, MADE, &queue);
+    let final_head = commit(root, 4, MADE, &queue);
     check_transition(root, &base, &final_head).unwrap();
     let error = check_staging(root).unwrap_err();
     assert!(error.contains(&lowered), "{error}");
