@@ -163,8 +163,20 @@ fn an_appended_prompt() {
     );
 }
 
-/// Rows between two stored states of a session's summaries.
-const STATES_APART: u64 = 512;
+/// The most rows an edit of the prompt at `place` has the summaries read:
+/// what follows it, and what lies between it and the stored state before
+/// it. States lie 512 rows apart within the last 4,096 rows. Of those before
+/// them only the ones at 512 times a power of two stay, so at most half the
+/// rows before the edit are read again.
+fn rows_at_most(length: u64, place: u64) -> u64 {
+    let rest = length - place;
+    let again = if rest + 512 <= 4_096 {
+        512
+    } else {
+        512.max(place / 2)
+    };
+    rest + again
+}
 
 /// Checks a prompt stated again at the place `at` gives for a length. Its
 /// summaries read the rows from the stored state before it.
@@ -183,7 +195,7 @@ fn edited(name: &'static str, at: fn(u64) -> u64) {
                 w.write_snapshot_at("s", place, prompt(place, "another question"));
                 let read = crate::summary::rows_summarized() - before;
                 assert!(
-                    whole || read <= size - place + STATES_APART,
+                    whole || read <= rows_at_most(size, place),
                     "{read} rows read for prompt {place} of {size}"
                 );
             },
@@ -240,13 +252,12 @@ fn rows_for_an_edit(length: u64, place: u64, states: bool) -> u64 {
 /// it and never the whole. Without the states it does, and the bound says so.
 #[test]
 fn an_edit_reads_the_rest_and_not_the_whole_session() {
-    const LENGTH: u64 = 3_000;
-    for place in [LENGTH / 2, LENGTH - 1] {
-        let rest = LENGTH - place;
-        let bound = rest + STATES_APART;
-        let read = rows_for_an_edit(LENGTH, place, true);
+    for (length, place) in [(3_000, 1_500), (3_000, 2_999), (6_000, 1_900)] {
+        let rest = length - place;
+        let bound = rows_at_most(length, place);
+        let read = rows_for_an_edit(length, place, true);
         assert!((rest..=bound).contains(&read), "{read} rows for {place}");
-        let read = rows_for_an_edit(LENGTH, place, false);
+        let read = rows_for_an_edit(length, place, false);
         assert!(read > bound, "{read} rows for {place} without states");
     }
 }
@@ -306,8 +317,9 @@ fn transcript(w: &WriterArchive, session: &str) -> Vec<(String, String)> {
 /// answer is the transcript of an archive that only ever saw the result.
 #[test]
 fn a_transcript_after_more_of_it_changed() {
-    const LENGTH: u64 = 1_000;
-    let first = |size: u64| (LENGTH - size) / 2;
+    // A change of more prompts takes a longer session, never a smaller size.
+    let length = |size: u64| size.max(1_000);
+    let first = |size: u64| (length(size) - size) / 2;
     let text = |n: u64, size: u64| {
         if (first(size)..first(size) + size).contains(&n) {
             "another question"
@@ -317,16 +329,15 @@ fn a_transcript_after_more_of_it_changed() {
     };
     let linear = Family {
         name: "transcript.changed",
-        size: "prompts changed of 1,000",
+        size: "prompts changed, of 1,000 or as many as change",
         costs: LINEAR,
     };
     let run = |size: u64, work: &mut Work, missed: u64, whole: bool| {
-        // The larger sizes change every prompt there is.
-        let size = size.min(LENGTH);
         crate::activity::enable_writer_profile();
         let mut w = WriterArchive::new();
-        let all =
-            |of: &dyn Fn(u64) -> &'static str| (0..LENGTH).flat_map(|n| prompt(n, of(n))).collect();
+        let all = |of: &dyn Fn(u64) -> &'static str| {
+            (0..length(size)).flat_map(|n| prompt(n, of(n))).collect()
+        };
         w.write("s", all(&|_| "a question"));
         w.restart();
         count(&mut w, work, |w| {

@@ -193,6 +193,61 @@ fn the_measured_part_is_counted_and_nothing_beside_it() {
     assert_eq!(copied.allocated_bytes, Some(8 * copy.len() as u64));
 }
 
+/// A host without the counter leaves the instructions out of every sample. A
+/// family that they alone judge then has no result, whatever its answers.
+#[test]
+fn a_family_that_only_instructions_judge_fails_where_they_are_not_counted() {
+    let counted = Family {
+        costs: &[(INSTRUCTIONS, Growth::Linear)],
+        ..SUM
+    };
+    let uncounted = |size, work: &mut Work| {
+        sum(size, work);
+        work.costs.remove(INSTRUCTIONS);
+    };
+    let checked = |family: Family<'static>, fails| {
+        let checked = catch_unwind(AssertUnwindSafe(|| {
+            let slow = |size, work: &mut Work| {
+                uncounted(size, work);
+                work.count("steps", size * size);
+            };
+            family.check(
+                uncounted,
+                &[Control {
+                    name: "a variant",
+                    fails,
+                    run: &slow,
+                }],
+            );
+        }));
+        checked.map_err(|panic| *panic.downcast::<String>().unwrap())
+    };
+    let both = Family {
+        costs: &[(INSTRUCTIONS, Growth::Linear), ("steps", Growth::Linear)],
+        ..SUM
+    };
+    for (family, fails) in [
+        (counted, Fails::Grows(INSTRUCTIONS)),
+        (counted, Fails::Answers),
+        (both, Fails::Grows(INSTRUCTIONS)),
+    ] {
+        let failed = checked(family, fails).unwrap_err();
+        assert!(
+            failed.contains("not measured: this host does not count instructions"),
+            "{failed}"
+        );
+    }
+    // With a second cost it is judged by that, and its figures say what is
+    // missing.
+    assert_eq!(checked(both, Fails::Grows("steps")), Ok(()));
+    let report = both.measure(SMALL, uncounted);
+    assert_eq!(report.problems, []);
+    assert_eq!(
+        report.to_json()["not_measured"],
+        serde_json::json!([INSTRUCTIONS])
+    );
+}
+
 #[test]
 fn figures_are_written_whole_with_what_was_rejected() {
     let dir = std::env::temp_dir().join(format!("growth-{}", std::process::id()));

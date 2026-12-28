@@ -1,0 +1,43 @@
+about = "The same words said twice are two messages, even when nothing in the file tells them apart"
+
+[[file]]
+name = "with ids"
+at = ".claude/projects/-proj/twice.jsonl"
+claude = [
+  { user = "u1", session = "twice", says = "go on" },
+  { assistant = "a1", session = "twice", says = "done" },
+  { user = "u2", session = "twice", says = "go on" },
+  { assistant = "a2", session = "twice", says = "done" },
+]
+
+# The two prompts are the same bytes.
+[[file]]
+name = "without ids"
+at = ".codex/sessions/2026/12/01/rollout-2026-12-01T10-00-00-twice.jsonl"
+json_lines = [
+  { type = "session_meta", payload = { id = "twice", timestamp = "2026-12-01T10:00:00Z", cwd = "/synthetic" } },
+  { type = "event_msg", timestamp = "2026-12-01T10:00:01Z", payload = { type = "user_message", message = "go on" } },
+  { type = "event_msg", timestamp = "2026-12-01T10:00:01Z", payload = { type = "user_message", message = "go on" } },
+]
+
+[[way]]
+name = "the second time is appended"
+steps = [{ write = { file = "with ids", lines = 2 } }, { write = { file = "without ids", lines = 2 } }, "store", { write = { file = "with ids" } }, { write = { file = "without ids" } }, "store"]
+
+[[way]]
+name = "read again by a later parser"
+steps = [{ write = { file = "with ids" } }, { write = { file = "without ids" } }, "older_parser", "store"]
+
+[facts]
+sessions = ["claude-code:twice", "codex:twice"]
+
+[[facts.session]]
+id = "claude-code:twice"
+texts = ["go on", "done", "go on", "done"]
+
+[[facts.session]]
+id = "codex:twice"
+texts = ["go on", "go on"]
+
+[facts.counts]
+messages = 6

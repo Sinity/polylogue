@@ -7,6 +7,24 @@ fn owned(args: &[&str]) -> Vec<String> {
 }
 
 #[test]
+fn a_host_without_the_counter_leaves_out_what_needs_it_in_every_filter() {
+    let left = |args: &[&str]| without_instructions(owned(args));
+    let none = format!("not {BY_INSTRUCTIONS}");
+    assert_eq!(
+        left(&["-p", "one", "--", "--exact"]),
+        owned(&["-p", "one", "-E", &none, "--", "--exact"])
+    );
+    assert_eq!(
+        left(&["-E", "test(a)", "--filterset=test(b) | test(c)"]),
+        owned(&[
+            "-E",
+            &format!("(test(a)) & {none}"),
+            &format!("--filterset=(test(b) | test(c)) & {none}"),
+        ])
+    );
+}
+
+#[test]
 fn only_known_unrelated_changes_skip_nix_and_extension_checks() {
     let mut files = owned(&[
         "crates/store/src/lib.rs",

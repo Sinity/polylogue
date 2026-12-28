@@ -92,6 +92,12 @@ pub struct Counted {
     pub allocated_bytes: Option<u64>,
 }
 
+/// Whether this host counts a process's own instructions.
+pub fn counts_instructions() -> bool {
+    let (_, counted) = count(|| std::hint::black_box((0..1_000_u64).sum::<u64>()));
+    counted.instructions.is_some_and(|count| count > 0)
+}
+
 /// Runs `operation` and counts what this thread did for it.
 pub fn count<T>(operation: impl FnOnce() -> T) -> (T, Counted) {
     let counts_allocations = {

@@ -19,6 +19,7 @@ jobs:
     env:
       CARGO_INCREMENTAL: "0"
       NEXTEST_FAILURE_OUTPUT: immediate-final
+      POLYLOGUE_MAY_NOT_COUNT_INSTRUCTIONS: "1"
     steps:
       - uses: actions/checkout@v4
         with:
