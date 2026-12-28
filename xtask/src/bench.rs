@@ -19,6 +19,7 @@
 //! folds its stacks by kind of thread (`profile.rs`). `readers` compares and
 //! times command-line reads of finished archives, and `reads` times them
 //! through every client.
+mod answers;
 mod appends;
 mod archive_sample;
 mod case;
@@ -296,6 +297,14 @@ pub enum BenchCommand {
         a: PathBuf,
         b: PathBuf,
     },
+    /// Fail unless completed runs hold the same sessions with the same
+    /// content, whatever their workloads: a cold run, a replay of appends,
+    /// a rebuild.
+    Answers {
+        /// Results files, or directories of them.
+        #[arg(required = true)]
+        runs: Vec<PathBuf>,
+    },
     /// Run a workload once under a profiler; the profile is written in the
     /// run directory beside its results, and perf's stacks are folded there
     /// by kind of thread. A profiler that cannot record here is refused
@@ -558,6 +567,12 @@ pub fn execute(options: Bench) -> ExitCode {
             .and_then(|a| Ok((a, compare::load_set(&b)?)))
             .and_then(|(a, b)| compare::compare(&a, &b))
             .map(|comparison| print(&comparison)),
+        BenchCommand::Answers { runs } => runs
+            .iter()
+            .map(|path| compare::load_set(path))
+            .collect::<Result<Vec<_>, _>>()
+            .and_then(|sets| answers::same(&sets.concat()))
+            .map(|same| print(&same)),
         BenchCommand::Profile { tool, workload } => profile::run(
             tool,
             &workload,

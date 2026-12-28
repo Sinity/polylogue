@@ -26,8 +26,14 @@ pub fn load_set(path: &Path) -> Result<Vec<BenchResults>, String> {
         .map_err(|e| format!("{}: {e}", path.display()))?
         .into_iter()
         .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "json") && p.is_file())
         .collect();
+    if let Some(begun) = files
+        .iter()
+        .find(|p| p.extension().is_some_and(|x| x == results::BEGUN))
+    {
+        return Err(format!("{} is a run without a result", begun.display()));
+    }
+    files.retain(|p| p.extension().is_some_and(|x| x == "json") && p.is_file());
     files.sort();
     if files.is_empty() {
         return Err(format!("{} holds no results files", path.display()));

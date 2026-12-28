@@ -62,6 +62,7 @@ pub fn run(
         limits,
         wrapper,
     )?;
+    super::results::begin(&run.out, &run.id)?;
     let external_index = cold::copy_archive(
         &args.archive,
         &run.archive,
