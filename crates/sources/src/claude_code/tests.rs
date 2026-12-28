@@ -2119,6 +2119,35 @@ fn a_prompt_suggestion_agent_is_its_own_kind() {
 }
 
 #[test]
+fn a_transcript_states_its_sessions_page_until_it_is_given_up() {
+    let change = |uuid: &str, url: Json| {
+        json!({"type":"attachment","uuid":uuid,"sessionId":"s1",
+            "attachment":{"type":"remote_session_change","url":url,"commit":"Session: x"}})
+    };
+    let records = [
+        change("a1", json!("https://claude.ai/code/session_0synthetic")),
+        change("a2", Json::Null),
+        // Another attachment that quotes one states nothing.
+        json!({"type":"attachment","uuid":"a3","sessionId":"s1",
+            "attachment":{"type":"other","url":"https://claude.ai/code/session_1synthetic"}}),
+    ];
+    let mut parser_state = ParserState::default();
+    let out = run(&main_file("s1"), &mut parser_state, &jsonl(&records), 0)
+        .unwrap()
+        .output;
+    let stated: Vec<&Json> = out
+        .events
+        .iter()
+        .filter(|e| e.event.kind == polylogue_model::SESSION_URL_EVENT)
+        .map(|e| &e.event.data)
+        .collect();
+    assert_eq!(
+        stated,
+        [&json!({"url":"https://claude.ai/code/session_0synthetic"})]
+    );
+}
+
+#[test]
 fn each_failed_mcp_server_is_an_event_and_rendered_text_is_context() {
     let records = vec![json!({"type":"attachment","uuid":"t1","sessionId":"s1",
         "attachment":{"type":"deferred_tools_delta","failedMcpServers":[

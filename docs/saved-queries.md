@@ -28,7 +28,7 @@ Composition edges are recorded at compile time in `query_dependency(query, depen
 - A listing commits the question and the run's beginning together before evaluating its first page. The outcome commits before the reply returns. A listing with `--wait` keeps one run open from its first evaluation. Archive changes can prompt it to see whether that same query now has rows, including when the query searches query history. The run's read position marks its start, and the reply reports the read position that supplied the rows. A continuation uses the same run identity and creates no new run. The reply exposes the query and run references in `resolved.query` and `resolved.run`. Refusals during preparation create no run. A failed execution records its error. If the writer cannot acknowledge the history, the caller receives an error. An interruption after the beginning commits can leave a pending run.
 - A query evaluated to accept a Save, picker selection, or other line population records that evaluation. A saved result identifies the run that selected its population, when there was one, and records the position of its stored rows. Hydrating accepted identities and copying an already saved result do not begin another query run. A kept reply refers to its stored rows as `result:<id>`.
 - A query that reads a population, streams records, or starts a follow records the accepted evaluation. When the run begins before reading, its question and beginning commit together. Data frames can arrive while the query is running. The stream's completion frame follows the archive's acknowledgement. Follow refreshes and watch checks observe changing data for an existing subscription. They do not start new user runs. A completed direct paged reading records its exact source and outcome together. It has no executable query. Existing query runs keep their original replay inputs.
-- A run is read as `polylogue run:01JD7Q4M read`: its query ID (`query_id`), read position (`read_position`), author, outcome and count. A run holds no rows; reading the rows again is running its query, and reading the same rows is reading a saved result. A normal run read returns one run card. Its next command runs the immutable query only when that query object is available; an object-read run has no invented query ID. A beginning without a completion is pending, an absent run is not found, and a completion whose beginning has not arrived is unavailable. `--view raw` shows the checked original beginning and optional completion instead of a card.
+- A run is read as `polylogue run:01934f2a-5c1e-7b3d-9a40-6e2f8c7d1b05 read`: its query ID (`query_id`), read position (`read_position`), author, outcome and count. A run holds no rows; reading the rows again is running its query, and reading the same rows is reading a saved result. A normal run read returns one run card. Its next command runs the immutable query only when that query object is available; an object-read run has no invented query ID. A beginning without a completion is pending, an absent run is not found, and a completion whose beginning has not arrived is unavailable. `--view raw` shows the checked original beginning and optional completion instead of a card.
 - The unit `runs` lists them: `polylogue 'runs where author:operator since:1d'`. Its columns are `id`, `query`, `started_at`, `finished_at` (empty while the run has no outcome), `read_position` (`INDEX_INSTANCE:INDEX:INPUTS:AUTHORED:QUERIES`), `author`, `via`, `count`, `exact` and `outcome`. Filter completed runs with `outcome:ok` or `outcome:error`. The outcome object carries `state` with the same word and, for an error, its `kind`.
 - The shared language's `answer:<id>` form is refused with `did you mean: polylogue run:<id> read`.
 
@@ -57,11 +57,11 @@ A named measurement is kept as one summary row with its actual `measure` text an
 It prints every part, with the line that undoes it:
 
 ```console
-$ polylogue 'tool_calls where outcome:error command~"cargo test" since:7d' save failing --watch
+$ polylogue 'tool_calls where outcome:error command:"cargo test" since:7d' save failing --watch --all
 saved   query:failing (revision 1): runs again each time you use it
 rows    result:01JD7Q4M (34 rows, 2026-11-16T14:02:00Z), now result:failing
 watch   notices when a row starts matching query:failing
-undo    polylogue 'annotation:01JD7Q4M.1@01JD7Q4M.1 OR annotation:01JD7Q4M.2@01JD7Q4M.2' withdraw --all --request-id 01JD7Q4M-undo
+undo: printf '%s\n' 'annotation:01JD7Q4M.1@01JD7Q4M.1' 'annotation:01JD7Q4M.2@01JD7Q4M.2' | polylogue --all --request-id 01JD7Q4M-undo - withdraw
 ```
 
 Over MCP the same step is `polylogue_write {"arguments": {"selection": "tool_calls where outcome:error since:7d", "steps": [{"verb": "save", "name": "failing", "watch": true}]}}`.
@@ -168,7 +168,7 @@ Rules:
 A **figure** is a saved `| measure` or `| agg` query with a declared denominator query: a `saved_query` annotation whose value carries `denominator: query:<hash>`. Running a figure replies with the value, its denominator count, its unknown count and its exactness; a saved result of it records all three. Saving a `| measure` or `| agg` query with `--denominator` and no name is refused, since a figure is a named query.
 
 ```console
-$ polylogue 'tool_calls where outcome:error since:30d | agg count()' save errors-30d --denominator 'tool_calls since:30d'
+$ polylogue 'tool_calls where outcome:error since:30d | agg count()' save errors-30d --denominator 'tool_calls where since:30d'
 $ polylogue errors-30d save errors-30d
 ```
 

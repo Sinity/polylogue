@@ -177,3 +177,40 @@ fn member_address_prefers_shared_pages_then_global_and_lists_ambiguity() {
     assert_eq!(resolve(None).unwrap(), sender);
     assert_eq!(resolve(Some(&sender)).unwrap(), other);
 }
+
+#[test]
+fn a_member_note_names_the_session_its_alias_reaches() {
+    let d = two_sessions();
+    let note = |id: &str, step: Value| {
+        line(
+            &d,
+            id,
+            json!({"selection":"session:claude-code:s2","steps":[step]}),
+        )
+    };
+    let named = note(
+        "alias",
+        json!({"verb":"note","text":"reviewer","as":"member"}),
+    );
+    assert!(!named.is_error(), "{named:?}");
+    let reached = d
+        .daemon
+        .reads
+        .reader()
+        .unwrap()
+        .member_session("reviewer", None)
+        .unwrap();
+    assert_eq!(reached.to_string(), "claude-code:s2");
+    let twice = note(
+        "two names",
+        json!({"verb":"note","text":"reviewer","as":"member","key":"other"}),
+    );
+    assert!(
+        matches!(
+            &twice.outcome,
+            command_surface::Outcome::ErrorAfter { error, .. }
+                if error.to_string().contains("takes its key from its text")
+        ),
+        "{twice:?}"
+    );
+}

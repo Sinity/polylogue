@@ -177,6 +177,8 @@ pub struct LocalCall<'a> {
     pub client: &'a dyn Fn() -> Result<crate::config::Client, ExitCode>,
     /// Loads the whole deployment.
     pub startup: &'a dyn Fn() -> Result<crate::config::Startup, ExitCode>,
+    /// Loads what a harness hook reads.
+    pub hook: &'a dyn Fn() -> Result<crate::hook::Setup, ExitCode>,
 }
 
 impl<A> LocalCommand for Local<A>

@@ -78,7 +78,8 @@ cache consists of such links: download with `--local-dir`, or name the files.
 
 The files are copied into the archive, so the corpus opens without them and
 without a network. Polylogue downloads nothing. `corpus datasets NAME` prints the
-commands that fetch a pinned revision and check its digests.
+commands that fetch a pinned revision and check its digests; for a gated
+dataset it leaves out the download.
 
 ## Datasets
 

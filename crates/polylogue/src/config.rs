@@ -431,7 +431,6 @@ pub struct Startup {
     pub engine: polylogue_engine::Config,
     /// Why `sinex.toml` keeps the daemon from starting, if it does.
     pub mode_refusal: Option<crate::daemon::service::ModeRefused>,
-    pub hook: crate::hook::Inputs,
     pub(crate) lifecycle: crate::daemon::lifecycle::Inputs,
 }
 #[derive(Debug, Clone, Default)]
@@ -586,6 +585,23 @@ impl Client {
     /// the environment where it is meaningful. Tool roots can also depend on the
     /// tools' own configuration files.
     pub fn load(process: &ProcessInputs, overrides: Overrides) -> Result<Self, Error> {
+        let (mut client, DayFile { zone, start }) = Self::without_day(process, overrides)?;
+        let start = start.unwrap_or(jiff::civil::Time::constant(4, 0, 0, 0));
+        client.day = match zone {
+            Some(zone) => jiff::tz::TimeZone::get(&zone)
+                .map_err(|error| error.to_string())
+                .and_then(|zone| DaySetting::new(zone, start).map_err(|error| error.to_string())),
+            None => DaySetting::system(start).map_err(|error| error.to_string()),
+        };
+        Ok(client)
+    }
+
+    /// [`Client::load`] before the logical day, which the caller resolves:
+    /// finding a zone reads every directory of the zone database.
+    fn without_day(
+        process: &ProcessInputs,
+        overrides: Overrides,
+    ) -> Result<(Self, DayFile), Error> {
         let cwd = process.cwd.clone().ok_or(Error::WorkingDirectory)?;
         let paths = Paths::resolve(&process.environment)?;
         let (config_file, file) = deployment_file(&paths, &overrides, &cwd)?;
@@ -638,17 +654,10 @@ impl Client {
         } else {
             None
         };
-        let DayFile { zone, start } = file.day.unwrap_or(DayFile {
+        let day_file = file.day.unwrap_or(DayFile {
             zone: None,
             start: None,
         });
-        let start = start.unwrap_or(jiff::civil::Time::constant(4, 0, 0, 0));
-        let day = match zone {
-            Some(zone) => jiff::tz::TimeZone::get(&zone)
-                .map_err(|error| error.to_string())
-                .and_then(|zone| DaySetting::new(zone, start).map_err(|error| error.to_string())),
-            None => DaySetting::system(start).map_err(|error| error.to_string()),
-        };
         let state_root = polylogue_sources::origin::Root::STATE;
         let state_variable = state_root.env.expect("the state root has a variable");
         let mut tool_dirs: BTreeMap<String, PathBuf> = polylogue_sources::origin::variable_roots()
@@ -674,7 +683,7 @@ impl Client {
             state_variable.to_owned(),
             state_home.unwrap_or_else(|| paths.archive_state_home(&archive)),
         );
-        Ok(Self {
+        let client = Self {
             roots: polylogue_engine::Roots {
                 home: paths.home.clone(),
                 tool_dirs,
@@ -710,12 +719,50 @@ impl Client {
                 .filter(|pager| !pager.trim().is_empty())
                 .unwrap_or("less -FRX")
                 .to_owned(),
-            day,
+            day: Err("the logical day was not read".into()),
             deployment: DeploymentFile {
                 overrides,
                 cwd,
                 base,
                 http: file.http.unwrap_or_default(),
+            },
+        };
+        Ok((client, day_file))
+    }
+}
+
+impl crate::hook::Setup {
+    /// Loads what a hook reads: the deployment file for the archive and the
+    /// state directory, and nothing the daemon alone needs.
+    pub fn load(process: &ProcessInputs, overrides: Overrides) -> Result<Self, Error> {
+        let (client, _) = Client::without_day(process, overrides)?;
+        let host = match &process.identity {
+            Some(identity) => identity.host.clone(),
+            None => host_identity()?.host,
+        };
+        Ok(Self {
+            paths: client.paths,
+            archive: client.archive,
+            roots: client.roots,
+            host,
+            clock: client.clock,
+            inputs: crate::hook::Inputs {
+                capture_only: process
+                    .environment
+                    .get_os("POLYLOGUE_HOOK_CONTEXT")
+                    .is_some_and(|value| value == "off"),
+                kitty_pid: process
+                    .environment
+                    .get_os("KITTY_PID")
+                    .and_then(OsStr::to_str)
+                    .and_then(|value| value.parse::<u32>().ok())
+                    .filter(|pid| *pid > 0),
+                kitty_window: process
+                    .environment
+                    .get_os("KITTY_WINDOW_ID")
+                    .and_then(OsStr::to_str)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string),
             },
         })
     }
@@ -928,24 +975,6 @@ impl Startup {
                 &process.environment,
                 std::process::id(),
             )?,
-            hook: crate::hook::Inputs {
-                capture_only: process
-                    .environment
-                    .get_os("POLYLOGUE_HOOK_CONTEXT")
-                    .is_some_and(|value| value == "off"),
-                kitty_pid: process
-                    .environment
-                    .get_os("KITTY_PID")
-                    .and_then(OsStr::to_str)
-                    .and_then(|value| value.parse::<u32>().ok())
-                    .filter(|pid| *pid > 0),
-                kitty_window: process
-                    .environment
-                    .get_os("KITTY_WINDOW_ID")
-                    .and_then(OsStr::to_str)
-                    .filter(|value| !value.is_empty())
-                    .map(str::to_string),
-            },
             client,
         })
     }
@@ -1048,11 +1077,6 @@ impl Startup {
                 0,
             )
             .expect("empty service environment"),
-            hook: crate::hook::Inputs {
-                capture_only: false,
-                kitty_pid: None,
-                kitty_window: None,
-            },
         }
     }
 }
@@ -1116,6 +1140,24 @@ fn read_prices(path: &Path) -> Result<Arc<polylogue_model::Catalog>, String> {
                 "price overrides refused, built-in prices stay in force: {error}"
             );
         })
+}
+
+#[cfg(test)]
+impl crate::hook::Setup {
+    pub(crate) fn for_test(engine: &polylogue_engine::Config, archive: &Path) -> Self {
+        Self {
+            paths: Config::for_test(engine, archive).paths.clone(),
+            archive: archive.into(),
+            roots: engine.roots.clone(),
+            host: engine.host.clone(),
+            clock: engine.clock.clone(),
+            inputs: crate::hook::Inputs {
+                capture_only: false,
+                kitty_pid: None,
+                kitty_window: None,
+            },
+        }
+    }
 }
 
 #[cfg(test)]

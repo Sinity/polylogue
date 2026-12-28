@@ -1,6 +1,6 @@
 //! Issue references in tool output, and the commits and
 //! pull requests a session's commands made (from the output of `git commit` and
-//! `gh pr create`). A session's live task never comes from here: a command's
+//! `gh pr create`), and the pages the session says it has. A session's live task never comes from here: a command's
 //! name or arguments establish no task (`polylogue_model::live`).
 //!
 //! A fold over the session's finished calls in session order: a commit's
@@ -13,8 +13,8 @@ use super::Output;
 use super::ordered::{Context, Key, OrderedSummary, ResumeCheck, SessionRow};
 use crate::Result;
 use crate::row::{Rows as _, row};
-use polylogue_model::Block;
 use polylogue_model::command::{PipelineCommand, effective_commands};
+use polylogue_model::{Block, Json, JsonExt as _};
 use rusqlite::{Connection, params};
 use std::collections::BTreeMap;
 
@@ -29,6 +29,8 @@ pub(crate) struct CallLinks {
     issues: BTreeMap<(String, i64), (i64, Key)>,
     /// Each pull request a call created: `(owner/repo, number, url)`.
     pulls: BTreeMap<(String, i64, String), Key>,
+    /// Each page the session says it has.
+    urls: BTreeMap<String, Key>,
 }
 
 impl CallLinks {
@@ -38,6 +40,7 @@ impl CallLinks {
             .chain(self.issues.values())
             .map(|(_, key)| key)
             .chain(self.pulls.values())
+            .chain(self.urls.values())
             .min()
     }
 
@@ -50,7 +53,7 @@ impl CallLinks {
 impl OrderedSummary for Links {
     type State = ();
     const NAME: &'static str = "links";
-    const VERSION: i64 = 4;
+    const VERSION: i64 = 5;
 
     fn step(
         _: &mut (),
@@ -58,8 +61,17 @@ impl OrderedSummary for Links {
         cx: &Context<'_>,
         out: &mut Output,
     ) -> Result<ResumeCheck> {
-        let SessionRow::Message(m) = row else {
-            return Ok(ResumeCheck::Continue);
+        let m = match row {
+            SessionRow::Message(m) => m,
+            SessionRow::Event(e) => {
+                if e.kind == polylogue_model::SESSION_URL_EVENT
+                    && let Some(url) = cx.json::<Json>(e.data)?.str("url")
+                {
+                    let urls = &mut out.links.get_or_insert_default().urls;
+                    urls.entry(url.to_owned()).or_insert_with(|| e.key.clone());
+                }
+                return Ok(ResumeCheck::Continue);
+            }
         };
         let state = out.links.get_or_insert_default();
         for call in &m.calls {
@@ -184,8 +196,7 @@ fn pull_requests(output: &str) -> Vec<(String, i64, String)> {
 }
 
 /// Replaces the links this summary found for the session after `after`
-/// (the row a run started after) with `found`; those found before stay,
-/// and so does a link another source states (a commit trailer).
+/// (the row a run started after) with `found`; those found before stay.
 pub(super) fn apply(
     tx: &Connection,
     session_pk: i64,
@@ -203,6 +214,14 @@ pub(super) fn apply(
     .execute(params![session_pk, after.0])?;
     tx.prepare_cached("DELETE FROM issue_link WHERE session_pk=?1 AND row_key>?2")?
         .execute(params![session_pk, after.0])?;
+    tx.prepare_cached("DELETE FROM session_url WHERE session_pk = ?1 AND row_key > ?2")?
+        .execute(params![session_pk, after.0])?;
+    let mut url = tx.prepare_cached(
+        "INSERT OR IGNORE INTO session_url(session_pk, url, row_key) VALUES (?1, ?2, ?3)",
+    )?;
+    for (page, at) in &found.urls {
+        url.execute(params![session_pk, page, at.0])?;
+    }
     let mut issue = tx.prepare_cached(
         "INSERT INTO issue_link(session_pk,repo,number,evidence_block_pk,row_key)
         VALUES (?1,?2,?3,?4,?5) ON CONFLICT(session_pk,repo,number) DO NOTHING",

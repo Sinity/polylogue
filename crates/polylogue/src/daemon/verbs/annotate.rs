@@ -266,6 +266,22 @@ fn note(step: &NoteStep) -> Result<NewAnnotation, Failure> {
                 .map_err(|error| Failure::bad_value(format!("note --valid-until: {error}")))
         })
         .transpose()?;
+    // The text of these kinds is a name: a member's alias, a highlight's colour.
+    if matches!(kind, AnnotationKind::Member | AnnotationKind::Highlight) {
+        if key.is_some() || check.is_some() || expect.is_some() {
+            return Err(Failure::bad_value(format!(
+                "note --as {} takes its key from its text, and no --key, --check or --expect",
+                kind.as_str()
+            )));
+        }
+        return Ok(NewAnnotation {
+            kind,
+            key: Some(text.clone()),
+            value: None,
+            valid_until,
+            links,
+        });
+    }
     Ok(NewAnnotation {
         kind,
         key: key.clone(),

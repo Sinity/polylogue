@@ -130,6 +130,38 @@ fn outliers_follow_the_readers_prices() {
     }
 }
 
+/// Two archives open in one process each price the same session by their own list.
+#[test]
+fn archives_open_together_keep_their_own_prices() {
+    let homes = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let mut open = [1, 4].map(|input| {
+        let prices =
+            serde_json::from_value(json!({"shared": {"input": input, "output": 0}})).unwrap();
+        let home = &homes[usize::from(input == 4)];
+        WriterArchive::priced_at(
+            home.path(),
+            Arc::new(Catalog::builtin().with_overrides(prices)),
+        )
+    });
+    for f in &mut open {
+        let mut answer = said("test:a", "test:a-1", Role::Assistant, DAY, "priced");
+        answer.model = Some("shared".into());
+        answer.usage = Usage {
+            input: Some(1_000_000),
+            output: Some(0),
+            ..Usage::default()
+        };
+        f.write_session(session_of("test:a"), vec![answer]);
+    }
+    let cost =
+        |f: &WriterArchive| rows(f, "sessions where id:test:a", &["cost"])[0]["cost"].clone();
+    // The first is read again after the second, while both stay open.
+    assert_eq!(
+        [cost(&open[0]), cost(&open[1]), cost(&open[0])],
+        [json!(1), json!(4), json!(1)]
+    );
+}
+
 /// SQLite steps of the built-in `unfinished` (in one repository) and
 /// `triage`, over `sessions` sessions of `runs` failing or passing runs.
 fn built_in_steps(sessions: i64, runs: u32) -> [u64; 2] {

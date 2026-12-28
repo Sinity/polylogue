@@ -16,6 +16,7 @@ use crate::{
     bound::{QueryBinding, TypingAt},
     defaults::Defaults,
     fields::{self, Field, FieldId, Kind},
+    nested::Nested,
     predicate::ScalarPredicate,
     selection::top_level_refs,
     time::{Clock, ResolvedTime},
@@ -53,9 +54,9 @@ pub(crate) const IN_RESULT: &str = "in:result:";
 pub enum Filter {
     /// Every condition holds. Search words directly inside one `All`
     /// occur in the same prose block.
-    All(Vec<Filter>),
-    Any(Vec<Filter>),
-    Not(Box<Filter>),
+    All(Nested<Vec<Filter>>),
+    Any(Nested<Vec<Filter>>),
+    Not(Nested<Box<Filter>>),
     /// A search word, a quoted phrase or a prefix (`retr*`).
     Word(Word),
     /// A word naming the caller repository, `latest`, `self`, or a pasted ID.
@@ -67,6 +68,11 @@ pub enum Filter {
     /// whose ID starts with it.
     Session {
         id: String,
+        span: Span,
+    },
+    /// A page a session says it has: the one session whose transcript does.
+    SessionUrl {
+        url: String,
         span: Span,
     },
     /// A reference to rows by their natural key (`block:…`, `message:a..b`).
@@ -83,7 +89,7 @@ pub enum Filter {
     Related {
         prefix: String,
         target: Unit,
-        filter: Box<Filter>,
+        filter: Nested<Box<Filter>>,
         span: Span,
     },
     Field(FieldTest),
@@ -106,7 +112,7 @@ pub enum Filter {
     /// `seq(a -> b)`: tool calls of one session in session order, each step
     /// bound to tool calls.
     Sequence {
-        steps: Vec<Filter>,
+        steps: Nested<Vec<Filter>>,
         gaps: Vec<Gap>,
         span: Span,
     },
@@ -131,7 +137,7 @@ pub enum Filter {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChildRows {
     pub unit: Unit,
-    pub filter: Option<Box<Filter>>,
+    pub filter: Option<Nested<Box<Filter>>>,
     pub defaults: Defaults,
 }
 
@@ -314,11 +320,9 @@ impl Binder<'_> {
                         })
                         .collect::<Result<_, _>>()?,
                 ),
-                ConditionKind::Not { condition } => Filter::Not(Box::new(self.bind(
-                    condition,
-                    unit,
-                    child(kind.field("condition")),
-                )?)),
+                ConditionKind::Not { condition } => Filter::Not(
+                    Box::new(self.bind(condition, unit, child(kind.field("condition")))?).into(),
+                ),
                 ConditionKind::Text { text, mode } => {
                     if crate::defaults::is_reference(c, unit, self.origins) {
                         self.reference(text, unit, c.span)?
@@ -494,7 +498,10 @@ impl Binder<'_> {
     ) -> Result<ChildRows, QueryError> {
         let unit = bind_unit(unit_name)?;
         let filter = condition
-            .map(|condition| self.bind(condition, unit, typing).map(Box::new))
+            .map(|condition| {
+                self.bind(condition, unit, typing)
+                    .map(|filter| Box::new(filter).into())
+            })
             .transpose()?;
         let top = condition.map(top_level_refs).unwrap_or_default();
         Ok(ChildRows {
@@ -735,6 +742,9 @@ impl Binder<'_> {
                 position: span.start,
             });
         }
+        if let Some(url) = polylogue_model::session_url(text) {
+            return Ok(Filter::SessionUrl { url, span });
+        }
         if text.starts_with("http://") || text.starts_with("https://") {
             let invalid = || QueryError::Invalid {
                 message: format!("{text} is not a conversation URL Polylogue recognizes"),
@@ -862,7 +872,7 @@ impl Binder<'_> {
             return Ok(Filter::Related {
                 prefix: prefix.into(),
                 target,
-                filter: Box::new(self.field(target, rest, comparison, inner)?),
+                filter: Box::new(self.field(target, rest, comparison, inner)?).into(),
                 span,
             });
         }

@@ -24,46 +24,51 @@ fn check(work: &mut Work, size: u64, estimate: impl Fn(&str) -> usize) {
     );
 }
 
-#[test]
-fn estimating_a_long_text() {
-    let family = Family {
-        name: "tokens.estimate",
-        size: "repeated phrases",
-        costs: &[
-            (INSTRUCTIONS, Growth::Linear),
-            (ALLOCATED, Growth::Constant),
-        ],
-    };
-    family.check(
-        |size, work| check(work, size, estimate_tokens),
-        &[
-            Control {
-                name: "estimates again from the start at every hundredth word",
-                fails: Fails::Grows(INSTRUCTIONS),
-                run: &|size, work| {
-                    check(work, size, |text| {
-                        for (at, _) in text.match_indices(' ').step_by(100) {
-                            std::hint::black_box(estimate_tokens(&text[..at]));
-                        }
-                        estimate_tokens(text)
-                    });
+/// Families that only the instructions can judge (docs/testing.md).
+mod by_instructions {
+    use super::*;
+
+    #[test]
+    fn estimating_a_long_text() {
+        let family = Family {
+            name: "tokens.estimate",
+            size: "repeated phrases",
+            costs: &[
+                (INSTRUCTIONS, Growth::Linear),
+                (ALLOCATED, Growth::Constant),
+            ],
+        };
+        family.check(
+            |size, work| check(work, size, estimate_tokens),
+            &[
+                Control {
+                    name: "estimates again from the start at every hundredth word",
+                    fails: Fails::Grows(INSTRUCTIONS),
+                    run: &|size, work| {
+                        check(work, size, |text| {
+                            for (at, _) in text.match_indices(' ').step_by(100) {
+                                std::hint::black_box(estimate_tokens(&text[..at]));
+                            }
+                            estimate_tokens(text)
+                        });
+                    },
                 },
-            },
-            Control {
-                name: "lists the words",
-                fails: Fails::Grows(ALLOCATED),
-                run: &|size, work| {
-                    check(work, size, |text| {
-                        std::hint::black_box(text.split_whitespace().collect::<Vec<_>>());
-                        estimate_tokens(text)
-                    });
+                Control {
+                    name: "lists the words",
+                    fails: Fails::Grows(ALLOCATED),
+                    run: &|size, work| {
+                        check(work, size, |text| {
+                            std::hint::black_box(text.split_whitespace().collect::<Vec<_>>());
+                            estimate_tokens(text)
+                        });
+                    },
                 },
-            },
-            Control {
-                name: "counts letters instead of bytes",
-                fails: Fails::Answers,
-                run: &|size, work| check(work, size, |text| text.chars().count().div_ceil(4)),
-            },
-        ],
-    );
+                Control {
+                    name: "counts letters instead of bytes",
+                    fails: Fails::Answers,
+                    run: &|size, work| check(work, size, |text| text.chars().count().div_ceil(4)),
+                },
+            ],
+        );
+    }
 }

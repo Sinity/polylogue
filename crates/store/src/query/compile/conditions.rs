@@ -5,18 +5,33 @@
 use super::*;
 use polylogue_query::filter::{FieldTest, Filter, SpecialCondition, Test, TimeTest};
 
-/// The conditions of `all`, those of a group of conditions among them each
-/// on its own.
-fn flatten<'b>(all: &'b [Filter], output: &mut Vec<&'b Filter>) {
+/// The conditions of `group`, those of a group of the same kind (`inner`)
+/// among them each on its own: parentheses do not separate them.
+fn flatten<'b>(
+    group: &'b [Filter],
+    inner: fn(&Filter) -> Option<&[Filter]>,
+    output: &mut Vec<&'b Filter>,
+) {
     query_language::depth::deeper(|| {
-        for filter in all {
-            if let Filter::All(inner) = filter {
-                flatten(inner, output);
-            } else {
-                output.push(filter);
+        for filter in group {
+            match inner(filter) {
+                Some(group) => flatten(group, inner, output),
+                None => output.push(filter),
             }
         }
     })
+}
+fn all_of(filter: &Filter) -> Option<&[Filter]> {
+    match filter {
+        Filter::All(all) => Some(all.as_slice()),
+        _ => None,
+    }
+}
+fn any_of(filter: &Filter) -> Option<&[Filter]> {
+    match filter {
+        Filter::Any(any) => Some(any.as_slice()),
+        _ => None,
+    }
 }
 
 /// The condition that session row `alias` has `id` as its `column` (`id`
@@ -50,7 +65,7 @@ fn names_session(
             .iter()
             .map(|origin| one("id", format!("{origin}:{id}")))
             .collect();
-        format!("({})", each.join(" OR "))
+        format!("({})", chain(&each, " OR "))
     } else {
         one(column, id.to_owned())
     }
@@ -69,17 +84,18 @@ impl<'a> Compiler<'a> {
         query_language::depth::deeper(|| {
             Ok(match filter {
                 Filter::All(all) => {
-                    // Parentheses do not separate terms or bounds joined by AND.
                     let mut flat = vec![];
-                    flatten(all, &mut flat);
+                    flatten(all, all_of, &mut flat);
                     self.lower_conjuncts(&flat, scope, cx)?
                 }
                 Filter::Any(any) => {
-                    let parts = any
-                        .iter()
+                    let mut flat = vec![];
+                    flatten(any, any_of, &mut flat);
+                    let parts = flat
+                        .into_iter()
                         .map(|x| self.lower(x, scope, cx.inner()))
                         .collect::<Result<Vec<_>, _>>()?;
-                    format!("({})", parts.join(" OR "))
+                    format!("({})", chain(&parts, " OR "))
                 }
                 Filter::Not(inner) => format!("NOT ({})", self.lower(inner, scope, cx.inner())?),
                 Filter::Word(word) => self.text(
@@ -90,6 +106,9 @@ impl<'a> Compiler<'a> {
                 )?,
                 Filter::SessionWord { word, span } => self.reference_word(word, scope, *span)?,
                 Filter::Session { id, span } => self.session_ref(id, scope, *span)?,
+                Filter::SessionUrl { url, span } => {
+                    self.session_named(scope, *span, |c, id| c.declared_url(id, url))?
+                }
                 Filter::Kept { result, .. } => self.kept_rows(result, scope),
                 Filter::Rows { reference, span } => {
                     self.reference_membership(reference, scope, *span)?
@@ -162,9 +181,9 @@ impl<'a> Compiler<'a> {
                     filter,
                     span,
                 } if single(prefix) => match related.iter_mut().find(|r| r.0 == prefix.as_str()) {
-                    Some(group) => group.3.push((**filter).clone()),
+                    Some(group) => group.3.push((***filter).clone()),
                     None => {
-                        related.push((prefix.as_str(), *target, *span, vec![(**filter).clone()]))
+                        related.push((prefix.as_str(), *target, *span, vec![(***filter).clone()]))
                     }
                 },
                 _ => {}
@@ -175,7 +194,7 @@ impl<'a> Compiler<'a> {
                 merged.push(Filter::Related {
                     prefix: (*prefix).to_owned(),
                     target: *target,
-                    filter: Box::new(Filter::All(filters.clone())),
+                    filter: Box::new(Filter::All(filters.clone().into())).into(),
                     span: *span,
                 });
             }
@@ -205,7 +224,10 @@ impl<'a> Compiler<'a> {
         let simple = |filter: &Filter| {
             matches!(
                 filter,
-                Filter::Field(_) | Filter::Related { .. } | Filter::Session { .. }
+                Filter::Field(_)
+                    | Filter::Related { .. }
+                    | Filter::Session { .. }
+                    | Filter::SessionUrl { .. }
             )
         };
         let places: Vec<usize> = (0..conjuncts.len())
@@ -335,7 +357,7 @@ impl<'a> Compiler<'a> {
                 parts.push(self.text(&terms, scope, index, cx)?);
             }
         }
-        Ok(format!("({})", parts.join(" AND ")))
+        Ok(format!("({})", chain(&parts, " AND ")))
     }
 
     /// A full-text condition over one index. Terms ANDed together must all
@@ -391,7 +413,7 @@ impl<'a> Compiler<'a> {
                         format!("instr(pl_key({column}), pl_key({p})) > 0")
                     });
                 }
-                return Ok(format!("({})", parts.join(" AND ")));
+                return Ok(format!("({})", chain(&parts, " AND ")));
             }
             Search::None => return Err(refuse(scope.unit)),
         };
@@ -667,19 +689,49 @@ impl<'a> Compiler<'a> {
         scope: &RowContext,
         span: Span,
     ) -> Result<String, QueryError> {
+        self.session_named(scope, span, |c, column| {
+            c.session_reference(column, "id", id, true)
+        })
+    }
+
+    /// `column` is the ID of the one session that states it has the page.
+    fn declared_url(&mut self, column: &str, url: &str) -> String {
+        let of = |url: &str| {
+            format!(
+                "SELECT us.id FROM session_url u JOIN session us ON us.pk = u.session_pk \
+                 WHERE u.url = {url}"
+            )
+        };
+        self.id_checks.push(IdCheck {
+            word: url.to_owned(),
+            reference: true,
+            sql: format!("{} LIMIT 5", of("?1")),
+            params: vec![Param::Text(url.to_owned())],
+        });
+        let url = self.text_param(url);
+        format!("{column} = ({} LIMIT 1)", of(&url))
+    }
+
+    /// The rows of the one session that `named` gives a condition on the ID of.
+    fn session_named(
+        &mut self,
+        scope: &RowContext,
+        span: Span,
+        named: impl FnOnce(&mut Self, &str) -> String,
+    ) -> Result<String, QueryError> {
         let s = self.session_alias(scope, span)?;
         let key = if scope.unit == Unit::Sessions {
             format!("{s}.pk")
         } else {
             match units::spec(scope.unit).session_pk {
                 "" | "NULL" => {
-                    return Ok(self.session_reference(&format!("{s}.id"), "id", id, true));
+                    return Ok(named(self, &format!("{s}.id")));
                 }
                 template => scope.a.expand(template),
             }
         };
         // Resolve the reference once, so the row's own session key can use its index.
-        let resolved = self.session_reference("rs.id", "id", id, true);
+        let resolved = named(self, "rs.id");
         // One resolved session has at most one non-null key. For tool calls,
         // IS preserves a miss as false and lets SQLite prefer the session
         // index over the action index, whose common actions span the archive.
@@ -1210,7 +1262,7 @@ impl<'a> Compiler<'a> {
                         "{expr} = {exact} OR {expr} LIKE {prefix} ESCAPE '\\'"
                     ));
                 }
-                format!("({})", parts.join(" OR "))
+                format!("({})", chain(&parts, " OR "))
             }
             Test::Substring(values) => {
                 let mut parts = vec![];
@@ -1218,14 +1270,14 @@ impl<'a> Compiler<'a> {
                     let p = self.text_param(x);
                     parts.push(format!("instr(pl_key({expr}), pl_key({p})) > 0"));
                 }
-                format!("({})", parts.join(" OR "))
+                format!("({})", chain(&parts, " OR "))
             }
             Test::Subtree(values) => {
                 let mut parts = vec![];
                 for x in values {
                     parts.push(self.directory_range(expr, x));
                 }
-                format!("({})", parts.join(" OR "))
+                format!("({})", chain(&parts, " OR "))
             }
             Test::Bool(b) => format!("({expr}) = {}", u8::from(*b)),
             Test::NumberEquals(v) => format!("({expr}) = {v}"),

@@ -45,15 +45,17 @@ fn store(w: &Fixture, chain: i64, pieces: &[Vec<u8>]) -> Vec<u8> {
             .enumerate()
             .map(|(at, pair)| ((at * 2 * PIECE) as u64, PIECE as u64, 0, pair.as_slice())),
     );
+    // One commit: each is synced, and the sizes go to many thousand rows.
+    let tx = w.conn.unchecked_transaction().unwrap();
     for (at, start, offset) in rows.into_iter().filter(|(_, _, offset)| *offset > 0) {
-        w.conn
-            .execute(
+        tx.execute(
                 "INSERT INTO inputs.extent(input,chain,chain_offset,length,blob,blob_offset,commit_number)
                  VALUES ('input',?1,?2,?3,?4,?5,1)",
                 params![chain, start as i64, PIECE as i64, blobs[at].0.as_slice(), offset as i64],
             )
             .unwrap();
     }
+    tx.commit().unwrap();
     plain
 }
 
@@ -186,55 +188,60 @@ fn reading_one_append_to_a_long_chain() {
     );
 }
 
-#[test]
-fn reading_a_fragmented_chain_whole() {
-    let family = Family {
-        name: "chain.read",
-        size: "extents",
-        costs: &[(INSTRUCTIONS, Growth::Linear), (DECODED, Growth::Linear)],
-    };
-    family.check(
-        |size, work| {
-            let p = pair(size, false);
-            let read = measure(work, &p.w, || {
-                let mut bytes = Vec::new();
-                let mut reader = p.new.reader(Arc::clone(&p.w.store));
-                reader.read_to_end(&mut bytes).map(|_| bytes)
-            });
-            work.answer(&(read.unwrap() == p.new_bytes), &true);
-        },
-        &[
-            Control {
-                name: "looks each extent up in a new snapshot",
-                fails: Fails::Grows(INSTRUCTIONS),
-                run: &|size, work| {
-                    let p = pair(size, false);
-                    let read = measure(work, &p.w, || {
-                        let mut bytes = Vec::new();
-                        for start in (0..p.new.length).step_by(PIECE) {
-                            let end = start + PIECE as u64;
-                            bytes.extend(p.new.read_range(&p.w.store, start, end).unwrap());
-                        }
-                        bytes
-                    });
-                    work.answer(&(read == p.new_bytes), &true);
-                },
+/// Families that only the instructions can judge (docs/testing.md).
+mod by_instructions {
+    use super::*;
+
+    #[test]
+    fn reading_a_fragmented_chain_whole() {
+        let family = Family {
+            name: "chain.read",
+            size: "extents",
+            costs: &[(INSTRUCTIONS, Growth::Linear), (DECODED, Growth::Linear)],
+        };
+        family.check(
+            |size, work| {
+                let p = pair(size, false);
+                let read = measure(work, &p.w, || {
+                    let mut bytes = Vec::new();
+                    let mut reader = p.new.reader(Arc::clone(&p.w.store));
+                    reader.read_to_end(&mut bytes).map(|_| bytes)
+                });
+                work.answer(&(read.unwrap() == p.new_bytes), &true);
             },
-            Control {
-                name: "reads each extent from the start of its blob",
-                fails: Fails::Answers,
-                run: &|size, work| {
-                    let p = pair(size, false);
-                    p.w.conn
-                        .execute("UPDATE inputs.extent SET blob_offset=0", [])
-                        .unwrap();
-                    let chain = p.w.load_chain(2, p.new.length);
-                    let read = measure(work, &p.w, || {
-                        chain.read_range(&p.w.store, 0, chain.length).unwrap()
-                    });
-                    work.answer(&(read == p.new_bytes), &true);
+            &[
+                Control {
+                    name: "looks each extent up in a new snapshot",
+                    fails: Fails::Grows(INSTRUCTIONS),
+                    run: &|size, work| {
+                        let p = pair(size, false);
+                        let read = measure(work, &p.w, || {
+                            let mut bytes = Vec::new();
+                            for start in (0..p.new.length).step_by(PIECE) {
+                                let end = start + PIECE as u64;
+                                bytes.extend(p.new.read_range(&p.w.store, start, end).unwrap());
+                            }
+                            bytes
+                        });
+                        work.answer(&(read == p.new_bytes), &true);
+                    },
                 },
-            },
-        ],
-    );
+                Control {
+                    name: "reads each extent from the start of its blob",
+                    fails: Fails::Answers,
+                    run: &|size, work| {
+                        let p = pair(size, false);
+                        p.w.conn
+                            .execute("UPDATE inputs.extent SET blob_offset=0", [])
+                            .unwrap();
+                        let chain = p.w.load_chain(2, p.new.length);
+                        let read = measure(work, &p.w, || {
+                            chain.read_range(&p.w.store, 0, chain.length).unwrap()
+                        });
+                        work.answer(&(read == p.new_bytes), &true);
+                    },
+                },
+            ],
+        );
+    }
 }

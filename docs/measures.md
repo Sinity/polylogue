@@ -163,6 +163,7 @@ Store: **row** (a column on a parsed row), **session** (stored at session grain)
 | Failing checks | `measure failing` | read | exact |
 | Survival | `measure survival`, `measure survival:turns`, `measure unanswered` | read | parameterized |
 | Service interruptions | `api_error` events | row, read | extracted |
+| Hook coverage | `measure hooks` | read | exact |
 | Commit and pull-request links | `commit_link`, `pull_request_link`; `commit:`, `pr:` | session | extracted |
 | Live state | rank, waiting state, open call, task, peers | read | exact |
 | Facet counts with IDF and lift | `measure facets` | read | exact |
@@ -331,7 +332,7 @@ A response whose cost the catalog leaves unknown is unpriced, and the function t
 - Each day carries `complete`, `unknown_items` and `untimed_items` for that metric; untimed items go to an `unknown day` row. A session crossing midnight contributes by each item's own time.
 - `baseline_7d` is computed only over 7 complete previous days. **Level changes** are found by binary segmentation with a BIC-style penalty, minimum segment 7 days, over runs of at least 14 complete days, each with means before and after, and labelled "level change", never "trend".
 - **Rhythm:** a 7 × 24 grid by logical weekday and clock hour, of any countable unit.
-- Calendar and this-day views read the same series. Nothing per day is stored, so a setting change re-buckets at the next read. A 23- or 25-hour day is one day. One daily path serves outlooks, `| measure daily`, the web cost and calendar pages and reports by day. A day's activity and usage are queries with a time condition (`polylogue 'sessions since:today | measure usage'`); the same day across years uses `month_day` ([query.md](query.md#units-and-fields)). The records of a month by logical day are `polylogue 'messages where since:2026-11-01 until:2026-11-30 active:* | group by day(at) | count'` (any timed unit: `events`, `annotations`); the known cost of a selection per day is `| measure daily:api_cost`; the responses behind a selection's usage, with their tokens and cost, are `polylogue 'repo:morrow since:2026-11-09 until:2026-11-09 | measure responses'`, narrowed to one model with `responses:MODEL` or to responses naming none with `responses:unknown`; records with no representable time are `messages where at:unknown`.
+- Calendar and this-day views read the same series. Nothing per day is stored, so a setting change re-buckets at the next read. A 23- or 25-hour day is one day. One daily path serves outlooks, `| measure daily`, the web cost and calendar pages and reports by day. A day's activity and usage are queries with a time condition (`polylogue 'sessions where since:today | measure usage'`); the same day across years uses `month_day` ([query.md](query.md#units-and-fields)). The records of a month by logical day are `polylogue 'messages where since:2026-11-01 until:2026-11-30 active:* | group by day(at) | count'` (any timed unit: `events`, `annotations`); the known cost of a selection per day is `| measure daily:api_cost`; the responses behind a selection's usage, with their tokens and cost, are `polylogue 'repo:morrow since:2026-11-09 until:2026-11-09 | measure responses'`, narrowed to one model with `responses:MODEL` or to responses naming none with `responses:unknown`; records with no representable time are `messages where at:unknown`.
 
 ### Context pressure
 
@@ -398,11 +399,13 @@ On Morrow the independent label for this query is #2, `toolu_0206` followed by `
 
 **Service interruptions.** Events of kind `api_error` with the provider's error kind (overload, rate-limit refusals, API errors).
 
+**Hook coverage.** `| measure hooks` lists each harness's hook events over the selected sessions: whether Polylogue's installer declares the event, how often it was seen at all and in the last seven days, when it was last seen, and in how many of the harness's sessions. An event the installer declares is listed even when it was never seen, so a hook that stopped firing shows as a gap. Whether the event stands in the harness's settings is not read.
+
 ## Sessions, work and comparison
 
 **Issue links.** `issue:42`, `issue:example/morrow#42` and the full GitHub issue URL select sessions whose tool output mentions the issue. The first call in transcript order supplies the evidence, even for a failed command. A mention establishes neither authorship nor completion. Recent-session briefs show the repository and number.
 
-**Commit and pull-request links.** Candidate IDs and URLs from paired successful command output containing a `git commit` or `gh pr create` stage. Compound output may come from another stage. These are reports, with no inference about Git author, committer, human involvement or surviving contributions. See [trace](reading.md#trace) for call and object evidence. The links are session-keyed, behind the `commit:` and `pr:` filters. A commit several calls report keeps the earliest call in session order as its source, and a pull request's URL is its normal `https://github.com/<owner>/<repo>/pull/<number>`, so neither depends on the order the calls arrived in. Comparing against Git history can check object existence, but cannot establish who initiated a queued merge or wrote its content.
+**Commit and pull-request links.** Candidate IDs and URLs from paired successful command output containing a `git commit` or `gh pr create` stage. Compound output may come from another stage. These are reports, with no inference about Git author, committer, human involvement or surviving contributions. See [trace](reading.md#trace) for call and object evidence. A quiet commit prints no ID and has no such link; [commits during a call](live-sessions.md#live-state) says which calls it appeared in. The links are session-keyed, behind the `commit:` and `pr:` filters. A commit several calls report keeps the earliest call in session order as its source, and a pull request's URL is its normal `https://github.com/<owner>/<repo>/pull/<number>`, so neither depends on the order the calls arrived in. Comparing against Git history can check object existence, but cannot establish who initiated a queued merge or wrote its content.
 
 **Live state.** From the live columns the writer holds and the time of reading: rank, waiting state, open call, live task, peers. Never stored, because it depends on the clock.
 

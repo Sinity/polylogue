@@ -225,6 +225,20 @@ impl Roots {
             None => self.home.join(root.default),
         }
     }
+
+    /// Where Polylogue's own writer puts the files of the spool origin
+    /// `origin`, which the loop then collects.
+    ///
+    /// # Panics
+    /// When `origin` is not a spool origin: the names are constants.
+    pub fn spool_dir(&self, origin: &str) -> PathBuf {
+        let spec = polylogue_sources::origin::by_name(origin)
+            .unwrap_or_else(|| panic!("no origin {origin}"));
+        let dir = spec
+            .spool_dir()
+            .unwrap_or_else(|| panic!("{origin} is not a spool origin"));
+        self.root(spec.root).join(dir)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -335,18 +349,9 @@ impl Config {
             .join(polylogue_sources::origin::STATE_DIR)
     }
 
-    /// Where Polylogue's own writer puts the files of the spool origin
-    /// `origin`, which the loop then collects.
-    ///
-    /// # Panics
-    /// When `origin` is not a spool origin: the names are constants.
+    /// [`Roots::spool_dir`] of these roots.
     pub fn spool_dir(&self, origin: &str) -> PathBuf {
-        let spec = polylogue_sources::origin::by_name(origin)
-            .unwrap_or_else(|| panic!("no origin {origin}"));
-        let dir = spec
-            .spool_dir()
-            .unwrap_or_else(|| panic!("{origin} is not a spool origin"));
-        self.root(spec.root).join(dir)
+        self.roots.spool_dir(origin)
     }
 
     /// Construct from facts captured once by the binary. Location overrides

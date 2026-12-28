@@ -154,20 +154,26 @@ fn a_large_scope_uses_index_hits_and_preserves_unicode_prefixes_and_nested_index
         messages,
     );
     let session = fixture.session_pk(id);
-    let terms = [SnippetTerms::All(vec![
-        SnippetTerms::Word {
-            text: "needle".into(),
-            index: SnippetIndex::Prose,
-        },
-        SnippetTerms::Word {
-            text: "lodz*".into(),
-            index: SnippetIndex::Prose,
-        },
-        SnippetTerms::Any(vec![SnippetTerms::Word {
-            text: "not-in-this-index".into(),
-            index: SnippetIndex::Output,
-        }]),
-    ])];
+    let terms = [SnippetTerms::All(
+        vec![
+            SnippetTerms::Word {
+                text: "needle".into(),
+                index: SnippetIndex::Prose,
+            },
+            SnippetTerms::Word {
+                text: "lodz*".into(),
+                index: SnippetIndex::Prose,
+            },
+            SnippetTerms::Any(
+                vec![SnippetTerms::Word {
+                    text: "not-in-this-index".into(),
+                    index: SnippetIndex::Output,
+                }]
+                .into(),
+            ),
+        ]
+        .into(),
+    )];
     let queries = [SnippetQuery {
         index: SnippetIndex::Prose,
         terms: &terms,

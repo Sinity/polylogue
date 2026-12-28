@@ -15,22 +15,28 @@ fn lines(served: &str, configured: &str) -> Vec<String> {
 fn the_banner_names_the_archive_the_daemon_serves() {
     let runtime = Path::new("/home/op/scratch/runtime");
     assert_eq!(
-        served_archive(
+        served_paths(
             "<6>polylogue: serving /home/op/scratch/archive on /home/op/scratch/runtime/polylogue/772d631d1ff2/daemon.sock",
             runtime
         ),
-        Some(PathBuf::from("/home/op/scratch/archive"))
+        Some((
+            PathBuf::from("/home/op/scratch/archive"),
+            PathBuf::from("/home/op/scratch/runtime/polylogue/772d631d1ff2/daemon.sock")
+        ))
     );
     // A path that holds " on ", and the suffix of a daemon that reads no sources.
     assert_eq!(
-        served_archive(
+        served_paths(
             "<6>polylogue: serving /home/op/notes on archives/data on /home/op/scratch/runtime/polylogue/1/daemon.sock, reading no sources",
             runtime
         ),
-        Some(PathBuf::from("/home/op/notes on archives/data"))
+        Some((
+            PathBuf::from("/home/op/notes on archives/data"),
+            PathBuf::from("/home/op/scratch/runtime/polylogue/1/daemon.sock")
+        ))
     );
     assert_eq!(
-        served_archive("<6>polylogue: opening took 0.4 s", runtime),
+        served_paths("<6>polylogue: opening took 0.4 s", runtime),
         None
     );
     // The root's own archive needs no note.

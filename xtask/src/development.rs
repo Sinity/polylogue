@@ -1,15 +1,13 @@
 //! `cargo xtask run`: the checkout's daemon, standalone, in a sandbox on a
 //! scratch root, until the command is stopped.
-mod watch;
-
 use devkit::process::{Process, development_lock};
+use devkit::serve::{Replaced, SourceWatch, Stack};
 use polylogue_sandbox::Sandbox;
 use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
-use watch::SourceWatch;
 
 #[derive(Debug, clap::Args)]
 pub struct Development {
@@ -23,10 +21,24 @@ pub struct Development {
     #[arg(long, conflicts_with = "watch")]
     binary: Option<PathBuf>,
     /// Rebuild the daemon when the checkout's sources change, and restart it
-    /// on the new build; a failed build keeps the running one.
+    /// on the new build. A build that fails, or does not start, leaves the
+    /// previous one serving.
     #[arg(long)]
     watch: bool,
 }
+
+/// What the daemon is built from.
+const INPUTS: &[&str] = &[
+    ".cargo",
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain",
+    "rust-toolchain.toml",
+    "crates",
+    "xtask",
+    "examples/morrow",
+    "extension/native-host.json",
+];
 
 /// How often to check the daemon when waiting for a source event or build.
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -59,7 +71,7 @@ pub fn execute(options: Development) -> Result<(), String> {
     // Register before building. An edit made during startup is still pending
     // when the first daemon starts serving.
     let watching = if options.watch {
-        let mut sources = SourceWatch::new(&checkout, sandbox.root())?;
+        let mut sources = SourceWatch::new(&checkout, INPUTS, sandbox.root())?;
         let observed = sources.fingerprint()?;
         Some((sources, observed))
     } else {
@@ -75,25 +87,32 @@ pub fn execute(options: Development) -> Result<(), String> {
         }
     };
     let cli = sandbox.root().join("polylogue");
-    write_cli(&cli, &sandbox, &binary)?;
-    let (mut daemon, served) = start(&sandbox, &binary)?;
-    let deployment = sandbox.deployment();
-    let configured = std::fs::read_to_string(&deployment).unwrap_or_default();
-    for line in archive_lines(&archive, &served, &deployment, &configured) {
-        println!("{line}");
-    }
-    println!(
-        "home: {} (the daemon finds sessions written here)",
-        sandbox.home().display()
-    );
-    println!("cli: {}", cli.display());
-    std::io::stdout().flush().map_err(|e| e.to_string())?;
+    let report =
+        |served: Option<&Served>, stale: Option<&str>| write_state(&sandbox, &cli, served, stale);
     let Some((mut sources, mut observed)) = watching else {
-        return stopped(daemon.wait()?);
+        write_cli(&cli, &sandbox, &binary)?;
+        let mut served = start(&sandbox, &binary)?;
+        report(Some(&served), None)?;
+        banner(&sandbox, &archive, &served, &cli)?;
+        return stopped(served.daemon.wait()?);
     };
-    loop {
-        if let Some(status) = daemon.poll()? {
-            return stopped(status);
+    // The CLI script names the kept copy, which matches the daemon while the
+    // next build is written.
+    let serve = |programs: &Path| {
+        let binary = programs.join("polylogue");
+        write_cli(&cli, &sandbox, &binary)?;
+        start(&sandbox, &binary)
+    };
+    let mut stack = Stack::start(&checkout, std::slice::from_ref(&binary), serve)?;
+    if let Some(served) = stack.running() {
+        report(Some(served), None)?;
+        banner(&sandbox, &archive, served, &cli)?;
+    }
+    let status = loop {
+        if let Some(served) = stack.running()
+            && let Some(status) = served.daemon.poll()?
+        {
+            break status;
         }
         if !sources.changed(POLL_INTERVAL)? {
             continue;
@@ -113,22 +132,92 @@ pub fn execute(options: Development) -> Result<(), String> {
             continue;
         }
         observed = current;
-        match rebuild(&checkout, sandbox.root(), &mut daemon) {
-            Ok(Some(artifact)) if !artifact.fresh || artifact.path != binary => {
-                if let Some(status) = daemon.poll()? {
-                    return stopped(status);
+        let daemon = stack.running().map(|served| &mut served.daemon);
+        let stale = match rebuild(&checkout, sandbox.root(), daemon) {
+            Ok(None) => continue,
+            Ok(Some(built)) if built.fresh && built.path == binary && stack.running().is_some() => {
+                None
+            }
+            Ok(Some(built)) => {
+                binary = built.path;
+                match stack.replace(std::slice::from_ref(&binary), serve)? {
+                    Replaced::New => None,
+                    Replaced::Previous(error) => {
+                        // Cargo has the failed build. Going back to the
+                        // sources of the served one must count as a change.
+                        binary = PathBuf::new();
+                        Some(format!(
+                            "the new build did not start; the previous one serves: {error}"
+                        ))
+                    }
+                    Replaced::Neither { new, previous } => Some(format!(
+                        "nothing serves: the new build did not start ({new}), nor did the previous one ({previous})"
+                    )),
                 }
-                daemon.stop()?;
-                binary = artifact.path;
-                write_cli(&cli, &sandbox, &binary)?;
-                daemon = start(&sandbox, &binary)?.0;
             }
-            Ok(_) => {}
-            Err(error) => {
-                eprintln!("the rebuild failed; the daemon keeps its build: {error}");
-            }
+            Err(error) => Some(format!(
+                "the rebuild failed; the daemon keeps its build: {error}"
+            )),
+        };
+        if let Some(stale) = &stale {
+            eprintln!("{stale}");
         }
+        report(stack.running().map(|served| &*served), stale.as_deref())?;
+    };
+    drop(stack);
+    // The kept copy is gone; the script stays usable on the root.
+    if binary.exists() {
+        write_cli(&cli, &sandbox, &binary)?;
     }
+    stopped(status)
+}
+
+/// A daemon that serves its socket, and where.
+struct Served {
+    daemon: Process,
+    archive: PathBuf,
+    socket: PathBuf,
+    /// Whether it started its web reader.
+    web: bool,
+}
+
+fn banner(sandbox: &Sandbox, archive: &Path, served: &Served, cli: &Path) -> Result<(), String> {
+    let deployment = sandbox.deployment();
+    let configured = std::fs::read_to_string(&deployment).unwrap_or_default();
+    for line in archive_lines(archive, &served.archive, &deployment, &configured) {
+        println!("{line}");
+    }
+    println!(
+        "home: {} (the daemon finds sessions written here)",
+        sandbox.home().display()
+    );
+    println!("cli: {}", cli.display());
+    std::io::stdout().flush().map_err(|e| e.to_string())
+}
+
+/// Writes `runtime.json` in the root: what serves now, and why that is not the
+/// current source when it is not.
+fn write_state(
+    sandbox: &Sandbox,
+    cli: &Path,
+    served: Option<&Served>,
+    stale: Option<&str>,
+) -> Result<(), String> {
+    let state = serde_json::json!({
+        "processes": served.map(|served| served.daemon.id()).into_iter().collect::<Vec<_>>(),
+        "socket": served.map(|served| &served.socket),
+        "web": served
+            .filter(|served| served.web)
+            .map(|_| format!("http://{}/", sandbox.listen())),
+        "archive": served.map(|served| &served.archive),
+        "cli": cli,
+        "stale": stale,
+    });
+    let path = sandbox.root().join("runtime.json");
+    let partial = sandbox.root().join("runtime.partial");
+    std::fs::write(&partial, format!("{state:#}\n"))
+        .and_then(|()| std::fs::rename(&partial, &path))
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn build_command(checkout: &Path) -> Command {
@@ -154,14 +243,16 @@ fn build_command(checkout: &Path) -> Command {
 fn rebuild(
     checkout: &Path,
     scratch: &Path,
-    daemon: &mut Process,
+    mut daemon: Option<&mut Process>,
 ) -> Result<Option<Artifact>, String> {
     let mut log = tempfile::tempfile_in(scratch).map_err(|e| format!("cargo build output: {e}"))?;
     let mut command = build_command(checkout);
     command.stdout(log.try_clone().map_err(|e| e.to_string())?);
     let mut build = Process::start(&mut command)?;
     loop {
-        if daemon.poll()?.is_some() {
+        if let Some(daemon) = &mut daemon
+            && daemon.poll()?.is_some()
+        {
             return Ok(None);
         }
         if let Some(status) = build.poll()? {
@@ -200,16 +291,22 @@ fn artifact(status: ExitStatus, output: &[u8]) -> Result<Artifact, String> {
         .ok_or_else(|| "cargo build named no polylogue executable".to_owned())
 }
 
-/// The archive the daemon says it serves, from its line
-/// `serving ARCHIVE on SOCKET`. The socket is under the sandbox's runtime
-/// directory, which ends the archive's path even when that path holds " on ".
-fn served_archive(line: &str, runtime: &Path) -> Option<PathBuf> {
+/// The archive the daemon says it serves and its socket, from its line
+/// `serving ARCHIVE on SOCKET`, which a comma and a remark can follow. The
+/// socket is under the sandbox's runtime directory, which ends the archive's
+/// path even when that path holds " on ".
+fn served_paths(line: &str, runtime: &Path) -> Option<(PathBuf, PathBuf)> {
     let (_, rest) = line.split_once("polylogue: serving ")?;
-    let archive = match rest.split_once(&format!(" on {}", runtime.display())) {
-        Some((archive, _)) => archive,
-        None => rest.rsplit_once(" on ")?.0,
+    let separator = format!(" on {}", runtime.display());
+    let (archive, socket) = match rest.find(&separator) {
+        Some(at) => (&rest[..at], &rest[at + " on ".len()..]),
+        None => rest.rsplit_once(" on ")?,
     };
-    Some(PathBuf::from(archive))
+    let socket = match socket.rfind(".sock,") {
+        Some(at) => &socket[..at + ".sock".len()],
+        None => socket,
+    };
+    Some((archive.into(), socket.into()))
 }
 
 /// The value a deployment file gives its top-level `archive` key, as it is
@@ -254,10 +351,9 @@ fn archive_lines(
     lines
 }
 
-/// Starts the daemon in the sandbox and returns it with the archive it
-/// serves, once it serves its socket and has started or declined its web
-/// reader, which it reports next.
-fn start(sandbox: &Sandbox, binary: &Path) -> Result<(Process, PathBuf), String> {
+/// Starts the daemon in the sandbox and returns it once it serves its socket
+/// and has started or declined its web reader, which it reports next.
+fn start(sandbox: &Sandbox, binary: &Path) -> Result<Served, String> {
     let (reader, writer) = std::io::pipe().map_err(|e| e.to_string())?;
     let mut command = Command::new(binary);
     sandbox
@@ -276,14 +372,15 @@ fn start(sandbox: &Sandbox, binary: &Path) -> Result<(Process, PathBuf), String>
         let line = line.map_err(|e| format!("daemon output: {e}"))?;
         eprintln!("{line}");
         if serving.is_none() {
-            serving = served_archive(&line, &sandbox.runtime());
+            serving = served_paths(&line, &sandbox.runtime());
         }
-        if let Some(archive) = &serving
+        if let Some((archive, socket)) = &serving
             && line.contains("polylogue: web reader ")
         {
-            let archive = archive.clone();
+            let (archive, socket) = (archive.clone(), socket.clone());
+            let web = line.contains("polylogue: web reader on ");
             println!("daemon: {}", daemon.id());
-            if line.contains("polylogue: web reader on ") {
+            if web {
                 println!("web reader: http://{}/", sandbox.listen());
             }
             std::thread::spawn(move || {
@@ -291,7 +388,12 @@ fn start(sandbox: &Sandbox, binary: &Path) -> Result<(Process, PathBuf), String>
                     eprintln!("{line}");
                 }
             });
-            return Ok((daemon, archive));
+            return Ok(Served {
+                daemon,
+                archive,
+                socket,
+                web,
+            });
         }
     }
     Err(format!(

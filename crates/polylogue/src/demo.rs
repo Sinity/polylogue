@@ -164,7 +164,7 @@ fn run(directory: &Path, startup: &crate::config::Startup) -> Result<Tour, Strin
         let started = Instant::now();
         let result = invoke(&request)?;
         let seconds = started.elapsed().as_secs_f64();
-        let command_line = crate::protocol::person_line(&request);
+        let command_line = typed_line(&request);
         let text = commands::declarations()
             .render_text(
                 &request.operation,
@@ -204,6 +204,16 @@ fn run(directory: &Path, startup: &crate::config::Startup) -> Result<Tour, Strin
         steps,
         transcript,
     })
+}
+
+/// The line a reader types for `request`. The tour has used the request's ID
+/// for its own write, so the line carries none and each run is a new request.
+fn typed_line(request: &RunnableRequest) -> String {
+    crate::protocol::person_line(request).replacen(
+        &format!(" --request-id {} --", request.request_id),
+        "",
+        1,
+    )
 }
 
 fn walkthrough() -> impl Iterator<Item = (&'static str, &'static str, RunnableRequest)> {

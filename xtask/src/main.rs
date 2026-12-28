@@ -125,7 +125,56 @@ const MERGE_TESTS: &str = concat!(
     "test(/damag|torn_|truncat|failed_sync|sync_failure|failed_write|failed_final_spool/)",
 );
 
+/// Set by a workflow whose hosts may not count instructions. Everywhere else
+/// a missing counter fails the families that need it.
+const MAY_NOT_COUNT: &str = "POLYLOGUE_MAY_NOT_COUNT_INSTRUCTIONS";
+/// The families that only instructions can judge.
+const BY_INSTRUCTIONS: &str = "test(/(^|::)growth::by_instructions::/)";
+
+/// `args` without the tests of [`BY_INSTRUCTIONS`]. Several filters select
+/// what any of them does, so each leaves them out.
+fn without_instructions(mut args: Vec<String>) -> Vec<String> {
+    let end = args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len());
+    let mut filtered = false;
+    let mut at = 0;
+    while at < end {
+        let (flag, value) = match args[at].split_once('=') {
+            Some((flag, value)) => (flag.to_owned(), Some(value.to_owned())),
+            None => (args[at].clone(), None),
+        };
+        if matches!(flag.as_str(), "-E" | "--filterset" | "--filter-expr") {
+            filtered = true;
+            let without = |filter: &str| format!("({filter}) & not {BY_INSTRUCTIONS}");
+            if let Some(value) = value {
+                args[at] = format!("{flag}={}", without(&value));
+            } else if at + 1 < end {
+                at += 1;
+                args[at] = without(&args[at]);
+            }
+        }
+        at += 1;
+    }
+    if !filtered {
+        let every = ["-E".to_owned(), format!("not {BY_INSTRUCTIONS}")];
+        args.splice(end..end, every);
+    }
+    args
+}
+
 fn nextest(args: Vec<String>) -> Nextest {
+    let args = if std::env::var_os(MAY_NOT_COUNT).is_some()
+        && !polylogue_growth::counts_instructions()
+    {
+        eprintln!(
+            "Not measured: this host does not count instructions, so {BY_INSTRUCTIONS} is skipped."
+        );
+        without_instructions(args)
+    } else {
+        args
+    };
     Nextest {
         args,
         tmpfs: true,

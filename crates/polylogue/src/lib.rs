@@ -199,6 +199,7 @@ fn run() -> ExitCode {
                 process.output,
                 || load_client(&process, &invocation, &start),
                 || load_startup(&process, &invocation, &start),
+                || load_hook(&process, &invocation, &start),
             )
         }
         Shape::Ready(ready) => {
@@ -282,6 +283,27 @@ fn load_startup(
         .map_err(|error| start.failed(&error.failure()))?;
     crate::client::remember_this_process(&process.environment);
     Ok(startup)
+}
+
+/// What a harness hook reads of the configuration.
+fn load_hook(
+    process: &config::ProcessInputs,
+    invocation: &invocation::Invocation,
+    start: &Start,
+) -> Result<hook::Setup, ExitCode> {
+    let setup = match corpus::confine(process, &invocation.overrides) {
+        Ok(None) => hook::Setup::load(process, invocation.overrides.clone()),
+        Ok(Some((process, overrides, corpus))) => {
+            hook::Setup::load(&process, overrides).map(|mut setup| {
+                setup.paths.corpus = Some(corpus);
+                setup
+            })
+        }
+        Err(error) => Err(error),
+    }
+    .map_err(|error| start.failed(&error.failure()))?;
+    crate::client::remember_this_process(&process.environment);
+    Ok(setup)
 }
 
 /// Answers a shell's completion callback.

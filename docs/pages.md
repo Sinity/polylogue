@@ -131,7 +131,7 @@ Every slot and every shown annotation has its own revisions; a page's history is
 - **One name per page.** Renaming is a revision of the page record with a new key: revise the record with `--key`, its text being the title (`polylogue page:old-name edit 'Why is CI flaky on Fridays?' --key flaky-ci`); without text the title stays. `note TITLE --as page` on a new name is never a rename; it makes a second page.
 - **Old names keep working.** A name that a page carried in an earlier revision, and that no current page carries, resolves to that page, and the reply says `page:old-name was renamed to page:flaky-ci`. This is the name's history, not an alias: there is no second name per page.
 - **Namespaces.** `/` groups names for listing; it carries no access rule and no inheritance (`polylogue 'pages where name:morrow/*'`).
-- **Categories** are tags on pages; a category's index is a query: `polylogue page:flaky-ci tag topic:parsing`, `polylogue 'pages where tag:topic:parsing'`.
+- **Categories** are tags on pages; a category's index is a query: `polylogue page:flaky-ci tag topic:parsing`, `polylogue 'annotations where kind:tag key:topic value:parsing'`.
 
 ## Finding pages
 

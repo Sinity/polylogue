@@ -13,6 +13,7 @@ use super::ordered::{Context, Key, OrderedSummary, ResumeCheck, SessionRow};
 use crate::Result;
 use crate::cell::Cell;
 use polylogue_model::Json;
+use polylogue_model::live::head_log::{HeadWindow, OpenWindows};
 use polylogue_model::live::usage::{self, CallUsage, Counters, Reading, RunningCalls};
 use polylogue_model::live::{self, LiveFacts, LiveInterval, ProcessIdentity};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -24,6 +25,8 @@ pub(crate) struct State {
     facts: LiveFacts,
     #[serde(default)]
     calls: RunningCalls,
+    #[serde(default)]
+    windows: OpenWindows,
 }
 
 /// What a run of the live summary writes: the intervals and process lines
@@ -34,6 +37,7 @@ pub(crate) struct LiveSummaryOutput {
     intervals: Vec<(LiveInterval, Key)>,
     lines: Vec<(String, i64, Json, Key)>,
     usage: Vec<UsageRow>,
+    windows: Vec<(HeadWindow, Key)>,
     facts: Option<LiveFacts>,
 }
 
@@ -52,7 +56,7 @@ impl LiveSummaryOutput {
 impl OrderedSummary for Live {
     type State = State;
     const NAME: &'static str = "live";
-    const VERSION: i64 = 2;
+    const VERSION: i64 = 3;
 
     fn step(
         state: &mut State,
@@ -75,6 +79,10 @@ impl OrderedSummary for Live {
         out.live
             .usage
             .extend(usage_rows(&mut state.calls, &e.kind, at, &data, &e.key));
+        let windows = state.windows.apply(&e.kind, at, &data);
+        out.live
+            .windows
+            .extend(windows.into_iter().map(|window| (window, e.key.clone())));
         if e.kind == SESSION_END || e.kind.starts_with(live::PROCESS_PREFIX) {
             out.live
                 .lines
@@ -216,6 +224,101 @@ impl UsageRow {
     }
 }
 
+/// `live_head_window` and `live_head_move`: their columns after `session_pk`.
+pub(super) const WINDOW_COLUMNS: [&str; 6] = [
+    "call_id",
+    "log",
+    "started_at",
+    "ended_at",
+    "unavailable",
+    "finished",
+];
+pub(super) const MOVE_COLUMNS: [&str; 9] = [
+    "call_id",
+    "log",
+    "position",
+    "before_id",
+    "after_id",
+    "at",
+    "action",
+    "creates",
+    "finished",
+];
+
+/// A window's cells in the order of [`WINDOW_COLUMNS`], and those of each
+/// entry in it in the order of [`MOVE_COLUMNS`].
+pub(super) fn window_cells(window: &HeadWindow, key: &Key) -> (Vec<Cell>, Vec<Vec<Cell>>) {
+    let moves = window
+        .moves
+        .iter()
+        .map(|entry| {
+            vec![
+                window.call_id.clone().into(),
+                window.log.clone().into(),
+                count(Some(entry.position)),
+                entry.before.clone().into(),
+                entry.after.clone().into(),
+                entry.at.saturating_mul(1000).into(),
+                entry.action.clone().into(),
+                entry.creates().into(),
+                key.0.clone().into(),
+            ]
+        })
+        .collect();
+    let row = vec![
+        window.call_id.clone().into(),
+        window.log.clone().into(),
+        window.started_at.into(),
+        window.ended_at.into(),
+        window.unavailable.clone().into(),
+        key.0.clone().into(),
+    ];
+    (row, moves)
+}
+
+fn insert(table: &str, columns: &[&str]) -> String {
+    format!(
+        "INSERT OR IGNORE INTO {table}(session_pk, {}) VALUES (?{})",
+        columns.join(", "),
+        ", ?".repeat(columns.len())
+    )
+}
+
+/// Replaces the HEAD log rows of the calls that ended after `after`, up to
+/// `until`, as [`apply_usage`] does its own.
+fn apply_windows(
+    tx: &Connection,
+    session_pk: i64,
+    after: &Key,
+    until: Option<&Key>,
+    emitted: &LiveSummaryOutput,
+) -> Result<()> {
+    tx.prepare_cached("DELETE FROM live_head_window WHERE session_pk = ?1 AND finished > ?2")?
+        .execute(params![session_pk, after.0])?;
+    tx.prepare_cached("DELETE FROM live_head_move WHERE session_pk = ?1 AND finished > ?2")?
+        .execute(params![session_pk, after.0])?;
+    if emitted.windows.is_empty() {
+        return Ok(());
+    }
+    let mut windows = tx.prepare_cached(&insert("live_head_window", &WINDOW_COLUMNS))?;
+    let mut entries = tx.prepare_cached(&insert("live_head_move", &MOVE_COLUMNS))?;
+    let pk = || std::iter::once(Cell::from(session_pk));
+    for (window, key) in &emitted.windows {
+        if until.is_some_and(|until| key > until) {
+            continue;
+        }
+        let (row, moves) = window_cells(window, key);
+        // A call has one end: a second report of it adds nothing.
+        if windows.execute(rusqlite::params_from_iter(pk().chain(row)))? == 0 {
+            continue;
+        }
+        for entry in moves {
+            entries.execute(rusqlite::params_from_iter(pk().chain(entry)))?;
+        }
+    }
+    Ok(())
+}
+
 /// Replaces the counter rows of the events after `after`, up to `until`.
 /// Each row follows from the events before it, so a fold whose session has
 /// grown since can still store the rows before the state it keeps.
@@ -230,16 +333,10 @@ pub(super) fn apply_usage(
         .execute(params![session_pk, after.0])?;
     tx.prepare_cached("DELETE FROM live_call WHERE session_pk = ?1 AND finished > ?2")?
         .execute(params![session_pk, after.0])?;
+    apply_windows(tx, session_pk, after, until, emitted)?;
     if emitted.usage.is_empty() {
         return Ok(());
     }
-    let insert = |table: &str, columns: &[&str]| {
-        format!(
-            "INSERT OR IGNORE INTO {table}(session_pk, {}) VALUES (?{})",
-            columns.join(", "),
-            ", ?".repeat(columns.len())
-        )
-    };
     let mut reading = tx.prepare_cached(&insert("live_reading", &READING_COLUMNS))?;
     let mut call = tx.prepare_cached(&insert("live_call", &CALL_COLUMNS))?;
     for row in &emitted.usage {

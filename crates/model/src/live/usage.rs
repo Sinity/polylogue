@@ -152,12 +152,13 @@ pub fn process_reading(kind: &str, data: &Json) -> Option<(ProcessIdentity, Read
     Some((of, Reading::of(data, PROCESS_READING)?))
 }
 
-enum Edge {
+pub(super) enum Edge {
     Start,
     End,
 }
 
-fn edge(event: &str) -> Option<Edge> {
+/// Which end of a tool call a hook event reports.
+pub(super) fn edge(event: &str) -> Option<Edge> {
     match event {
         "pre_tool_use" | "before_tool" | "pre_tool_call" => Some(Edge::Start),
         "post_tool_use" | "post_tool_use_failure" | "after_tool" | "post_tool_call" => {

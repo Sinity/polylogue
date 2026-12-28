@@ -79,6 +79,64 @@ fn malformed_config_exits_zero_with_empty_stdout() {
     assert_quiet_success(&run(command));
 }
 
+/// Files only the daemon reads cannot keep an event from being recorded.
+#[test]
+fn a_broken_file_of_the_daemon_does_not_stop_recording() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config/polylogue");
+    std::fs::create_dir_all(&config).unwrap();
+    for file in ["notices.toml", "prices.toml"] {
+        std::fs::write(config.join(file), "broken = [").unwrap();
+    }
+    let state = dir.path().join("state");
+    let mut command = crate::command(dir.path());
+    command
+        .env("XDG_STATE_HOME", &state)
+        .env("POLYLOGUE_AUTH_TOKEN_FILE", dir.path().join("missing"))
+        .args(["internal", "hook", "PreToolUse"]);
+    let output = run(command);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let lines = std::fs::read_dir(state.join("polylogue/hooks"))
+        .unwrap()
+        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect::<String>();
+    assert_eq!(lines.lines().count(), 1, "{lines}");
+}
+
+/// A Git that does not end costs the line its repository state, not the line.
+#[cfg(unix)]
+#[test]
+fn a_git_that_does_not_end_cannot_hold_the_line() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let programs = dir.path().join("programs");
+    std::fs::create_dir(&programs).unwrap();
+    let git = programs.join("git");
+    std::fs::write(&git, "#!/bin/sh\nwhile :; do :; done\n").unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let state = dir.path().join("state");
+    let mut command = crate::command(dir.path());
+    command
+        .env("XDG_STATE_HOME", &state)
+        .env("PATH", &programs)
+        .args(["internal", "hook", "Stop"]);
+    let payload = serde_json::json!({"session_id": "s1", "cwd": dir.path()}).to_string();
+    let started = std::time::Instant::now();
+    let output = run_with_payload(command, payload.as_bytes());
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    let spool = std::fs::read_dir(state.join("polylogue/hooks")).unwrap();
+    let paths: Vec<_> = spool.map(|entry| entry.unwrap().path()).collect();
+    let [path] = &paths[..] else {
+        panic!("unexpected spool files: {paths:?}")
+    };
+    let record: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(record["event"], "Stop");
+    let reason = record["repo_state"]["unavailable"].as_str().unwrap();
+    assert!(reason.contains("before the deadline"), "{reason}");
+}
+
 #[test]
 fn deleted_cwd_exits_zero() {
     let dir = tempfile::tempdir().unwrap();

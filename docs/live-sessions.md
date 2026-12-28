@@ -76,6 +76,21 @@ A subagent's live state is its parent's process plus its own `SubagentStart`/`Su
 - **Not counted**: work a command hands to another service (a job queue, a container daemon, a remote host), which is no child of the harness; what a child used after its last reading, when it was adopted by another parent; a background command whose parent exits before any sample sees it, which has no row either; and exits while the daemon was down. The call's recorded output is the evidence of such a job.
 - **Other platforms** record processes without counters, and `io_unavailable` says so.
 
+**Commits during a call.** Git writes one line to a worktree's HEAD log at every move of HEAD, quiet commits, amends, rebases, cherry-picks and reverts included, with both full IDs. The pre and post hook lines of a call read the end of that log (`head_log`), so `tool_calls` state which commits appeared while the call ran:
+
+| Field | Meaning |
+|---|---|
+| `head_commits` | those commits, by full ID; `head_commit:ID` finds the calls |
+| `head_attribution` | `reported`: the call's own output printed the ID. `during`: the commit appeared while the call ran and no other recorded call had it. `overlapped`: another call had it too, or may have. `none`: no commit appeared. `unmeasured`: not known |
+| `head_unavailable` | why it is not known |
+
+- **`during` does not say that the call made the commit.** A person in a terminal, the landing queue or a command left running by an earlier call moves HEAD without a hook line. Only `reported` is the call's own.
+- **Which logs are read:** that of the call's working directory and of each directory its command names outright in `cd` or `git -C`, at most 8. Git run in a directory given by a variable or a substitution leaves the call `unmeasured`, and makes every commit that appeared at that time `overlapped`, since it may have been there.
+- **A call without an end line** (it failed where no failure hook is installed, or was stopped or refused) is `unmeasured`. Until its turn ends, nothing says that it may have made a commit another call saw; from then on such a commit is `overlapped`.
+- **Which calls are read:** those with hooks around them and a command. In Codex these are the shell calls inside a code-mode `exec`; the outer `exec` and `wait` have no hooks and are `unmeasured`. So are calls recorded before hook lines held `head_log`.
+- **A subagent's commit** is shown with its own call, not with the main session's.
+- **Who wrote the committed lines is not recorded**, and none of this says so.
+
 **Peers** are other sessions whose live state is `working`, `waiting` or `idle` in the same repository (by its identity) or, when either has no repository identity, the same working directory. Peers are a query, symmetric at any `now`.
 
 **Edited files.** Per live session, the files it changed through structured edit tools (Claude Code `Edit`, `Write`, `MultiEdit`, `NotebookEdit`; Gemini CLI `write_file`, `replace`; the file headers of Codex's `apply_patch`), from the finished call's structured input. Shell commands contribute nothing. A file leaves the edited files when a commit in the session's worktree contains it, and the whole set is cleared at the session's end. A root process gone mid-turn leaves the session stale with its edited files.

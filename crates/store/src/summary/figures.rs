@@ -151,6 +151,18 @@ const CALLS: Table = Table {
     key: super::live::CALL_COLUMNS.split_at(1).0,
     values: super::live::CALL_COLUMNS.split_at(1).1,
 };
+const WINDOWS: Table = Table {
+    name: "live_head_window",
+    session: "session_pk",
+    key: super::live::WINDOW_COLUMNS.split_at(2).0,
+    values: super::live::WINDOW_COLUMNS.split_at(2).1,
+};
+const MOVES: Table = Table {
+    name: "live_head_move",
+    session: "session_pk",
+    key: super::live::MOVE_COLUMNS.split_at(3).0,
+    values: super::live::MOVE_COLUMNS.split_at(3).1,
+};
 
 /// The figures of one session, by table.
 pub(crate) type Figures = Vec<(&'static Table, Rows)>;
@@ -294,6 +306,8 @@ pub(crate) fn figures(conn: &Connection, pk: i64) -> Result<Figures> {
         (&PROCESSES, live.processes),
         (&READINGS, live.readings),
         (&CALLS, live.calls),
+        (&WINDOWS, live.windows),
+        (&MOVES, live.moves),
     ])
 }
 

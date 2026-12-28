@@ -103,10 +103,35 @@ fn hook_files_of_the_version_before_are_not_read_again() {
         polylogue_store::fixture::parse_before_narrow_change(&archive, "hook-spool").unwrap();
     }
     let older =
-        "SELECT count(*) AS n FROM parse_state WHERE parser_version LIKE '%hook-envelope=2%'";
+        "SELECT count(*) AS n FROM parse_state WHERE parser_version LIKE '%hook-envelope=3%'";
     assert_eq!(w.count(older), 1);
     assert_eq!(pass(&w), 0);
     assert_eq!(w.count(older), 0);
+}
+
+/// Lines written while no daemon runs, in a file it knows and in one a hook
+/// made for itself, are read at the next start, each once.
+#[test]
+fn hook_lines_written_while_the_daemon_is_stopped_are_read_at_its_start() {
+    let w = ClaudeHome::new();
+    let spool = hook_spool(&w);
+    let line = |at| hook_line(at, "Stop", "h1", serde_json::json!({}));
+    let known = spool.join("4242.ndjson");
+    let first = line(1);
+    fs::write(&known, &first).unwrap();
+    let events = "SELECT count(*) AS n FROM event WHERE kind = 'hook_stop'";
+    let pass = || {
+        let (mut e, _lock) = w.engine(64 << 20);
+        let pass = e.run_until_idle().unwrap();
+        assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+        w.count(events)
+    };
+    assert_eq!(pass(), 1);
+    fs::write(&known, first + &line(2)).unwrap();
+    fs::write(spool.join("4242.77.ndjson"), line(3)).unwrap();
+    assert_eq!(w.count(events), 1, "nothing reads while it is stopped");
+    assert_eq!(pass(), 3);
+    assert_eq!(pass(), 3);
 }
 
 #[test]

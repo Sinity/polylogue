@@ -139,7 +139,7 @@ fn any_of(x: &Call<'_, '_, '_>, parts: Vec<String>) -> Result<String, QueryError
     if parts.is_empty() {
         return Err(x.need_value());
     }
-    Ok(format!("({})", parts.join(" OR ")))
+    Ok(format!("({})", chain(&parts, " OR ")))
 }
 
 /// A `similar:` term the selection did not take as its ranking: under OR or
@@ -452,10 +452,10 @@ impl Compiler<'_> {
         selection: &polylogue_query::selection::Selection,
     ) -> Result<Option<i64>, QueryError> {
         fn top<'f>(filter: &'f Filter, out: &mut Vec<&'f Filter>) {
-            match filter {
+            query_language::depth::deeper(|| match filter {
                 Filter::All(all) => all.iter().for_each(|f| top(f, out)),
                 other => out.push(other),
-            }
+            })
         }
         if selection.unit != Unit::Annotations {
             return Ok(None);
@@ -720,16 +720,38 @@ fn live_flag(x: &Call<'_, '_, '_>, predicate: String) -> Result<String, QueryErr
     }
 }
 
-pub(crate) fn commit(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
+/// A commit ID or the first seven or more digits of one, in lower case.
+fn commit_prefix(x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
     let v = x.value()?;
     if v.len() < 7 || !v.chars().all(|ch| ch.is_ascii_hexdigit()) {
         return Err(x.bad(
             v,
-            "commit takes a hash prefix of at least 7 hex digits".into(),
+            format!("{} takes a hash prefix of at least 7 hex digits", x.name),
         ));
     }
-    let p = c.text_param(&format!("{}%", v.to_lowercase()));
-    let q = c.text_param(&v.to_lowercase());
+    Ok(v.to_lowercase())
+}
+
+/// The calls of the row's session during which the commit appeared. Hook
+/// lines hold full IDs, so the prefix is a range of the index.
+pub(crate) fn head_commit(
+    c: &mut Compiler<'_>,
+    x: &Call<'_, '_, '_>,
+) -> Result<String, QueryError> {
+    let v = commit_prefix(x)?;
+    let from = c.text_param(&v);
+    let to = c.text_param(&format!("{v}g"));
+    Ok(format!(
+        "EXISTS (SELECT 1 FROM live_head_move h WHERE h.after_id >= {from} AND h.after_id < {to} \
+         AND h.creates AND {})",
+        super::super::fields::hook_rows_of("h", &x.scope.a.t)
+    ))
+}
+
+pub(crate) fn commit(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
+    let v = commit_prefix(x)?;
+    let p = c.text_param(&format!("{v}%"));
+    let q = c.text_param(&v);
     // A hash is stored as the command printed it, often short: either may
     // be a prefix of the other.
     Ok(format!(

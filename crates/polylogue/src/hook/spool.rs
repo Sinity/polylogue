@@ -2,17 +2,29 @@
 //!
 //! Each harness process lifetime writes to one append-only `.ndjson` file named
 //! `{boot_id}-{pid}-{start}.ndjson` (falling back to `{pid}.ndjson` only when
-//! boot or process start identity is unavailable). Exclusive file locking
-//! serializes concurrent hook invocations for the same process; if a prior
+//! boot or process start identity is unavailable). An exclusive file lock
+//! keeps the lines of concurrent hooks of one process whole; if a prior
 //! hook died mid-write leaving a non-newline-terminated tail, the next append
 //! writes a single `\n` before its line so the partial bytes are preserved
-//! verbatim and subsequent complete events remain readable.
+//! verbatim and subsequent complete events remain readable. The lock protects
+//! nothing else: no one rotates or takes over a spool file, and its readers
+//! do not lock it. A hook that cannot have the lock soon writes its line to a
+//! file of its own beside it.
+//!
+//! Appending does not sync. A sync on a busy disk can take seconds in a wait
+//! that not even a kill ends, so a hook that syncs holds up its harness, and
+//! no deadline and no thread changes that. The archive syncs the bytes when
+//! it stores them.
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Seek, SeekFrom, Write},
     os::unix::fs::{FileExt, OpenOptionsExt},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
+
+/// How long a hook waits for the lock. A holder only writes one line.
+const LOCK_BUDGET: Duration = Duration::from_millis(100);
 
 /// Identity of one harness process lifetime for hook-spool addressing.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -90,15 +102,11 @@ pub(super) fn live_processes(directory: &Path) -> impl Iterator<Item = ProcessKe
 pub(super) fn append(directory: &Path, key: &ProcessKey, line: &[u8]) -> io::Result<()> {
     fs::create_dir_all(directory)?;
     let target = path(directory, key);
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&target)?;
-    file.lock()?;
+    let mut file = open(&target)?;
+    if !locked(&file, Instant::now() + LOCK_BUDGET)? {
+        file = open(&own_path(&target))?;
+        file.lock()?;
+    }
     let length = file.metadata()?.len();
     let needs_separator = if length > 0 {
         let mut end = [0u8; 1];
@@ -113,10 +121,34 @@ pub(super) fn append(directory: &Path, key: &ProcessKey, line: &[u8]) -> io::Res
         // record on its own line boundary.
         file.write_all(b"\n")?;
     }
-    file.write_all(line)?;
-    file.sync_data()?;
-    if length == 0 {
-        File::open(directory)?.sync_all()?;
+    file.write_all(line)
+}
+
+fn open(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+}
+
+/// Takes the lock of `file`, or gives up at `until`.
+fn locked(file: &File, until: Instant) -> io::Result<bool> {
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(true),
+            Err(fs::TryLockError::WouldBlock) if Instant::now() >= until => return Ok(false),
+            Err(fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(1)),
+            Err(fs::TryLockError::Error(error)) => return Err(error),
+        }
     }
-    Ok(())
+}
+
+/// The file only this hook process writes, beside the shared `target`.
+/// [`live_processes`] takes its name for no harness process.
+fn own_path(target: &Path) -> PathBuf {
+    target.with_extension(format!("{}.ndjson", std::process::id()))
 }

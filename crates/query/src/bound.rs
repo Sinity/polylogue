@@ -9,6 +9,7 @@ use crate::{
     QueryError,
     ast::*,
     filter::{Binder, Filter, bind_unit},
+    nested::Nested,
     predicate::{ScalarPredicate, expression_reads},
     selection::{Selection, contains_order, top_level_refs},
 };
@@ -96,9 +97,9 @@ pub struct RelationCondition {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RelationTest {
-    All(Vec<RelationCondition>),
-    Any(Vec<RelationCondition>),
-    Not(Box<RelationCondition>),
+    All(Nested<Vec<RelationCondition>>),
+    Any(Nested<Vec<RelationCondition>>),
+    Not(Nested<Box<RelationCondition>>),
     /// `before(…)`, `after(…)` and the other order relations, with the
     /// query whose rows they match.
     Order {
@@ -166,7 +167,7 @@ impl RelationCondition {
                     .map(RelationCondition::unit_filter)
                     .collect::<Result<_, _>>()?,
             )),
-            RelationTest::Not(inner) => Ok(Filter::Not(Box::new(inner.unit_filter()?))),
+            RelationTest::Not(inner) => Ok(Filter::Not(Box::new(inner.unit_filter()?).into())),
             RelationTest::Order { .. } => Err(QueryError::NotBuilt {
                 what: "this shared condition".into(),
             }),
@@ -577,17 +578,18 @@ fn relation_condition(
                     .map(Box::new),
                 exposed: exposed.is_some_and(|exposed| std::ptr::eq(exposed, condition)),
             },
-            ConditionKind::And { conditions } => RelationTest::All(parts(conditions)?),
-            ConditionKind::Or { conditions } => RelationTest::Any(parts(conditions)?),
-            ConditionKind::Not { condition: inner } => {
-                RelationTest::Not(Box::new(relation_condition(
+            ConditionKind::And { conditions } => RelationTest::All(parts(conditions)?.into()),
+            ConditionKind::Or { conditions } => RelationTest::Any(parts(conditions)?.into()),
+            ConditionKind::Not { condition: inner } => RelationTest::Not(
+                Box::new(relation_condition(
                     inner,
                     scope,
                     path.field("kind").field("condition"),
                     exposed,
                     binder,
-                )?))
-            }
+                )?)
+                .into(),
+            ),
             ConditionKind::Compare { .. } | ConditionKind::Between { .. } => {
                 let predicate = ScalarPredicate::bind(&condition.kind, typing.as_ref())?
                     .expect("a scalar comparison");

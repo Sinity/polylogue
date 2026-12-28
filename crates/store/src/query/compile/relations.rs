@@ -378,6 +378,47 @@ impl Relation {
         self.column(name).is_some_and(|column| !column.native_value)
     }
 
+    /// The unit whose own rows answer all of `condition` at once, when this
+    /// relation still holds one unit's rows.
+    fn unit_rows(&self, condition: &RelationCondition) -> Option<&RowSource> {
+        if !self.open_fields
+            || condition.has_order
+            || condition.reads(&|name| self.reads_output(name))
+        {
+            return None;
+        }
+        let mut own = self
+            .sources
+            .iter()
+            .filter(|source| source.prefix.is_empty());
+        own.next().filter(|_| own.next().is_none())
+    }
+
+    /// The conditions of `parts`, joined as `kind` says, with those of a
+    /// group of the same kind among them each on its own. A group that the
+    /// unit's own rows answer stays one: its search words must occur
+    /// together there.
+    fn flatten<'b>(
+        &self,
+        kind: &RelationTest,
+        parts: &'b [RelationCondition],
+        output: &mut Vec<&'b RelationCondition>,
+    ) {
+        query_language::depth::deeper(|| {
+            for part in parts {
+                match (kind, &part.kind) {
+                    (RelationTest::All(_), RelationTest::All(inner))
+                    | (RelationTest::Any(_), RelationTest::Any(inner))
+                        if self.unit_rows(part).is_none() =>
+                    {
+                        self.flatten(kind, inner, output);
+                    }
+                    _ => output.push(part),
+                }
+            }
+        })
+    }
+
     pub(super) fn column_slot<'a>(&'a self, name: &'a str) -> &'a str {
         self.column(name).map_or(name, |column| &column.slot)
     }
@@ -1212,17 +1253,7 @@ impl<'a> Compiler<'a> {
     ) -> Result<String, QueryError> {
         query_language::depth::deeper(|| {
             let at = condition.span.start;
-            if input.open_fields
-                && !condition.has_order
-                && !condition.reads(&|name| input.reads_output(name))
-                && input
-                    .sources
-                    .iter()
-                    .filter(|source| source.prefix.is_empty())
-                    .count()
-                    == 1
-                && let Some(source) = input.sources.iter().find(|source| source.prefix.is_empty())
-            {
+            if let Some(source) = input.unit_rows(condition) {
                 let context = RowContext {
                     unit: source.unit,
                     a: self.fresh(),
@@ -1274,11 +1305,13 @@ impl<'a> Compiler<'a> {
                     } else {
                         " OR "
                     };
-                    let values = parts
-                        .iter()
+                    let mut flat = vec![];
+                    input.flatten(&condition.kind, parts, &mut flat);
+                    let values = flat
+                        .into_iter()
                         .map(|part| self.relation_condition(input, step, part, exposed))
                         .collect::<Result<Vec<_>, _>>()?;
-                    format!("({})", values.join(op))
+                    format!("({})", chain(&values, op))
                 }
                 RelationTest::Not(inner) => {
                     format!(

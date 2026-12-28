@@ -34,7 +34,7 @@ impl Compiler<'_> {
         Ok(if parts.is_empty() {
             "1".into()
         } else {
-            format!("({})", parts.join(" AND "))
+            format!("({})", chain(&parts, " AND "))
         })
     }
 }
