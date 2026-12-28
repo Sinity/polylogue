@@ -222,7 +222,7 @@ the SQLite counters or the thread clocks.
 cargo xtask bench growth --largest 100000 --out DIR [NAME...]
 ```
 
-runs the same tests at sizes up to `--largest` and writes `DIR/RUN/FAMILY.json` for each family in the results schema. `bench compare` takes the files of one family from two builds.
+runs the same tests at 10, 100 and so on below `--largest`, then at `--largest` itself, which can be any number from 100, and writes `DIR/RUN/FAMILY.json` for each family in the results schema. `bench compare` takes the files of one family from two builds.
 
 `cargo xtask bench scale --out DIR` compares a full delivery history read
 with incremental firings and latest side-file paths on in-memory histories of 256 to
