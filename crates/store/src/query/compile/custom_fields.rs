@@ -139,7 +139,7 @@ fn any_of(x: &Call<'_, '_, '_>, parts: Vec<String>) -> Result<String, QueryError
     if parts.is_empty() {
         return Err(x.need_value());
     }
-    Ok(format!("({})", parts.join(" OR ")))
+    Ok(format!("({})", chain(&parts, " OR ")))
 }
 
 /// A `similar:` term the selection did not take as its ranking: under OR or

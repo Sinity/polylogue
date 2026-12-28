@@ -907,8 +907,24 @@ fn and_all(parts: &[String]) -> String {
     if parts.is_empty() {
         "1".into()
     } else {
-        parts.join(" AND ")
+        chain(parts, " AND ")
     }
+}
+
+/// The most conditions that [`chain`] writes side by side.
+const SIDE_BY_SIDE: usize = 8;
+
+/// `parts` joined by `op`, which is `" AND "` or `" OR "`. SQLite nests
+/// `a OR b OR c` one level for each condition and refuses an expression of
+/// more than 1,000 levels, so a longer chain is written in halves, which
+/// nests by the logarithm of its length. The planner takes one chain apart
+/// into its conditions again, in this order, however it is nested.
+fn chain(parts: &[String], op: &str) -> String {
+    if parts.len() <= SIDE_BY_SIDE {
+        return parts.join(op);
+    }
+    let (left, right) = parts.split_at(parts.len() / 2);
+    format!("({}){op}({})", chain(left, op), chain(right, op))
 }
 
 fn like_escape(s: &str) -> String {

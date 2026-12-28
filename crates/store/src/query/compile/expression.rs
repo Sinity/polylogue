@@ -12,7 +12,7 @@ fn any_part(parts: &[String]) -> String {
     if parts.is_empty() {
         "0".into()
     } else {
-        format!("({})", parts.join(" OR "))
+        format!("({})", chain(parts, " OR "))
     }
 }
 
