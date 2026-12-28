@@ -327,6 +327,12 @@ For an archive in another layout, preserve the source and its reader. A move by 
 
 Previous query runs remain readable in the old archive. The new archive records every query run it executes.
 
+### Trying a new archive first
+
+`polylogue hold-writes`, run before the new archive's daemon starts, has it hold authored writes, so that going back to the old archive loses nothing written since. The daemon then captures every source, builds the index, answers every client, records queries and imports packs with the authored records they carry. It refuses each new note, judgment, setting, request, message and session start with `authored_writes_held` before the request has any effect. It does nothing of its own that writes authored records, reaches a session or buys embeddings: notices, pending messages, context for session hooks and markers in captured text wait. `status` says that writes are held.
+
+The hold is kept over restarts. `polylogue accept-writes`, which only the operator may run, ends it while the daemon runs: waiting markers are applied, pending messages are taken up and notices begin. An archive that has accepted authored writes cannot be held again.
+
 ## Backup and restore
 
 - **Backup is the deployment's filesystem backup of `archive/`.** Polylogue has no command for it and keeps its files consistent at every commit. A [pack](archive.md#packs) carries the same evidence in one file, to move it into another archive or keep it apart from this layout. A correct backup takes the whole `archive/` directory together: `archive.json`, the four databases and `segments/`. `index/` and `scratch/` are left out, since the index is rebuilt from the archive.

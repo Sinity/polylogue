@@ -68,6 +68,18 @@ impl ParseStep {
             repeats_whole_conversations: false,
         }
     }
+
+    /// What an item reader's `begin` gives for its whole input: the rows the
+    /// input states outside its items and the counts of its records, once
+    /// they add up.
+    pub(crate) fn begin(
+        output: Output,
+        records: Records,
+        length: u64,
+    ) -> Result<Option<Self>, String> {
+        let counts = records.finish().map_err(|error| error.to_string())?;
+        Ok(Some(Self::whole(output, counts, length)))
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

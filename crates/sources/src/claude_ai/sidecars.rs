@@ -432,11 +432,7 @@ impl ExportParser for Sidecars {
                     .map_or(RecordOutcome::Used, RecordOutcome::skipped),
             );
         }
-        Ok(Some(ParseStep::whole(
-            Output::default(),
-            records.finish().map_err(|e| e.to_string())?,
-            length,
-        )))
+        ParseStep::begin(Output::default(), records, length)
     }
     fn item(
         &mut self,

@@ -502,20 +502,6 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
         .transpose()?;
     let operation_versions =
         page::operation_versions(&ask.context, ask.ranking_identity.as_deref());
-    let previous = if let Some(cursor) = &cursor {
-        Some(&cursor.context.versions)
-    } else if let Some(run) = waiting_run {
-        let binding = run
-            .binding
-            .original()
-            .expect("a listing begins an original run");
-        Some(&binding.replay.context.versions)
-    } else {
-        None
-    };
-    if let Some(previous) = previous {
-        page::same_operation(previous, &operation_versions).map_err(cursor_failure)?;
-    }
     let seed = cursor.as_ref().map_or_else(
         || {
             opts.random_seed
@@ -540,32 +526,36 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
             .versions
             .insert("fixed".into(), "ordinal".into());
     }
-    let began_under = cursor
-        .as_ref()
-        .map(|cursor| &cursor.context.versions)
-        .or_else(|| {
-            waiting_run
-                .and_then(|run| run.binding.original())
-                .map(|binding| &binding.replay.context.versions)
-        });
-    if let Some(changed) =
-        began_under.and_then(|began| pricing_changed(began, &prepared_context.versions))
-    {
-        return Err(cursor_failure(Failure::stale_cursor(changed)));
-    }
-    if program.measure.is_some()
-        && let Some(previous) = &cursor
-    {
-        // A page also states a full-population summary. Never join pages
-        // whose supplying evidence changed under the same query.
-        if ["index", "inputs", "authored"].iter().any(|key| {
-            previous.context.read_positions.get(*key) != prepared_context.read_positions.get(*key)
-        }) {
-            return Err(cursor_failure(Failure::stale_cursor(
-                "the measurement population changed",
-            )));
-        }
-    }
+    let search = page::search_position(reader, &program)?;
+    let began = match (&cursor, waiting_run) {
+        (Some(cursor), _) => Some(page::Began::Cursor(cursor)),
+        (None, Some(run)) => Some(page::Began::Waiting(
+            &run.binding
+                .original()
+                .expect("a listing begins an original run")
+                .replay
+                .context
+                .versions,
+        )),
+        (None, None) => None,
+    };
+    let place = began
+        .map(|began| {
+            page::go_on(
+                began,
+                &page::Now {
+                    operation: &operation_versions,
+                    prepared: &prepared_context,
+                    search: search.as_deref(),
+                    program: &program,
+                    options: &opts,
+                    why: ask.why,
+                },
+            )
+            .map_err(cursor_failure)
+        })
+        .transpose()?
+        .unwrap_or_default();
     if let Some(measure) = &program.measure {
         let (definition, _) = super::measure::find_checked(&measure.what)?;
         if ask.page_size.is_none() {
@@ -576,25 +566,14 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
             }
         }
     }
-    let place = cursor
-        .as_ref()
-        .map(|cursor| page::check(cursor, &program, &opts, ask.why).map_err(cursor_failure))
-        .transpose()?
-        .unwrap_or_default();
-    let continuing = cursor.is_some();
     let mut context = match cursor {
         Some(cursor) => cursor.context,
-        None => page::listing_context(prepared_context, &opts, &program, ask.why)?,
+        None => {
+            let mut context = page::listing_context(prepared_context, &opts, &program, ask.why)?;
+            page::seal_search_position(&mut context, search);
+            context
+        }
     };
-    if program.uses_search_postings() {
-        page::bind_search_position(
-            &mut context,
-            reader,
-            continuing,
-            program.measure.is_some() || program.cursor_depends_on_search_rank(),
-        )
-        .map_err(cursor_failure)?;
-    }
     context.versions.extend(operation_versions);
     let evaluation = ask.context.rerun_clock(program.clock.clone())?;
     let history = call
@@ -1166,23 +1145,6 @@ pub(crate) fn read_position(
 }
 
 use polylogue_store::query::execute::{enrich, present, why};
-
-/// Why a continuation that began under the versions `began` cannot go on
-/// under `now`: costs, their totals and their order are priced on read, so
-/// a page or count continues only under the catalog it began with. A
-/// continuation that names no catalog was issued by an earlier index
-/// generation, which priced costs when they were stored.
-fn pricing_changed(
-    began: &std::collections::BTreeMap<String, String>,
-    now: &std::collections::BTreeMap<String, String>,
-) -> Option<&'static str> {
-    let prices = polylogue_store::selection::PRICES_VERSION;
-    match began.get(prices) {
-        None => Some("the index generation changed"),
-        Some(began) if Some(began) != now.get(prices) => Some("the price catalog changed"),
-        Some(_) => None,
-    }
-}
 
 #[cfg(test)]
 mod tests;

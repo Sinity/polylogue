@@ -26,10 +26,11 @@ CREATE TABLE prose_pending (
 -- hold it (`detail=none`), a quarter of the size with positions: a search
 -- takes the calls that hold every sequence of the wanted text and tests the
 -- text itself against each (query/compile/custom_fields.rs).
--- Lower before tokenization on both incremental writes and rebuilds.
--- A Unicode letter can expand into multiple characters.
+-- Both are folded to their comparison key before tokenization, on writes
+-- and rebuilds alike: a search that ignores only case finds every call it
+-- should, and so does one that ignores accents too.
 CREATE VIEW tool_call_terms AS
-  SELECT pk, pl_lower(command) AS command, pl_lower(path) AS path FROM tool_call;
+  SELECT pk, pl_key(command) AS command, pl_key(path) AS path FROM tool_call;
 CREATE VIRTUAL TABLE tool_call_trigram USING fts5(command, path,
     content='tool_call_terms', content_rowid='pk', tokenize='trigram', detail=none, columnsize=0);
 INSERT INTO tool_call_trigram(tool_call_trigram, rank) VALUES ('automerge', 16);
@@ -112,15 +113,15 @@ WHEN OLD.at IS NOT NEW.at OR OLD.at_until IS NOT NEW.at_until BEGIN
     ON CONFLICT (owner) DO UPDATE SET change = change + 1;
 END;
 CREATE TRIGGER tool_call_trigram_added AFTER INSERT ON tool_call BEGIN
-  INSERT INTO tool_call_trigram(rowid, command, path) VALUES (NEW.pk, pl_lower(NEW.command), pl_lower(NEW.path));
+  INSERT INTO tool_call_trigram(rowid, command, path) VALUES (NEW.pk, pl_key(NEW.command), pl_key(NEW.path));
 END;
 CREATE TRIGGER tool_call_trigram_removed AFTER DELETE ON tool_call BEGIN
   INSERT INTO tool_call_trigram(tool_call_trigram, rowid, command, path)
-    VALUES ('delete', OLD.pk, pl_lower(OLD.command), pl_lower(OLD.path));
+    VALUES ('delete', OLD.pk, pl_key(OLD.command), pl_key(OLD.path));
 END;
 CREATE TRIGGER tool_call_trigram_changed AFTER UPDATE OF command, path ON tool_call
 WHEN OLD.command IS NOT NEW.command OR OLD.path IS NOT NEW.path BEGIN
   INSERT INTO tool_call_trigram(tool_call_trigram, rowid, command, path)
-    VALUES ('delete', OLD.pk, pl_lower(OLD.command), pl_lower(OLD.path));
-  INSERT INTO tool_call_trigram(rowid, command, path) VALUES (NEW.pk, pl_lower(NEW.command), pl_lower(NEW.path));
+    VALUES ('delete', OLD.pk, pl_key(OLD.command), pl_key(OLD.path));
+  INSERT INTO tool_call_trigram(rowid, command, path) VALUES (NEW.pk, pl_key(NEW.command), pl_key(NEW.path));
 END;

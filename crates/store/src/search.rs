@@ -508,9 +508,14 @@ pub fn cut(text: &str, terms: &[impl AsRef<str>]) -> (String, Vec<(usize, usize)
 /// The full-text expression for "holds every three-character sequence of
 /// `value`", for the trigram index on tool calls, which keeps no positions:
 /// a row that matches holds the sequences somewhere, in either field, and
-/// the caller tests the field's text for the value itself.
-pub(crate) fn holds_every_sequence(value: &str) -> String {
-    let characters: Vec<char> = value.chars().collect();
+/// the caller tests the field's text for the value itself. The index holds
+/// comparison keys, so the value is folded to its key first. `None` when
+/// that is shorter than a sequence, or holds a NUL, where a query ends.
+pub(crate) fn holds_every_sequence(value: &str) -> Option<String> {
+    let characters: Vec<char> = polylogue_model::text::key(value).chars().collect();
+    if characters.len() < 3 || characters.contains(&'\0') {
+        return None;
+    }
     let mut sequences: Vec<String> = characters
         .windows(3)
         .map(|three| {
@@ -520,7 +525,7 @@ pub(crate) fn holds_every_sequence(value: &str) -> String {
         .collect();
     sequences.sort();
     sequences.dedup();
-    sequences.join(" AND ")
+    Some(sequences.join(" AND "))
 }
 
 #[cfg(test)]

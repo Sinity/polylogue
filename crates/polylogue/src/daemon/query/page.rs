@@ -1,4 +1,9 @@
 //! The shared authenticated continuation binds one query to its read context.
+//!
+//! [`bind`] opens a cursor for its query and read position, and [`go_on`]
+//! decides whether the listing it belongs to may go on. Only the vectors of a
+//! semantic ranking are checked later, by [`pin_ranking`], once they are
+//! ranked.
 use super::{Failure, Options, Program};
 use polylogue_model::ReadPosition;
 use polylogue_store::vectors::Similarity;
@@ -33,22 +38,6 @@ pub(super) fn operation_versions(
         );
     }
     versions
-}
-
-/// A continuation or waiting listing goes on only under the operation
-/// versions it began with.
-pub(super) fn same_operation(
-    previous: &BTreeMap<String, String>,
-    current: &BTreeMap<String, String>,
-) -> Result<(), Failure> {
-    for key in ["operation_context", "catalog", "ranking_identity"] {
-        if previous.get(key) != current.get(key) {
-            return Err(Failure::stale_cursor(
-                "the settings or data used by this query changed",
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// Pins a semantic ranking to the vectors its first page ranked. A first
@@ -109,28 +98,101 @@ pub(crate) fn read_positions_unchanged<C>(
         && at_most("queries", position.queries)
 }
 
-/// Relevance keys use the entire FTS corpus, so they cannot be applied to
-/// a later publication. A stable explicit order can continue on a newer cut.
-pub(super) fn bind_search_position<C>(
-    context: &mut CursorContext<C>,
+/// The full-text publication a listing reads, as its cursor seals it; none
+/// when the listing reads no search text.
+pub(super) fn search_position(
     reader: &polylogue_store::Reader<'_>,
-    continuing: bool,
-    ranked: bool,
-) -> Result<(), Failure> {
-    let position = reader
+    program: &Program,
+) -> Result<Option<String>, Failure> {
+    if !program.uses_search_postings() {
+        return Ok(None);
+    }
+    reader
         .search_position()?
         .map(|position| serde_json::to_string(&position))
         .transpose()
-        .map_err(Failure::internal)?;
-    if continuing && ranked && context.read_positions.get("search") != position.as_ref() {
+        .map_err(Failure::internal)
+}
+
+pub(super) fn seal_search_position<C>(context: &mut CursorContext<C>, position: Option<String>) {
+    if let Some(position) = position {
+        context.read_positions.insert("search".into(), position);
+    }
+}
+
+/// The listing a request goes on with.
+#[derive(Clone, Copy)]
+pub(super) enum Began<'a> {
+    /// The page its cursor names, in what the first page sealed.
+    Cursor(&'a Continuation),
+    /// A listing that waited for rows and has shown none: the versions its
+    /// run recorded.
+    Waiting(&'a BTreeMap<String, String>),
+}
+
+/// What the same query reads now.
+pub(super) struct Now<'a> {
+    pub operation: &'a BTreeMap<String, String>,
+    pub prepared: &'a CursorContext,
+    /// From [`search_position`].
+    pub search: Option<&'a str>,
+    pub program: &'a Program,
+    pub options: &'a Options,
+    pub why: bool,
+}
+
+/// Whether a listing may go on over what the query reads now, and from where.
+/// Each refusal says what changed; no refused listing starts again by itself.
+pub(super) fn go_on(began: Began<'_>, now: &Now<'_>) -> Result<Place, Failure> {
+    let versions = match began {
+        Began::Cursor(cursor) => &cursor.context.versions,
+        Began::Waiting(versions) => versions,
+    };
+    if ["operation_context", "catalog", "ranking_identity"]
+        .iter()
+        .any(|key| versions.get(*key) != now.operation.get(*key))
+    {
+        return Err(Failure::stale_cursor(
+            "the settings or data used by this query changed",
+        ));
+    }
+    // Costs, their totals and their order are priced on read, so a listing
+    // goes on only under the catalog it began with. One that names no
+    // catalog was issued by an earlier index generation, which priced costs
+    // when they were stored.
+    let prices = polylogue_store::selection::PRICES_VERSION;
+    match versions.get(prices) {
+        None => return Err(Failure::stale_cursor("the index generation changed")),
+        Some(catalog) if Some(catalog) != now.prepared.versions.get(prices) => {
+            return Err(Failure::stale_cursor("the price catalog changed"));
+        }
+        Some(_) => {}
+    }
+    let Began::Cursor(cursor) = began else {
+        return Ok(Place::default());
+    };
+    let read = |context: &CursorContext, key: &str| context.read_positions.get(key).cloned();
+    // A page of a measurement also states a full-population summary. Never
+    // join pages whose supplying evidence changed under the same query.
+    if now.program.measure.is_some()
+        && ["index", "inputs", "authored"]
+            .iter()
+            .any(|key| read(&cursor.context, key) != read(now.prepared, key))
+    {
+        return Err(Failure::stale_cursor("the measurement population changed"));
+    }
+    let place = place(cursor, now.program, now.options, now.why)?;
+    // Relevance keys use the entire full-text corpus, so they cannot be
+    // applied to a later publication. A stable explicit order can continue.
+    if now.program.uses_search_postings()
+        && (now.program.measure.is_some() || now.program.cursor_depends_on_search_rank())
+        && read(&cursor.context, "search").as_deref() != now.search
+    {
         return Err(Failure::stale_cursor(
             "the full-text ranking changed since the first page",
         ));
     }
-    if !continuing && let Some(position) = position {
-        context.read_positions.insert("search".into(), position);
-    }
-    Ok(())
+    Ok(place)
 }
 
 /// The caller supplies the secret from its current reader; it never enters a
@@ -270,7 +332,9 @@ pub(super) struct Place {
 const OFFSET: &str = "page_offset";
 const BEFORE: &str = "page_before";
 
-pub(super) fn check(
+/// The place a cursor names, when its options, order, compiler, definitions
+/// and times are those of the query now.
+pub(super) fn place(
     cursor: &Continuation,
     program: &Program,
     options: &Options,

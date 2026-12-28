@@ -5,6 +5,7 @@
 /// Points checked by the store, engine and application.
 #[cfg(any(test, feature = "faults"))]
 pub const DECLARED_POINTS: &[&str] = &[
+    "archive.accept_writes",
     "archive.file_ready",
     "archive.step",
     "assets.install",

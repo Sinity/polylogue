@@ -514,6 +514,21 @@ pub static COMMANDS: &[Command] = &[
         ..cli(CommandRunner::Daemon(daemon::<H::RebuildIndex>()))
     },
     Command {
+        name: "hold-writes",
+        examples: &["polylogue hold-writes"],
+        help: "Have the stopped archive hold authored writes from its next start: it captures, indexes and answers, and takes no notes, settings, requests or messages until accept-writes",
+        ..cli(CommandRunner::Local(&Local(local::hold_writes)))
+    },
+    Command {
+        name: "accept-writes",
+        examples: &["polylogue accept-writes"],
+        help: "Have an archive that holds authored writes accept them, for good; the operator only",
+        reason: "End the trial of a new archive by the operator's one explicit action",
+        latency: command_surface::LatencyClass::Write,
+        writes: true,
+        ..cli(CommandRunner::Daemon(daemon::<H::AcceptWrites>()))
+    },
+    Command {
         name: "daemon",
         examples: &["polylogue daemon"],
         help: "Run the daemon in the foreground",

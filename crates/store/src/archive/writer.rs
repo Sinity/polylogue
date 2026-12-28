@@ -609,6 +609,7 @@ impl ArchiveSender {
         step: Option<polylogue_model::authored::LineStep>,
         limit: Option<&crate::read::limit::ReadLimit>,
     ) -> WriteOutcome {
+        self.0.location.write_hold().check()?;
         let slot = self.0.users.reserve(limit)?;
         let (reply, wait) = sync_channel(1);
         slot.push(UserMsg::Request(Box::new(submission), step, reply))?;
@@ -626,6 +627,7 @@ impl ArchiveSender {
     /// Queues a user request without waiting for its commit or for room. A
     /// full queue hands the complete submission back as [`SubmitOutcome::Full`].
     pub fn try_submit(&self, submission: impl Into<CheckedRequest>) -> Result<SubmitOutcome> {
+        self.0.location.write_hold().check()?;
         let (reply, wait) = sync_channel(1);
         match self.0.users.try_push(UserMsg::Request(
             Box::new(submission.into().map_write(StepWrite::Ready)),
@@ -656,6 +658,7 @@ impl ArchiveSender {
         &self,
         submission: impl Into<CheckedRequest>,
     ) -> Result<Receiver<WriteOutcome>> {
+        self.0.location.write_hold().check()?;
         let submission = submission.into();
         if !is_delivery(&submission.request.write) {
             return Err(StoreError::Internal(
@@ -728,6 +731,7 @@ impl ArchiveSender {
         request: UserRequest<MailRequest>,
         parent: Option<Arc<ParentLifetime>>,
     ) -> Result<Taken> {
+        self.0.location.write_hold().check()?;
         let (reply, wait) = sync_channel(1);
         self.send_user(
             Queue::Authored,

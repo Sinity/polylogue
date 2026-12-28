@@ -2,7 +2,7 @@
 //! conditions, stages and the columns shown, ranked and ordered.
 
 use super::*;
-use polylogue_query::filter::{Filter, SpecialCondition, Test};
+use polylogue_query::filter::{FieldTest, Filter, SpecialCondition, Test};
 
 /// The activity of a logical session, stored on its root (`lineage.rs`).
 const LOGICAL_ACTIVITY: &str = "{s}.logical_active_at";
@@ -16,6 +16,8 @@ struct SelectionSql<'s> {
     applied: Vec<(units::DefaultId, String)>,
     defaults_only: Vec<String>,
     where_sql: Vec<String>,
+    /// Conditions on the calls the rows group; empty for all of them.
+    grouped_calls: String,
     why: Vec<(String, String, Vec<String>, Option<bool>)>,
     matched: Option<MatchRel>,
     measure: Option<Measure>,
@@ -271,6 +273,7 @@ impl<'a> Compiler<'a> {
         if let Some(filter) = origin.or(selection.filter.as_ref()) {
             where_sql.push(self.lower(filter, &scope, cx)?);
         }
+        let grouped_calls = self.grouped_calls(selection, measured)?;
         self.snippet_terms.extend(selection.search.terms.clone());
         if self.explains {
             for clause in &selection.clauses {
@@ -312,6 +315,7 @@ impl<'a> Compiler<'a> {
             applied,
             defaults_only,
             where_sql,
+            grouped_calls,
             why,
             matched: None,
             measure: None,
@@ -521,7 +525,7 @@ impl<'a> Compiler<'a> {
             };
             Population {
                 ctes,
-                from: self.from(scope, None),
+                from: self.from_grouping(scope, None, &parts.grouped_calls),
                 condition: and_all(&parts.where_sql),
                 counted_by_hits: match &parts.ranking {
                     Some(Ranking::Text(text)) if parts.counted_by_hits => Some(format!(
@@ -565,7 +569,7 @@ impl<'a> Compiler<'a> {
     ) -> Result<Relation, QueryError> {
         let scope = &parts.scope;
         let ranking = parts.ranking.as_ref();
-        let from = self.from(scope, ranking);
+        let from = self.from_grouping(scope, ranking, &parts.grouped_calls);
         let wh = and_all(&parts.where_sql);
         if let Some(rel) = parts.matched.take() {
             let mut result = Relation::new(
@@ -766,7 +770,11 @@ impl<'a> Compiler<'a> {
         };
         let mut select = self.selected_columns(scope, &pk, &cols);
         let (rows, count, members) = if keyed {
-            let rows = projection_sql(scope, &self.ctes[row_ctes_start..], &select);
+            let rows = projection_sql(
+                &self.ctes[row_ctes_start..],
+                &select,
+                &units::spec(scope.unit).page_from(&scope.a),
+            );
             let keys_sql = self.keys_statement(ctes, (&from, &wh), &pk, &hidden, ranking);
             (
                 RowSql::Keyed(Box::new(Statements {
@@ -1158,9 +1166,80 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// The conditions of a selection that a file's own key decides, its
+    /// session or its path, on the calls the file groups
+    /// ([`units::UnitSpec::from_within`]). The calls of one file share both,
+    /// so such a condition keeps or drops all of them. It stays on the rows
+    /// as well: one left out here changes the cost and never the answer.
+    fn grouped_calls(
+        &mut self,
+        selection: &Selection,
+        measured: bool,
+    ) -> Result<String, QueryError> {
+        let mut condition = String::new();
+        if !units::spec(selection.unit).groups_calls() {
+            return Ok(condition);
+        }
+        let cx = LoweringContext::plain(measured);
+        let conjuncts = selection.conjuncts();
+        let on = |part| {
+            conjuncts
+                .iter()
+                .copied()
+                .filter(move |filter| file_key(filter) == Some(part))
+        };
+        for filter in on(FileKey::Session) {
+            // `session.F` asks of the session what `F` asks of one.
+            let filter: &Filter = match filter {
+                Filter::Related { filter, .. } => filter,
+                filter => filter,
+            };
+            let sessions = RowContext {
+                unit: Unit::Sessions,
+                a: self.fresh(),
+            };
+            let holds = self.lower(filter, &sessions, cx)?;
+            let s = &sessions.a.s;
+            condition.push_str(&format!(
+                " AND ft.session_pk IN (SELECT {s}.pk FROM session {s} WHERE {holds})"
+            ));
+        }
+        let in_sessions = !condition.is_empty();
+        let mut calls = RowContext::plain(selection.unit);
+        calls.a.row = "ft".into();
+        for filter in on(FileKey::Path) {
+            // The calls of the named sessions are fewer than those the
+            // trigram index names in the whole archive.
+            if !in_sessions {
+                let named = match filter {
+                    Filter::Field(FieldTest {
+                        test: Test::Substring(values),
+                        ..
+                    }) => custom_fields::calls_holding(self, values),
+                    _ => None,
+                };
+                // Without either, testing each group once costs less than
+                // testing each call.
+                let Some(named) = named else { continue };
+                condition.push_str(&format!(" AND ft.pk IN ({named})"));
+            }
+            let holds = self.lower(filter, &calls, cx)?;
+            condition.push_str(&format!(" AND ({holds})"));
+        }
+        Ok(condition)
+    }
+
     /// The FROM clause of a unit, joining the ranking its rows read.
     pub(super) fn from(&self, scope: &RowContext, ranking: Option<&Ranking>) -> String {
-        let mut from = self.base_from(scope.unit, &scope.a);
+        self.from_grouping(scope, ranking, "")
+    }
+
+    /// [`Self::from`] with [`Self::grouped_calls`].
+    fn from_grouping(&self, scope: &RowContext, ranking: Option<&Ranking>, calls: &str) -> String {
+        let mut from = match calls {
+            "" => self.base_from(scope.unit, &scope.a),
+            calls => units::spec(scope.unit).from_within(&scope.a, calls),
+        };
         for join in ranking.map(Ranking::joins).unwrap_or_default() {
             from.push(' ');
             from.push_str(join);
@@ -1341,12 +1420,59 @@ fn merged_sessions(
     folded
 }
 
-fn projection_sql(scope: &RowContext, ctes: &[String], select: &[String]) -> String {
+/// What names a file: the parts of the key its calls are grouped by.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileKey {
+    Session,
+    Path,
+}
+
+/// The one part of a file's key that decides a condition, if one does.
+fn file_key(filter: &Filter) -> Option<FileKey> {
+    match filter {
+        Filter::Related { prefix, filter, .. }
+            if prefix == "session" && matches!(***filter, Filter::Field(_)) =>
+        {
+            Some(FileKey::Session)
+        }
+        filter => own_file_key(filter),
+    }
+}
+
+/// [`file_key`] of a condition without a related row in it, so that it reads
+/// the same on a session as on its files.
+fn own_file_key(filter: &Filter) -> Option<FileKey> {
+    match filter {
+        Filter::All(parts) | Filter::Any(parts) => {
+            let mut keys = parts.iter().map(own_file_key);
+            let first = keys.next()??;
+            keys.all(|key| key == Some(first)).then_some(first)
+        }
+        Filter::Not(inner) => own_file_key(inner),
+        Filter::Session { .. } | Filter::SessionUrl { .. } => Some(FileKey::Session),
+        Filter::SessionWord { word, .. } if matches!(word.as_str(), "latest" | "self") => {
+            Some(FileKey::Session)
+        }
+        Filter::Field(field) => {
+            let field = field.field.declaration();
+            match (field.unit, field.name) {
+                // A period is the file's own, not its session's.
+                (Unit::Sessions, "since" | "until") => None,
+                (Unit::Sessions, _) => Some(FileKey::Session),
+                (Unit::Files, "path") => Some(FileKey::Path),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn projection_sql(ctes: &[String], select: &[String], from: &str) -> String {
     format!(
         "{}SELECT {} FROM {}",
         super::search::with(ctes),
         select.join(", "),
-        units::spec(scope.unit).keyed_from(&scope.a)
+        from
     )
 }
 
@@ -1400,7 +1526,11 @@ pub(crate) fn native_projection(
     }
     let select = compiler.selected_columns(&scope, &pk, &cols);
     Ok((
-        projection_sql(&scope, &compiler.ctes, &select),
+        projection_sql(
+            &compiler.ctes,
+            &select,
+            &units::spec(unit).keyed_from(&scope.a),
+        ),
         compiler.params.take(),
     ))
 }

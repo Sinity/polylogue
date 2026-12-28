@@ -102,6 +102,14 @@ pub struct Headline {
     pub line: String,
 }
 
+/// The answer of `accept-writes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WritesAccepted {
+    /// Whether this request ended the hold; false when the archive already
+    /// accepted authored writes.
+    pub were_held: bool,
+}
+
 impl Answer {
     /// What replies lack until the work in hand ends.
     pub(crate) fn missing(&self) -> impl Iterator<Item = &polylogue_model::missing::Missing> {
@@ -207,6 +215,10 @@ pub struct Answer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<polylogue_store::verify::Verification>,
     pub pending_writes: PendingWrites,
+    /// Why this archive takes no authored writes yet and what ends that;
+    /// absent once it takes them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writes_held: Option<String>,
     /// Last import poll per browser profile since this daemon started.
     #[serde(default)]
     pub extensions: BTreeMap<String, ExtensionContact>,
@@ -276,6 +288,10 @@ pub struct Sample {
     pub sqlite_steps: Option<u64>,
     pub busy_us: Option<u64>,
     pub stages_us: BTreeMap<String, u64>,
+    /// The time of each part a brief was read in, in the order read,
+    /// whatever stages it entered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts_us: Vec<(String, u64)>,
     /// Stage name, start and end in microseconds since dispatch.
     pub intervals_us: Vec<(String, u64, u64)>,
 }

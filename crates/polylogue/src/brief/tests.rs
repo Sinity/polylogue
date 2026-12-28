@@ -1,4 +1,5 @@
 mod growth;
+mod ranking;
 
 use super::directory::{repository_dirs, scope_dirs};
 use super::fit::{Fitter, Item, Quote};
@@ -1004,6 +1005,127 @@ fn recall_pages_continue_by_cursor() {
             Default::default(),
         )
         .is_err()
+    );
+}
+
+/// A list with more hits than are ranked says so, and its pages end with the
+/// hits that were.
+#[test]
+fn recall_ranks_the_best_of_each_list_and_says_so() {
+    let mut f = WriterArchive::new();
+    f.write_session(
+        session_of("test:s1", None, None, None),
+        (0..130)
+            .map(|i| {
+                said(
+                    "test:s1",
+                    &format!("test:m{i:03}"),
+                    Role::User,
+                    Some(T0 + i),
+                    vec![text("the wombat burrow")],
+                )
+            })
+            .collect(),
+    );
+    let pool = f.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut cursor = None;
+    loop {
+        let p = brief_of(
+            &reader,
+            &BriefRequest::Words {
+                text: "wombat".into(),
+                cwd: None,
+                for_session: None,
+                cursor: cursor.take(),
+            },
+            "d",
+            &fixture_context(Timestamp::from_unix_ms(T0).unwrap()),
+            command_surface::TokenBudget::Unlimited,
+        )
+        .unwrap();
+        assert!(
+            p.text.contains("ranked among the best 100 of each list"),
+            "{}",
+            p.text
+        );
+        for entry in entries_of(&p.text) {
+            assert!(seen.insert(entry.clone()), "{entry} twice");
+        }
+        match p.next {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(seen.len(), 100);
+}
+
+/// A search the deadline stops gives what it found and names what it left.
+#[test]
+fn recall_names_the_lists_it_had_no_time_for() {
+    use polylogue_store::read::limit::ReadLimit;
+    let mut f = WriterArchive::new();
+    f.write_session(
+        session_of("test:s1", None, None, None),
+        vec![
+            said(
+                "test:s1",
+                "test:said",
+                Role::User,
+                Some(T0),
+                vec![text("the wombat burrow")],
+            ),
+            said(
+                "test:s1",
+                "test:ran",
+                Role::Assistant,
+                Some(T0 + 1),
+                vec![
+                    shell_block("call-1", "ls"),
+                    result_block("call-1", ToolOutcome::Ok, "wombat.txt"),
+                ],
+            ),
+        ],
+    );
+    let pool = f.reads().unwrap();
+    let ask = |stop: bool| {
+        let limit = ReadLimit::new(std::time::Duration::from_secs(600), Default::default());
+        limit.scope(|| {
+            let reader = pool.reader().unwrap();
+            super::search::lists::stop_before(stop.then_some("tool output"));
+            let brief = brief_of(
+                &reader,
+                &BriefRequest::Words {
+                    text: "wombat".into(),
+                    cwd: None,
+                    for_session: None,
+                    cursor: None,
+                },
+                "d",
+                &fixture_context(Timestamp::from_unix_ms(T0).unwrap()),
+                Default::default(),
+            );
+            super::search::lists::stop_before(None);
+            brief.unwrap()
+        })
+    };
+    let whole = ask(false);
+    assert_eq!(entries_of(&whole.text), ["test:said", "test:ran"]);
+    assert!(!whole.text.contains("Not available before the deadline"));
+    let part = ask(true);
+    assert_eq!(entries_of(&part.text), ["test:said"], "{}", part.text);
+    assert!(
+        part.text
+            .contains("Not available before the deadline: tool output"),
+        "{}",
+        part.text
+    );
+    assert_eq!(part.search_summary.unwrap().indexes, ["prose"]);
+    assert!(
+        part.left_out
+            .iter()
+            .any(|left| left.item == "tool output" && left.reason == "deadline")
     );
 }
 
@@ -2802,4 +2924,142 @@ fn recall_counts_equivalent_spellings_once() {
         p.search_summary.unwrap().words,
         ["cafe", "lime", "rust", "zinc"]
     );
+}
+
+/// `count` sessions that each hold one message with the words asked about.
+fn sessions_about_wombats(count: usize) -> WriterArchive {
+    let mut f = WriterArchive::new();
+    for n in 0..count {
+        let (session, message) = (format!("test:s{n}"), format!("test:m{n}"));
+        f.write_session(
+            session_of(&session, None, None, Some(T0)),
+            vec![said(
+                &session,
+                &message,
+                Role::Assistant,
+                Some(T0 + n as i64 * 1_000),
+                vec![text(&format!("wombat burrow survey number {n}"))],
+            )],
+        );
+    }
+    f
+}
+
+/// Records `root`, written by `author` at `at` ms about `about`.
+fn note_about(
+    f: &WriterArchive,
+    root: &str,
+    author: polylogue_model::Author,
+    at: i64,
+    about: &[&str],
+) {
+    use polylogue_model::annotation::{AnnotationFact, AnnotationKind, AnnotationLink, LinkRole};
+    f.writer
+        .archive()
+        .restore_annotation(
+            AnnotationFact {
+                id: format!("{root}-v1"),
+                root: root.into(),
+                kind: AnnotationKind::Note,
+                key: None,
+                value: Some(serde_json::json!(format!("what {root} says"))),
+                author,
+                via: polylogue_model::authorship::Channel::Cli,
+                machine: "synthetic-machine".into(),
+                created_at: Timestamp::from_unix_ms(at),
+                valid_until: None,
+                links: about
+                    .iter()
+                    .map(|reference| AnnotationLink {
+                        role: LinkRole::About,
+                        reference: Reference::parse(reference).unwrap(),
+                        seen_hash: None,
+                        quote: None,
+                        reading_version: None,
+                    })
+                    .collect(),
+            },
+            None,
+        )
+        .unwrap();
+}
+
+/// Notes are listed session by session in the order the sessions are shown,
+/// each note under every session it is about, and an agent's note nobody
+/// judged is marked and counted.
+#[test]
+fn recall_lists_notes_by_session_and_marks_the_unjudged() {
+    use polylogue_model::Author;
+    let f = sessions_about_wombats(3);
+    let (first, last) = ("session:test:s0", "session:test:s2");
+    note_about(&f, "on-both", Author::Operator, T0, &[first, last]);
+    note_about(&f, "by-agent", Author::Agent(None), T0 + 1, &[first]);
+    note_about(
+        &f,
+        "elsewhere",
+        Author::Operator,
+        T0 + 2,
+        &["session:test:other"],
+    );
+    // Session 0 holds every word and the others all but one.
+    let p = recall_of(
+        &f,
+        "wombat burrow number 0",
+        command_surface::TokenBudget::Unlimited,
+    );
+    let notes: Vec<&str> = p
+        .text
+        .lines()
+        .filter(|line| line.contains("[note] by "))
+        .filter_map(|line| line.rsplit_once("annotation:")?.1.split_once('@'))
+        .map(|(root, _)| root)
+        .collect();
+    assert_eq!(notes, ["by-agent", "on-both", "on-both"], "{}", p.text);
+    let unjudged: Vec<&str> = p
+        .text
+        .lines()
+        .filter(|line| line.contains("not judged by the operator"))
+        .collect();
+    assert!(
+        matches!(unjudged.as_slice(), [line] if line.contains("annotation:by-agent@")),
+        "{unjudged:?}"
+    );
+    assert!(
+        p.text
+            .contains("1 agent annotations on these sessions have no operator judgment."),
+        "{}",
+        p.text
+    );
+}
+
+/// Notes on all the sessions found are selected at once.
+#[test]
+fn recall_reads_notes_as_often_for_many_sessions_as_for_two() {
+    use polylogue_store::fault::{self, Action};
+    let reads = |count: usize| {
+        let f = sessions_about_wombats(count);
+        note_about(
+            &f,
+            "one",
+            polylogue_model::Author::Agent(None),
+            T0,
+            &["session:test:s0"],
+        );
+        fault::clear();
+        fault::arm(
+            "read.query",
+            "authored.annotation",
+            Action::Record,
+            0,
+            u32::MAX,
+        );
+        let p = recall_of(&f, "wombat burrow", command_surface::TokenBudget::Unlimited);
+        assert_eq!(p.search_summary.unwrap().sessions, count);
+        let reads = fault::recorded("read.query").len();
+        fault::clear();
+        reads
+    };
+    let two = reads(2);
+    assert!(two > 0, "the note is read by recorded queries");
+    assert_eq!(reads(8), two);
 }

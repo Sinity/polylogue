@@ -40,7 +40,7 @@ pub const CAPTURE_FACTS_VERSION: u32 = 1;
 /// `search/files.rs`, `text_rows`: search membership and the full-text files.
 /// Raise for changes to model::text::fold, prose tokenization or output_fts
 /// (unicode61 remove_diacritics 2).
-pub const SEARCH_VERSION: u32 = 1;
+pub const SEARCH_VERSION: u32 = 2;
 
 /// One group of index tables.
 pub struct Group {

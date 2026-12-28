@@ -34,6 +34,8 @@ pub(crate) mod completeness;
 mod pending_chains;
 pub use completeness::{COUNT_BOUND, FileCount, FileCounts, FileState, ParserContract};
 mod captured;
+mod session_steps;
+pub use session_steps::{SessionFile, SessionPlace, SessionStep, SessionSteps};
 mod cursor_index_instance;
 pub use cursor_index_instance::{authenticate as authenticate_cursor, open_cursor};
 mod chain_state;
@@ -2262,6 +2264,7 @@ pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
     check.row::<MessageRow>();
     check.row::<NamedCount>();
     parents::declared_rows(check);
+    session_steps::declared_rows(check);
     trace::declared_rows(check);
     revisions::declared_rows(check);
     tool_outcomes::declared_rows(check);

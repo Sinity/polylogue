@@ -95,6 +95,7 @@ pub(crate) mod rows;
 mod search;
 pub(crate) mod session_rows;
 pub(crate) mod statements;
+mod turn;
 pub(crate) use batch::{EventFacts, MessageFacts, ParsedChain, PreparedPart};
 pub use chain::Replacement;
 #[cfg(any(test, feature = "fixture"))]
@@ -1640,21 +1641,9 @@ impl IndexWriterThread {
     }
 
     fn run(&mut self, rx: &Receiver<IndexWriterMessage>) {
-        let mut flushes = Vec::new();
-        let mut summarize_waits = Vec::new();
-        let mut pending_counts = Vec::new();
-        let mut filled = false;
-        let mut recomputes = Vec::new();
-        let mut agains = Vec::new();
-        let mut summary_writes = Vec::new();
-        let mut search_writes = Vec::new();
-        let mut search_waits = Vec::new();
-        let mut coverage = Vec::new();
-        let mut live_clock = Vec::new();
         // The logs were truncated since the writer last had work.
         let mut idle_truncated = false;
-        // Work nobody waits for, held back while the index log is copied.
-        let mut held_back = std::collections::VecDeque::new();
+        let mut held_back = turn::HeldBack::new();
         loop {
             crate::activity::statements::explain_pending(&self.index);
             self.cache.sample_cache(&self.index);
@@ -1664,76 +1653,24 @@ impl IndexWriterThread {
             {
                 self.copying = None;
             }
-            let first = if !self.holds_back()
-                && let Some(first) = held_back.pop_front()
-            {
-                first
-            } else if self.holds_back() {
-                // Only the copy's end, or work somebody waits for, is acted on.
-                match rx.recv_timeout(BATCH_AGE) {
-                    Ok(first) => first,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                }
-            } else if let Some(batch) = &self.batch {
-                // An open batch commits once nothing more arrives.
-                match rx.recv_timeout(batch.wait()) {
-                    Ok(first) => first,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        self.commit_batch();
-                        continue;
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                }
-            } else if self.archive_behind {
-                // Catch up one interval per turn, yielding to queued work.
-                match rx.try_recv() {
-                    Ok(first) => first,
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {
-                        self.follow_and_report();
-                        continue;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
-                }
-            } else if idle_truncated {
-                match rx.recv() {
-                    Ok(first) => first,
-                    Err(_) => break,
-                }
-            } else {
-                // Idle, the write-ahead logs are truncated once
-                // (docs/operations.md, idle and steady-state work).
-                match rx.recv_timeout(IDLE_AFTER) {
-                    Ok(first) => first,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        while self.merge_row_keys() {}
-                        idle_truncated = true;
-                        self.restart_logs();
-                        crate::archive::shrink_memory(&self.index);
-                        continue;
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                }
+            let first = match self.next_message(rx, &mut held_back, &mut idle_truncated) {
+                turn::Next::Message(first) => first,
+                turn::Next::Nothing => continue,
+                turn::Next::Closed => break,
             };
             idle_truncated = false;
             let _busy: crate::timing::TimedStageTimer =
                 crate::timing::start_stage(crate::timing::TimedStage::Writer);
             let _doing: crate::activity::ActivityGuard = crate::activity::doing("writing");
-            let mut stopping = false;
             // The subscription remembers the commit even if the wake
             // could not enter a full queue. Do not let bulk replay keep
             // a newly stored input invisible until its last parse.
-            let mut follow_now = self.follow.try_recv().is_ok();
-            let mut parses_ended = false;
-            let mut group = Vec::new();
-            let mut rows = 0;
-            let mut bytes = 0;
-            let copying = self.holds_back();
-            let search_waited = self.search.has_waits();
+            let follow = self.follow.try_recv().is_ok();
+            let mut turn = turn::Turn::new(self.holds_back(), self.search.has_waits(), follow);
             // The rows this turn may take before the open batch's expected
             // log reaches [`BATCH_LOG_BYTES`]; the first group is taken all
             // the same.
-            let turn_rows = if self.log_per_row > 0.0 {
+            let most_rows = if self.log_per_row > 0.0 {
                 let batch_rows = self.batch.as_ref().map_or(0, |batch| batch.rows);
                 ((BATCH_LOG_BYTES as f64 / self.log_per_row) as usize)
                     .saturating_sub(batch_rows)
@@ -1741,393 +1678,20 @@ impl IndexWriterThread {
             } else {
                 ROWS_PER_TRANSACTION
             };
-            let mut copied = None;
-            // Nothing more was waiting when the turn's messages were taken.
-            let mut drained = false;
-            let mut push = |m: IndexWriterMessage,
-                            held_back: &mut std::collections::VecDeque<IndexWriterMessage>,
-                            group: &mut Vec<Rows>,
-                            rows: &mut usize,
-                            bytes: &mut u64| match m {
-                ordered @ (IndexWriterMessage::ParsesDrained
-                | IndexWriterMessage::Flush { .. }
-                | IndexWriterMessage::Summarize(..)
-                | IndexWriterMessage::FinishSearch(..))
-                    if copying
-                        && held_back.iter().any(|prior| {
-                            matches!(
-                                prior,
-                                IndexWriterMessage::Batch(_) | IndexWriterMessage::ReplaceChain(..)
-                            )
-                        }) =>
-                {
-                    held_back.push_back(ordered);
-                    false
-                }
-                IndexWriterMessage::Batch(parsed) if copying && parsed.waits != Waits::Reader => {
-                    held_back.push_back(IndexWriterMessage::Batch(parsed));
-                    false
-                }
-                IndexWriterMessage::SummaryWrite(write, false, reply)
-                    if copying && !write.is_waited_for() =>
-                {
-                    let m = IndexWriterMessage::SummaryWrite(write, false, reply);
-                    held_back.push_back(m);
-                    false
-                }
-                m @ IndexWriterMessage::SearchSettle(..) if copying && !search_waited => {
-                    held_back.push_back(m);
-                    false
-                }
-                IndexWriterMessage::LogCopied(done) => {
-                    copied = Some(done);
-                    false
-                }
-                IndexWriterMessage::Coverage(fact, reply) => {
-                    coverage.push((fact, reply));
-                    false
-                }
-                IndexWriterMessage::LiveClock(sessions, reply) => {
-                    live_clock.push((sessions, reply));
-                    false
-                }
-                // A chain's replacement waits for the copy of the log like
-                // the batches nobody waits for: written meanwhile, it would
-                // keep the log from starting over.
-                m @ IndexWriterMessage::ReplaceChain(..) if copying => {
-                    held_back.push_back(m);
-                    false
-                }
-                IndexWriterMessage::ReplaceChain(replaced) => {
-                    *rows += replaced.replacement.weight();
-                    *bytes += replaced.length;
-                    group.push(Rows::Replaced(replaced));
-                    true
-                }
-                IndexWriterMessage::Stop => {
-                    stopping = true;
-                    false
-                }
-                IndexWriterMessage::Follow => {
-                    follow_now = true;
-                    false
-                }
-                IndexWriterMessage::ParsesDrained => {
-                    parses_ended = true;
-                    false
-                }
-                IndexWriterMessage::Batch(parsed) => {
-                    for b in &parsed.batches {
-                        *rows += weight(b);
-                        *bytes += input_bytes(b);
-                    }
-                    group.push(Rows::Parsed(parsed));
-                    true
-                }
-                IndexWriterMessage::Flush {
-                    reply,
-                    search,
-                    archive_report,
-                } => {
-                    flushes.push((reply, search, archive_report));
-                    false
-                }
-
-                IndexWriterMessage::Summarize(reply, search) => {
-                    summarize_waits.push((reply, search));
-                    false
-                }
-                IndexWriterMessage::FinishSearch(reply) => {
-                    search_waits.push(reply);
-                    false
-                }
-                IndexWriterMessage::SummariesPending(reply) => {
-                    pending_counts.push(reply);
-                    false
-                }
-                IndexWriterMessage::Filled => {
-                    filled = true;
-                    false
-                }
-                IndexWriterMessage::Recompute(budget, reply) => {
-                    recomputes.push((budget, reply));
-                    false
-                }
-                IndexWriterMessage::Again(again, reply) => {
-                    agains.push((again, reply));
-                    false
-                }
-                IndexWriterMessage::SummaryWrite(write, waited_for, reply) => {
-                    summary_writes.push((write, waited_for, reply));
-                    false
-                }
-                IndexWriterMessage::SearchSettle(entries, reply) => {
-                    search_writes.push((entries, reply));
-                    false
-                }
-            };
-            if push(first, &mut held_back, &mut group, &mut rows, &mut bytes) {
-                // Take the rows ready now. The open transaction already
-                // combines overlapping work across turns.
-                while rows < turn_rows && bytes < BYTES_PER_TRANSACTION {
-                    let next = (!copying)
-                        .then(|| held_back.pop_front())
-                        .flatten()
-                        .or_else(|| rx.try_recv().ok());
-                    let Some(next) = next else {
-                        drained = true;
-                        break;
-                    };
-                    if !push(next, &mut held_back, &mut group, &mut rows, &mut bytes) {
-                        break;
-                    }
-                }
-            }
-            if let Some(done) = copied {
+            turn.fill(first, most_rows, rx, &mut held_back);
+            if let Some(done) = turn.copied.take() {
                 self.copying = None;
                 facts::log_copied(done.busy);
                 self.after_log_copy(done);
             }
-            if !group.is_empty() {
-                self.write_group(group);
+            if !turn.group.is_empty() {
+                self.write_group(std::mem::take(&mut turn.group));
             }
-            // A fold reads the unordered step's marks on another connection.
-            // Its acknowledgement, like a reader's, needs the outer commit.
-            for (mut write, waited_for, reply) in summary_writes.drain(..) {
-                let needs_commit = waited_for || write.precedes_folds() || write.is_waited_for();
-                let _doing: crate::activity::ActivityGuard =
-                    crate::activity::doing("writing session summaries");
-                let result = crate::summary::apply(&self.index, &write, &crate::summary::VERSIONS);
-                match &result {
-                    Ok(applied) => {
-                        if !write.precedes_folds() {
-                            for (row, applied) in write.session_rows().zip(&applied.accepted) {
-                                if *applied {
-                                    self.foreground_summaries.remove(&row);
-                                }
-                            }
-                        }
-                        if applied.accepted.iter().any(|&applied| applied) {
-                            self.after_commit(AfterCommit {
-                                content: true,
-                                ..AfterCommit::default()
-                            });
-                        }
-                    }
-                    Err(error) => self.after_failed_unit("session summaries", error, &[]),
-                }
-                // Moved on since it was read, and a pass asked for meanwhile
-                // may have left it out because this write held it.
-                let outdated = result
-                    .as_ref()
-                    .is_ok_and(|applied| applied.accepted.contains(&false));
-                let claims = std::mem::take(&mut write.claims);
-                // Counted once the outer transaction holding them commits.
-                let finished = match &result {
-                    Ok(applied) if write.finishes() => {
-                        applied.accepted.iter().filter(|ok| **ok).count() as u64
-                    }
-                    _ => 0,
-                };
-                let cache_update = result
-                    .as_ref()
-                    .ok()
-                    .and_then(|applied| applied.end_states(*write));
-                let end_states = Arc::clone(&self.summaries.end_states);
-                let publish_cache = move |lost: Option<&StoreError>| {
-                    if lost.is_none() {
-                        facts::summaries_finished(finished);
-                        if let Some(update) = cache_update {
-                            update(&mut end_states.locked());
-                        }
-                    }
-                    drop(claims);
-                };
-                if result.is_ok()
-                    && let Some(batch) = &mut self.batch
-                {
-                    if needs_commit {
-                        batch.waited_for = true;
-                        batch.owed.push(Box::new(move |lost| {
-                            publish_cache(lost);
-                            let result = match lost {
-                                Some(error) => Err(error.for_group_member()),
-                                None => result,
-                            };
-                            // The summary is committed or rolled back even if its worker exited.
-                            reply.send(result).ok();
-                        }));
-                        continue;
-                    }
-                    batch.owed.push(Box::new(publish_cache));
-                } else {
-                    publish_cache(None);
-                    if outdated && !self.filling() {
-                        self.ask_for_summaries();
-                    }
-                }
-                // A stopped summary worker no longer needs its answer.
-                reply.send(result).ok();
-            }
-            let search_waited = search_waited
-                || !search_waits.is_empty()
-                || summarize_waits.iter().any(|(_, search)| search.is_some())
-                || flushes.iter().any(|(_, search, _)| search.is_some());
-            if search_waited {
-                // Earlier settles held back during a log copy must run before
-                // settles collected on this turn, keeping each thread's order.
-                let mut released = Vec::new();
-                let mut i = 0;
-                while i < held_back.len() {
-                    if matches!(held_back[i], IndexWriterMessage::SearchSettle(..)) {
-                        if let Some(IndexWriterMessage::SearchSettle(entries, reply)) =
-                            held_back.remove(i)
-                        {
-                            released.push((entries, reply));
-                        }
-                    } else {
-                        i += 1;
-                    }
-                }
-                if !released.is_empty() {
-                    released.append(&mut search_writes);
-                    search_writes = released;
-                }
-            }
-            for (entries, reply) in search_writes.drain(..) {
-                let _doing: crate::activity::ActivityGuard =
-                    crate::activity::doing("settling search entries");
-                let (set, written) = *entries;
-                let result = crate::search::files::named(&self.index).and_then(|current| {
-                    if current.as_ref() == Some(&set) {
-                        crate::text_rows::settle_entries(&self.index, &written)
-                    } else {
-                        Ok(0)
-                    }
-                });
-                // Settled search text is a commit its readers see: status
-                // stops saying search text is pending.
-                match &result {
-                    Ok(applied) if *applied > 0 => {
-                        self.after_commit(AfterCommit {
-                            content: true,
-                            ..AfterCommit::default()
-                        });
-                    }
-                    Ok(_) => {}
-                    Err(error) => self.after_failed_unit("search entries", error, &[]),
-                }
-                if search_waited
-                    && result.is_ok()
-                    && let Some(batch) = &mut self.batch
-                {
-                    batch.waited_for = true;
-                }
-                search::answer_settle(result, reply, self.batch.as_mut().map(|b| &mut b.owed));
-            }
-            // The open batch stays open for more only while it holds
-            // catch-up groups and nothing in this turn needs its commit:
-            // every message below either waits for committed rows or
-            // writes a transaction of its own.
-            if self.unread_fill && self.batch.is_some() {
-                // Nobody waits to see the archive's commits.
-                self.archive_behind |= std::mem::take(&mut follow_now);
-            }
-            let waits = follow_now
-                || filled
-                || !(agains.is_empty()
-                    && recomputes.is_empty()
-                    && search_waits.is_empty()
-                    && summarize_waits.is_empty()
-                    && coverage.is_empty()
-                    && live_clock.is_empty()
-                    && flushes.is_empty());
-            // It stays open only for work nobody waits for, while more may
-            // come and it is neither old nor full.
-            let ended = self.batch.as_ref().is_some_and(|batch| {
-                stopping
-                    || batch.waited_for
-                    || parses_ended
-                    || waits
-                    || !batch.unwaited
-                    || (batch.continues && drained)
-                    || batch.idle()
-                    || batch.full(self.log_per_row)
-            });
-            if ended {
-                self.commit_batch();
-                follow_now |= self.unread_fill && self.archive_behind;
-            }
-            if follow_now {
-                self.follow_and_report();
-            }
-            for (again, reply) in agains.drain(..) {
-                // Requeue the work even if the requester disconnected.
-                reply.send(self.again(&again)).ok();
-            }
-            for (budget, reply) in recomputes.drain(..) {
-                let _doing: crate::activity::ActivityGuard =
-                    crate::activity::doing("recomputing an index group");
-                let result = self.recompute_step(budget);
-                if let Err(error) = &result {
-                    self.after_failed_unit("recompute", error, &[]);
-                }
-                // The unit has already settled independently of the waiter.
-                reply.send(result).ok();
-            }
-            if std::mem::take(&mut filled) {
-                self.end_fill(rx, &mut held_back);
-            }
-            for reply in pending_counts.drain(..) {
-                // The pending count is only for the requesting reader.
-                reply
-                    .send(
-                        self.index
-                            .scalar::<i64>("SELECT count(*) FROM summary_pending", [])
-                            .map(|n| n.max(0) as u64),
-                    )
-                    .ok();
-            }
-
-            for reply in search_waits.drain(..) {
-                self.finish_search(reply);
-            }
-            for (reply, search) in summarize_waits.drain(..) {
-                if let Some(search) = search {
-                    self.finish_search(search);
-                }
-                self.request_summary(summary_thread::SummaryWaiter::Summarize(reply));
-            }
-            for (fact, reply) in coverage.drain(..) {
-                // Record the walk even when its caller has disconnected.
-                reply.send(self.write_file_walk(*fact)).ok();
-            }
-            for (sessions, reply) in live_clock.drain(..) {
-                // Clock updates survive cancellation of the requesting reader.
-                reply.send(self.write_live_clock(&sessions)).ok();
-            }
-            if !flushes.is_empty()
-                && let Err(error) = self.follow_archive_fully()
-            {
-                self.following_failed(&error);
-            }
-            for (reply, search, archive_report) in flushes.drain(..) {
-                let mut report = std::mem::take(&mut self.report);
-                if let Some(archive_report) = archive_report {
-                    merge_report(&mut report, std::mem::take(&mut *archive_report.locked()));
-                }
-                if let Some(search) = search {
-                    self.finish_search(search);
-                    self.request_summary(summary_thread::SummaryWaiter::Flush(
-                        reply,
-                        Box::new(report),
-                    ));
-                    continue;
-                }
-                // Only the caller of this flush can receive its report.
-                reply.send(Ok(report)).ok();
-            }
-            if stopping {
+            self.apply_summaries(&mut turn);
+            self.settle_search(&mut turn, &mut held_back);
+            self.end_batch(&mut turn);
+            self.answer(turn.waiting, rx, &mut held_back);
+            if turn.stopping {
                 break;
             }
         }

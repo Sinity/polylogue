@@ -64,11 +64,23 @@ pub(crate) fn describe_stop(
     let query = (!context && matches!(stage.as_str(), "page" | "similarity"))
         .then(|| text.and_then(narrower))
         .flatten();
+    // A query of one session cannot be narrowed to one.
+    let one_session = !context && text.is_some_and(names_session);
     let hint = if let Some(query) = query {
         failure = failure.with_suggestion(command_surface::Suggestion::Query(query));
-        "restrict the query to a shorter time range or one session"
+        if one_session {
+            "restrict the query to a shorter time range"
+        } else {
+            "restrict the query to a shorter time range or one session"
+        }
     } else if crate::daemon::handler::may_lift_deadline(limit, text.is_some()) {
-        "rerun without a deadline (`deadline: null`; `--deadline none` on the command line), or narrow to one session"
+        if one_session {
+            "rerun without a deadline (`deadline: null`; `--deadline none` on the command line)"
+        } else {
+            "rerun without a deadline (`deadline: null`; `--deadline none` on the command line), or narrow to one session"
+        }
+    } else if one_session {
+        "narrow to a shorter time range"
     } else {
         RANKED_HINT
     };
@@ -178,6 +190,30 @@ fn slow_read(
             })
             .collect(),
     }
+}
+
+/// Whether every row of `query` is of a session it names.
+fn names_session(query: &str) -> bool {
+    use polylogue_query::ast::{ConditionKind, Source};
+    let Ok(parsed) = polylogue_query::parse(query) else {
+        return false;
+    };
+    let Source::Unit {
+        condition: Some(condition),
+        ..
+    } = &parsed.source
+    else {
+        return false;
+    };
+    polylogue_query::selection::top_level_refs(condition)
+        .iter()
+        .any(|condition| match &condition.kind {
+            ConditionKind::Match { field, .. } => {
+                field.eq_ignore_ascii_case("session") || field.eq_ignore_ascii_case("session.id")
+            }
+            ConditionKind::Reference { reference } => reference.starts_with("session:"),
+            _ => false,
+        })
 }
 
 pub(crate) fn narrower(query: &str) -> Option<String> {

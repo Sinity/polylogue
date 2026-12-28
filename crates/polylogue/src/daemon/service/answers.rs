@@ -216,6 +216,14 @@ pub(crate) fn context(
 ) -> Answer<crate::brief::BriefReply> {
     use polylogue_store::read::limit::ReadLimit;
     let is_advisory = matches!(ask, BriefRequest::Advisory { .. });
+    // What a hook is given becomes a delivery, which could not be recorded.
+    if for_hook && let Err(error) = d.archive.write_hold().admit() {
+        return if is_advisory {
+            advisory_silence()
+        } else {
+            store_error(&error)
+        };
+    }
     let ContextRead {
         reader,
         pending: pending_deliveries,
@@ -315,7 +323,9 @@ pub(crate) fn context(
             budget_tokens,
         )
         .map_err(|e| match &request_limit {
-            Some(limit) if limit.check().is_err() => {
+            Some(limit)
+                if limit.check().is_err() || matches!(e, StoreError::ReadDeadlineExceeded) =>
+            {
                 let text = match ask {
                     BriefRequest::Words { text, .. } => Some(text.as_str()),
                     _ => None,

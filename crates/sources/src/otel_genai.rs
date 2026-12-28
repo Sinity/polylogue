@@ -171,11 +171,7 @@ impl ExportParser for OtelGenAi {
         for _ in 0..self.refused_lines {
             records.record("line", &RecordOutcome::unreadable("malformed JSON line"));
         }
-        Ok(Some(ParseStep::whole(
-            Default::default(),
-            records.finish().map_err(|e| e.to_string())?,
-            length,
-        )))
+        ParseStep::begin(Default::default(), records, length)
     }
     fn item(
         &mut self,

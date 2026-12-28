@@ -5,6 +5,7 @@
 //! without its order, and its members are its keys without presentation.
 
 use super::OrderKey;
+use crate::query::units::PAGE_KEYS;
 use serde::Serialize;
 use serde::ser::SerializeMap;
 
@@ -64,7 +65,7 @@ impl Serialize for Statements {
             Some(rows) => {
                 map.serialize_entry("kind", "keyed")?;
                 map.serialize_entry("keys", &self.selected)?;
-                map.serialize_entry("rows", rows)?;
+                map.serialize_entry("rows", &rows.replace(PAGE_KEYS, ":page"))?;
                 map.serialize_entry("count", &self.count)?;
                 if let Some(members) = &self.members {
                     map.serialize_entry("members", members)?;
@@ -230,9 +231,10 @@ impl Statements {
     // entire unit table even though only a few rows need hydration.
     pub fn hydrate(&self, params: usize) -> Option<String> {
         self.hydration.as_ref().map(|rows| {
+            let keys = format!("?{}", params + 1);
             format!(
-                "SELECT found.* FROM json_each(?{}) selected CROSS JOIN ({rows}) found ON found._pk=selected.value",
-                params + 1,
+                "SELECT found.* FROM json_each({keys}) selected CROSS JOIN ({}) found ON found._pk=selected.value",
+                rows.replace(PAGE_KEYS, &keys)
             )
         })
     }

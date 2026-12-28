@@ -13,7 +13,7 @@ use std::sync::mpsc::{Sender, channel};
 use std::time::Duration;
 
 /// A session whose one message holds the tool output `body`.
-fn output_batch(name: &str, body: &str) -> Batch {
+pub(super) fn output_batch(name: &str, body: &str) -> Batch {
     let mut message = text_message(name, name, Role::Assistant, "", None);
     message.blocks = vec![crate::fixture::writer::result_block(
         "call",
