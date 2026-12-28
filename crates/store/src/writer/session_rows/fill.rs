@@ -11,13 +11,14 @@ use super::*;
 /// Statements resolved together.
 const RANGE: i64 = if cfg!(test) { 3 } else { 2_048 };
 
-/// The ranges of keys of the statement table `table`.
+/// The ranges of keys of the statement table `table` after `composed`.
 pub(in crate::writer) fn ranges(
     conn: &Connection,
     table: &str,
+    composed: i64,
 ) -> Result<impl Iterator<Item = (i64, i64)> + use<>> {
     let last: i64 = conn.scalar(&format!("SELECT coalesce(max(pk),0) FROM {table}"), [])?;
-    Ok((0..last)
+    Ok((composed..last)
         .step_by(RANGE as usize)
         .map(move |after| (after + 1, last.min(after + RANGE))))
 }

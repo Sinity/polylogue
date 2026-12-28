@@ -129,8 +129,10 @@ impl IndexWriterThread {
         resolve: fn(&Connection, (i64, i64)) -> Result<fill::Resolved<T>>,
         write: impl Fn(&mut fill::FillStep<'_, '_>, fill::Resolved<T>) -> Result<()>,
     ) -> std::result::Result<(), StepFailed> {
-        let ranges = Steps::new(&self.index, INDEX_WRITER, "index start")
-            .step("ranges", fill::ranges(&self.index, table))?;
+        let steps = Steps::new(&self.index, INDEX_WRITER, "index start");
+        let mut composed =
+            steps.step("ranges", unread_fill::composed_through(&self.index, table))?;
+        let ranges = steps.step("ranges", fill::ranges(&self.index, table, composed))?;
         let mut resolved = InOrder::new(workers, ranges, resolve);
         loop {
             let mut next = Steps::new(&self.index, INDEX_WRITER, "index start")
@@ -149,6 +151,9 @@ impl IndexWriterThread {
                     }
                     next = resolved.next(context.tx)?;
                 }
+                // Ranges follow one another without a gap.
+                composed += statements;
+                unread_fill::set_composed_through(context.tx, table, composed)?;
                 step.finish()
             })?;
             self.between_fill_steps(rx, held_back);

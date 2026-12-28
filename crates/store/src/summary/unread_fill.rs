@@ -20,9 +20,36 @@ const STORING: &str = "storing";
 
 /// The end of the fill began to compose. A batch now composes what it
 /// changes, as in any index: a row composed already would otherwise stay
-/// after the statements it came from were withdrawn. An end that was
-/// stopped starts over, and writes nothing where the rows are right.
+/// after the statements it came from were withdrawn. So a range composed
+/// once stays right, and an end that was stopped goes on after the last
+/// one ([`composed_through`]).
 const COMPOSING: &str = "composing";
+
+/// The statement tables composed range by range. The index's meta names
+/// for each the last key whose range is composed.
+const COMPOSED: [(&str, &str); 2] = [
+    ("message_parse", "unread_fill_composed_message_parse"),
+    ("event_parse", "unread_fill_composed_event_parse"),
+];
+
+fn composed_key(table: &str) -> &'static str {
+    let named = COMPOSED.iter().find(|(name, _)| *name == table);
+    named.expect("a table composed by ranges").1
+}
+
+/// The last key of `table` whose statements are composed; 0 for none.
+pub(crate) fn composed_through(index: &Connection, table: &str) -> Result<i64> {
+    crate::meta_get(index, composed_key(table))?.map_or(Ok(0), |last| {
+        last.parse().map_err(|error| {
+            crate::StoreError::stored_data(format!("the end of a composed range: {error}"))
+        })
+    })
+}
+
+/// Records it, in the transaction that writes the rows.
+pub(crate) fn set_composed_through(tx: &Connection, table: &str, last: i64) -> Result<()> {
+    crate::meta_set(tx, composed_key(table), last.to_string())
+}
 
 /// Whether batches leave what they change to the end of the fill.
 pub(crate) fn storing(index: &Connection) -> Result<bool> {
@@ -126,7 +153,13 @@ pub(crate) fn finish(tx: &Connection) -> Result<()> {
         tx.execute_batch(declaration("TRIGGER", name, "\nEND;"))?;
     }
     crate::search::prose::queue::refill(tx)?;
-    tx.execute("DELETE FROM main.meta WHERE key = ?1", [UNREAD_FILL])?;
+    for key in COMPOSED
+        .map(|(_, key)| key)
+        .into_iter()
+        .chain([UNREAD_FILL])
+    {
+        tx.execute("DELETE FROM main.meta WHERE key = ?1", [key])?;
+    }
     crate::log!(
         info,
         "writer: the ended fill marked {} sessions in {:.3} s",
