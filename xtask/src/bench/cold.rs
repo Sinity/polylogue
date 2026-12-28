@@ -25,6 +25,7 @@
 //! with its index, every chain marked as parsed by another parser (the state
 //! a parser version change leaves), and times the daemon's catch-up to
 //! converged.
+use super::answers;
 use super::daemon::{self, Client};
 use super::results::{self, Figures, Results};
 use super::sample::Sample;
@@ -102,6 +103,10 @@ pub struct ColdArgs {
     /// Keep the finished archive and home beside the results.
     #[arg(long)]
     pub keep_archive: bool,
+    /// Once the daemon has caught up, leave it alone this long and record
+    /// what it spends with nothing to do.
+    #[arg(long, default_value_t = 0, conflicts_with_all = ["within_unit", "window_seconds", "reads_per_minute"])]
+    pub idle_seconds: u64,
 }
 
 #[derive(Debug, Clone, clap::Args)]
@@ -1487,6 +1492,7 @@ pub fn run(
         limits,
         wrapper,
     )?;
+    results::begin(&run.out, &run.id)?;
     // A reindex and a reparse start from stored originals alone, including
     // stored exports. A reparse keeps the index they were parsed into.
     let reparse = match start {
@@ -1786,6 +1792,11 @@ pub fn run(
         }
     };
     let end_seconds = started.elapsed().as_secs_f64();
+    let idle = (outcome == "completed" && args.idle_seconds > 0).then(|| {
+        let before = unit.accounting();
+        thread::sleep(Duration::from_secs(args.idle_seconds));
+        unit.accounting().since(before)
+    });
     stop.store(true, Ordering::Relaxed);
     // Close the measurement window before requesting shutdown. Finish any
     // probe already in flight on the serving daemon and keep its result.
@@ -1851,6 +1862,21 @@ pub fn run(
     .filter(|bytes| *bytes > 0);
     accounting_figures(&mut figures, accounting, instructions, input_bytes);
     memory_figures(&mut figures, memory_events);
+    if let Some(idle) = idle {
+        let number = |bytes: Option<u64>| bytes.map(|bytes| bytes as f64);
+        figures.work("idle.cpu_seconds", idle.cpu_seconds);
+        figures.work("idle.read_bytes", number(idle.read_bytes));
+        figures.work("idle.written_bytes", number(idle.written_bytes));
+    }
+    // The most the archive took at any poll, with what was removed later.
+    figures.work(
+        "archive_peak_bytes",
+        observations
+            .iter()
+            .map(|o| o.archive_files.values().sum::<u64>())
+            .max()
+            .map(|bytes| bytes as f64),
+    );
     if let Some((files, input)) = observations
         .last()
         .map(|o| &o.archive_files)
@@ -2026,6 +2052,15 @@ pub fn run(
         );
         eprintln!("slow writer statement took at least {seconds:.2}s across executions: {sql}");
     }
+    if args.idle_seconds > 0 {
+        conditions["idle_seconds"] = json!(args.idle_seconds);
+    }
+    let answers = if settled {
+        let file = run.out.join(format!("{}.answers", run.id));
+        answers::write(&run.archive.join("index/index.db"), &file)?
+    } else {
+        Value::Null
+    };
     let results = Results {
         workload,
         run: run.id.clone(),
@@ -2056,6 +2091,7 @@ pub fn run(
             "restarts": restarts,
             "reads": reads,
             "probes": probes,
+            "answers": answers,
             "sessions_by_origin": observations.last().map(|o| o.origins.clone()),
             "final_status": last_status,
             "opening_steps": unit::opening_stages(&since(0)),

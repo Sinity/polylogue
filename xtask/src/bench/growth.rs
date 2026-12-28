@@ -10,7 +10,7 @@ use std::process::Command;
 pub struct GrowthArgs {
     /// Families whose test names contain one of these; all without any.
     pub tests: Vec<String>,
-    /// The largest size. Sizes start at 10 and grow tenfold.
+    /// The largest size. Sizes start at 10 and grow tenfold up to it.
     #[arg(long, default_value_t = 10_000, value_parser = clap::value_parser!(u64).range(100..))]
     pub largest: u64,
     /// Directory for the run's results.

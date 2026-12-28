@@ -105,14 +105,36 @@ impl Results {
         fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let path = dir.join(format!("{}.json", self.run));
         let text = serde_json::to_vec_pretty(&self.to_json()).map_err(|e| e.to_string())?;
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .and_then(|mut file| std::io::Write::write_all(&mut file, &text))
+        // The file takes its name whole, so a stopped run leaves no part.
+        let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+        std::io::Write::write_all(&mut file, &text)
+            .map_err(|e| e.to_string())
+            .and_then(|()| {
+                file.persist_noclobber(&path)
+                    .map_err(|e| e.error.to_string())
+            })
             .map_err(|e| format!("{}: {e}", path.display()))?;
+        let begun = begun(dir, &self.run);
+        if begun.exists() {
+            fs::remove_file(&begun).map_err(|e| format!("{}: {e}", begun.display()))?;
+        }
         Ok(path)
     }
+}
+
+/// What marks a run that has begun and has no results file yet.
+fn begun(dir: &Path, run: &str) -> PathBuf {
+    dir.join(format!("{run}.{BEGUN}"))
+}
+
+/// The extension of that mark.
+pub const BEGUN: &str = "unfinished";
+
+/// Marks `run` as begun. Its results file takes the mark away, so a run that
+/// was killed cannot be passed over in its directory.
+pub fn begin(dir: &Path, run: &str) -> Result<(), String> {
+    let begun = begun(dir, run);
+    fs::write(&begun, "").map_err(|e| format!("{}: {e}", begun.display()))
 }
 
 /// A results file as `bench compare` reads it.
@@ -120,6 +142,8 @@ impl Results {
 pub struct BenchResults {
     pub final_status: Value,
     pub reads: Value,
+    /// What `answers::write` recorded.
+    pub answers: Value,
     pub path: PathBuf,
     pub workload: String,
     pub sample: Value,
@@ -172,6 +196,7 @@ pub fn read(path: &Path) -> Result<BenchResults, String> {
     Ok(BenchResults {
         reads: json!({"answered": reads["answered"], "failed": reads["failed"]}),
         final_status: value["detail"]["final_status"].clone(),
+        answers: value["detail"]["answers"].clone(),
         path: path.to_owned(),
         workload: value["workload"].as_str().unwrap_or_default().to_owned(),
         sample: value["sample"].clone(),

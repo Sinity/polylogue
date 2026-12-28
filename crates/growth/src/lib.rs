@@ -151,17 +151,22 @@ pub const SMALL: &[u64] = &[10, 100, 1_000];
 pub const OUT: &str = "POLYLOGUE_GROWTH_OUT";
 pub const LARGEST: &str = "POLYLOGUE_GROWTH_LARGEST";
 
-/// The sizes of this run: each ten times the one before.
+/// The sizes of this run: each ten times the one before, then the largest.
 pub fn sizes() -> Vec<u64> {
     let largest = std::env::var(LARGEST)
         .ok()
         .map(|text| text.parse::<u64>().expect("a size"));
     match largest {
         None => SMALL.to_vec(),
-        Some(largest) => std::iter::successors(Some(10), |size| Some(size * 10))
-            .take_while(|size| *size <= largest)
-            .collect(),
+        Some(largest) => sizes_to(largest),
     }
+}
+
+fn sizes_to(largest: u64) -> Vec<u64> {
+    std::iter::successors(Some(10), |size: &u64| size.checked_mul(10))
+        .take_while(|size| *size < largest)
+        .chain([largest])
+        .collect()
 }
 
 impl Family<'_> {

@@ -27,12 +27,9 @@ fn every_declared_file_and_group_loads() {
         .unwrap();
 }
 
-/// The numbered SQL files under `directory` of `schema/`.
-fn numbered(directory: &str) -> usize {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("src/schema")
-        .join(directory);
-    std::fs::read_dir(path)
+/// The numbered SQL files in `directory`, counted as `nix/build.nix` does.
+fn numbered(directory: &Path) -> usize {
+    std::fs::read_dir(directory)
         .unwrap()
         .filter(|entry| {
             let name = entry.as_ref().unwrap().file_name();
@@ -42,12 +39,24 @@ fn numbered(directory: &str) -> usize {
         .count()
 }
 
-/// The release tools count the numbered files and read `index/rules.json`;
-/// both say what this build does.
+/// The index groups of this build whose files in `index` are not as many as
+/// it runs.
+fn miscounted(index: &Path) -> Vec<&'static str> {
+    GROUPS
+        .iter()
+        .filter(|group| numbered(&index.join(group.name)) != group.steps.len())
+        .map(|group| group.name)
+        .collect()
+}
+
+/// The release states the number of numbered files (`durable` and `index` in
+/// its `formats.json`) and `index/rules.json` (`rebuild`); they say what this
+/// build does.
 #[test]
 fn the_files_and_rules_the_release_tools_read_are_this_builds() {
+    let schema = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/schema");
     for file in ARCHIVE_FILES {
-        assert_eq!(numbered(file.schema.name()), file.steps.len());
+        assert_eq!(numbered(&schema.join(file.schema.name())), file.steps.len());
     }
     let rules: BTreeMap<String, u32> =
         serde_json::from_str(include_str!("index/rules.json")).unwrap();
@@ -55,14 +64,28 @@ fn the_files_and_rules_the_release_tools_read_are_this_builds() {
         rules,
         GROUPS.iter().map(|g| (g.name.to_owned(), g.rule)).collect()
     );
+    assert!(miscounted(&schema.join("index")).is_empty());
+}
+
+/// A file too many or too few in a group is found, and one without a number
+/// is not a step.
+#[test]
+fn a_group_with_another_number_of_files_is_found() {
+    let index = tempfile::tempdir().unwrap();
     for group in GROUPS {
-        assert_eq!(
-            numbered(&format!("index/{}", group.name)),
-            group.steps.len(),
-            "{}",
-            group.name
-        );
+        let directory = index.path().join(group.name);
+        std::fs::create_dir(&directory).unwrap();
+        for step in 1..=group.steps.len() {
+            std::fs::write(directory.join(format!("{step:04}-step.sql")), "").unwrap();
+        }
+        std::fs::write(directory.join("files.sql"), "").unwrap();
     }
+    assert!(miscounted(index.path()).is_empty());
+    let parse = GROUPS.iter().find(|group| group.name == "parse").unwrap();
+    let next = format!("parse/{:04}-next.sql", parse.steps.len() + 1);
+    std::fs::write(index.path().join(next), "").unwrap();
+    std::fs::remove_file(index.path().join("live/0001-step.sql")).unwrap();
+    assert_eq!(miscounted(index.path()), ["parse", "live"]);
 }
 
 /// The text of each `CHECK (…)` constraint in `sql`, parentheses balanced.
