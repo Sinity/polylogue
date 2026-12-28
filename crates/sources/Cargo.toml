@@ -26,6 +26,7 @@ url = "2.5"
 workspace-hack = { version = "0.1", path = "../workspace-hack" }
 
 [dev-dependencies]
+polylogue-growth.workspace = true
 tempfile.workspace = true
 proptest.workspace = true
 

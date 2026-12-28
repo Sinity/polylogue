@@ -1,0 +1,136 @@
+about = "An archive left for an empty one while tools go on writing comes back whole, once, and sends nothing"
+
+# What must come back, by hand:
+#   morning   two messages before the cut, one after it
+#   hooks     e1, then e2 and e3, which are equal but for their IDs: three
+#   again     e1 once more under its own ID: nothing new
+#   late      a hook that waits for a session whose transcript comes last
+#   never     a hook of a session without any transcript
+#   capture   a browser conversation and the image it shows
+#   claim, brief   authored before the cut; brief was delivered
+#   later     authored in the new archive
+
+[[file]]
+name = "morning"
+at = ".claude/projects/-proj/morning.jsonl"
+claude = [
+  { user = "m1", session = "morning", says = "why is the build slow" },
+  { assistant = "m2", session = "morning", says = "the linker runs twice" },
+  { user = "m3", session = "morning", says = "fix it" },
+]
+
+[[file]]
+name = "hooks"
+at = ".local/state/polylogue/hooks/4242.ndjson"
+hooks = [
+  { id = "01a0f1c0-0000-7000-8000-000000000001", at_ns = "1790856000000000000", event = "SessionStart", session = "morning", payload = { cwd = "/proj" } },
+  { id = "01a0f1c0-0000-7000-8000-000000000002", at_ns = "1790856001000000000", event = "PreToolUse", session = "morning", payload = { tool_name = "Bash", tool_input = { command = "make" } } },
+  { id = "01a0f1c0-0000-7000-8000-000000000003", at_ns = "1790856001000000000", event = "PreToolUse", session = "morning", payload = { tool_name = "Bash", tool_input = { command = "make" } } },
+  { id = "01a0f1c0-0000-7000-8000-000000000004", at_ns = "1790856002000000000", event = "SessionStart", session = "late", payload = { cwd = "/proj" } },
+  { id = "01a0f1c0-0000-7000-8000-000000000005", at_ns = "1790856003000000000", event = "SessionStart", session = "never", payload = { cwd = "/proj" } },
+]
+
+[[file]]
+name = "again"
+at = ".local/state/polylogue/hooks/4243.ndjson"
+hooks = [
+  { id = "01a0f1c0-0000-7000-8000-000000000001", at_ns = "1790856000000000000", event = "SessionStart", session = "morning", payload = { cwd = "/proj" } },
+]
+
+[[file]]
+name = "capture"
+at = ".local/state/polylogue/browser-capture/chatgpt/fixture-50343e7ded1c.json"
+asset = "restore-while-live/capture.json"
+
+[[file]]
+name = "image"
+at = ".local/state/polylogue/browser-capture/chatgpt/held.pfile"
+asset = "restore-while-live/image.pfile"
+
+[[file]]
+name = "late"
+at = ".claude/projects/-proj/late.jsonl"
+claude = [
+  { user = "l1", session = "late", says = "are you there" },
+]
+
+[[note]]
+name = "claim"
+about = "message:claude-code:m2"
+text = "the linker runs twice because of the second binary"
+
+[[note]]
+name = "later"
+about = "session:claude-code:late"
+text = "answered in the new archive"
+
+[[brief]]
+name = "brief"
+session = "claude-code:morning"
+text = "yesterday the build took nine minutes"
+
+[[way]]
+name = "left while a session goes on, the export last"
+steps = [
+  { write = { file = "morning", lines = 2 } }, { write = { file = "hooks" } }, { write = { file = "capture" } }, { write = { file = "image" } }, "store",
+  { author = "claim" }, { author = "brief" },
+  "leave_archive",
+  { held_at = { point = "write.archive_commit", write = { file = "morning" } } },
+  { author = "later" }, { write = { file = "again" } }, "store",
+  "bring_authored", "bring_authored",
+  { write = { file = "late" } }, "store",
+]
+
+[[way]]
+name = "the export first and in pieces, a line cut inside a record"
+steps = [
+  { write = { file = "hooks", lines = 3 } }, { write = { file = "morning", lines = 1, bytes = 9 } }, { author = "claim" }, { author = "brief" },
+  "leave_archive",
+  { bring_fails_at = "import.before_authored_restore" }, { bring_fails_at = "import.after_authored_restore" }, "bring_authored",
+  { write = { file = "late" } }, "store",
+  { write = { file = "again" } }, { write = { file = "hooks" } }, { fails_at = { point = "write.index_commit" } },
+  { write = { file = "image" } }, "store", { write = { file = "capture" } },
+  { write = { file = "morning" } }, "store",
+]
+
+[[way]]
+name = "the import and a store are killed"
+steps = [
+  { write = { file = "morning" } }, { write = { file = "hooks" } }, { author = "claim" }, { author = "brief" },
+  "leave_archive",
+  { killed_at = { point = "segment.after_sync" } },
+  { bring_killed_at = "import.before_authored_restore" }, { bring_killed_at = "import.after_authored_restore" }, "bring_authored",
+  { write = { file = "capture" } }, { write = { file = "image" } }, { write = { file = "late" } }, { write = { file = "again" } },
+  { killed_at = { point = "capture.after_commit" } }, "store",
+]
+
+[facts]
+sessions = ["claude-code:morning", "claude-code:late", "chatgpt:fixture"]
+waiting = ["claude-code:never"]
+notes = [
+  "message:claude-code:m2: the linker runs twice because of the second binary",
+  "session:claude-code:late: answered in the new archive",
+]
+briefs = ["claude-code:morning: yesterday the build took nine minutes"]
+
+[[facts.session]]
+id = "claude-code:morning"
+texts = ["why is the build slow", "the linker runs twice", "fix it"]
+events = ["hook_session_start", "hook_pre_tool_use", "hook_pre_tool_use"]
+
+[[facts.session]]
+id = "claude-code:late"
+texts = ["are you there"]
+events = ["hook_session_start"]
+
+[[facts.session]]
+id = "claude-code:never"
+events = ["hook_session_start"]
+
+[[facts.session]]
+id = "chatgpt:fixture"
+title = "Attachment example"
+texts = ["Caption this image."]
+
+[facts.counts]
+messages = 5

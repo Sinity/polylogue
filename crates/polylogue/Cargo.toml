@@ -40,7 +40,7 @@ git-identity.workspace = true
 shared-signals.workspace = true
 signal-delivery.workspace = true
 zbus = { version = "5", default-features = false, features = ["tokio"] }
-toml = "1.1"
+toml.workspace = true
 
 jiff.workspace = true
 libc.workspace = true
@@ -75,6 +75,7 @@ workspace-hack = { version = "0.1", path = "../workspace-hack" }
 
 [dev-dependencies]
 hex.workspace = true
+polylogue-growth.workspace = true
 polylogue-model = { workspace = true, features = ["fixture"] }
 polylogue-query = { workspace = true, features = ["fixture"] }
 zip.workspace = true

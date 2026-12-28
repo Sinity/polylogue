@@ -2,6 +2,7 @@ use super::*;
 use rusqlite::params;
 use std::io::{Read, Seek, SeekFrom};
 
+mod growth;
 mod kept_segment;
 
 struct Fixture {
@@ -19,7 +20,9 @@ impl Fixture {
         let catalog = dir.path().join("inputs.db");
         let created = Connection::open(&catalog).unwrap();
         created.pragma_update(None, "journal_mode", "wal").unwrap();
-        created.execute_batch(crate::schema::INPUTS.base).unwrap();
+        created
+            .execute_batch(&crate::schema::INPUTS.steps.concat())
+            .unwrap();
         drop(created);
         let conn = Connection::open_in_memory().unwrap();
         conn.execute("ATTACH DATABASE ?1 AS inputs", [catalog.to_str().unwrap()])
@@ -44,6 +47,13 @@ impl Fixture {
     }
     fn add_group<'a>(
         &self,
+        rows: impl IntoIterator<Item = (u64, u64, u64, &'a [u8])>,
+    ) -> Vec<BlobHash> {
+        self.add_group_to(1, rows)
+    }
+    fn add_group_to<'a>(
+        &self,
+        chain: i64,
         rows: impl IntoIterator<Item = (u64, u64, u64, &'a [u8])>,
     ) -> Vec<BlobHash> {
         let rows: Vec<_> = rows.into_iter().collect();
@@ -85,7 +95,7 @@ impl Fixture {
         let tx = self.conn.unchecked_transaction().unwrap();
         for ((at, length, blob_offset, _), extent) in rows.iter().zip(&group.extents) {
             crate::blobs::insert_extent(&tx, extent).unwrap();
-            tx.execute("INSERT INTO inputs.extent(input,chain,chain_offset,length,blob,blob_offset,commit_number) VALUES ('input',1,?1,?2,?3,?4,1)",params![*at as i64,*length as i64,extent.hash.0.as_slice(),*blob_offset as i64]).unwrap();
+            tx.execute("INSERT INTO inputs.extent(input,chain,chain_offset,length,blob,blob_offset,commit_number) VALUES ('input',?5,?1,?2,?3,?4,1)",params![*at as i64,*length as i64,extent.hash.0.as_slice(),*blob_offset as i64,chain]).unwrap();
         }
         crate::blobs::record_committed_end(&tx, &crate::paths::segment_name(1), group.end).unwrap();
         tx.commit().unwrap();
@@ -106,6 +116,9 @@ impl Fixture {
 
     fn load(&self, length: u64) -> StoredChain {
         self.try_load(length).unwrap()
+    }
+    fn load_chain(&self, chain: i64, length: u64) -> StoredChain {
+        StoredChain::load_on(&self.conn, &self.catalog(), "input", chain, 0..length).unwrap()
     }
 }
 

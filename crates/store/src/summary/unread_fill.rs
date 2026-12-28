@@ -220,12 +220,12 @@ fn declaration(what: &str, name: &str, end: &str) -> &'static str {
     let start = format!("CREATE {what} {name}");
     crate::schema::groups::GROUPS
         .iter()
-        .find_map(|group| {
-            let (at, _) = group
-                .sql
+        .flat_map(|group| group.steps)
+        .find_map(|sql| {
+            let (at, _) = sql
                 .match_indices(&start)
-                .find(|(at, _)| group.sql[at + start.len()..].starts_with(char::is_whitespace))?;
-            let sql = &group.sql[at..];
+                .find(|(at, _)| sql[at + start.len()..].starts_with(char::is_whitespace))?;
+            let sql = &sql[at..];
             Some(&sql[..sql.find(end)? + end.len()])
         })
         .expect("a table group declares everything a fill leaves out")

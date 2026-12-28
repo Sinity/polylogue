@@ -1,0 +1,33 @@
+about = "An export that is imported twice, or killed while its rows are stored and asked again, shows each conversation once"
+
+[[file]]
+name = "export"
+at = "exports/conversations.json"
+json = [
+  { id = "first", conversation_id = "first", title = "A first question", create_time = 1772353200, update_time = 1772353260, current_node = "first-2", mapping = { first-1 = { id = "first-1", children = ["first-2"], message = { id = "first-1", author = { role = "user" }, create_time = 1772353200, content = { content_type = "text", parts = ["how long does it take"] } } }, first-2 = { id = "first-2", parent = "first-1", children = [], message = { id = "first-2", author = { role = "assistant" }, create_time = 1772353260, content = { content_type = "text", parts = ["about an hour"] } } } } },
+  { id = "second", conversation_id = "second", title = "A second question", create_time = 1772356800, update_time = 1772356800, current_node = "second-1", mapping = { second-1 = { id = "second-1", children = [], message = { id = "second-1", author = { role = "user" }, create_time = 1772356800, content = { content_type = "text", parts = ["and the other one"] } } } } },
+]
+
+[[way]]
+name = "imported twice"
+steps = [{ import = "export" }, { import = "export" }]
+
+[[way]]
+name = "killed while its rows are stored, then asked again twice"
+steps = [{ import_killed_at = { file = "export", point = "import.rows" } }, { import = "export" }, { import = "export" }]
+
+[facts]
+sessions = ["chatgpt:first", "chatgpt:second"]
+
+[[facts.session]]
+id = "chatgpt:first"
+title = "A first question"
+texts = ["how long does it take", "about an hour"]
+
+[[facts.session]]
+id = "chatgpt:second"
+title = "A second question"
+texts = ["and the other one"]
+
+[facts.counts]
+messages = 3

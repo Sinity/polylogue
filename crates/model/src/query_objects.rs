@@ -310,30 +310,6 @@ fn metadata_hash(tag: &str, value: &impl Serialize) -> Result<crate::BlobHash, s
         .map_err(serde::ser::Error::custom)
 }
 
-stored_names! {
-    /// Why a record of an earlier form could not be brought to this one. Its
-    /// original bytes are kept.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum Unreadable {
-        /// The record is damaged or of a form no release wrote.
-        Damaged => "damaged",
-        /// The query names something that is gone, so it has no text now.
-        NoText => "no_text",
-        /// The declarations changed, so its text is another query now.
-        OtherMeaning => "other_meaning",
-    }
-}
-
-impl std::fmt::Display for Unreadable {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Damaged => "its record is damaged",
-            Self::NoText => "it uses a unit or field that no longer exists",
-            Self::OtherMeaning => "its text means something else in this version",
-        })
-    }
-}
-
 /// Composition is recorded in semantic query coordinates, not mutable names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "how", rename_all = "snake_case", deny_unknown_fields)]

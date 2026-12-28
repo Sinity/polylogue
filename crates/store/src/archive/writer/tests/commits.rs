@@ -729,13 +729,7 @@ fn imported_on_two_archives() -> Vec<Vec<String>> {
             ),
             1
         );
-        assert_eq!(
-            rows(
-                &w.archive,
-                "SELECT count(*) FROM inputs.chain WHERE agrees_with_chain IS NULL AND agrees_through = 0"
-            ),
-            1
-        );
+        assert_eq!(rows(&w.archive, "SELECT count(*) FROM inputs.chain"), 1);
         let conn = inputs(&w.archive);
         let mut statement = conn
             .prepare(

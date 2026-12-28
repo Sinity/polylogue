@@ -32,7 +32,7 @@ For related edits, combine cases in a warm checkout, for example `cargo xtask te
 
 Select the package and target first. A name filter alone can still build unrelated binaries. With `-p polylogue`, use `--lib` to skip the CLI executable and end-to-end harness for unit tests. Use `--test e2e` for the process tests. Cargo builds the executable those tests launch from the same package. Reducing `--build-jobs` limits concurrent compilation, but a single large test crate can still need several GiB. Check the job's peak and available memory before setting a tighter job limit.
 
-The arguments are those of `cargo nextest run`: `-p` takes a package name or a quoted glob, `--exclude` goes with `--workspace`, `-E` chooses tests within the packages, and without a package every one is selected. `--changed` (against `origin/master`) or `--base REF` keeps the tests that the changes since the merge base, including local ones, can affect. `--build-jobs` and `--test-threads` limit resources. `--partition hash:K/N` runs one shard, and an empty shard passes. `cargo xtask scenarios` selects the real-daemon integration target. See [Testing](testing.md) for fixtures and test design.
+The arguments are those of `cargo nextest run`: `-p` takes a package name or a quoted glob, `--exclude` goes with `--workspace`, `-E` chooses tests within the packages, and without a package every one is selected. `--changed` (against `origin/master`) or `--base REF` keeps the tests that the changes since the merge base, including local ones, can affect. `--build-jobs` and `--test-threads` limit resources. `--partition hash:K/N` runs one shard, and an empty shard passes. `cargo xtask scenarios` selects the real-daemon integration target. `cargo xtask scenarios --case NAME` runs one case file of `examples/cases`, and builds only after a code change. See [Testing](testing.md) for fixtures and test design.
 
 Run `cargo fmt --all` and stage the formatted files. The commit hook checks staged whitespace and Rust formatting, including partial staging and renames.
 
@@ -71,7 +71,7 @@ host runs `cargo xtask check` in a clean checkout in the locked Nix shell.
 It supplies `DEVKIT_TEST_BASE` for the merge check. Polylogue checks for ignored errors first, before formatting, generated files,
 workspace-hack, schema history and any package checks. It skips
 quick Nix and extension checks only for nonempty diffs confined to Rust
-files under `crates/` and `xtask/` (excluding store schema snapshots) and
+files under `crates/` and `xtask/` and
 Markdown under `docs/`. It builds the affected test targets and runs the affected safety
 cases selected by `MERGE_TESTS` in `xtask/src/main.rs`. These cover archive
 integrity, faults, schema changes, activation and recovery. Keep new safety

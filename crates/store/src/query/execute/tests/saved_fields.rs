@@ -964,70 +964,6 @@ fn last_is_a_search_word() {
 }
 
 #[test]
-fn recorded_unit_objects_execute_with_original_hash_and_body() {
-    let fixture: Value = serde_json::from_str(include_str!(
-        "../../../schema/tests/fixtures/recorded-unit-objects.json"
-    ))
-    .unwrap();
-    assert_eq!(
-        fixture["source_revision"],
-        "a548c4e667ac2dfe4bf601fedfc9b6fb6299e26d"
-    );
-    let mut f = WriterArchive::new();
-    session(&mut f, "test:parent");
-    f.note(
-        "note",
-        None,
-        Some("retained interpretation"),
-        "session:test:parent",
-    );
-    for (n, record) in fixture["objects"].as_array().unwrap().iter().enumerate() {
-        let original = record["original_json"].as_str().unwrap();
-        let object = crate::schema::query_text::tests::present(original);
-        assert_eq!(object.id.to_string(), record["hash"].as_str().unwrap());
-        let stored = std::slice::from_ref(&object);
-        let plan = polylogue_query::plan::rerun(stored, Default::default()).unwrap();
-        assert_eq!(plan.query_object().unwrap(), object);
-        // The recorded object is kept as it arrived, before the saved name
-        // whose definition re-prepares its text names it.
-        f.writer
-            .archive()
-            .query_objects(vec![object.clone()], None)
-            .unwrap();
-        f.saved_query(&format!("recorded-{n}"), &plan);
-        let pool = f.reads().unwrap();
-        let reader = pool.reader().unwrap();
-        let restored = reader
-            .query_object(&object.id.to_string())
-            .unwrap()
-            .unwrap();
-        assert_eq!(restored, object);
-        let restored_plan = polylogue_query::plan::rerun(&[restored], Default::default()).unwrap();
-        let program = crate::query::lower(&restored_plan, &all_columns_options()).unwrap();
-        let mut got = reader.query_rows(&program).unwrap();
-        for row in &mut got {
-            present(&program, row).unwrap();
-        }
-        let named = reader
-            .prepare_query_plan(&format!("query:recorded-{n}"), &all_columns_options())
-            .unwrap();
-        assert!(named.definitions().iter().any(|d| d.query_id == object.id));
-        let named_program = reader.lower_plan(&named, &all_columns_options()).unwrap();
-        let mut named_rows = reader.query_rows(&named_program).unwrap();
-        for row in &mut named_rows {
-            present(&named_program, row).unwrap();
-        }
-        assert_eq!(
-            named_rows, got,
-            "current named reader executes the original object"
-        );
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[0]["value"], "retained interpretation");
-        assert_eq!(restored_plan.query_id(), object.id);
-    }
-}
-
-#[test]
 fn here_matches_worktrees_and_the_repository() {
     let mut f = WriterArchive::new();
     for (id, cwd, root) in [
@@ -1591,10 +1527,8 @@ fn runs_lists_the_native_begin_completion_and_reopened_record() {
 
 #[test]
 fn original_kept_bodies_retain_their_recorded_units_and_reference_columns() {
-    let original: Value = serde_json::from_str(include_str!(
-        "../../../schema/tests/fixtures/recorded-unit-objects.json"
-    ))
-    .unwrap();
+    let original: Value =
+        serde_json::from_str(include_str!("fixtures/saved-result-bodies.json")).unwrap();
     let fixture = WriterArchive::new();
     for record in original["saved_results"].as_array().unwrap() {
         let id = record["id"].as_str().unwrap();

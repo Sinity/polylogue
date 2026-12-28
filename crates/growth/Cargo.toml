@@ -1,0 +1,15 @@
+[package]
+name = "polylogue-growth"
+description = "Shows that the cost of an operation grows as its size does, beside an answer computed another way"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc.workspace = true
+serde_json.workspace = true
+workspace-hack = { version = "0.1", path = "../workspace-hack" }
+
+[lints]
+workspace = true

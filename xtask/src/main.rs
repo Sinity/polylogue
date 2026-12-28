@@ -1,4 +1,5 @@
 mod bench;
+mod cases;
 mod development;
 mod nix;
 mod schema_history;
@@ -44,8 +45,14 @@ enum Cli {
     /// Build every test binary and run Clippy without running any test:
     /// the warm target that new checkouts copy.
     Warm,
-    /// The end-to-end tests: the real daemon, CLI and MCP server.
-    Scenarios,
+    /// The end-to-end tests: the real daemon, CLI and MCP server. With
+    /// `--case`, case files instead.
+    Scenarios {
+        /// Run this case of `examples/cases`, or `all`. The program that runs
+        /// them is built only when the code has changed.
+        #[arg(long, value_name = "NAME")]
+        case: Vec<String>,
+    },
     /// The checkout's daemon, standalone, in a sandbox on a scratch root:
     /// nothing of the caller's environment reaches it, and its web reader
     /// has a free port. Prints where it serves and the CLI script that
@@ -59,7 +66,7 @@ enum Cli {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Check that schema numbers move forward from `--base` to HEAD,
+    /// Check that stored layouts only move forward from `--base` to HEAD,
     /// or at every first-parent transition of a landing queue batch.
     SchemaHistory {
         #[arg(long, required_unless_present = "staging", conflicts_with = "staging")]
@@ -112,7 +119,7 @@ fn build_tests(run: &mut Run) -> devkit::Result {
 // Nextest filters cases after building and listing the affected targets.
 // Keep the safety suites and recovery cases spread across other modules.
 const MERGE_TESTS: &str = concat!(
-    "test(/(^|::)(faults|verify|storage_failures|segments|archive|blobs|authored_records|atomic_write|corpus)::/) | ",
+    "test(/(^|::)(faults|verify|cases|storage_failures|segments|archive|blobs|authored_records|atomic_write|corpus)::/) | ",
     "test(/schema|migrat|upgrade|activat|integrity|corrupt|durab|backup|restor|recover/) | ",
     "test(/crash|restart|reopen|interrup|roll_?back|kill|uncommitted|checkpoint/) | ",
     "test(/damag|torn_|truncat|failed_sync|sync_failure|failed_write|failed_final_spool/)",
@@ -190,13 +197,12 @@ fn base_arguments(reference: Option<&str>) -> Vec<String> {
 
 // Quick Nix checks package the extension with the current revision. A
 // revision change alone does not affect its checks. Keep unknown inputs,
-// flake/toolchain changes and release format snapshots on the full path.
+// flake/toolchain changes and the numbered SQL files on the full path.
 fn needs_nix_and_extension(files: &[String]) -> bool {
     files.is_empty()
         || files.iter().any(|file| {
             !((file.ends_with(".rs")
-                && (file.starts_with("crates/") || file.starts_with("xtask/"))
-                && !file.starts_with("crates/store/src/schema/snapshots/"))
+                && (file.starts_with("crates/") || file.starts_with("xtask/")))
                 || (file.starts_with("docs/") && file.ends_with(".md")))
         })
 }
@@ -396,9 +402,10 @@ fn main() -> ExitCode {
             let tests = build_tests(run);
             clippy(run).and(tests)
         }),
-        Cli::Scenarios => run("scenarios", &[], |run| {
+        Cli::Scenarios { case } if case.is_empty() => run("scenarios", &[], |run| {
             test(run, &["-p", "polylogue", "--test", "e2e"].map(String::from))
         }),
+        Cli::Scenarios { case } => run("scenarios", &case, |run| cases::run(run, &case)),
         Cli::Test { args } if args == ["--no-run"] => run("test", &args, build_tests),
         Cli::Test { args } => run("test", &args, |run| test(run, &args)),
         Cli::SchemaHistory { base, staging } => {

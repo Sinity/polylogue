@@ -1,4 +1,5 @@
 use super::*;
+mod growth;
 mod split;
 use command_surface::{OperationDeclarations, OperationSpec, RunnableRequest, ToolFamily};
 use polylogue_model::{

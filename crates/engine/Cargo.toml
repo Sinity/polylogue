@@ -6,6 +6,10 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+# Files outside the package that named tests read (docs/testing.md).
+[package.metadata.devkit.read-by-tests]
+"../../examples/cases" = ["every_case_file_gives_its_facts"]
+
 [dependencies]
 hex.workspace = true
 crossbeam-channel.workspace = true

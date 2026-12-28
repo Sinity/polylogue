@@ -9,13 +9,17 @@ fn home() -> (tempfile::TempDir, HomePaths) {
 }
 
 fn created(paths: &HomePaths, schema: ArchiveSchema) -> Connection {
-    let conn = Connection::open_in_memory().unwrap();
-    attach_writable(&conn, paths, schema).unwrap();
     let file = crate::schema::ARCHIVE_FILES
         .into_iter()
         .find(|file| file.schema == schema)
         .unwrap();
-    crate::schema::archive_file::open(&conn, file, None, &ArchiveId("a".repeat(32))).unwrap();
+    let id = ArchiveId("a".repeat(32));
+    crate::schema::archive_file::inspect(&schema.path(paths), file, false, &id)
+        .unwrap()
+        .finish(&id)
+        .unwrap();
+    let conn = Connection::open_in_memory().unwrap();
+    attach_writable(&conn, paths, schema).unwrap();
     conn
 }
 

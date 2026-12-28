@@ -2309,6 +2309,7 @@ dependencies = [
  "mimalloc",
  "percent-encoding",
  "polylogue-engine",
+ "polylogue-growth",
  "polylogue-model",
  "polylogue-query",
  "polylogue-reading",
@@ -2401,6 +2402,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "polylogue-growth"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde_json",
+ "workspace-hack",
+]
+
+[[package]]
 name = "polylogue-model"
 version = "0.1.0"
 dependencies = [
@@ -2410,6 +2420,7 @@ dependencies = [
  "command-surface",
  "hex",
  "jiff",
+ "polylogue-growth",
  "proptest",
  "pulldown-cmark",
  "query-language",
@@ -2470,6 +2481,7 @@ dependencies = [
  "http",
  "jiff",
  "maud",
+ "polylogue-growth",
  "polylogue-model",
  "pulldown-cmark",
  "schemars",
@@ -2500,6 +2512,7 @@ dependencies = [
  "hex",
  "memchr",
  "percent-encoding",
+ "polylogue-growth",
  "polylogue-model",
  "proptest",
  "query-language",
@@ -2529,6 +2542,7 @@ dependencies = [
  "jiff",
  "libc",
  "memmap2",
+ "polylogue-growth",
  "polylogue-model",
  "polylogue-query",
  "polylogue-sandbox",
@@ -2574,13 +2588,16 @@ dependencies = [
  "command-surface",
  "crossbeam-channel",
  "libc",
+ "notify",
  "polylogue-engine",
  "polylogue-model",
  "polylogue-sandbox",
  "polylogue-store",
  "rusqlite",
+ "serde",
  "serde_json",
  "tempfile",
+ "toml",
  "workspace-hack",
  "zstd",
 ]
@@ -4808,6 +4825,7 @@ dependencies = [
  "hashed-blobs",
  "libc",
  "notify",
+ "polylogue-growth",
  "polylogue-model",
  "polylogue-sandbox",
  "polylogue-sources",

@@ -1,0 +1,188 @@
+{
+ "stream": {
+  "after": [],
+  "outcome": "accepted",
+  "says": "three hooks, the first two equal byte for byte: three occurrences, two blobs",
+  "counts": {
+   "accepted": 3
+  }
+ },
+ "stream-again": {
+  "after": [
+   "stream"
+  ],
+  "outcome": "repeated",
+  "says": "the same file twice",
+  "counts": {
+   "repeated": 3
+  }
+ },
+ "repartitioned": {
+  "after": [
+   "stream"
+  ],
+  "outcome": "accepted",
+  "says": "the same entries in another order and grouping, one more entry, and a blob nothing names",
+  "counts": {
+   "accepted": 1,
+   "repeated": 3
+  }
+ },
+ "assembled": {
+  "after": [],
+  "outcome": "accepted",
+  "says": "three original files as one stream: every byte kept, and where each range was found",
+  "counts": {
+   "accepted": 1
+  }
+ },
+ "continued": {
+  "after": [
+   "stream"
+  ],
+  "outcome": "accepted",
+  "says": "archive B appends to the chain archive A started",
+  "counts": {
+   "accepted": 1
+  }
+ },
+ "continued-alone": {
+  "after": [],
+  "outcome": "missing",
+  "says": "the pack it requires was never imported",
+  "counts": {
+   "missing": 1
+  }
+ },
+ "conflicting": {
+  "after": [
+   "stream"
+  ],
+  "outcome": "conflicting",
+  "says": "entry 2 of archive A with other bytes: both are kept",
+  "counts": {
+   "repeated": 1,
+   "conflicting": 1
+  }
+ },
+ "flipped-blob": {
+  "after": [],
+  "outcome": "corrupt",
+  "says": "one bit of the first blob's frame",
+  "counts": {}
+ },
+ "flipped-manifest": {
+  "after": [],
+  "outcome": "corrupt",
+  "says": "one bit of the manifest's frame",
+  "counts": {}
+ },
+ "flipped-foot": {
+  "after": [],
+  "outcome": "corrupt",
+  "says": "one bit of the manifest hash in the foot",
+  "counts": {}
+ },
+ "cut-short": {
+  "after": [],
+  "outcome": "malformed",
+  "says": "the last byte is missing, so there is no foot",
+  "counts": {}
+ },
+ "head-only": {
+  "after": [],
+  "outcome": "malformed",
+  "says": "a head and nothing else",
+  "counts": {}
+ },
+ "other-version": {
+  "after": [],
+  "outcome": "malformed",
+  "says": "version 2 in the head",
+  "counts": {}
+ },
+ "unknown-feature": {
+  "after": [],
+  "outcome": "malformed",
+  "says": "it needs a feature no reader of version 1 knows",
+  "counts": {}
+ },
+ "unknown-field": {
+  "after": [],
+  "outcome": "malformed",
+  "says": "a manifest field this version does not define",
+  "counts": {}
+ },
+ "uncovered-bytes": {
+  "after": [],
+  "outcome": "malformed",
+  "says": "bytes no part of the manifest covers",
+  "counts": {}
+ },
+ "blob-twice": {
+  "after": [],
+  "outcome": "malformed",
+  "says": "one blob in the catalog twice",
+  "counts": {}
+ },
+ "entry-twice": {
+  "after": [],
+  "outcome": "malformed",
+  "says": "one entry in the pack twice",
+  "counts": {}
+ },
+ "entry-left-out": {
+  "after": [],
+  "outcome": "malformed",
+  "says": "the cut covers entry 2, which is not there",
+  "counts": {}
+ },
+ "wrong-count": {
+  "after": [],
+  "outcome": "malformed",
+  "says": "three entries counted as two",
+  "counts": {}
+ },
+ "extent-past-blob": {
+  "after": [],
+  "outcome": "malformed",
+  "says": "an extent one byte longer than its blob",
+  "counts": {}
+ },
+ "extents-do-not-tile": {
+  "after": [],
+  "outcome": "malformed",
+  "says": "a step five bytes longer than its extents",
+  "counts": {}
+ },
+ "gap-in-chain": {
+  "after": [],
+  "outcome": "malformed",
+  "says": "a step that starts one byte after its chain's end",
+  "counts": {}
+ },
+ "stamp-does-not-rise": {
+  "after": [],
+  "outcome": "malformed",
+  "says": "two entries of one archive with one stamp",
+  "counts": {}
+ },
+ "blob-left-out": {
+  "after": [],
+  "outcome": "missing",
+  "says": "an entry names a blob that no pack holds",
+  "counts": {}
+ },
+ "false-length": {
+  "after": [],
+  "outcome": "malformed",
+  "says": "a blob that says it decodes to 2 GiB",
+  "counts": {}
+ },
+ "wrong-name": {
+  "after": [],
+  "outcome": "corrupt",
+  "says": "a whole blob under another blob's name",
+  "counts": {}
+ }
+}

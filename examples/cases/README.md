@@ -1,0 +1,72 @@
+# Cases
+
+Each `NAME.toml` here is a test: files a tool wrote, ways they reach the
+archive, and what a reader is then shown. The facts are written by hand from
+the files and the documentation, never copied from an answer.
+
+```sh
+cargo xtask scenarios --case NAME   # or: --case all
+```
+
+The program behind that command reads the case files when it runs, so a change
+here needs no build. It lies in the checkout's Cargo target directory as
+`debug/polylogue-case` and also runs by itself: `polylogue-case NAME`. It
+refuses to run when the code has changed since it was built (`--as-built`
+runs it still) and hides the engine's log (`--log` shows it). The test
+`every_case_file_gives_its_facts` runs every case in the ordinary suite.
+
+A case is always delivered with each file whole, in pieces with the last file
+first and a restart (unless `pieces = false`), in each of its own `way`s, and
+at last from the stored bytes with the files gone. Every way must show the
+facts, and a second pass over unchanged files must read and store nothing.
+
+## Format
+
+An unknown key, a repeated name, a file here that no case reads and a session
+without facts are errors.
+
+- `about`: what the case shows, in a sentence.
+- `[[file]]`: `name`, `at` (its path under the home) and its contents, once:
+  `text`, `asset` (a file beside the case), `json`, `json_lines`, `claude`
+  (`{ user = ID, session, says }` or `{ assistant = ID, session, says }`) or
+  `hooks` (`{ id, at_ns, event, session, provider, payload }`). With
+  `after = NAME` the contents follow those of an earlier entry. A second
+  entry with the same `at` is the file saved later. A file under `exports/`
+  is imported.
+- `[[note]]` (`name`, `about`, `text`) and `[[brief]]` (`name`, `session`,
+  `text`): what is written into the archive itself, at its step or when the
+  files are complete. A brief was sent and delivered.
+- `[[way]]`: `name`, `chunk` (the most one part of a parse reads) and `steps`.
+  - `"store"`, `"restart"`, `"rebuild"`, `"older_parser"`, `"new_index"`,
+    `"new_index_fails_once"`, `"fails_once"`
+  - `{ write = { file, lines, bytes } }` writes on up to the first `lines`
+    lines and `bytes` bytes more, or to the end. The same form:
+    `write_during_parse`, `write_during_reparse`, `write_during_new_index`,
+    `gives_way`, `stops_during_parse`, `truncate`, `truncate_during_parse`.
+  - `{ rewrite = NAME }`, and so `recreate`, `recreate_during_parse`, `remove`,
+    `compress`, `unreadable`, `future_time`, `import`, `import_interrupted`.
+  - `{ fails_at = { point, skip } }`: a store that fails at a fault point
+    declared in `crates/store/src/fault.rs`. `{ killed_at = { point, skip } }`:
+    a store in a process that is killed there. `{ held_at = { point, skip,
+    write } }`: a store held there while a file grows. `{ new_index_killed_at =
+    { point, skip } }`: a new index beside the serving one, in a process that
+    is killed. A point that is not reached is a failure.
+  - `{ import = NAME }` may come in any order and more than once.
+    `{ import_killed_at = { file, point, skip } }`: that import, in a process
+    that is killed. It is asked again later in the way, or at its end.
+  - `{ append_lines = { file, from, to } }` writes the lines after the first
+    `from` one at a time and stores each before the next.
+  - `{ shows = N }` changes nothing: N sessions with a transcript are shown.
+  - `{ author = NAME }` writes a note or a brief. `"leave_archive"` exports
+    what was authored and goes on in an empty archive over the same files; a
+    read of the archive that was left is a failure. `"bring_authored"`
+    imports the export, and fails if a brief could then be sent again.
+    `{ bring_fails_at = POINT }` and `{ bring_killed_at = POINT }` stop that
+    import, which must then be asked again.
+- `[facts]`: `sessions` (every one with a transcript) and `waiting` (every one
+  known only from events).
+  `notes` (`"ABOUT: TEXT"`) and `briefs` (`"SESSION: TEXT"`) list what was
+  authored, in the order of its time.
+- `[[facts.session]]`: `id` and any of `title`, `texts`, `with_parents`,
+  `events`.
+- `[facts.counts]`: `messages`, `tool_calls`, `events`.

@@ -67,9 +67,8 @@ fn every_declared_statement_prepares_and_names_its_struct_fields() {
     // under that name on a `:memory:` main, as the vector handle opens it.
     let vectors_file = dir.path().join("vectors.db");
     let created = rusqlite::Connection::open(&vectors_file).unwrap();
-    created.execute_batch(crate::schema::VECTORS.base).unwrap();
-    for addition in crate::schema::VECTORS.additions {
-        created.execute_batch(addition).unwrap();
+    for step in crate::schema::VECTORS.steps {
+        created.execute_batch(step).unwrap();
     }
     drop(created);
     let embeddings = rusqlite::Connection::open_in_memory().unwrap();

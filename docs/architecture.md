@@ -187,7 +187,7 @@ holds three directories, the run state, the tool-database comparison cache and t
 
 | Path | Holds | Can be rebuilt from |
 |---|---|---|
-| `archive/` | everything that cannot be recomputed: `archive.json` (the archive's identity, mode and the format of each file), `inputs.db`, `authored.db`, `queries.db`, `vectors.db`, and `segments/` | nothing: it is the source |
+| `archive/` | everything that cannot be recomputed: `archive.json` (the archive's identity, mode and which files it has), `inputs.db`, `authored.db`, `queries.db`, `vectors.db`, and `segments/` | nothing: it is the source |
 | `index/` | `index.db` and the generation it selects, containing the catalog, content and search files; `vectors/`, the mapped search form of the stored vectors | the archive |
 | `scratch/` | work files: prepared encodings before they are stored (`staging/`), an export's scan while it is parsed | nothing needed; emptied at open |
 | `run-state.json` | each machine's last completed walk of its watched folders, as the daemon's runs saw it | the next walk; it is not a function of the archive, so it is not in the index. A missing or damaged file reads as empty, and a backup of `archive/` does not hold it |
@@ -227,7 +227,7 @@ idempotent and a stop between steps leaves a state the next start completes
 The index (`index/index.db`) is one SQLite file, so that a chain's parse rows,
 the session rows composed from them, the texts they name and the chain's
 state commit in one transaction. Its tables are in groups, each with its own
-identity, so a release that changes one group recomputes that group alone
+version, so a release that changes one group recomputes that group alone
 ([index groups](#the-indexs-table-groups)). The search files beside it (the
 prose index and the full-text files of tool output, [search](search.md#index-maintenance))
 are named by the index and replaced with it.
@@ -317,7 +317,7 @@ meta holds the archive's identity and the commit numbers of `inputs.db` and
 |---|---|
 | none | creates the empty current index, every group present and empty, and catch-up fills it newest first, a large backlog in a second index beside it |
 | of another archive, or past its archive's commit numbers (an archive put back from an older copy) | sets it aside and starts from an empty index, with the reason in `status` |
-| a group whose identity differs from this build's | recomputes that group and the groups that depend on it, while the others serve ([index groups](#the-indexs-table-groups)) |
+| a group with another rule than this build's | recomputes that group and the groups that depend on it, while the others serve ([index groups](#the-indexs-table-groups)) |
 | current | serves it, and catch-up takes in what the archive committed after it |
 
 A new index is created empty in its own directory under `index/`.
@@ -704,10 +704,10 @@ inside one transaction.
 
 ### The index's table groups
 
-The index's tables are in groups. Each group has its SQL and a rule version
-kept beside the code that writes it; the pair is the group's identity,
-recorded in the index's meta. A release changes what a group needs, and the
-open path does only that work:
+The index's tables are in groups. Each group has numbered SQL files and a
+rule version for what the code beside it writes. The index's meta records
+the rule and how many of the files it has. A release changes what a group
+needs, and the open path does only that work:
 
 | Group | Holds | Depends on |
 |---|---|---|
@@ -729,10 +729,10 @@ What a change costs:
 | `spawn_cards` alone | SQLite resolves existing links against transcript lines in the opening transaction | down for the restart, no messages reparsed |
 | the `work_indexes` group alone | SQLite builds the indexes from existing summaries in the opening transaction | down for the restart, no summaries queued |
 | a session summary rule | that summary is computed again for every session, newest first | sessions show without that value until computed; replies say so |
-| a group's tables or what its rows mean (its SQL or its rule version) | the group and the groups that depend on it are ordinarily emptied and recomputed, newest first | the other groups serve; replies name what is missing |
-| the `base` or the `parse` group | rebuilding the index: catch-up from empty, in a new index file | sessions appear newest first as their rows commit |
-| a table added to an archive file | added in place at open; stored rows are untouched | down for the restart |
-| anything else in an archive file | not done: archive files only gain tables, indexes and nullable columns | — |
+| a table, index or column added to a group (its next SQL file) | SQLite adds it in the opening transaction | down for the restart, nothing recomputed |
+| what a group's rows mean (its rule version) | the group and the groups that depend on it are ordinarily emptied and recomputed, newest first | the other groups serve; replies name what is missing |
+| the rule of the `base` or the `parse` group | rebuilding the index: catch-up from empty, in a new index file | sessions appear newest first as their rows commit |
+| the next SQL file of an archive file | run at open in one transaction with the file's new version | down for the restart |
 
 A message statement is keyed by input, chain, and the message and
 conversation the source names, so two ChatGPT conversations that name the

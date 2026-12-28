@@ -1,0 +1,51 @@
+about = "Hook events wait for their session, and two equal invocations stay two"
+
+[[file]]
+name = "hooks"
+at = ".local/state/polylogue/hooks/4242.ndjson"
+hooks = [
+  { id = "01a0f1c0-0000-7000-8000-000000000001", at_ns = "1790856000000000000", event = "SessionStart", session = "late", payload = { cwd = "/proj" } },
+  # The same tool, input and time under two IDs: two invocations.
+  { id = "01a0f1c0-0000-7000-8000-000000000002", at_ns = "1790856001000000000", event = "PreToolUse", session = "late", payload = { tool_name = "Bash", tool_input = { command = "ls" } } },
+  { id = "01a0f1c0-0000-7000-8000-000000000003", at_ns = "1790856001000000000", event = "PreToolUse", session = "late", payload = { tool_name = "Bash", tool_input = { command = "ls" } } },
+  # A session no transcript ever names.
+  { id = "01a0f1c0-0000-7000-8000-000000000004", at_ns = "1790856002000000000", event = "SessionStart", session = "never", payload = { cwd = "/proj" } },
+]
+
+# The second equal line, sent again under the ID it already has.
+[[file]]
+name = "sent-again"
+at = ".local/state/polylogue/hooks/4243.ndjson"
+hooks = [
+  { id = "01a0f1c0-0000-7000-8000-000000000003", at_ns = "1790856001000000000", event = "PreToolUse", session = "late", payload = { tool_name = "Bash", tool_input = { command = "ls" } } },
+]
+
+[[file]]
+name = "transcript"
+at = ".claude/projects/-proj/late.jsonl"
+claude = [
+  { user = "u1", session = "late", says = "list the files" },
+  { assistant = "a1", session = "late", says = "two files" },
+]
+
+[[way]]
+name = "the transcript arrives last, after a restart"
+steps = [{ write = { file = "hooks" } }, "store", "restart", { write = { file = "sent-again" } }, "store", { write = { file = "transcript" } }, "store"]
+
+[facts]
+sessions = ["claude-code:late"]
+waiting = ["claude-code:never"]
+
+[[facts.session]]
+id = "claude-code:late"
+texts = ["list the files", "two files"]
+events = ["hook_session_start", "hook_pre_tool_use", "hook_pre_tool_use"]
+
+[[facts.session]]
+id = "claude-code:never"
+texts = []
+events = ["hook_session_start"]
+
+[facts.counts]
+messages = 2
+events = 4

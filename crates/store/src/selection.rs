@@ -582,6 +582,8 @@ impl Reader<'_> {
                     None => BTreeMap::new(),
                 };
             for (name, version) in versions {
+                // Tables added to a group under one rule change no row.
+                let version = version.get("rule").unwrap_or(&version);
                 basis.insert(format!("derivation {name}"), version.to_string());
             }
         }

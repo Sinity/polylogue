@@ -6,6 +6,8 @@ use polylogue_model::{
 };
 use rusqlite::params;
 
+mod growth;
+
 fn session(id: &str) -> Session {
     Session::new(SessionId::parse(id).unwrap(), SessionKind::Main)
 }

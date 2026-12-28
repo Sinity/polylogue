@@ -149,8 +149,7 @@ fn the_daemon_refuses_an_archive_in_another_format_and_leaves_it_unchanged() {
     let stderr =
         daemon_refusal_of_inputs(|conn| conn.execute_batch("DROP TABLE revision").unwrap());
     assert!(
-        stderr
-            .contains("inputs.db has a schema this Polylogue build cannot reach by adding tables"),
+        stderr.contains("inputs.db does not have the tables of its version 1"),
         "{stderr}"
     );
 }

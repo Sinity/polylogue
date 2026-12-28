@@ -337,9 +337,6 @@ impl ArchiveLock {
             StoreError::stored_data("this archive owner already attempted to open")
         })?;
         metadata::check_layout(&archive.paths)?;
-        step("clearing scratch");
-        clear_directory(&archive.paths.scratch_dir())?;
-        fs::create_dir_all(archive.paths.staging_dir())?;
         let mut json = metadata::open(&archive.paths)?;
         // Stored bytes without their record: `inputs.db` was lost or left out
         // of a restore. A new record would treat them as an uncommitted tail
@@ -353,50 +350,42 @@ impl ArchiveLock {
             }
             .into());
         }
+        // Every file is accepted before any is created or advanced, so a
+        // refusal leaves the archive as it was.
+        step("checking the archive files");
+        let files = schema::ARCHIVE_FILES
+            .into_iter()
+            .map(|file| {
+                schema::archive_file::inspect(
+                    &file.schema.path(&archive.paths),
+                    file,
+                    json.files.contains(&file.schema),
+                    &json.archive_id,
+                )
+                .map(|inspected| (file.schema, inspected))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        step("clearing scratch");
+        clear_directory(&archive.paths.scratch_dir())?;
+        fs::create_dir_all(archive.paths.staging_dir())?;
         fs::create_dir_all(archive.paths.segments_dir())?;
-        let mut changed = false;
-        for file in schema::ARCHIVE_FILES {
-            let recorded = json.formats.get(file.schema);
-            step(if recorded != 0 && recorded < file.format() {
-                "converting an archive file to this version's format"
+        let mut created = false;
+        for (schema, inspected) in files {
+            step(if inspected.is_older() {
+                "adding this version's tables to an archive file"
             } else {
-                "opening and checking an archive file"
+                "opening an archive file"
             });
-            // A file archive.json records was lost; making it again empty
-            // would hide the loss.
-            if recorded != 0 && !file.schema.path(&archive.paths).try_exists()? {
-                return Err(StoreError::stored_data(format!(
-                    "archive.json names {}.db at format {recorded}, but the file is missing; \
-                     put archive/ back from the backup it was taken with",
-                    file.schema.name()
-                )));
+            if schema == crate::source::ArchiveSchema::Authored && !json.files.contains(&schema) {
+                create_checksummed(&schema.path(&archive.paths))?;
             }
-            if recorded == 0 && file.schema == crate::source::ArchiveSchema::Authored {
-                create_checksummed(&file.schema.path(&archive.paths))?;
-            }
-            let conn = Connection::open_in_memory()?;
-            // Closing the check must not copy a serving archive's committed
-            // log into its file; the writers checkpoint between turns.
-            conn.set_db_config(
-                rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
-                true,
-            )?;
-            crate::source::attach_unopened(&conn, &archive.paths, file.schema)?;
-            let format = schema::archive_file::open(
-                &conn,
-                file,
-                (recorded != 0).then_some(recorded),
-                &json.archive_id,
-            )?;
-            if file.schema == crate::source::ArchiveSchema::Inputs {
+            let conn = inspected.finish(&json.archive_id)?;
+            if schema == crate::source::ArchiveSchema::Inputs {
                 ensure_cursor_key(&conn)?;
             }
-            if format != recorded {
-                json.formats.set(file.schema, format);
-                changed = true;
-            }
+            created |= json.files.insert(schema);
         }
-        if changed {
+        if created {
             metadata::write(&archive.paths, &json)?;
         }
         let replacement = if let Some(directory) = prepared {
@@ -459,7 +448,7 @@ impl Archive {
 /// authenticate an older cursor before refusing its generation.
 fn ensure_cursor_key(conn: &Connection) -> Result<()> {
     let exists: bool = conn.scalar(
-        "SELECT EXISTS (SELECT 1 FROM inputs.meta WHERE key = 'cursor_key')",
+        "SELECT EXISTS (SELECT 1 FROM meta WHERE key = 'cursor_key')",
         [],
     )?;
     if !exists {
@@ -467,7 +456,7 @@ fn ensure_cursor_key(conn: &Connection) -> Result<()> {
         let mut key = [0; 32];
         File::open("/dev/urandom")?.read_exact(&mut key)?;
         conn.execute(
-            "INSERT INTO inputs.meta (key, value) VALUES ('cursor_key', ?1)",
+            "INSERT INTO meta (key, value) VALUES ('cursor_key', ?1)",
             [hex::encode(key)],
         )?;
     }

@@ -15,6 +15,7 @@ notify.workspace = true
 polylogue-model.workspace = true
 polylogue-sandbox.workspace = true
 polylogue-sources.workspace = true
+polylogue-growth.workspace = true
 polylogue-testkit.workspace = true
 rusqlite.workspace = true
 serde_json.workspace = true

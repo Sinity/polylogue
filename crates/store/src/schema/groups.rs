@@ -1,49 +1,52 @@
-//! The index's table groups. Each group's identity is its normalized SQL and
-//! its rule version, kept in meta `group_versions`. Opening compares them
-//! and drops and recreates a group whose identity differs, with the groups
-//! that depend on it, queueing their recompute in meta `recompute_queue`.
-//! A changed `base` or `parse` group starts an empty generation. Ordinary
-//! catch-up fills it from accepted originals before publication.
+//! The index's table groups. Each group's version, kept in meta
+//! `group_versions`, is its rule and how many of its numbered SQL files the
+//! index has. Opening compares them. Files the index lacks under the same
+//! rule run in place and keep every row. Another rule drops and recreates the
+//! group with the groups that depend on it, queueing their recompute in meta
+//! `recompute_queue`. Another rule of `base` or `parse` starts an empty
+//! generation, which ordinary catch-up fills from accepted originals before
+//! publication.
 //!
 //! The session rows are in the `parse` group: the row of a message or event
 //! holds the statement it is shown from, so the rows cannot be made again
 //! from other tables, only by parsing the chains again.
-use super::{FORMAT_ID, declared_rows, schema_rows, statement};
+use super::{INDEX_ID, declared_rows, schema_rows};
 use crate::Result;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 // Rule versions. Raise one when the code named beside it changes what the
-// group's rows mean, or when the group's SQL changes:
-// `schema::tests::evolution::every_recorded_schema_snapshot_opens_with_this_build`
-// refuses an SQL change under the same rule.
-/// `schema.rs`: a change starts the index empty.
-pub const BASE_VERSION: u32 = 2;
+// group's rows mean, or when its tables change in a way another numbered file
+// cannot reach with the rows kept. `index/rules.json` states them for the
+// release tools.
+/// The keys every other group refers to: a change starts the index empty.
+pub const BASE_VERSION: u32 = 1;
 /// `writer/parses.rs`, `content.rs`, `writer/compose.rs`, `writer/session_rows.rs`:
 /// the layout of parse rows and content groups, and how session rows are
 /// composed, including active paths, duplicates and transcript layout.
 /// A change to a single parser moves its origin's version instead.
-pub const PARSE_ROWS_VERSION: u32 = 19;
+pub const PARSE_ROWS_VERSION: u32 = 1;
 /// `summary.rs`: the summary tables; each independently invalidated session
 /// summary keeps its own version there, the ordered summaries one together.
-pub const SUMMARY_TABLES_VERSION: u32 = 7;
+pub const SUMMARY_TABLES_VERSION: u32 = 1;
 /// `places.rs`: how statements about directories compose over time.
 pub const PLACES_VERSION: u32 = 1;
 /// `summary/live.rs`: what live events make of running sessions.
-pub const LIVE_VERSION: u32 = 2;
+pub const LIVE_VERSION: u32 = 1;
 /// `writer/capture.rs`, `stored_chains.rs`: what catch-up takes from
 /// inputs.db rows and paths, including which paths an origin reads.
-pub const CAPTURE_FACTS_VERSION: u32 = 4;
+pub const CAPTURE_FACTS_VERSION: u32 = 1;
 /// `search/files.rs`, `text_rows`: search membership and the full-text files.
 /// Raise for changes to model::text::fold, prose tokenization or output_fts
-/// (unicode61 remove_diacritics 2). The group SQL alone cannot see them.
-pub const SEARCH_VERSION: u32 = 4;
+/// (unicode61 remove_diacritics 2).
+pub const SEARCH_VERSION: u32 = 1;
 
 /// One group of index tables.
 pub struct Group {
     pub name: &'static str,
-    pub sql: &'static str,
+    /// The SQL files that make its tables, in order.
+    pub steps: &'static [&'static str],
     pub rule: u32,
     pub depends_on: &'static [&'static str],
 }
@@ -52,81 +55,99 @@ pub struct Group {
 pub const GROUPS: &[Group] = &[
     Group {
         name: "base",
-        sql: include_str!("index/base.sql"),
+        steps: &[include_str!("index/base/0001.sql")],
         rule: BASE_VERSION,
         depends_on: &[],
     },
     Group {
         name: "parse",
-        sql: concat!(
-            include_str!("index/parse.sql"),
-            "\n",
-            include_str!("index/unexpected_field.sql"),
-            "\n",
-            include_str!("index/session.sql"),
-            "\n",
-            include_str!("index/parse_text_holds.sql")
-        ),
+        steps: &[
+            include_str!("index/parse/0001.sql"),
+            include_str!("index/parse/0002-unexpected_field.sql"),
+            include_str!("index/parse/0003-session.sql"),
+            include_str!("index/parse/0004-text_holds.sql"),
+        ],
         rule: PARSE_ROWS_VERSION,
         depends_on: &["base"],
     },
     Group {
         name: "summary",
-        sql: include_str!("index/summary.sql"),
+        steps: &[include_str!("index/summary/0001.sql")],
         rule: SUMMARY_TABLES_VERSION,
         depends_on: &["parse"],
     },
     Group {
         name: "work_indexes",
-        sql: include_str!("index/work_indexes.sql"),
+        steps: &[include_str!("index/work_indexes/0001.sql")],
         rule: 1,
         depends_on: &["summary"],
     },
     Group {
         name: "spawn_cards",
-        sql: include_str!("index/spawn_cards.sql"),
+        steps: &[include_str!("index/spawn_cards/0001.sql")],
         rule: 1,
         depends_on: &["parse"],
     },
     Group {
         name: "places",
-        sql: include_str!("index/places.sql"),
+        steps: &[include_str!("index/places/0001.sql")],
         rule: PLACES_VERSION,
         depends_on: &["parse"],
     },
     Group {
         name: "live",
-        sql: include_str!("index/live.sql"),
+        steps: &[include_str!("index/live/0001.sql")],
         rule: LIVE_VERSION,
         depends_on: &["parse"],
     },
     Group {
         name: "capture_facts",
-        sql: include_str!("index/capture_facts.sql"),
+        steps: &[include_str!("index/capture_facts/0001.sql")],
         rule: CAPTURE_FACTS_VERSION,
         depends_on: &["parse"],
     },
     Group {
         name: "search",
-        sql: include_str!("index/search.sql"),
+        steps: &[include_str!("index/search/0001.sql")],
         rule: SEARCH_VERSION,
         depends_on: &["parse"],
     },
 ];
 
-/// A group's identity: 32 hex digits of BLAKE3 over its normalized SQL, and
-/// its rule version.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct GroupIdentity {
-    pub sql: String,
+/// What an index has of one group: the rule its rows were made by, and how
+/// many of the group's SQL files made its tables.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GroupVersion {
     pub rule: u32,
+    pub steps: u32,
 }
 
-pub fn identity(group: &Group) -> GroupIdentity {
-    GroupIdentity {
-        sql: blake3::hash(statement(group.sql).as_bytes()).to_hex()[..32].to_owned(),
-        rule: group.rule,
+impl Group {
+    pub const fn version(&self) -> GroupVersion {
+        GroupVersion {
+            rule: self.rule,
+            steps: self.steps.len() as u32,
+        }
     }
+
+    /// Runs the group's SQL files from the `from`-th on.
+    pub(crate) fn run(&self, conn: &Connection, from: u32) -> Result<()> {
+        for step in &self.steps[from as usize..] {
+            conn.execute_batch(step)?;
+        }
+        Ok(())
+    }
+}
+
+/// This build's version of every group, by name.
+fn versions() -> BTreeMap<&'static str, GroupVersion> {
+    GROUPS.iter().map(|g| (g.name, g.version())).collect()
+}
+
+/// Every SQL file of `groups`, in creation order.
+pub(crate) fn sql(groups: &'static [Group]) -> Vec<&'static str> {
+    groups.iter().flat_map(|g| g.steps).copied().collect()
 }
 
 const GROUP_VERSIONS: &str = "group_versions";
@@ -162,14 +183,12 @@ pub fn create_index(conn: &Connection) -> Result<()> {
 /// [`create_index`] without the attach, inside the caller's transaction.
 pub(crate) fn create_groups(conn: &Connection) -> Result<()> {
     for group in GROUPS {
-        conn.execute_batch(group.sql)?;
+        group.run(conn, 0)?;
     }
     crate::search::files::create(conn)?;
     crate::archive::index_instance::create(conn)?;
-    conn.pragma_update(None, "application_id", FORMAT_ID)?;
-    let versions: BTreeMap<&str, GroupIdentity> =
-        GROUPS.iter().map(|g| (g.name, identity(g))).collect();
-    crate::meta_set(conn, GROUP_VERSIONS, serde_json::to_string(&versions)?)?;
+    conn.pragma_update(None, "application_id", INDEX_ID)?;
+    crate::meta_set(conn, GROUP_VERSIONS, serde_json::to_string(&versions())?)?;
     crate::meta_set(conn, RECOMPUTE_QUEUE, "[]")?;
     Ok(())
 }
@@ -177,37 +196,34 @@ pub(crate) fn create_groups(conn: &Connection) -> Result<()> {
 /// What opening found for the groups of an existing index.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GroupCheck {
-    /// Every group current.
+    /// Every group is this build's, in place already or after the SQL files
+    /// it lacked ran.
     Current,
     /// These groups were recreated. Only groups with rows to refill
     /// are appended to meta `recompute_queue`.
     Recompute(Vec<&'static str>),
-    /// The `base` or the `parse` group differs, or the file names no
-    /// groups: start an empty index.
+    /// The `base` or the `parse` group has another rule, or the file names
+    /// no groups: start an empty index.
     StartEmpty,
 }
 
 /// A staged index must already have this release's schema and finished
 /// group construction. Opening it for the first time must not convert it.
 pub(crate) fn prepared(conn: &Connection) -> Result<bool> {
-    if super::format_id(conn, "main")? != FORMAT_ID || super::user_version(conn, "main")? != 0 {
+    if super::application_id(conn, "main")? != INDEX_ID || super::user_version(conn, "main")? != 0 {
         return Ok(false);
     }
     let stored: Option<String> = crate::meta_get(conn, GROUP_VERSIONS)?;
-    let expected: BTreeMap<&str, GroupIdentity> = GROUPS
-        .iter()
-        .map(|group| (group.name, identity(group)))
-        .collect();
     let matches = stored
         .as_deref()
-        .map(serde_json::from_str::<BTreeMap<&str, GroupIdentity>>)
+        .map(serde_json::from_str::<BTreeMap<&str, GroupVersion>>)
         .transpose()?
-        .is_some_and(|stored| stored == expected);
+        .is_some_and(|stored| stored == versions());
     Ok(matches && crate::meta_get(conn, RECOMPUTE_QUEUE)?.as_deref() == Some("[]"))
 }
 
 /// Brings an existing index's groups to this build's, in one transaction
-/// (docs/architecture.md, The index file). Never changes the base group.
+/// (docs/architecture.md, The index file).
 ///
 /// A recreated group's tables are dropped with foreign keys as the
 /// connection has them: no table outside `parse` is named by a foreign key,
@@ -218,22 +234,23 @@ pub fn check_groups(conn: &Connection) -> Result<GroupCheck> {
     let Some(stored) = crate::meta_get(conn, GROUP_VERSIONS)? else {
         return Ok(GroupCheck::StartEmpty);
     };
-    let mut stored: BTreeMap<String, GroupIdentity> = serde_json::from_str(&stored)
+    let mut stored: BTreeMap<String, GroupVersion> = serde_json::from_str(&stored)
         .map_err(|e| crate::StoreError::stored_data(format!("meta group_versions: {e}")))?;
-    let base = &GROUPS[0];
-    if stored.get(base.name) != Some(&identity(base)) {
-        return Ok(GroupCheck::StartEmpty);
-    }
     if GROUPS
         .iter()
-        .all(|g| stored.get(g.name) == Some(&identity(g)))
+        .all(|g| stored.get(g.name) == Some(&g.version()))
     {
         return Ok(GroupCheck::Current);
     }
+    // More files than this build has were written by a newer one.
+    let reachable = |group: &Group| {
+        stored
+            .get(group.name)
+            .filter(|has| has.rule == group.rule && has.steps as usize <= group.steps.len())
+    };
     let mut recompute: BTreeSet<&'static str> = BTreeSet::new();
-    for group in &GROUPS[1..] {
-        let differs = stored.get(group.name) != Some(&identity(group));
-        if differs || group.depends_on.iter().any(|d| recompute.contains(d)) {
+    for group in GROUPS {
+        if reachable(group).is_none() || group.depends_on.iter().any(|d| recompute.contains(d)) {
             recompute.insert(group.name);
         }
     }
@@ -242,7 +259,7 @@ pub fn check_groups(conn: &Connection) -> Result<GroupCheck> {
     // dropping its tables frees every page of most of the index, one by one
     // (minutes at a few GB). An empty index file costs nothing and fills
     // the same way.
-    if recompute.contains("parse") {
+    if recompute.contains("base") || recompute.contains("parse") {
         return Ok(GroupCheck::StartEmpty);
     }
     if recompute.contains("search") {
@@ -254,11 +271,16 @@ pub fn check_groups(conn: &Connection) -> Result<GroupCheck> {
         .map(|g| g.name)
         .filter(|name| recompute.contains(name))
         .collect();
+    let kept: BTreeMap<&str, u32> = GROUPS
+        .iter()
+        .filter(|group| !recompute.contains(&group.name))
+        .filter_map(|group| Some((group.name, reachable(group)?.steps)))
+        .collect();
     for name in recompute.iter().rev() {
         drop_group(&tx, group(name))?;
     }
-    for name in &recompute {
-        tx.execute_batch(group(name).sql)?;
+    for group in GROUPS {
+        group.run(&tx, kept.get(group.name).copied().unwrap_or(0))?;
     }
     drop_undeclared(&tx)?;
     if recompute.contains(&"search") {
@@ -275,7 +297,7 @@ pub fn check_groups(conn: &Connection) -> Result<GroupCheck> {
         crate::search::files::create(&tx)?;
     }
     for group in GROUPS {
-        stored.insert(group.name.to_owned(), identity(group));
+        stored.insert(group.name.to_owned(), group.version());
     }
     crate::meta_set(&tx, GROUP_VERSIONS, serde_json::to_string(&stored)?)?;
     let mut queue: Vec<String> = crate::meta_get(&tx, RECOMPUTE_QUEUE)?
@@ -312,11 +334,8 @@ fn group_objects(group: &Group) -> Result<Vec<(String, String, String)>> {
         .iter()
         .position(|g| g.name == group.name)
         .expect("a declared group");
-    let before: Vec<&str> = GROUPS[..position].iter().map(|g| g.sql).collect();
-    let mut with: Vec<&str> = before.clone();
-    with.push(group.sql);
-    let before = declared_rows(&before)?;
-    Ok(declared_rows(&with)?
+    let before = declared_rows(&sql(&GROUPS[..position]))?;
+    Ok(declared_rows(&sql(&GROUPS[..=position]))?
         .into_iter()
         .filter(|row| !before.contains(row))
         .collect())
@@ -345,8 +364,7 @@ fn drop_group(conn: &Connection, group: &Group) -> Result<()> {
 /// group's earlier version left under names it no longer has. FTS5 shadow
 /// tables go with their virtual table.
 fn drop_undeclared(conn: &Connection) -> Result<()> {
-    let all: Vec<&str> = GROUPS.iter().map(|g| g.sql).collect();
-    let declared = declared_rows(&all)?;
+    let declared = declared_rows(&sql(GROUPS))?;
     let virtual_tables: Vec<String> = declared
         .iter()
         .filter(|row| row.2.starts_with("CREATE VIRTUAL TABLE"))

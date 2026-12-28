@@ -1,0 +1,240 @@
+//! What comparing and reading a stored chain takes as it grows
+//! (docs/testing.md). The bytes the fixture keeps beside the chain are the
+//! answer. Decoded bytes are what the segment readers delivered.
+use super::*;
+use polylogue_growth::{Control, Fails, Family, Growth, INSTRUCTIONS, Work};
+
+const DECODED: &str = "decoded_bytes";
+/// Bytes of one piece, which one extent holds.
+const PIECE: usize = 600;
+
+fn piece(n: u64) -> Vec<u8> {
+    let mut bytes = blake3::Hasher::new();
+    bytes.update(&n.to_le_bytes());
+    let mut piece = vec![0; PIECE];
+    bytes.finalize_xof().fill(&mut piece);
+    piece
+}
+
+/// Stores `pieces` as one chain and returns its bytes. Every second piece
+/// is a slice of the blob that holds the piece before it.
+fn store(w: &Fixture, chain: i64, pieces: &[Vec<u8>]) -> Vec<u8> {
+    let mut plain = Vec::new();
+    let pairs: Vec<Vec<u8>> = pieces.chunks(2).map(<[_]>::concat).collect();
+    let mut rows = Vec::new();
+    for (at, pair) in pairs.iter().enumerate() {
+        let start = (at * 2 * PIECE) as u64;
+        for offset in (0..pair.len()).step_by(PIECE) {
+            rows.push((at, start + offset as u64, offset as u64));
+        }
+        plain.extend(pair);
+    }
+    if chain != 1 {
+        w.conn
+            .execute(
+                "INSERT INTO inputs.revision(input,number,kind,chain,length,commit_number)
+                 VALUES ('input',?1,'rewritten',?1,?2,1)",
+                params![chain, plain.len() as i64],
+            )
+            .unwrap();
+    }
+    let blobs = w.add_group_to(
+        chain,
+        pairs
+            .iter()
+            .enumerate()
+            .map(|(at, pair)| ((at * 2 * PIECE) as u64, PIECE as u64, 0, pair.as_slice())),
+    );
+    for (at, start, offset) in rows.into_iter().filter(|(_, _, offset)| *offset > 0) {
+        w.conn
+            .execute(
+                "INSERT INTO inputs.extent(input,chain,chain_offset,length,blob,blob_offset,commit_number)
+                 VALUES ('input',?1,?2,?3,?4,?5,1)",
+                params![chain, start as i64, PIECE as i64, blobs[at].0.as_slice(), offset as i64],
+            )
+            .unwrap();
+    }
+    plain
+}
+
+struct Pair {
+    w: Fixture,
+    old: StoredChain,
+    new: StoredChain,
+    old_bytes: Vec<u8>,
+    new_bytes: Vec<u8>,
+}
+
+/// A chain of `size` pieces, and another that repeats it, with one piece
+/// more. With `differs`, the piece three quarters in is another one.
+fn pair(size: u64, differs: bool) -> Pair {
+    let w = Fixture::new(size * PIECE as u64);
+    let pieces: Vec<_> = (0..size).map(piece).collect();
+    let old_bytes = store(&w, 1, &pieces);
+    let mut again = pieces;
+    if differs {
+        again[(size * 3 / 4) as usize][17] ^= 1;
+    }
+    again.push(piece(size));
+    let new_bytes = store(&w, 2, &again);
+    let old = w.load(old_bytes.len() as u64);
+    let new = w.load_chain(2, new_bytes.len() as u64);
+    Pair {
+        w,
+        old,
+        new,
+        old_bytes,
+        new_bytes,
+    }
+}
+
+/// Where the two first differ, a byte at a time.
+fn first_difference(a: &[u8], b: &[u8]) -> u64 {
+    let mut at = 0;
+    while at < a.len() && at < b.len() && a[at] == b[at] {
+        at += 1;
+    }
+    at as u64
+}
+
+/// Runs `operation` and counts what the chain's store decoded for it.
+fn measure<T>(work: &mut Work, w: &Fixture, operation: impl FnOnce() -> T) -> T {
+    let before = w.store.bytes_read();
+    let value = work.measure(operation);
+    work.count(DECODED, w.store.bytes_read() - before);
+    value
+}
+
+#[test]
+fn comparing_two_whole_chains() {
+    let family = Family {
+        name: "chain.compare",
+        size: "extents alike before the first difference, times 4/3",
+        costs: &[(INSTRUCTIONS, Growth::Linear), (DECODED, Growth::Linear)],
+    };
+    family.check(
+        |size, work| {
+            let p = pair(size, true);
+            let shared = measure(work, &p.w, || p.new.shared_prefix(&p.old, &p.w.store, 0));
+            let expected = first_difference(&p.old_bytes, &p.new_bytes);
+            work.answer(&shared.unwrap(), &expected);
+        },
+        &[
+            Control {
+                name: "starts again from the first byte for each tenth of the chain",
+                fails: Fails::CostsMore(DECODED),
+                run: &|size, work| {
+                    let p = pair(size, true);
+                    let shared = measure(work, &p.w, || {
+                        for tenth in 1..10 {
+                            let part = p.w.load(p.old.length * tenth / 10);
+                            p.new.shared_prefix(&part, &p.w.store, 0).unwrap();
+                        }
+                        p.new.shared_prefix(&p.old, &p.w.store, 0)
+                    });
+                    let expected = first_difference(&p.old_bytes, &p.new_bytes);
+                    work.answer(&shared.unwrap(), &expected);
+                },
+            },
+            Control {
+                name: "takes equal lengths for equal bytes",
+                fails: Fails::Answers,
+                run: &|size, work| {
+                    let p = pair(size, true);
+                    let shared = measure(work, &p.w, || {
+                        p.new.shared_prefix(&p.old, &p.w.store, 0).unwrap();
+                        p.old.length.min(p.new.length)
+                    });
+                    work.answer(&shared, &first_difference(&p.old_bytes, &p.new_bytes));
+                },
+            },
+        ],
+    );
+}
+
+#[test]
+fn reading_one_append_to_a_long_chain() {
+    // The extents are checked against those seen at load, all of them; the
+    // bytes before the append are not read again.
+    let family = Family {
+        name: "chain.append",
+        size: "extents before the append",
+        costs: &[(INSTRUCTIONS, Growth::Linear), (DECODED, Growth::Constant)],
+    };
+    let expected = |p: &Pair| p.new_bytes[p.old_bytes.len()..].to_vec();
+    family.check(
+        |size, work| {
+            let p = pair(size, false);
+            let end = p.new.length;
+            let read = measure(work, &p.w, || {
+                p.new.read_range(&p.w.store, p.old.length, end)
+            });
+            work.answer(&read.unwrap(), &expected(&p));
+        },
+        &[Control {
+            name: "reads the chain whole and keeps its end",
+            fails: Fails::Grows(DECODED),
+            run: &|size, work| {
+                let p = pair(size, false);
+                let read = measure(work, &p.w, || {
+                    let whole = p.new.read_range(&p.w.store, 0, p.new.length).unwrap();
+                    whole[p.old.length as usize..].to_vec()
+                });
+                work.answer(&read, &expected(&p));
+            },
+        }],
+    );
+}
+
+#[test]
+fn reading_a_fragmented_chain_whole() {
+    let family = Family {
+        name: "chain.read",
+        size: "extents",
+        costs: &[(INSTRUCTIONS, Growth::Linear), (DECODED, Growth::Linear)],
+    };
+    family.check(
+        |size, work| {
+            let p = pair(size, false);
+            let read = measure(work, &p.w, || {
+                let mut bytes = Vec::new();
+                let mut reader = p.new.reader(Arc::clone(&p.w.store));
+                reader.read_to_end(&mut bytes).map(|_| bytes)
+            });
+            work.answer(&(read.unwrap() == p.new_bytes), &true);
+        },
+        &[
+            Control {
+                name: "looks each extent up in a new snapshot",
+                fails: Fails::Grows(INSTRUCTIONS),
+                run: &|size, work| {
+                    let p = pair(size, false);
+                    let read = measure(work, &p.w, || {
+                        let mut bytes = Vec::new();
+                        for start in (0..p.new.length).step_by(PIECE) {
+                            let end = start + PIECE as u64;
+                            bytes.extend(p.new.read_range(&p.w.store, start, end).unwrap());
+                        }
+                        bytes
+                    });
+                    work.answer(&(read == p.new_bytes), &true);
+                },
+            },
+            Control {
+                name: "reads each extent from the start of its blob",
+                fails: Fails::Answers,
+                run: &|size, work| {
+                    let p = pair(size, false);
+                    p.w.conn
+                        .execute("UPDATE inputs.extent SET blob_offset=0", [])
+                        .unwrap();
+                    let chain = p.w.load_chain(2, p.new.length);
+                    let read = measure(work, &p.w, || {
+                        chain.read_range(&p.w.store, 0, chain.length).unwrap()
+                    });
+                    work.answer(&(read == p.new_bytes), &true);
+                },
+            },
+        ],
+    );
+}

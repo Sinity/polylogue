@@ -23,7 +23,7 @@ use std::sync::{Arc, OnceLock};
 pub(crate) const FILES: usize = 4;
 
 /// The schema of one file.
-pub(crate) const SCHEMA: &str = include_str!("../schema/search.sql");
+pub(crate) const SCHEMA: &str = crate::schema::SEARCH;
 
 /// The meta key naming an index's set of full-text files.
 const META: &str = "search_files";

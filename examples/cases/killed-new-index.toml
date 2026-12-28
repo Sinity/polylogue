@@ -1,0 +1,105 @@
+about = "An index being replaced serves until the new one is complete, though the work is killed and a session arrives"
+
+[[file]]
+name = "first"
+at = ".claude/projects/-proj/first.jsonl"
+claude = [{ user = "first-1", session = "first", says = "the first question" }]
+
+[[file]]
+name = "second"
+at = ".claude/projects/-proj/second.jsonl"
+claude = [{ user = "second-1", session = "second", says = "the second question" }]
+
+[[file]]
+name = "third"
+at = ".claude/projects/-proj/third.jsonl"
+claude = [{ user = "third-1", session = "third", says = "the third question" }]
+
+[[file]]
+name = "fourth"
+at = ".claude/projects/-proj/fourth.jsonl"
+claude = [{ user = "fourth-1", session = "fourth", says = "the fourth question" }]
+
+[[file]]
+name = "fifth"
+at = ".claude/projects/-proj/fifth.jsonl"
+claude = [{ user = "fifth-1", session = "fifth", says = "the fifth question" }]
+
+[[file]]
+name = "sixth"
+at = ".claude/projects/-proj/sixth.jsonl"
+claude = [{ user = "sixth-1", session = "sixth", says = "the sixth question" }]
+
+[[file]]
+name = "seventh"
+at = ".claude/projects/-proj/seventh.jsonl"
+claude = [{ user = "seventh-1", session = "seventh", says = "the seventh question" }]
+
+[[way]]
+name = "killed with three sessions read, then a seventh arrives"
+steps = [
+  { write = { file = "first" } },
+  { write = { file = "second" } },
+  { write = { file = "third" } },
+  { write = { file = "fourth" } },
+  { write = { file = "fifth" } },
+  { write = { file = "sixth" } },
+  "store",
+  { shows = 6 },
+  { new_index_killed_at = { point = "parse", skip = 3 } },
+  { shows = 6 },
+  { write = { file = "seventh" } },
+  "store",
+  { shows = 7 },
+]
+
+[[way]]
+name = "replaced without a kill, then a seventh arrives"
+steps = [
+  { write = { file = "first" } },
+  { write = { file = "second" } },
+  { write = { file = "third" } },
+  { write = { file = "fourth" } },
+  { write = { file = "fifth" } },
+  { write = { file = "sixth" } },
+  "store",
+  "new_index",
+  { shows = 6 },
+  { write = { file = "seventh" } },
+  "store",
+  { shows = 7 },
+]
+
+[facts]
+sessions = ["claude-code:first", "claude-code:second", "claude-code:third", "claude-code:fourth", "claude-code:fifth", "claude-code:sixth", "claude-code:seventh"]
+
+[[facts.session]]
+id = "claude-code:first"
+texts = ["the first question"]
+
+[[facts.session]]
+id = "claude-code:second"
+texts = ["the second question"]
+
+[[facts.session]]
+id = "claude-code:third"
+texts = ["the third question"]
+
+[[facts.session]]
+id = "claude-code:fourth"
+texts = ["the fourth question"]
+
+[[facts.session]]
+id = "claude-code:fifth"
+texts = ["the fifth question"]
+
+[[facts.session]]
+id = "claude-code:sixth"
+texts = ["the sixth question"]
+
+[[facts.session]]
+id = "claude-code:seventh"
+texts = ["the seventh question"]
+
+[facts.counts]
+messages = 7

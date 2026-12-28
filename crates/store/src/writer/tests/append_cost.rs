@@ -1,5 +1,7 @@
 //! What a live append costs in the index: rows written grow with what was
 //! appended, never with how long the session already is.
+mod growth;
+
 use super::{Change, Route};
 use crate::fixture::writer::{WriterArchive, call, event, link, message, prose};
 use polylogue_model::{Block, LinkKind, Message, MessageId, Role};
