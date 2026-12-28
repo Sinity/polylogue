@@ -10,6 +10,7 @@ use polylogue_model::user::LeftOut;
 use polylogue_model::{DeliveryEvent, Reference, SessionId, Timestamp};
 use polylogue_render::terminal::escape;
 use polylogue_store::StoreError;
+use polylogue_store::selection::ProviderPage;
 use std::fmt::Write as _;
 
 /// One line per session: last activity, title, reference, then harness,
@@ -189,6 +190,8 @@ pub(super) fn takeover(
         })
         .flatten();
 
+    let page = fit.read(reader, "provider page", || reader.provider_page(session));
+
     let mut header = std::mem::take(&mut fit.header);
     let mut line = |text: std::fmt::Arguments<'_>| {
         writeln!(header, "{text}").expect("writing to a String");
@@ -209,7 +212,7 @@ pub(super) fn takeover(
             .as_ref()
             .map_or("unknown", |live| live.view.state.as_str())
     ));
-    if let Some(url) = polylogue_sources::origin::conversation_url(session) {
+    if let Some(ProviderPage::Known(url)) = page {
         line(format_args!("Provider conversation: {url}"));
     }
     if let Some((count, _)) = &messages {

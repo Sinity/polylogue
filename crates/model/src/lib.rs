@@ -100,7 +100,9 @@ pub use message::{
     from_peer, is_harness_message, is_prompt,
 };
 pub use reports::{QuotaReport, UsageReport};
-pub use session::{SESSION_URL_EVENT, Session, SessionKind, Title, TitleSource, session_url};
+pub use session::{
+    SESSION_URL_EVENT, Session, SessionKind, Title, TitleSource, session_url, session_url_reference,
+};
 pub use time::{
     Precision, SourceTime, TimeAccuracy, TimeAccuracyError, TimeQuality, Timestamp, local_clock,
     local_day, local_minute, rfc3339_in,

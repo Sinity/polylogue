@@ -978,6 +978,8 @@ fn a_session_page_names_the_one_session_that_states_it() {
         URL.to_owned(),
         format!("{URL}/"),
         format!("{URL}?from=commit#top"),
+        // A cloud session's environment spells the page's ID this way.
+        "https://claude.ai/code/cse_0synthetic".to_owned(),
     ] {
         assert_eq!(
             fields_of(&w, &text, &["id"]),

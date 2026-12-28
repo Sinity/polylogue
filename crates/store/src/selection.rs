@@ -15,6 +15,7 @@ use query_language::{
     cursor::{CursorContext, OrderPosition},
     identity::QueryId,
 };
+use rusqlite::OptionalExtension as _;
 use serde_json::Value;
 
 mod execution;
@@ -31,6 +32,16 @@ use std::{collections::BTreeMap, ops::ControlFlow, sync::Arc};
 #[cfg(test)]
 pub(crate) const SESSION_RESPONSE_FIELDS: &[&str] =
     &["model", "cost", "subagent_cost", "cost_complete"];
+
+/// What is known of a session's page at its provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProviderPage {
+    Known(String),
+    /// Its records state none, and its origin declares none.
+    None,
+    /// The session's summary has not reached all its records.
+    Pending,
+}
 
 /// One field of a session's row: its value as a listing shows it (null when
 /// unknown) and the unit its column kind gives it (dollars, milliseconds).
@@ -655,10 +666,33 @@ impl Reader<'_> {
             .collect())
     }
 
-    /// The provider page of a web-chat session, when its origin declares
-    /// conversation pages.
-    pub fn conversation_url(session: &SessionId) -> Option<String> {
-        polylogue_sources::origin::conversation_url(session)
+    /// The provider page of a session: the conversation page its origin
+    /// declares for its ID, else the last page its own records came to. A
+    /// page named in a message, a commit or a pointer file is not its own.
+    pub fn provider_page(&self, session: &SessionId) -> Result<ProviderPage> {
+        if let Some(url) = polylogue_sources::origin::conversation_url(session) {
+            return Ok(ProviderPage::Known(url));
+        }
+        let conn = self.conn()?;
+        let Some(pk) = conn
+            .prepare_cached("SELECT pk FROM session WHERE id = ?1")?
+            .query_row([session.to_string()], |row| row.get::<_, i64>(0))
+            .optional()?
+        else {
+            return Ok(ProviderPage::None);
+        };
+        // Rows a pending summary has not reached can hold a later page.
+        if !crate::summary::is_current(conn, "links", pk)? {
+            return Ok(ProviderPage::Pending);
+        }
+        Ok(conn
+            .prepare_cached(
+                "SELECT url FROM session_url WHERE session_pk = ?1 \
+                 ORDER BY row_key DESC, url LIMIT 1",
+            )?
+            .query_row([pk], |row| row.get(0))
+            .optional()?
+            .map_or(ProviderPage::None, ProviderPage::Known))
     }
 
     /// Decode one row at a time. A callback break stops SQLite immediately;
