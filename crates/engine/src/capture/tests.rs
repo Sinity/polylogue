@@ -462,6 +462,127 @@ fn a_file_written_while_the_sources_are_listed_does_not_wait() {
     assert!(engine.capture.locations[&now].facts.is_some());
 }
 
+/// A folder that became a link is listed under its new path only. Its files
+/// are still there under the old one: the walk does not take them for gone and
+/// asks the archive nothing about them. Once a file went, both paths say so.
+#[cfg(feature = "faults")]
+#[test]
+fn files_below_a_folder_that_became_a_link_cost_no_archive_read() {
+    use polylogue_store::fault::{self, Action};
+    let home = polylogue_testkit::ClaudeHome::new();
+    let projects = home.home.join(".claude/projects");
+    let (old, new) = (projects.join("-old"), projects.join("-new"));
+    std::fs::create_dir_all(&old).unwrap();
+    for name in ["stays", "goes"] {
+        let line = polylogue_testkit::claude_user(&format!("{name}-1"), name, "kept");
+        std::fs::write(old.join(format!("{name}.jsonl")), line).unwrap();
+    }
+    let (mut engine, _lock) = engine_of(&home);
+    let mut walk = || {
+        fault::arm("source.gone", "", Action::Record, 0, u32::MAX);
+        let report = engine.run_until_idle().unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.full_scans, 1);
+        let asked = fault::recorded("source.gone").len();
+        fault::clear();
+        let there = |path: PathBuf| {
+            let at = &engine.capture.locations[&path];
+            at.facts.is_some()
+        };
+        let there = [&old, &new].map(|folder| {
+            ["stays", "goes"].map(|name| {
+                let path = folder.join(format!("{name}.jsonl"));
+                engine.capture.locations.contains_key(&path) && there(path)
+            })
+        });
+        (asked, there)
+    };
+    assert_eq!(walk(), (0, [[true, true], [false, false]]));
+
+    std::fs::rename(&old, &new).unwrap();
+    std::os::unix::fs::symlink(&new, &old).unwrap();
+    assert_eq!(walk(), (0, [[true, true], [true, true]]));
+
+    std::fs::remove_file(new.join("goes.jsonl")).unwrap();
+    assert_eq!(walk(), (2, [[true, false], [true, false]]));
+    assert_eq!(walk(), (0, [[true, false], [true, false]]));
+}
+
+/// A file that is missing at the first look and there again before the archive
+/// is asked for its newest revision is not recorded as gone.
+#[cfg(feature = "faults")]
+#[test]
+fn a_file_that_returns_before_the_archive_is_asked_is_not_gone() {
+    use polylogue_store::fault::{self, Action};
+    let home = polylogue_testkit::ClaudeHome::new();
+    let line = polylogue_testkit::claude_user("u", "one", "kept");
+    home.append("one.jsonl", &line);
+    let (mut engine, _lock) = engine_of(&home);
+    let errors = engine.run_until_idle().unwrap().errors;
+    assert!(errors.is_empty(), "{errors:?}");
+    let path = home.file("one.jsonl");
+    std::fs::remove_file(&path).unwrap();
+
+    fault::arm("source.gone", "one.jsonl", Action::Hold, 0, 1);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let _release = fault::ReleaseOnDrop;
+            assert!(fault::wait_held_within(Duration::from_secs(10)));
+            home.append("one.jsonl", &line);
+        });
+        engine.capture.observe_gone(&path).unwrap();
+    });
+    fault::clear();
+    assert!(engine.capture.sightings.is_empty());
+    assert!(engine.capture.locations[&path].facts.is_some());
+    let errors = engine.run_until_idle().unwrap().errors;
+    assert!(errors.is_empty(), "{errors:?}");
+    let gone = "SELECT count(*) AS n FROM inputs.observation WHERE kind = 'deleted'";
+    assert_eq!(home.count(gone), 0);
+}
+
+/// Looking whether files are gone takes its turn like comparing them does: a
+/// file named meanwhile goes ahead of the rest.
+#[test]
+fn a_named_file_goes_ahead_of_the_look_for_gone_files() {
+    let home = polylogue_testkit::ClaudeHome::new();
+    let line = polylogue_testkit::claude_user;
+    let names = ["a.jsonl", "b.jsonl", "c.jsonl"];
+    for name in names {
+        home.append(name, &line(name, name, "kept"));
+    }
+    let (mut engine, _lock) = engine_of(&home);
+    let errors = engine.run_until_idle().unwrap().errors;
+    assert!(errors.is_empty(), "{errors:?}");
+    for name in names {
+        std::fs::remove_file(home.file(name)).unwrap();
+    }
+    let capture = &mut engine.capture;
+    capture.walk_wanted = false;
+    capture.walk = Walk::Comparing(HashSet::new());
+    let gone = |capture: &Capture| {
+        let gone = |name: &&str| capture.locations[&home.file(name)].facts.is_none();
+        names.iter().filter(|name| gone(name)).count()
+    };
+    let (mut report, mut phases) = (Report::default(), crate::run::Phases::unseen());
+    let mut turn = |capture: &mut Capture| {
+        capture.look(&mut report, &mut phases).unwrap();
+        capture
+            .compare_for(Duration::ZERO, &mut report, &mut phases)
+            .unwrap();
+        report.inputs_changed
+    };
+    assert_eq!((turn(capture), gone(capture)), (0, 1));
+    home.append("now.jsonl", &line("n", "now", "written now"));
+    capture.changed.insert(home.file("now.jsonl"));
+    assert_eq!((turn(capture), gone(capture)), (1, 1));
+    assert_eq!((turn(capture), gone(capture)), (1, 2));
+    assert_eq!((turn(capture), gone(capture)), (1, 3));
+    assert!(capture.walk.compares());
+    turn(capture);
+    assert!(!capture.walk.compares(), "the walk has ended");
+}
+
 /// Files that change after the walk has listed them, some named by the
 /// watcher and some missed by it, are taken as they are at the end: nothing
 /// older replaces them, a file that went is gone and one made anew is not.
