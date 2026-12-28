@@ -694,6 +694,7 @@ impl IndexWriter {
             },
             unread_fill,
             log_held: None,
+            log_kept: log_copy::KeptCounts::default(),
             log_hold_spent: false,
             copies_short: None,
             copies_short_logged: None,
@@ -1129,6 +1130,8 @@ struct IndexWriterThread {
     /// ([`Self::after_log_copy`]).
     log_limit: crate::archive::IndexLogLimit,
     log_held: Option<std::time::Instant>,
+    /// What kept the log after each copy since it was last truncated.
+    log_kept: log_copy::KeptCounts,
     /// The hold ran out with the log still past its limit: the writer does
     /// not hold again until the log has been truncated.
     log_hold_spent: bool,
@@ -1566,13 +1569,31 @@ impl IndexWriterThread {
         } else {
             self.copies_short = None;
         }
-        let mut truncated = false;
-        if done.whole() && self.index.is_autocommit() && crate::archive::log_bytes(1) == done.log {
+        let kept = if done.busy {
+            Some(log_copy::Kept::Reader)
+        } else if !done.whole() {
+            Some(log_copy::Kept::Failed)
+        } else if !self.index.is_autocommit() {
+            Some(log_copy::Kept::Batch)
+        } else if crate::archive::log_bytes(1) != done.log {
+            Some(log_copy::Kept::Written)
+        } else {
             match log_copy::truncate_copied(&self.index) {
-                Ok(true) => truncated = true,
-                Ok(false) => facts::truncation_refused(),
-                Err(error) => crate::log!(warning, "writer: truncating the index log: {error}"),
+                Ok(true) => None,
+                Ok(false) => {
+                    facts::truncation_refused();
+                    Some(log_copy::Kept::ReaderAtEnd)
+                }
+                Err(error) => {
+                    crate::log!(warning, "writer: truncating the index log: {error}");
+                    Some(log_copy::Kept::Failed)
+                }
             }
+        };
+        let truncated = kept.is_none();
+        match kept {
+            Some(kept) => self.log_kept.add(kept),
+            None => self.log_kept = log_copy::KeptCounts::default(),
         }
         // The WAL hook runs on commit, not on truncation.
         let log = if truncated {
@@ -1600,9 +1621,10 @@ impl IndexWriterThread {
             self.log_hold_spent = true;
             crate::log!(
                 warning,
-                "writer: the index log holds {log} bytes and a reader kept it from being copied \
-                 and truncated for {:.0} s; writing goes on until the log is truncated{}",
+                "writer: the index log holds {log} bytes and could not be truncated for {:.0} s \
+                 after {}; writing goes on until the log is truncated{}",
                 since.elapsed().as_secs_f64(),
+                self.log_kept,
                 oldest_read_named()
             );
         }

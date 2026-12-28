@@ -1,4 +1,4 @@
-use super::copy;
+use super::{Kept, KeptCounts, copy};
 use rusqlite::Connection;
 use std::time::Duration;
 
@@ -188,4 +188,19 @@ fn an_open_write_allows_the_committed_prefix_to_be_copied() {
     writer.execute_batch("COMMIT").unwrap();
     assert_eq!(count(), 15);
     assert!(copy(&copier, Duration::ZERO).unwrap().whole());
+}
+
+/// The writer's warning says how often each reason kept the log, so that a
+/// reader is blamed only for what a reader did.
+#[test]
+fn the_warning_counts_each_reason_apart() {
+    let mut kept = KeptCounts::default();
+    assert_eq!(kept.to_string(), "0 copies");
+    for why in [Kept::Written, Kept::Reader, Kept::Written, Kept::Batch] {
+        kept.add(why);
+    }
+    assert_eq!(
+        kept.to_string(),
+        "4 copies (1 stopped short by a reader, 2 overtaken by a commit, 1 ended with a batch open)"
+    );
 }
