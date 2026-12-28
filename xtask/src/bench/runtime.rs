@@ -81,7 +81,42 @@ pub(super) fn capture(out: &Path, f: &Value) -> Result<(), String> {
     let result = trace(f)?;
     fs::create_dir_all(out).map_err(|e| e.to_string())?;
     write(out, "perfetto.json", &result)?;
-    write(out, "latency.json", &f["latency"])
+    write(out, "latency.json", &f["latency"])?;
+    if f["captures"].as_array().is_some_and(|c| !c.is_empty()) {
+        write(out, "captures.json", &captures(&f["captures"])?)?;
+    }
+    Ok(())
+}
+
+/// The captures by known field, so that a daemon that says more, such as a
+/// later one, adds nothing unchecked. Their SQL is normalized once more:
+/// text that still changes was not free of literals.
+fn captures(captures: &Value) -> Result<Value, String> {
+    let rows = captures.as_array().into_iter().flatten().map(|capture| {
+        let statements = capture["statements"].as_array().into_iter().flatten();
+        let statements = statements
+            .map(|row| {
+                let sql = row["sql"]
+                    .as_str()
+                    .ok_or("a captured statement without SQL")?;
+                if polylogue_model::sql_text::normalized(sql) != sql {
+                    return Err("a captured statement still holds a literal");
+                }
+                Ok(json!({"sql": sql, "runs": row["runs"].as_u64(),
+                    "steps": row["steps"].as_u64(), "scan_steps": row["scan_steps"].as_u64(),
+                    "sorts": row["sorts"].as_u64(), "elapsed_us": row["elapsed_us"].as_u64()}))
+            })
+            .collect::<Result<Vec<_>, &str>>()?;
+        let sample = &capture["sample"];
+        Ok(
+            json!({"id": sample["id"].as_u64(), "trigger": capture["trigger"].as_u64(),
+            "operation": sample["operation"].as_str(), "channel": sample["channel"].as_str(),
+            "outcome": sample["outcome"].as_str(), "wall_us": sample["wall_us"].as_u64(),
+            "cpu_us": sample["cpu_us"].as_u64(), "statements": statements,
+            "statements_left_out": capture["statements_left_out"].as_u64()}),
+        )
+    });
+    rows.collect::<Result<Vec<_>, String>>().map(Value::from)
 }
 
 const TAIL: &str = include_str!("../../../crates/store/src/read/notices/firings.sql");

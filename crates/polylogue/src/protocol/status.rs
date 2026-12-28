@@ -264,14 +264,61 @@ pub struct Answer {
 /// Process-local operation distributions and bounded diagnostic samples.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Flight {
+    pub collection: Collection,
     pub completed: u64,
     pub latency: Vec<Latency>,
     pub samples: std::collections::VecDeque<Sample>,
+    /// Requests recorded with their statements, because an earlier one of
+    /// their kind missed its budget or deadline.
+    pub captures: std::collections::VecDeque<Capture>,
+    /// Captures that were due and not made, because another was too recent.
+    pub captures_refused: u64,
+    /// What the statements of each thread that follows commits cost since it
+    /// started.
+    pub background: Vec<polylogue_store::activity::KeptStatements>,
+}
+
+/// What the daemon records of the requests it answers. Each level includes
+/// those before it.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Collection {
+    Off,
+    Counters,
+    #[default]
+    Samples,
+    Triggered,
+}
+
+/// One request recorded in detail.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Capture {
+    pub sample: Sample,
+    /// The sample of the request that asked for it.
+    pub trigger: u64,
+    /// Its statements, most SQLite steps first.
+    pub statements: Vec<CapturedStatement>,
+    pub statements_left_out: u64,
+}
+
+/// A statement without its literals and values.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CapturedStatement {
+    pub sql: String,
+    pub runs: u64,
+    pub steps: u64,
+    pub scan_steps: u64,
+    pub sorts: u64,
+    pub elapsed_us: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Latency {
     pub operation: String,
+    /// The kind of client that asked.
+    pub channel: String,
     pub outcome: String,
     /// Power-of-two microsecond intervals, with tails folded into the end bins.
     pub buckets: [u64; 32],
@@ -281,6 +328,7 @@ pub struct Latency {
 pub struct Sample {
     pub id: u64,
     pub operation: String,
+    pub channel: String,
     pub outcome: String,
     pub start_us: u64,
     pub wall_us: u64,

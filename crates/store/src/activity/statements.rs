@@ -1,15 +1,29 @@
 //! Opt-in writer measurements. SQL uses placeholders, never expanded bindings.
 use super::{
-    Arc, Duration, Instant, Mutex, RECORD, Record, Serialize, StatementCounters, WriterTotals,
+    Arc, Duration, Instant, Mutex, RECORD, Record, RunningStatement, Serialize, State,
+    StatementCounters, WriterTotals,
 };
 use polylogue_model::LockExt as _;
-use rusqlite::Connection;
+use rusqlite::{Connection, ffi};
 use std::{cell::Cell, collections::HashMap, sync::OnceLock};
 
+/// One SQL text's cost while the writer was doing one thing.
 #[derive(Default, Clone, Debug, Serialize)]
 pub struct WriterStatement {
     pub sql: String,
+    /// What the writer was doing, outermost first, without its subjects.
+    pub operation: String,
+    /// The product function that ran it first; none in a build without
+    /// symbols.
+    pub call_site: Option<String>,
     pub executions: u64,
+    pub rows_returned: u64,
+    /// Rows inserted, updated and deleted, by triggers too. A statement
+    /// reset before its end, as one `RETURNING` a single row is, counts none.
+    pub rows_changed: u64,
+    /// Pages read from the database files, with those of statements run
+    /// inside this one.
+    pub pages_read: u64,
     pub vm_steps: u64,
     pub full_scan_steps: u64,
     pub sorts: u64,
@@ -77,12 +91,24 @@ pub(super) struct WriterStatements {
 #[derive(Default)]
 struct BySql {
     write_starts: WriteStarts,
-    sql: HashMap<Arc<str>, WriterStatement>,
+    statements: HashMap<Key, WriterStatement>,
+    /// Each SQL text's plan, or why it has none, once it was asked for.
+    plans: HashMap<Arc<str>, Result<Vec<String>, String>>,
     pending: Vec<Arc<str>>,
     busy_wait_us: u64,
     busy_retries: u64,
     wal_frames: u64,
     pages_read: u64,
+}
+/// A statement's SQL text and what the thread was doing.
+type Key = (Arc<str>, Vec<&'static str>);
+/// What a statement of a profiled connection starts from.
+pub(super) struct Profiled {
+    operation: Vec<&'static str>,
+    call_site: Option<String>,
+    pub(super) rows: u64,
+    changes: i64,
+    pages: u64,
 }
 // Retain the writer's ordinary activity record through thread shutdown,
 // so the caller can read the final transaction as well as intermediate ones.
@@ -90,6 +116,11 @@ static WRITER: OnceLock<Mutex<Option<Arc<Record>>>> = OnceLock::new();
 
 pub fn enable_writer_profile() {
     WRITER.get_or_init(Mutex::default);
+}
+
+/// Whether the connections opened from here on report each row.
+pub(super) fn profiling() -> bool {
+    WRITER.get().is_some()
 }
 
 pub(super) fn observe(record: &Arc<Record>) {
@@ -110,13 +141,29 @@ pub fn writer_profile() -> WriterProfile {
     let Some(detail) = &writer.by_sql else {
         return WriterProfile::default();
     };
-    let mut statements: Vec<_> = detail.sql.values().cloned().collect();
+    let mut statements: Vec<_> = detail
+        .statements
+        .iter()
+        .map(|((sql, _), statement)| {
+            let mut statement = statement.clone();
+            match detail.plans.get(sql) {
+                Some(Ok(plan)) => statement.plan = Some(plan.clone()),
+                Some(Err(error)) => statement.plan_error = Some(error.clone()),
+                None => {}
+            }
+            statement
+        })
+        .collect();
     let vm_steps = writer.totals.vm_steps;
     let write_starts = detail.write_starts;
     let (busy_wait_us, busy_retries) = (detail.busy_wait_us, detail.busy_retries);
     let (wal_frames, pages_read) = (detail.wal_frames, detail.pages_read);
     drop(state);
-    statements.sort_by(|a, b| b.vm_steps.cmp(&a.vm_steps).then_with(|| a.sql.cmp(&b.sql)));
+    statements.sort_by(|a, b| {
+        b.vm_steps
+            .cmp(&a.vm_steps)
+            .then_with(|| (&a.sql, &a.operation).cmp(&(&b.sql, &b.operation)))
+    });
     WriterProfile {
         write_starts,
         vm_steps,
@@ -131,35 +178,109 @@ pub fn writer_profile() -> WriterProfile {
 fn micros(d: Duration) -> u64 {
     u64::try_from(d.as_micros()).unwrap_or(u64::MAX)
 }
+/// The connection's counters a statement's own share is the difference of.
+#[allow(unsafe_code)]
+fn connection_counters(stmt: *mut ffi::sqlite3_stmt) -> (i64, u64) {
+    // SAFETY: called from the statement hook with a live handle, on the
+    // thread that uses its connection; both calls only read counters.
+    unsafe {
+        let db = ffi::sqlite3_db_handle(stmt);
+        (
+            ffi::sqlite3_total_changes64(db),
+            crate::memory::page_reads(db).unwrap_or(0),
+        )
+    }
+}
+/// Begins a statement of a writer connection in a profile.
+pub(super) fn started(
+    state: &State,
+    sql: &Arc<str>,
+    stmt: *mut ffi::sqlite3_stmt,
+) -> Option<Profiled> {
+    let detail = state.writer_statements.by_sql.as_ref()?;
+    let key = (
+        Arc::clone(sql),
+        state.doing.iter().map(|entry| entry.what).collect(),
+    );
+    let call_site = if detail.statements.contains_key(&key) {
+        None
+    } else {
+        call_site(&std::backtrace::Backtrace::force_capture().to_string())
+    };
+    let (changes, pages) = connection_counters(stmt);
+    Some(Profiled {
+        operation: key.1,
+        call_site,
+        rows: 0,
+        changes,
+        pages,
+    })
+}
+/// The innermost function of the product in a printed backtrace, outside
+/// this module and its trace hook. Only its name: a path or line would name
+/// the build's directory and change with every edit.
+pub(super) fn call_site(backtrace: &str) -> Option<String> {
+    backtrace.lines().find_map(|line| {
+        let (number, name) = line.trim_start().split_once(": ")?;
+        number.parse::<u32>().ok()?;
+        let path = name.trim_start_matches(['<', '&']);
+        if !path.starts_with("polylogue") || path.starts_with("polylogue_store::activity::") {
+            return None;
+        }
+        // The compiler ends a name with a hash of its own.
+        let name = match name.rsplit_once("::h") {
+            Some((name, hash)) if hash.len() == 16 => name,
+            _ => name,
+        };
+        Some(name.to_owned())
+    })
+}
 impl WriterStatements {
-    pub(super) fn record(&mut self, sql: &Arc<str>, work: StatementCounters, since: Instant) {
+    pub(super) fn record(
+        &mut self,
+        running: &mut RunningStatement,
+        work: StatementCounters,
+        stmt: *mut ffi::sqlite3_stmt,
+    ) {
         self.totals.statements += 1;
         self.totals.vm_steps += u64::from(work.vm_steps);
         let Some(detail) = &mut self.by_sql else {
             return;
         };
-        if sql.starts_with("EXPLAIN ") {
+        let Some(profiled) = running.profiled.take() else {
             return;
-        }
+        };
+        let elapsed = micros(running.since.elapsed());
         detail.wal_frames = crate::archive::log_bytes(1);
+        let sql = &running.sql;
         let BySql {
-            sql: by_sql,
+            statements,
+            plans,
             pending,
             ..
         } = detail;
-        let entry = by_sql.entry(Arc::clone(sql)).or_insert_with(|| {
+        if !plans.contains_key(sql) && !pending.contains(sql) {
             pending.push(Arc::clone(sql));
-            WriterStatement {
+        }
+        let operation = profiled.operation.join(" / ");
+        let entry = statements
+            .entry((Arc::clone(sql), profiled.operation))
+            .or_insert_with(|| WriterStatement {
                 sql: sql.to_string(),
+                operation,
+                call_site: profiled.call_site,
                 ..Default::default()
-            }
-        });
+            });
+        let (changes, pages) = connection_counters(stmt);
         entry.executions += 1;
+        entry.rows_returned += profiled.rows;
+        entry.rows_changed += u64::try_from(changes - profiled.changes).unwrap_or(0);
+        entry.pages_read += pages.saturating_sub(profiled.pages);
         entry.vm_steps += u64::from(work.vm_steps);
         entry.full_scan_steps += u64::from(work.full_scan_steps);
         entry.sorts += u64::from(work.sorts);
         entry.automatic_index_rows += u64::from(work.automatic_index_rows);
-        entry.elapsed_us += micros(since.elapsed());
+        entry.elapsed_us += elapsed;
     }
 }
 // Plan on the same connection, outside the trace callback, to see temporary tables.
@@ -186,18 +307,10 @@ pub(crate) fn explain_pending(conn: &Connection) {
             std::mem::take(&mut detail.pending)
         };
         for sql in pending {
-            let plan = explain(conn, &sql);
+            let plan = explain(conn, &sql).map_err(|error| error.to_string());
             let mut state = record.state.locked();
-            if let Some(entry) = state
-                .writer_statements
-                .by_sql
-                .as_mut()
-                .and_then(|d| d.sql.get_mut(&sql))
-            {
-                match plan {
-                    Ok(rows) => entry.plan = Some(rows),
-                    Err(error) => entry.plan_error = Some(error.to_string()),
-                }
+            if let Some(detail) = &mut state.writer_statements.by_sql {
+                detail.plans.insert(sql, plan);
             }
         }
     });

@@ -18,7 +18,8 @@
 //! interval. `profile` runs a workload under a profiler and, under perf,
 //! folds its stacks by kind of thread (`profile.rs`). `readers` compares and
 //! times command-line reads of finished archives, and `reads` times them
-//! through every client.
+//! through every client. `sql` keeps what each statement cost in a run and
+//! compares two (`sql.rs`).
 mod answers;
 mod appends;
 mod archive_sample;
@@ -34,6 +35,7 @@ mod reads;
 mod results;
 mod runtime;
 mod sample;
+mod sql;
 mod start;
 mod synth;
 mod unit;
@@ -170,6 +172,9 @@ pub enum ProfileTool {
     /// `perf record --call-graph fp`: a `perf.data-N` per daemon, folded
     /// after the run into `perf.folded-N` and `perf-hot.json`.
     Perf,
+    /// heaptrack: allocations, the heap at its peak and what was left at
+    /// the end, by stack, of a build without its own allocator.
+    Heaptrack,
 }
 
 #[derive(Debug, clap::Args)]
@@ -305,6 +310,10 @@ pub enum BenchCommand {
         #[arg(required = true)]
         runs: Vec<PathBuf>,
     },
+    /// Keep what each SQL statement cost the index writer in a run made with
+    /// `--writer-profile`, and compare the runs kept.
+    #[command(subcommand)]
+    Sql(sql::SqlCommand),
     /// Run a workload once under a profiler; the profile is written in the
     /// run directory beside its results, and perf's stacks are folded there
     /// by kind of thread. A profiler that cannot record here is refused
@@ -313,9 +322,25 @@ pub enum BenchCommand {
     Profile {
         #[arg(long, value_enum)]
         tool: ProfileTool,
+        /// Under perf, also record where and how long threads wait.
+        #[arg(long)]
+        blocked: bool,
         #[command(subcommand)]
         workload: Workload,
     },
+    /// Compare the stacks of two profiled runs of the same work, given their
+    /// run directories: CPU samples, blocked time, allocations and heap by
+    /// function and kind of thread.
+    ProfileDiff {
+        before: PathBuf,
+        after: PathBuf,
+        /// Functions shown for each measure and direction.
+        #[arg(long, default_value_t = 20)]
+        top: usize,
+    },
+    /// The program whose known profile checks a profiler.
+    #[command(hide = true)]
+    Planted,
     /// What readers get from a build's archive and what it costs them: each
     /// call timed cold and warm against its latency class, with the SQLite
     /// steps the daemon spent on it. Given two builds over the same inputs,
@@ -579,8 +604,21 @@ pub fn execute(options: Bench) -> ExitCode {
             .collect::<Result<Vec<_>, _>>()
             .and_then(|sets| answers::same(&sets.concat()))
             .map(|same| print(&same)),
-        BenchCommand::Profile { tool, workload } => profile::run(
+        BenchCommand::Sql(command) => sql::run(&command).map(|report| print(&report)),
+        BenchCommand::ProfileDiff { before, after, top } => {
+            profile::diff::run(&before, &after, top).map(|report| print(&report))
+        }
+        BenchCommand::Planted => {
+            profile::planted();
+            Ok(())
+        }
+        BenchCommand::Profile {
             tool,
+            blocked,
+            workload,
+        } => profile::run(
+            tool,
+            blocked,
             &workload,
             daemon::which,
             fs::read_to_string("/proc/sys/kernel/perf_event_paranoid")

@@ -47,3 +47,21 @@ fn export_distinguishes_failed_status_older_daemons_and_empty_recorders() {
     let empty = recording(&json!({"value":{"flight":{"samples":[]}}})).unwrap_err();
     assert!(empty.contains("no samples yet"));
 }
+
+#[test]
+fn an_exported_capture_holds_known_fields_and_no_literal() {
+    let captured = |sql: &str| {
+        json!([{"trigger": 3, "statements_left_out": 0, "request": "secret",
+                "sample": {"id": 4, "operation": "rows", "channel": "mcp", "arguments": "secret"},
+                "statements": [{"sql": sql, "runs": 2, "steps": 90, "bound": "secret"}]}])
+    };
+    let kept = captures(&captured("SELECT a FROM t WHERE a=?")).unwrap();
+    assert!(!kept.to_string().contains("secret"));
+    assert_eq!(kept[0]["statements"][0]["steps"], 90);
+    assert_eq!(
+        (&kept[0]["id"], &kept[0]["trigger"]),
+        (&json!(4), &json!(3))
+    );
+    let refused = captures(&captured("SELECT a FROM t WHERE a = 'secret'")).unwrap_err();
+    assert!(refused.contains("literal") && !refused.contains("secret"));
+}
