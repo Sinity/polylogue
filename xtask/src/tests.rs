@@ -48,7 +48,7 @@ fn only_known_unrelated_changes_skip_nix_and_extension_checks() {
 }
 
 #[test]
-fn only_deferred_examples_avoid_building_the_application_at_landing() {
+fn landing_skips_example_readers_but_builds_and_runs_the_affected_recovery_test() {
     let dir = tempfile::tempdir_in(polylogue_sandbox::disk_scratch()).unwrap();
     let root = dir.path();
     fs::create_dir_all(root.join("app/src")).unwrap();
@@ -69,7 +69,7 @@ fn every_docs_example_parses() { std::fs::read_dir("../docs").unwrap(); }
 #[test]
 fn published_mcp_calls_parse_with_the_serving_declarations() { std::fs::read_dir("../docs").unwrap(); }
 #[test]
-fn recovery() { assert_ne!(include_str!("../../docs/state.md"), "broken"); }
+fn recovery() { assert_eq!(include_str!("../../docs/state.md"), "revised"); }
 "#).unwrap();
     fs::write(root.join("docs/cli.md"), "example").unwrap();
     fs::write(root.join("docs/state.md"), "fixture").unwrap();
@@ -91,24 +91,29 @@ fn recovery() { assert_ne!(include_str!("../../docs/state.md"), "broken"); }
     };
     fs::write(root.join("docs/cli.md"), "revised").unwrap();
     assert!(deferred());
-    let mut run = Run::unrecorded("doc-examples", "test", &[]);
-    run.root = root.into();
-    let mut options = nextest(test_arguments(&owned(&[
-        "--base",
-        "HEAD",
-        "-E",
-        MERGE_TESTS,
-    ])));
-    options.env.push((
-        "CARGO_TARGET_DIR".into(),
-        root.join("target").display().to_string(),
-    ));
-    options.allow_no_tests = true;
-    run.nextest("test", &options).unwrap();
-    assert_eq!(run.tests.len(), 3);
-    assert!(run.tests.iter().all(|t| t.status.as_str() == "filtered"));
-    fs::write(root.join("docs/state.md"), "broken").unwrap();
+    let safety = || {
+        let mut run = Run::unrecorded("doc-examples", "test", &[]);
+        run.root = root.into();
+        let args = ["--base", "HEAD", "-E", MERGE_TESTS];
+        let mut options = nextest(test_arguments(&owned(&args)));
+        options.env.push((
+            "CARGO_TARGET_DIR".into(),
+            root.join("target").display().to_string(),
+        ));
+        options.allow_no_tests = true;
+        run.nextest("test", &options).unwrap();
+        run.tests
+    };
+    let tests = safety();
+    assert_eq!(tests.len(), 3);
+    assert!(tests.iter().all(|t| t.status.as_str() == "filtered"));
+    fs::write(root.join("docs/state.md"), "revised").unwrap();
     assert!(!deferred());
+    assert!(
+        safety()
+            .iter()
+            .any(|t| t.name == "recovery" && t.status == TestStatus::Passed)
+    );
     fs::write(root.join("docs/state.md"), "fixture").unwrap();
     fs::write(root.join("app/src/main.rs"), "fn main() {}").unwrap();
     assert!(!deferred());
