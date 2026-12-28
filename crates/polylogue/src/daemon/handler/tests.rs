@@ -357,9 +357,42 @@ fn typed_import_uses_the_same_path_and_answer_schema() {
         Some("bad_request"),
         "{refused:?}"
     );
-    let schema = description("import").output_schema.to_string();
-    assert!(schema.contains("ImportReport"));
-    assert!(schema.contains("authored"));
+    let schema = &description("import").output_schema;
+    let defs = &schema["$defs"];
+    assert!(
+        defs["Answer"]["anyOf"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"$ref": "#/$defs/ImportReport"}))
+    );
+    let report = &defs["ImportReport"];
+    let fields = &report["properties"];
+    let required = report["required"].as_array().unwrap();
+    for field in [
+        "packages",
+        "refused",
+        "members",
+        "imported",
+        "already_stored",
+    ] {
+        assert_eq!(fields[field]["type"], "array", "{field}");
+        assert!(required.contains(&json!(field)), "{field}");
+    }
+    assert!(required.contains(&json!("work")));
+    assert_eq!(fields["work"]["$ref"], "#/$defs/Report");
+    assert!(defs["Report"]["properties"]["authored"].is_object());
+    assert_eq!(fields["dry_run"]["type"], "boolean");
+    assert_eq!(fields["record_outcomes"]["type"], "array");
+    for field in [
+        "dry_run",
+        "record_outcomes",
+        "packs",
+        "readable",
+        "position",
+    ] {
+        assert!(fields[field].is_object(), "{field}");
+        assert!(!required.contains(&json!(field)), "{field}");
+    }
     assert!(
         policy(
             "import",

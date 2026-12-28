@@ -136,7 +136,10 @@ impl FileImport {
         mut received: impl FnMut(ReceivedFiles) -> Result<(), EngineError>,
     ) -> Result<AcceptedImport, EngineError> {
         let started = Instant::now();
-        let mut report = ImportReport::default();
+        let mut report = ImportReport {
+            dry_run: options.dry_run,
+            ..Default::default()
+        };
         // One write group may contain members of several paths. Each path
         // still has its own import identity and report.
         let mut runs = Vec::<ImportRun>::new();

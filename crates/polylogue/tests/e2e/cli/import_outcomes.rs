@@ -374,3 +374,67 @@ fn an_unparsed_input_reads_back_as_it_was_stored() {
         "a refusal leaves the file alone"
     );
 }
+
+#[test]
+fn file_import_dry_run_shows_the_plan_and_stores_no_bytes_or_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = crate::Fixture::under(dir.path());
+    let project = dir.path().join("export/.claude/projects/-p");
+    std::fs::create_dir_all(&project).unwrap();
+    let first = project.join("first.jsonl");
+    let second = project.join("second.jsonl");
+    let bytes = line("u2", "second", "the second import");
+    let digest = blake3::hash(bytes.as_bytes()).to_string();
+    std::fs::write(&first, line("u1", "first", "the first import")).unwrap();
+    std::fs::write(&second, &bytes).unwrap();
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
+    let first = first.to_str().unwrap();
+    let second = second.to_str().unwrap();
+
+    let out = cli(&env, &["import", first]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        format!("stored: {first}\n")
+    );
+    let sessions = || listing(json(&cli(&env, &["--json", "sessions"])))["rows"].clone();
+    let before = sessions();
+    assert_eq!(before[0]["id"], "claude-code:first");
+
+    let out = cli(&env, &["import", "--dry-run", first, second]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        format!("would store: {second}\nwould reuse bytes: {first}\n")
+    );
+    let note = "Dry run. No new bytes or sessions were stored.";
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        format!("polylogue: note: {note}\n")
+    );
+
+    let out = cli(&env, &["--json", "import", "--dry-run", first, second]);
+    assert!(out.status.success(), "{out:?}");
+    let answer: command_surface::Answer<serde_json::Value> =
+        serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(answer.envelope.notes, [note]);
+    let plan = answer.value().unwrap();
+    assert_eq!(plan["dry_run"], true);
+    assert_eq!(plan["imported"], serde_json::json!([second]));
+    assert_eq!(plan["already_stored"], serde_json::json!([first]));
+    assert_eq!(plan["work"]["bytes_stored"], 0);
+    assert_eq!(plan["packages"][1]["sessions"], 0);
+    assert_eq!(sessions(), before);
+    let input = || cli(&env, &["dev", "input", &digest]);
+    assert!(!input().status.success());
+
+    let out = cli(&env, &["--json", "import", first, second]);
+    assert!(out.status.success(), "{out:?}");
+    let stored = json(&out);
+    assert!(stored.get("dry_run").is_none());
+    assert_eq!(stored["imported"], plan["imported"]);
+    assert_eq!(stored["already_stored"], plan["already_stored"]);
+    assert_eq!(stored["packages"][1]["sessions"], 1);
+    assert_eq!(input().stdout, bytes.as_bytes());
+    assert_eq!(sessions().as_array().unwrap().len(), 2);
+}
