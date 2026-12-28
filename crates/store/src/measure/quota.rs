@@ -590,15 +590,14 @@ impl CurrentWindow {
     }
 }
 
-/// Latest embedded quota samples in recent sessions, keyed by their index
-/// generation, session row, and content revision. Recheck event membership,
-/// origin and time on every read. A reparse can reuse a statement row, so
-/// only reuse its decoded report for the same immutable group and byte range.
+/// The newest quota reports, and the latest embedded samples of recent
+/// sessions, keyed by their index generation, session row and content
+/// revision.
 #[derive(Default)]
 pub struct CurrentQuotaSamples {
     index: String,
     sessions: HashMap<i64, SessionQuotaSamples>,
-    reports: HashMap<(i64, i64, i64), Arc<polylogue_model::QuotaReport>>,
+    reports: Option<NewestReports>,
 }
 
 struct SessionQuotaSamples {
@@ -609,23 +608,137 @@ struct SessionQuotaSamples {
 
 type Key = (String, String, i64);
 
-fn offer(newest: &mut BTreeMap<Key, Observation>, sample: Observation) {
-    let Some(at) = sample.measured_at.or(sample.at) else {
-        return;
-    };
-    if sample.resets_at.is_some_and(|reset| reset < at) {
-        return;
-    }
-    let key = (
+/// When a sample was measured, unless its window had already ended then.
+fn measured(sample: &Observation) -> Option<i64> {
+    let at = sample.measured_at.or(sample.at)?;
+    sample
+        .resets_at
+        .is_none_or(|reset| reset >= at)
+        .then_some(at)
+}
+
+fn key(sample: &Observation) -> Key {
+    (
         sample.tool.clone(),
         sample.limit.clone(),
         sample.window_minutes,
-    );
+    )
+}
+
+fn offer(newest: &mut BTreeMap<Key, Observation>, sample: Observation) {
+    let Some(at) = measured(&sample) else {
+        return;
+    };
+    let key = key(&sample);
     if newest
         .get(&key)
         .is_none_or(|held| held.measured_at.or(held.at) < Some(at))
     {
         newest.insert(key, sample);
+    }
+}
+
+/// Counts the changes and removals of stored quota reports
+/// (`index/parse/0005-quota_reports.sql`).
+const REPORTS_REVISION: &str = "quota_reports_revision";
+
+/// The newest report of every limit among the events since `since`. Reports
+/// added later are read by event key, which only grows; a report changed or
+/// removed moves the revision, and then all of them are read again.
+struct NewestReports {
+    /// The index commit it was read at.
+    position: i64,
+    revision: i64,
+    since: i64,
+    /// Every event with a key up to this one is taken in.
+    through: i64,
+    newest: BTreeMap<Key, Report>,
+}
+
+/// One report's reading of a limit. The order of `place` (when it was
+/// measured, recorded, and its event's ID) decides which one is newest, so
+/// it does not depend on the order they were read in.
+#[derive(Clone)]
+struct Report {
+    place: (i64, i64, String),
+    sample: Observation,
+}
+
+impl NewestReports {
+    /// Whether adding the newer events to this gives what reading all of
+    /// them gives. A limit whose newest report has left the span may have an
+    /// older measurement recorded inside it.
+    fn continues(&self, position: i64, revision: i64, since: i64) -> bool {
+        self.position <= position
+            && self.revision == revision
+            && self.since <= since
+            && self.newest.values().all(|held| held.place.1 >= since)
+    }
+
+    fn read(
+        reader: &Reader<'_>,
+        position: i64,
+        since: i64,
+        held: Option<&Self>,
+    ) -> crate::Result<Self> {
+        let conn = reader.conn()?;
+        let (revision, last): (i64, i64) = conn
+            .prepare_cached(
+                "SELECT coalesce((SELECT CAST(value AS INTEGER) FROM main.meta WHERE key=?1),0),
+                        coalesce((SELECT max(pk) FROM event),0)",
+            )?
+            .query_row([REPORTS_REVISION], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let held = held.filter(|held| held.continues(position, revision, since));
+        let through = held.map_or(0, |held| held.through);
+        let mut newest = held.map_or_else(BTreeMap::new, |held| held.newest.clone());
+        if held.is_none() || last > through {
+            // The time index also supplies the ID tie-break, but walks every
+            // recent event to find the quota reports.
+            let (events, after) = if held.is_some() {
+                ("event m NOT INDEXED", "m.pk > ?3")
+            } else {
+                ("event m INDEXED BY event_kind", "?3 = 0")
+            };
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT s.origin, m.at, m.id, {}
+                 FROM {events}
+                 CROSS JOIN event_parse p ON p.pk=m.statement_pk
+                 CROSS JOIN session s ON s.pk=m.session_pk
+                 WHERE m.kind=?1 AND m.at>=?2 AND {after}",
+                crate::content::sql_for(crate::content::DATA_BYTES_SQL, "p"),
+            ))?;
+            let mut rows = stmt.query(rusqlite::params![
+                polylogue_model::reports::QUOTA_REPORT,
+                since,
+                through
+            ])?;
+            while let Some(row) = rows.next()? {
+                let tool: String = row.get(0)?;
+                let at: i64 = row.get(1)?;
+                let id: String = row.get(2)?;
+                let value: serde_json::Value =
+                    crate::encoding::read_json(&row.get::<_, Vec<u8>>(3)?)?;
+                let report: polylogue_model::QuotaReport = serde_json::from_value(value)?;
+                for mut sample in observations(&tool, Some(at), &report.sample) {
+                    sample.measured_at = report.measured_at.map(Timestamp::unix_ms).or(Some(at));
+                    let Some(measured) = measured(&sample) else {
+                        continue;
+                    };
+                    let place = (measured, at, id.clone());
+                    let key = key(&sample);
+                    if newest.get(&key).is_none_or(|held| held.place < place) {
+                        newest.insert(key, Report { place, sample });
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            position,
+            revision,
+            since,
+            through: through.max(last),
+            newest,
+        })
     }
 }
 
@@ -636,16 +749,17 @@ fn offer(newest: &mut BTreeMap<Key, Observation>, sample: Observation) {
 /// sessions active in it, newest first, and skips a session once every
 /// limit of its tool has a sample at least as new as its last activity:
 /// its cost follows the recent samples, not the archive's size. `cache`
-/// keeps the embedded samples of unchanged sessions between calls.
+/// keeps the newest reports and the embedded samples of unchanged sessions
+/// between calls, so a later call reads what was added since.
 pub fn current_cached(
     reader: &Reader<'_>,
     now: i64,
     known: &[(&str, &[QuotaLimit])],
     cache: &mut CurrentQuotaSamples,
 ) -> Result<Vec<CurrentWindow>> {
-    let index = reader.read_position()?.index_instance;
+    let position = reader.read_position()?;
+    let index = position.index_instance;
     let mut sessions_seen = HashMap::new();
-    let mut reports_seen = HashMap::new();
     let longest = known
         .iter()
         .flat_map(|(_, limits)| limits.iter().map(|limit| limit.minutes))
@@ -653,46 +767,14 @@ pub fn current_cached(
         .max()
         .unwrap_or(polylogue_model::WEEK_MINUTES);
     let since = now.saturating_sub(longest.saturating_mul(MINUTE));
-    let mut newest = BTreeMap::new();
     let conn = reader.conn()?;
-    {
-        // The time index also supplies the ID tie-break, but walks every
-        // recent event to find the quota reports.
-        let mut stmt = conn.prepare(
-            "SELECT s.origin, m.at, p.pk, p.content_group,
-                    p.content_start + p.content_length, p.data_length
-             FROM event m INDEXED BY event_kind
-             CROSS JOIN event_parse p ON p.pk=m.statement_pk
-             CROSS JOIN session s ON s.pk = m.session_pk
-             WHERE m.kind = ?1 AND m.at >= ?2 ORDER BY m.at DESC, m.id DESC",
-        )?;
-        let mut data = conn.prepare_cached(&format!(
-            "SELECT {} FROM event_parse p WHERE p.pk=?1",
-            crate::content::sql_for(crate::content::DATA_BYTES_SQL, "p"),
-        ))?;
-        let mut rows = stmt.query(rusqlite::params![
-            polylogue_model::reports::QUOTA_REPORT,
-            since
-        ])?;
-        while let Some(row) = rows.next()? {
-            let tool: String = row.get(0)?;
-            let at: Option<i64> = row.get(1)?;
-            let piece = (row.get(3)?, row.get(4)?, row.get(5)?);
-            let report =
-                if let Some(report) = cache.reports.get(&piece).filter(|_| cache.index == index) {
-                    Arc::clone(report)
-                } else {
-                    let bytes: Vec<u8> = data.query_row([row.get::<_, i64>(2)?], |r| r.get(0))?;
-                    let value: serde_json::Value = crate::encoding::read_json(&bytes)?;
-                    Arc::new(serde_json::from_value(value)?)
-                };
-            for mut sample in observations(&tool, at, &report.sample) {
-                sample.measured_at = report.measured_at.map(Timestamp::unix_ms).or(at);
-                offer(&mut newest, sample);
-            }
-            reports_seen.insert(piece, report);
-        }
-    }
+    let held = cache.reports.as_ref().filter(|_| cache.index == index);
+    let reports = NewestReports::read(reader, position.index, since, held)?;
+    let mut newest: BTreeMap<Key, Observation> = reports
+        .newest
+        .iter()
+        .map(|(key, held)| (key.clone(), held.sample.clone()))
+        .collect();
     let tools: Vec<&str> = known.iter().map(|(tool, _)| *tool).collect();
     if !tools.is_empty() {
         let placeholders = (0..tools.len())
@@ -776,7 +858,7 @@ pub fn current_cached(
     reader.check()?;
     cache.index = index;
     cache.sessions = sessions_seen;
-    cache.reports = reports_seen;
+    cache.reports = Some(reports);
     let mut windows: Vec<CurrentWindow> = Vec::new();
     for (tool, limits) in known {
         for limit in *limits {

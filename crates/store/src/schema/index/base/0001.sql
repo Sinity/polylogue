@@ -10,7 +10,8 @@
 -- cursors), `boot_id`, `group_versions` (JSON map of group name to identity),
 -- `search_files`, `search_set`, `summary_versions`,
 -- `relationship_revision`,
--- `session_ancestry_revision`, `index_rebuild` (why it replaced the index
+-- `session_ancestry_revision`, `quota_reports_revision` (changes and removals
+-- of stored quota reports), `index_rebuild` (why it replaced the index
 -- before it).
 CREATE TABLE meta (
   key           TEXT PRIMARY KEY,

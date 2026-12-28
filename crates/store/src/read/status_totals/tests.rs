@@ -230,7 +230,7 @@ fn status_totals_live_queries_seek_by_time_and_scan_only_open_roots() {
 }
 
 #[test]
-fn side_file_status_follows_classification_and_reuses_unchanged_totals() {
+fn side_file_status_follows_classification_without_counting_every_file() {
     let mut archive = WriterArchive::new();
     let index = rusqlite::Connection::open(archive.archive.paths().index_db()).unwrap();
     index
@@ -254,17 +254,6 @@ fn side_file_status_follows_classification_and_reuses_unchanged_totals() {
         old.side_files().unwrap().as_slice(),
         std::slice::from_ref(&seeded)
     );
-    archive.write("unrelated", prose("unrelated", 0, 1000, "hello"));
-    let same = pool.reader().unwrap();
-    let (unchanged, steps) =
-        crate::fixture::steps(same.conn().unwrap(), |_| same.side_files().unwrap());
-    assert_eq!(unchanged.as_slice(), std::slice::from_ref(&seeded));
-    assert!(
-        steps < 1_000,
-        "read the 1,000 unchanged side files: {steps} steps"
-    );
-    drop(same);
-
     archive.write_output(
         "classified",
         "claude-code-side",
@@ -273,6 +262,9 @@ fn side_file_status_follows_classification_and_reuses_unchanged_totals() {
         1,
     );
     let current = pool.reader().unwrap();
+    let (_, steps) =
+        crate::fixture::steps(current.conn().unwrap(), |_| current.side_files().unwrap());
+    assert!(steps < 200, "one new side file cost {steps} steps");
     let job = SideFiles {
         origin: "claude-code".into(),
         kind: "background job".into(),

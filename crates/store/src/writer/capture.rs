@@ -211,15 +211,13 @@ pub(crate) fn take_in_inputs(tx: &Connection, after: u64, through: u64) -> Resul
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
-    let mut side_files_changed = false;
     for (input, origin, path) in observed {
         let path = String::from_utf8_lossy(&path);
         let Some(side) = polylogue_sources::locations::side_file(&origin, &path) else {
             continue;
         };
-        let changed = tx
-            .prepare_cached(
-                "INSERT INTO side_file(input, origin, kind, session_id, file, revision)
+        tx.prepare_cached(
+            "INSERT INTO side_file(input, origin, kind, session_id, file, revision)
              VALUES (?1, ?2, ?3, ?4, ?5, iif(?5 IS NULL, NULL,
                  (SELECT max(number) FROM inputs.revision WHERE input = ?1)))
              ON CONFLICT(input) DO UPDATE SET origin = excluded.origin, kind = excluded.kind,
@@ -229,23 +227,15 @@ pub(crate) fn take_in_inputs(tx: &Connection, after: u64, through: u64) -> Resul
                 OR side_file.session_id IS NOT excluded.session_id
                 OR side_file.file IS NOT excluded.file
                 OR side_file.revision IS NOT excluded.revision",
-            )?
-            .execute(params![
-                input,
-                // The tool whose file it is: `tool-context` holds every tool's.
-                side.tool,
-                side.kind.as_str(),
-                side.session.as_ref().map(SessionId::to_string),
-                crate::output_files::key_of(&side, &path),
-            ])?;
-        side_files_changed |= changed != 0;
-    }
-    if side_files_changed {
-        tx.prepare_cached(
-            "INSERT INTO meta(key, value) VALUES (?1, '1')
-             ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1",
         )?
-        .execute([crate::read::SIDE_FILES_POSITION])?;
+        .execute(params![
+            input,
+            // The tool whose file it is: `tool-context` holds every tool's.
+            side.tool,
+            side.kind.as_str(),
+            side.session.as_ref().map(SessionId::to_string),
+            crate::output_files::key_of(&side, &path),
+        ])?;
     }
     crate::stored_chains::take_in(tx, after, through)
 }

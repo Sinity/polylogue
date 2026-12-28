@@ -490,3 +490,78 @@ fn recorded_usage_names_the_models_it_could_not_price() {
         }]
     );
 }
+
+/// A later read takes in what was added, and gives what reading everything
+/// gives, whether reports were added, came late, were removed or left the
+/// span. Its cost does not follow the reports already read.
+#[test]
+fn quota_reports_are_read_from_where_the_last_read_ended() {
+    let mut fixture = WriterArchive::new();
+    let report = |id: &str, used: f64| QuotaReport {
+        report_id: id.into(),
+        sample: serde_json::from_value(sample(
+            "seven_day",
+            10_080,
+            false,
+            Some(used),
+            T0 + 9 * DAY,
+            None,
+        ))
+        .unwrap(),
+        measured_at: None,
+    };
+    fixture.events = (1..=2_000)
+        .map(|i| event("quota_report", T0 - i, report(&format!("old-{i}"), 10.0)))
+        .collect();
+    fixture.write(
+        "observed",
+        vec![message("start", "observed", Role::User, T0 - 1, vec![])],
+    );
+    let pool = fixture.reads().unwrap();
+    let mut cache = quota::CurrentQuotaSamples::default();
+    let used = |windows: &[quota::CurrentWindow]| {
+        windows.iter().find_map(|window| match window.state {
+            quota::CurrentUse::Measured { used_percent, .. } => Some(used_percent),
+            _ => None,
+        })
+    };
+    let mut read = |now: i64| {
+        let reader = pool.reader().unwrap();
+        let (windows, steps) = crate::fixture::steps(reader.conn().unwrap(), |_| {
+            quota::current_cached(&reader, now, KNOWN, &mut cache).unwrap()
+        });
+        let anew = quota::current_cached(&reader, now, KNOWN, &mut Default::default()).unwrap();
+        assert_eq!(windows, anew);
+        (used(&windows), steps)
+    };
+    let (first, whole) = read(T0);
+    assert_eq!(first, Some(10.0));
+
+    // One newer report, and one that came late.
+    fixture.events = vec![
+        event("quota_report", T0 + 5, report("newer", 20.0)),
+        event("quota_report", T0 - 500, report("late", 90.0)),
+    ];
+    fixture.write(
+        "observed",
+        vec![message("more", "observed", Role::User, T0 + 5, vec![])],
+    );
+    let (added, steps) = read(T0 + 10);
+    assert_eq!(added, Some(20.0));
+    assert!(
+        steps * 10 < whole,
+        "two new reports cost {steps} steps, all of them {whole}"
+    );
+
+    // The newest one is gone: the one before it counts again.
+    crate::archive::open_write(&fixture.archive.paths().index_db(), 16)
+        .unwrap()
+        .execute(
+            "DELETE FROM event WHERE kind='quota_report' AND at=?1",
+            [T0 + 5],
+        )
+        .unwrap();
+    assert_eq!(read(T0 + 10).0, Some(10.0));
+    assert_eq!(read(T0 + 8 * DAY).0, None);
+    assert_eq!(read(T0 + 10).0, Some(10.0));
+}

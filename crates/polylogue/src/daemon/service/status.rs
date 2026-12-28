@@ -18,9 +18,10 @@ use polylogue_store::activity::Stage;
 /// reader on an earlier state of the index log nearly all the time during
 /// a re-parse, and the writer's copy of the log waited for it; a pause in
 /// proportion to the read keeps the reader on the log for at most a fifth
-/// of the time, and a read that takes milliseconds is not held back by
-/// seconds.
+/// of the time. An archive in use commits several times a second, so even a
+/// read of milliseconds is followed by a pause of `REFRESH_LEAST`.
 pub(crate) const REFRESH_GAP: std::time::Duration = std::time::Duration::from_secs(5);
+const REFRESH_LEAST: std::time::Duration = std::time::Duration::from_secs(1);
 const REFRESH_PAUSES: u32 = 4;
 
 /// The responses of unknown cost are read again at most this often: on a
@@ -262,8 +263,9 @@ impl StatusSnapshot {
 
     /// When the snapshot is to be read again: once the writer has made more
     /// than the `commits_made` commits the snapshot shows, `REFRESH_PAUSES`
-    /// times the last read's length after it ended, at most [`REFRESH_GAP`];
-    /// never while it shows them all, and at once while none is read.
+    /// times the last read's length after it ended, at least `REFRESH_LEAST`
+    /// and at most [`REFRESH_GAP`]; never while it shows them all, and at
+    /// once while none is read.
     pub(crate) fn due_at(&self, commits_made: u64) -> Option<std::time::Instant> {
         match self.latest() {
             LatestSnapshot::Read(snapshot) if snapshot.commits_read >= commits_made => None,
@@ -271,7 +273,7 @@ impl StatusSnapshot {
                 self.read_end
                     .locked()
                     .map_or_else(std::time::Instant::now, |(end, took)| {
-                        end + (took * REFRESH_PAUSES).min(REFRESH_GAP)
+                        end + (took * REFRESH_PAUSES).clamp(REFRESH_LEAST, REFRESH_GAP)
                     }),
             ),
             LatestSnapshot::NotRead(_) => Some(std::time::Instant::now()),

@@ -1242,8 +1242,8 @@ fn files_that_could_not_be_parsed_are_one_problem() {
 
 /// The snapshot follows commits on a cadence, not after each one: commits
 /// that come right after a read wait for one pause after that read ended,
-/// however many there are, four times the read's length and at most
-/// `REFRESH_GAP`; none is owed while the snapshot shows every commit
+/// however many there are, four times the read's length, at least a second
+/// and at most `REFRESH_GAP`; none is owed while the snapshot shows every commit
 /// (docs/operations.md#status).
 #[test]
 fn commits_after_a_snapshot_read_wait_for_a_pause_in_proportion_to_the_read() {
@@ -1273,7 +1273,11 @@ fn commits_after_a_snapshot_read_wait_for_a_pause_in_proportion_to_the_read() {
     };
     assert_eq!(
         read_of(std::time::Duration::from_millis(30)),
-        end + std::time::Duration::from_millis(120)
+        end + std::time::Duration::from_secs(1)
+    );
+    assert_eq!(
+        read_of(std::time::Duration::from_millis(500)),
+        end + std::time::Duration::from_secs(2)
     );
     assert_eq!(
         read_of(std::time::Duration::from_secs(2)),
