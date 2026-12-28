@@ -979,6 +979,7 @@ mod live_acts;
 
 mod grok_export;
 
+mod antigravity_usage;
 mod codex_reports;
 
 mod parents;
