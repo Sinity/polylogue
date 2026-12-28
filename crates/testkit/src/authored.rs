@@ -26,6 +26,9 @@ pub enum Authored {
     /// A brief sent to a session and delivered: an effect outside the
     /// archive, which must never happen again.
     Brief { session: String, text: String },
+    /// Bodies stored by their hashes alone, which no input holds: `text`,
+    /// or with `count` that many, each with its number after it.
+    Bodies { text: String, count: Option<usize> },
 }
 
 /// The time of the first record; each later one is a second after.
@@ -50,6 +53,22 @@ impl Authored {
                     annotations: vec![note],
                 };
                 request(engine, number, 0, write);
+            }
+            Authored::Bodies { text, count } => {
+                if *PLANTED.locked() == Some(Defect::LacksABody) && count.is_none() {
+                    return;
+                }
+                let texts = match count {
+                    None => vec![text.clone()],
+                    Some(count) => (0..*count).map(|n| format!("{text} {n}")).collect(),
+                };
+                let bodies = texts
+                    .iter()
+                    .map(|text| engine.archive.prepare_bytes(text.as_bytes()))
+                    .collect::<Result<_, _>>()
+                    .expect("prepare the bodies");
+                let stored = engine.writer().archive().store_blobs(bodies);
+                stored.expect("store the bodies");
             }
             Authored::Brief { session, text } => {
                 let delivery = request(
@@ -225,6 +244,83 @@ pub(crate) fn bring(home: &ClaudeHome, engine: &mut Engine, export: &Path) {
     );
 }
 
+/// Imports a pack, whole. One that is here already adds nothing.
+pub(crate) fn bring_pack(home: &ClaudeHome, engine: &mut Engine, pack: &Path, again: bool) {
+    let (before, held) = (actionable(home), rows_held(home));
+    let report = engine.import(&[pack.to_owned()]).expect("an import");
+    assert!(
+        report.refused.is_empty() && report.work.errors.is_empty(),
+        "{report:?}"
+    );
+    let [brought] = &report.packs[..] else {
+        panic!("one pack was imported: {report:?}")
+    };
+    let known = |outcome: &String| outcome == "repeated" || (outcome == "accepted" && !again);
+    assert!(brought.outcomes.keys().all(known), "{brought:?}");
+    if again {
+        assert_eq!(report.already_stored, [pack], "{report:?}");
+        assert_eq!(rows_held(home), held, "the same pack again added rows");
+    }
+    assert_eq!(
+        actionable(home),
+        before,
+        "an imported effect may be carried out again"
+    );
+}
+
+/// Asks for a pack that builds on one which is not here. It is refused as
+/// missing that, and nothing of it stays.
+pub(crate) fn refuse_pack(home: &ClaudeHome, engine: &mut Engine, pack: &Path) {
+    let held = rows_held(home);
+    let report = engine.import(&[pack.to_owned()]).expect("an import");
+    let [refused] = &report.refused[..] else {
+        panic!("the pack was not refused: {report:?}")
+    };
+    assert_eq!(refused.code, polylogue_model::Code::NotFound, "{refused:?}");
+    assert_eq!(rows_held(home), held, "a refused pack left rows");
+}
+
+/// The number of rows in each table of the archive's own files.
+fn rows_held(home: &ClaudeHome) -> BTreeMap<String, i64> {
+    let paths = polylogue_store::paths::HomePaths::of(&home.root);
+    let mut held = BTreeMap::new();
+    for file in [paths.inputs_db(), paths.authored_db(), paths.queries_db()] {
+        let conn = rusqlite::Connection::open_with_flags(
+            &file,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("open an archive file");
+        let tables: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_schema WHERE type = 'table'")
+            .and_then(|mut tables| tables.query_map([], |row| row.get(0))?.collect())
+            .expect("its tables");
+        let name = file.file_stem().expect("a file name").to_string_lossy();
+        for table in tables {
+            let count = format!("SELECT count(*) FROM \"{table}\"");
+            let rows = conn.query_row(&count, [], |row| row.get(0));
+            held.insert(format!("{name}.{table}"), rows.expect("its rows"));
+        }
+    }
+    held
+}
+
+/// Fails, and names it, when anything the archive refers to is not here.
+pub(crate) fn assert_whole(home: &ClaudeHome, engine: &Engine) {
+    let blobs = Arc::new(engine.archive.blobs().expect("the stored bodies"));
+    let found = polylogue_store::verify::verify(&home.reads(), &blobs, None, &mut |_| Ok(()))
+        .expect("check the archive");
+    let problems: Vec<_> = found
+        .problems
+        .iter()
+        .map(|problem| format!("{:?} {}: {}", problem.kind, problem.subject, problem.detail))
+        .collect();
+    assert!(
+        problems.is_empty(),
+        "the restored archive is not whole:\n  {}",
+        problems.join("\n  ")
+    );
+}
+
 fn export_authored(home: &ClaudeHome, path: &Path) {
     let pool = home.reads();
     let reader = pool.reader().expect("a reader");
@@ -297,6 +393,9 @@ pub enum Defect {
     ReadsTheLeftArchive,
     /// A brief that was delivered is sent once more.
     SendsAgain,
+    /// The archive that is left lacks a body one of its messages names, and
+    /// so does every pack of it.
+    LacksABody,
     /// An index whose building was killed is served.
     ServesAnUnfinishedIndex,
 }

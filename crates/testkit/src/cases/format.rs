@@ -24,6 +24,8 @@ struct CaseFile {
     #[serde(default)]
     brief: Vec<Brief>,
     #[serde(default)]
+    body: Vec<Body>,
+    #[serde(default)]
     way: Vec<Way>,
     facts: Facts,
 }
@@ -65,6 +67,16 @@ struct Brief {
     name: String,
     session: String,
     text: String,
+}
+
+/// A body stored by its hash alone, which no file holds; with `count`, that
+/// many, each with its number after the text.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Body {
+    name: String,
+    text: String,
+    count: Option<usize>,
 }
 
 /// One Claude Code record of plain text: `user` or `assistant` names it.
@@ -139,6 +151,10 @@ enum Step {
     HeldAt(Held),
     AppendLines(Lines),
     Shows(usize),
+    OtherSpelling,
+    Pack(PackStep),
+    ImportPack(PackStep),
+    PackRefused(String),
     Author(String),
     LeaveArchive,
     BringAuthored,
@@ -183,6 +199,18 @@ struct ImportPoint {
     point: String,
     #[serde(default)]
     skip: u32,
+}
+
+/// The writing or the import of a pack. With `fails_at` or `killed_at` it is
+/// stopped at that declared fault point.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PackStep {
+    name: String,
+    /// When it is written: the pack it builds on.
+    since: Option<String>,
+    fails_at: Option<String>,
+    killed_at: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -243,7 +271,7 @@ fn build(path: &Path, text: &str, case: CaseFile) -> Result<Case, String> {
         names.push(name);
         files.push(File { path: at, bytes });
     }
-    let (authored_names, authored) = authored(case.note, case.brief)?;
+    let (authored_names, authored) = authored(case.note, case.brief, case.body)?;
     let mut ways: Vec<(String, Schedule)> = Vec::new();
     for way in case.way {
         if ways.iter().any(|(name, _)| *name == way.name) {
@@ -252,10 +280,14 @@ fn build(path: &Path, text: &str, case: CaseFile) -> Result<Case, String> {
         if way.steps.is_empty() {
             return Err(format!("the way {} has no steps", way.name));
         }
+        let mut packs = Vec::new();
         let steps = way
             .steps
             .iter()
-            .map(|step| schedule_steps(step, &names, &files, &authored_names))
+            .map(|step| match pack_step(step, &mut packs)? {
+                Some(step) => Ok(vec![step]),
+                None => schedule_steps(step, &names, &files, &authored_names),
+            })
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| format!("the way {}: {error}", way.name))?;
         let chunk = way.chunk.unwrap_or(WHOLE_FILES);
@@ -282,7 +314,11 @@ fn build(path: &Path, text: &str, case: CaseFile) -> Result<Case, String> {
 }
 
 /// The records the case writes into the archive, notes first, by name.
-fn authored(notes: Vec<Note>, briefs: Vec<Brief>) -> Result<(Vec<String>, Vec<Authored>), String> {
+fn authored(
+    notes: Vec<Note>,
+    briefs: Vec<Brief>,
+    bodies: Vec<Body>,
+) -> Result<(Vec<String>, Vec<Authored>), String> {
     let mut names = Vec::new();
     let mut records = Vec::new();
     for Note { name, about, text } in notes {
@@ -301,9 +337,13 @@ fn authored(notes: Vec<Note>, briefs: Vec<Brief>) -> Result<(Vec<String>, Vec<Au
         names.push(name);
         records.push(Authored::Brief { session, text });
     }
+    for Body { name, text, count } in bodies {
+        names.push(name);
+        records.push(Authored::Bodies { text, count });
+    }
     for (at, name) in names.iter().enumerate() {
         if names[..at].contains(name) {
-            return Err(format!("two notes or briefs are named {name}"));
+            return Err(format!("two notes, briefs or bodies are named {name}"));
         }
     }
     Ok((names, records))
@@ -412,6 +452,51 @@ fn index(names: &[String], name: &str) -> Result<usize, String> {
         .iter()
         .position(|known| known == name)
         .ok_or_else(|| format!("no file is named {name}"))
+}
+
+/// A step about a pack, whose name counts from the step that first writes it.
+fn pack_step(step: &Step, packs: &mut Vec<String>) -> Result<Option<ScheduleStep>, String> {
+    let known = |packs: &[String], name: &String| {
+        let at = packs.iter().position(|pack| pack == name);
+        at.ok_or_else(|| format!("no pack {name} was written before this step"))
+    };
+    let stops = |step: &PackStep| {
+        let point = |name: &String| {
+            declared_point(name).ok_or_else(|| format!("{name} is no declared fault point"))
+        };
+        Ok::<_, String>(match (&step.fails_at, &step.killed_at) {
+            (None, None) => None,
+            (Some(at), None) => Some((Stop::Fails, point(at)?)),
+            (None, Some(at)) => Some((Stop::Killed, point(at)?)),
+            (Some(_), Some(_)) => return Err("a step stops once".into()),
+        })
+    };
+    Ok(Some(match step {
+        Step::Pack(step) => {
+            let since = step.since.as_ref();
+            let since = since.map(|name| known(packs, name)).transpose()?;
+            let stops = stops(step)?;
+            let pack = known(packs, &step.name).unwrap_or(packs.len());
+            if pack == packs.len() {
+                packs.push(step.name.clone());
+            }
+            if since == Some(pack) {
+                return Err(format!("the pack {} builds on itself", step.name));
+            }
+            ScheduleStep::Pack { pack, since, stops }
+        }
+        Step::ImportPack(step) if step.since.is_some() => {
+            return Err("`since` belongs to the step that writes a pack".into());
+        }
+        Step::ImportPack(step) => ScheduleStep::ImportPack {
+            pack: known(packs, &step.name)?,
+            stops: stops(step)?,
+        },
+        Step::PackRefused(name) => ScheduleStep::PackRefused {
+            pack: known(packs, name)?,
+        },
+        _ => return Ok(None),
+    }))
 }
 
 fn schedule_steps(
@@ -525,7 +610,11 @@ fn schedule_step(
         Step::Shows(sessions) => To::Shows {
             sessions: *sessions,
         },
+        Step::OtherSpelling => To::OtherSpelling,
         Step::AppendLines(_) => unreachable!("several steps"),
+        Step::Pack(_) | Step::ImportPack(_) | Step::PackRefused(_) => {
+            unreachable!("a step about a pack")
+        }
         Step::HeldAt(at) => To::HeldAt {
             point: point(&at.point)?,
             skip: at.skip,
@@ -535,7 +624,7 @@ fn schedule_step(
             record: authored
                 .iter()
                 .position(|known| known == name)
-                .ok_or_else(|| format!("no note or brief is named {name}"))?,
+                .ok_or_else(|| format!("no note, brief or body is named {name}"))?,
         },
         Step::LeaveArchive => To::LeaveArchive,
         Step::BringAuthored => To::BringAuthored { stops: None },

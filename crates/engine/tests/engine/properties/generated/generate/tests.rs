@@ -217,7 +217,11 @@ fn schedule_cases(files: &[File], schedule: &Schedule) -> BTreeSet<&'static str>
             | ScheduleStep::HeldAt { .. }
             | ScheduleStep::Author { .. }
             | ScheduleStep::LeaveArchive
-            | ScheduleStep::BringAuthored { .. } => unreachable!("generated {step:?}"),
+            | ScheduleStep::BringAuthored { .. }
+            | ScheduleStep::OtherSpelling
+            | ScheduleStep::Pack { .. }
+            | ScheduleStep::ImportPack { .. }
+            | ScheduleStep::PackRefused { .. } => unreachable!("generated {step:?}"),
         }
         unstored = matches!(step, ScheduleStep::Write { .. });
     }

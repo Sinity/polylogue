@@ -1,0 +1,145 @@
+about = "An archive carried to an empty one in two packs comes back whole, once, and sends nothing, wherever a step is killed"
+
+# What must come back, by hand:
+#   morning   two messages in the first pack, the third in the second
+#   hooks     two events that are equal but for their IDs: both
+#   turned    a file that held "one", then "two", and "one" again, the last
+#             time seen at another path to it: "one"
+#   photo     a message that names a body no file holds, only the packs
+#   claim, brief   authored before the first pack; brief was delivered
+#   between   authored between the packs
+#   later     authored in the new archive
+
+pieces = false
+
+[[file]]
+name = "morning"
+at = ".claude/projects/-proj/morning.jsonl"
+claude = [
+  { user = "m1", session = "morning", says = "why is the build slow" },
+  { assistant = "m2", session = "morning", says = "the linker runs twice" },
+  { user = "m3", session = "morning", says = "fix it" },
+]
+
+[[file]]
+name = "hooks"
+at = ".local/state/polylogue/hooks/4242.ndjson"
+hooks = [
+  { id = "01a0f1c0-0000-7000-8000-000000000002", at_ns = "1790856001000000000", event = "PreToolUse", session = "morning", payload = { tool_name = "Bash", tool_input = { command = "make" } } },
+  { id = "01a0f1c0-0000-7000-8000-000000000003", at_ns = "1790856001000000000", event = "PreToolUse", session = "morning", payload = { tool_name = "Bash", tool_input = { command = "make" } } },
+]
+
+[[file]]
+name = "turned-one"
+at = ".claude/projects/-proj/turned.jsonl"
+claude = [{ user = "t1", session = "turned", says = "one" }]
+
+[[file]]
+name = "turned-two"
+at = ".claude/projects/-proj/turned.jsonl"
+claude = [{ user = "t1", session = "turned", says = "two" }]
+
+[[file]]
+name = "turned-back"
+at = ".claude/projects/-proj/turned.jsonl"
+claude = [{ user = "t1", session = "turned", says = "one" }]
+
+# The hash is that of the body "photo" below.
+[[file]]
+name = "photo-named"
+at = ".local/state/polylogue/browser-capture/chatgpt/photo-000000000000.json"
+json = { polylogue_capture_kind = "browser_llm_session", schema_version = 1, provenance = { captured_at = "2026-10-01T00:00:00Z" }, session = { provider = "chatgpt", provider_session_id = "photo", turns = [{ provider_turn_id = "p1", role = "user", text = "look at this" }], attachments = [{ provider_attachment_id = "file1", message_provider_id = "p1", name = "photo.txt", size_bytes = 24, blob = "1f7f4989fd253744027bcf2543ca271171ff2a75488870c84144365bfb00c481" }] } }
+
+[[body]]
+name = "photo"
+text = "a photo kept by its hash"
+
+# More bodies than an import stores at once.
+[[body]]
+name = "many"
+text = "a small body"
+count = 1100
+
+[[note]]
+name = "claim"
+about = "message:claude-code:m2"
+text = "the linker runs twice because of the second binary"
+
+[[note]]
+name = "between"
+about = "session:claude-code:turned"
+text = "written between the packs"
+
+[[note]]
+name = "later"
+about = "session:claude-code:morning"
+text = "written in the new archive"
+
+[[brief]]
+name = "brief"
+session = "claude-code:morning"
+text = "yesterday the build took nine minutes"
+
+[[way]]
+name = "two packs while files go on, each imported twice"
+steps = [
+  { write = { file = "morning", lines = 2 } }, { write = { file = "hooks", lines = 1 } }, { write = { file = "photo-named" } }, { write = { file = "turned-one" } }, "store",
+  { author = "claim" }, { author = "brief" }, { author = "photo" }, { author = "many" },
+  { rewrite = "turned-two" }, "store",
+  { pack = { name = "first" } },
+  "other_spelling", { rewrite = "turned-back" }, "store",
+  { write = { file = "hooks" } }, { author = "between" }, "store",
+  { pack = { name = "second", since = "first" } },
+  "leave_archive",
+  { pack_refused = "second" },
+  { import_pack = { name = "first" } }, { write = { file = "morning" } }, { import_pack = { name = "first" } }, "store",
+  { author = "later" },
+  { import_pack = { name = "second" } }, { import_pack = { name = "first" } }, "store", { import_pack = { name = "second" } },
+]
+
+[[way]]
+name = "killed at every point of a pack"
+steps = [
+  { write = { file = "morning", lines = 2 } }, { write = { file = "hooks" } }, { write = { file = "photo-named" } }, { write = { file = "turned-one" } }, "store",
+  { author = "claim" }, { author = "brief" }, { author = "photo" }, { author = "many" },
+  { rewrite = "turned-two" }, "store",
+  { pack = { name = "first", killed_at = "pack.sealed" } }, { pack = { name = "first" } },
+  "other_spelling", { rewrite = "turned-back" }, "store", { author = "between" },
+  { pack = { name = "second", since = "first", fails_at = "pack.sealed" } }, { pack = { name = "second", since = "first" } },
+  "leave_archive",
+  { import_pack = { name = "first", killed_at = "pack.blobs" } },
+  { import_pack = { name = "first", killed_at = "pack.blobs_stored" } },
+  { import_pack = { name = "first", killed_at = "pack.records" } },
+  { import_pack = { name = "first", killed_at = "pack.restored" } },
+  { import_pack = { name = "first" } },
+  { import_pack = { name = "second", killed_at = "pack.records" } },
+  { write = { file = "morning" } }, "store",
+  { import_pack = { name = "second", killed_at = "pack.restored" } },
+  { import_pack = { name = "second" } }, { import_pack = { name = "second" } },
+]
+
+[facts]
+sessions = ["claude-code:morning", "claude-code:turned", "chatgpt:photo"]
+notes = [
+  "message:claude-code:m2: the linker runs twice because of the second binary",
+  "session:claude-code:turned: written between the packs",
+  "session:claude-code:morning: written in the new archive",
+]
+briefs = ["claude-code:morning: yesterday the build took nine minutes"]
+
+[[facts.session]]
+id = "claude-code:morning"
+texts = ["why is the build slow", "the linker runs twice", "fix it"]
+events = ["hook_pre_tool_use", "hook_pre_tool_use"]
+
+[[facts.session]]
+id = "claude-code:turned"
+texts = ["one"]
+
+[[facts.session]]
+id = "chatgpt:photo"
+texts = ["look at this"]
+
+[facts.counts]
+messages = 5
+events = 2
