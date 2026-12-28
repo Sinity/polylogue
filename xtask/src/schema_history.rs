@@ -115,8 +115,10 @@ pub(crate) fn check(base: &str) -> Result<(), String> {
 }
 
 /// A queue batch may publish any prefix. A branch is published as one squash
-/// on `merge_base`, so its own commits in between do not count. Without a
-/// merge base, HEAD is a published commit.
+/// on `merge_base`, so its own commits in between do not count. The host's
+/// merge check passes the merge base itself, never master's tip: a file
+/// released there since would look removed. Without one, HEAD is a published
+/// commit.
 pub(crate) fn check_head(root: &Path, merge_base: Option<&str>) -> Result<(), String> {
     if git(root, &["show", "-s", "--format=%ae", "HEAD"])?.trim() == QUEUE_AUTHOR {
         check_staging(root)
