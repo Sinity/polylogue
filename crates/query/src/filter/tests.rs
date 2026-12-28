@@ -134,7 +134,7 @@ fn fields_resolve_through_the_session_and_relations() {
             target,
             filter,
             ..
-        } => (prefix, target, *filter),
+        } => (prefix, target, *filter.into_inner()),
         other => panic!("{text} bound {other:?}"),
     };
     let (prefix, target, inner) = related("messages where session.repo:Morrow");
@@ -322,4 +322,31 @@ fn declared_annotation_request_field_precedes_request_object_refusal() {
             what: "accepted request objects have no query row-domain producer".into()
         }
     );
+}
+
+/// Copying, comparing, printing and dropping a bound condition need no more
+/// stack the deeper it is.
+#[test]
+fn deep_condition_on_small_stack() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024)
+        .spawn(|| {
+            const LEVELS: usize = 20_000;
+            let word = Filter::Word(Word {
+                text: "synthetic".into(),
+                phrase: false,
+                span: Span::default(),
+            });
+            let deep = (0..LEVELS).fold(word, |inner, level| match level % 3 {
+                0 => Filter::Not(Box::new(inner).into()),
+                1 => Filter::All(vec![inner].into()),
+                _ => Filter::Any(vec![inner].into()),
+            });
+            let copy = deep.clone();
+            assert_eq!(copy, deep);
+            assert!(format!("{copy:?}").len() > LEVELS);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }

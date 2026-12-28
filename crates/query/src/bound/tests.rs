@@ -46,7 +46,7 @@ fn rows_a_condition_reads_are_bound_to_their_unit() {
     };
     assert_eq!(rows.unit, Unit::Messages);
     assert!(matches!(
-        rows.filter.as_deref(),
+        rows.filter.as_ref().map(|filter| &***filter),
         Some(Filter::Field(FieldTest { test: Test::OneOf { values, .. }, .. }))
             if values == &["user".to_owned()]
     ));

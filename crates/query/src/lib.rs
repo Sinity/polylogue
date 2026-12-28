@@ -11,6 +11,7 @@ pub mod defaults;
 pub mod fields;
 pub mod filter;
 pub mod money;
+pub mod nested;
 pub mod parse;
 pub mod plan;
 pub mod predicate;
