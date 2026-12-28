@@ -141,8 +141,11 @@ fn a_daemon_over_an_index_from_another_format_says_it_rebuilds_until_it_has() {
     // whether a stored file holds it or none does. What does not come from
     // stored files is missing at once.
     let named = |selection: &str, steps: serde_json::Value| {
-        test_daemon::Call::new("rows", json!({"selection": selection, "steps": steps}))
-            .answer(&d.daemon)
+        let arguments = json!({"selection": selection, "steps": steps});
+        let mut call = test_daemon::Call::new("rows", arguments);
+        // The worker is held, so waiting for a stored file ends by this.
+        call.request.deadline = command_surface::Deadline::Milliseconds(2_000);
+        call.answer(&d.daemon)
     };
     let read = json!([{"verb": "read"}]);
     for (selection, steps) in [
@@ -288,6 +291,109 @@ fn a_daemon_over_an_index_from_another_format_says_it_rebuilds_until_it_has() {
         .collect::<rusqlite::Result<_>>()
         .unwrap();
     assert_eq!(tables, Vec::<String>::new());
+}
+
+/// A reply to one request over the socket, with a deadline, and how long
+/// it took.
+fn timed_read(
+    socket: &std::path::Path,
+    selection: &str,
+    deadline_ms: u64,
+) -> (
+    command_surface::Answer<serde_json::Value>,
+    std::time::Duration,
+) {
+    use std::io::Write as _;
+    let started = std::time::Instant::now();
+    let until = started + std::time::Duration::from_secs(30);
+    let mut client = crate::socket::connect_until(socket, until).unwrap();
+    let mut request = test_daemon::Call::new(
+        "rows",
+        serde_json::json!({"selection": selection, "steps": [{"verb": "read"}]}),
+    )
+    .request;
+    request.deadline = command_surface::Deadline::Milliseconds(deadline_ms);
+    writeln!(client, "{}", test_daemon::request_line(&request)).unwrap();
+    let answer = crate::client::receive(&mut client, Some(until), |_| Ok(false))
+        .unwrap()
+        .expect("the daemon answered");
+    (answer, started.elapsed())
+}
+
+/// While the index fills, a reader opens sessions it does not hold yet.
+/// Many such readers at once end by their deadline and hold up neither a
+/// reader of an indexed session nor the file that is read next. One whose
+/// deadline leaves the time gets the session as soon as its file is parsed.
+#[test]
+fn sessions_opened_before_they_are_indexed_say_so_and_hold_nothing_up() {
+    use polylogue_store::fault::{self, Action};
+    use std::time::Duration;
+
+    let mut d = test_daemon::start_with_workers("text of the newest session", 1);
+    older_session(&d, "older-a", "harbour lantern", 1_772_370_000);
+    older_session(&d, "older-b", "copper beacon", 1_772_366_400);
+    d.wait_for(|status| status["store"]["messages"] == 3);
+    fill_ended(&d);
+    let index = d.daemon.archive.paths.index_db();
+    fault::clear();
+    fault::arm("parse", "older-a", Action::Hold, 0, 1);
+    d.restart_after_stop(|| {
+        rusqlite::Connection::open(&index)
+            .unwrap()
+            .execute_batch("PRAGMA user_version=1")
+            .unwrap();
+    });
+    let _release = fault::ReleaseOnDrop;
+    assert!(fault::wait_held_within(Duration::from_secs(30)));
+    status_when(&d, |status| status["store"]["messages"] == 1);
+
+    let socket = d.daemon.address().socket.clone();
+    let stored = "session:claude-code:older-b";
+    let absent = "session:claude-code:never-written";
+    let waiting: Vec<_> = (0..40)
+        .map(|n| {
+            let socket = socket.clone();
+            let session = if n % 2 == 0 { stored } else { absent };
+            std::thread::spawn(move || (session, timed_read(&socket, session, 1_500)))
+        })
+        .collect();
+    let (indexed, took) = timed_read(&socket, "\"text of the newest session\"", 5_000);
+    assert!(
+        matches!(indexed.exit_code(), 0 | 5),
+        "an indexed session: {indexed:?}"
+    );
+    assert!(
+        took < Duration::from_secs(3),
+        "an indexed session: {took:?}"
+    );
+    for reader in waiting {
+        let (session, (answer, took)) = reader.join().unwrap();
+        assert!(took < Duration::from_secs(5), "{session}: {took:?}");
+        let failure = crate::test_answers::refusal(answer);
+        let code = failure.code.as_deref();
+        assert_eq!(code, Some("not_yet_available"), "{failure:?}");
+    }
+
+    let patient = {
+        let socket = socket.clone();
+        std::thread::spawn(move || timed_read(&socket, stored, 20_000).0)
+    };
+    // A reader that does not wait has its answer before the worker goes on.
+    for _ in 0..10 {
+        if !patient.is_finished() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    fault::release();
+    let opened = patient.join().unwrap();
+    assert!(matches!(opened.exit_code(), 0 | 5), "{opened:?}");
+    fill_ended(&d);
+    fault::clear();
+    let (opened, _) = timed_read(&socket, stored, 5_000);
+    assert!(matches!(opened.exit_code(), 0 | 5), "{opened:?}");
+    let (gone, _) = timed_read(&socket, absent, 5_000);
+    let failure = crate::test_answers::refusal(gone);
+    assert_eq!(failure.code.as_deref(), Some("not_found"));
 }
 
 #[test]

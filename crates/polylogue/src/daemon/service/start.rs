@@ -367,6 +367,7 @@ pub(crate) fn start_owned(
         ),
         serving_writer: engine.serving_writer(),
         loop_tx: Mutex::new(tx.clone()),
+        wants: Default::default(),
         status: Arc::clone(&status),
         captures_sources: settings.captures,
         started: Instant::now(),

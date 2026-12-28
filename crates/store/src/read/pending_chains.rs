@@ -86,6 +86,20 @@ impl Reader<'_> {
         Ok(inputs)
     }
 
+    /// The stored files of `origin` not parsed yet that name the session
+    /// `id`.
+    pub fn unparsed_naming(
+        &self,
+        contracts: &[ParserContract],
+        origin: &str,
+        id: &str,
+    ) -> Result<Vec<String>> {
+        let token = self.scope_token();
+        let files = crate::stored_chains::unparsed_naming(self.conn()?, contracts, origin, id)?;
+        token.check()?;
+        Ok(files)
+    }
+
     /// The stored bytes of the chains an origin's parser reads, and of those
     /// the bytes this index holds no parse of.
     pub fn unparsed_bytes(&self) -> Result<(u64, u64)> {

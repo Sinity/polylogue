@@ -298,7 +298,7 @@ fn chains_a_new_index_will_hold_are_not_parsed_again_into_the_serving_one() {
 
 // ---- The pool's rules (crates/engine/src/pool.rs, module docs) ----
 
-use crate::pool::{Context, Cut, Kind, Pool, Rank, Reply, Task, Work};
+use crate::pool::{Context, Cut, Found, Kind, Pool, Rank, Reply, Task, Turn, Work};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
@@ -345,10 +345,14 @@ impl Work<Context> for Scripted {
 }
 
 fn parse_rank(walked: bool, at: i64) -> Rank {
-    Rank::Parse {
-        walked,
-        activity: std::cmp::Reverse(Some(at)),
-    }
+    Rank::Parse(if walked {
+        Found::Listed(Turn {
+            at: at as u64,
+            early: false,
+        })
+    } else {
+        Found::Committed(std::cmp::Reverse(Some(at)))
+    })
 }
 
 /// A pool of `workers` over `limit` bytes, and what its tasks end into.

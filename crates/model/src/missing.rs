@@ -16,6 +16,8 @@ pub mod stages {
     pub const PLACES: &str = "computing directories and repositories";
     pub const CAPTURE_FACTS: &str = "refilling file order and counts";
     pub const CHECKING: &str = "checking watched folders";
+    /// Everything the loop does between two idle points.
+    pub const WORKING: &str = "capturing and catching up";
     pub const IMPORT: &str = "importing";
     pub const OPENING: &str = "opening";
     pub const STOPPING: &str = "stopping";

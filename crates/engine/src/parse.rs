@@ -14,7 +14,7 @@
 
 use crate::chain_names::{self, Names};
 use crate::import::exports;
-use crate::pool::{Context, Cut, Hand, Kind, Rank, Reply, Task, Work};
+use crate::pool::{Context, Cut, Found, Hand, Kind, Rank, Reply, Task, Work};
 use crate::{EngineError, has_parse, read};
 use polylogue_model::{ChainFailure, HasCause as _, Json};
 use polylogue_sources::chain_names::SettleError;
@@ -49,12 +49,8 @@ pub(crate) struct Pending {
     pub reparse: bool,
     /// The input came by import: it never grows.
     pub finished: bool,
-    /// The walk found it. Readers may be waiting for a new capture or
-    /// for the completion of a new import.
-    pub walked: bool,
-    /// The input's latest activity, in Unix ms, as the workers rank it:
-    /// never later than when Polylogue last read bytes of the input.
-    pub active_at: Option<i64>,
+    /// Why it is parsed now, which is its place among the waiting tasks.
+    pub found: Found,
     /// Its parser scans an export.
     export: bool,
     checkpoint: Option<ParseCheckpoint>,
@@ -72,7 +68,7 @@ pub(crate) struct Pending {
 impl Pending {
     /// The work for a pending chain, read `chunk` bytes at a part; `None`
     /// for an origin without a parse.
-    pub(crate) fn of(pending: PendingChain, walked: bool, chunk: u64) -> Option<Self> {
+    pub(crate) fn of(pending: PendingChain, found: Found, chunk: u64) -> Option<Self> {
         let origin = polylogue_sources::origin::by_name(&pending.format)
             .filter(|o| pending.sidecar.is_some() || has_parse(o))?;
         let parser = pending
@@ -113,8 +109,7 @@ impl Pending {
             stored: pending.stored,
             from,
             finished: pending.imported,
-            walked,
-            active_at: pending.observed_at,
+            found,
             long: whole && left > chunk,
         })
     }
@@ -128,10 +123,7 @@ impl Pending {
 
     /// Where the chain's parse stands among the workers' tasks.
     pub(crate) fn rank(&self) -> Rank {
-        Rank::Parse {
-            walked: self.walked,
-            activity: std::cmp::Reverse(self.active_at),
-        }
+        Rank::Parse(self.found)
     }
 
     pub(crate) fn plan(&mut self, reader: &polylogue_store::Reader<'_>) -> Result<(), EngineError> {
@@ -219,7 +211,7 @@ impl Pending {
 
     /// How the chain's parse shares the workers.
     pub(crate) fn kind(&self) -> Kind {
-        Kind::of_parse(self.export, self.walked, self.long)
+        Kind::of_parse(self.export, self.found.listed(), self.long)
     }
 
     /// The task that parses this chain into `writer`'s index and gives
@@ -519,7 +511,7 @@ impl Rows {
         let complete = last.at_end || last.failure.is_some();
         let waits = if last.delivery.is_some() {
             Waits::Sender
-        } else if chain.walked || (chain.finished && !complete) {
+        } else if chain.found.listed() || (chain.finished && !complete) {
             Waits::Nobody
         } else {
             Waits::Reader

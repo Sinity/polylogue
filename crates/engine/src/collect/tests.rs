@@ -978,13 +978,14 @@ fn reconciliation_reuses_classification_for_unchanged_known_files() {
     std::fs::write(&tracked, b"not json\n").unwrap();
     let facts = polylogue_store::FileFacts::of(&std::fs::metadata(&tracked).unwrap());
     let cc = polylogue_sources::origin::by_name("claude-code").unwrap();
-    let mut state = crate::capture::Location::new("known-id".into(), cc);
-    state.facts = Some(facts);
-    let mut known = std::collections::BTreeMap::new();
-    known.insert(tracked.clone(), state);
+    let known = KnownFiles::from([(tracked.clone(), (cc.name, facts))]);
+    let scan = || {
+        let running = AtomicBool::new(false);
+        scan_with_known(&config(home.path()), &known, &running).expect("not stopped")
+    };
 
     // Unchanged known file reuses classification without reading its header.
-    let first = scan_with_known(&config(home.path()), &known);
+    let first = scan();
     assert!(first.found.iter().any(|f| f.path == tracked));
 
     // A newly added valid file beside it is still discovered normally.
@@ -994,13 +995,13 @@ fn reconciliation_reuses_classification_for_unchanged_known_files() {
         b"{\"type\":\"user\",\"uuid\":\"u1\",\"sessionId\":\"s1\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n",
     )
     .unwrap();
-    let second = scan_with_known(&config(home.path()), &known);
+    let second = scan();
     assert!(second.found.iter().any(|f| f.path == tracked));
     assert!(second.found.iter().any(|f| f.path == added));
 
     // Modifying the tracked file invalidates its facts and re-runs origin.claims().
     std::fs::write(&tracked, b"still not json and longer\n").unwrap();
-    let third = scan_with_known(&config(home.path()), &known);
+    let third = scan();
     assert!(!third.found.iter().any(|f| f.path == tracked));
     assert!(third.found.iter().any(|f| f.path == added));
 }
@@ -1227,4 +1228,29 @@ fn a_file_removed_between_listing_and_recognition_is_not_a_gap() {
     let scan = walk.join().unwrap();
     assert!(scan.errors.is_empty() && scan.unreadable.is_empty());
     assert!(coverage(&scan).iter().all(|row| row.root != root));
+}
+
+/// A stop ends the search at the next file, and what it found so far is not
+/// taken for every file there is.
+#[test]
+fn a_stopped_walk_ends_and_gives_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    let root = home.path().join(".claude");
+    let project = root.join("projects/-sample");
+    fs::create_dir_all(&project).unwrap();
+    for name in ["one", "two"] {
+        let line = polylogue_testkit::claude_user("u", name, "test");
+        fs::write(project.join(format!("{name}.jsonl")), line).unwrap();
+    }
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let pause = polylogue_store::fault::pause("source.walk", root.to_string_lossy());
+    let walk = std::thread::spawn({
+        let stop = std::sync::Arc::clone(&stop);
+        move || scan_with_known(&config, &KnownFiles::new(), &stop).is_none()
+    });
+    pause.wait().unwrap();
+    stop.store(true, Ordering::Relaxed);
+    pause.release();
+    assert!(walk.join().unwrap());
 }

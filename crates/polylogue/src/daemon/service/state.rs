@@ -30,6 +30,8 @@ pub struct Daemon {
     /// Live-session acts: the mailbox, resumed runs and hosted sessions.
     pub(crate) acts: crate::live_acts::LiveActs,
     pub(super) loop_tx: Mutex<crossbeam_channel::Sender<LoopMsg>>,
+    /// Sessions requests wait for that the index does not hold yet.
+    pub(super) wants: polylogue_engine::want::Wants,
     pub(crate) status: Arc<SharedLoopStatus>,
     pub(super) captures_sources: bool,
     pub(super) started: Instant,

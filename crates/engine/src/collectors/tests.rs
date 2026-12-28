@@ -48,7 +48,7 @@ fn a_waiting_collector_runs_off_the_loop_thread_and_does_not_start_twice() {
         };
         let archive = engine.capture.collector_archive();
         background
-            .start("waiting", None, move |stop| {
+            .start("waiting", crossbeam_channel::bounded(1).0, move |stop| {
                 WAITING.run("waiting", &paths, &archive, stop)
             })
             .unwrap();
@@ -78,9 +78,8 @@ fn a_waiting_collector_runs_off_the_loop_thread_and_does_not_start_twice() {
 fn a_failure_shows_when_its_run_ends_and_lasts_until_a_later_run_works() {
     let home = polylogue_testkit::ClaudeHome::new();
     let (mut engine, _lock) = crate::import::tests::engine(&home, 64 << 10);
+    let woken = engine.answered.clone();
     let capture = &mut engine.capture;
-    let (wake, woken) = crossbeam_channel::unbounded();
-    capture.wake = Some(wake);
     let mut report = crate::Report::default();
     let failing = |capture: &crate::capture::Capture| {
         let failures = capture.retries.failures();
@@ -141,7 +140,7 @@ fn dropping_collectors_signals_stop_before_joining_the_workers() {
     };
     let archive = engine.capture.collector_archive();
     background
-        .start("stopping", None, move |stop| {
+        .start("stopping", crossbeam_channel::bounded(1).0, move |stop| {
             STOPPING.run("stopping", &paths, &archive, stop)
         })
         .unwrap();

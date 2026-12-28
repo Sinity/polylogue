@@ -53,6 +53,12 @@ without facts are errors.
     write } }`: a store held there while a file grows. `{ new_index_killed_at =
     { point, skip } }`: a new index beside the serving one, in a process that
     is killed. A point that is not reached is a failure.
+  - `{ aged = { file, days } }` dates a file so many days back.
+    `{ fill_held = { write, opens } }` deletes the index and has the loop fill
+    it with a second index beside it. While that one is held complete, a file
+    grows and the session `opens` is opened, and both must be shown.
+    `{ fill_killed_at = { point, skip } }` kills such a fill, and `"fill"`
+    goes on with it.
   - `{ import = NAME }` may come in any order and more than once.
     `{ import_killed_at = { file, point, skip } }`: that import, in a process
     that is killed. It is asked again later in the way, or at its end.

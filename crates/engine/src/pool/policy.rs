@@ -58,20 +58,42 @@ impl Kind {
     }
 }
 
+/// Why catch-up parses an input, the more urgent first. Work of each reason
+/// waits beside the others and is let in apart from them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Found {
+    /// A reader waits for a session it holds; the first asked for first.
+    Wanted(u64),
+    /// The archive committed it while catch-up ran; the newest activity
+    /// first, unknown last.
+    Committed(std::cmp::Reverse<Option<i64>>),
+    /// The list of lagging inputs, in the order its turns came.
+    Listed(Turn),
+}
+
+/// An input's place in the list's order of work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Turn {
+    pub at: u64,
+    /// It was taken from the end of the list, before newer ones.
+    pub early: bool,
+}
+
+impl Found {
+    pub(crate) fn listed(self) -> bool {
+        matches!(self, Self::Listed(_))
+    }
+}
+
 /// What a waiting task goes before: the one order of the workers' tasks.
 /// A changed file is stored first. After it, parsing what is stored and
 /// storing files never read take turns, so neither waits for the other to
-/// finish: of the parses the next is a chain the archive committed while
-/// catch-up ran before one the walk found, then the newest activity
-/// (unknown last); of the files never read, the next is the one found
-/// first.
+/// finish: of the parses the next is by [`Found`]; of the files never read,
+/// the next is the one found first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Rank {
     Changed,
-    Parse {
-        walked: bool,
-        activity: std::cmp::Reverse<Option<i64>>,
-    },
+    Parse(Found),
     New(u64),
 }
 
@@ -87,7 +109,7 @@ impl Rank {
     pub(crate) fn class(self) -> Class {
         match self {
             Self::Changed => Class::Changed,
-            Self::Parse { .. } => Class::Parse,
+            Self::Parse(_) => Class::Parse,
             Self::New(_) => Class::New,
         }
     }
@@ -330,10 +352,12 @@ impl<T> Policy<T> {
             .iter()
             .filter(|entry| {
                 // Long documents and exports share execution slots, but
-                // live and listed parses need independent waiting space.
+                // each reason to parse needs waiting space of its own.
                 slot(entry.shape.kind) == slot(kind)
                     && match (entry.shape.rank, rank) {
-                        (Rank::Parse { walked: a, .. }, Rank::Parse { walked: b, .. }) => a == b,
+                        (Rank::Parse(a), Rank::Parse(b)) => {
+                            std::mem::discriminant(&a) == std::mem::discriminant(&b)
+                        }
                         (a, b) => a.class() == b.class(),
                     }
             })
@@ -526,7 +550,7 @@ impl<T> Policy<T> {
         self.by_rank = if share { 0 } else { self.by_rank + 1 };
         match entry.shape.rank {
             Rank::New(_) => self.stored_new_last = true,
-            Rank::Parse { .. } => self.stored_new_last = false,
+            Rank::Parse(_) => self.stored_new_last = false,
             Rank::Changed => {}
         }
         if let Some(slot) = slot(entry.shape.kind) {

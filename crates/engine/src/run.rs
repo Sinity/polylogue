@@ -57,9 +57,9 @@ impl Phases {
                 timed.part = timed.whole.child(phase);
             }
             None => {
-                let working = activity::doing("capturing and catching up");
+                let working = activity::doing(polylogue_model::missing::stages::WORKING);
                 let whole = activity::StageHandle::start_recurring(
-                    polylogue_model::missing::stages::CHECKING,
+                    polylogue_model::missing::stages::WORKING,
                 );
                 self.0 = Some(Timed {
                     phase,
@@ -193,13 +193,8 @@ impl Engine {
             self.step_new_index()?;
             return Ok(false);
         }
-        self.catch_up.step(
-            &self.pool,
-            self.new_index.is_some(),
-            stopping,
-            report,
-            &mut self.phases,
-        )?;
+        self.catch_up
+            .step(&self.pool, stopping, report, &mut self.phases)?;
         if !stopping {
             self.replace_large_backlog()?;
             self.step_new_index()?;
@@ -820,6 +815,10 @@ impl Engine {
                 self.catch_up.walk_again();
                 self.backlog_judged = false;
                 self.recomputing = true;
+                true
+            }
+            LoopMsg::Wanted { want, inputs } => {
+                self.catch_up.want(want, inputs);
                 true
             }
             LoopMsg::NewIndex { parent, reply } => {

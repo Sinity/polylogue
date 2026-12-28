@@ -11,7 +11,7 @@
 //! ([`Location`]): a copy of archive rows that the writer's answers keep
 //! current, read again whenever a write it relied on is not confirmed.
 
-use crate::collect::{self, FoundFile};
+use crate::collect::{self, FoundFile, Scan};
 use crate::databases::Databases;
 use crate::file_capture::{
     CapturedFile, EndOnly, FileCapture, FileWork, Framing, LONG_READ_BYTES, Named,
@@ -54,6 +54,21 @@ const PROVIDER_COMPARED_GROWTH: u64 = 4;
 /// append that only its end was compared for. Later appends do not move
 /// the time, and no event is needed.
 const COMPARED_WITHIN: Duration = Duration::from_secs(5 * 60);
+
+const SOURCE_WALK: &str = "source walk";
+
+/// Where the walk of every source stands. Listing the files takes long where
+/// there are many or the disk is busy, so a thread of its own does it: the
+/// loop goes on storing and parsing what the watcher names.
+enum Walk {
+    None,
+    /// The thread gives what it found when it ends.
+    Listing(Receiver<Scan>),
+    Listed(Scan),
+    /// The found files are compared with the archive. A location that is not
+    /// among these paths is checked for having gone.
+    Comparing(HashSet<PathBuf>),
+}
 
 /// The archive's last facts about one watched location.
 pub(crate) struct Location {
@@ -287,9 +302,12 @@ pub(crate) struct Capture {
     pub(crate) to_compare: BTreeMap<PathBuf, Instant>,
     /// Files found and not yet compared with the archive.
     found: VecDeque<Found>,
-    /// The paths the walk in progress found: a location it did not find is
-    /// checked for having gone.
-    walked: Option<HashSet<PathBuf>>,
+    walk: Walk,
+    /// The walk in `status` and the log, and its running part.
+    walk_stage: Option<[activity::StageHandle; 2]>,
+    /// The paths looked at since the walk began to list: what it says of
+    /// them may be older.
+    looked: BTreeSet<PathBuf>,
     /// How many captures of files never read have been handed to the
     /// pool: they are stored in that order.
     dispatched: u64,
@@ -316,6 +334,8 @@ pub(crate) struct Capture {
     pub(crate) captures: Databases,
     pub(crate) capture_checked: Option<Instant>,
     /// The collectors and the repository lookups.
+    /// Told when a step beside the loop has ended, as when a task has.
+    answered: crossbeam_channel::Sender<()>,
     pub(crate) background: crate::collectors::Background,
     pub(crate) collected_at: Option<Instant>,
     /// What the last lookups read of each repository.
@@ -332,8 +352,10 @@ impl Capture {
         blobs: Arc<polylogue_store::blobs::Blobs>,
         writer: WriterSender,
         reads: Arc<ReadPool>,
+        answered: crossbeam_channel::Sender<()>,
     ) -> Self {
         Self {
+            answered,
             config,
             archive,
             blobs,
@@ -349,7 +371,9 @@ impl Capture {
             last_walk: None,
             to_compare: BTreeMap::new(),
             found: VecDeque::new(),
-            walked: None,
+            walk: Walk::None,
+            walk_stage: None,
+            looked: BTreeSet::new(),
             waiting: WaitingCaptures::default(),
             in_flight: HashMap::new(),
             unreadable: BTreeSet::new(),
@@ -472,7 +496,7 @@ impl Capture {
         !self.walk_wanted
             && self.changed.is_empty()
             && self.found.is_empty()
-            && self.walked.is_none()
+            && matches!(self.walk, Walk::None)
             && self.waiting.by_key.is_empty()
             && self.in_flight.is_empty()
             && self.sightings.is_empty()
@@ -487,7 +511,10 @@ impl Capture {
 
     /// When capture next has something to look at with no event.
     pub(crate) fn wakes_at(&self) -> Option<Instant> {
-        let walk = self.last_walk.map(|at| at + WALK_EVERY);
+        let walk = self
+            .last_walk
+            .filter(|_| matches!(self.walk, Walk::None))
+            .map(|at| at + WALK_EVERY);
         let again = self.again.as_ref().map(|(at, _)| *at);
         let retries = self.retries.next();
         let to_compare = self.to_compare.values().min().copied();
@@ -540,7 +567,7 @@ impl Capture {
         self.look(report, phases)?;
         self.compare(report, phases)?;
         self.dispatch(pool)?;
-        Ok(!self.found.is_empty() || self.walked.is_some())
+        Ok(!self.found.is_empty() || matches!(self.walk, Walk::Comparing(_)))
     }
 
     /// Names the files whose whole comparison is due by `now` for a look.
@@ -563,6 +590,15 @@ impl Capture {
             }
             for failure in failures {
                 self.failed(&step, failure, report);
+            }
+            if step == SOURCE_WALK
+                && let Walk::Listing(listed) = &self.walk
+            {
+                // A walk that panicked or was stopped gives nothing.
+                self.walk = listed.try_recv().map_or(Walk::None, Walk::Listed);
+                if matches!(self.walk, Walk::None) {
+                    self.walk_stage = None;
+                }
             }
         }
         while let Ok(captured) = self.captured.1.try_recv() {
@@ -632,9 +668,10 @@ impl Capture {
 
     /// Moves what the watcher saw into the paths to look at.
     fn take_watched(&mut self, report: &mut Report, retry_watch: bool) {
-        let due = self
-            .last_walk
-            .is_some_and(|walk| walk.elapsed() >= WALK_EVERY);
+        let due = matches!(self.walk, Walk::None)
+            && self
+                .last_walk
+                .is_some_and(|walk| walk.elapsed() >= WALK_EVERY);
         self.walk_wanted |= due;
         let Some(watcher) = self.watcher.as_mut() else {
             return;
@@ -684,7 +721,7 @@ impl Capture {
     /// Runs each origin's collector and the repository lookups, at most
     /// once a minute and with every walk.
     fn collect(&mut self, report: &mut Report) {
-        if !self.walk_wanted
+        if !self.begins_walk()
             && self
                 .collected_at
                 .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
@@ -744,86 +781,155 @@ impl Capture {
         work: impl FnOnce(&std::sync::atomic::AtomicBool) -> Vec<Failure> + Send + 'static,
         report: &mut Report,
     ) {
-        if let Err(error) = self.background.start(step, self.wake.clone(), work) {
+        if let Err(error) = self.background.start(step, self.answered.clone(), work) {
             let failure = Failure::new(step, &EngineError::Io(error));
             self.failed(step, failure, report);
         }
     }
 
-    /// Finds the files to compare: every file under every source when a
-    /// walk is due, else the files at the paths that changed.
+    /// Whether the next look begins a walk: one ends before the next.
+    fn begins_walk(&self) -> bool {
+        self.walk_wanted && matches!(self.walk, Walk::None)
+    }
+
+    /// Finds the files to compare: those at the paths that changed, then
+    /// every file under every source once a walk has listed them. A file
+    /// written now waits for no walk.
     fn look(&mut self, report: &mut Report, phases: &mut Phases) -> Result<(), EngineError> {
-        // One walk's files are compared before the next walk is made. The
-        // paths the watcher names meanwhile are looked at all the same,
-        // ahead of what the walk found: a file written now does not wait
-        // for a walk of every source to be compared.
-        let walking = self.walked.is_some();
-        if walking && self.changed.is_empty() {
-            return Ok(());
+        if self.begins_walk() {
+            self.list_sources(report);
         }
-        let walk = !walking && std::mem::take(&mut self.walk_wanted);
-        let (mut found, unreadable) = if walk {
+        let idle = self.changed.is_empty();
+        if !idle {
             phases.enter("finding source files");
-            let scan = collect::scan_with_known(&self.config, &self.locations);
-            self.last_walk = Some(Instant::now());
-            self.changed.clear();
-            self.absent = scan
-                .roots
-                .iter()
-                .filter(|root| root.status == polylogue_model::capture::Accessibility::Absent)
-                .map(|root| std::ffi::OsString::from_vec(root.path_bytes.clone()).into())
-                .collect();
-            // Coverage reports the walk; a refused report is the walk's
-            // failure and its files are still read.
-            let observed_at =
-                polylogue_model::Timestamp::from_unix_ms(self.config.clock.now().as_millisecond())
-                    .ok_or_else(|| {
-                        EngineError::internal("capture observation time is out of range")
-                    })?;
-            match self.writer.coverage(polylogue_model::capture::FileWalk {
-                version: 1,
-                machine: self.config.machine.clone(),
-                observed_at,
-                roots: scan.roots,
-            }) {
-                Ok(()) => self.works("capture coverage"),
-                Err(error) => self.failed(
-                    "capture coverage",
-                    Failure::new("capture coverage", &error),
-                    report,
-                ),
-            }
-            if scan.errors.is_empty() {
-                self.works("source walk");
-            }
-            for error in scan.errors {
-                self.failed("source walk", error, report);
-            }
-            (scan.found, scan.unreadable)
-        } else if !self.changed.is_empty() {
+            let (found, unreadable) = collect::scan_paths(&self.config, &self.changed);
+            self.take_changed(found, unreadable, report)?;
+        }
+        if matches!(self.walk, Walk::Listed(_))
+            && let Walk::Listed(scan) = std::mem::replace(&mut self.walk, Walk::None)
+        {
             phases.enter("finding source files");
-            collect::scan_paths(&self.config, &self.changed)
-        } else {
+            self.take_walk(scan, report)?;
+        } else if idle && !matches!(self.walk, Walk::Comparing(_)) {
             self.capture_databases(&[], false, report)?;
-            return Ok(());
-        };
-        let changed = std::mem::take(&mut self.changed);
-        self.end_failures_of_files_no_longer_there();
-        self.walk_wanted |= !walk
-            && found
-                .iter()
-                .any(|file| self.absent.iter().any(|root| file.path.starts_with(root)));
-        // A root stays unreadable until a look at it finds it readable.
-        if walk {
-            self.unreadable = unreadable.into_iter().collect();
-        } else {
-            for path in &changed {
-                self.unreadable.remove(path);
-            }
-            self.unreadable.extend(unreadable);
         }
+        Ok(())
+    }
+
+    /// Begins a walk.
+    fn list_sources(&mut self, report: &mut Report) {
+        self.walk_wanted = false;
+        self.last_walk = Some(Instant::now());
+        self.looked.clear();
+        let config = self.config.clone();
+        let known: collect::KnownFiles = self
+            .locations
+            .iter()
+            .filter_map(|(path, at)| Some((path.clone(), (at.origin.name, at.facts?))))
+            .collect();
+        let (give, listed) = std::sync::mpsc::channel();
+        self.start(
+            SOURCE_WALK,
+            move |stop| {
+                let Some(mut scan) = collect::scan_with_known(&config, &known, stop) else {
+                    return Vec::new();
+                };
+                let errors = std::mem::take(&mut scan.errors);
+                // A loop that has ended takes no walk.
+                give.send(scan).ok();
+                errors
+            },
+            report,
+        );
+        if self.background.running(SOURCE_WALK) {
+            self.walk = Walk::Listing(listed);
+            let whole =
+                activity::StageHandle::start_recurring(polylogue_model::missing::stages::CHECKING);
+            let part = whole.child("listing files");
+            self.walk_stage = Some([whole, part]);
+        }
+    }
+
+    /// Takes the files a walk listed.
+    fn take_walk(&mut self, scan: Scan, report: &mut Report) -> Result<(), EngineError> {
+        self.last_walk = Some(Instant::now());
+        self.absent = scan
+            .roots
+            .iter()
+            .filter(|root| root.status == polylogue_model::capture::Accessibility::Absent)
+            .map(|root| std::ffi::OsString::from_vec(root.path_bytes.clone()).into())
+            .collect();
+        // Another walk settles what a later look may have found otherwise.
+        self.walk_wanted |= self.looked.iter().any(|path| {
+            scan.unreadable.contains(path) || self.absent.iter().any(|root| path.starts_with(root))
+        });
+        // Coverage reports the walk; a refused report is the walk's
+        // failure and its files are still read.
+        let observed_at =
+            polylogue_model::Timestamp::from_unix_ms(self.config.clock.now().as_millisecond())
+                .ok_or_else(|| EngineError::internal("capture observation time is out of range"))?;
+        match self.writer.coverage(polylogue_model::capture::FileWalk {
+            version: 1,
+            machine: self.config.machine.clone(),
+            observed_at,
+            roots: scan.roots,
+        }) {
+            Ok(()) => self.works("capture coverage"),
+            Err(error) => self.failed(
+                "capture coverage",
+                Failure::new("capture coverage", &error),
+                report,
+            ),
+        }
+        self.end_failures_of_files_no_longer_there();
+        // A root stays unreadable until a look at it finds it readable.
+        self.unreadable = scan.unreadable.into_iter().collect();
         report.unreadable_roots = self.unreadable.iter().cloned().collect();
-        self.capture_databases(&found, walk, report)?;
+        self.capture_databases(&scan.found, true, report)?;
+        let (found, seen) = self.in_order(scan.found, false);
+        self.found.extend(found);
+        self.walk = Walk::Comparing(seen);
+        if let Some([whole, part]) = &mut self.walk_stage {
+            *part = whole.child("comparing them with the archive");
+        }
+        Ok(())
+    }
+
+    /// Takes the files at the paths that changed, ahead of what a walk still
+    /// has to compare.
+    fn take_changed(
+        &mut self,
+        found: Vec<FoundFile>,
+        unreadable: Vec<PathBuf>,
+        report: &mut Report,
+    ) -> Result<(), EngineError> {
+        let changed = std::mem::take(&mut self.changed);
+        if matches!(self.walk, Walk::Listing(_) | Walk::Listed(_)) {
+            self.looked.extend(changed.iter().cloned());
+        }
+        self.end_failures_of_files_no_longer_there();
+        self.walk_wanted |= found
+            .iter()
+            .any(|file| self.absent.iter().any(|root| file.path.starts_with(root)));
+        for path in &changed {
+            self.unreadable.remove(path);
+        }
+        self.unreadable.extend(unreadable);
+        report.unreadable_roots = self.unreadable.iter().cloned().collect();
+        self.capture_databases(&found, false, report)?;
+        let (mut ahead, seen) = self.in_order(found, true);
+        ahead.append(&mut self.found);
+        self.found = ahead;
+        self.gone(&changed, &seen)
+    }
+
+    /// The files to compare in their order, and the paths of all of them.
+    /// `named` are those the watcher names.
+    fn in_order(
+        &self,
+        mut found: Vec<FoundFile>,
+        named: bool,
+    ) -> (VecDeque<Found>, HashSet<PathBuf>) {
         found.retain(|file| !file.origin.is_row_dump(&file.path));
         found.sort_by(|a, b| a.path.cmp(&b.path));
         found.dedup_by(|a, b| a.path == b.path);
@@ -854,19 +960,10 @@ impl Capture {
         let found = known
             .into_iter()
             .map(|file| (file, true))
-            .chain(new.into_iter().map(|(_, file)| (file, !walk)))
-            .map(|(file, ahead)| Found { file, ahead });
-        if walk {
-            self.found.extend(found);
-            self.walked = Some(seen);
-        } else {
-            // Ahead of what a walk in progress still has to compare.
-            let mut ahead: VecDeque<_> = found.collect();
-            ahead.append(&mut self.found);
-            self.found = ahead;
-            self.gone(&changed, &seen)?;
-        }
-        Ok(())
+            .chain(new.into_iter().map(|(_, file)| (file, named)))
+            .map(|(file, ahead)| Found { file, ahead })
+            .collect();
+        (found, seen)
     }
 
     /// Records the watched locations under `changed` whose file is gone.
@@ -916,14 +1013,22 @@ impl Capture {
     /// Compares found files with the archive's facts, for about
     /// [`COMPARE_FOR`], and queues a capture for each that differs.
     fn compare(&mut self, report: &mut Report, phases: &mut Phases) -> Result<(), EngineError> {
-        if self.found.is_empty() && self.walked.is_none() {
+        if self.found.is_empty() && !matches!(self.walk, Walk::Comparing(_)) {
             return Ok(());
         }
         phases.enter("comparing source files");
         let started = Instant::now();
         while let Some(Found { file, ahead }) = self.found.pop_front() {
             activity::progressed();
-            if let Ok(meta) = std::fs::metadata(&file.path) {
+            let meta = std::fs::metadata(&file.path);
+            if meta.is_err()
+                && let Walk::Comparing(seen) = &mut self.walk
+            {
+                // It went after it was listed: the walk's end looks whether
+                // it is gone.
+                seen.remove(&file.path);
+            }
+            if let Ok(meta) = meta {
                 report.inputs_seen += 1;
                 let capture = self.compare_file(&file, FileFacts::of(&meta), ahead, report)?;
                 if let Some(capture) = capture {
@@ -934,7 +1039,10 @@ impl Capture {
                 return Ok(());
             }
         }
-        if let Some(seen) = self.walked.take() {
+        if let Walk::Comparing(seen) = &mut self.walk {
+            let seen = std::mem::take(seen);
+            self.walk = Walk::None;
+            self.walk_stage = None;
             report.full_scans += 1;
             let unseen = self
                 .locations

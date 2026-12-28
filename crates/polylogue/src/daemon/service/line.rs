@@ -24,6 +24,7 @@ use std::io::Write;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod absent;
 pub(crate) mod sends;
 
 pub(crate) struct Line;
@@ -71,6 +72,7 @@ impl Operation for Line {
         })
     }
     fn run(rows: Rows, call: &Call<'_>) -> Result<Answer<LineAnswer>, Failure> {
+        absent::await_named(&rows, call)?;
         let exact_send = rows
             .steps
             .iter()

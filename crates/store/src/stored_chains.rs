@@ -330,6 +330,54 @@ pub(crate) fn pending_inputs(
     Ok(Some(inputs))
 }
 
+/// The files of `origin` still to parse under `contracts` whose name or path
+/// has the session's `id` in it. A file named after it goes before one that
+/// only lies in a directory of that name, as a subagent's does.
+pub(crate) fn unparsed_naming(
+    conn: &Connection,
+    contracts: &[ParserContract],
+    origin: &str,
+    id: &str,
+) -> Result<Vec<String>> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let contracts: Vec<ParserContract> = contracts
+        .iter()
+        .filter(|contract| contract.origin() == origin)
+        .cloned()
+        .collect();
+    let Some(lagging) = alike(conn, &contracts, |state| state.missing().is_some())? else {
+        return Ok(Vec::new());
+    };
+    let files = conn
+        .prepare_cached(&format!(
+            "SELECT input, path FROM (
+                 SELECT c.input, (SELECT o.path_bytes FROM inputs.observation o
+                     WHERE o.input = c.input AND o.path_bytes IS NOT NULL
+                     ORDER BY o.number DESC LIMIT 1) AS path
+                 FROM (SELECT DISTINCT c.input FROM main.stored_chain c WHERE {ALIKE}) c)
+             WHERE instr(input, ?2) > 0 OR instr(path, CAST(?2 AS BLOB)) > 0
+             ORDER BY input"
+        ))?
+        .query_map(rusqlite::params![lagging, id], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<(String, Option<Vec<u8>>)>>>()?;
+    let named_after = |(input, path): &(String, Option<Vec<u8>>)| {
+        input.contains(id)
+            || path.as_ref().is_some_and(|path| {
+                std::path::Path::new(std::ffi::OsStr::from_bytes(path))
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().contains(id))
+            })
+    };
+    let any = files.iter().any(named_after);
+    Ok(files
+        .into_iter()
+        .filter(|file| !any || named_after(file))
+        .map(|(input, _)| input)
+        .collect())
+}
+
 /// Whether everything inputs.db commits through `through` is parsed: no
 /// chain still to parse has a byte that was committed by then. A chain read
 /// again by an updated reader holds nothing back, since what the earlier

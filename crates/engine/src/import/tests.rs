@@ -76,10 +76,11 @@ impl Engine {
             .reads
             .reader()?
             .pending_chains_for(&[input], crate::parser_versions())?;
+        let found = crate::pool::Found::Committed(std::cmp::Reverse(None));
         Ok(pending
             .into_iter()
             .find(|chain| chain.current)
-            .and_then(|chain| crate::parse::Pending::of(chain, false, self.config.chunk)))
+            .and_then(|chain| crate::parse::Pending::of(chain, found, self.config.chunk)))
     }
 
     /// Lets catch-up discover and parse the archive's pending chains.

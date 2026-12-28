@@ -3,10 +3,11 @@
 //! belongs to the archive throughout.
 //!
 //! The loop builds a replacement by itself where most of the archive has no
-//! parse in the serving index, as after a change of its tables. The serving
-//! index first takes in what was active lately, then only new commits, while
-//! the replacement is filled from the originals without composing and
-//! indexing row by row. A stop leaves the replacement's directory, and the
+//! parse in the serving index, as after a change of its tables. The
+//! replacement is filled with everything from the originals, without
+//! composing and indexing row by row. Meanwhile the serving index takes in
+//! what readers wait for, new commits, and the newest of the backlog up to
+//! [`SERVING_SHARE`] of its bytes, which is the work done twice. A stop leaves the replacement's directory, and the
 //! next start goes on with it.
 
 use crate::catch_up::CatchUp;
@@ -22,8 +23,9 @@ use std::sync::{
 
 type Reply = SyncSender<Result<Position, EngineError>>;
 
-/// How far back the serving index is filled before a replacement is begun.
-const RECENT: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+/// Of the bytes not parsed when a replacement is begun, the serving index
+/// parses one in this many itself.
+const SERVING_SHARE: u64 = 20;
 type ServingWriter = Arc<RwLock<WriterSender>>;
 type Parent = Option<Arc<polylogue_store::writer::ParentLifetime>>;
 type Pending<T> = mpsc::Receiver<Result<T, EngineError>>;
@@ -146,7 +148,6 @@ impl NewIndex {
             catch_up.step(
                 &engine.pool,
                 false,
-                false,
                 &mut Report::default(),
                 &mut Phases::unseen(),
             )?;
@@ -262,8 +263,8 @@ impl Engine {
     }
 
     /// Begins a replacement where filling the serving index would take
-    /// longer: most of what the archive stores is not parsed in it, and
-    /// what was active lately is. An unfinished one is gone on with at once.
+    /// longer: most of what the archive stores is not parsed in it. An
+    /// unfinished one is gone on with at once.
     pub(super) fn replace_large_backlog(&mut self) -> Result<(), EngineError> {
         if self.new_index.is_some() || self.backlog_judged {
             return Ok(());
@@ -274,9 +275,7 @@ impl Engine {
                 self.backlog_judged = true;
                 return Ok(());
             }
-            let recent = i64::try_from(RECENT.as_millis()).expect("a week in milliseconds");
-            let since = self.config.clock.now_ms().saturating_sub(recent);
-            if !self.catch_up.listed_before(since) {
+            if !self.catch_up.listed() {
                 return Ok(());
             }
             self.backlog_judged = true;
@@ -320,6 +319,12 @@ impl Engine {
         let serving = self.serving_writer();
         let sender = self.writer.sender();
         let root = self.archive.root.clone();
+        // Unknown totals give the serving index no share; the list waits.
+        let unparsed = self
+            .reads
+            .reader()
+            .and_then(|reader| reader.unparsed_bytes())
+            .map_or(0, |(_, unparsed)| unparsed);
         let started = background(self.catch_up.wake.clone(), move || {
             let writer = sender.start_replacement()?;
             polylogue_store::fault::check("index.new.before_reading", &root.to_string_lossy())?;
@@ -329,6 +334,7 @@ impl Engine {
             Ok(starting) => {
                 // A cancelled or failed candidate also leaves private files.
                 self.collect_indexes = true;
+                self.catch_up.share_list(Some(unparsed / SERVING_SHARE));
                 self.new_index = Some(NewIndex {
                     parent,
                     reply,
@@ -362,6 +368,7 @@ impl Engine {
                 if !self.archive.stop().is_cancelled() {
                     index.give_up();
                 }
+                self.catch_up.share_list(None);
                 if polylogue_model::HasCause::cause(&error) != polylogue_model::Cause::Stopping {
                     index.stage.fail(&error.to_string());
                     if index.reply.is_none() {

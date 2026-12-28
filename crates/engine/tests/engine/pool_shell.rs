@@ -171,10 +171,7 @@ impl Tasks {
             rank: if id.is_multiple_of(2) {
                 Rank::Changed
             } else {
-                Rank::Parse {
-                    walked: false,
-                    activity: std::cmp::Reverse(Some(id as i64)),
-                }
+                Rank::Parse(policy::Found::Committed(std::cmp::Reverse(Some(id as i64))))
             },
             long: false,
             // Every fifth keeps what it made until it is answered.

@@ -35,7 +35,7 @@ mod shell;
 mod sys;
 
 use crate::EngineError;
-pub(crate) use policy::{Kind, Rank};
+pub(crate) use policy::{Found, Kind, Rank, Turn};
 use polylogue_store::writer::WriterSender;
 use polylogue_store::{Archive, InFlight};
 pub(crate) use shell::{Cut, Reply, Work};

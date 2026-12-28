@@ -55,6 +55,7 @@ mod fill_time;
 mod import;
 pub use import::{AcceptedImport, FileImport, ReceivedFiles};
 mod retry;
+pub mod want;
 
 /// An origin has a parse only when its declared parser or generic row-dump
 /// reader supplies one. Unparsed provider bytes have no parser version to invent.
@@ -898,6 +899,12 @@ pub enum LoopMsg {
         parent: Option<Arc<polylogue_store::writer::ParentLifetime>>,
         reply: SyncSender<Result<polylogue_store::archive::writer::Position, EngineError>>,
     },
+    /// A reader waits for a session that these stored inputs name and the
+    /// serving index does not hold.
+    Wanted {
+        want: std::sync::Weak<want::Want>,
+        inputs: Vec<String>,
+    },
     /// Ends the loop: [`Engine::run`] returns once the tasks in flight have
     /// ended. The archive's stop request sends it to wake a waiting loop;
     /// that request also ends reads and parsing at their next check.
@@ -988,7 +995,8 @@ impl Engine {
             },
             answer.clone(),
         );
-        let catch_up = catch_up::CatchUp::new(writer.sender(), read_memory, config.chunk, answer)?;
+        let catch_up =
+            catch_up::CatchUp::new(writer.sender(), read_memory, config.chunk, answer.clone())?;
         pool.lend_to(&catch_up.writer);
         let reads = Arc::clone(&catch_up.reads);
         Ok(Self {
@@ -998,6 +1006,7 @@ impl Engine {
                 Arc::clone(&blobs),
                 writer.sender(),
                 Arc::clone(&reads),
+                answer,
             ),
             config,
             archive,

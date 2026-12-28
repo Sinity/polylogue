@@ -15,6 +15,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone)]
 pub struct FoundFile {
@@ -236,7 +237,8 @@ pub fn scan_paths(config: &Config, paths: &BTreeSet<PathBuf>) -> (Vec<FoundFile>
     if paths.is_empty() {
         return (scan.found, scan.unreadable);
     }
-    let sources = Sources::of(config);
+    let running = AtomicBool::new(false);
+    let sources = Sources::of(config, &running);
     for path in paths {
         if path.parent().is_some_and(|parent| under(paths, parent)) {
             continue;
@@ -360,6 +362,8 @@ enum Place {
 /// The directories files are looked for in, and whose they are.
 struct Sources<'c> {
     config: &'c Config,
+    /// Set when the search is to end; what it found so far is no result.
+    stop: &'c AtomicBool,
     /// Each directory and the tool whose locations and ignored list hold in
     /// it. One can lie in another; a file belongs to the innermost.
     areas: BTreeMap<PathBuf, Option<&'static Tool>>,
@@ -368,7 +372,7 @@ struct Sources<'c> {
 }
 
 impl<'c> Sources<'c> {
-    fn of(config: &'c Config) -> Self {
+    fn of(config: &'c Config, stop: &'c AtomicBool) -> Self {
         let mut areas = BTreeMap::new();
         for tool in TOOLS {
             for root in tool_roots(config, tool) {
@@ -395,6 +399,7 @@ impl<'c> Sources<'c> {
         }
         Self {
             config,
+            stop,
             areas,
             origins: collected()
                 .map(|origin| (config.root(origin.root), origin))
@@ -496,7 +501,7 @@ impl<'c> Sources<'c> {
         scan: &mut Scan,
         enter: &dyn Fn(&Path) -> bool,
     ) {
-        if path != root && self.areas.contains_key(path) {
+        if self.stop.load(Ordering::Relaxed) || path != root && self.areas.contains_key(path) {
             return;
         }
         let metadata = if path == root {
@@ -549,14 +554,21 @@ fn reaches_into(pattern: &str, relative: &Path) -> bool {
 }
 
 pub fn scan_with_file_counts(config: &Config) -> Scan {
-    scan_with_known(config, &BTreeMap::new())
+    scan_with_known(config, &KnownFiles::new(), &AtomicBool::new(false))
+        .expect("a walk nobody stops")
 }
 
+/// The origin's name and the facts of each file at its last observation.
+pub(crate) type KnownFiles = BTreeMap<PathBuf, (&'static str, polylogue_store::FileFacts)>;
+
+/// Every file under every source. `None` when `stop` ended the walk.
 pub(crate) fn scan_with_known(
     config: &Config,
-    known: &BTreeMap<PathBuf, crate::capture::Location>,
-) -> Scan {
-    let sources = Sources::of(config);
+    known: &KnownFiles,
+    stop: &AtomicBool,
+) -> Option<Scan> {
+    let stopped = || stop.load(Ordering::Relaxed);
+    let sources = Sources::of(config, stop);
     let mut scan = Scan::default();
     for (root, tool) in &sources.areas {
         let _doing: activity::ActivityGuard =
@@ -572,6 +584,9 @@ pub(crate) fn scan_with_known(
         };
         sources.files(root, root, &mut files, &mut scan, &|_| true);
         for (path, meta) in files {
+            if stopped() {
+                return None;
+            }
             if let Err(error) =
                 polylogue_store::fault::check("source.walk", &root.to_string_lossy())
             {
@@ -607,9 +622,8 @@ pub(crate) fn scan_with_known(
                     // walk counts as collected. Reuse the classification when
                     // the file's identity and facts are unchanged since it
                     // was tracked.
-                    let unchanged_known = known.get(&path).is_some_and(|st| {
-                        st.origin.name == origin.name
-                            && st.facts == Some(polylogue_store::FileFacts::of(&meta))
+                    let unchanged_known = known.get(&path).is_some_and(|known| {
+                        *known == (origin.name, polylogue_store::FileFacts::of(&meta))
                     });
                     let claim = if alias || unchanged_known {
                         Ok(true)
@@ -686,7 +700,7 @@ pub(crate) fn scan_with_known(
     scan.found.sort_by(|a, b| a.path.cmp(&b.path));
     scan.unreadable.sort();
     scan.unreadable.dedup();
-    scan
+    (!stopped()).then_some(scan)
 }
 
 /// A file below a git working tree inside the tool's home, the home itself
