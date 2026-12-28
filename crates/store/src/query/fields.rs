@@ -333,6 +333,17 @@ pub struct HasValue {
     pub sql: fn(&str) -> String,
 }
 
+/// Only tool results need a body read. Their attachment list stays in the
+/// block even when the output text and structured data are stored separately.
+fn message_has_attachments(m: &str) -> String {
+    let body = crate::content::sql_for(crate::content::BODY_BYTES_SQL, "xb");
+    format!(
+        "EXISTS (SELECT 1 FROM block xb WHERE xb.message_pk = {m}.pk
+         AND CASE WHEN xb.kind = 'tool_result' THEN pl_has_attachments({body})
+                  ELSE xb.kind IN ('image', 'file') END)"
+    )
+}
+
 pub const SESSION_HAS: [HasValue; 8] = [
     HasValue {
         name: "thinking",
@@ -365,7 +376,8 @@ pub const SESSION_HAS: [HasValue; 8] = [
         name: "attachments",
         sql: |s| {
             format!(
-                "EXISTS (SELECT 1 FROM block xb WHERE xb.session_pk = {s}.pk AND xb.kind IN ('image', 'file'))"
+                "EXISTS (SELECT 1 FROM message xm WHERE xm.session_pk = {s}.pk AND {})",
+                message_has_attachments("xm")
             )
         },
     },
@@ -428,11 +440,7 @@ pub const MESSAGE_HAS: [HasValue; 4] = [
     },
     HasValue {
         name: "attachments",
-        sql: |m| {
-            format!(
-                "EXISTS (SELECT 1 FROM block xb WHERE xb.message_pk = {m}.pk AND xb.kind IN ('image', 'file'))"
-            )
-        },
+        sql: message_has_attachments,
     },
     HasValue {
         name: "code",
