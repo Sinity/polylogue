@@ -68,7 +68,7 @@ fn history(count: u64) -> (WriterArchive, String) {
         &import,
         9000,
         Change::First,
-        Some(("synthetic", "/source", 1, 0)),
+        Some(("synthetic", "/source", 100, 0)),
     );
     if let Some(observation) = &mut imported.observation {
         observation.import = Some(crate::ImportMember {
@@ -104,7 +104,7 @@ fn history(count: u64) -> (WriterArchive, String) {
 }
 
 #[test]
-fn current_source_positions_use_commit_order_and_exclude_imports() {
+fn current_source_positions_use_the_time_seen_and_exclude_imports() {
     let (fixture, import) = history(80);
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();

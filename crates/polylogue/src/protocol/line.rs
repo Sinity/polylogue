@@ -283,6 +283,10 @@ pub struct LineExplanation {
     /// The selection query's plan
     pub plan: Option<Value>,
     pub steps: Vec<StepExplanation>,
+    /// For each session the line names, how far each step has it: which one
+    /// keeps new text from being read, found or listed
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<polylogue_store::read::SessionSteps>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

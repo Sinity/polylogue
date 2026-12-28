@@ -246,6 +246,9 @@ pub fn run(
     d: Arc<Daemon>,
     stop: polylogue_store::cancellation::Cancellation,
 ) -> std::io::Result<()> {
+    if !d.archive.write_hold().wait_accepted(&stop) {
+        return Ok(());
+    }
     let result = (|| -> Result<(), HeldNoticeBody> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()

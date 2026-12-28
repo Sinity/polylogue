@@ -521,8 +521,7 @@ impl FileWork {
                     .prepare_append(bytes.as_slice(), Some(end - from))
             }
         })?;
-        // A later range grows the revision the first one stored.
-        let seen = self.start.is_none().then(|| self.observation(None));
+        let seen = Some(self.observation(None));
         let release = if end == total {
             pool::hold(hand, end - from)
         } else {

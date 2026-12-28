@@ -296,7 +296,7 @@ CREATE TABLE block (
   blob_hash         BLOB,
   direction         TEXT,
   media_type        TEXT,
-  file_name         TEXT,
+  file_name         TEXT,                    -- an attachment's; of a tool result, its output_file.file
   size              INTEGER,
   url               TEXT,
   encrypted         INTEGER NOT NULL DEFAULT 0,
@@ -310,6 +310,67 @@ CREATE INDEX block_text ON block(text_id, role) WHERE text_id IS NOT NULL;
 CREATE INDEX block_call ON block(session_pk, call_id) WHERE call_id IS NOT NULL;
 CREATE UNIQUE INDEX block_sparse_source_position ON block(message_pk, source_position)
   WHERE source_position IS NOT NULL AND source_position IS NOT CAST(position AS TEXT);
+
+-- One tool result whose whole output its tool keeps in a file beside the
+-- session. The search entry of its text holds that file too
+-- (text_rows.rs), whichever of the two arrives first.
+CREATE TABLE output_file (
+  block_pk          INTEGER PRIMARY KEY,
+  session_pk        INTEGER NOT NULL,
+  text_id           INTEGER,
+  file              TEXT NOT NULL,           -- as side_file.file spells it
+  -- How much of the file the entry holds (output_files.rs): absent | waiting |
+  -- whole | part | binary. Capture says whether there is a file, and the search
+  -- thread how much of it is read.
+  state             TEXT NOT NULL
+) STRICT;
+CREATE INDEX output_file_text ON output_file(text_id);
+CREATE INDEX output_file_name ON output_file(file);
+CREATE TRIGGER output_file_named AFTER INSERT ON block
+WHEN NEW.kind = 'tool_result' AND NEW.file_name IS NOT NULL BEGIN
+  INSERT INTO output_file(block_pk, session_pk, text_id, file, state)
+    VALUES (NEW.pk, NEW.session_pk, NEW.text_id, NEW.file_name,
+      iif(EXISTS(SELECT 1 FROM side_file WHERE file = NEW.file_name AND revision IS NOT NULL),
+        'waiting', 'absent'));
+END;
+CREATE TRIGGER output_file_unnamed AFTER DELETE ON block
+WHEN OLD.kind = 'tool_result' AND OLD.file_name IS NOT NULL BEGIN
+  DELETE FROM output_file WHERE block_pk = OLD.pk;
+END;
+
+-- How many tool results of a session have a file that a search does not
+-- read whole, by why; session 0 counts those of every session. A search
+-- says so from this count.
+CREATE TABLE output_unread (
+  session_pk        INTEGER NOT NULL,
+  state             TEXT NOT NULL,           -- output_file.state: absent | part | binary
+  results           INTEGER NOT NULL CHECK (results >= 0),
+  PRIMARY KEY (session_pk, state)
+) STRICT, WITHOUT ROWID;
+CREATE TRIGGER output_unread_added AFTER INSERT ON output_file
+WHEN NEW.state IN ('absent', 'part', 'binary') BEGIN
+  INSERT INTO output_unread(session_pk, state, results)
+    VALUES (NEW.session_pk, NEW.state, 1), (0, NEW.state, 1)
+    ON CONFLICT (session_pk, state) DO UPDATE SET results = results + 1;
+END;
+CREATE TRIGGER output_unread_removed AFTER DELETE ON output_file
+WHEN OLD.state IN ('absent', 'part', 'binary') BEGIN
+  UPDATE output_unread SET results = results - 1
+    WHERE session_pk IN (OLD.session_pk, 0) AND state = OLD.state;
+  DELETE FROM output_unread
+    WHERE session_pk IN (OLD.session_pk, 0) AND state = OLD.state AND results = 0;
+END;
+CREATE TRIGGER output_unread_changed AFTER UPDATE OF state ON output_file
+WHEN OLD.state <> NEW.state BEGIN
+  INSERT INTO output_unread(session_pk, state, results)
+    SELECT value, NEW.state, 1 FROM json_each(json_array(NEW.session_pk, 0))
+    WHERE NEW.state IN ('absent', 'part', 'binary')
+    ON CONFLICT (session_pk, state) DO UPDATE SET results = results + 1;
+  UPDATE output_unread SET results = results - 1
+    WHERE session_pk IN (OLD.session_pk, 0) AND state = OLD.state;
+  DELETE FROM output_unread
+    WHERE session_pk IN (OLD.session_pk, 0) AND state = OLD.state AND results = 0;
+END;
 
 -- One tool call paired with its result inside its session.
 CREATE TABLE tool_call (
@@ -377,7 +438,8 @@ CREATE TABLE event_parse (
   input_pk          INTEGER NOT NULL REFERENCES input_key(pk),
   chain             INTEGER NOT NULL,
   event_id          TEXT NOT NULL,
-  shown_as          TEXT CHECK (shown_as <> event_id), -- only when an alias changes the name
+  shown_as          TEXT CHECK (shown_as <> event_id), -- only when another name is shown
+  without_id_key    INTEGER,                 -- the key (row_keys.rs) of the name a hook line that names no process would have without its event_id
   session_id        TEXT,
   route             TEXT NOT NULL,
   position          INTEGER NOT NULL,
@@ -399,6 +461,7 @@ CREATE TABLE event_parse (
 -- A statement is found by the event ID it states through event_parse_key
 -- (row_keys.rs), and by another name it is shown as here.
 CREATE INDEX event_parse_shown_as ON event_parse(shown_as) WHERE shown_as IS NOT NULL;
+CREATE INDEX event_parse_without_id ON event_parse(without_id_key) WHERE without_id_key IS NOT NULL;
 CREATE INDEX event_parse_session ON event_parse(session_id) WHERE session_id IS NOT NULL;
 CREATE INDEX event_parse_source ON event_parse(input_pk, chain, source_start);
 CREATE INDEX event_parse_group ON event_parse(content_group);

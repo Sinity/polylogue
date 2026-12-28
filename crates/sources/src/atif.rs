@@ -260,11 +260,7 @@ impl ExportParser for Atif {
             self.state(trajectory, id, &mut output);
             records.record("trajectory", &RecordOutcome::Used);
         }
-        Ok(Some(ParseStep::whole(
-            output,
-            records.finish().map_err(|error| error.to_string())?,
-            length,
-        )))
+        ParseStep::begin(output, records, length)
     }
 
     fn item(

@@ -716,6 +716,12 @@ fn citation_state(
     // Hash in chunks. A whole session or range is never shown beside a quote.
     let hash = match reader.reference_hash(source) {
         Ok(hash) => hash,
+        // It was named while part of its text was unrecorded, and still is.
+        Err(polylogue_store::StoreError::ReferenceUnavailable { .. })
+            if link.seen_hash.is_none() && source.names_whole() =>
+        {
+            return Ok((TargetState::Current, None));
+        }
         Err(error) => {
             let failure = Failure::from(error);
             if ends_the_read(&failure) {

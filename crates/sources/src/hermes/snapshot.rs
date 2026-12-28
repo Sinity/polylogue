@@ -168,11 +168,7 @@ impl ExportParser for Snapshot {
                 &RecordOutcome::unreadable("expected a Hermes session ID and messages array"),
             ),
         }
-        Ok(Some(ParseStep::whole(
-            output,
-            records.finish().map_err(|e| e.to_string())?,
-            length,
-        )))
+        ParseStep::begin(output, records, length)
     }
 
     fn item(

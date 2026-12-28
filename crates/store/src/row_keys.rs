@@ -418,8 +418,12 @@ fn candidate_rows(
     if wanted.is_empty() {
         return Ok(Vec::new());
     }
-    let keys = sorted_keys(kind, wanted);
-    let mut candidates = match unmerged_rows(conn, kind, &keys, writes)? {
+    keyed_rows(conn, kind, &sorted_keys(kind, wanted), writes)
+}
+
+/// The rows that may have one of these ordered keys.
+fn keyed_rows(conn: &Connection, kind: Keyed, keys: &[i64], writes: bool) -> Result<Vec<i64>> {
+    let mut candidates = match unmerged_rows(conn, kind, keys, writes)? {
         Some(candidates) => candidates,
         None => {
             // Not covered by what the process holds: the rows after the
@@ -433,11 +437,12 @@ fn candidate_rows(
                 table = kind.table()
             ))?;
             let mut rows = rows.query([through])?;
-            let wanted: std::collections::HashSet<&[u8]> = wanted.iter().copied().collect();
             while let Some(row) = rows.next()? {
                 let holds = match row.get_ref(1)? {
                     rusqlite::types::ValueRef::Text(bytes)
-                    | rusqlite::types::ValueRef::Blob(bytes) => wanted.contains(bytes),
+                    | rusqlite::types::ValueRef::Blob(bytes) => {
+                        keys.binary_search(&kind.key(bytes)).is_ok()
+                    }
                     _ => false,
                 };
                 if holds {
@@ -447,8 +452,22 @@ fn candidate_rows(
             candidates
         }
     };
-    merged_rows(conn, kind, &keys, &mut candidates)?;
+    merged_rows(conn, kind, keys, &mut candidates)?;
     Ok(candidates)
+}
+
+/// The key an event ID has in `event_parse_key`.
+pub(crate) fn event_parse_key(event_id: &str) -> i64 {
+    Keyed::EventParse.key(event_id.as_bytes())
+}
+
+/// Statements whose event ID may have one of these ordered keys, found as
+/// the connection that writes.
+pub(crate) fn event_parses_with_keys(conn: &Connection, keys: &[i64]) -> Result<Vec<i64>> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    keyed_rows(conn, Keyed::EventParse, keys, true)
 }
 
 /// Possible statements of these events. A caller reading the statements

@@ -427,3 +427,21 @@ fn reserved_read_reports_work_without_spending_the_reply_deadline() {
     assert!(spans.len() <= 32);
     assert!(spans.windows(2).all(|pair| pair[0].2 <= pair[1].1));
 }
+
+#[test]
+fn a_part_that_runs_out_of_its_time_leaves_the_request_its_own() {
+    let limit = ReadLimit::new(Duration::from_secs(600), Default::default());
+    let deadline = limit.deadline();
+    let check = || limit.check();
+    assert!(matches!(limit.until(Instant::now(), check), Ok(None)));
+    assert_eq!(limit.deadline(), deadline);
+    limit.check().unwrap();
+    let later = Instant::now() + Duration::from_secs(60);
+    assert!(matches!(limit.until(later, check), Ok(Some(()))));
+    // A failure within the time is the work's own.
+    let failed: Result<Option<()>> = limit.until(later, || Err(StoreError::ReadDeadlineExceeded));
+    assert!(failed.is_err());
+    // The request's own deadline is not excused as the part's.
+    let over = ReadLimit::new(Duration::ZERO, Default::default());
+    assert!(over.until(Instant::now(), || over.check()).is_err());
+}

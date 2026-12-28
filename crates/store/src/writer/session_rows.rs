@@ -536,6 +536,7 @@ pub(super) fn block_facts(block: &Block) -> BlockFacts {
         Block::Encrypted { .. } | Block::Other { .. } => ("other", None, None),
     };
     let text = |value: Option<&str>| value.map_or(Value::Null, |v| Value::Text(v.to_owned()));
+    let named;
     BlockFacts {
         kind,
         call_id: call_id.map(str::to_owned),
@@ -544,7 +545,15 @@ pub(super) fn block_facts(block: &Block) -> BlockFacts {
                 .and_then(|a| a.blob)
                 .map_or(Value::Null, |h| Value::Blob(h.0.to_vec())),
             text(attachment.and_then(|a| a.media_type.as_deref())),
-            text(attachment.and_then(|a| a.name.as_deref())),
+            text(match block {
+                Block::ToolResult { output_file, .. } => {
+                    named = output_file
+                        .as_deref()
+                        .map(|file| crate::output_files::key(&file.session, &file.name));
+                    named.as_deref()
+                }
+                _ => attachment.and_then(|a| a.name.as_deref()),
+            }),
             attachment
                 .and_then(|a| a.size)
                 .and_then(|s| i64::try_from(s).ok())
@@ -610,6 +619,8 @@ impl<'c> CompositionWork<'_, 'c> {
             message_facts,
             events,
             event_rows: _,
+            names_without_id: _,
+            hook_rows: _,
             named_sessions: _,
             newly_stated,
             links,

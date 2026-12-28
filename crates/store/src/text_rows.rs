@@ -11,6 +11,7 @@
 //! prose index has its own queue ([`crate::search::prose::queue`]). A
 //! text's statement holds (`parse_holds`) keep its row, not its entries.
 
+use crate::output_files::FileState;
 use crate::{Result, StoreError};
 mod groups;
 use crate::row::{Rows as _, row};
@@ -67,10 +68,64 @@ struct SearchEntry {
 
 #[derive(Debug)]
 struct EntryText {
-    /// The text's content hash when it was read: an entry applies only to
-    /// the same content.
-    hash: Vec<u8>,
+    /// What was read: an entry applies only to the same content.
+    written: WrittenOutput,
     folded: String,
+}
+
+/// What a text's entry was made from.
+#[derive(Debug)]
+pub(crate) struct WrittenOutput {
+    source: EntrySource,
+    /// How much of the source's file it holds, when it has one.
+    file: Option<FileState>,
+}
+
+row! {
+    /// The content of a text's entry: the text's hash, and the revision of
+    /// the file that keeps the whole output of a result with that text.
+    pub(crate) struct EntrySource {
+        hash: Vec<u8>,
+        input: Option<String>,
+        revision: Option<i64>,
+    }
+    statements {
+        const OF_TEXT = "SELECT t.hash, f.input, f.revision FROM text t
+            LEFT JOIN side_file f ON f.input = (
+                SELECT s.input FROM output_file o JOIN side_file s ON s.file = o.file
+                WHERE o.text_id = t.id AND s.revision IS NOT NULL
+                ORDER BY s.file, s.input LIMIT 1)
+            WHERE t.id = ?1";
+    }
+}
+
+impl EntrySource {
+    pub(crate) fn has_file(&self) -> bool {
+        self.input.is_some()
+    }
+}
+
+/// The text of `source` as searched, `part` being the stored text, and how
+/// much of its file that holds. Without an archive, as in a fixture of bare
+/// tables, it is the stored text alone.
+pub(crate) fn whole_output(
+    archive: Option<&crate::Archive>,
+    source: &EntrySource,
+    part: String,
+) -> Result<(String, Option<FileState>)> {
+    let (Some(archive), Some(input)) = (archive, &source.input) else {
+        return Ok((part, None));
+    };
+    Ok(match crate::output_files::read(archive, input)? {
+        Some((_, state @ FileState::Binary)) => (part, Some(state)),
+        Some((file, state)) => (crate::output_files::joined(&part, &file), Some(state)),
+        None => (part, None),
+    })
+}
+
+/// What the entry of `text_id` is made of; `None` when the text is gone.
+pub(crate) fn entry_source(conn: &Connection, text_id: i64) -> Result<Option<EntrySource>> {
+    conn.maybe(&EntrySource::OF_TEXT, [text_id])
 }
 
 impl SearchEntries {
@@ -101,9 +156,11 @@ row! {
 
 /// Reads the next queued changes to search entries (of full-text file
 /// `file` only, when given) and the folded text of those that enter, up to
-/// `byte_limit` of text, in one read transaction. Writes nothing.
+/// `byte_limit` of text, in one read transaction. Writes nothing. The file
+/// a result names is read from `archive`.
 pub(crate) fn pending_entries(
     conn: &Connection,
+    archive: Option<&crate::Archive>,
     byte_limit: usize,
     after: SearchKey,
     through: SearchKey,
@@ -130,22 +187,24 @@ pub(crate) fn pending_entries(
         // A block naming the text keeps its row, so a wanted entry whose
         // text is gone was overtaken by the text's release. It is settled as
         // a removal ([`current`]) rather than stopping the search queue.
-        let hash: Option<Vec<u8>> = if wanted {
-            tx.value("SELECT hash FROM text WHERE id = ?1", [text_id])?
+        let source = if wanted {
+            entry_source(&tx, text_id)?
         } else {
             None
         };
-        if wanted && hash.is_none() {
+        if wanted && source.is_none() {
             crate::log!(
                 warning,
                 "search entry {text_id} was wanted for a text that no longer exists; removing it"
             );
         }
-        let text = match hash {
-            Some(hash) => {
-                let (folded, length) = folded_text(read(&tx, text_id)?);
+        let text = match source {
+            Some(source) => {
+                let (text, file) = whole_output(archive, &source, read(&tx, text_id)?)?;
+                let (folded, length) = folded_text(text);
                 bytes += length;
-                Some(EntryText { hash, folded })
+                let written = WrittenOutput { source, file };
+                Some(EntryText { written, folded })
             }
             None => None,
         };
@@ -162,13 +221,17 @@ pub(crate) fn pending_entries(
 /// text still wants what the change made of it, and an entry
 /// written holds the text's current content. A change overtaken by a later
 /// write is left for the next read.
-fn current(conn: &Connection, text_id: i64, hash: Option<&[u8]>) -> Result<bool> {
-    let current = match hash {
-        Some(hash) => conn.value(
-            "SELECT EXISTS(SELECT 1 FROM output_pending WHERE text_id = ?1 AND wanted)
-             AND EXISTS(SELECT 1 FROM text WHERE id = ?1 AND hash = ?2)",
-            params![text_id, hash],
-        )?,
+fn current(conn: &Connection, text_id: i64, source: Option<&EntrySource>) -> Result<bool> {
+    let current: Option<bool> = match source {
+        Some(source) => {
+            let wanted: Option<bool> = conn.value(
+                "SELECT EXISTS(SELECT 1 FROM output_pending WHERE text_id = ?1 AND wanted)",
+                [text_id],
+            )?;
+            return Ok(
+                wanted == Some(true) && entry_source(conn, text_id)?.as_ref() == Some(source)
+            );
+        }
         // A removal answers a row that wants none, and also a wanted row
         // whose text no longer exists.
         None => conn.value(
@@ -184,9 +247,9 @@ fn current(conn: &Connection, text_id: i64, hash: Option<&[u8]>) -> Result<bool>
 /// writer to settle ([`settle_entries`]).
 #[derive(Debug)]
 pub(crate) enum WrittenEntries {
-    /// Tool output: each text and the content hash its entry was written
-    /// from (`None` for a removed entry).
-    Output(Vec<(i64, Option<Vec<u8>>)>),
+    /// Tool output: each text and what its entry was written from (`None`
+    /// for a removed entry).
+    Output(Vec<(i64, Option<WrittenOutput>)>),
     /// Prose: the queue rows as they were read.
     Prose(Vec<(crate::search::prose::queue::Key, i64)>),
 }
@@ -220,8 +283,8 @@ pub(crate) fn write_file_entries(
     let snapshot = index.unchecked_transaction()?;
     let mut entries = Vec::with_capacity(computed.entries.len());
     for entry in computed.entries {
-        let hash = entry.text.as_ref().map(|text| text.hash.as_slice());
-        if current(&snapshot, entry.text_id, hash)? {
+        let source = entry.text.as_ref().map(|text| &text.written.source);
+        if current(&snapshot, entry.text_id, source)? {
             entries.push(entry);
         }
     }
@@ -242,7 +305,7 @@ pub(crate) fn write_file_entries(
     )?;
     let written = entries
         .into_iter()
-        .map(|entry| (entry.text_id, entry.text.map(|text| text.hash)))
+        .map(|entry| (entry.text_id, entry.text.map(|text| text.written)))
         .collect();
     crate::search::publication::commit(tx, paths)?;
     if let Some(file) = conn.path().filter(|path| !path.is_empty()) {
@@ -265,8 +328,26 @@ pub(crate) fn settle_entries(conn: &Connection, written: &WrittenEntries) -> Res
         WrittenEntries::Prose(rows) => crate::search::prose::queue::settle(&tx, rows)?,
         WrittenEntries::Output(entries) => {
             let mut settled = 0;
-            for (text_id, hash) in entries {
-                if current(&tx, *text_id, hash.as_deref())? {
+            for (text_id, written) in entries {
+                let source = written.as_ref().map(|written| &written.source);
+                if current(&tx, *text_id, source)? {
+                    if let Some(WrittenOutput {
+                        source,
+                        file: Some(state),
+                    }) = written
+                    {
+                        tx.prepare_cached(
+                            "UPDATE output_file SET state = CASE WHEN file =
+                               (SELECT file FROM side_file WHERE input = ?2) THEN ?3 ELSE ?4 END
+                             WHERE text_id = ?1 AND state <> 'absent'",
+                        )?
+                        .execute(params![
+                            text_id,
+                            source.input,
+                            state.as_str(),
+                            FileState::Part.as_str()
+                        ])?;
+                    }
                     tx.prepare_cached("DELETE FROM output_pending WHERE text_id = ?1")?
                         .execute([text_id])?;
                     settled += 1;
@@ -287,21 +368,21 @@ pub(crate) fn settle_entries(conn: &Connection, written: &WrittenEntries) -> Res
 /// are written into their files, then their queue rows leave. Returns how
 /// many.
 #[cfg(test)]
-pub(crate) fn apply_entries(conn: &Connection, computed: &SearchEntries) -> Result<u64> {
+pub(crate) fn apply_entries(conn: &Connection, computed: SearchEntries) -> Result<u64> {
     if computed.is_empty() || !crate::search::files::attached(conn)? {
         return Ok(0);
     }
     let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let mut applied = Vec::new();
-    for entry in &computed.entries {
-        let hash = entry.text.as_ref().map(|text| text.hash.as_slice());
-        if current(&tx, entry.text_id, hash)? {
+    for entry in computed.entries {
+        let source = entry.text.as_ref().map(|text| &text.written.source);
+        if current(&tx, entry.text_id, source)? {
             set_entry(
                 &tx,
                 entry.text_id,
                 entry.text.as_ref().map(|text| text.folded.as_str()),
             )?;
-            applied.push((entry.text_id, hash.map(<[u8]>::to_vec)));
+            applied.push((entry.text_id, entry.text.map(|text| text.written)));
         }
     }
     tx.commit()?;
@@ -323,8 +404,15 @@ pub(crate) fn index_pending(conn: &Connection) -> Result<u64> {
 
 #[cfg(test)]
 fn pending_batch(conn: &Connection, byte_limit: usize) -> Result<u64> {
-    let entries = pending_entries(conn, byte_limit, FIRST_SEARCH_KEY, LAST_SEARCH_KEY, None)?;
-    apply_entries(conn, &entries)
+    let entries = pending_entries(
+        conn,
+        None,
+        byte_limit,
+        FIRST_SEARCH_KEY,
+        LAST_SEARCH_KEY,
+        None,
+    )?;
+    apply_entries(conn, entries)
 }
 
 /// A stored text as the search indexes hold it, and its length in bytes.

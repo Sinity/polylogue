@@ -26,10 +26,11 @@ CREATE TABLE prose_pending (
 -- hold it (`detail=none`), a quarter of the size with positions: a search
 -- takes the calls that hold every sequence of the wanted text and tests the
 -- text itself against each (query/compile/custom_fields.rs).
--- Lower before tokenization on both incremental writes and rebuilds.
--- A Unicode letter can expand into multiple characters.
+-- Both are folded to their comparison key before tokenization, on writes
+-- and rebuilds alike: a search that ignores only case finds every call it
+-- should, and so does one that ignores accents too.
 CREATE VIEW tool_call_terms AS
-  SELECT pk, pl_lower(command) AS command, pl_lower(path) AS path FROM tool_call;
+  SELECT pk, pl_key(command) AS command, pl_key(path) AS path FROM tool_call;
 CREATE VIRTUAL TABLE tool_call_trigram USING fts5(command, path,
     content='tool_call_terms', content_rowid='pk', tokenize='trigram', detail=none, columnsize=0);
 INSERT INTO tool_call_trigram(tool_call_trigram, rank) VALUES ('automerge', 16);
@@ -73,6 +74,18 @@ WHEN OLD.role = 2 AND OLD.text_id IS NOT NULL
   INSERT INTO output_pending(text_id, wanted) VALUES (OLD.text_id, 0)
     ON CONFLICT (text_id) DO UPDATE SET wanted = 0;
 END;
+-- Results of one text can name different files, or none: the entry holds
+-- the file of one that does, so it follows each of them.
+CREATE TRIGGER output_text_file_added AFTER INSERT ON output_file
+WHEN NEW.state <> 'absent' AND NEW.text_id IS NOT NULL BEGIN
+  INSERT INTO output_pending(text_id, wanted) VALUES (NEW.text_id, 1)
+    ON CONFLICT (text_id) DO UPDATE SET wanted = 1;
+END;
+CREATE TRIGGER output_text_file_removed AFTER DELETE ON output_file
+WHEN OLD.state <> 'absent' AND EXISTS(SELECT 1 FROM block WHERE text_id = OLD.text_id AND role = 2) BEGIN
+  INSERT INTO output_pending(text_id, wanted) VALUES (OLD.text_id, 1)
+    ON CONFLICT (text_id) DO UPDATE SET wanted = 1;
+END;
 
 -- What the prose index holds of a block: its text, and the fields of its
 -- message a search filters and orders by.
@@ -112,15 +125,15 @@ WHEN OLD.at IS NOT NEW.at OR OLD.at_until IS NOT NEW.at_until BEGIN
     ON CONFLICT (owner) DO UPDATE SET change = change + 1;
 END;
 CREATE TRIGGER tool_call_trigram_added AFTER INSERT ON tool_call BEGIN
-  INSERT INTO tool_call_trigram(rowid, command, path) VALUES (NEW.pk, pl_lower(NEW.command), pl_lower(NEW.path));
+  INSERT INTO tool_call_trigram(rowid, command, path) VALUES (NEW.pk, pl_key(NEW.command), pl_key(NEW.path));
 END;
 CREATE TRIGGER tool_call_trigram_removed AFTER DELETE ON tool_call BEGIN
   INSERT INTO tool_call_trigram(tool_call_trigram, rowid, command, path)
-    VALUES ('delete', OLD.pk, pl_lower(OLD.command), pl_lower(OLD.path));
+    VALUES ('delete', OLD.pk, pl_key(OLD.command), pl_key(OLD.path));
 END;
 CREATE TRIGGER tool_call_trigram_changed AFTER UPDATE OF command, path ON tool_call
 WHEN OLD.command IS NOT NEW.command OR OLD.path IS NOT NEW.path BEGIN
   INSERT INTO tool_call_trigram(tool_call_trigram, rowid, command, path)
-    VALUES ('delete', OLD.pk, pl_lower(OLD.command), pl_lower(OLD.path));
-  INSERT INTO tool_call_trigram(rowid, command, path) VALUES (NEW.pk, pl_lower(NEW.command), pl_lower(NEW.path));
+    VALUES ('delete', OLD.pk, pl_key(OLD.command), pl_key(OLD.path));
+  INSERT INTO tool_call_trigram(rowid, command, path) VALUES (NEW.pk, pl_key(NEW.command), pl_key(NEW.path));
 END;

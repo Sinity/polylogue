@@ -7,7 +7,6 @@ pub struct Replacement {
     checkpoint: Option<ParseCheckpoint>,
     file: Option<BufWriter<std::fs::File>>,
     path: tempfile::TempPath,
-    snapshot: attachments::Snapshot,
     pub(crate) decoded: Vec<crate::staging::PreparedBytes>,
     /// The chain this replacement ends into, for [`Self::end`].
     target: Option<Target>,
@@ -58,7 +57,6 @@ impl Replacement {
         Ok(Self {
             file: Some(BufWriter::new(file)),
             path,
-            snapshot: Default::default(),
             decoded: Vec::new(),
             target: None,
             checkpoint: None,
@@ -146,10 +144,9 @@ impl Replacement {
         }
         let first = self.facts.parts == 0;
         step.reset = first;
-        let writer = self.target.as_ref().map(|target| &target.writer);
         // Replacement callbacks publish from disk. Only the packed value
         // survives, so skip the queue's in-memory block measurements.
-        let mut step = step.prepare_with_budget(|hash| self.snapshot.available(writer, hash), 0)?;
+        let mut step = step.prepare_with_budget(0)?;
         let input_events = step.input_events();
         // An export's delivery names the rows of its item.
         if first
@@ -187,7 +184,6 @@ impl Replacement {
         Ok(())
     }
     pub fn finish(&mut self) -> Result<()> {
-        self.snapshot = Default::default();
         if let Some(comparison) = self.comparison.take() {
             self.compared = Some(comparison.finish());
         }
@@ -197,7 +193,6 @@ impl Replacement {
         Ok(())
     }
     pub fn decoded(&mut self, files: Vec<crate::staging::PreparedBytes>) {
-        self.snapshot.pending(&files);
         self.decoded.extend(files);
     }
 

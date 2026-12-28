@@ -14,6 +14,7 @@ struct SourceRevision {
     mtime_ns: Option<i64>,
     ctime_ns: Option<i64>,
     commit_number: i64,
+    number: i64,
     end_only: bool,
     observation: Option<usize>,
 }
@@ -57,7 +58,7 @@ fn sources(
     let mut revisions = conn.prepare_cached(&format!(
         "SELECT input, count(*) FILTER (WHERE kind = 'imported') > 0,
                 chain, length, file_mtime_ns, file_ctime_ns, commit_number, max(number),
-                coalesce(compared_length < length, 0)
+                coalesce(compared_length < length AND agreed IS NULL, 0)
          FROM inputs.revision {} GROUP BY input",
         selection("input")
     ))?;
@@ -73,6 +74,7 @@ fn sources(
                 mtime_ns: row.get(4)?,
                 ctime_ns: row.get(5)?,
                 commit_number: row.get(6)?,
+                number: row.get(7)?,
                 end_only: row.get(8)?,
                 observation: None,
             });
@@ -85,6 +87,7 @@ row! {
     struct Observation {
         deleted: bool,
         commit_number: i64,
+        number: i64,
         device: Option<i64>,
         inode: Option<i64>,
         size: Option<i64>,
@@ -106,9 +109,7 @@ impl Observation {
         }
         // A plain append at the same location records only the revision.
         let (size, mtime, ctime) = match revision {
-            Some(r) if r.commit_number > self.commit_number => {
-                (Some(r.length), r.mtime_ns, r.ctime_ns)
-            }
+            Some(r) if r.number > self.number => (Some(r.length), r.mtime_ns, r.ctime_ns),
             _ => (self.size, self.mtime_ns, self.ctime_ns),
         };
         Some(FileFacts {
@@ -166,7 +167,7 @@ impl Reader<'_> {
             None => ("+machine = ?1", &args[..1]),
         };
         let mut observations = conn.prepare_cached(&format!(
-            "SELECT kind = 'deleted' AS deleted, commit_number,
+            "SELECT kind = 'deleted' AS deleted, commit_number, number,
                     file_device AS device, file_inode AS inode, file_length AS size,
                     file_mtime_ns AS mtime_ns, file_ctime_ns AS ctime_ns, input, path_bytes
              FROM inputs.observation WHERE {location} ORDER BY id"
@@ -185,7 +186,7 @@ impl Reader<'_> {
             // The latest observation at or before the revision owns its
             // facts, even if a subsequent observation reused that path.
             if let Some(revision) = &mut source.revision
-                && row.get::<_, i64>("commit_number")? <= revision.commit_number
+                && row.get::<_, i64>("number")? <= revision.number
             {
                 revision.observation = Some(position);
             }

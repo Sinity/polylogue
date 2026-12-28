@@ -72,6 +72,11 @@ pub(crate) fn register_index(conn: &Connection) -> rusqlite::Result<()> {
             .get::<Option<String>>(0)?
             .map(|text| text.to_lowercase()))
     })?;
+    conn.create_scalar_function("pl_key", 1, FLAGS, |ctx| {
+        Ok(ctx
+            .get::<Option<String>>(0)?
+            .map(|t| polylogue_model::text::key(&t)))
+    })?;
     conn.create_scalar_function("pl_reads", 2, FLAGS, |ctx| {
         let origin: String = ctx.get(0)?;
         let path: Option<Vec<u8>> = ctx.get(1)?;
@@ -232,11 +237,6 @@ pub(crate) fn register_with_prices(
         crate::content::slice(body, ctx.get(1)?, ctx.get(2)?)
             .map(Some)
             .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))
-    })?;
-    conn.create_scalar_function("pl_key", 1, FLAGS, |ctx| {
-        Ok(ctx
-            .get::<Option<String>>(0)?
-            .map(|t| polylogue_model::text::key(&t)))
     })?;
     conn.create_scalar_function("pl_words", 3, FLAGS, |ctx| {
         let Some(text) = ctx.get::<Option<String>>(0)? else {

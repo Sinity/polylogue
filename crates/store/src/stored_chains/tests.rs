@@ -10,8 +10,6 @@ struct Case {
     origin: &'static str,
     /// Number, chain, kind and length, each committed by its own commit.
     revisions: &'static [(i64, i64, &'static str, u64)],
-    /// Ranges added to a chain by a commit of their own: chain, offset, length.
-    extents: &'static [(i64, u64, u64)],
     /// Kind, details and path of each observation, committed after the bytes.
     observations: &'static [(&'static str, Option<&'static str>, &'static str)],
     /// Chain and state of each parse.
@@ -29,7 +27,6 @@ fn case(
     Case {
         origin,
         revisions,
-        extents: &[],
         observations: &[],
         parses,
         counted: counted
@@ -140,16 +137,6 @@ fn cases() -> Vec<Case> {
             vec![(1, read_to("v", 20, 20))],
             vec![(F::NotRead, 1, 9), (F::NewLines, 1, 30)],
         ),
-        // A later commit made the first revision longer without adding one.
-        Case {
-            extents: &[(1, 0, 20), (1, 20, 15)],
-            ..case(
-                "longer-revision",
-                TWENTY,
-                vec![(1, read_to("v", 20, 20))],
-                vec![(F::NewLines, 1, 15)],
-            )
-        },
         case("kept", TWENTY, vec![], vec![(F::Side, 1, 20)]),
         case("raw", TWENTY, vec![], vec![(F::NoReader, 1, 20)]),
         case(
@@ -240,7 +227,7 @@ fn archive_of(cases: &[Case]) -> (WriterArchive, Connection, u64) {
     inputs.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
     let mut commit = 0_i64;
     // Every case's first commit comes before any case's second.
-    let steps = |case: &Case| case.revisions.len() + case.extents.len() + case.observations.len();
+    let steps = |case: &Case| case.revisions.len() + case.observations.len();
     let longest = cases.iter().map(steps).max().unwrap();
     for case in cases {
         inputs
@@ -253,30 +240,22 @@ fn archive_of(cases: &[Case]) -> (WriterArchive, Connection, u64) {
     for at in 0..longest {
         for case in cases {
             commit += 1;
-            let extent = at.wrapping_sub(case.revisions.len());
-            let observation = extent.wrapping_sub(case.extents.len());
+            let observation = at.wrapping_sub(case.revisions.len());
             if let Some((number, chain, kind, length)) = case.revisions.get(at) {
                 inputs
                     .execute(
-                        "INSERT INTO revision(input, number, kind, chain, length, commit_number)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        "INSERT INTO revision(input, number, kind, chain, length, recorder, sequence,
+                             commit_number)
+                         VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?6)",
                         params![case.origin, number, kind, chain, length, commit],
-                    )
-                    .unwrap();
-            } else if let Some((chain, offset, length)) = case.extents.get(extent) {
-                inputs
-                    .execute(
-                        "INSERT INTO extent(input, chain, chain_offset, length, blob, blob_offset, commit_number)
-                         VALUES (?1, ?2, ?3, ?4, zeroblob(32), 0, ?5)",
-                        params![case.origin, chain, offset, length, commit],
                     )
                     .unwrap();
             } else if let Some((kind, details, path)) = case.observations.get(observation) {
                 inputs
                     .execute(
-                        "INSERT INTO observation(id, input, machine, kind, details_json, polylogue_version,
-                             seen_at, commit_number, path_bytes)
-                         VALUES (printf('%016x', ?1), ?2, 'm', ?3, ?4, 'v', ?1, ?1, CAST(?5 AS BLOB))",
+                        "INSERT INTO observation(id, input, machine, kind, details_json, number, recorder,
+                             sequence, seen_at, commit_number, path_bytes)
+                         VALUES (printf('%016x', ?1), ?2, 'm', ?3, ?4, ?1, 1, ?1, ?1, ?1, CAST(?5 AS BLOB))",
                         params![commit, case.origin, kind, details, path],
                     )
                     .unwrap();

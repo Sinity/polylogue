@@ -365,9 +365,10 @@ pub(in crate::daemon) fn accept_selection(
             .accepted_value()
             .map_err(Failure::internal)?,
     )?;
-    if prepared.program().uses_search_postings() {
-        page::bind_search_position(&mut binding.replay.context, reader, false, false)?;
-    }
+    page::seal_search_position(
+        &mut binding.replay.context,
+        page::search_position(reader, prepared.program())?,
+    );
     let current = history
         .map(|daemon| daemon.missing(reader))
         .transpose()?

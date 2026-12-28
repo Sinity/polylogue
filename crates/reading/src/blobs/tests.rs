@@ -63,16 +63,17 @@ fn events(bytes: &[u8]) -> Vec<(String, serde_json::Value)> {
 }
 
 #[test]
-fn an_attachment_whose_size_differs_is_unavailable_and_the_export_continues() {
+fn an_attachment_that_is_not_stored_is_unavailable_and_the_export_continues() {
     // The fixture stores each record as one byte and a newline ends the
     // input: the input's bytes are a stored blob the attachment can name.
     let bytes = b"r\n";
     let hash = BlobHash::of(bytes);
-    let image = |size| {
+    let absent = BlobHash::of(b"never stored");
+    let image = |blob, size| {
         Block::Image(Attachment {
             media_type: Some("image/png".into()),
             size: Some(size),
-            blob: Some(hash),
+            blob: Some(blob),
             ..Attachment::default()
         })
     };
@@ -89,7 +90,7 @@ fn an_attachment_whose_size_differs_is_unavailable_and_the_export_continues() {
                 id_kind: polylogue_model::IdKind::Native,
                 offset: 0,
                 end: 1,
-                message: message("m", "attachments", Role::User, 1, vec![image(2)]),
+                message: message("m", "attachments", Role::User, 1, vec![image(hash, 2)]),
                 attributes: Default::default(),
             }],
             ..Output::default()
@@ -103,10 +104,10 @@ fn an_attachment_whose_size_differs_is_unavailable_and_the_export_continues() {
     {
         let mut stream = Stream::begin(&mut out, &check, &begin()).unwrap();
         let mut blobs = Blobs::new(&reader).unwrap();
-        // A recorded size of 9 for two stored bytes: the bytes are not sent,
-        // the read says why, and the next attachment is still delivered.
+        // The read says that the first is missing and still delivers the
+        // next, whose stated size is wrong: the hash names its bytes.
         blobs
-            .blocks(&[image(9), image(2)], &mut stream, &check)
+            .blocks(&[image(absent, 2), image(hash, 9)], &mut stream, &check)
             .unwrap();
     }
     let events = events(&out);
@@ -117,12 +118,11 @@ fn an_attachment_whose_size_differs_is_unavailable_and_the_export_continues() {
         omission,
         ReadRecord::Presentation {
             parts: vec![ReadPart::Item(ReadItem {
-                source: Source::record(format!("blob:{hash}")),
+                source: Source::record(format!("blob:{absent}")),
                 kind: ItemKind::Omission {
                     count: ValueState::known(1),
                     unit: "attachment".into(),
-                    why: "unavailable: the attachment records 9 bytes and its stored bytes are 2"
-                        .into(),
+                    why: format!("unavailable: the body it names is not stored: {absent}"),
                     continue_call: None,
                 },
             })],

@@ -177,7 +177,7 @@ fn event_id(conn: &rusqlite::Connection) -> String {
 fn prepared_bodies_hold_record_markers_for_message_and_event_values() {
     let w = test_archive();
     let mut batch = stored_batch(&w).into_batch();
-    let part = batch.parse.remove(0).prepare(|_| Ok(None)).unwrap();
+    let part = batch.parse.remove(0).prepare().unwrap();
     let stored = part.rows.message_value(0).unwrap();
     let Block::Thinking {
         signature: Some(signature),

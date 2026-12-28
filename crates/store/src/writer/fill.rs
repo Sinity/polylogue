@@ -18,7 +18,7 @@ impl IndexWriterThread {
     pub(super) fn end_fill(
         &mut self,
         rx: &Receiver<IndexWriterMessage>,
-        held_back: &mut std::collections::VecDeque<IndexWriterMessage>,
+        held_back: &mut turn::HeldBack,
     ) {
         let workers =
             self.queue
@@ -65,7 +65,7 @@ impl IndexWriterThread {
         &mut self,
         workers: Option<&FoldWorkers>,
         rx: &Receiver<IndexWriterMessage>,
-        held_back: &mut std::collections::VecDeque<IndexWriterMessage>,
+        held_back: &mut turn::HeldBack,
     ) -> std::result::Result<(), StepFailed> {
         let started = std::time::Instant::now();
         let steps = Steps::new(&self.index, INDEX_WRITER, "index start");
@@ -73,6 +73,14 @@ impl IndexWriterThread {
             return Ok(());
         }
         if steps.step("fill", unread_fill::storing(&self.index))? {
+            let mut after = Some(0);
+            while let Some(last) = after {
+                self.fill_step(|context| {
+                    after = fill::name_events_without_id(context, last)?;
+                    Ok(0)
+                })?;
+                self.between_fill_steps(rx, held_back);
+            }
             self.fill_step(|context| {
                 fill::name_events(context)?;
                 unread_fill::begin_composing(context.tx)?;
@@ -117,10 +125,7 @@ impl IndexWriterThread {
         &mut self,
         table: &str,
         workers: Option<&FoldWorkers>,
-        (rx, held_back): (
-            &Receiver<IndexWriterMessage>,
-            &mut std::collections::VecDeque<IndexWriterMessage>,
-        ),
+        (rx, held_back): (&Receiver<IndexWriterMessage>, &mut turn::HeldBack),
         resolve: fn(&Connection, (i64, i64)) -> Result<fill::Resolved<T>>,
         write: impl Fn(&mut fill::FillStep<'_, '_>, fill::Resolved<T>) -> Result<()>,
     ) -> std::result::Result<(), StepFailed> {
@@ -184,7 +189,7 @@ impl IndexWriterThread {
     fn between_fill_steps(
         &mut self,
         rx: &Receiver<IndexWriterMessage>,
-        held_back: &mut std::collections::VecDeque<IndexWriterMessage>,
+        held_back: &mut turn::HeldBack,
     ) {
         self.merge_row_keys();
         self.copy_index_log();

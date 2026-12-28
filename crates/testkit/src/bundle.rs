@@ -126,12 +126,13 @@ pub fn search_index(home: &ClaudeHome) -> Vec<(String, Vec<String>)> {
 /// The rows only one of two indexes holds, as text; empty when both hold
 /// the same ([`polylogue_store::index_rows`]).
 pub fn index_differences(first: &Path, second: &Path) -> String {
-    polylogue_store::index_rows::compare(first, second, 5)
-        .expect("compare the indexes")
-        .differences
-        .iter()
-        .map(ToString::to_string)
-        .collect()
+    let compared =
+        polylogue_store::index_rows::compare(first, second, 5).expect("compare the indexes");
+    if compared.differences.is_empty() {
+        String::new()
+    } else {
+        compared.to_string()
+    }
 }
 
 /// Moves the index of a closed archive aside with its full-text files, to

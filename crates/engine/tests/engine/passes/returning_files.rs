@@ -1,13 +1,16 @@
 use super::*;
 use polylogue_model::capture_log;
 
-/// `(class, revision chain)` of the file's observations, oldest first.
+/// The class of each of the files' observations, oldest first, and which of
+/// its input's chains the revision it names is of, counted from 1.
 fn observed(w: &ClaudeHome) -> Vec<(String, Option<i64>)> {
     w.reads()
         .reader()
         .unwrap()
         .query(
-            "SELECT o.kind, r.chain FROM inputs.observation o
+            "SELECT o.kind, iif(r.chain IS NULL, NULL, (SELECT count(*) FROM inputs.chain c
+                 WHERE c.input = r.input AND c.number <= r.chain)) AS chain
+             FROM inputs.observation o
              LEFT JOIN inputs.revision r ON r.input = o.input AND r.number = o.revision
              ORDER BY o.id",
             &[],
@@ -66,12 +69,12 @@ fn a_returning_file_continues_its_chain_while_its_stored_bytes_remain() {
         let expected: Vec<(String, Option<i64>)> = match case {
             "gone and back" => vec![
                 ("first".into(), Some(1)),
-                ("deleted".into(), None),
+                ("deleted".into(), Some(1)),
                 ("back".into(), Some(1)),
             ],
             "gone and grown" => vec![
                 ("first".into(), Some(1)),
-                ("deleted".into(), None),
+                ("deleted".into(), Some(1)),
                 ("appended".into(), Some(1)),
             ],
             "new inode" => vec![("first".into(), Some(1)), ("back".into(), Some(1))],
@@ -136,8 +139,10 @@ fn a_new_spelling_of_a_watched_path_reuses_only_unchanged_file_facts() {
         assert_eq!(w.count("SELECT count(*) AS n FROM inputs.revision"), chain);
         let paths = w.read(|reader| {
             reader.query(
-                "SELECT CAST(path_bytes AS TEXT) AS path, kind, revision
-                 FROM inputs.observation WHERE kind <> 'deleted' ORDER BY id",
+                "SELECT CAST(path_bytes AS TEXT) AS path, kind,
+                     (SELECT count(*) FROM inputs.revision r
+                      WHERE r.input = o.input AND r.number <= o.revision) AS revision
+                 FROM inputs.observation o WHERE kind <> 'deleted' ORDER BY id",
                 &[],
             )
         });
@@ -215,7 +220,10 @@ fn a_growing_capture_log_appends_to_one_chain() {
         .into_iter()
         .map(|row| row["kind"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(produced, ["first", "appended", "appended", "appended"]);
+    // Each capture is stored in parts, each part a revision.
+    assert_eq!(produced[0], "first");
+    assert!(produced[1..].iter().all(|kind| kind == "appended"));
+    assert!(produced.len() >= 4, "{produced:?}");
     assert_eq!(chains(&w), 1);
     assert_eq!(
         w.count("SELECT sum(length) AS n FROM inputs.extent"),

@@ -42,7 +42,11 @@ pub struct AttachmentResolution {
     pub message: MessageId,
     pub block: usize,
     pub attachment_index: usize,
+    /// The attachment as a record of its message shows it.
     pub source: Attachment,
+    /// The body it names, when that is stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored: Option<BlobHash>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     alternate_blob: Option<BlobHash>,
     pub state: AttachmentState,
@@ -55,11 +59,16 @@ pub struct AttachmentResolution {
 impl AttachmentResolution {
     pub fn inline_blob(&self) -> Option<BlobHash> {
         if self.state == AttachmentState::Available && self.matches.is_empty() {
-            self.source.blob.or(self.alternate_blob)
+            self.stored.or(self.alternate_blob)
         } else {
             None
         }
     }
+}
+
+/// Why an attachment is unavailable whose named body the archive lacks.
+pub fn not_stored(hash: &BlobHash) -> String {
+    format!("the body it names is not stored: {hash}")
 }
 
 /// Evidence for one projected message. Only the declarations travel on the wire.
@@ -180,15 +189,21 @@ impl Reader<'_> {
     /// Give each file a document names by its provider's ID the stored
     /// bytes of the one export member holding that ID. The member must have
     /// come in the same import as the document. None, or several with
-    /// different bytes, leave the file as the source states it.
+    /// different bytes, leave the file as the source states it: a body it
+    /// names stays named when it is not stored.
     pub fn find_document_files(&self, document: &mut polylogue_model::Document) -> Result<()> {
-        let named = |block: &polylogue_model::Block| {
-            block
-                .attachments()
-                .iter()
-                .any(|file| file.blob.is_none() && file.source_id.is_some())
+        let wanted = |file: &Attachment| -> Result<bool> {
+            Ok(file.source_id.is_some() && self.as_stored(file)?.blob.is_none())
         };
-        if !document.blocks.iter().any(named) {
+        let mut any = false;
+        for file in document
+            .blocks
+            .iter()
+            .flat_map(polylogue_model::Block::attachments)
+        {
+            any |= wanted(file)?;
+        }
+        if !any {
             return Ok(());
         }
         let conn = self.conn()?;
@@ -207,7 +222,10 @@ impl Reader<'_> {
         let scopes = import_scopes(conn, &input, chain)?;
         for block in &mut document.blocks {
             for file in block.attachments_mut() {
-                let Some(id) = file.source_id.as_deref().filter(|_| file.blob.is_none()) else {
+                if !wanted(file)? {
+                    continue;
+                }
+                let Some(id) = file.source_id.as_deref() else {
                     continue;
                 };
                 let mut matches = BTreeMap::new();
@@ -221,6 +239,35 @@ impl Reader<'_> {
             }
         }
         Ok(())
+    }
+
+    /// `file` as a record shows it: `size` is the length of the body it
+    /// names once that is stored, and `stated_size` keeps what the source
+    /// says where that differs or the body is absent.
+    pub fn sized(&self, file: &Attachment) -> Result<Attachment> {
+        let mut file = file.stated();
+        if let Some(hash) = file.blob {
+            match self.stored_body(&hash)? {
+                Some(length) if file.size == Some(length) => {}
+                Some(length) => file.stated_size = Some(file.size.replace(length)),
+                None => file.stated_size = file.size.map(Some),
+            }
+        }
+        Ok(file)
+    }
+
+    /// `file` with the length of its stored body, or, when the body it names
+    /// is not here, without that name. A statement keeps the name, so the
+    /// body is found whenever it arrives.
+    fn as_stored(&self, file: &Attachment) -> Result<Attachment> {
+        let mut file = file.clone();
+        if let Some(hash) = file.blob {
+            match self.stored_body(&hash)? {
+                Some(length) => file.size = Some(length),
+                None => file.blob = None,
+            }
+        }
+        Ok(file)
     }
 
     /// Open an address against the currently selected layout.
@@ -325,6 +372,8 @@ impl Reader<'_> {
         mut export: Option<&mut AttachmentExport>,
     ) -> Result<AttachmentResolution> {
         let conn = self.conn()?;
+        let statement = &source.stated();
+        let source = &self.as_stored(statement)?;
         let origin = supplier.origin.as_str();
         let prompt_rule = polylogue_sources::origin::attachment_rule(origin).prompt_revision();
         let chatgpt = message.origin().as_str() == polylogue_sources::chatgpt::ORIGIN;
@@ -339,8 +388,10 @@ impl Reader<'_> {
         let identity = source.source_id.as_deref().filter(|id| !id.is_empty());
         let mut stated = None;
         let mut refusals = Vec::new();
+        // A capture keeps a place for a file it still has to fetch, so for
+        // none whose body it names.
         let browser =
-            if origin == polylogue_sources::browser_capture::ORIGIN && source.blob.is_none() {
+            if origin == polylogue_sources::browser_capture::ORIGIN && statement.blob.is_none() {
                 super::browser_file::resolve(
                     self,
                     supplier.pk,
@@ -358,17 +409,21 @@ impl Reader<'_> {
                 matches.insert(file.source_version.clone(), file);
             }
         } else if origin == bundle::FORMAT
-            && let Some(hash) = source.blob
+            && let Some(hash) = statement.blob
         {
             // A portable inline reference is still a claim about the sender.
             // Only this import's verified blob member can make it readable.
+            // The hash names the bytes; a size stated beside it can be wrong.
             for scope in &scopes {
                 self.check()?;
-                bundle_matches(conn, scope, hash, source.size, &mut matches)?;
+                bundle_matches(conn, scope, hash, None, &mut matches)?;
             }
-        } else if let Some(id) = identity
-            && source.blob.is_none()
+        }
+        if let Some(id) = identity
+            && !exact
+            && (source.blob.is_none() || origin == bundle::FORMAT)
         {
+            let by_hash = !matches.is_empty();
             if let Some(rule) = prompt_rule {
                 drive::matches(
                     self,
@@ -396,7 +451,7 @@ impl Reader<'_> {
                     .filter(|&(_, size)| declared_size.is_none_or(|want| want == size))
                     .collect();
                 for scope in &scopes {
-                    for &(hash, size) in &candidates {
+                    for &(hash, size) in candidates.iter().filter(|_| !by_hash) {
                         self.check()?;
                         bundle_matches(conn, scope, hash, Some(size), &mut matches)?;
                     }
@@ -412,7 +467,9 @@ impl Reader<'_> {
                 {
                     out.bindings.extend(claims);
                 }
-                stated = Some(candidates);
+                if statement.blob.is_none() || !(by_hash || candidates.is_empty()) {
+                    stated = Some(candidates);
+                }
             } else {
                 for scope in &scopes {
                     self.check()?;
@@ -473,6 +530,11 @@ impl Reader<'_> {
         for asset in &mut matches {
             asset.normalize();
         }
+        if let (Some(hash), None) = (statement.blob, source.blob)
+            && matches.is_empty()
+        {
+            refusals.push(not_stored(&hash));
+        }
         unique(&mut refusals);
         let captured_origin = match origin {
             "claude-design" => Some("claude-design"),
@@ -485,7 +547,7 @@ impl Reader<'_> {
         };
         let alternate_blobs = match (identity, captured_origin) {
             (Some(id), Some(capture)) if !exact && source.blob.is_none() && matches.is_empty() => {
-                captured_attachment_blobs(conn, message, supplier.pk, capture, id, source.size)?
+                captured_attachment_blobs(self, message, supplier.pk, capture, id, source.size)?
             }
             _ => BTreeSet::new(),
         };
@@ -531,7 +593,8 @@ impl Reader<'_> {
             message: message.clone(),
             block,
             attachment_index,
-            source: source.clone(),
+            source: self.sized(statement)?,
+            stored: source.blob,
             alternate_blob,
             state,
             matches,
@@ -613,13 +676,14 @@ impl AttachmentExport {
 /// Match the native file identity inside the same stated message and chat.
 /// Distinct bodies for that identity are ambiguous.
 fn captured_attachment_blobs(
-    conn: &Connection,
+    reader: &Reader<'_>,
     message: &MessageId,
     supplier: i64,
     captured_origin: &str,
     source_id: &str,
     size: Option<u64>,
 ) -> Result<BTreeSet<BlobHash>> {
+    let conn = reader.conn()?;
     let mut statement = conn.prepare_cached(
         "SELECT other.pk
          FROM message shown JOIN message_parse selected ON selected.pk = ?4 AND selected.message_pk=shown.pk
@@ -647,22 +711,18 @@ fn captured_attachment_blobs(
     let mut blobs = BTreeSet::new();
     for version in versions {
         let parse = crate::read::read_statement(conn, &mut content, version?)?;
-        blobs.extend(
-            parse
-                .message
-                .blocks
-                .iter()
-                .flat_map(|block| block.attachments())
-                .filter_map(|attachment| {
-                    if attachment.source_id.as_deref() == Some(source_id)
-                        && size.is_none_or(|size| attachment.size == Some(size))
-                    {
-                        attachment.blob
-                    } else {
-                        None
-                    }
-                }),
-        );
+        for attachment in parse
+            .message
+            .blocks
+            .iter()
+            .flat_map(polylogue_model::Block::attachments)
+            .filter(|attachment| attachment.source_id.as_deref() == Some(source_id))
+        {
+            let attachment = reader.as_stored(attachment)?;
+            if size.is_none_or(|size| attachment.size == Some(size)) {
+                blobs.extend(attachment.blob);
+            }
+        }
     }
     Ok(blobs)
 }

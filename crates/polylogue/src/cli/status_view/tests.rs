@@ -87,6 +87,7 @@ fn answer() -> Answer {
         verification: None,
         session_starts_without_context: None,
         extensions: Default::default(),
+        writes_held: None,
         pending_writes: PendingWrites {
             delivery_write_failures: 0,
             mailbox_failures: 0,

@@ -53,6 +53,7 @@ impl Operation for Line {
         let changes_archive = rows.access() > ToolAccess::Read;
         Ok(Policy {
             changes_archive,
+            authors: changes_archive && !rows.dry_run,
             // A waiting listing is bounded by its wait, like a stream by
             // its caller: the default read deadline would end it early.
             // The interactive read deadline would end a write or an act
@@ -1667,6 +1668,7 @@ fn explain(
         }
         _ => None,
     };
+    let sessions = session_steps(&given, call)?;
     let selection = Selection {
         given,
         resolved: None,
@@ -1700,7 +1702,47 @@ fn explain(
         saved_query: saved,
         plan,
         steps,
+        sessions,
     })))
+}
+
+/// How far each step has the sessions `given` names.
+fn session_steps(
+    given: &LineSubject,
+    call: &Call<'_>,
+) -> Result<Vec<polylogue_store::read::SessionSteps>, Failure> {
+    let named = match given {
+        LineSubject::Reference(reference) => std::slice::from_ref(reference),
+        LineSubject::References(references) => references.as_slice(),
+        LineSubject::None | LineSubject::Query(_) => &[],
+    };
+    let mut reader = None;
+    let mut found = Vec::new();
+    for reference in named {
+        let Reference::Session(session) = reference else {
+            continue;
+        };
+        if reader.is_none() {
+            reader = Some(call.reader()?);
+        }
+        let Some(reader) = &reader else { continue };
+        let machine = &call.invocation.machine;
+        let steps = reader.session_steps(
+            &polylogue_engine::parser_contracts(),
+            session,
+            |on, path| {
+                use std::os::unix::ffi::OsStrExt as _;
+                let path = std::path::Path::new(std::ffi::OsStr::from_bytes(path));
+                (on == machine.as_str())
+                    .then(|| std::fs::metadata(path).ok())
+                    .flatten()
+                    .filter(std::fs::Metadata::is_file)
+                    .map(|file| file.len())
+            },
+        )?;
+        found.extend(steps);
+    }
+    Ok(found)
 }
 
 /// The selection query's plan.

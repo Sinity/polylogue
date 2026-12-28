@@ -593,13 +593,7 @@ impl<'a, 'pool> Walk<'a, 'pool, '_, '_> {
             && let ReadTarget::Session(id) = target
         {
             let commit = self.reader.session_commit(id)?;
-            let clock = self.selection.clock();
-            let card = live::card(
-                self.reader,
-                id,
-                clock.now.as_millisecond(),
-                clock.day.zone(),
-            )?;
+            let card = live::card(self.reader, id, self.selection.clock().now.into())?;
             // Before the first stored input there is only an observation.
             // A committed session also exports its original metadata.
             let Some(commit) = commit else {

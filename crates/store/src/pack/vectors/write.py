@@ -277,13 +277,14 @@ broken("extents-do-not-tile", "malformed", "a step five bytes longer than its ex
 pack = start([FIRST, entry(2, step("appended", N + 1, (SAME, 0, N)), length=2 * N + 1), THIRD])
 broken("gap-in-chain", "malformed", "a step that starts one byte after its chain's end", pack)
 pack = start([FIRST, entry(2, step("appended", N, (SAME, 0, N)), stamp=1000), THIRD])
-broken("stamp-does-not-rise", "malformed", "two entries of one archive with one stamp", pack)
+broken("stamp-does-not-rise", "malformed", "two entries of one input with one stamp", pack)
 pack = start(blobs=(SAME,))
 broken("blob-left-out", "missing", "an entry names a blob that no pack holds", pack)
 pack = Pack(A, {"inputs": {A: [1, 3]}}); pack.blob(SAME, says=1 << 31); pack.blob(OTHER); pack.group("inputs", [FIRST, AGAIN, THIRD])
 broken("false-length", "malformed", "a blob that says it decodes to 2 GiB", pack)
-pack = start(); pack.catalog[0]["blob"] = hash_of(b"something else")
-broken("wrong-name", "corrupt", "a whole blob under another blob's name", pack)
+two = SAME.replace(b'"one"', b'"two"')  # as long as SAME
+pack = start([entry(1, step("first", 0, (two, 0, N)), length=N)], blobs=(SAME,)); pack.catalog[0]["blob"] = hash_of(two)
+broken("wrong-name", "corrupt", "a whole blob under the name of the one an entry names", pack)
 
 (HERE / "cases.json").write_text(json.dumps(CASES, indent=1, ensure_ascii=False) + "\n")
 print(len(CASES), "cases,", sum(p.stat().st_size for p in HERE.glob("*.pack")), "bytes")

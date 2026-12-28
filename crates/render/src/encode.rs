@@ -1,6 +1,6 @@
 //! Encoders for a read document: JSON and JSONL records, HTML, terminal text
 //! and Markdown, each with the archive notice and its own escaping.
-use crate::{Format, html, terminal};
+use crate::{Format, html, live, terminal};
 use polylogue_model::read::*;
 use serde::Serialize;
 use std::{
@@ -717,31 +717,23 @@ impl<'a, W: Write> Encoder<'a, W> {
                 if *cross_link { " · cross-link" } else { "" }
             ))?,
             Card::Change { edit } => self.edit(edit)?,
-            Card::Live {
-                state,
-                waits_on,
-                call,
-                task,
-                peers,
-                processes,
-            } => {
+            Card::Live(card) => {
                 self.line(&format!(
                     "state {} · waits on {} · call {} · task {}",
-                    value_text(state),
-                    value_text(waits_on),
-                    value_text(call),
-                    value_text(task)
+                    value_text(&live::state(card, &self.zone)),
+                    value_text(&live::waits_on(card)),
+                    value_text(&live::call(card)),
+                    value_text(&card.task)
                 ))?;
-                if !peers.is_empty() {
-                    self.line(&format!("peers: {}", peers.join(", ")))?;
+                if !card.peers.is_empty() {
+                    self.line(&format!("peers: {}", card.peers.join(", ")))?;
                 }
-                for process in processes {
+                for process in &card.processes {
+                    let (name, parent) = live::process_name(process);
                     self.line(&format!(
-                        "{} (parent {}) · {} · {} · {}",
-                        process.reference,
-                        process.parent.as_deref().unwrap_or("unknown"),
+                        "{name} (parent {parent}) · {} · {} · {}",
                         value_text(&process.command),
-                        value_text(&process.state),
+                        value_text(&live::process_state(process, card.at)),
                         process_use(&process.used)
                     ))?;
                 }

@@ -382,7 +382,7 @@ proptest! {
     }
 
     /// Deleting index.db and running a pass again gives the same view, even
-    /// with the provider files gone, and the rebuild adds no archive.db row.
+    /// with the provider files gone, and the rebuild adds no archive row.
     #[test]
     fn rebuild_equivalence(s in shape(), files_gone in any::<bool>()) {
         let c = corpus(&s);

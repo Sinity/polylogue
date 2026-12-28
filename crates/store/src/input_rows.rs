@@ -2,6 +2,7 @@
 //! extents its new bytes fill and the observation that found them, each at
 //! the commit number `seq` in `inputs.db` (attached as `inputs`).
 use crate::read::RevisionPoint;
+use crate::row::{Rows as _, row};
 use crate::staging::PreparedBytes;
 use crate::{ConnExt as _, Observation, Result, StoreError};
 use rusqlite::{Connection, params};
@@ -31,6 +32,59 @@ polylogue_model::stored_names! {
     }
 }
 
+/// This archive among the recorders of its entries.
+const HERE: i64 = 1;
+
+/// What names one entry: who recorded it, its sequence number there and the
+/// number of the revision and observation it makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EntryNumber {
+    pub recorder: i64,
+    pub sequence: i64,
+    pub number: i64,
+}
+
+impl EntryNumber {
+    /// The next entry this archive records, of `input` and seen at
+    /// `seen_at_ms`.
+    pub fn next(conn: &Connection, input: &str, seen_at_ms: Option<i64>) -> Result<Self> {
+        let sequence: i64 =
+            conn.scalar("SELECT sequence FROM inputs.recorder WHERE pk = ?1", [HERE])?;
+        Ok(Self {
+            recorder: HERE,
+            sequence: sequence + 1,
+            number: Self::number(Self::newest(conn, input)?, seen_at_ms),
+        })
+    }
+
+    /// The number of the newest entry of `input`; 0 before the first.
+    pub fn newest(conn: &Connection, input: &str) -> Result<i64> {
+        conn.scalar(
+            "SELECT max(
+                 ifnull((SELECT number FROM inputs.revision WHERE input = ?1
+                         ORDER BY number DESC LIMIT 1), 0),
+                 ifnull((SELECT number FROM inputs.observation WHERE input = ?1
+                         ORDER BY id DESC LIMIT 1), 0))",
+            [input],
+        )
+    }
+
+    /// The number of an entry whose input's newest is `newest`: its time in
+    /// microseconds, raised above that so it orders them even when the clock
+    /// went back. Other inputs have no part in it, so a file captured alone
+    /// or among others is numbered alike.
+    pub fn number(newest: i64, seen_at_ms: Option<i64>) -> i64 {
+        seen_at_ms.unwrap_or(0).saturating_mul(1000).max(newest + 1)
+    }
+
+    /// Makes this the last entry this archive recorded.
+    pub fn record(self, tx: &Connection) -> Result<()> {
+        tx.prepare_cached("UPDATE inputs.recorder SET sequence = ?2 WHERE pk = ?1")?
+            .execute(params![self.recorder, self.sequence])?;
+        Ok(())
+    }
+}
+
 /// What one observation found, with the revision or the chain it names and
 /// the length of that.
 pub(crate) enum Found {
@@ -40,8 +94,8 @@ pub(crate) enum Found {
     Back(RevisionPoint),
     /// Only the first `length` bytes of a chain.
     Prefix { chain: i64, length: u64 },
-    /// Gone from its location.
-    Deleted,
+    /// Gone from its location, where this revision was the newest.
+    Deleted(RevisionPoint),
 }
 
 pub(crate) fn input(tx: &Connection, id: &str, origin: &str) -> Result<()> {
@@ -50,46 +104,160 @@ pub(crate) fn input(tx: &Connection, id: &str, origin: &str) -> Result<()> {
     Ok(())
 }
 
-/// A new revision, or a later range of the read that stored it, which gives
-/// it its new length. It carries when its bytes were read and the file's
+row! {
+    /// One revision as inputs.db keeps it.
+    pub(crate) struct RevisionRow {
+        pub input: String,
+        pub number: i64,
+        pub kind: RevisionKind,
+        pub chain: i64,
+        pub length: i64,
+        pub seen_at: Option<i64>,
+        pub file_mtime_ns: Option<i64>,
+        pub file_ctime_ns: Option<i64>,
+        pub compared_length: Option<i64>,
+        pub recorder: i64,
+        pub sequence: i64,
+        pub commit_number: i64,
+    }
+    statements {
+        pub(crate) const INSERT = "INSERT INTO inputs.revision(input, number, kind, chain, length,
+                seen_at, file_mtime_ns, file_ctime_ns, compared_length, recorder, sequence,
+                commit_number)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)";
+        pub(crate) const OF_ENTRY = "SELECT input, number, kind, chain, length, seen_at,
+                file_mtime_ns, file_ctime_ns, compared_length, recorder, sequence, commit_number
+            FROM inputs.revision WHERE recorder = ?1 AND sequence = ?2";
+    }
+}
+
+row! {
+    /// One observation as inputs.db keeps it.
+    pub(crate) struct ObservationRow {
+        pub id: String,
+        pub number: i64,
+        pub recorder: i64,
+        pub sequence: i64,
+        pub input: String,
+        pub machine: String,
+        pub host: Option<String>,
+        pub kind: ObservationClass,
+        pub revision: Option<i64>,
+        pub chain: Option<i64>,
+        pub length: Option<i64>,
+        pub file_device: Option<i64>,
+        pub file_inode: Option<i64>,
+        pub file_length: Option<i64>,
+        pub file_mtime_ns: Option<i64>,
+        pub file_ctime_ns: Option<i64>,
+        pub details_json: Option<String>,
+        pub seen_at: i64,
+        pub commit_number: i64,
+        pub path_bytes: Vec<u8>,
+    }
+    statements {
+        pub(crate) const INSERT = "INSERT INTO inputs.observation(id, number, recorder, sequence,
+                input, machine, host, kind, revision, chain, length, file_device, file_inode,
+                file_length, file_mtime_ns, file_ctime_ns, details_json, seen_at, commit_number,
+                path_bytes)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+                ?18, ?19, ?20)";
+        pub(crate) const OF_ENTRY = "SELECT id, number, recorder, sequence, input, machine, host,
+                kind, revision, chain, length, file_device, file_inode, file_length,
+                file_mtime_ns, file_ctime_ns, details_json, seen_at, commit_number, path_bytes
+            FROM inputs.observation WHERE recorder = ?1 AND sequence = ?2";
+        // An append that found the file still in its place writes no
+        // observation: the one before it says where that is.
+        pub(crate) const BEFORE = "SELECT id, number, recorder, sequence, input, machine, host,
+                kind, revision, chain, length, file_device, file_inode, file_length,
+                file_mtime_ns, file_ctime_ns, details_json, seen_at, commit_number, path_bytes
+            FROM inputs.observation INDEXED BY observation_input
+            WHERE input = ?1 AND recorder = ?2 AND id < ?3 ORDER BY id DESC LIMIT 1";
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
+    check.row::<RevisionRow>();
+    check.row::<ObservationRow>();
+}
+
+impl ObservationRow {
+    /// The last observation of `input` by `recorder` before entry `number`.
+    pub fn before(
+        conn: &Connection,
+        input: &str,
+        recorder: i64,
+        number: i64,
+    ) -> Result<Option<Self>> {
+        conn.maybe(
+            &Self::BEFORE,
+            params![input, recorder, observation_id(number, input)],
+        )
+    }
+
+    /// Whether the file was there, and `other` finds the same one.
+    pub fn still_there(&self, other: &Location<'_>) -> bool {
+        self.kind != ObservationClass::Deleted
+            && self.machine == other.machine
+            && self.path_bytes == other.path_bytes
+            && self.file_device.is_some()
+            && (self.file_device, self.file_inode) == (other.device, other.inode)
+    }
+}
+
+/// A file as an observation identifies it.
+pub(crate) struct Location<'a> {
+    pub machine: &'a str,
+    pub path_bytes: &'a [u8],
+    pub device: Option<i64>,
+    pub inode: Option<i64>,
+}
+
+/// What a step stores as a new revision.
+pub(crate) struct NewRevision {
+    pub kind: RevisionKind,
+    pub point: RevisionPoint,
+    pub compared_length: Option<u64>,
+}
+
+/// A new revision. It carries when its bytes were read and the file's
 /// times then: what the next look at an unchanged location compares with,
 /// since an append there writes no observation. `compared_length` is given
 /// when only the end of the bytes before it was compared with the file.
 pub(crate) fn revision(
     tx: &Connection,
     input: &str,
-    kind: RevisionKind,
-    point: RevisionPoint,
-    compared_length: Option<u64>,
+    new: NewRevision,
     seen: Option<&Observation>,
+    entry: EntryNumber,
     seq: i64,
 ) -> Result<()> {
     let facts = seen.and_then(|seen| seen.facts);
-    tx.prepare_cached(
-        "INSERT INTO inputs.revision(input, number, kind, chain, length, seen_at,
-             file_mtime_ns, file_ctime_ns, commit_number, compared_length)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-         ON CONFLICT(input, number) DO UPDATE SET length = excluded.length",
-    )?
-    .execute(params![
-        input,
-        point.number,
-        kind.as_str(),
-        point.chain,
-        crate::to_i64(point.length, "input exceeds archive address space")?,
-        seen.map(|seen| seen.seen_at_ms),
-        facts.map(|facts| facts.mtime_ns as i64),
-        facts.map(|facts| facts.ctime_ns as i64),
-        seq,
-        compared_length.map(|length| length as i64),
-    ])?;
-    Ok(())
+    tx.insert(
+        &RevisionRow::INSERT,
+        &RevisionRow {
+            input: input.into(),
+            number: new.point.number,
+            kind: new.kind,
+            chain: new.point.chain,
+            length: crate::to_i64(new.point.length, "input exceeds archive address space")?,
+            seen_at: seen.map(|seen| seen.seen_at_ms),
+            file_mtime_ns: facts.map(|facts| facts.mtime_ns as i64),
+            file_ctime_ns: facts.map(|facts| facts.ctime_ns as i64),
+            compared_length: new.compared_length.map(|length| length as i64),
+            recorder: entry.recorder,
+            sequence: entry.sequence,
+            commit_number: seq,
+        },
+    )
 }
 
-/// A file was read whole and holds exactly revision `number`.
+/// A file was read whole and holds exactly revision `number`, of which only
+/// the end was compared when it was stored.
 pub(crate) fn compared(tx: &Connection, input: &str, number: i64) -> Result<()> {
     tx.prepare_cached(
-        "UPDATE inputs.revision SET compared_length = length
+        "UPDATE inputs.revision SET agreed = 1
          WHERE input = ?1 AND number = ?2 AND compared_length < length",
     )?
     .execute(params![input, number])?;
@@ -149,12 +317,18 @@ pub(crate) fn extents(
     Ok(())
 }
 
+/// An observation's ID sorts by its entry's number, in fixed-width hex, and
+/// is the same in every archive that holds the entry.
+pub(crate) fn observation_id(number: i64, input: &str) -> String {
+    format!("{number:016x}-{input}")
+}
+
 /// One look at a location that found something, and the containers the
 /// bytes were read from.
 pub(crate) fn observation(
     tx: &Connection,
     input: &str,
-    id: &str,
+    entry: EntryNumber,
     o: &Observation,
     found: &Found,
     details: Option<&str>,
@@ -190,7 +364,7 @@ pub(crate) fn observation(
             }
             (ObservationClass::Back, None, Some(chain), Some(length))
         }
-        Found::Deleted => (ObservationClass::Deleted, None, None, None),
+        Found::Deleted(point) => (ObservationClass::Deleted, Some(point.number), None, None),
     };
     let length = length
         .map(|length| crate::to_i64(length, "input exceeds archive address space"))
@@ -200,34 +374,31 @@ pub(crate) fn observation(
     )?
     .execute(params![o.machine, o.host, o.seen_at_ms])?;
     let facts = o.facts;
-    tx.prepare_cached(
-        "INSERT INTO inputs.observation(id, input, machine, kind, revision, length,
-             file_device, file_inode, file_length, file_mtime_ns, file_ctime_ns,
-             polylogue_version, seen_at, commit_number, details_json, chain, path_bytes,
-             host)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-             ?18)",
-    )?
-    .execute(params![
-        id,
-        input,
-        o.machine,
-        class.as_str(),
-        revision,
-        length,
-        facts.map(|facts| facts.device as i64),
-        facts.map(|facts| facts.inode as i64),
-        facts.map(|facts| facts.size as i64),
-        facts.map(|facts| facts.mtime_ns as i64),
-        facts.map(|facts| facts.ctime_ns as i64),
-        env!("CARGO_PKG_VERSION"),
-        o.seen_at_ms,
-        seq,
-        details,
-        chain,
-        o.path_bytes,
-        o.host,
-    ])?;
+    tx.insert(
+        &ObservationRow::INSERT,
+        &ObservationRow {
+            id: observation_id(entry.number, input),
+            number: entry.number,
+            recorder: entry.recorder,
+            sequence: entry.sequence,
+            input: input.into(),
+            machine: o.machine.clone(),
+            host: Some(o.host.clone()),
+            kind: class,
+            revision,
+            chain,
+            length,
+            file_device: facts.map(|facts| facts.device as i64),
+            file_inode: facts.map(|facts| facts.inode as i64),
+            file_length: facts.map(|facts| facts.size as i64),
+            file_mtime_ns: facts.map(|facts| facts.mtime_ns as i64),
+            file_ctime_ns: facts.map(|facts| facts.ctime_ns as i64),
+            details_json: details.map(str::to_owned),
+            seen_at: o.seen_at_ms,
+            commit_number: seq,
+            path_bytes: o.path_bytes.clone(),
+        },
+    )?;
     // The member's container and every container it is nested in, each
     // recorded once: a repeated import adds no row.
     let (new_container, new_member) =

@@ -14,38 +14,23 @@ fn call(text: Option<&str>) -> Block {
 }
 
 #[test]
-fn changing_an_attachment_keeps_other_blocks_exact() {
-    let hash = BlobHash([7; 32]);
-    let written = "synthetic written content Łódź\n";
+fn an_attachment_beside_written_text_is_kept_as_it_is_stated() {
     let mut message = text_message("a", "s", Role::Assistant, "ordinary prose", None);
     message.blocks.extend([
-        call(Some(written)),
+        call(Some("synthetic written content Łódź\n")),
         Block::File(polylogue_model::Attachment {
-            blob: Some(hash),
+            blob: Some(BlobHash([7; 32])),
             size: Some(1),
             ..Default::default()
         }),
     ]);
-    let mut expected = message.clone();
-    let Some(Block::File(attachment)) = expected.blocks.last_mut() else {
-        unreachable!("the fixture ends with an attachment");
-    };
-    attachment.size = Some(19);
-
-    let mut batch = batch("i", Route::Live, 0, vec![row(0, message)], &["s"]);
-    let step = batch
-        .parse
-        .remove(0)
-        .prepare(|wanted| {
-            assert_eq!(wanted, hash);
-            Ok(Some(19))
-        })
-        .unwrap();
+    let mut batch = batch("i", Route::Live, 0, vec![row(0, message.clone())], &["s"]);
+    let step = batch.parse.remove(0).prepare().unwrap();
     assert_eq!(
         step.rows.messages[0].1.hash,
-        expected.content_hash().unwrap().0
+        message.content_hash().unwrap().0
     );
-    assert_eq!(step.rows.message_value(0).unwrap(), expected);
+    assert_eq!(step.rows.message_value(0).unwrap(), message);
 }
 
 #[test]

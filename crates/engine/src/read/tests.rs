@@ -531,7 +531,10 @@ fn a_prefix_ending_inside_a_blob_needs_every_selected_byte() {
     let path = home.file("cut.jsonl");
     let input = engine.capture.location_id(&path);
     let length = line.len() as u64 - 1;
-    let prefix = engine.archive.stored_chain(&input, 1, length).unwrap();
+    let number = home.count(&format!(
+        "SELECT min(number) AS n FROM inputs.chain WHERE input='{input}'"
+    ));
+    let prefix = engine.archive.stored_chain(&input, number, length).unwrap();
     let mut work = CaptureTimes::default();
     assert!(matches(&path, &prefix, &engine.blobs, &mut work));
     assert_eq!(work.prefix_stored_bytes, length);

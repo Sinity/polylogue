@@ -84,11 +84,14 @@ fn hook_carrier_batches_keep_bytes_duplicate_paths_members_and_repeat() {
     // The tar is recorded, not stored; each member is stored.
     for bytes in members.iter().map(|(_, bytes)| bytes) {
         let id = blake3::hash(bytes).to_hex().to_string();
+        let number = home.count(&format!(
+            "SELECT min(number) AS n FROM inputs.chain WHERE input='{id}'"
+        ));
         let chain = engine
             .reads
             .reader()
             .unwrap()
-            .stored_chain(&id, 1, bytes.len() as u64)
+            .stored_chain(&id, number, bytes.len() as u64)
             .unwrap();
         let mut restored = Vec::new();
         chain

@@ -146,10 +146,17 @@ fn daemon_refusal_of_inputs(change: impl FnOnce(&rusqlite::Connection)) -> Strin
 
 #[test]
 fn the_daemon_refuses_an_archive_in_another_format_and_leaves_it_unchanged() {
-    let stderr =
-        daemon_refusal_of_inputs(|conn| conn.execute_batch("DROP TABLE revision").unwrap());
+    let mut current = 0;
+    let stderr = daemon_refusal_of_inputs(|conn| {
+        current = conn
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
+            .unwrap();
+        conn.execute_batch("DROP TABLE revision").unwrap();
+    });
     assert!(
-        stderr.contains("inputs.db does not have the tables of its version 1"),
+        stderr.contains(&format!(
+            "inputs.db does not have the tables of its version {current} ("
+        )),
         "{stderr}"
     );
 }

@@ -1088,6 +1088,21 @@ pub(crate) fn session_tool_call(
     ))
 }
 
+/// The keys of the calls whose command or path may hold one of `values`, as
+/// the trigram index names them, or `None` when a value has no sequence of
+/// three characters. The caller tests the text itself.
+pub(super) fn calls_holding<V: AsRef<str>>(c: &mut Compiler<'_>, values: &[V]) -> Option<String> {
+    let mut named = vec![];
+    for value in values {
+        let sequences = crate::search::holds_every_sequence(value.as_ref())?;
+        let sequences = c.text_param(&sequences);
+        named.push(format!(
+            "SELECT rowid FROM tool_call_trigram WHERE tool_call_trigram MATCH {sequences}"
+        ));
+    }
+    Some(named.join(" UNION ALL "))
+}
+
 /// `command:` and `path:` on tool calls: a substring, whatever the case of
 /// its letters. From three characters the trigram index names the calls
 /// that hold every three-character sequence of the value, in either field
@@ -1103,33 +1118,24 @@ pub(crate) fn tool_call_text(
         return Ok(presence);
     }
     let mut exact = vec![];
-    // The calls the index names, while every value has a sequence.
-    let mut named = Some(vec![]);
     for v in x.values() {
         // The postings only narrow the candidates. Compare the same
         // lowercased text even for a short or NUL-containing needle.
-        let needle = v.to_lowercase();
-        let lowered = c.text_param(&needle);
+        let lowered = c.text_param(&v.to_lowercase());
         exact.push(format!("instr(pl_lower({t}.{name}), {lowered}) > 0"));
-        // Under a time window the window's calls are few: testing them
-        // directly reads them alone, where the trigram list would be built
-        // for every call in the archive's history.
-        if !c.time_windowed && needle.chars().nth(2).is_some() && !needle.contains('\0') {
-            if let Some(named) = &mut named {
-                let holds_all = c.text_param(&crate::search::holds_every_sequence(&needle));
-                named.push(format!(
-                    "SELECT rowid FROM tool_call_trigram WHERE tool_call_trigram MATCH {holds_all}"
-                ));
-            }
-        } else {
-            named = None;
-        }
     }
+    // Under a time window the window's calls are few: testing them
+    // directly reads them alone, where the trigram list would be built
+    // for every call in the archive's history.
+    let named = if c.time_windowed {
+        None
+    } else {
+        calls_holding(c, &x.values())
+    };
     let exact = any_of(x, exact)?;
     let Some(named) = named else {
         return Ok(exact);
     };
-    let named = named.join(" UNION ALL ");
     let holds = format!("{t}.pk IN ({named}) AND {exact}");
     // Without the field this stays unknown under NOT. CASE also keeps SQLite
     // from starting at the named calls, or from sorting every call because

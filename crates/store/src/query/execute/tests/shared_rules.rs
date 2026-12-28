@@ -774,3 +774,68 @@ fn a_late_usage_limit_error_belongs_to_the_recorded_turn() {
     assert_eq!(turn("codex:first")["errors"], 0);
     assert_eq!(turn("codex:second")["source_errors"], serde_json::json!([]));
 }
+
+/// `files` ignores accents in a path and `tool_calls` only case. One index
+/// names the calls for both, and neither loses a row to the other's rule.
+#[test]
+fn a_path_is_found_by_the_rule_of_its_unit() {
+    let mut f = WriterArchive::new();
+    let blocks = [
+        "/synthetic/Résumé.md",
+        "/synthetic/resume.md",
+        "/synthetic/İST.md",
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(n, path)| Block::ToolCall {
+        written_text: None,
+        run_by_script: false,
+        call_id: Some(format!("call-{n}")),
+        tool: Some("editor".into()),
+        action: polylogue_model::ToolAction::FileEdit,
+        input: serde_json::Value::Null,
+        command: None,
+        path: Some(path.into()),
+    })
+    .collect();
+    f.write_session(
+        Session::new(SessionId::parse("test:paths").unwrap(), SessionKind::Main),
+        vec![message_in(
+            "test:paths",
+            "test:m",
+            Role::Assistant,
+            1_000,
+            blocks,
+        )],
+    );
+    let pool = f.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let paths = |selection: &str| {
+        let mut options = options();
+        options.fields = vec!["path".into()];
+        options.page_size = Some(10);
+        let program = crate::query::compile(selection, &options).unwrap();
+        let mut paths: Vec<String> = reader
+            .query_page(&program, None)
+            .unwrap()
+            .rows
+            .iter()
+            .map(|row| row["path"].as_str().unwrap().to_owned())
+            .collect();
+        paths.sort();
+        paths
+    };
+    let both = ["/synthetic/Résumé.md", "/synthetic/resume.md"];
+    assert_eq!(paths("files where path:resume"), both);
+    assert_eq!(paths("files where path:RÉSUMÉ"), both);
+    assert_eq!(paths("tool_calls where path:RÉSUMÉ"), both[..1]);
+    assert_eq!(paths("tool_calls where path:resume"), both[1..]);
+    for unit in ["files", "tool_calls"] {
+        assert_eq!(
+            paths(&format!("{unit} where path:i\u{307}st")),
+            ["/synthetic/İST.md"]
+        );
+        assert_eq!(paths(&format!("{unit} where path:\"md\"")).len(), 3);
+        assert_eq!(paths(&format!("{unit} where NOT path:synthetic")).len(), 0);
+    }
+}

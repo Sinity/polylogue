@@ -171,8 +171,8 @@ fn stale_alias_keeps_old_revision_and_the_input() {
         w.count("SELECT count(*) AS n FROM inputs.revision WHERE input='codex:rollout:alias-native@test-machine'"),
         2
     );
-    let rows=e.reads.reader().unwrap().query("SELECT revision,length FROM inputs.observation WHERE input='codex:rollout:alias-native@test-machine' ORDER BY id DESC LIMIT 1",&[]).unwrap();
-    assert_eq!(rows[0]["revision"], 1);
+    let rows=e.reads.reader().unwrap().query("SELECT revision=(SELECT min(number) FROM inputs.revision) AS first,length FROM inputs.observation WHERE input='codex:rollout:alias-native@test-machine' ORDER BY id DESC LIMIT 1",&[]).unwrap();
+    assert_eq!(rows[0]["first"], 1);
     assert_eq!(rows[0]["length"], original.len() as u64);
     let reencoded = zstd::stream::encode_all(original.as_bytes(), 9).unwrap();
     std::fs::write(&copy, &reencoded).unwrap();
@@ -309,7 +309,8 @@ fn a_zstd_append_records_the_whole_container_only_after_the_last_frame_decodes()
         assert_eq!(
             w.count(&format!(
                 "SELECT count(*) AS n FROM inputs.observation WHERE input='{input}'
-                 AND kind='appended' AND revision=2 AND length={}",
+                 AND kind='appended'
+                 AND revision=(SELECT max(number) FROM inputs.revision) AND length={}",
                 head.len() + tail.len()
             )),
             1
@@ -835,9 +836,13 @@ fn growing_provider_rechecks_each_distinct_blob_on_every_whole_comparison() {
     );
 
     // A previous successful comparison must not mask later segment damage.
+    let distinct = "codex:rollout:distinct@test-machine";
+    let number = w.count(&format!(
+        "SELECT min(number) AS n FROM inputs.chain WHERE input='{distinct}'"
+    ));
     let chain = e
         .archive
-        .stored_chain("codex:rollout:distinct@test-machine", 1, whole.len() as u64)
+        .stored_chain(distinct, number, whole.len() as u64)
         .unwrap();
     let extents = chain.extents().unwrap();
     let duplicate = extents
@@ -968,9 +973,12 @@ fn rewritten_rollout(moved: bool) {
         2
     );
     let reader = e.reads.reader().unwrap();
+    let before = w.count(&format!(
+        "SELECT min(number) AS n FROM inputs.chain WHERE input='{input}'"
+    ));
     assert_eq!(
         reader
-            .stored_range(input, 1, 0, first.len() as u64, &e.blobs)
+            .stored_range(input, before, 0, first.len() as u64, &e.blobs)
             .unwrap(),
         first.as_bytes()
     );
@@ -1085,8 +1093,9 @@ fn a_shorter_compressed_copy_is_seen_back_and_starts_no_chain() {
     );
     assert_eq!(
         w.count(&format!(
-            "SELECT count(*) AS n FROM inputs.observation WHERE input='{input}' AND kind='back'
-               AND revision IS NULL AND chain=1 AND length={}",
+            "SELECT count(*) AS n FROM inputs.observation o WHERE input='{input}' AND kind='back'
+               AND revision IS NULL AND length={}
+               AND EXISTS(SELECT 1 FROM inputs.chain c WHERE c.input=o.input AND c.number=o.chain)",
             stale.len()
         )),
         1
@@ -1379,9 +1388,10 @@ fn repeated_media_across_rollout_extents() {
         assert!(captured(e, "codex:rollout:fork@test-machine") == fork.as_bytes());
         let r = e.reads.reader().unwrap();
         let split = first.len() as u64;
-        assert!(r.stored_range(id, 1, 0, split, &e.blobs).unwrap() == first.as_bytes());
+        let chain = r.latest_chain(id).unwrap().unwrap().chain;
+        assert!(r.stored_range(id, chain, 0, split, &e.blobs).unwrap() == first.as_bytes());
         assert_eq!(
-            r.stored_range(id, 1, split - 30, split + 27, &e.blobs)
+            r.stored_range(id, chain, split - 30, split + 27, &e.blobs)
                 .unwrap(),
             &all.as_bytes()[first.len() - 30..first.len() + 27]
         );

@@ -288,7 +288,7 @@ fn walked(reader: &Reader<'_>, contracts: &[ParserContract]) -> Walked {
                 SELECT o.input, json_extract(o.details_json, '$.import_format') AS format,
                     row_number() OVER (PARTITION BY o.input
                         ORDER BY (json_extract(o.details_json, '$.import_format') = 'export-file'),
-                                 o.commit_number DESC, o.id DESC) AS choice
+                                 o.id DESC) AS choice
                 FROM inputs.observation o WHERE o.kind = 'imported' AND json_valid(o.details_json)
                     AND json_type(o.details_json, '$.import_format') = 'text'
             )

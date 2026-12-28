@@ -286,12 +286,10 @@ fn prepared(input: &str, chain: i64, length: u64) -> PreparedBatch {
 
 fn kept() -> Connection {
     let conn = Connection::open_in_memory().unwrap();
-    crate::authored_records::test_db::attach(
-        &conn,
-        "inputs",
-        &crate::schema::INPUTS.steps.concat(),
-    );
+    crate::authored_records::test_db::attach(&conn, &crate::schema::INPUTS);
     conn.execute("INSERT INTO inputs.input VALUES ('input','synthetic')", [])
+        .unwrap();
+    conn.execute("INSERT INTO inputs.recorder VALUES (1,'here',0)", [])
         .unwrap();
     conn
 }
@@ -303,7 +301,7 @@ fn stored_reading_validation_uses_logical_lengths_without_archive_writes() {
     // states. Their parser diagnosis must not require full byte coverage.
     for (number, chain, length) in [(1, 1, 0), (2, 2, 100), (3, 2, 200), (4, 4, 10)] {
         conn.execute(
-            "INSERT INTO inputs.revision(input,number,kind,chain,length,commit_number) VALUES ('input',?1,'rewritten',?2,?3,1)",
+            "INSERT INTO inputs.revision(input,number,kind,chain,length,recorder,sequence,commit_number) VALUES ('input',?1,'rewritten',?2,?3,1,?1,1)",
             params![number, chain, length],
         )
         .unwrap();
@@ -349,7 +347,7 @@ fn validation_steps(revisions: usize) -> u64 {
         let tx = conn.transaction().unwrap();
         for number in 1..=revisions {
             tx.execute(
-                "INSERT INTO inputs.revision(input,number,kind,chain,length,commit_number) VALUES ('input',?1,'appended',1,?1,1)",
+                "INSERT INTO inputs.revision(input,number,kind,chain,length,recorder,sequence,commit_number) VALUES ('input',?1,'appended',1,?1,1,?1,1)",
                 [number as i64],
             )
             .unwrap();

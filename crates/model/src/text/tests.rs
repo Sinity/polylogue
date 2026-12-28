@@ -73,3 +73,13 @@ fn a_term_becomes_a_phrase_or_nothing() {
     assert_eq!(fts_phrase("->"), None);
     assert_eq!(fts_phrase("say \"hi\"").as_deref(), Some("\"say hi\""));
 }
+
+/// The index of tool calls holds keys, and a search that ignores only case
+/// reads it as well: letters that differ by case alone have one key.
+#[test]
+fn a_letter_and_its_lower_case_have_one_key() {
+    for c in char::MIN..=char::MAX {
+        let written = c.to_string();
+        assert_eq!(key(&written), key(&written.to_lowercase()), "{c:?}");
+    }
+}

@@ -45,6 +45,9 @@ pub struct ArchiveJson {
     pub archive_id: ArchiveId,
     /// The archive files that were created. One that is gone was lost.
     pub files: BTreeSet<ArchiveSchema>,
+    /// Set once the archive was started with its authored writes held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authored_writes: Option<super::write_hold::AuthoredWrites>,
 }
 
 /// Every archive this build opens is standalone; primary mode is not built
@@ -114,6 +117,7 @@ pub(crate) fn open(paths: &HomePaths) -> Result<ArchiveJson> {
         mode: REQUESTED,
         archive_id: ArchiveId(uuid::Uuid::new_v4().simple().to_string()),
         files: BTreeSet::new(),
+        authored_writes: None,
     };
     write(paths, &json)?;
     Ok(json)

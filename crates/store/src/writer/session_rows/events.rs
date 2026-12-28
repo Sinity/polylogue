@@ -60,6 +60,8 @@ struct EventStatement {
     time: Time,
     hash: Vec<u8>,
     imported: String,
+    /// The key of the name it would have without its ID.
+    without_id: Option<i64>,
     /// Its fields, then its data.
     piece: ContentPiece,
 }
@@ -78,6 +80,7 @@ impl EventStatement {
             &self.time,
             &self.hash,
             &self.imported,
+            self.without_id,
             self.piece,
         ) == (
             &other.session,
@@ -90,6 +93,7 @@ impl EventStatement {
             &other.time,
             &other.hash,
             &other.imported,
+            other.without_id,
             other.piece,
         )
     }
@@ -107,7 +111,7 @@ struct StoredEvent {
 const STATEMENT: &str = "SELECT p.pk,p.input_pk,i.id,p.chain,p.event_id,p.session_id,
     p.after_message_id,p.route,p.position,p.source_start,p.source_length,p.kind,
     p.hash,p.imported_sources,p.content_group,p.content_start,p.content_length,p.data_length,
-    e.pk,p.shown_as,i.origin,p.at,p.at_until,p.at_precision
+    e.pk,p.shown_as,i.origin,p.at,p.at_until,p.at_precision,p.without_id_key
  FROM event_parse p JOIN input_key i ON i.pk=p.input_pk
  LEFT JOIN event e ON e.statement_pk=p.pk";
 
@@ -116,11 +120,19 @@ const OWN: &str = "p.input_pk=?2 AND p.chain=?3
 const AFFECTED_SESSIONS: &str = "SELECT DISTINCT session_id FROM event_parse
     WHERE pk IN (SELECT value FROM json_each(?1)) AND session_id IS NOT NULL";
 const NAMES: &str = "SELECT p.pk,p.event_id,p.shown_as,p.after_message_id,
-    p.content_group,p.content_start,p.content_length,p.data_length,e.pk,p.session_id
+    p.content_group,p.content_start,p.content_length,p.data_length,e.pk,p.session_id,p.kind
     FROM event_parse p LEFT JOIN event e ON e.statement_pk=p.pk";
 const SESSION_NAMES: &str = "p.session_id=?1 AND p.pk>?2 ORDER BY p.pk LIMIT ?3";
 const WRITTEN_NAMES: &str = "p.pk IN (SELECT value FROM json_each(?1))";
 const SHOWN_SOURCES: &str = "p.pk IN (SELECT value FROM json_each(?1))";
+/// The statements that would have a name of this key without their ID.
+const WITH_ID: &str = "SELECT event_id,session_id,after_message_id,
+    content_group,content_start,content_length,data_length
+    FROM event_parse WHERE without_id_key=?1";
+/// The statements after a key that would have another name without their ID,
+/// in the order their content lies.
+const NAMES_WITHOUT_ID: &str = "SELECT pk,without_id_key FROM event_parse NOT INDEXED
+    WHERE pk>?1 AND without_id_key IS NOT NULL ORDER BY pk LIMIT ?2";
 /// The statements shown under another name than they state.
 const RENAMED: &str = "SELECT pk FROM event_parse INDEXED BY event_parse_shown_as
     WHERE shown_as IN (SELECT value FROM json_each(?1))";
@@ -158,6 +170,7 @@ pub(crate) fn statement_reads() -> Vec<String> {
         .chain(
             [
                 AFFECTED_SESSIONS,
+                WITH_ID,
                 PROJECTIONS,
                 RENAMED,
                 AS_STATED,
@@ -247,6 +260,7 @@ fn each(
                 kind: r.get(11)?,
                 hash: r.get(12)?,
                 imported: r.get(13)?,
+                without_id: r.get(24)?,
                 piece: ContentPiece::of(r, 14)?,
                 time: Time::of(r, 21)?,
             },
@@ -258,12 +272,12 @@ fn each(
     Ok(())
 }
 
-const COLUMNS: usize = 19;
+const COLUMNS: usize = 20;
 
 /// The names of the columns [`EventStatement::values`] gives.
 const INSERT: &str = "INSERT INTO event_parse(input_pk,chain,event_id,session_id,route,position,
      source_start,source_length,after_message_id,kind,at,hash,imported_sources,content_group,
-     content_start,content_length,data_length,at_until,at_precision)";
+     content_start,content_length,data_length,at_until,at_precision,without_id_key)";
 
 impl EventStatement {
     fn values(&self) -> [ToSqlOutput<'_>; COLUMNS] {
@@ -296,6 +310,7 @@ impl EventStatement {
             integer(self.piece.data_length),
             integer(self.time.until),
             some_text(self.time.precision.as_ref()),
+            integer(self.without_id),
         ]
     }
 }
@@ -310,7 +325,8 @@ fn store(tx: &Connection, statement: &EventStatement) -> Result<i64> {
              at_until=excluded.at_until,at_precision=excluded.at_precision,hash=excluded.hash,
              imported_sources=excluded.imported_sources,
              content_group=excluded.content_group,content_start=excluded.content_start,
-             content_length=excluded.content_length,data_length=excluded.data_length
+             content_length=excluded.content_length,data_length=excluded.data_length,
+             without_id_key=excluded.without_id_key
          RETURNING pk",
         vec!["?"; COLUMNS].join(",")
     );
@@ -346,6 +362,7 @@ fn touch_first(statement: &EventStatement, pk: i64, touched: &mut ChangedNames) 
         return;
     }
     touched.sessions.extend(statement.session.iter().cloned());
+    touch_name(statement, pk, touched);
     touched
         .event_additions
         .entry(statement.id.clone())
@@ -357,6 +374,16 @@ fn touch_first(statement: &EventStatement, pk: i64, touched: &mut ChangedNames) 
             .entry(statement.session.clone())
             .or_default()
             .push(pk);
+    }
+}
+
+/// A statement written under an ID its chain did not state before.
+fn touch_name(statement: &EventStatement, pk: i64, touched: &mut ChangedNames) {
+    touched.names_without_id.extend(statement.without_id);
+    if statement.without_id.is_none() && crate::encoding::is_hook_kind(&statement.kind) {
+        touched
+            .hook_rows
+            .push((crate::row_keys::event_parse_key(&statement.id), pk));
     }
 }
 
@@ -742,6 +769,7 @@ fn event_statement(
         },
         hash: prepared.hash.to_vec(),
         imported: serde_json::to_string(&sources)?,
+        without_id: prepared.without_id,
         piece,
     })
 }
@@ -774,6 +802,7 @@ fn touch(statement: &EventStatement, alias: Option<&str>, touched: &mut ChangedN
         .events
         .insert(alias.unwrap_or(&statement.id).to_owned());
     touched.sessions.extend(statement.session.iter().cloned());
+    touched.names_without_id.extend(statement.without_id);
 }
 
 /// Compares an event's prepared bytes with those its chain stores.
@@ -999,6 +1028,9 @@ pub(in crate::writer) fn write(
             touch_first(&statement, pk, touched);
         } else {
             touch(&statement, shown_as.as_deref(), touched);
+            if !restated {
+                touch_name(&statement, pk, touched);
+            }
             if shown_as.is_some() {
                 touched.event_rows.entry(None).or_default().push(pk);
             } else if statement.session.is_some() {
@@ -1081,15 +1113,23 @@ impl CompositionWork<'_, '_> {
             last = Some(pk);
             let id: String = row.get(1)?;
             let prior: Option<String> = row.get(2)?;
-            let next = displayed_alias(
-                tx,
-                &mut self.reducer.reader,
-                &mut self.reducer.ids,
-                &id,
-                row.get::<_, Option<String>>(9)?.as_deref(),
-                row.get::<_, Option<String>>(3)?.as_deref(),
-                ContentPiece::of(row, 4)?,
-            )?;
+            let with_id = if crate::encoding::is_hook_kind(&row.get::<_, String>(10)?) {
+                self.shown_with_id(&id)?
+            } else {
+                None
+            };
+            let next = match with_id {
+                Some(shown) => Some(shown),
+                None => displayed_alias(
+                    tx,
+                    &mut self.reducer.reader,
+                    &mut self.reducer.ids,
+                    &id,
+                    row.get::<_, Option<String>>(9)?.as_deref(),
+                    row.get::<_, Option<String>>(3)?.as_deref(),
+                    ContentPiece::of(row, 4)?,
+                )?,
+            };
             if prior != next {
                 touched.events.insert(prior.unwrap_or_else(|| id.clone()));
                 changes.push((pk, next.clone(), row.get::<_, Option<i64>>(8)?));
@@ -1104,6 +1144,83 @@ impl CompositionWork<'_, '_> {
             tx.prepare_cached("UPDATE event_parse SET shown_as=?2 WHERE pk=?1")?
                 .execute(params![pk, next])?;
         }
+        Ok(last)
+    }
+
+    /// The shown name of the event that would be named `id` without its own
+    /// ID: the first by name when several would, for nothing tells which of
+    /// them the statement of `id` records.
+    fn shown_with_id(&mut self, id: &str) -> Result<Option<String>> {
+        let tx = self.tx();
+        let mut query = tx.prepare_cached(WITH_ID)?;
+        let mut rows = query.query([crate::row_keys::event_parse_key(id)])?;
+        let mut first: Option<String> = None;
+        while let Some(row) = rows.next()? {
+            let piece = ContentPiece::of(row, 3)?;
+            let event = parses::read_event(tx, &mut self.reducer.reader, piece)?;
+            // Two names can share a key.
+            if crate::encoding::name_without_id(&event)?.as_deref() != Some(id) {
+                continue;
+            }
+            let stated: String = row.get(0)?;
+            let shown = displayed_alias(
+                tx,
+                &mut self.reducer.reader,
+                &mut self.reducer.ids,
+                &stated,
+                row.get::<_, Option<String>>(1)?.as_deref(),
+                row.get::<_, Option<String>>(2)?.as_deref(),
+                piece,
+            )?
+            .unwrap_or(stated);
+            if first.as_ref().is_none_or(|first| shown < *first) {
+                first = Some(shown);
+            }
+        }
+        Ok(first)
+    }
+
+    /// Names again the statements without an ID that a changed statement
+    /// with one can name, and those written now that one present names.
+    fn name_events_without_id(&mut self, touched: &mut ChangedNames) -> Result<()> {
+        let tx = self.tx();
+        let keys: Vec<i64> = std::mem::take(&mut touched.names_without_id)
+            .into_iter()
+            .collect();
+        let mut found = BTreeSet::new();
+        for page in keys.chunks(page_size()) {
+            found.extend(crate::row_keys::event_parses_with_keys(tx, page)?);
+        }
+        let mut with_id = tx.prepare_cached(WITH_ID)?;
+        for (key, pk) in std::mem::take(&mut touched.hook_rows) {
+            if with_id.exists([key])? {
+                found.insert(pk);
+            }
+        }
+        let found: Vec<i64> = found.into_iter().collect();
+        for page in found.chunks(page_size()) {
+            self.resolve_event_names(WRITTEN_NAMES, [serde_json::to_string(page)?], touched)?;
+        }
+        Ok(())
+    }
+
+    /// Names the statements without an ID that a page of the stored
+    /// statements after `after` can name. Returns the page's last row.
+    pub(super) fn name_page_without_id(&mut self, after: i64) -> Result<Option<i64>> {
+        let mut touched = ChangedNames::default();
+        let mut last = None;
+        for row in self
+            .tx()
+            .prepare_cached(NAMES_WITHOUT_ID)?
+            .query_map(params![after, page_size()], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            })?
+        {
+            let (pk, key) = row?;
+            last = Some(pk);
+            touched.names_without_id.insert(key);
+        }
+        self.name_events_without_id(&mut touched)?;
         Ok(last)
     }
 
@@ -1142,6 +1259,7 @@ impl CompositionWork<'_, '_> {
                 self.resolve_event_names(WRITTEN_NAMES, [serde_json::to_string(page)?], touched)?;
             }
         }
+        self.name_events_without_id(touched)?;
         // A chosen statement can move to a different supplier's session.
         let mut ids = touched.events.iter().peekable();
         while ids.peek().is_some() {

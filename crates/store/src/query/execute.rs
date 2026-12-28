@@ -860,9 +860,12 @@ impl Reader<'_> {
                     return Ok(rows);
                 }
             }
-            // Overflow selects the complete index, rather than imposing a
+            // Each pass ranks every hit again, so the next prefix follows
+            // from the share of this one the conditions kept. Overflow
+            // selects the complete index, rather than imposing a
             // correctness limit on a large valid result.
-            prefix = prefix.checked_mul(4).unwrap_or(-1);
+            let short = limit / (rows.len() as i64).max(1);
+            prefix = prefix.checked_mul(short.clamp(4, 64)).unwrap_or(-1);
         }
     }
 

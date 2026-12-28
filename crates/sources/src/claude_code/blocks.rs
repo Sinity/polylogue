@@ -231,10 +231,14 @@ fn tool_result(
     let output_file = meta
         .and_then(|meta| meta.str("persistedOutputPath"))
         .or_else(|| {
-            let note = output
-                .as_deref()
-                .filter(|text| text.starts_with("<persisted-output>"))?;
-            crate::tool_output::path_after(note, "saved to: ")
+            let text = output.as_deref()?;
+            if text.starts_with("<persisted-output>") {
+                return crate::tool_output::path_after(text, "saved to: ");
+            }
+            // An MCP result over the limit: one sentence ends at the path.
+            text.starts_with("Error: result (")
+                .then(|| crate::tool_output::path_after(text, "Output has been saved to "))?
+                .map(|path| path.strip_suffix('.').unwrap_or(path))
         })
         .and_then(|path| {
             let session = record.text("sessionId")?;

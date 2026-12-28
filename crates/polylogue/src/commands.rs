@@ -514,6 +514,21 @@ pub static COMMANDS: &[Command] = &[
         ..cli(CommandRunner::Daemon(daemon::<H::RebuildIndex>()))
     },
     Command {
+        name: "hold-writes",
+        examples: &["polylogue hold-writes"],
+        help: "Have the stopped archive hold authored writes from its next start: it captures, indexes and answers, and takes no notes, settings, requests or messages until accept-writes",
+        ..cli(CommandRunner::Local(&Local(local::hold_writes)))
+    },
+    Command {
+        name: "accept-writes",
+        examples: &["polylogue accept-writes"],
+        help: "Have an archive that holds authored writes accept them, for good; the operator only",
+        reason: "End the trial of a new archive by the operator's one explicit action",
+        latency: command_surface::LatencyClass::Write,
+        writes: true,
+        ..cli(CommandRunner::Daemon(daemon::<H::AcceptWrites>()))
+    },
+    Command {
         name: "daemon",
         examples: &["polylogue daemon"],
         help: "Run the daemon in the foreground",
@@ -590,6 +605,16 @@ pub static COMMANDS: &[Command] = &[
         help: "Check recorded inputs by their BLAKE3 addresses and report their parser and readability state from the serving index",
         reason: "Recover the current state of an import after a lost reply without importing its bytes again",
         ..cli(CommandRunner::Daemon(daemon::<H::ImportStatus>()))
+    },
+    Command {
+        name: "dev pack",
+        examples: &[
+            "polylogue dev pack archive.pack",
+            "polylogue dev pack later.pack --since archive.pack",
+        ],
+        help: "Write the archive's evidence as one pack: every stored input with its history, notes, queries and paid vectors. `polylogue import` reads it into another archive",
+        reason: "Move or keep an archive's evidence apart from the layout of its files",
+        ..cli(CommandRunner::Daemon(daemon::<H::Pack>()))
     },
     Command {
         name: "dev input",

@@ -364,6 +364,10 @@ impl Engine {
     }
 
     fn apply_markers(&mut self, report: &mut Report) -> Result<(), EngineError> {
+        // They are applied from the index once authored writes are accepted.
+        if self.archive.write_hold().held() {
+            return Ok(());
+        }
         let reader = self.reads.reader()?;
         let at = reader.read_position()?;
         let position = (at.index_instance, at.index);

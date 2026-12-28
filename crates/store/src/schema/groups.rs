@@ -26,7 +26,7 @@ pub const BASE_VERSION: u32 = 1;
 /// the layout of parse rows and content groups, and how session rows are
 /// composed, including active paths, duplicates and transcript layout.
 /// A change to a single parser moves its origin's version instead.
-pub const PARSE_ROWS_VERSION: u32 = 1;
+pub const PARSE_ROWS_VERSION: u32 = 4;
 /// `summary.rs`: the summary tables; each independently invalidated session
 /// summary keeps its own version there, the ordered summaries one together.
 pub const SUMMARY_TABLES_VERSION: u32 = 1;
@@ -36,11 +36,11 @@ pub const PLACES_VERSION: u32 = 1;
 pub const LIVE_VERSION: u32 = 1;
 /// `writer/capture.rs`, `stored_chains.rs`: what catch-up takes from
 /// inputs.db rows and paths, including which paths an origin reads.
-pub const CAPTURE_FACTS_VERSION: u32 = 1;
+pub const CAPTURE_FACTS_VERSION: u32 = 2;
 /// `search/files.rs`, `text_rows`: search membership and the full-text files.
 /// Raise for changes to model::text::fold, prose tokenization or output_fts
 /// (unicode61 remove_diacritics 2).
-pub const SEARCH_VERSION: u32 = 1;
+pub const SEARCH_VERSION: u32 = 2;
 
 /// One group of index tables.
 pub struct Group {

@@ -109,7 +109,8 @@ fn repeated_contents_keep_each_chain_and_its_statements() {
             );
             let lent = home.read(|reader| {
                 reader.query(
-                    "SELECT r.field_group, p.chain FROM message m
+                    "SELECT r.field_group, (SELECT count(*) FROM inputs.chain c JOIN input_key i ON i.id=c.input
+                         WHERE i.pk=p.input_pk AND c.number<=p.chain) AS chain FROM message m
                      JOIN message_route r ON r.message_pk=m.pk
                      JOIN message_parse p ON p.pk=r.statement_pk
                      WHERE m.id='claude-code:a1' ORDER BY r.field_group",
