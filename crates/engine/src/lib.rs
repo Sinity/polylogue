@@ -799,6 +799,9 @@ pub struct ImportPackage {
 
 #[derive(Debug, Default, Clone, Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct ImportReport {
+    /// When true, the path lists describe a plan. No new bytes or sessions were stored.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
     pub packages: Vec<ImportPackage>,
     pub refused: Vec<ImportRefusal>,
     pub members: Vec<ImportClassification>,

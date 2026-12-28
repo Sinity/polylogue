@@ -462,19 +462,22 @@ fn sidecar_receipts_in_either_order_share_bytes_but_not_interpretations() {
             {
                 let namespace = format!("scope-{index}");
                 let staged = engine.archive.prepare_bytes(body.as_slice()).unwrap();
-                let step = engine.file_import().import_step(
-                    &w.dir.path().join(member),
-                    polylogue_sources::origin::by_name(KEPT).unwrap(),
-                    Some(polylogue_store::ImportMember {
-                        version: 1,
-                        import_id: namespace.clone(),
-                        member: member.into(),
-                        format: Some(KEPT.into()),
-                        authorship: None,
-                        not_expanded: None,
-                    }),
-                    staged,
-                );
+                let step = engine
+                    .file_import()
+                    .import_step(
+                        &w.dir.path().join(member),
+                        polylogue_sources::origin::by_name(KEPT).unwrap(),
+                        Some(polylogue_store::ImportMember {
+                            version: 1,
+                            import_id: namespace.clone(),
+                            member: member.into(),
+                            format: Some(KEPT.into()),
+                            authorship: None,
+                            not_expanded: None,
+                        }),
+                        staged,
+                    )
+                    .unwrap();
                 let mut admitted = engine.writer.archive().commit_group(vec![step]).unwrap();
                 let stored = admitted.outcome.pop().unwrap().unwrap();
                 assert_eq!(stored.input, input);

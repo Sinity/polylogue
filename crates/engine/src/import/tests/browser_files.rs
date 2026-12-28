@@ -228,6 +228,58 @@ fn pending_files_survive_a_restart_and_known_hashes_can_be_reused() {
     assert_eq!(reused - first_captured_at, 60_000);
 }
 
+/// A later capture names a file only by the hash of the bytes an earlier one
+/// carried. Those are stored whole when the earlier capture is read, also
+/// when an import of the same bytes was cut before, and again when the index
+/// is built anew.
+#[test]
+fn a_large_file_named_only_by_hash_is_found_although_an_import_of_it_is_cut() {
+    let w = ClaudeHome::new();
+    let path = w
+        .config(64 << 20)
+        .spool_dir("browser-capture")
+        .join("gemini/files.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let body = large_body();
+    let hash = BlobHash::of(&body);
+    let session = SessionId::parse("gemini-app:files").unwrap();
+    let named = |engine: &Engine| {
+        let messages = engine
+            .reads
+            .reader()
+            .unwrap()
+            .messages(&session, false)
+            .unwrap();
+        messages
+            .iter()
+            .flat_map(|m| &m.blocks)
+            .flat_map(polylogue_model::Block::attachments)
+            .filter_map(|a| a.blob)
+            .collect::<Vec<_>>()
+    };
+    let (mut engine, lock) = engine(&w, 64 << 20);
+    import_in_chunks(&engine, &body);
+    assert!(engine.blobs.extent(&hashed_blobs::Hash(hash.0)).is_err());
+
+    let carried = json!({"provider_attachment_id":"file1", "message_provider_id":"m1", "content_base64":base64(&body)});
+    append(&path, &capture(carried, "2026-10-27T00:00:00Z"));
+    engine.run_until_idle().unwrap();
+    let hashed = json!({"provider_attachment_id":"file1", "message_provider_id":"m1", "blob":hash.to_string(), "size_bytes":body.len()});
+    append(&path, &capture(hashed, "2026-10-27T00:01:00Z"));
+    engine.run_until_idle().unwrap();
+    assert_eq!(named(&engine), [hash]);
+    assert_named_body(&engine, hash, &body);
+
+    drop(engine);
+    drop(lock);
+    std::fs::remove_file(path).unwrap();
+    polylogue_testkit::delete_index(&w.root);
+    let (mut engine, _lock) = super::engine(&w, 64 << 20);
+    engine.run_until_idle().unwrap();
+    assert_eq!(named(&engine), [hash]);
+    assert_named_body(&engine, hash, &body);
+}
+
 #[test]
 fn an_unknown_hash_keeps_the_conversation_and_the_name_of_the_absent_file() {
     let w = ClaudeHome::new();

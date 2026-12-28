@@ -203,7 +203,8 @@ Pipe `polylogue status --details --json | cargo xtask bench flight --out DIR`
 to a fresh private directory. A missing `flight` in detailed status can mean the running daemon predates recording. An empty sample list means the recorder has not sampled a request yet. Open `perfetto.json` in a local Perfetto UI.
 Each lane holds a request with up to 32 recent read intervals. Inspect its arguments for stage totals,
 CPU, time off CPU and SQLite waits. `latency.json` contains all outcome
-histograms. The source status also contains private material. Keep it local.
+histograms, and `captures.json` the detailed captures of a daemon that runs
+with `POLYLOGUE_FLIGHT=triggered`, if it made any. The source status also contains private material. Keep it local.
 
 `bench pair` uses the ordinary differential figures for CPU, peak memory,
 reads, writes and time. When the paired interval lies above one with at
@@ -278,6 +279,16 @@ With `--writer-profile`, instrumented daemons write `writer.json` from the write
 including execution counts, VM and full-scan steps, busy waits, log frames
 and query plans. The `sqlite.*` figures cover the entire writer connection, with rates per visible message on a completed rebuild. The `writer.*` figures still cover the work of the writer per message it processed. Earlier builds lack the SQLite profile. A complete profiled
 run with an expected count requires writer measurements.
+
+**SQL cost over time.** `writer.json` counts each statement apart for each thing the writer was doing, with its calls, the rows it returned and changed, SQLite steps, pages read, time, plan and the function that ran it first (named in a build that keeps its symbols, such as the `profiling` profile). The results file of a `--writer-profile` run holds the same table without literals, comments or list lengths, with the index's schema and row counts. A run whose statements do not add up to the writer connection's own step count is refused.
+
+```sh
+cargo xtask bench sql keep --history DIR RESULTS.json...
+cargo xtask bench sql list DIR [--statement ID] [--by vm_steps]
+cargo xtask bench sql diff DIR/RUN_A.json DIR/RUN_B.json [--by vm_steps]
+```
+
+`keep` writes one file per run without paths or sample names: the sample and the conditions are there as digests. `list` gives the costliest statements of the latest run with their cost in every kept run of the same work. `diff` lists the statements that cost more and those that cost less, the largest difference in total cost first, with both plans when the plan changed, and names the tables and indexes that differ. Runs of another workload, sample or conditions are refused. Steps and calls compare across hosts; time and pages read depend on the host and its cache. Pages and time of a statement include those of statements it runs inside itself. The table covers the index writer's connection, not readers or the archive's writers.
 
 ### Release measurement
 

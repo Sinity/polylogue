@@ -6,6 +6,7 @@
 /// glibc kept it, and a build's resident memory follows the caches it sizes.
 /// Built without transparent huge pages (`no_thp`): marking its arena for
 /// them slows every short-lived process (hook, `--version`).
+#[cfg(feature = "mimalloc")]
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 

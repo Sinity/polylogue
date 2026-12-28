@@ -113,7 +113,7 @@ pub(super) async fn render(
     })
 }
 
-async fn object(
+pub(super) async fn object(
     web: &Arc<Web>,
     lifetime: &Lifetime,
     target: String,

@@ -9,7 +9,9 @@ impl Engine {
         captured: PreparedBytes,
         report: &mut ImportReport,
     ) -> Result<(), EngineError> {
-        let step = self.file_import().import_step(path, origin, None, captured);
+        let step = self
+            .file_import()
+            .import_step(path, origin, None, captured)?;
         self.import_one(path, step, report)
     }
 
@@ -36,7 +38,9 @@ impl Engine {
         captured: PreparedBytes,
         report: &mut ImportReport,
     ) -> Result<Option<crate::parse::Pending>, EngineError> {
-        let step = self.file_import().import_step(path, origin, None, captured);
+        let step = self
+            .file_import()
+            .import_step(path, origin, None, captured)?;
         self.store_one(path, step, report)
     }
 
@@ -112,6 +116,68 @@ impl Engine {
         parsed.answered();
         parsed
     }
+}
+
+/// 256 KiB that share nothing with themselves, a whole number of three-byte
+/// groups.
+fn large_body() -> Vec<u8> {
+    (0..8_193_u32)
+        .flat_map(|n| *blake3::hash(&n.to_le_bytes()).as_bytes())
+        .collect()
+}
+
+/// `bytes`, a whole number of three-byte groups, in base64.
+fn base64(bytes: &[u8]) -> String {
+    let digits = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let (groups, rest) = bytes.as_chunks::<3>();
+    assert!(rest.is_empty());
+    groups
+        .iter()
+        .flat_map(|&[a, b, c]| {
+            let group = u32::from_be_bytes([0, a, b, c]);
+            [18, 12, 6, 0].map(|shift| char::from(digits[(group >> shift) as usize & 63]))
+        })
+        .collect()
+}
+
+/// Stores `bytes` as an import, which cuts them.
+fn import_in_chunks(engine: &Engine, bytes: &[u8]) {
+    let prepared = engine.archive.prepare_bytes(bytes).unwrap();
+    let input = prepared.hash().to_string();
+    let origin = polylogue_sources::origin::by_name("claude-code").unwrap();
+    let step = engine
+        .file_import()
+        .import_step(Path::new("/synthetic/file.bin"), origin, None, prepared)
+        .unwrap();
+    let stored = engine.writer.archive().commit_group(vec![step]).unwrap();
+    stored.outcome.into_iter().for_each(|one| {
+        one.unwrap();
+    });
+    let reader = engine.reads.reader().unwrap();
+    let chain = reader.latest_stored_chain(&input).unwrap().unwrap();
+    let extents: i64 = rusqlite::Connection::open(engine.archive.paths().inputs_db())
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM extent WHERE input = ?1 AND chain = ?2",
+            rusqlite::params![input, chain.chain],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(extents > 1);
+}
+
+/// The body a message names is stored, reads back as `expected`, and the
+/// full check finds nothing wrong.
+fn assert_named_body(engine: &Engine, hash: polylogue_model::BlobHash, expected: &[u8]) {
+    let reader = engine.reads.reader().unwrap();
+    let size = expected.len() as u64;
+    assert_eq!(reader.stored_body(&hash).unwrap(), Some(size));
+    assert!(reader.stored_body_range(&hash, 0, size).unwrap() == expected);
+    drop(reader);
+    let found =
+        polylogue_store::verify::verify(&engine.reads, &engine.blobs, None, &mut |_| Ok(()))
+            .unwrap();
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
 }
 
 #[test]
@@ -627,6 +693,7 @@ fn dry_run_classifies_members_and_stores_nothing() {
             },
         )
         .unwrap();
+    assert!(report.dry_run);
     let classes: Vec<_> = report
         .members
         .iter()
@@ -849,6 +916,91 @@ fn restart_parses_a_registered_import_again_after_the_original_is_deleted() {
     assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.blob"), 1);
 }
 
+/// An import above 64 KiB is stored in chunks under the hash of its whole
+/// bytes (docs/archive.md). The same export again is the same input, also
+/// when the archive holds it in one blob from before, and an export that
+/// grew shares the chunks it has in common with the earlier one. Every one
+/// reads back byte for byte.
+#[test]
+fn a_large_import_is_cut_recognized_again_and_read_back() {
+    use polylogue_testkit::{ClaudeHome, claude_user};
+    let lines = |range: std::ops::Range<u32>| -> String {
+        range
+            .map(|n| {
+                let text = blake3::hash(&n.to_le_bytes()).to_hex().repeat(8);
+                claude_user(&format!("u{n}"), "s1", &text)
+            })
+            .collect()
+    };
+    let export = lines(0..1_500);
+    let grown = export.clone() + &lines(1_500..1_600);
+    let id = |bytes: &str| polylogue_model::BlobHash::of(bytes.as_bytes()).to_string();
+    let origin = polylogue_sources::origin::by_name("claude-code").unwrap();
+    for whole_before in [false, true] {
+        let w = ClaudeHome::new();
+        let path = w.dir.path().join("s1.jsonl");
+        let (mut engine, _lock) = engine(&w, 64);
+        let import = |engine: &mut Engine, bytes: &str| {
+            let captured = engine.archive.prepare_bytes(bytes.as_bytes()).unwrap();
+            let mut report = ImportReport::default();
+            engine
+                .import_captured(&path, origin, captured, &mut report)
+                .unwrap();
+            assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
+            report
+        };
+        if whole_before {
+            let captured = engine.archive.prepare_bytes(export.as_bytes()).unwrap();
+            let mut step = engine
+                .file_import()
+                .import_step(&path, origin, None, captured.clone())
+                .unwrap();
+            step.op = Op::Replace {
+                over: None,
+                first: true,
+                body: captured.into(),
+            };
+            engine
+                .import_one(&path, step, &mut ImportReport::default())
+                .unwrap();
+        } else {
+            assert_eq!(import(&mut engine, &export).imported.len(), 1);
+        }
+        let extents = |bytes: &str| {
+            w.count(&format!(
+                "SELECT count(*) AS n FROM inputs.extent WHERE input = '{}'",
+                id(bytes)
+            ))
+        };
+        assert_eq!(extents(&export) == 1, whole_before);
+
+        let again = import(&mut engine, &export);
+        assert_eq!(again.already_stored.len(), 1);
+        assert!(again.imported.is_empty());
+        assert_eq!(extents(&export) == 1, whole_before);
+
+        assert_eq!(import(&mut engine, &grown).imported.len(), 1);
+        assert!(extents(&grown) > 1);
+        let shared = w.count(&format!(
+            "SELECT count(*) AS n FROM inputs.extent a JOIN inputs.extent b ON b.blob = a.blob
+             WHERE a.input = '{}' AND b.input = '{}'",
+            id(&export),
+            id(&grown)
+        ));
+        assert_eq!(shared > 0, !whole_before);
+
+        assert_eq!(w.texts("s1").len(), 1_600);
+        let reader = engine.reads.reader().unwrap();
+        for bytes in [&export, &grown] {
+            let stored = reader.latest_stored_chain(&id(bytes)).unwrap().unwrap();
+            let read = reader
+                .stored_range(&id(bytes), stored.chain, 0, stored.length, &engine.blobs)
+                .unwrap();
+            assert!(read == bytes.as_bytes());
+        }
+    }
+}
+
 /// Messages whose shown reading is an imported copy of a tool's file.
 const SHOWN_FROM_COPY: &str = "SELECT count(*) AS n FROM message m JOIN message_parse s
     ON s.pk=m.statement_pk
@@ -911,7 +1063,8 @@ fn batched_and_reversed_import_groups_select_the_same_overlapping_message() {
                 let path = PathBuf::from(path);
                 let step = engine
                     .file_import()
-                    .import_step(&path, origin, None, captured);
+                    .import_step(&path, origin, None, captured)
+                    .unwrap();
                 let file = ImportedFile {
                     run,
                     classification: run,

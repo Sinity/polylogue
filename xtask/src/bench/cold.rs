@@ -980,6 +980,7 @@ impl Run {
             let text = name.to_string_lossy();
             if text == "writer.json"
                 || text.starts_with("perf.data-")
+                || text.starts_with("heaptrack.data-")
                 || text.starts_with("profile.json.gz-")
             {
                 let target = match artifacts.as_ref() {
@@ -2016,12 +2017,14 @@ pub fn run(
     if args.within_unit {
         conditions["within_unit"] = json!(true);
     }
+    let mut statement_costs = Value::Null;
     if args.writer_profile {
         conditions["writer_profile"] = json!(true);
         let path = run.dir.join("writer.json");
         if path.exists() {
             let contents = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             let sql: Value = serde_json::from_slice(&contents).map_err(|e| e.to_string())?;
+            statement_costs = super::sql::costs(&sql, &run.archive.join("index/index.db"))?;
             let messages = store_number(&last_status, "messages").filter(|count| *count > 0);
             for key in [
                 "vm_steps",
@@ -2086,6 +2089,7 @@ pub fn run(
             "imports": imports,
             "chains_parsed_again": reparsed_chains,
             "settled": settled, "failure": failure,
+            "sql": statement_costs,
             "imports_returned_seconds": imports_done,
             "incomplete_imports": incomplete_imports,
             "source_gaps": gaps,

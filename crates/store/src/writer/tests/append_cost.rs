@@ -115,7 +115,7 @@ fn work_for_one_append(length: u32) -> (u64, u64) {
     let initial = crate::activity::writer_profile()
         .statements
         .into_iter()
-        .map(|row| (row.sql, row.vm_steps))
+        .map(|row| ((row.sql, row.operation), row.vm_steps))
         .collect::<std::collections::HashMap<_, _>>();
     w.write("s", prose("s", length, 900_000, "one more question"));
     w.writer.summarize().unwrap();
@@ -124,8 +124,10 @@ fn work_for_one_append(length: u32) -> (u64, u64) {
         .statements
         .into_iter()
         .map(|row| {
-            let steps = row.vm_steps - initial.get(&row.sql).copied().unwrap_or_default();
-            (row.sql, steps)
+            let steps = row.vm_steps;
+            let key = (row.sql, row.operation);
+            let steps = steps - initial.get(&key).copied().unwrap_or_default();
+            (key.0, steps)
         })
         .collect();
     by.sort_by_key(|(_, steps)| std::cmp::Reverse(*steps));
@@ -515,4 +517,78 @@ fn linked_session_under_readers() {
             "linked {length}: fill {fill:?}, {reads} reads, appends (time, VM steps, rows) {times:?}"
         );
     }
+}
+
+/// The statements the writer runs to append to a long session, by text and
+/// operation, with their steps and whether their plan names `index`.
+fn steps_with(
+    index: &str,
+    dropped: bool,
+) -> std::collections::HashMap<(String, String), (u64, bool)> {
+    let mut w = WriterArchive::new();
+    let messages = |from: u32, to: u32| {
+        (from..to)
+            .flat_map(|n| prose("s", n, 1_000 + i64::from(n) * 20, "a question"))
+            .collect::<Vec<_>>()
+    };
+    w.write("s", messages(0, 400));
+    w.writer.summarize().unwrap();
+    w.restart();
+    if dropped {
+        // Opening the index checks its schema, so the index goes after it.
+        assert!(w.writer.flush().unwrap().errors.is_empty());
+        let conn = rusqlite::Connection::open(w.archive.index_db()).unwrap();
+        conn.execute_batch(&format!("DROP INDEX {index}")).unwrap();
+    }
+    for n in 400..404 {
+        w.write("s", messages(n, n + 1));
+    }
+    w.writer.summarize().unwrap();
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    let profile = crate::activity::writer_profile();
+    assert_eq!(
+        profile
+            .statements
+            .iter()
+            .map(|row| row.vm_steps)
+            .sum::<u64>(),
+        profile.vm_steps
+    );
+    assert!(
+        profile
+            .statements
+            .iter()
+            .filter_map(|row| row.call_site.as_deref())
+            .any(|site| site.starts_with("polylogue_store::writer::")),
+        "no statement names the function that ran it"
+    );
+    profile
+        .statements
+        .into_iter()
+        .map(|row| {
+            let plan = row.plan.unwrap_or_default();
+            let named = plan.iter().any(|step| step.contains(index));
+            ((row.sql, row.operation), (row.vm_steps, named))
+        })
+        .collect()
+}
+
+/// Without an index the writer needs, the statement whose steps rise most
+/// between two profiles is one that had searched it.
+#[test]
+fn a_dropped_index_leads_the_difference_of_two_profiles() {
+    const INDEX: &str = "message_parse_session";
+    crate::activity::enable_writer_profile();
+    let with = steps_with(INDEX, false);
+    let without = steps_with(INDEX, true);
+    let (statement, (before, after)) = without
+        .iter()
+        .map(|(key, (after, _))| (key, (with.get(key).map_or(0, |row| row.0), *after)))
+        .max_by_key(|(_, (before, after))| after.saturating_sub(*before))
+        .unwrap();
+    assert!(
+        after > 2 * before,
+        "{statement:?}: {before} to {after} steps"
+    );
+    assert!(with[statement].1, "{statement:?} did not search {INDEX}");
 }

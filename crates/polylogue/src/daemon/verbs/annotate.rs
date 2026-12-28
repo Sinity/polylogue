@@ -182,6 +182,15 @@ fn on_page<'a>(step: &'a NoteStep, selection: &'a Selection) -> Result<OnPage<'a
             "use --check with --expect for a claim or finding, or --check alone for a forecast",
         ));
     }
+    if kind != Some("decision")
+        && (!step.alternatives.is_empty()
+            || !step.constraints.is_empty()
+            || step.reverse_if.is_some())
+    {
+        return Err(Failure::bad_request(
+            "--alternatives, --constraints and --reverse-if belong to note --as decision",
+        ));
+    }
     match (page, kind, step.section.as_deref()) {
         (Some(page), Some("page"), _) => Ok(OnPage::Record(page)),
         (Some(page), Some("heading"), _) => Ok(OnPage::Heading(page)),
@@ -232,6 +241,9 @@ fn note(step: &NoteStep) -> Result<NewAnnotation, Failure> {
         level: _,
         layout: _,
         brief: _,
+        alternatives,
+        constraints,
+        reverse_if,
         answer_shape,
         population: _,
         fields: _,
@@ -317,6 +329,25 @@ fn note(step: &NoteStep) -> Result<NewAnnotation, Failure> {
                     Some(shape) => serde_json::json!({"question":text,"answer_shape":shape}),
                     None => serde_json::json!({"question":text}),
                 },
+                (None, None) if kind == AnnotationKind::Decision => {
+                    let some = |values: &Vec<String>| (!values.is_empty()).then(|| values.clone());
+                    let decided = [
+                        ("alternatives", some(alternatives).map(Value::from)),
+                        ("constraints", some(constraints).map(Value::from)),
+                        ("reverse_if", reverse_if.clone().map(Value::from)),
+                    ];
+                    let fields: serde_json::Map<_, _> = decided
+                        .into_iter()
+                        .filter_map(|(name, value)| Some((name.to_owned(), value?)))
+                        .collect();
+                    if fields.is_empty() {
+                        Value::String(text.clone())
+                    } else {
+                        let mut value = Value::Object(fields);
+                        value["text"] = text.clone().into();
+                        value
+                    }
+                }
                 (None, None) => Value::String(text.clone()),
                 (Some(query), Some(expect)) => {
                     let check = polylogue_model::annotation::values::Check {

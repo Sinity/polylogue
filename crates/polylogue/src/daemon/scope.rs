@@ -28,6 +28,7 @@ impl StatusWorker {
                 "status worker terminated",
                 Some(Arc::clone(&ended)),
             );
+            polylogue_store::activity::keep_statements();
             polylogue_store::cancellation::under(daemon.archive.stop(), || {
                 polylogue_store::activity::follow::follow(
                     "status snapshot",

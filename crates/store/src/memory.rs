@@ -214,21 +214,33 @@ pub(crate) fn take_page_reads(conn: &Connection) -> Option<u64> {
     db_status(conn, rusqlite::ffi::SQLITE_DBSTATUS_CACHE_MISS, true)
 }
 
+/// The pages read as [`take_page_reads`] counts them, without starting the
+/// count over.
+///
+/// # Safety
+/// `db` is an open connection the calling thread uses.
+#[allow(unsafe_code)]
+pub(crate) unsafe fn page_reads(db: *mut rusqlite::ffi::sqlite3) -> Option<u64> {
+    // SAFETY: the caller's promise.
+    unsafe { status_of(db, rusqlite::ffi::SQLITE_DBSTATUS_CACHE_MISS, false) }
+}
+
 /// One counter of `conn`, set back to 0 when `reset`.
 #[allow(unsafe_code)]
 fn db_status(conn: &Connection, counter: i32, reset: bool) -> Option<u64> {
-    let (mut current, mut highest) = (0, 0);
     // SAFETY: the handle belongs to `conn`, which outlives the call, and the
-    // calling thread owns the connection; the call only reads and resets
-    // counters.
+    // calling thread owns the connection.
+    unsafe { status_of(conn.handle(), counter, reset) }
+}
+
+/// # Safety
+/// `db` is an open connection the calling thread uses.
+#[allow(unsafe_code)]
+unsafe fn status_of(db: *mut rusqlite::ffi::sqlite3, counter: i32, reset: bool) -> Option<u64> {
+    let (mut current, mut highest) = (0, 0);
+    // SAFETY: the caller's promise; the call only reads and resets counters.
     let code = unsafe {
-        rusqlite::ffi::sqlite3_db_status(
-            conn.handle(),
-            counter,
-            &mut current,
-            &mut highest,
-            i32::from(reset),
-        )
+        rusqlite::ffi::sqlite3_db_status(db, counter, &mut current, &mut highest, i32::from(reset))
     };
     (code == rusqlite::ffi::SQLITE_OK)
         .then(|| u64::try_from(current).ok())

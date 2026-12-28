@@ -4,7 +4,8 @@
 //! alone. The writer's loop ([`super::turn`]) carries the choice out.
 //!
 //! While the index log is copied, only what somebody waits for is taken from
-//! the queue; the rest is held back in its order. Otherwise what was held
+//! the queue; the rest is held back in its order. A copy that makes good one
+//! a commit overtook holds back everything for a moment. Otherwise what was held
 //! back goes first, then the queue. An open batch, the archive's commits and
 //! the idle work each have a time at which they no longer yield to it.
 
@@ -16,6 +17,9 @@ use std::time::Instant;
 pub(super) struct State {
     /// The index log's copy holds work back until its end, or until here.
     pub copy_until: Option<Instant>,
+    /// Until here a copy holds back also what somebody waits for. It stays
+    /// set until what was held so has gone on.
+    pub all_held_until: Option<Instant>,
     /// Messages wait that a copy held back.
     pub held_back: bool,
     /// The open batch commits here if nothing more arrives.
@@ -31,6 +35,8 @@ pub(super) struct State {
 pub(super) enum Own {
     /// Stop waiting for the log's copy.
     EndCopy,
+    /// Take what somebody waits for and a copy held back.
+    Release,
     CommitBatch,
     /// Take in one interval of the archive's commits.
     Follow,
@@ -50,6 +56,15 @@ pub(super) enum Choice {
 pub(super) fn choose(state: &State, now: Instant) -> Choice {
     let batch = state.batch_until.map(|at| (at, Own::CommitBatch));
     if let Some(at) = state.copy_until {
+        if at > now
+            && let Some(until) = state.all_held_until
+        {
+            return if until <= now {
+                Choice::Now(Own::Release)
+            } else {
+                Choice::Queue(Some((until.min(at), Own::Release)))
+            };
+        }
         let copy = (at, Own::EndCopy);
         let first = batch.filter(|batch| batch.0 < at).unwrap_or(copy);
         return if copy.0 <= now {

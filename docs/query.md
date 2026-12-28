@@ -85,6 +85,7 @@ Raw tool-call failures are queryable as recorded outcomes: `tool_calls where out
 Field rules:
 
 - **Session-field shorthand.** In a row query, a session field without `session.` means `session.<field>` when the row unit has no field of that name; `--explain` shows the full form.
+- **`has:attachments`** selects messages and sessions with images or files attached directly or returned by a tool. A tool's separate file holding its full output does not count as an attachment.
 - **String matching** is case-insensitive in every script (`Écho` matches `écho`), page names included. `title`, `path`, `command` and `input` match substrings; `output` and `thinking` match words; `cwd` matches subtrees (whole path components, case-sensitive, `_` and `%` literal, a trailing slash ignored, `/` matching every absolute path); everything else matches whole values.
 - **Session tree fields** on `sessions`: `parent:X` (the sessions X links to as children), `root:X` and `depth` (the explicit lineage), `link:` (the kind or reason of an incoming link), `connected:X` (every session linked to X, in any direction) and `family:X` (X's parent and the parent's other children, never X; a mention is not a child). Each is a structure field and lifts the merging into logical sessions. From a subagent, `polylogue 'family:self'` lists its parent and its siblings.
 - **`id` on `tool_calls` and `blocks`** is the row's own reference (`tool:SESSION#CALL`, `block:MESSAGE#N`), so a column of them can be cited or read; a call recorded without a call ID has none. `session` names the session.

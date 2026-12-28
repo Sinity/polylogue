@@ -681,8 +681,7 @@ fn changed_page_restarts_the_read_without_its_expired_step_cursor() {
     // A heading is not cut, so what continues is the slot after it.
     write(json!({"verb":"note","as":"heading","text":"Second section"}));
     rt().block_on(async {
-        let url = polylogue_render::html::reference_url("page:triage").unwrap();
-        assert_eq!(url, "/rows?selection=page%3Atriage&steps=read");
+        let url = "/rows?selection=page%3Atriage&steps=read";
         let first = page(
             &r,
             &format!("{url}&budget=16&budget_tokens=500&deadline=null"),

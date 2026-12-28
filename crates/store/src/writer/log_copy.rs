@@ -23,8 +23,12 @@
 //! leaves the log growing until it ends.
 //! The copy starts after a commit leaves the log at 64 MiB or more. From
 //! 1 GiB the writer keeps holding back unwaited work and copies again until
-//! the log is truncated, so it stays under 1 GiB plus one batch; after a
-//! minute it goes on and logs why. The writer counts copies a reader cut
+//! the log is truncated, so beyond 1 GiB it takes in only the open batch,
+//! what somebody waits for and what following the archive writes; after a
+//! minute it goes on and logs why. A copy a commit overtook leaves only what
+//! that commit wrote: the next copy holds back every write, for at most
+//! [`ALL_HELD`], so that captures that never pause cannot overtake each copy.
+//! The writer counts copies a reader cut
 //! short, truncations a reader refused, the largest log a batch left and the
 //! time it held work back. Each full-text file's thread copies and
 //! truncates its own log with the same wait, holding back only its own
@@ -126,6 +130,7 @@ fn run(conn: &Connection, started: &Receiver<bool>, queue: &WriterQueue) {
             queue,
             copied: None,
         };
+        crate::fault::check("index.log_copy", "").ok();
         last_copy = Some(Instant::now());
         match copy(conn, wait) {
             Ok(copied) => done.copied = Some(copied),
@@ -139,6 +144,10 @@ fn run(conn: &Connection, started: &Receiver<bool>, queue: &WriterQueue) {
 }
 
 const RETRY: Duration = Duration::from_millis(50);
+
+/// The longest a write somebody waits for is held for the log. A copy that
+/// needs longer lets it go on and leaves a shorter rest for the next.
+pub(super) const ALL_HELD: Duration = Duration::from_millis(500);
 
 /// What one copy did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -157,6 +166,52 @@ impl Copied {
     /// The log is wholly copied, so the next write would start it over.
     pub(super) fn whole(&self) -> bool {
         !self.busy && self.log > 0 && self.frames == self.log
+    }
+}
+
+/// What kept a log from being truncated after a copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kept {
+    /// A reader on an earlier state of the log stopped the copy short.
+    Reader,
+    /// A reader is still on the last frame of a wholly copied log.
+    ReaderAtEnd,
+    /// The writer committed while the log was copied.
+    Written,
+    /// The writer has a batch open.
+    Batch,
+    /// The copy or the truncation failed.
+    Failed,
+}
+
+/// How often each reason kept the log, for the writer's warning.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct KeptCounts([u64; 5]);
+
+impl KeptCounts {
+    pub(super) fn add(&mut self, kept: Kept) {
+        self.0[kept as usize] += 1;
+    }
+}
+
+impl std::fmt::Display for KeptCounts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const WHY: [&str; 5] = [
+            "stopped short by a reader",
+            "followed by a reader still on its end",
+            "overtaken by a commit",
+            "ended with a batch open",
+            "failed",
+        ];
+        write!(f, "{} copies", self.0.iter().sum::<u64>())?;
+        let counted = self.0.iter().zip(WHY).filter(|(count, _)| **count > 0);
+        for (nth, (count, why)) in counted.enumerate() {
+            write!(f, "{}{count} {why}", if nth == 0 { " (" } else { ", " })?;
+        }
+        if self.0.iter().any(|count| *count > 0) {
+            write!(f, ")")?;
+        }
+        Ok(())
     }
 }
 

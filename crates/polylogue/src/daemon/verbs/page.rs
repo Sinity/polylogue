@@ -166,6 +166,10 @@ fn record_statement(
         level,
         layout,
         brief,
+        // Refused for every kind but a decision before this is reached.
+        alternatives: _,
+        constraints: _,
+        reverse_if: _,
         answer_shape,
         population,
         fields,

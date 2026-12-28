@@ -68,6 +68,17 @@ enum Walk {
     /// The found files are compared with the archive. A location that is not
     /// among these paths is checked for having gone.
     Comparing(HashSet<PathBuf>),
+    /// The locations the walk did not find, still to be looked at. There can
+    /// be many: every file below a folder that has since become a link is
+    /// there and listed under its other path only.
+    Unseen(Vec<PathBuf>),
+}
+
+impl Walk {
+    /// Whether what the walk listed is still being compared.
+    fn compares(&self) -> bool {
+        matches!(self, Self::Comparing(_) | Self::Unseen(_))
+    }
 }
 
 /// The archive's last facts about one watched location.
@@ -567,7 +578,7 @@ impl Capture {
         self.look(report, phases)?;
         self.compare(report, phases)?;
         self.dispatch(pool)?;
-        Ok(!self.found.is_empty() || matches!(self.walk, Walk::Comparing(_)))
+        Ok(!self.found.is_empty() || self.walk.compares())
     }
 
     /// Names the files whose whole comparison is due by `now` for a look.
@@ -810,7 +821,7 @@ impl Capture {
         {
             phases.enter("finding source files");
             self.take_walk(scan, report)?;
-        } else if idle && !matches!(self.walk, Walk::Comparing(_)) {
+        } else if idle && !self.walk.compares() {
             self.capture_databases(&[], false, report)?;
         }
         Ok(())
@@ -984,36 +995,55 @@ impl Capture {
             .filter(|path| !seen.contains(*path))
             .cloned()
             .collect();
-        self.observe_gone(unseen)
-    }
-
-    fn observe_gone(&mut self, unseen: Vec<PathBuf>) -> Result<(), EngineError> {
         for path in unseen {
-            activity::progressed();
-            let location = &self.locations[&path];
-            if location.facts.is_none() {
-                continue;
-            }
-            // Read before the look: bytes stored after it are not judged gone.
-            let head = self
-                .reads
-                .reader()?
-                .latest_stored_chain(&location.input_id)?;
-            let gone = path.try_exists().is_ok_and(|exists| !exists)
-                || (location.origin.native_documents
-                    && path.is_symlink()
-                    && collect::instruction_target(&self.config, &path)?.is_none());
-            if let (Some(over), true) = (head, gone) {
-                self.sighted(&path, Op::Gone { over }, None)?;
-            }
+            self.observe_gone(&path)?;
         }
         Ok(())
     }
 
-    /// Compares found files with the archive's facts, for about
-    /// [`COMPARE_FOR`], and queues a capture for each that differs.
+    /// Records that the file at a watched location is gone, if it is.
+    fn observe_gone(&mut self, path: &Path) -> Result<(), EngineError> {
+        activity::progressed();
+        let location = &self.locations[path];
+        if location.facts.is_none() || !self.is_gone(path, location)? {
+            return Ok(());
+        }
+        polylogue_store::fault::check("source.gone", &path.to_string_lossy())?;
+        // Looked at again after the read: bytes stored since are not judged
+        // gone.
+        let head = self
+            .reads
+            .reader()?
+            .latest_stored_chain(&location.input_id)?;
+        if let Some(over) = head
+            && self.is_gone(path, location)?
+        {
+            self.sighted(path, Op::Gone { over }, None)?;
+        }
+        Ok(())
+    }
+
+    fn is_gone(&self, path: &Path, location: &Location) -> Result<bool, EngineError> {
+        Ok(path.try_exists().is_ok_and(|exists| !exists)
+            || (location.origin.native_documents
+                && path.is_symlink()
+                && collect::instruction_target(&self.config, path)?.is_none()))
+    }
+
+    /// Compares found files with the archive's facts and queues a capture for
+    /// each that differs, then looks whether the files a walk did not find
+    /// are gone; for about [`COMPARE_FOR`].
     fn compare(&mut self, report: &mut Report, phases: &mut Phases) -> Result<(), EngineError> {
-        if self.found.is_empty() && !matches!(self.walk, Walk::Comparing(_)) {
+        self.compare_for(COMPARE_FOR, report, phases)
+    }
+
+    fn compare_for(
+        &mut self,
+        slice: Duration,
+        report: &mut Report,
+        phases: &mut Phases,
+    ) -> Result<(), EngineError> {
+        if self.found.is_empty() && !self.walk.compares() {
             return Ok(());
         }
         phases.enter("comparing source files");
@@ -1035,22 +1065,30 @@ impl Capture {
                     self.queue(capture, ahead, report);
                 }
             }
-            if started.elapsed() >= COMPARE_FOR {
+            if started.elapsed() >= slice {
                 return Ok(());
             }
         }
-        if let Walk::Comparing(seen) = &mut self.walk {
-            let seen = std::mem::take(seen);
-            self.walk = Walk::None;
-            self.walk_stage = None;
-            report.full_scans += 1;
+        if let Walk::Comparing(seen) = &self.walk {
             let unseen = self
                 .locations
-                .keys()
-                .filter(|path| !seen.contains(*path))
-                .cloned()
+                .iter()
+                .filter(|(path, location)| location.facts.is_some() && !seen.contains(*path))
+                .map(|(path, _)| path.clone())
                 .collect();
-            self.observe_gone(unseen)?;
+            self.walk = Walk::Unseen(unseen);
+        }
+        while let Walk::Unseen(unseen) = &mut self.walk {
+            let Some(path) = unseen.pop() else {
+                self.walk = Walk::None;
+                self.walk_stage = None;
+                report.full_scans += 1;
+                break;
+            };
+            self.observe_gone(&path)?;
+            if started.elapsed() >= slice {
+                break;
+            }
         }
         Ok(())
     }

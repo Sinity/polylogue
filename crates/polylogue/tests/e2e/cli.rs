@@ -2407,5 +2407,15 @@ fn benchmark_wait_reads_the_running_daemons_detailed_status() {
             .iter()
             .any(|row| row["plan"].as_array().is_some_and(|plan| !plan.is_empty()))
     );
+    let named = |key: &str, start: &str| {
+        let mut rows = profile["statements"].as_array().unwrap().iter();
+        rows.any(|row| {
+            row[key]
+                .as_str()
+                .is_some_and(|text| text.starts_with(start))
+        })
+    };
+    assert!(named("operation", "writing"));
+    assert!(named("call_site", "polylogue_store::"));
     assert!(!profile.to_string().contains("example body"));
 }

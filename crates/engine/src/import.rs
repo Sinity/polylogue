@@ -136,7 +136,10 @@ impl FileImport {
         mut received: impl FnMut(ReceivedFiles) -> Result<(), EngineError>,
     ) -> Result<AcceptedImport, EngineError> {
         let started = Instant::now();
-        let mut report = ImportReport::default();
+        let mut report = ImportReport {
+            dry_run: options.dry_run,
+            ..Default::default()
+        };
         // One write group may contain members of several paths. Each path
         // still has its own import identity and report.
         let mut runs = Vec::<ImportRun>::new();
@@ -544,7 +547,7 @@ impl FileImport {
             options,
         );
         let mut step =
-            self.import_step(&member.path, origin, Some(membership.clone()), member.bytes);
+            self.import_step(&member.path, origin, Some(membership.clone()), member.bytes)?;
         step.seen.as_mut().expect("an import is seen").container = member.in_container;
         let file = ImportedFile {
             run: at,
@@ -705,7 +708,7 @@ impl FileImport {
         origin: &'static OriginSpec,
         member: Option<ImportMember>,
         bytes: PreparedBytes,
-    ) -> Store {
+    ) -> polylogue_store::Result<Store> {
         let mut seen =
             crate::capture::observation(&self.machine, &self.host, &self.clock, path, None);
         seen.import = member;
@@ -713,9 +716,9 @@ impl FileImport {
         let op = Op::Replace {
             over: None,
             first: true,
-            body: bytes.into(),
+            body: self.archive.prepare_import(bytes)?,
         };
-        Store::new(input, op, Some(seen))
+        Ok(Store::new(input, op, Some(seen)))
     }
 }
 

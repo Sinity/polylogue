@@ -54,7 +54,7 @@ Citing by quote needs no ID typed beyond the container. On a terminal it is the 
 
 ### How a citation shows
 
-The footnotes of a slot follow it. Each shows the quote, the source line (reference, author, time) and a state mark:
+The footnotes of a slot follow it, numbered in the order its text cites them. Each shows the quote, the source line (reference, author, time) and a state mark:
 
 | Mark | `target_state` | Means |
 |---|---|---|

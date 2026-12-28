@@ -346,3 +346,59 @@ fn wiki_titles_keep_distinct_letters_and_skip_examples() {
         assert!(crate::Reference::parse(&format!("page:{name}")).is_ok());
     }
 }
+
+#[test]
+fn a_footnote_that_cites_a_shown_place_becomes_its_link() {
+    let shown = |reference: &Reference, quote: Option<&str>| match reference.to_string().as_str() {
+        "message:codex:m1" if quote == Some("not") => Some((3, "#a~3".to_owned())),
+        "message:codex:m1" => Some((1, "#a~1".to_owned())),
+        "message:codex:m2" => Some((2, "#a~2".to_owned())),
+        _ => None,
+    };
+    let rewritten = |source: &str| shown_citations(source, shown);
+    assert_eq!(
+        rewritten(
+            "It used `>=`.[^1] Then not.[^both]\n\n[^1]: \"uses >=\" <message:codex:m1>\n\n\
+             [^both]: <message:codex:m1> and <message:codex:m2>\n"
+        )
+        .trim_end(),
+        "It used `>=`.[1](#a~1) Then not.[1](#a~1)[2](#a~2)"
+    );
+    // Two quotations of one message are two places.
+    let twice = "Before[^a] and after[^b].\n\n[^a]: \"uses\" <message:codex:m1>\n\n[^b]: \"not\" <message:codex:m1>";
+    assert_eq!(
+        rewritten(twice).trim_end(),
+        "Before[1](#a~1) and after[3](#a~3)."
+    );
+    let message = Reference::parse("message:codex:m1").unwrap();
+    assert_eq!(
+        cited_places(twice),
+        [
+            (message.clone(), Some("uses".to_owned())),
+            (message, Some("not".to_owned()))
+        ]
+    );
+    // A place the reader does not show, and a note without any, stay.
+    for kept in [
+        "Elsewhere.[^1]\n\n[^1]: <https://example.org/> and <message:codex:m1>",
+        "An aside.[^1]\n\n[^1]: Said in passing.",
+        "`[^1]` is code.",
+    ] {
+        assert_eq!(rewritten(kept), kept);
+    }
+}
+
+#[test]
+fn first_words_name_a_text_without_its_marks() {
+    for (source, words) in [
+        ("## The *parser*\n\nMore.", "The parser"),
+        (
+            "Uses `>=`\nhere.[^1]\n\nMore.\n\n[^1]: <url:https://example.org/>",
+            "Uses >= here.",
+        ),
+        ("- first\n- second", "first"),
+        ("", ""),
+    ] {
+        assert_eq!(first_words(source), words, "{source}");
+    }
+}

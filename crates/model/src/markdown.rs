@@ -42,9 +42,16 @@ struct QuotedText {
 }
 impl QuotedText {
     /// Takes the text of one event, which the written text holds at
-    /// `source` starting at byte `start`.
-    fn push(&mut self, text: &str, source: &str, start: usize) {
+    /// `source` starting at byte `start`. The label of a link opens and
+    /// closes no quote.
+    fn push(&mut self, text: &str, source: &str, start: usize, label: bool) {
         if self.complete {
+            return;
+        }
+        if label {
+            if self.closing.is_some() {
+                self.text.push_str(text);
+            }
             return;
         }
         for ch in text.chars() {
@@ -162,16 +169,13 @@ pub fn links(source: &str) -> Result<Vec<TextLink>, TextError> {
             Event::End(TagEnd::Link) if code_blocks == 0 && images == 0 => link_depth -= 1,
             Event::Text(text) | Event::Code(text) if code_blocks == 0 && images == 0 => {
                 if let Some(note) = footnotes.last_mut() {
-                    if link_depth == 0 {
-                        note.quote.push(&text, &source[range.clone()], range.start);
-                    } else if note.quote.closing.is_some() && !note.quote.complete {
-                        note.quote.text.push_str(&text);
-                    }
+                    let written = &source[range.clone()];
+                    note.quote.push(&text, written, range.start, link_depth > 0);
                 }
             }
             Event::SoftBreak | Event::HardBreak if code_blocks == 0 && images == 0 => {
                 if let Some(note) = footnotes.last_mut() {
-                    note.quote.push("\n", "", range.start);
+                    note.quote.push("\n", "", range.start, false);
                 }
             }
             _ => {}
@@ -684,4 +688,144 @@ pub fn imported_links(source: &str, resolve: impl Fn(&str) -> Option<String>) ->
         result.replace_range(range, &target);
     }
     result
+}
+
+/// One footnote's definition as it is written.
+struct Definition {
+    label: String,
+    range: std::ops::Range<usize>,
+    places: Vec<Reference>,
+    quote: Option<String>,
+    /// Whether it stands by itself and every link in it is a reference.
+    plain: bool,
+}
+
+fn definitions(source: &str) -> Vec<Definition> {
+    let mut open: Vec<(Definition, QuotedText)> = Vec::new();
+    let mut done = Vec::new();
+    let mut labels = 0usize;
+    for (event, range) in Parser::new_ext(source, Options::ENABLE_FOOTNOTES).into_offset_iter() {
+        match event {
+            Event::Start(Tag::FootnoteDefinition(label)) => {
+                let plain = open.is_empty();
+                for (around, _) in &mut open {
+                    around.plain = false;
+                }
+                let definition = Definition {
+                    label: label.into_string(),
+                    range,
+                    places: Vec::new(),
+                    quote: None,
+                    plain,
+                };
+                open.push((definition, QuotedText::default()));
+            }
+            Event::End(TagEnd::FootnoteDefinition) => {
+                let (mut definition, quote) = open.pop().expect("balanced CommonMark footnotes");
+                definition.quote = quote.finish().ok().flatten();
+                done.push(definition);
+            }
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                labels += 1;
+                if let Some((definition, _)) = open.last_mut() {
+                    match destination(&dest_url) {
+                        Ok(Some(place)) => definition.places.push(place),
+                        _ => definition.plain = false,
+                    }
+                }
+            }
+            Event::End(TagEnd::Link) => labels -= 1,
+            Event::Text(text) | Event::Code(text) => {
+                if let Some((_, quote)) = open.last_mut() {
+                    quote.push(&text, &source[range.clone()], range.start, labels > 0);
+                }
+            }
+            Event::SoftBreak | Event::HardBreak => {
+                if let Some((_, quote)) = open.last_mut() {
+                    quote.push("\n", "", range.start, false);
+                }
+            }
+            _ => {}
+        }
+    }
+    done
+}
+
+/// Every place the footnotes cite, in text order, each with its footnote's
+/// quotation.
+pub fn cited_places(source: &str) -> Vec<(Reference, Option<String>)> {
+    definitions(source)
+        .into_iter()
+        .flat_map(|note| {
+            let quote = note.quote;
+            note.places
+                .into_iter()
+                .map(move |place| (place, quote.clone()))
+        })
+        .collect()
+}
+
+/// Each footnote that only cites places `shown` knows, as links to where they
+/// are shown (`[N](TARGET)`), with its definition left out. `shown` is asked
+/// with the footnote's quotation. A footnote that cites anything else stays as
+/// it was written.
+pub fn shown_citations(
+    source: &str,
+    shown: impl Fn(&Reference, Option<&str>) -> Option<(usize, String)>,
+) -> String {
+    let mut markers = HashMap::new();
+    let mut gone = Vec::new();
+    for note in definitions(source) {
+        if !note.plain || note.places.is_empty() {
+            continue;
+        }
+        let links: Option<String> = note
+            .places
+            .iter()
+            .map(|place| {
+                shown(place, note.quote.as_deref())
+                    .map(|(number, target)| format!("[{number}]({target})"))
+            })
+            .collect();
+        if let Some(links) = links {
+            markers.insert(note.label, links);
+            gone.push(note.range);
+        }
+    }
+    let mut edits: Vec<_> = Parser::new_ext(source, Options::ENABLE_FOOTNOTES)
+        .into_offset_iter()
+        .filter_map(|(event, range)| match event {
+            Event::FootnoteReference(label) => Some((range, markers.get(label.as_ref())?.clone())),
+            _ => None,
+        })
+        .filter(|(range, _)| {
+            !gone
+                .iter()
+                .any(|gone| gone.start <= range.start && range.end <= gone.end)
+        })
+        .collect();
+    edits.extend(gone.iter().map(|gone| (gone.clone(), String::new())));
+    edits.sort_by_key(|(range, _)| range.start);
+    let mut text = source.to_owned();
+    for (range, with) in edits.into_iter().rev() {
+        text.replace_range(range, &with);
+    }
+    text
+}
+
+/// The words of the first paragraph, heading or list item, without its
+/// marks: a name for a text in a list. Empty for a text without any.
+pub fn first_words(source: &str) -> String {
+    let mut words = String::new();
+    for event in Parser::new_ext(source, Options::ENABLE_FOOTNOTES) {
+        match event {
+            Event::Text(text) | Event::Code(text) => words.push_str(&text),
+            Event::SoftBreak | Event::HardBreak => words.push(' '),
+            Event::End(
+                TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::Item | TagEnd::CodeBlock,
+            ) if !words.trim().is_empty() => break,
+            _ => {}
+        }
+    }
+    words.trim().to_owned()
 }

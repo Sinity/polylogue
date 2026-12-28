@@ -8,6 +8,8 @@
 //!   block's body or data, an event's fields or data;
 //!   [`crate::content`] has the expressions);
 //! - `pl_content(group_body, start, length)`: the same piece as bytes;
+//! - `pl_has_attachments(block_body)`: whether the stored block carries
+//!   any [attachments](polylogue_model::Block::attachments);
 //! - `pl_group_body(body, at, length)`: a content group's bytes, from its
 //!   row or from the index's content file
 //!   ([`crate::content::register_group_body`]);
@@ -237,6 +239,11 @@ pub(crate) fn register_with_prices(
         crate::content::slice(body, ctx.get(1)?, ctx.get(2)?)
             .map(Some)
             .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))
+    })?;
+    conn.create_scalar_function("pl_has_attachments", 1, FLAGS, |ctx| {
+        let block: polylogue_model::Block = crate::encoding::read_json(ctx.get_raw(0).as_blob()?)
+            .map_err(crate::cancellation::function_error)?;
+        Ok(!block.attachments().is_empty())
     })?;
     conn.create_scalar_function("pl_words", 3, FLAGS, |ctx| {
         let Some(text) = ctx.get::<Option<String>>(0)? else {

@@ -6,7 +6,7 @@ use crate::encode::page::{
     source_line,
 };
 
-pub(super) fn slot(
+pub(crate) fn slot(
     item: &ReadItem,
     slot: &SlotItem,
     rendering: &Rendering<'_>,
@@ -20,7 +20,7 @@ pub(super) fn slot(
                     @let tag = format!("h{}", (*level).clamp(1, 6));
                     (PreEscaped(format!("<{tag}>{}</{tag}>", escape(text))))
                 },
-                SlotContent::Text { annotation, annotation_kind, author, text, citations, review, accepted } => {
+                SlotContent::Text { annotation, annotation_kind, author, text, citations, review, accepted, .. } => {
                     @if let Some(state)=review {p class="review" {(state.label())}}
                     @let shown = slot_text(text, *review, accepted.as_deref());
                     @if *review==Some(polylogue_model::read::PageReview::Rejected) {

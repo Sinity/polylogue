@@ -175,6 +175,7 @@ Configuration exists only where the operator's choice is genuinely open. Deploym
 | the logical day (zone and start) | standalone: deployment; in primary mode, read from Sinex, with no value of Polylogue's own | the operator's day; its meaning is common's [query-language](https://github.com/Sinity/polylogue-sinex-common/blob/master/crates/query-language/README.md) `DaySetting` |
 | the away command, value targets and action commands | deployment: `notices.toml` | which programs may be run or written to |
 | enabled alternates (`reading.alternates`) | `set` | which translations or summaries readers show ([alternates](annotations.md#alternates)) |
+| how the web UI draws a page (`page.look`) | `set` | which arrangement a page opens in ([page view](web-views.md#page-pagename)) |
 | quiet hours and the interrupt budget `notice.interrupts_per_hour` | standalone: `set`; in primary mode Sinex's, applied by Sinex's deliverer | the operator's attention |
 | subscription plans (`plan.<provider>`) | `set` | facts only the operator knows |
 | embedding: `embed.provider` (default `off`), `embed.calls` (default `off`), `embed.model`, `embed.endpoint`, the monthly limit `embed.monthly_limit_usd` (default `2`), a model's free tokens `embed.free_tokens.MODEL` (assumed when unset: the published amount for `voyage-4-large` and `voyage-4-lite`, none for other models), `embed.price_per_mtok` | `set`, by the operator only | where text is sent and what that may cost ([search.md#model-calls](search.md#model-calls), [search.md#spending](search.md#spending)) |

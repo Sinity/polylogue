@@ -150,6 +150,17 @@ pub struct NoteStep {
     /// With as page: how the page enters briefs: off, contents or full (default contents)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brief: Option<String>,
+    /// With as decision: what it was chosen over; repeat it for each one
+    #[schemars(extend("whole_values" = true))]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternatives: Vec<String>,
+    /// With as decision: what it had to respect; repeat it for each one
+    #[schemars(extend("whole_values" = true))]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constraints: Vec<String>,
+    /// With as decision: what would reverse it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverse_if: Option<String>,
     /// With as study: what would count as an answer
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer_shape: Option<String>,

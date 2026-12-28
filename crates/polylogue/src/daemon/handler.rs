@@ -459,7 +459,7 @@ pub(crate) fn answer(
     let started = std::time::Instant::now();
     let timing = std::cell::OnceCell::new();
     let send_until = std::cell::Cell::new(None);
-    let flight = super::execution::flight::Request::start();
+    let mut flight = super::execution::flight::Request::start(caller.channel());
     let request = &scoped(request, caller);
     let mut operation_name = "refused";
     let permit = match daemon.requests.enter() {
@@ -493,7 +493,7 @@ pub(crate) fn answer(
                 timing: &timing,
                 send_until: &send_until,
             };
-            operation.respond(&accepted, &events)
+            flight.run(operation_name, || operation.respond(&accepted, &events))
         }
         Err(failure) => failure.answer(),
     };

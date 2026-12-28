@@ -12,6 +12,12 @@ publish.workspace = true
 name = "polylogue"
 test = false
 
+[features]
+default = ["mimalloc"]
+# Without it the program allocates through the system, where a heap profiler
+# can count (docs/development.md#profiling).
+mimalloc = ["dep:mimalloc"]
+
 [dependencies]
 crossbeam-channel.workspace = true
 command-surface = { workspace = true, features = ["runtime"] }
@@ -21,7 +27,7 @@ web-shell.workspace = true
 maud = "0.27"
 
 rustix.workspace = true
-mimalloc.workspace = true
+mimalloc = { workspace = true, optional = true }
 polylogue-model.workspace = true
 polylogue-sources.workspace = true
 polylogue-store.workspace = true

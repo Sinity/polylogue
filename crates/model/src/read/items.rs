@@ -432,6 +432,9 @@ pub enum SlotContent {
         /// Each place the text cites, with how its source stands now.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         citations: Vec<Citation>,
+        /// What else the annotation records; absent when there is nothing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        facts: Option<Box<StatementFacts>>,
     },
     /// Captured text quoted exactly from its source.
     Excerpt {
@@ -464,6 +467,45 @@ pub enum SlotContent {
     Unsupported { reason: String },
 }
 
+/// What an authored statement records beside its text and citations.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StatementFacts {
+    /// When it was written, if its record says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub written_at: Option<Timestamp>,
+    /// What a decision was chosen over.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternatives: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constraints: Vec<String>,
+    /// What would reverse a decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverse_if: Option<String>,
+    /// What supports the statement as a whole (its `evidence` links).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<Citation>,
+    /// Its typed relations to other annotations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relations: Vec<StatementRelation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StatementRelation {
+    pub role: crate::annotation::LinkRole,
+    pub reference: String,
+}
+
+/// Who wrote the words at a captured place, in which session and when.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CapturedPlace {
+    pub author: ValueState<String>,
+    pub session: String,
+    pub time: TimeValue,
+}
+
 /// One cited place and how it stands at this read, computed from the text
 /// read now against the hash and parser version stored with the citation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -486,6 +528,9 @@ pub struct Citation {
     /// Why a missing source could not be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Where the cited words were written, for a place in a session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<Box<CapturedPlace>>,
 }
 
 /// A live preview uses the reader's scope. A saved result refers to already

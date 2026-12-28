@@ -780,10 +780,12 @@ fn archive_with_log_limit(bytes: u64, hold: Duration) -> TestArchive {
     TestArchive::start(dir, archive, lock)
 }
 
+/// The size of the index's log. SQLite keeps it beside the file that the
+/// `index.db` link names, not beside the link.
 fn log_size(w: &TestArchive) -> u64 {
-    let mut log = w.archive.paths.index_db().into_os_string();
-    log.push("-wal");
-    std::fs::metadata(log).map_or(0, |m| m.len())
+    let index = w.archive.paths.index_db().canonicalize().unwrap();
+    let log = crate::index::file::with_suffix(&index, "-wal");
+    std::fs::metadata(log).unwrap().len()
 }
 
 fn messages_seen(w: &TestArchive) -> usize {
@@ -805,9 +807,9 @@ fn write_apart(w: &TestArchive, names: std::ops::Range<usize>) {
 
 /// A reader on an earlier state of the index log keeps every copy short of
 /// its end. Once the log passes its limit the writer holds back the work
-/// nobody waits for until the reader ends, so the log stays under its limit
-/// and one batch, and is truncated once the reader has gone
-/// (docs/architecture.md, index commits).
+/// nobody waits for until the reader ends, and writes it once the reader has
+/// gone (docs/architecture.md, index commits). It still follows what the
+/// archive commits meanwhile, a few pages for each input.
 #[test]
 fn a_log_past_its_limit_holds_catch_up_until_the_reader_ends() {
     const LIMIT: u64 = 256 << 10;
@@ -817,17 +819,16 @@ fn a_log_past_its_limit_holds_catch_up_until_the_reader_ends() {
     reader
         .execute_batch("BEGIN; SELECT count(*) FROM message;")
         .unwrap();
-    write_apart(&w, 1..30);
-    let held_at = messages_seen(&w);
-    let largest = log_size(&w);
+    write_apart(&w, 1..10);
+    let (written, log) = (messages_seen(&w), log_size(&w));
+    assert!(written < 10, "catch-up was held back: {written} of 10");
+    assert!(log > LIMIT, "the log is past its limit: {log} bytes");
+    write_apart(&w, 10..30);
+    assert_eq!(messages_seen(&w), written, "no held message was written");
+    let followed = (log_size(&w) - log) / 20;
     assert!(
-        held_at < 30,
-        "catch-up was held back: {held_at} of 30 written"
-    );
-    let batch = largest.saturating_sub(LIMIT);
-    assert!(
-        largest < LIMIT + (128 << 10),
-        "the log stays under its limit and one batch: {largest} bytes ({batch} past it)"
+        followed < 32 << 10,
+        "a held input adds only what following the archive writes: {followed} bytes each"
     );
     reader.execute_batch("COMMIT").unwrap();
     drop(reader);
@@ -865,6 +866,99 @@ fn the_writer_goes_on_after_the_hold() {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert!(facts().log.largest_log_bytes > LIMIT);
+    reader.execute_batch("COMMIT").unwrap();
+}
+
+const LIMIT: u64 = 256 << 10;
+
+fn store_waited(w: &TestArchive, name: &str) -> Receiver<Vec<crate::Result<Committed>>> {
+    let sender = w.writer.sender();
+    sender
+        .enqueue_group(group(w, &[name]), Waits::Reader)
+        .unwrap()
+}
+
+/// Stops the log's copy before it begins and writes until the log is past
+/// `LIMIT`; how many inputs that took.
+fn grow_past_the_limit(w: &TestArchive) -> usize {
+    fault::arm("index.log_copy", "", Action::Hold, 0, 1);
+    let mut stored = 0;
+    while log_size(w) <= LIMIT {
+        store_waited(w, &format!("small{stored}"))
+            .recv_timeout(Duration::from_secs(60))
+            .unwrap();
+        stored += 1;
+        assert!(stored < 1_000, "the log grows while its copy is held");
+    }
+    fault::wait_held();
+    stored
+}
+
+/// Tells the writer that a copy ended which a commit had overtaken.
+fn report_overtaken_copy(w: &TestArchive) {
+    w.writer
+        .index
+        .queue
+        .send(IndexWriterMessage::LogCopied(log_copy::Copied {
+            busy: false,
+            log: 1,
+            frames: 1,
+        }))
+        .unwrap();
+}
+
+/// Small files captured one after another are each waited for, so their
+/// commits pass a hold on unwaited work. When one overtook the copy of a log
+/// past its limit, the next copy holds them too, but no longer than
+/// `ALL_HELD`: here that copy does not end, and the rows are written all the
+/// same.
+#[test]
+fn a_copy_after_an_overtaken_one_holds_waited_rows_for_a_moment() {
+    let w = archive_with_log_limit(LIMIT, Duration::from_secs(120));
+    let _release = fault::ReleaseOnDrop;
+    let stored = grow_past_the_limit(&w);
+    let overtaken = std::time::Instant::now();
+    report_overtaken_copy(&w);
+    store_waited(&w, "waited")
+        .recv_timeout(Duration::from_secs(60))
+        .unwrap();
+    let waited = overtaken.elapsed();
+    assert!(fault::held(), "the copy is still running");
+    assert!(waited >= log_copy::ALL_HELD, "held only {waited:?}");
+    assert_eq!(messages_seen(&w), stored + 1);
+
+    fault::release();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while log_size(&w) > LIMIT {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the log was truncated once its copy ended"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Rows held for the log go on after their moment also when copies end and
+/// begin meanwhile, here because a reader keeps each of them short.
+#[test]
+fn waited_rows_held_for_the_log_do_not_wait_for_a_reader() {
+    let w = archive_with_log_limit(LIMIT, Duration::from_secs(120));
+    let _release = fault::ReleaseOnDrop;
+    let stored = grow_past_the_limit(&w);
+    let reader = crate::archive::open_read(&w.archive.paths.index_db()).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT count(*) FROM message;")
+        .unwrap();
+    store_waited(&w, "after the reader")
+        .recv_timeout(Duration::from_secs(60))
+        .unwrap();
+    report_overtaken_copy(&w);
+    let waited = store_waited(&w, "waited");
+    fault::release();
+    waited
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the rows were written while the reader stayed");
+    assert_eq!(messages_seen(&w), stored + 2);
     reader.execute_batch("COMMIT").unwrap();
 }
 

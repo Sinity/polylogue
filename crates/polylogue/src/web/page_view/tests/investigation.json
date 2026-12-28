@@ -1,0 +1,10 @@
+[
+  {"selection": "page:morrow/weekdays", "verb": "note", "as": "page", "text": "Why does “next friday” need a strict mode?"},
+  {"selection": "page:morrow/weekdays", "verb": "note", "as": "finding", "section": "What changed", "text": "On a Friday, “next friday” meant the same day.[^1] The comparison in `weekday_offset()` let zero days through.\n\n[^1]: \"returns the same day instead of a week later\" <message:codex:msg_01a20000a15>"},
+  {"selection": "page:morrow/weekdays", "verb": "note", "as": "finding", "section": "What changed", "text": "Strict mode refuses the phrase instead of guessing.[^1] The author reports that tests and clippy pass.[^2]\n\n[^1]: \"rejects same-day weekday phrases\" <message:codex:msg_01a20000a13>\n\n[^2]: \"Tests and clippy pass\" <message:codex:msg_01a20000a13>"},
+  {"selection": "message:codex:msg_01a20006u2", "verb": "save", "name": "page:morrow/weekdays", "section": "What changed"},
+  {"selection": "page:morrow/weekdays", "verb": "note", "as": "decision", "section": "Decisions", "text": "Relative dates use chrono.[^1]\n\n[^1]: \"let's use chrono, not time\" <message:claude-code:c2000000-0000-4000-8000-000000000013>", "alternatives": ["Stay with the time crate, which the first version used"], "constraints": ["Weekday arithmetic comes from the library"], "reverse_if": "chrono drops its weekday helpers"},
+  {"selection": "page:morrow/weekdays", "verb": "note", "as": "decision", "section": "Decisions", "text": "An ambiguous weekday is refused, not guessed.[^1] The same rule covers dates.[^2]\n\n[^1]: \"rejects ambiguous weekdays\" <message:codex:msg_01a20006u2>\n\n[^2]: \"Refusing by default is least surprising for a library\" <message:chatgpt:68f0a1b2-0007-4000-8000-000000000006>", "alternatives": ["Always mean the week after", "Guess month first, as dateutil does"], "reverse_if": "most callers turn strict mode off"},
+  {"selection": "page:morrow/weekdays", "verb": "note", "as": "question", "section": "Open questions", "text": "Should strict mode become the default?"},
+  {"selection": "page:morrow/weekdays", "verb": "note", "as": "heading", "text": "Paths not taken"}
+]
