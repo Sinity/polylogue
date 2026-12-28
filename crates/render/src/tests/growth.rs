@@ -78,3 +78,63 @@ fn encoding_a_long_document() {
         ],
     );
 }
+
+/// Markdown is not read back: the lines stand here as they must be written.
+fn check_markdown(size: u64, work: &mut Work, encode: impl Fn(&ReadDocument) -> String) {
+    let item = |n| text(&format!("{n} <b>żółć</b> & 😀"));
+    let document = document((0..size).map(item).collect());
+    let encoded = work.measure(|| encode(&document));
+    work.count(OUT_BYTES, encoded.len() as u64);
+    let found: Vec<&str> = encoded
+        .lines()
+        .skip(3)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let expected: Vec<String> = (0..size)
+        .map(|n| format!("{n} &lt;b&gt;żółć&lt;/b&gt; &amp; 😀"))
+        .collect();
+    work.answer(&found, &expected);
+}
+
+fn markdown(document: &ReadDocument) -> String {
+    encode(document, Format::Markdown)
+}
+
+#[test]
+fn encoding_a_long_document_as_markdown() {
+    let family = Family {
+        name: "encode.markdown",
+        size: "items",
+        costs: &[
+            (INSTRUCTIONS, Growth::Linear),
+            (ALLOCATED, Growth::Linear),
+            (OUT_BYTES, Growth::Linear),
+        ],
+    };
+    family.check(
+        |size, work| check_markdown(size, work, markdown),
+        &[
+            Control {
+                name: "encodes the document again for every ten items",
+                fails: Fails::Grows(ALLOCATED),
+                run: &|size, work| {
+                    check_markdown(size, work, |document| {
+                        for _ in 0..size / 10 {
+                            std::hint::black_box(markdown(document));
+                        }
+                        markdown(document)
+                    });
+                },
+            },
+            Control {
+                name: "leaves markup unescaped",
+                fails: Fails::Answers,
+                run: &|size, work| {
+                    check_markdown(size, work, |document| {
+                        markdown(document).replace("&lt;", "<")
+                    });
+                },
+            },
+        ],
+    );
+}

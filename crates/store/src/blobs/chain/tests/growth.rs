@@ -68,14 +68,14 @@ struct Pair {
 }
 
 /// A chain of `size` pieces, and another that repeats it, with one piece
-/// more. With `differs`, the piece three quarters in is another one.
-fn pair(size: u64, differs: bool) -> Pair {
+/// more. The piece `differs` is another one there.
+fn pair(size: u64, differs: Option<u64>) -> Pair {
     let w = Fixture::new(size * PIECE as u64);
     let pieces: Vec<_> = (0..size).map(piece).collect();
     let old_bytes = store(&w, 1, &pieces);
     let mut again = pieces;
-    if differs {
-        again[(size * 3 / 4) as usize][17] ^= 1;
+    if let Some(at) = differs {
+        again[at as usize][17] ^= 1;
     }
     again.push(piece(size));
     let new_bytes = store(&w, 2, &again);
@@ -116,7 +116,7 @@ fn comparing_two_whole_chains() {
     };
     family.check(
         |size, work| {
-            let p = pair(size, true);
+            let p = pair(size, Some(size * 3 / 4));
             let shared = measure(work, &p.w, || p.new.shared_prefix(&p.old, &p.w.store, 0));
             let expected = first_difference(&p.old_bytes, &p.new_bytes);
             work.answer(&shared.unwrap(), &expected);
@@ -126,7 +126,7 @@ fn comparing_two_whole_chains() {
                 name: "starts again from the first byte for each tenth of the chain",
                 fails: Fails::CostsMore(DECODED),
                 run: &|size, work| {
-                    let p = pair(size, true);
+                    let p = pair(size, Some(size * 3 / 4));
                     let shared = measure(work, &p.w, || {
                         for tenth in 1..10 {
                             let part = p.w.load(p.old.length * tenth / 10);
@@ -142,7 +142,7 @@ fn comparing_two_whole_chains() {
                 name: "takes equal lengths for equal bytes",
                 fails: Fails::Answers,
                 run: &|size, work| {
-                    let p = pair(size, true);
+                    let p = pair(size, Some(size * 3 / 4));
                     let shared = measure(work, &p.w, || {
                         p.new.shared_prefix(&p.old, &p.w.store, 0).unwrap();
                         p.old.length.min(p.new.length)
@@ -166,7 +166,7 @@ fn reading_one_append_to_a_long_chain() {
     let expected = |p: &Pair| p.new_bytes[p.old_bytes.len()..].to_vec();
     family.check(
         |size, work| {
-            let p = pair(size, false);
+            let p = pair(size, None);
             let end = p.new.length;
             let read = measure(work, &p.w, || {
                 p.new.read_range(&p.w.store, p.old.length, end)
@@ -177,7 +177,7 @@ fn reading_one_append_to_a_long_chain() {
             name: "reads the chain whole and keeps its end",
             fails: Fails::Grows(DECODED),
             run: &|size, work| {
-                let p = pair(size, false);
+                let p = pair(size, None);
                 let read = measure(work, &p.w, || {
                     let whole = p.new.read_range(&p.w.store, 0, p.new.length).unwrap();
                     whole[p.old.length as usize..].to_vec()
@@ -185,6 +185,86 @@ fn reading_one_append_to_a_long_chain() {
                 work.answer(&read, &expected(&p));
             },
         }],
+    );
+}
+
+#[test]
+fn comparing_the_last_piece_of_a_long_chain() {
+    // An input that grew is compared from near its old end: the bytes
+    // before that are not read.
+    let family = Family {
+        name: "chain.compare-end",
+        size: "extents before the piece compared",
+        costs: &[(INSTRUCTIONS, Growth::Linear), (DECODED, Growth::Constant)],
+    };
+    let last = |size: u64| (size - 1) * PIECE as u64;
+    let check = |size: u64, work: &mut Work, compare: &dyn Fn(&Pair) -> u64| {
+        let p = pair(size, Some(size - 1));
+        let shared = measure(work, &p.w, || compare(&p));
+        work.answer(&shared, &first_difference(&p.old_bytes, &p.new_bytes));
+    };
+    let from = |p: &Pair, start| p.new.shared_prefix(&p.old, &p.w.store, start).unwrap();
+    family.check(
+        |size, work| check(size, work, &|p| from(p, last(size))),
+        &[
+            Control {
+                name: "compares the chains from their start",
+                fails: Fails::Grows(DECODED),
+                run: &|size, work| check(size, work, &|p| from(p, 0)),
+            },
+            Control {
+                name: "takes where it began for the difference",
+                fails: Fails::Answers,
+                run: &|size, work| {
+                    check(size, work, &|p| {
+                        from(p, last(size));
+                        last(size)
+                    });
+                },
+            },
+        ],
+    );
+}
+
+#[test]
+fn reading_one_piece_in_the_middle_of_a_long_chain() {
+    let family = Family {
+        name: "chain.read-middle",
+        size: "extents",
+        costs: &[(INSTRUCTIONS, Growth::Linear), (DECODED, Growth::Constant)],
+    };
+    let check = |size: u64, work: &mut Work, read: &dyn Fn(&Pair, u64, u64) -> Vec<u8>| {
+        let p = pair(size, None);
+        let start = size / 2 * PIECE as u64;
+        let end = start + PIECE as u64;
+        let found = measure(work, &p.w, || read(&p, start, end));
+        let expected = p.new_bytes[start as usize..end as usize].to_vec();
+        work.answer(&found, &expected);
+    };
+    let range = |p: &Pair, start, end| p.new.read_range(&p.w.store, start, end).unwrap();
+    family.check(
+        |size, work| check(size, work, &range),
+        &[
+            Control {
+                name: "reads what is before the piece too",
+                fails: Fails::Grows(DECODED),
+                run: &|size, work| {
+                    check(size, work, &|p, start, end| {
+                        range(p, 0, end)[start as usize..].to_vec()
+                    });
+                },
+            },
+            Control {
+                name: "reads the piece after it",
+                fails: Fails::Answers,
+                run: &|size, work| {
+                    let next = PIECE as u64;
+                    check(size, work, &|p, start, end| {
+                        range(p, start + next, end + next)
+                    });
+                },
+            },
+        ],
     );
 }
 
@@ -201,7 +281,7 @@ mod by_instructions {
         };
         family.check(
             |size, work| {
-                let p = pair(size, false);
+                let p = pair(size, None);
                 let read = measure(work, &p.w, || {
                     let mut bytes = Vec::new();
                     let mut reader = p.new.reader(Arc::clone(&p.w.store));
@@ -214,7 +294,7 @@ mod by_instructions {
                     name: "looks each extent up in a new snapshot",
                     fails: Fails::Grows(INSTRUCTIONS),
                     run: &|size, work| {
-                        let p = pair(size, false);
+                        let p = pair(size, None);
                         let read = measure(work, &p.w, || {
                             let mut bytes = Vec::new();
                             for start in (0..p.new.length).step_by(PIECE) {
@@ -230,7 +310,7 @@ mod by_instructions {
                     name: "reads each extent from the start of its blob",
                     fails: Fails::Answers,
                     run: &|size, work| {
-                        let p = pair(size, false);
+                        let p = pair(size, None);
                         p.w.conn
                             .execute("UPDATE inputs.extent SET blob_offset=0", [])
                             .unwrap();

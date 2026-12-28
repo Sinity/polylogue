@@ -147,6 +147,74 @@ fn resolving_one_session_among_many() {
     );
 }
 
+/// Resolves the last of `size` sessions, each of which continues the one
+/// before it.
+fn resolve_deep(
+    size: u64,
+    work: &mut Work,
+    resolve: impl Fn(&Connection, SessionPk) -> SessionLineage,
+) {
+    let mut f = WriterArchive::new();
+    let name = |n: u64| format!("test:{n}");
+    let output = Output {
+        sessions: (0..size).map(|n| session(&name(n))).collect(),
+        links: (1..size)
+            .map(|n| link(LinkKind::Continuation, &name(n - 1), &name(n)))
+            .collect(),
+        ..Output::default()
+    };
+    f.write_output("input-chain", "claude-code", "/p/chain", output, 1);
+    let conn = db(&f);
+    let last = "SELECT pk FROM session WHERE id=?1";
+    let pk: SessionPk = conn
+        .query_row(last, [name(size - 1)], |r| r.get(0))
+        .unwrap();
+    let (found, steps) = work.measure(|| crate::fixture::steps(&conn, |conn| resolve(conn, pk)));
+    work.count(STEPS, steps);
+    work.answer(&found, &rooted(&name(0), size - 1));
+}
+
+#[test]
+fn resolving_a_session_with_many_ancestors() {
+    // Each step also copies the path walked so far, to find a cycle. Steps
+    // do not count those bytes, which grow with the square of the depth.
+    let family = Family {
+        name: "lineage.depth",
+        size: "sessions from the root to the one resolved",
+        costs: &[(STEPS, Growth::Linear)],
+    };
+    family.check(
+        |size, work| resolve_deep(size, work, compute),
+        &[
+            Control {
+                name: "resolves each ancestor too",
+                fails: Fails::Grows(STEPS),
+                run: &|size, work| {
+                    resolve_deep(size, work, |conn, pk| {
+                        let mut all = conn.prepare("SELECT pk FROM session").unwrap();
+                        let each = all.query_map([], |r| r.get::<_, SessionPk>(0)).unwrap();
+                        for ancestor in each {
+                            compute(conn, ancestor.unwrap());
+                        }
+                        compute(conn, pk)
+                    });
+                },
+            },
+            Control {
+                name: "does not count the root",
+                fails: Fails::Answers,
+                run: &|size, work| {
+                    resolve_deep(size, work, |conn, pk| {
+                        let mut found = compute(conn, pk);
+                        found.depth = found.depth.map(|depth| depth - 1);
+                        found
+                    });
+                },
+            },
+        ],
+    );
+}
+
 /// Statements of one spawn: `size` calls, each stated alike by two inputs,
 /// the later first, and one statement of where the child branched off.
 fn spawn_statements(size: u64) -> Vec<LinkStatement> {
