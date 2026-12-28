@@ -1,0 +1,34 @@
+{
+  "sessions": [
+    {
+      "id": "codex-cloud:task_e_synthetic_items",
+      "kind": "main",
+      "title": "Answer a review comment",
+      "messages": [
+        {
+          "id": "codex-cloud:turn-request",
+          "role": "user",
+          "at": null,
+          "parent": null,
+          "text": "Address the review comment."
+        },
+        {
+          "id": "codex-cloud:turn-answer",
+          "role": "assistant",
+          "at": null,
+          "parent": "codex-cloud:turn-request",
+          "text": "Named the constant."
+        }
+      ]
+    }
+  ],
+  "counts": {
+    "records": 1,
+    "used": {
+      "task": 1
+    },
+    "skipped": {},
+    "unreadable": {}
+  },
+  "unknown_kinds": 0
+}

@@ -134,7 +134,7 @@ The opening `type` field identifies a Grok CLI `chat_history.jsonl` even when it
 - System prompt revisions and extension context keep their native metadata. Compaction entries carry a context boundary and its summary. Context edits, labels and extension state are events. Unknown entry types and message roles are reported as unreadable records, with their payloads and tree positions kept.
 - Pi RPC `get_state` returns the session ID and native file path when a session persists. `get_entries` returns the session entries, including their IDs. Streaming deltas and runs started with `--no-session` supply no persisted session evidence.
 
-**Other producers.** Claude Code web runs are their own origin, `claude-code-web`, once a real transcript file exists. Codex Cloud tasks are origin `codex-cloud` with their own ID namespace (`task_e_…`), from `codex.json` in ChatGPT exports and from the extension.
+**Other producers.** Claude Code web runs are their own origin, `claude-code-web`, once a real transcript file exists. Codex Cloud tasks are origin `codex-cloud` with their own ID namespace (`task_e_…`), from `codex.json` in ChatGPT exports and from the extension. The provider's tasks, turns and items state no time, so these sessions have no start and no last activity, and a time filter does not select them. An item without `content` is a block of its own in item order: a pull request or review comment given to the run, or the pull request it wrote, is kept as stated facts and is not the turn's prose. Diffs, patches and file bodies give their size there; the values stay in the stored export.
 
 ## Side files
 

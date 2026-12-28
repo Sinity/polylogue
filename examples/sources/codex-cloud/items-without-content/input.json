@@ -1,0 +1,61 @@
+[
+ {
+  "id": "task_e_synthetic_items",
+  "title": "Answer a review comment",
+  "archived": false,
+  "turns": [
+   {
+    "id": "turn-request",
+    "role": "user",
+    "input_items": [
+     {
+      "title": "Bound the retry loop",
+      "body": "The loop had no limit.",
+      "base_ref": "main",
+      "head_ref": "bound-retry"
+     },
+     {
+      "path": "src/retry.rs",
+      "side": "RIGHT",
+      "line": 12,
+      "body": "Name this constant."
+     },
+     {
+      "type": "message",
+      "role": "user",
+      "content": [
+       {
+        "content_type": "text",
+        "text": "Address the review comment."
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "id": "turn-answer",
+    "role": "assistant",
+    "previous_turn_id": "turn-request",
+    "branch": "main",
+    "turn_status": "completed",
+    "output_items": [
+     {
+      "content": [
+       {
+        "content_type": "text",
+        "text": "Named the constant."
+       }
+      ]
+     },
+     {
+      "pr_title": "Name the retry limit",
+      "pr_message": "Names the constant.",
+      "output_diff": "-3\n+LIMIT\n",
+      "pre_apply_patch": "-3\n+LIMIT\n",
+      "files": []
+     }
+    ]
+   }
+  ]
+ }
+]
