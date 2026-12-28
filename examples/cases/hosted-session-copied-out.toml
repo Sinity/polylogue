@@ -33,7 +33,10 @@ json_lines = [
 
 [[way]]
 name = "each copy imported again, the older one last"
-steps = [{ import = "second copy" }, { import = "first copy" }, { import = "second copy" }, { import = "first copy" }]
+steps = [
+  { import = "second copy" }, { import = "first copy" }, { import = "second copy" }, { import = "first copy" },
+  { write = { file = "local copy" } },
+]
 
 [[way]]
 name = "the local copy is there first"
