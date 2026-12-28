@@ -101,7 +101,19 @@ impl Find {
 }
 
 impl Units {
+    /// What a slice copies whole.
     pub fn of(census: &Census, hub: usize) -> Self {
+        Self::connected(census, hub, true)
+    }
+
+    /// Sessions whose values depend on each other. One file stating many
+    /// unrelated sessions, such as a dataset's single JSONL, has to be
+    /// copied whole but does not make its sessions one observation.
+    pub fn families(census: &Census, hub: usize) -> Self {
+        Self::connected(census, hub, false)
+    }
+
+    fn connected(census: &Census, hub: usize, with_hub: bool) -> Self {
         let session_index: HashMap<&str, usize> = census
             .sessions
             .iter()
@@ -192,7 +204,7 @@ impl Units {
             }
         }
         for s in 0..n {
-            if let (false, Some((_, i))) = (joined[s], best_hub[s]) {
+            if let (true, false, Some((_, i))) = (with_hub, joined[s], best_hub[s]) {
                 find.join(node(i), s);
             }
         }
