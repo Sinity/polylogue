@@ -159,7 +159,9 @@ pub(crate) fn import_answer(
     } else {
         Answer::degraded(report, missing)
     };
-    if already_stored && matches!(answer.outcome, Outcome::Ok(_)) {
+    if dry_run {
+        answer = answer.with_note("Dry run. No new bytes or sessions were stored.");
+    } else if already_stored && matches!(answer.outcome, Outcome::Ok(_)) {
         answer = answer.with_note("Everything named was already stored.");
     }
     answer

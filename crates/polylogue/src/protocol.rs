@@ -232,7 +232,13 @@ pub mod import {
     #[serde(untagged)]
     pub enum Answer {
         Page(Box<super::line::LineAnswer>),
-        Files(Box<polylogue_engine::ImportReport>),
+        Files {
+            /// The path lists describe what an import would do. No new bytes or sessions were stored.
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            dry_run: bool,
+            #[serde(flatten)]
+            report: Box<polylogue_engine::ImportReport>,
+        },
         Provider(crate::protocol::browser::ImportJobAnswer),
     }
 }
