@@ -28,7 +28,7 @@ fn a_pack_carries_sessions_and_notes_to_another_archive() {
     assert_eq!(again.status.code(), Some(2), "{again:?}");
     drop(daemon);
 
-    let _daemon = start_daemon(&second);
+    let _daemon: Daemon = start_daemon(&second);
     let damaged = dir.path().join("damaged.pack");
     let mut bytes = std::fs::read(&pack).unwrap();
     let middle = bytes.len() / 2;
