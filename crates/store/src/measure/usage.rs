@@ -491,8 +491,11 @@ fn unpriced_responses(
 pub fn unpriced_models_since(reader: &Reader<'_>, since: i64) -> Result<Vec<UnpricedModel>> {
     unpriced_responses(
         reader,
-        "m.at >= ?1 AND m.model IS NOT NULL AND m.duplicate_of IS NULL
-         AND m.role = 'assistant' AND m.written_by = 'model'",
+        &format!(
+            "m.at >= ?1 AND m.model IS NOT NULL AND m.role = 'assistant'
+             AND m.written_by = 'model' AND {}",
+            crate::session_sql::counted_once("m")
+        ),
         &[rusqlite::types::Value::Integer(since)],
     )
 }

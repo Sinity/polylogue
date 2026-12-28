@@ -1808,6 +1808,23 @@ impl Compiler<'_> {
                         expression_reads(argument, &mut |name| input.reads_output(name))
                     })
             });
+            // One response counts once, however many copies of its session
+            // hold it. The messages of each copy are rows all the same.
+            let once = unit_rows
+                .as_ref()
+                .filter(|rows| {
+                    aggregate.arguments.iter().any(|argument| {
+                        expression_reads(argument, &mut |name| {
+                            input
+                                .measure_field(name)
+                                .is_some_and(|field| rows.unit.measures_response(field))
+                        })
+                    })
+                })
+                .map(|rows| {
+                    let copied = crate::session_sql::counted_in_another_copy(&rows.a.m);
+                    format!("NOT {copied}")
+                });
             let values_for_aggregate = self.agg_with(
                 aggregate,
                 at,
@@ -1820,6 +1837,7 @@ impl Compiler<'_> {
                 },
                 evidence,
                 rows_count,
+                once.as_deref(),
             )?;
             for (index, (name, expression, kind)) in values_for_aggregate.into_iter().enumerate() {
                 let evidence = index != 0;

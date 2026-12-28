@@ -62,14 +62,14 @@ impl<'a> Compiler<'a> {
     }
 
     pub(super) fn has_aggregate_evidence(unit: Unit, field: &str) -> bool {
-        if unit.response_token_total(field) {
+        if unit.response_token_total(field) || unit.measures_response(field) {
             return true;
         }
         match unit {
             Unit::Sessions => {
                 session_derivation(field).is_some() || matches!(field, "cost" | "tree_cost")
             }
-            Unit::Turns | Unit::Orders | Unit::Messages => field == "cost",
+            Unit::Turns | Unit::Orders => field == "cost",
             _ => false,
         }
     }
@@ -165,7 +165,8 @@ impl<'a> Compiler<'a> {
     }
 
     /// One aggregate's columns: its value, then what qualifies it.
-    /// `rows_count` counts the rows entering the grouping.
+    /// `rows_count` counts the rows entering the grouping, and `only` is the
+    /// condition a row meets to enter this aggregate, when some do not.
     pub(super) fn agg_with<F>(
         &mut self,
         f: &Aggregate,
@@ -173,6 +174,7 @@ impl<'a> Compiler<'a> {
         field: &mut F,
         evidence: Option<(&RowContext, &str)>,
         rows_count: &str,
+        only: Option<&str>,
     ) -> Result<Vec<(String, String, ColKind)>, QueryError>
     where
         F: FnMut(&mut Self, &str, usize) -> Result<(String, ColKind), QueryError>,
@@ -207,21 +209,22 @@ impl<'a> Compiler<'a> {
                 scalar(*kind, &argument.column(), at)?;
             }
         }
+        let only = only.map_or_else(String::new, |rows| format!(" FILTER (WHERE {rows})"));
         let value = |sql: String, kind| Self::display_value(&sql, kind);
         let (sql, result_kind) = match &f.function {
-            AggregateFunction::Count => (format!("count({expr})"), ColKind::Number),
+            AggregateFunction::Count => (format!("count({expr}){only}"), ColKind::Number),
             AggregateFunction::CountDistinct => {
-                (format!("count(DISTINCT {expr})"), ColKind::Number)
+                (format!("count(DISTINCT {expr}){only}"), ColKind::Number)
             }
             AggregateFunction::Sum if kind == ColKind::Money => {
-                (format!("pl_money_sum({expr})"), kind)
+                (format!("pl_money_sum({expr}){only}"), kind)
             }
             // A sum over no rows is 0; a sum whose members are all unknown
             // stays unknown and the unknown count says so.
             AggregateFunction::Sum => (
                 value(
                     format!(
-                        "CASE WHEN count(*) = 0 THEN 0 ELSE pl_finite_aggregate(sum({expr}), count({expr})) END"
+                        "CASE WHEN count(*){only} = 0 THEN 0 ELSE pl_finite_aggregate(sum({expr}){only}, count({expr}){only}) END"
                     ),
                     kind,
                 ),
@@ -229,26 +232,27 @@ impl<'a> Compiler<'a> {
             ),
             // An average amount is integer nano-USD, rounded once.
             AggregateFunction::Avg if kind == ColKind::Money => {
-                (format!("pl_money_avg({expr})"), kind)
+                (format!("pl_money_avg({expr}){only}"), kind)
             }
             AggregateFunction::Avg => (
                 value(
-                    format!("pl_finite_aggregate(avg({expr}), count({expr}))"),
+                    format!("pl_finite_aggregate(avg({expr}){only}, count({expr}){only})"),
                     kind,
                 ),
                 kind,
             ),
-            AggregateFunction::Min => (value(format!("min({expr})"), kind), kind),
-            AggregateFunction::Max => (value(format!("max({expr})"), kind), kind),
+            AggregateFunction::Min => (value(format!("min({expr}){only}"), kind), kind),
+            AggregateFunction::Max => (value(format!("max({expr}){only}"), kind), kind),
             // The percentile aggregate ranks floats; an amount comes back as
             // integer nano-USD.
             // Amounts rank as integers, so every nano-USD stays exact.
             AggregateFunction::Percentile(p) if kind == ColKind::Money => {
-                (format!("pl_integer_percentile({expr}, {p})"), kind)
+                (format!("pl_integer_percentile({expr}, {p}){only}"), kind)
             }
-            AggregateFunction::Percentile(p) => {
-                (value(format!("pl_percentile({expr}, {p})"), kind), kind)
-            }
+            AggregateFunction::Percentile(p) => (
+                value(format!("pl_percentile({expr}, {p}){only}"), kind),
+                kind,
+            ),
             AggregateFunction::Covered => {
                 let (end, end_kind) = &inputs[1];
                 let duration = |kind| matches!(kind, ColKind::Duration | ColKind::DurationSeconds);
@@ -264,12 +268,12 @@ impl<'a> Compiler<'a> {
                     kind
                 };
                 (
-                    value(format!("pl_union_length({expr}, {end})"), result_kind),
+                    value(format!("pl_union_length({expr}, {end}){only}"), result_kind),
                     result_kind,
                 )
             }
             AggregateFunction::Correlation => (
-                format!("pl_correlation({expr}, {})", inputs[1].0),
+                format!("pl_correlation({expr}, {}){only}", inputs[1].0),
                 ColKind::Number,
             ),
             // Its operand is a condition, not an argument: the relation
@@ -278,7 +282,7 @@ impl<'a> Compiler<'a> {
                 return Err(not_built("a share outside an aggregate stage"));
             }
             AggregateFunction::Histogram => (
-                format!("pl_histogram({expr}, '{}')", column_kind_name(kind)),
+                format!("pl_histogram({expr}, '{}'){only}", column_kind_name(kind)),
                 ColKind::Json,
             ),
         };
@@ -287,7 +291,11 @@ impl<'a> Compiler<'a> {
             if let Expression::Field { .. } = argument {
                 let name = format!("unknown_{}", argument.column());
                 if !out.iter().skip(1).any(|(prior, _, _)| prior == &name) {
-                    out.push((name, format!("count(*) - count({sql})"), ColKind::Number));
+                    out.push((
+                        name,
+                        format!("count(*){only} - count({sql}){only}"),
+                        ColKind::Number,
+                    ));
                 }
             }
         }

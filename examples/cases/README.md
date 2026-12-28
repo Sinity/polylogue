@@ -84,5 +84,7 @@ without facts are errors.
   `notes` (`"ABOUT: TEXT"`) and `briefs` (`"SESSION: TEXT"`) list what was
   authored, in the order of its time.
 - `[[facts.session]]`: `id` and any of `title`, `texts`, `with_parents`,
-  `events`.
+  `events` and `responses` (how many its own usage sums).
 - `[facts.counts]`: `messages`, `tool_calls`, `events`.
+- `[facts.usage]`: what `measure usage` sums over every session, `responses`,
+  `input_tokens`, `output_tokens` and `api_cost_nusd` (in nano-USD).

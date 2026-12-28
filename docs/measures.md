@@ -252,7 +252,7 @@ Two parts are joined when a query reads, because one change would otherwise rewr
 
   | Population | Contents |
   |---|---|
-  | `own` (default) | each recorded response once across the archive: the shown version only (`duplicate_of` NULL), on and off the active path |
+  | `own` (default) | each recorded response once across the archive: the shown version only (`duplicate_of` NULL), on and off the active path, in one [copy of a cloud session](#copies-of-a-cloud-session) |
   | `with_parents` | the responses in one session's [composed transcript](transcripts.md#composed-transcripts), each once, on and off the active path. Never sum this population across sessions |
   | `tree` | a session's own responses plus those of every session below it through `spawn` links |
   | `recorded_reports` | usage a source reports without naming its response (Codex `token_count`); its own unit and denominator: validated, unconfirmed and untimed reports |
@@ -268,6 +268,15 @@ Two parts are joined when a query reads, because one change would otherwise rewr
 - `measure responses` lists the responses `measure usage` sums over the same selection and bounds, one row each (ID, session, time, model, tokens per token kind, API-equivalent and provider-reported cost), in time order with untimed responses last, paged like any listing; `responses:MODEL` narrows the rows to one model and `responses:unknown` to responses naming none.
 - `measure usage` returns: population, `timed_by`, sessions, responses (known, and items with unknown boundaries), tokens per token kind (known, and unknown responses), money by kind and by model, unpriced models with counts and the reason ([unpriced responses](#unpriced-responses)), recorded reports, the price catalog hash and label, and untimed items.
 - A provider's own total for a child (Claude `toolUseResult.totalTokens`) is kept for comparison only and is never added. A token kind the provider does not charge is NULL, adds nothing and does not make the response partial (`n/a`).
+
+#### Copies of a cloud session
+
+A cloud session can be in the archive more than once: the transcript copied out of its VM, and each copy `claude --teleport` wrote ([capture.md](capture.md#live-origins)). Copied records that keep their UUIDs are one message each, stored once. A copy that gives its records other UUIDs holds other messages, and its responses are found again by the provider's name for a response (`message.id`, else `requestId`).
+
+- **Which sessions are compared.** Only sessions connected by the pages they state (`session_url`). Equal text, titles, times or model names connect nothing.
+- **Which copy counts a response.** A record marked `remoteSourced` (copied out of the cloud) gives way to one without the mark; then the earlier time, the session ID and the message ID decide. The order of arrival changes nothing.
+- **What the rule covers.** Every token and cost figure: `measure usage`, `responses`, `daily` and `outlook`, the fields of sessions, turns and orders, and aggregates over messages. Each copy keeps its messages and is read whole, so a count of messages holds the rows of every copy.
+- It is decided when a figure is read, and nothing of it is stored. A session that shares its page is priced from its messages rather than from `session_tokens`.
 
 ### The price catalog
 

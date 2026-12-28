@@ -11,7 +11,7 @@ mod runner;
 #[cfg(test)]
 mod tests;
 
-pub use facts::{CountFacts, Facts, SessionFacts};
+pub use facts::{CountFacts, Facts, SessionFacts, UsageFacts};
 pub use runner::runner_age;
 
 use crate::authored::Authored;

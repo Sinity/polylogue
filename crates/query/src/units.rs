@@ -18,6 +18,22 @@ impl Unit {
         }
     }
 
+    /// Whether this field measures the model response a message states. An
+    /// aggregate over messages counts one response once, however many copies
+    /// of its session hold it.
+    pub fn measures_response(self, field: &str) -> bool {
+        self == Unit::Messages
+            && matches!(
+                field,
+                "cost"
+                    | "input_tokens"
+                    | "output_tokens"
+                    | "reasoning_tokens"
+                    | "cache_read_tokens"
+                    | "cache_write_tokens"
+            )
+    }
+
     /// Every unit, in the registry's order.
     pub fn all() -> impl Iterator<Item = Unit> {
         crate::units::UNITS.iter().map(|s| s.unit)

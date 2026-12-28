@@ -3,6 +3,7 @@
 
 use crate::{ClaudeHome, authored};
 use polylogue_model::{Message, SessionId};
+use polylogue_store::measure::Selection;
 use serde::Deserialize;
 use std::fmt::Display;
 
@@ -22,6 +23,8 @@ pub struct Facts {
     pub briefs: Option<Stated<Vec<String>>>,
     #[serde(default)]
     pub counts: CountFacts,
+    #[serde(default)]
+    pub usage: UsageFacts,
 }
 
 /// One session. A fact left out is not checked.
@@ -36,6 +39,20 @@ pub struct SessionFacts {
     pub with_parents: Option<Stated<Vec<String>>>,
     /// The kinds of its events, in order. A repeated event is there twice.
     pub events: Option<Stated<Vec<String>>>,
+    /// How many responses its own usage sums.
+    pub responses: Option<Stated<i64>>,
+}
+
+/// What `measure usage` sums over every session. A figure left out is not
+/// checked.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageFacts {
+    pub responses: Option<Stated<i64>>,
+    pub input_tokens: Option<Stated<i64>>,
+    pub output_tokens: Option<Stated<i64>>,
+    /// The API-equivalent cost in nano-USD.
+    pub api_cost_nusd: Option<Stated<i64>>,
 }
 
 /// Exact numbers of rows. A count left out is not checked.
@@ -81,6 +98,7 @@ impl Facts {
                     && s.texts.is_none()
                     && s.with_parents.is_none()
                     && s.events.is_none()
+                    && s.responses.is_none()
             })
             .map(|s| format!("the facts of {} state nothing", s.id))
     }
@@ -101,15 +119,22 @@ impl Facts {
             if let Some(title) = &mut session.title {
                 title.locate(text);
             }
+            if let Some(responses) = &mut session.responses {
+                responses.locate(text);
+            }
         }
         for fact in [&mut self.notes, &mut self.briefs].into_iter().flatten() {
             fact.locate(text);
         }
-        let counts = &mut self.counts;
+        let (counts, usage) = (&mut self.counts, &mut self.usage);
         let counts = [
             &mut counts.messages,
             &mut counts.tool_calls,
             &mut counts.events,
+            &mut usage.responses,
+            &mut usage.input_tokens,
+            &mut usage.output_tokens,
+            &mut usage.api_cost_nusd,
         ];
         for count in counts.into_iter().flatten() {
             count.locate(text);
@@ -155,6 +180,7 @@ impl Facts {
             list("the briefs sent", fact.line(), fact.value(), &shown)
         })
         .or_else(|| self.counts.first_difference(home))
+        .or_else(|| self.usage.first_difference(home))
     }
 }
 
@@ -191,7 +217,50 @@ impl SessionFacts {
                 let kinds: Vec<_> = events.into_iter().map(|event| event.kind).collect();
                 list(&what("the events"), fact.line(), fact.value(), &kinds)
             })
+            .or_else(|| {
+                let fact = self.responses.as_ref()?;
+                let session = home.count(&format!(
+                    "SELECT pk AS n FROM session WHERE id = '{}'",
+                    self.id
+                ));
+                let shown = usage(home, &Selection::one(session));
+                number(
+                    &what("the responses counted"),
+                    fact,
+                    Some(shown.known_response_messages as i64),
+                )
+            })
     }
+}
+
+impl UsageFacts {
+    fn first_difference(&self, home: &ClaudeHome) -> Option<Difference> {
+        let facts = [
+            &self.responses,
+            &self.input_tokens,
+            &self.output_tokens,
+            &self.api_cost_nusd,
+        ];
+        if facts.iter().all(|fact| fact.is_none()) {
+            return None;
+        }
+        let shown = usage(home, &Selection::default());
+        [
+            ("responses", Some(shown.known_response_messages as i64)),
+            ("input tokens", Some(shown.tokens.input.tokens as i64)),
+            ("output tokens", Some(shown.tokens.output.tokens as i64)),
+            ("nano-USD at API prices", shown.api_cost.known.map(|c| c.0)),
+        ]
+        .into_iter()
+        .zip(facts)
+        .find_map(|((name, shown), fact)| {
+            number(&format!("the {name} of all usage"), fact.as_ref()?, shown)
+        })
+    }
+}
+
+fn usage(home: &ClaudeHome, selection: &Selection) -> polylogue_store::measure::UsageMeasure {
+    home.read(|reader| polylogue_store::measure::usage(reader, selection))
 }
 
 impl CountFacts {
@@ -203,18 +272,20 @@ impl CountFacts {
         ]
         .into_iter()
         .find_map(|(fact, table)| {
-            let fact = fact.as_ref()?;
             let shown = home.count(&format!("SELECT count(*) AS n FROM {table}"));
-            (shown != *fact.value()).then(|| {
-                differs(
-                    &format!("the number of {table} rows"),
-                    fact.line(),
-                    Some(fact.value()),
-                    Some(&shown),
-                )
-            })
+            number(
+                &format!("the number of {table} rows"),
+                fact.as_ref()?,
+                Some(shown),
+            )
         })
     }
+}
+
+/// `shown` is `None` when the archive knows no such number.
+fn number(what: &str, fact: &Stated<i64>, shown: Option<i64>) -> Option<Difference> {
+    (shown != Some(*fact.value()))
+        .then(|| differs(what, fact.line(), Some(fact.value()), shown.as_ref()))
 }
 
 impl<T> Stated<T> {

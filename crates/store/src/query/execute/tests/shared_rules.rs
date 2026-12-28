@@ -160,6 +160,109 @@ fn token_totals_distinguish_partial_complete_and_absent_responses() {
     }
 }
 
+/// A copy of the cloud session on one page: its prompt, then `responses` as
+/// the provider's name for each, its model and its input and output tokens,
+/// under message IDs of the copy's own.
+fn copied_out(session: &str, responses: &[(&str, &str, u64, u64)]) -> polylogue_model::Output {
+    let id = SessionId::parse(session).unwrap();
+    let mut page = event(session, polylogue_model::SESSION_URL_EVENT, 1_000, None);
+    page.data = serde_json::json!({"url": "https://claude.ai/code/session_01SyntheticTwoCopies01"});
+    let mut messages = vec![crate::fixture::writer::row(
+        0,
+        prompt(session, &format!("{session}-prompt"), 1_000),
+    )];
+    for (n, (name, model, input, output)) in responses.iter().enumerate() {
+        let mut stated = response(
+            &format!("{session}-{name}"),
+            &format!("{session}-prompt"),
+            model,
+            *input,
+            *output,
+        );
+        stated.session = id.clone();
+        stated.at = polylogue_model::Timestamp::from_unix_ms(2_000 + n as i64);
+        messages.push(polylogue_model::MessageRow {
+            response: Some((*name).into()),
+            ..crate::fixture::writer::row(1 + n as u64, stated)
+        });
+    }
+    polylogue_model::Output {
+        sessions: vec![Session::new(id, SessionKind::Main)],
+        events: vec![page.into()],
+        messages,
+        ..Default::default()
+    }
+}
+
+/// Two copies of a cloud session name its messages differently, and every
+/// unit's total still holds each response of the model once.
+#[test]
+fn a_response_that_two_copies_of_a_session_hold_is_in_every_total_once() {
+    const PRICED: &str = "claude-3-haiku-20240307";
+    let shared = [
+        ("msg-shared", PRICED, 4, 2),
+        ("msg-unpriced", "synthetic-unpriced", 1, 9),
+    ];
+    let later = [shared[0], shared[1], ("msg-later", PRICED, 8, 1)];
+    let mut copies = [
+        ("test:copy-a", copied_out("test:copy-a", &shared)),
+        ("test:copy-b", copied_out("test:copy-b", &later)),
+    ];
+    for _ in 0..2 {
+        copies.reverse();
+        let mut f = WriterArchive::new();
+        for (name, copy) in &copies {
+            f.write_output(name, "test", &format!("/{name}.jsonl"), copy.clone(), 4);
+        }
+        let pool = f.reads().unwrap();
+        let r = pool.reader().unwrap();
+        for unit in ["sessions", "turns", "messages"] {
+            let total = &group_rows(
+                &r,
+                &format!("{unit} | agg sum(cost), sum(input_tokens), sum(output_tokens)"),
+            )[0];
+            // 3 500 nano-USD for the shared response and 3 250 for the later
+            // one; the third has no price.
+            assert_eq!(total["sum_cost"], 0.000_006_75, "{unit}: {total}");
+            assert_eq!(total["unpriced_cost"], 1, "{unit}: {total}");
+            assert_eq!(total["sum_input_tokens"], 13, "{unit}: {total}");
+            assert_eq!(total["sum_output_tokens"], 12, "{unit}: {total}");
+        }
+        // Every message of both copies is still a row, and what no price is
+        // known for is said of the responses counted alone.
+        let rows = &group_rows(
+            &r,
+            "messages where role:assistant | agg count(), avg(input_tokens), min(cost)",
+        )[0];
+        assert_eq!(rows["count"], 5, "{rows}");
+        assert_eq!(rows["unknown_cost"], 1, "{rows}");
+        assert_eq!(rows["min_cost"], 0.000_003_25, "{rows}");
+        // (4 + 1 + 8) over three responses.
+        assert_eq!(rows["avg_input_tokens"], 13.0 / 3.0, "{rows}");
+        // The copy whose ID comes first counts what both hold.
+        let mut opts = options();
+        opts.page_size = Some(20);
+        opts.fields = ["id", "cost", "unpriced_responses", "cost_complete"]
+            .map(str::to_owned)
+            .to_vec();
+        let sessions = r
+            .query_page(
+                &crate::query::compile("sessions | sort by id", &opts).unwrap(),
+                None,
+            )
+            .unwrap()
+            .rows;
+        let shown = |n: usize| {
+            opts.fields
+                .iter()
+                .map(|field| sessions[n][field].clone())
+                .collect::<Value>()
+        };
+        assert_eq!(shown(0), serde_json::json!(["test:copy-a", 3_500, 1, 0]));
+        assert_eq!(shown(1), serde_json::json!(["test:copy-b", 3_250, 0, 1]));
+    }
+}
+
 #[test]
 fn a_one_turn_session_costs_what_its_turn_costs() {
     // The built-in price of this model: 250 nano-USD an input token, 1 250
