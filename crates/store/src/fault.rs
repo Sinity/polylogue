@@ -27,6 +27,7 @@ pub const DECLARED_POINTS: &[&str] = &[
     "index.after_suffix",
     "index.install.after_rename",
     "index.install.before_rename",
+    "index.log_copy",
     "index.new.before_reading",
     "index.new.finished",
     "loop.summaries_pending",

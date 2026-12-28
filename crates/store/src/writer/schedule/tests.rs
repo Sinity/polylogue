@@ -78,6 +78,26 @@ fn each_source_goes_when_its_time_has_come() {
             Choice::Queue(Some((at(1), Own::CommitBatch))),
         ),
         (
+            "a copy holds everything back for a moment",
+            State {
+                copy_until: Some(at(9)),
+                all_held_until: Some(at(1)),
+                held_back: true,
+                ..state
+            },
+            Choice::Queue(Some((at(1), Own::Release))),
+        ),
+        (
+            "what somebody waits for goes on after that moment",
+            State {
+                copy_until: Some(at(9)),
+                all_held_until: Some(now),
+                held_back: true,
+                ..state
+            },
+            Choice::Now(Own::Release),
+        ),
+        (
             "a copy takes too long",
             State {
                 copy_until: Some(now),
