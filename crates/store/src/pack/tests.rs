@@ -81,6 +81,25 @@ fn held(w: &WriterArchive) -> Vec<String> {
     .collect()
 }
 
+/// The commits each file of the archive has made.
+fn commits(w: &WriterArchive) -> Vec<(i64, i64)> {
+    let paths = w.archive.paths();
+    [paths.inputs_db(), paths.authored_db()]
+        .iter()
+        .map(|file| {
+            crate::archive::open_read(file)
+                .unwrap()
+                .query_row(
+                    "SELECT (SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'commit_number'),
+                         count(*) FROM commit_identity",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap()
+        })
+        .collect()
+}
+
 #[test]
 fn every_vector_has_the_outcome_written_for_it() {
     for (name, case) in cases() {
@@ -156,7 +175,8 @@ fn export(w: &WriterArchive, name: &str, since: &[&PathBuf]) -> PathBuf {
     path
 }
 
-/// What [`held`] shows beside which packs it came by.
+/// What [`held`] shows beside which packs it came by. The record of a body
+/// says how its blob came, and the blob is shown.
 fn evidence(w: &WriterArchive) -> Vec<String> {
     let packs: Vec<_> = held(w)
         .into_iter()
@@ -164,7 +184,9 @@ fn evidence(w: &WriterArchive) -> Vec<String> {
         .map(|row| row.split(' ').next().unwrap().to_owned())
         .collect();
     let mut rows = held(w);
-    rows.retain(|row| !packs.iter().any(|pack| row.starts_with(pack.as_str())));
+    rows.retain(|row| {
+        !row.starts_with("body ") && !packs.iter().any(|pack| row.starts_with(pack.as_str()))
+    });
     rows
 }
 
@@ -225,7 +247,8 @@ fn see(
     )
 }
 
-/// The entries of a pack that holds nothing else but blobs.
+/// The entries of a pack that holds nothing else but blobs and the bodies
+/// that no entry names.
 fn entries(pack: &Path) -> Vec<Entry> {
     let read = Pack::open(pack).unwrap();
     let mut entries = Vec::new();
@@ -235,6 +258,7 @@ fn entries(pack: &Path) -> Vec<Entry> {
                 if !line.is_empty() {
                     match serde_json::from_slice::<Record>(line).unwrap() {
                         Record::Entry(entry) => entries.push(*entry),
+                        Record::Body(_) => {}
                         other => panic!("{other:?}"),
                     }
                 }
@@ -389,8 +413,10 @@ fn a_later_pack_names_a_length_the_chain_had_in_the_archive() {
         (bytes.offset, bytes.length) = (6, 6);
     });
     refused(&restored, &inside, "ends at byte 6");
+    // The entry, and the bytes of the second look: they were stored before
+    // the chain that holds them was known.
     let report = import_at(&restored, &later).unwrap();
-    assert_eq!(report.outcomes, BTreeMap::from([(Outcome::Accepted, 1)]));
+    assert_eq!(report.outcomes, BTreeMap::from([(Outcome::Accepted, 2)]));
     assert_eq!(evidence(&restored), evidence(&w));
 }
 
@@ -419,11 +445,13 @@ fn a_later_pack_names_a_length_kept_beside_a_longer_reading() {
         let report = import_at(&both, pack).unwrap();
         assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
     }
+    let before = commits(&both);
     let again = import_at(&both, &last).unwrap();
     assert_eq!(
         again.outcomes.keys().collect::<Vec<_>>(),
         [&Outcome::Repeated]
     );
+    assert_eq!(commits(&both), before);
 }
 
 /// A stored blob no input names is an original too. Leaving its record out

@@ -62,7 +62,10 @@ impl PackRecords {
             .map(|record| admission.admit(record))
             .collect::<Result<_>>()?;
         if self.last {
-            tx.execute("UPDATE inputs.pack SET complete = 1 WHERE id = ?1", [id])?;
+            tx.execute(
+                "UPDATE inputs.pack SET complete = 1 WHERE id = ?1 AND complete = 0",
+                [id],
+            )?;
         }
         crate::fault::check("pack.records", "")?;
         Ok(outcomes)

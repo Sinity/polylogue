@@ -433,7 +433,8 @@ impl Admission<'_> {
         if conflict {
             // Which of them came first says nothing about which is right.
             self.tx.execute(
-                "UPDATE inputs.pack_record SET conflict = 1 WHERE kind = ?1 AND identity = ?2",
+                "UPDATE inputs.pack_record SET conflict = 1
+                 WHERE kind = ?1 AND identity = ?2 AND conflict = 0",
                 params![kind, identity],
             )?;
         }

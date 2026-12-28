@@ -1018,6 +1018,7 @@ impl WriterThread {
     }
 
     /// Admits records of a pack in one commit, and answers what each became.
+    /// Records that are all here already make no commit.
     fn admit_records(
         &mut self,
         group: &crate::pack::PackRecords,
@@ -1025,11 +1026,15 @@ impl WriterThread {
         let blobs = self.shared.location.blobs()?;
         let tx = self.begin()?;
         let seq = self.bump(&tx)?;
+        let before = tx.total_changes();
         let outcome = group.admit(&tx, &blobs, seq)?;
-        Ok(Committed {
-            position: self.commit_capture(tx, seq)?,
-            outcome,
-        })
+        let position = if tx.total_changes() == before {
+            tx.rollback()?;
+            self.position()?
+        } else {
+            self.commit_capture(tx, seq)?
+        };
+        Ok(Committed { position, outcome })
     }
 
     /// Admits records of a pack into this writer's file in one commit.

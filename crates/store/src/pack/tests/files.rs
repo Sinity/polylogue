@@ -382,6 +382,10 @@ fn another_request_under_a_known_id_is_kept_beside_it() {
     let report = import_at(&here, &export(&there, "there.pack", &[])).unwrap();
     assert_eq!(report.outcomes, BTreeMap::from([(Outcome::Conflicting, 1)]));
     assert_eq!(rows(&here), before);
+    // What is kept as a conflict already is not written again either.
+    let committed = commits(&here);
+    import_at(&here, &export(&there, "again.pack", &[])).unwrap();
+    assert_eq!(commits(&here), committed);
     assert_eq!(
         held(&here)
             .iter()
