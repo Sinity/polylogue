@@ -77,9 +77,6 @@ pub fn write(index: &Path, file: &Path) -> Result<Value, String> {
 }
 
 fn sessions(run: &BenchResults) -> Result<BTreeMap<String, String>, String> {
-    if run.outcome != "completed" {
-        return Err(format!("{} ended with {}", run.path.display(), run.outcome));
-    }
     let file = run.answers["file"]
         .as_str()
         .ok_or_else(|| format!("{} records no answers", run.path.display()))?;
@@ -107,6 +104,9 @@ pub fn same(runs: &[BenchResults]) -> Result<Value, String> {
     };
     if others.is_empty() {
         return Err("one run has nothing to agree with".into());
+    }
+    if let Some(run) = runs.iter().find(|run| run.outcome != "completed") {
+        return Err(format!("{} ended with {}", run.path.display(), run.outcome));
     }
     let expected = sessions(first)?;
     for run in others {
