@@ -16,31 +16,20 @@ use polylogue_store::requests::{
 use polylogue_store::{Reader, assets::AttachmentExport};
 use std::collections::HashSet;
 
-/// The first page begins with what the reading leaves out: an inherited
-/// prefix shown as one line, link problems, and for the context view what
+/// The first page begins with the read session's card and what the reading leaves out: an inherited
+/// prefix shown as one line, link problems, messages it states that other
+/// sessions show, and for the context view what
 /// was not recorded and what the newest boundary removed.
 pub(super) fn lead_items(
     composed: &ComposedSession,
     runs: &Runs,
     options: &ReadOptions,
     target: &str,
-    session: &polylogue_model::Session,
+    card: ReadItem,
     inherited: u64,
-    annotations: Vec<AnnotationMark>,
+    elsewhere: &ShownElsewhere,
 ) -> Vec<ReadItem> {
-    // The read session's card opens the reading, with whether its lineage
-    // composed without a problem.
-    let mut out = vec![ReadItem {
-        source: Source::record(format!("session:{}", session.id)),
-        kind: ItemKind::Card {
-            card: Box::new(Card::Session {
-                annotations,
-                session: Box::new(session.clone()),
-                lineage_complete: ValueState::known(composed.issues.is_empty()),
-                open: None,
-            }),
-        },
-    }];
+    let mut out = vec![card];
     let source = Source::record(target);
     for issue in &composed.issues {
         out.push(ReadItem {
@@ -74,6 +63,17 @@ pub(super) fn lead_items(
                     "continues {} ({inherited} earlier messages; --show inherited to show)",
                     parent.session
                 ),
+                expand: None,
+            },
+        });
+    }
+    if let Some(text) = elsewhere.sentence() {
+        out.push(ReadItem {
+            source: source.clone(),
+            kind: ItemKind::Indicator {
+                time: None,
+                indicator: IndicatorKind::Continues,
+                text,
                 expand: None,
             },
         });
