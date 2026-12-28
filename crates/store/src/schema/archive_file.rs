@@ -110,6 +110,15 @@ impl Inspected<'_> {
             if self.version == 0 {
                 reserve_page_bytes(&conn, database)?;
             }
+            // Only an authored step reads another file: inputs.db, which has
+            // this build's steps by then. A new file has nothing to look up.
+            let reads_inputs = self.file.schema == crate::source::ArchiveSchema::Authored;
+            if reads_inputs && self.version == 0 {
+                attach_no_inputs(&conn)?;
+            } else if reads_inputs {
+                let inputs = self.path.with_file_name("inputs.db");
+                conn.execute("ATTACH ?1 AS inputs", [inputs.to_string_lossy()])?;
+            }
             let tx = rusqlite::Transaction::new_unchecked(
                 &conn,
                 rusqlite::TransactionBehavior::Immediate,
@@ -133,11 +142,23 @@ impl Inspected<'_> {
             }
             tx.pragma_update(None, "user_version", self.file.version())?;
             tx.commit()?;
+            if reads_inputs {
+                conn.execute_batch("DETACH inputs")?;
+            }
             crate::fault::check("archive.file_ready", database)?;
         }
         crate::source::use_log(&conn, "main")?;
         Ok(conn)
     }
+}
+
+/// Stands in for inputs.db where there is none to read: what the steps of
+/// authored.db name of it, with no rows.
+pub(super) fn attach_no_inputs(conn: &Connection) -> Result<()> {
+    Ok(conn.execute_batch(
+        "ATTACH ':memory:' AS inputs;
+         CREATE TABLE inputs.revision (input TEXT, number INTEGER) STRICT;",
+    )?)
 }
 
 /// Opens an archive file writable as a database of its own.

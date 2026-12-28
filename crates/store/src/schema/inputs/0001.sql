@@ -28,16 +28,6 @@ CREATE TABLE commit_identity (
 ) STRICT;
 INSERT INTO commit_identity(commit_number, identity) VALUES (0, randomblob(16));
 
--- One archive that recorded entries held here. This archive is pk 1; the
--- others came by packs. An entry is what one acquisition established: a
--- revision, an observation or both, which then share recorder, sequence and
--- number. Nothing else about an entry depends on when it arrived here.
-CREATE TABLE recorder (
-  pk            INTEGER PRIMARY KEY,
-  id            TEXT NOT NULL UNIQUE,        -- the archive_id of the archive that recorded
-  sequence      INTEGER NOT NULL             -- the last entry of it held here; 0 none
-) STRICT;
-
 -- One host name seen with one machine ID (/etc/machine-id).
 CREATE TABLE machine (
   id            TEXT NOT NULL,
@@ -74,12 +64,9 @@ CREATE TABLE input (
 -- get shorter, so a chain's length is that of its latest revision
 -- (source::chain_length). A rewrite back to an earlier chain's exact bytes is
 -- a revision of that chain.
--- The number is when it was recorded: Unix microseconds on the recorder's
--- clock, raised where needed above the input's newest entry. It orders an
--- input's revisions in every archive alike, and a chain is cited by it.
 CREATE TABLE revision (
   input         TEXT NOT NULL REFERENCES input(id),
-  number        INTEGER NOT NULL,
+  number        INTEGER NOT NULL,            -- 1, 2, ... in the order stored
   kind          TEXT NOT NULL,               -- first | imported | appended | rewritten
   chain         INTEGER NOT NULL,            -- the revision number that started its chain
   length        INTEGER NOT NULL,
@@ -87,18 +74,13 @@ CREATE TABLE revision (
   file_mtime_ns INTEGER,
   file_ctime_ns INTEGER,
   -- How many bytes of its chain had been compared whole with the file when it
-  -- was stored after a look at the end alone. NULL: all of them were
-  -- compared, or only Polylogue writes the file.
+  -- was stored after a look at the end alone; a whole comparison that agrees
+  -- later sets it to the length. NULL: all of them were compared, or only
+  -- Polylogue writes the file.
   compared_length INTEGER,
-  -- 1 once a whole comparison agreed with every byte later. It says nothing
-  -- of the entry, so a pack does not carry it.
-  agreed        INTEGER,
-  recorder      INTEGER NOT NULL REFERENCES recorder(pk),
-  sequence      INTEGER NOT NULL,            -- the entry's sequence number in its recorder
   commit_number INTEGER NOT NULL,
   PRIMARY KEY (input, number)
 ) STRICT, WITHOUT ROWID;
-CREATE UNIQUE INDEX revision_entry ON revision(recorder, sequence);
 CREATE INDEX revision_commit_number ON revision(commit_number);
 
 -- One chain, by the revision that started it.
@@ -129,10 +111,7 @@ CREATE INDEX extent_commit_number ON extent(commit_number);
 -- appended (at another location than the last), rewritten, deleted, back,
 -- imported. The latest observation of an input has the largest id.
 CREATE TABLE observation (
-  id                TEXT PRIMARY KEY,        -- the number in 16 hex digits, '-', input
-  number            INTEGER NOT NULL,        -- as in `revision`; the entry's revision has the same
-  recorder          INTEGER NOT NULL REFERENCES recorder(pk),
-  sequence          INTEGER NOT NULL,
+  id                TEXT PRIMARY KEY,        -- commit number and position in fixed-width hex, UUID, input
   input             TEXT NOT NULL REFERENCES input(id),
   machine           TEXT NOT NULL,
   host              TEXT,                    -- the machine's host name then; NULL unknown
@@ -146,13 +125,12 @@ CREATE TABLE observation (
   file_mtime_ns     INTEGER,
   file_ctime_ns     INTEGER,
   details_json      TEXT,                    -- imported: the member it was read as and its format
+  polylogue_version TEXT NOT NULL,
   seen_at           INTEGER NOT NULL,
   commit_number     INTEGER NOT NULL,
   path_bytes        BLOB NOT NULL
 ) STRICT, WITHOUT ROWID;
-CREATE UNIQUE INDEX observation_entry ON observation(recorder, sequence);
--- With the primary key after it, an input's observations in their order.
-CREATE INDEX observation_input ON observation(input);
+CREATE INDEX observation_input ON observation(input, seen_at);
 CREATE INDEX observation_commit_number ON observation(commit_number);
 CREATE INDEX observation_path_bytes ON observation(machine, path_bytes, commit_number);
 CREATE INDEX observation_imported ON observation(input) WHERE kind = 'imported';
@@ -186,10 +164,10 @@ CREATE TABLE container_member (
 CREATE INDEX container_member_input ON container_member(input) WHERE input IS NOT NULL;
 
 -- An import can specialize bytes already seen in another context. Prefer
--- a recognized reading to an opaque file, then the last one recorded.
+-- a recognized reading to an opaque file, then the last receiving receipt.
 CREATE INDEX observation_reading ON observation(
   input, (json_extract(details_json, '$.import_format') = 'export-file'),
-  id DESC
+  commit_number DESC, id DESC
 ) WHERE kind = 'imported' AND json_valid(details_json)
     AND json_type(details_json, '$.import_format') = 'text';
 
@@ -202,7 +180,7 @@ FROM input i LEFT JOIN observation o ON o.id = (
   WHERE input = i.id AND kind = 'imported' AND json_valid(details_json)
     AND json_type(details_json, '$.import_format') = 'text'
   ORDER BY (json_extract(details_json, '$.import_format') = 'export-file'),
-           id DESC
+           commit_number DESC, id DESC
   LIMIT 1
 );
 
@@ -210,38 +188,3 @@ FROM input i LEFT JOIN observation o ON o.id = (
 CREATE INDEX observation_not_expanded ON observation(input)
 WHERE kind = 'imported' AND json_valid(details_json)
   AND json_extract(details_json, '$.import.not_expanded') IS NOT NULL;
-
--- What an entry says of its bytes beyond where they were found: that they
--- were put in order by a rule, or written by another program. Most have no row.
-CREATE TABLE assembled (
-  recorder      INTEGER NOT NULL REFERENCES recorder(pk),
-  sequence      INTEGER NOT NULL,
-  arrangement   TEXT NOT NULL,               -- recorded | assigned: whether the bytes stand in their recorded order
-  made_by       TEXT,                        -- the program that wrote the stream; NULL when captured as it was
-  recipe        TEXT,                        -- how it wrote it; set with made_by
-  sources       BLOB REFERENCES blob(hash),  -- JSON lines: where each range was found; NULL when the observation says it
-  commit_number INTEGER NOT NULL,
-  PRIMARY KEY (recorder, sequence)
-) STRICT, WITHOUT ROWID;
-
--- One pack imported here. Its manifest is a stored blob, named by the pack's ID.
-CREATE TABLE pack (
-  id            BLOB PRIMARY KEY REFERENCES blob(hash),
-  complete      INTEGER NOT NULL,            -- 0 while its records are being admitted
-  commit_number INTEGER NOT NULL
-) STRICT;
-
--- One record of a pack kept as it states itself: a body named only by its
--- hash, an original the pack relies on without carrying it, or a record whose
--- identity was already here with other content (`conflict` 1). Blobs it names
--- are stored.
-CREATE TABLE pack_record (
-  kind          TEXT NOT NULL,               -- the record's kind
-  identity      TEXT NOT NULL,               -- what names it among its kind
-  hash          BLOB NOT NULL,               -- BLAKE3 of the record
-  conflict      INTEGER NOT NULL,
-  record        TEXT NOT NULL,               -- the record's line, canonical JSON
-  pack          BLOB NOT NULL REFERENCES pack(id),
-  commit_number INTEGER NOT NULL,
-  PRIMARY KEY (kind, identity, hash)
-) STRICT, WITHOUT ROWID;

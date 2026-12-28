@@ -286,11 +286,7 @@ fn prepared(input: &str, chain: i64, length: u64) -> PreparedBatch {
 
 fn kept() -> Connection {
     let conn = Connection::open_in_memory().unwrap();
-    crate::authored_records::test_db::attach(
-        &conn,
-        "inputs",
-        &crate::schema::INPUTS.steps.concat(),
-    );
+    crate::authored_records::test_db::attach(&conn, &crate::schema::INPUTS);
     conn.execute("INSERT INTO inputs.input VALUES ('input','synthetic')", [])
         .unwrap();
     conn.execute("INSERT INTO inputs.recorder VALUES (1,'here',0)", [])

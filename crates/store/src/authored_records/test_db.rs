@@ -3,11 +3,13 @@
 //! (`inputs`, `authored`, `queries`) and created from the shipped schema.
 use rusqlite::Connection;
 
-/// Attaches an empty in-memory file as `schema` and creates `sql` in it.
-pub(crate) fn attach(conn: &Connection, schema: &str, sql: &str) {
+/// Attaches an in-memory `file` without rows under its schema name.
+pub(crate) fn attach(conn: &Connection, file: &crate::schema::ArchiveFile) {
+    let schema = file.schema.name();
     conn.execute_batch(&format!("ATTACH DATABASE ':memory:' AS {schema}"))
         .unwrap();
-    conn.execute_batch(&qualified(sql, schema)).unwrap();
+    conn.execute_batch(&qualified(&current(file), schema))
+        .unwrap();
 }
 
 /// A connection with empty `inputs`, `authored` and `queries` files attached.
@@ -15,15 +17,25 @@ pub(crate) fn archive() -> Connection {
     let conn = Connection::open_in_memory().unwrap();
     conn.pragma_update(None, "foreign_keys", true).unwrap();
     crate::sql_functions::register(&conn).unwrap();
-    attach(&conn, "inputs", &current(&crate::schema::INPUTS));
-    attach(&conn, "authored", &current(&crate::schema::AUTHORED));
-    attach(&conn, "queries", &current(&crate::schema::QUERIES));
+    attach(&conn, &crate::schema::INPUTS);
+    attach(&conn, &crate::schema::AUTHORED);
+    attach(&conn, &crate::schema::QUERIES);
     conn
 }
 
-/// The SQL of a file at this build's version.
+/// The statements that create what a file at this build's version holds,
+/// whatever steps led there.
 fn current(file: &crate::schema::ArchiveFile) -> String {
-    file.steps.join("\n")
+    let conn = crate::schema::laid_out(file.steps).unwrap();
+    let mut statements = conn
+        .prepare("SELECT sql || ';' FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite~_%' ESCAPE '~' ORDER BY rowid")
+        .unwrap();
+    let statements = statements
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    statements.join("\n")
 }
 
 /// SQL written unqualified, made to create its objects in `schema`: each
@@ -69,7 +81,7 @@ pub(crate) fn archive_at(path: &std::path::Path) -> Connection {
     let conn = Connection::open_in_memory().unwrap();
     conn.pragma_update(None, "foreign_keys", true).unwrap();
     crate::sql_functions::register(&conn).unwrap();
-    attach(&conn, "inputs", &current(&crate::schema::INPUTS));
+    attach(&conn, &crate::schema::INPUTS);
     let new = !path.exists();
     conn.execute("ATTACH DATABASE ?1 AS authored", [path.to_str().unwrap()])
         .unwrap();
@@ -77,7 +89,7 @@ pub(crate) fn archive_at(path: &std::path::Path) -> Connection {
         conn.execute_batch(&qualified(&current(&crate::schema::AUTHORED), "authored"))
             .unwrap();
     }
-    attach(&conn, "queries", &current(&crate::schema::QUERIES));
+    attach(&conn, &crate::schema::QUERIES);
     conn
 }
 
