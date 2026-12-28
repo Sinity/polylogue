@@ -173,7 +173,7 @@ fn an_import_with_restored_user_state_is_ok_without_notes() {
         },
         ..Default::default()
     };
-    let answer = import_answer(report.clone(), false);
+    let answer = import_answer(report);
     assert_eq!(answer.exit_code(), 0);
     assert!(
         crate::protocol::notes(&answer)

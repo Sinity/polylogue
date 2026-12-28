@@ -761,11 +761,8 @@ fn import_files(
         })
     });
     Ok(match accepted {
-        Ok(import) => super::import_answer(observe_file_import(import, call), arguments.dry_run)
-            .map(|report| protocol::import::Answer::Files {
-                dry_run: arguments.dry_run,
-                report: Box::new(report),
-            }),
+        Ok(import) => super::import_answer(observe_file_import(import, call))
+            .map(|report| protocol::import::Answer::Files(Box::new(report))),
         Err(polylogue_engine::EngineError::Store(error)) => store_error(&error),
         Err(polylogue_engine::EngineError::Stopped) => {
             store_error(&polylogue_store::StoreError::Stopped)

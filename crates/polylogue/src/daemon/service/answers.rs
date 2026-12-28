@@ -57,8 +57,8 @@ pub(crate) fn query_outcome(
 
 pub(crate) fn import_answer(
     report: polylogue_engine::ImportReport,
-    dry_run: bool,
 ) -> Answer<polylogue_engine::ImportReport> {
+    let dry_run = report.dry_run;
     let mut missing = Vec::new();
     if !dry_run && (!report.refused.is_empty() || !report.work.errors.is_empty()) {
         missing.extend(report.refused.iter().map(|r| {

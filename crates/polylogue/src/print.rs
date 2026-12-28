@@ -766,11 +766,11 @@ fn plan(found: &crate::resume::Plan) -> String {
 pub fn import(answer: &protocol::import::Answer, style: TextStyle) -> String {
     match answer {
         protocol::import::Answer::Page(answer) => line(answer, style),
-        protocol::import::Answer::Files { dry_run, report } => {
+        protocol::import::Answer::Files(report) => {
             if report.imported.is_empty() && report.already_stored.is_empty() {
-                return json(answer, style);
+                return json(report, style);
             }
-            let (new, known) = if *dry_run {
+            let (new, known) = if report.dry_run {
                 ("would store", "would reuse bytes")
             } else {
                 ("stored", "already stored")

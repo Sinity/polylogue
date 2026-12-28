@@ -693,6 +693,7 @@ fn dry_run_classifies_members_and_stores_nothing() {
             },
         )
         .unwrap();
+    assert!(report.dry_run);
     let classes: Vec<_> = report
         .members
         .iter()
