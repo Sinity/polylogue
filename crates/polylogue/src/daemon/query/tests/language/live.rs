@@ -754,12 +754,7 @@ fn shell_calls(n: &str, ids: &[&str]) -> Vec<polylogue_model::Message> {
     )]
 }
 
-const HEAD: [&str; 4] = [
-    "call_id",
-    "head_attribution",
-    "head_commits",
-    "head_unavailable",
-];
+const HEAD: [&str; 4] = ["id", "head_attribution", "head_commits", "head_unavailable"];
 
 /// What a call is shown with is what appeared while it ran. Another recorded
 /// call that had the same entry, or may have, leaves neither as its maker.
@@ -793,32 +788,42 @@ fn a_commit_is_one_calls_only_while_no_other_call_can_have_made_it() {
     ];
     let mut in_order: Vec<_> = lines.into_iter().flatten().chain(others).collect();
     let expected = [
-        json!(["alone", "during", commit('1'), null]),
-        json!(["still", "none", null, null]),
-        json!(["commits", "overlapped", commit('2'), null]),
-        json!(["beside", "overlapped", commit('3'), null]),
-        json!(["meanwhile", "overlapped", commit('6'), null]),
+        json!(["tool:claude-code:a#alone", "during", commit('1'), null]),
+        json!(["tool:claude-code:a#still", "none", null, null]),
         json!([
-            "unhooked",
+            "tool:claude-code:a#commits",
+            "overlapped",
+            commit('2'),
+            null
+        ]),
+        json!(["tool:claude-code:a#beside", "overlapped", commit('3'), null]),
+        json!([
+            "tool:claude-code:a#meanwhile",
+            "overlapped",
+            commit('6'),
+            null
+        ]),
+        json!([
+            "tool:claude-code:a#unhooked",
             "unmeasured",
             null,
             "no hook read a HEAD log around it"
         ]),
-        json!(["reads", "overlapped", commit('2'), null]),
+        json!(["tool:claude-code:b#reads", "overlapped", commit('2'), null]),
         json!([
-            "unnamed",
+            "tool:claude-code:c#unnamed",
             "unmeasured",
             null,
             "the command runs Git in a directory it does not name outright"
         ]),
         json!([
-            "failed",
+            "tool:claude-code:c#failed",
             "unmeasured",
             null,
             "no hook line reported the call's end"
         ]),
         json!([
-            "half",
+            "tool:claude-code:c#half",
             "unmeasured",
             null,
             "the HEAD log was not read at the call's start"
@@ -853,9 +858,12 @@ fn a_commit_is_one_calls_only_while_no_other_call_can_have_made_it() {
             fields_of(
                 &w,
                 "tool_calls where head_commit:2222222 | sort by session",
-                &["call_id"]
+                &["id"]
             ),
-            [json!(["commits"]), json!(["reads"])]
+            [
+                json!(["tool:claude-code:a#commits"]),
+                json!(["tool:claude-code:b#reads"])
+            ]
         );
         // Lines can arrive in any order.
         in_order.reverse();
@@ -895,7 +903,10 @@ fn a_reported_commit_is_the_reporting_calls() {
     );
     assert_eq!(
         fields_of(&w, "tool_calls | sort by session", &HEAD[..2]),
-        [json!(["says", "reported"]), json!(["reads", "overlapped"])]
+        [
+            json!(["tool:claude-code:a#says", "reported"]),
+            json!(["tool:claude-code:b#reads", "overlapped"])
+        ]
     );
 }
 
@@ -975,8 +986,8 @@ fn a_session_page_names_the_one_session_that_states_it() {
         );
     }
     assert_eq!(
-        fields_of(&w, &format!("tool_calls where {URL}"), &["call_id"]),
-        [json!(["x"])]
+        fields_of(&w, &format!("tool_calls where {URL}"), &["id"]),
+        [json!(["tool:claude-code:a#x"])]
     );
     // A resumed copy can state the same page.
     states(&mut w, "b");

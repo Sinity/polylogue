@@ -158,7 +158,7 @@ fn archives_open_together_keep_their_own_prices() {
     // The first is read again after the second, while both stay open.
     assert_eq!(
         [cost(&open[0]), cost(&open[1]), cost(&open[0])],
-        [json!(DOLLAR), json!(4 * DOLLAR), json!(DOLLAR)]
+        [json!(1), json!(4), json!(1)]
     );
 }
 
