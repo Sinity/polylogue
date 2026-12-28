@@ -5,7 +5,8 @@ about = "An archive carried to an empty one in two packs comes back whole, once,
 #   hooks     two events that are equal but for their IDs: both
 #   turned    a file that held "one", then "two", and "one" again, the last
 #             time seen at another path to it: "one"
-#   photo     a message that names a body no file holds, only the packs
+#   photo     a message that names a body no file holds, only the packs, and
+#             one event: every chat capture is recorded as `browser_capture`
 #   claim, brief   authored before the first pack; brief was delivered
 #   between   authored between the packs
 #   later     authored in the new archive
@@ -139,7 +140,8 @@ texts = ["one"]
 [[facts.session]]
 id = "chatgpt:photo"
 texts = ["look at this"]
+events = ["browser_capture"]
 
 [facts.counts]
 messages = 5
-events = 2
+events = 3
