@@ -26,8 +26,9 @@ nix profile install github:Sinity/polylogue      # Nix
 ```
 
 or the flake's Home Manager module `homeModules.polylogue` (the package and
-one user service per named archive); a NixOS module provides the system
-service. Then:
+one user service per named archive). A NixOS module provides the system
+service. [Getting the package](docs/installing.md#getting-the-package) says
+what each path needs, with a complete Home Manager example. Then:
 
 ```sh
 polylogue demo ~/morrow                  # a sample archive and a ten-step walk
@@ -43,10 +44,6 @@ Other harnesses, Chrome and shells are installed the same way
 [deployment](docs/installing.md#deployment) for the deployment contract. The
 two published GitHub releases are of the earlier Python Polylogue.
 
-The Nix package also builds the Sinex event declarations. The
-[deployment guide](docs/installing.md#deployment) describes the modes
-available in this version.
-
 Polylogue reads each tool's data where the tool writes it, so a running daemon
 needs no configuration to start collecting. Exports you download (a ChatGPT or
 claude.ai data export) are brought in with `polylogue import`.
@@ -57,13 +54,19 @@ Morrow is a synthetic week of work on a fictional Rust library, in Claude Code,
 Codex, ChatGPT and claude.ai, built-in with Polylogue for examples and tests
 ([`examples/morrow/`](examples/morrow/)). `demo` builds a separate archive
 from it in a new directory and prints a ten-step walkthrough of it
-(also written to `transcript.md` there):
+(also written to `transcript.md` there). It refuses a directory that exists,
+so skip this line if you ran `demo` above:
 
 ```sh
 polylogue demo ./morrow
 ```
 
 ## First commands
+
+These lines search for things in the Morrow archive. To run them there, put
+`--archive ~/morrow/archive` after `polylogue` on each line and add
+`--no-sources` to the daemon line, so that it reads none of your own files.
+On your own archive, use your own words:
 
 ```sh
 polylogue daemon                          # run the daemon (normally a user service)

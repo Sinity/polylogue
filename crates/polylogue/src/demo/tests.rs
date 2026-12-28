@@ -2,6 +2,11 @@ use super::*;
 
 fn assert_shell_round_trip(request: &RunnableRequest) {
     let line = crate::protocol::person_line(request);
+    assert_eq!(parsed_by_shell_and_cli(&line), *request, "{line}");
+}
+
+/// The request the CLI makes of `line` when a shell runs it.
+fn parsed_by_shell_and_cli(line: &str) -> RunnableRequest {
     // Let the shell do the quoting and capture exactly the argv the CLI sees.
     let script = format!("polylogue() {{ printf '%s\\000' \"$@\"; }}\n{line}");
     let output = std::process::Command::new("sh")
@@ -17,13 +22,18 @@ fn assert_shell_round_trip(request: &RunnableRequest) {
     let parsed = crate::cli::line::parse(&words, false).unwrap_or_else(|error| {
         panic!("{line}: {}", error.message);
     });
-    assert_eq!(parsed.sent().unwrap(), *request, "{line}");
+    parsed.sent().unwrap()
 }
 
 #[test]
-fn tour_commands_round_trip_through_the_shell_and_cli() {
+fn tour_commands_run_again_as_new_requests() {
     for (_, _, request) in walkthrough() {
-        assert_shell_round_trip(&request);
+        let line = typed_line(&request);
+        let typed = parsed_by_shell_and_cli(&line);
+        assert_eq!(typed.operation, request.operation, "{line}");
+        assert_eq!(typed.arguments, request.arguments, "{line}");
+        assert_ne!(typed.request_id, request.request_id, "{line}");
+        assert!(!line.contains("--request-id"), "{line}");
     }
 }
 
