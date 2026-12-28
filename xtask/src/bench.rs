@@ -18,7 +18,8 @@
 //! interval. `profile` runs a workload under a profiler and, under perf,
 //! folds its stacks by kind of thread (`profile.rs`). `readers` compares and
 //! times command-line reads of finished archives, and `reads` times them
-//! through every client.
+//! through every client. `sql` keeps what each statement cost in a run and
+//! compares two (`sql.rs`).
 mod answers;
 mod appends;
 mod archive_sample;
@@ -34,6 +35,7 @@ mod reads;
 mod results;
 mod runtime;
 mod sample;
+mod sql;
 mod start;
 mod synth;
 mod unit;
@@ -305,6 +307,10 @@ pub enum BenchCommand {
         #[arg(required = true)]
         runs: Vec<PathBuf>,
     },
+    /// Keep what each SQL statement cost the index writer in a run made with
+    /// `--writer-profile`, and compare the runs kept.
+    #[command(subcommand)]
+    Sql(sql::SqlCommand),
     /// Run a workload once under a profiler; the profile is written in the
     /// run directory beside its results, and perf's stacks are folded there
     /// by kind of thread. A profiler that cannot record here is refused
@@ -579,6 +585,7 @@ pub fn execute(options: Bench) -> ExitCode {
             .collect::<Result<Vec<_>, _>>()
             .and_then(|sets| answers::same(&sets.concat()))
             .map(|same| print(&same)),
+        BenchCommand::Sql(command) => sql::run(&command).map(|report| print(&report)),
         BenchCommand::Profile { tool, workload } => profile::run(
             tool,
             &workload,
