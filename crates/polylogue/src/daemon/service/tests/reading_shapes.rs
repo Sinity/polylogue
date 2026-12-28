@@ -1834,3 +1834,88 @@ fn an_unavailable_parent_is_visible_without_inherited_text() {
         );
     }
 }
+
+/// An original and two copies state the same three messages, and no file
+/// says where it has them from. Each message is shown in one of the three. The
+/// others say how many of theirs are shown where, in their reading and in
+/// their brief. A recorded copy says what it continues instead.
+#[test]
+fn a_session_says_how_many_of_its_messages_another_session_shows() {
+    let d = test_daemon::start("placeholder");
+    let dir = d.home.join(".claude/projects/-p");
+    let same = ["lantern one", "lantern two", "lantern three"];
+    let write = |session: &str, set: &str, from: Option<&str>| {
+        let mut lines = String::new();
+        for (n, text) in same.iter().enumerate() {
+            let uuid = format!("{set}{n}");
+            let at = format!("2026-03-01T10:00:0{n}Z");
+            let mut record: serde_json::Value =
+                serde_json::from_str(&user(&uuid, session, &at, text)).unwrap();
+            if let Some(from) = from {
+                record["forkedFrom"] = json!({"sessionId": from, "messageUuid": uuid});
+            }
+            lines += &line(record);
+        }
+        let own = format!("{session}-own");
+        lines += &user(&own, session, "2026-03-01T11:00:00Z", "own words");
+        std::fs::write(dir.join(format!("{session}.jsonl")), lines).unwrap();
+    };
+    let copies = ["original", "copy-a", "copy-b"];
+    for session in copies {
+        write(session, "s", None);
+    }
+    write("parent", "k", None);
+    write("fork", "k", Some("parent"));
+    // The placeholder's message, five own ones and each shared one once.
+    d.wait_for(|status| status["store"]["messages"] == 12);
+
+    let shown = |session: &str| {
+        let target = format!("session:claude-code:{session}");
+        let texts = texts(&read(&d, &target, ReadOptions::default()));
+        let has = same
+            .iter()
+            .filter(|said| texts.iter().any(|text| text == *said))
+            .count();
+        let brief = json!({"selection": target, "steps": [{"verb": "brief"}]});
+        let brief = test_daemon::Call::new("rows", brief).answer(&d.daemon);
+        (has, texts.join("\n"), format!("{brief:?}"))
+    };
+    let found = copies.map(|session| (session, shown(session)));
+    assert_eq!(found.iter().map(|(_, (has, ..))| has).sum::<usize>(), 3);
+    for (session, (has, reading, brief)) in &found {
+        let others: Vec<_> = found
+            .iter()
+            .filter(|(other, (shows, ..))| other != session && *shows > 0)
+            .collect();
+        let missing = 3 - has;
+        for text in [reading, brief] {
+            if missing == 0 {
+                assert!(!text.contains("of its messages"), "{session}: {text}");
+                continue;
+            }
+            assert!(
+                text.contains(&format!("{missing} of its messages ")),
+                "{session}: {text}"
+            );
+            for (other, (shows, ..)) in &others {
+                let named = if others.len() == 1 {
+                    format!("shown in session claude-code:{other}")
+                } else {
+                    format!("claude-code:{other} ({shows})")
+                };
+                assert!(text.contains(&named), "{session}: {named}: {text}");
+            }
+        }
+    }
+    for session in ["parent", "fork"] {
+        let (_, reading, brief) = shown(session);
+        for text in [reading, brief] {
+            assert!(!text.contains("of its messages"), "{session}: {text}");
+        }
+    }
+    let (_, reading, _) = shown("fork");
+    assert!(
+        reading.contains("continues claude-code:parent (3 earlier messages"),
+        "{reading}"
+    );
+}

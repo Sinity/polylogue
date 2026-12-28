@@ -656,14 +656,27 @@ impl SessionReading {
         } else {
             vec![]
         };
+        // The read session's card opens the reading, with whether its lineage
+        // composed without a problem.
+        let card = ReadItem {
+            source: Source::record(format!("session:{}", session.id)),
+            kind: ItemKind::Card {
+                card: Box::new(Card::Session {
+                    annotations,
+                    session: Box::new(session.clone()),
+                    lineage_complete: ValueState::known(self.composed.issues.is_empty()),
+                    open: None,
+                }),
+            },
+        };
         let lead = lay_out::lead_items(
             &self.composed,
             &self.runs,
             options,
             &self.continuation.target,
-            &session,
+            card,
             inherited_messages,
-            annotations,
+            &compose::shown_elsewhere(reader, &self.composed)?,
         );
         self.lead.splice(0..0, lead);
         Ok((session, title))

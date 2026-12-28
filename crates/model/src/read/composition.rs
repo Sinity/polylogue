@@ -259,5 +259,47 @@ pub enum ContextMeter {
     Unknown,
 }
 
+/// Messages a session's files state that other sessions show and that no
+/// recorded copy or link brings into this one: how many each of them shows,
+/// most first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShownElsewhere(pub Vec<(SessionId, u64)>);
+
+impl ShownElsewhere {
+    /// Sessions the sentence names; it counts the rest.
+    const NAMED: usize = 8;
+
+    /// The sentence a reading and a brief say it with; none when nothing is
+    /// shown elsewhere.
+    #[must_use]
+    pub fn sentence(&self) -> Option<String> {
+        let total: u64 = self.0.iter().map(|(_, messages)| messages).sum();
+        let are = if total == 1 { "is" } else { "are" };
+        let said = format!("{total} of its messages {are} shown in");
+        match self.0.as_slice() {
+            [] => None,
+            [(session, _)] => Some(format!("{said} session {session}")),
+            several => {
+                let named: Vec<_> = several
+                    .iter()
+                    .take(Self::NAMED)
+                    .map(|(session, messages)| format!("{session} ({messages})"))
+                    .collect();
+                let rest = several.len() - named.len();
+                let more = if rest == 0 {
+                    String::new()
+                } else {
+                    format!(" and {rest} more")
+                };
+                Some(format!(
+                    "{said} {} other sessions: {}{more}",
+                    several.len(),
+                    named.join(", ")
+                ))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;

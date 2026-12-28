@@ -623,6 +623,30 @@ pub(super) fn logical_header(
     })
 }
 
+/// Where messages the read sessions state are shown, when no part of this
+/// reading has them; most first.
+pub(super) fn shown_elsewhere(
+    reader: &Reader<'_>,
+    composed: &ComposedSession,
+) -> Result<ShownElsewhere, Error> {
+    let mut asked = HashSet::new();
+    let mut found = HashMap::<SessionId, u64>::new();
+    for part in &composed.parts {
+        if part.inherited || spawned(part) || !asked.insert(&part.session) {
+            continue;
+        }
+        for (session, messages) in reader.shown_elsewhere(&part.session)?.0 {
+            *found.entry(session).or_default() += messages;
+        }
+    }
+    let mut found: Vec<_> = found
+        .into_iter()
+        .filter(|(session, _)| !asked.contains(session))
+        .collect();
+    found.sort_by(|a, b| (b.1, &a.0).cmp(&(a.1, &b.0)));
+    Ok(ShownElsewhere(found))
+}
+
 /// The runs of entries a reading shows, as segments over the parts.
 pub(super) struct Runs {
     /// (part, first entry, end entry) for each segment.
