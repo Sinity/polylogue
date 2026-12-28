@@ -36,16 +36,6 @@
           "text": "I will look at the parser.",
           "attributes": {
             "entrypoint": "remote"
-          }
-        },
-        {
-          "id": "claude-code:h-a2",
-          "role": "assistant",
-          "at": "2026-03-04T08:00:03.9Z",
-          "parent": "claude-code:h-a1",
-          "text": "",
-          "attributes": {
-            "entrypoint": "remote"
           },
           "calls": [
             {
@@ -62,7 +52,7 @@
           "id": "claude-code:h-u2",
           "role": "user",
           "at": "2026-03-04T08:00:05Z",
-          "parent": "claude-code:h-a2",
+          "parent": "claude-code:h-a1",
           "text": "",
           "attributes": {
             "entrypoint": "remote"
