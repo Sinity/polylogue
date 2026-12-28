@@ -133,10 +133,12 @@ fn merge_tests(files: &[String]) -> String {
     let mut include = |name: &str| {
         filter.push_str(&format!(" | (binary_id(=polylogue) & test(={name}))"));
     };
-    if files
-        .iter()
-        .any(|file| file == "crates/model/src/settings.rs")
-    {
+    if files.iter().any(|file| {
+        matches!(
+            file.as_str(),
+            "crates/model/src/settings.rs" | "crates/polylogue/src/tests.rs"
+        )
+    }) {
         include("tests::every_catalog_key_changes_an_output");
     }
     let mut sources = files
@@ -145,7 +147,11 @@ fn merge_tests(files: &[String]) -> String {
     if sources.any(|path| {
         matches!(
             path,
-            "commands.rs"
+            "brief.rs"
+                | "brief/directory.rs"
+                | "brief/fit.rs"
+                | "brief/tests.rs"
+                | "commands.rs"
                 | "explain.rs"
                 | "explain/card.md"
                 | "explain/guide.md"

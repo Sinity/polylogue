@@ -98,19 +98,36 @@ fn landing_checks_the_consumers_of_settings_and_the_generated_manual() {
     write(
         "crates/polylogue/src/lib.rs",
         r#"
-mod protocol { pub mod steps; pub mod verbs; }
+mod protocol { pub mod steps; pub mod verbs; #[cfg(test)] mod tests; }
 fn manual() -> String { format!("{} {}", protocol::steps::TEXT, protocol::verbs::TEXT) }
-mod tests {
-    #[test] fn every_catalog_key_changes_an_output() {
-        assert_eq!(polylogue_model::settings::TEXT, "page.look");
-    }
-    #[test] fn ordinary() {}
+mod brief;
+#[cfg(test)] mod tests;
+"#,
+    );
+    write("crates/polylogue/src/protocol/tests.rs", "");
+    write(
+        "crates/polylogue/src/tests.rs",
+        r#"
+#[test] fn every_catalog_key_changes_an_output() {
+    assert_eq!(polylogue_model::settings::TEXT, "page.look");
 }
-mod brief { mod tests {
-    #[test] fn a_directory_of_many_sessions_lists_whole_titles() {
-        assert!(crate::manual().contains("alternatives"));
+#[test] fn ordinary() {}
+"#,
+    );
+    write(
+        "crates/polylogue/src/brief.rs",
+        "mod directory; mod fit; mod notes; #[cfg(test)] mod tests;",
+    );
+    for module in ["directory", "fit", "notes"] {
+        write(&format!("crates/polylogue/src/brief/{module}.rs"), "");
     }
-}}
+    write(
+        "crates/polylogue/src/brief/tests.rs",
+        r#"
+#[test] fn a_directory_of_many_sessions_lists_whole_titles() {
+    assert!(crate::manual().contains("alternatives"));
+}
+#[test] fn ordinary() {}
 "#,
     );
     devkit::cargo_metadata(root, &["--offline"]).unwrap();
@@ -150,6 +167,27 @@ mod brief { mod tests {
     assert!(selected().is_empty());
     declaration(verbs, "note --alternatives x");
     assert_eq!(selected(), [brief]);
+
+    // With both inputs in place, change just one consumer file at a time.
+    declaration(settings, "page.look");
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "updated declarations"]);
+    for (module, expected) in [
+        ("tests.rs", Some(catalog)),
+        ("brief/tests.rs", Some(brief)),
+        ("brief.rs", Some(brief)),
+        ("brief/directory.rs", Some(brief)),
+        ("brief/fit.rs", Some(brief)),
+        ("brief/notes.rs", None),
+        ("protocol/tests.rs", None),
+        ("lib.rs", None),
+    ] {
+        let path = format!("crates/polylogue/src/{module}");
+        let original = fs::read_to_string(root.join(&path)).unwrap();
+        write(&path, &format!("{original}\npub fn added() {{}}"));
+        assert_eq!(selected(), expected.as_slice(), "{module}");
+        write(&path, &original);
+    }
 }
 
 #[test]
