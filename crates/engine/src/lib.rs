@@ -44,6 +44,7 @@ use std::time::{Duration, Instant};
 
 mod assistant;
 pub use assistant::StoredAssistantEvent;
+pub use catch_up::{ParseWait, ParseWaits, WaitedAs};
 pub use fill_time::{FillStage, SecondIndex, SlowFill};
 pub use growth::{CaptureStall, STALLED_AFTER};
 
@@ -607,6 +608,9 @@ pub struct LoopStatus {
     /// The full index being built beside the serving one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub second_index: Option<SecondIndex>,
+    /// How long stored files wait to be parsed.
+    #[serde(default)]
+    pub parse_waits: ParseWaits,
 }
 
 /// The running loop's [`LoopStatus`] and a count of the changes to what

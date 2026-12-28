@@ -747,7 +747,9 @@ impl Engine {
         so_far.unreadable_roots.clear();
         so_far.add(counted);
         let failing = self.failing();
+        let waits = self.catch_up.waits(self.config.clock.now_ms());
         status.update(|s| {
+            s.parse_waits = waits;
             s.full_scans = so_far.full_scans;
             s.since_start = so_far;
             s.last_report.errors = failing;
@@ -774,8 +776,11 @@ impl Engine {
         let mut so_far = summary.work.clone();
         so_far.errors.clear();
         so_far.unreadable_roots.clear();
-        let at = polylogue_model::Timestamp::from_unix_ms(self.config.clock.now_ms());
+        let now_ms = self.config.clock.now_ms();
+        let at = polylogue_model::Timestamp::from_unix_ms(now_ms);
+        let waits = self.catch_up.waits(now_ms);
         status.update(|s| {
+            s.parse_waits = waits;
             s.full_scans = so_far.full_scans;
             s.since_start = so_far;
             if ended.full_scans > 0

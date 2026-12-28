@@ -271,7 +271,11 @@ fn publication_holds_input_without_holding_pool_and_coalesces_reconsideration() 
     assert!(engine.pool.idle());
     assert!(!engine.catch_up.quiet());
     assert!(engine.pending(&input).unwrap().is_some());
+    // What is parsed and not yet committed waits.
+    let waiting = engine.catch_up.waits_longest();
+    assert!(waiting.is_some());
     engine.catch_up.judge([input.clone(), input.clone()]);
+    assert_eq!(engine.catch_up.waits_longest(), waiting);
     engine
         .catch_up
         .step(&engine.pool, false, &mut report, &mut engine.phases)
@@ -284,6 +288,8 @@ fn publication_holds_input_without_holding_pool_and_coalesces_reconsideration() 
     fault::clear();
     assert!(report.errors.is_empty(), "{report:?}");
     assert_eq!(home.texts("leased"), ["once"]);
+    assert_eq!(engine.catch_up.waits_longest(), None);
+    assert!(engine.catch_up.longest_ended.is_some());
 }
 
 #[cfg(feature = "faults")]
@@ -494,6 +500,50 @@ fn a_wanted_session_goes_first_and_the_end_of_the_list_has_its_share() {
     ));
     engine.run_until_idle().unwrap();
     assert_eq!(home.texts("s8"), ["m8"]);
+}
+
+/// A wait counts from the list or the first request, whatever becomes of the
+/// input's place, and is over once its rows are read.
+#[test]
+fn a_wait_counts_from_its_beginning_until_the_rows_are_read() {
+    let home = ClaudeHome::new();
+    let (mut engine, _lock) = crate::import::tests::engine_with_workers(&home, 1 << 20, 1);
+    engine.capture_line(&home, "waits", "once", 1);
+    let input = engine.capture.locations[&home.file("waits.jsonl")]
+        .input_id
+        .clone();
+    let catch = &mut engine.catch_up;
+    assert_eq!(catch.waits(0), ParseWaits::default());
+    catch.walk_again();
+    catch.begin_walk().unwrap();
+    let (since, waited_as) = catch.waits_longest().unwrap();
+    assert_eq!(waited_as, WaitedAs::Backlog);
+    catch.read_listed(1, &mut engine.phases);
+    catch.read_set_aside().unwrap();
+    assert_eq!(catch.waits_longest(), Some((since, WaitedAs::Backlog)));
+
+    // A parse that began and did not finish.
+    let work = catch.inputs.get_mut(&input).unwrap();
+    work.parsing = work.since.take().map(|since| (since, COMMITTED));
+    assert_eq!(catch.waits_longest(), Some((since, WaitedAs::New)));
+    catch.parse_again(input.clone(), COMMITTED);
+    catch.read_set_aside().unwrap();
+    assert_eq!(catch.waits_longest(), Some((since, WaitedAs::New)));
+
+    catch.read_later(input, Found::Wanted(1));
+    catch.read_set_aside().unwrap();
+    assert_eq!(catch.waits_longest(), Some((since, WaitedAs::Reader)));
+    let told = catch.waits(1_000_000_000_000);
+    assert_eq!(told.waiting.unwrap().until, None);
+    assert_eq!(told.longest_ended, None);
+
+    engine.run_until_idle().unwrap();
+    assert_eq!(home.texts("waits"), ["once"]);
+    assert_eq!(engine.catch_up.waits_longest(), None);
+    let ended = engine.catch_up.waits(1_000_000_000_000).longest_ended;
+    let ended = ended.expect("a wait that ended");
+    assert_eq!(ended.waited_as, WaitedAs::Reader);
+    assert!(ended.until.unwrap() >= ended.since);
 }
 
 /// Of the list, an index that another one replaces parses only its share

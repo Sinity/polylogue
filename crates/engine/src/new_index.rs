@@ -198,6 +198,7 @@ impl NewIndex {
         engine.collect_indexes = sync.is_ok();
         if let State::Online(index) = &mut self.state {
             std::mem::swap(&mut engine.catch_up, &mut index.catch_up);
+            engine.catch_up.follows(&index.catch_up);
             engine.catch_up.serve(engine.writer.sender());
             engine.reads = Arc::clone(&engine.catch_up.reads);
             engine

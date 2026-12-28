@@ -549,7 +549,8 @@ rules for what is pending and how sources are read.
   last, and an input's older chains follow its current one. A time later
   than when Polylogue saw the file counts as when it was seen. Of every
   five inputs taken from the list one is its last, so those with no time do
-  not wait for all others. `status` says how far back the walk has reached.
+  not wait for all others. `status` says how far back the walk has reached,
+  and how long a file has waited at most ([waits](operations.md#stages-and-time-left)).
 - **What a reader opens goes first.** A read that names a session the index
   does not hold has the stored files named after it parsed before anything
   else, and waits for them without holding a reader. Equal requests share one
