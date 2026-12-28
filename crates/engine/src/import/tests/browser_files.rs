@@ -269,7 +269,8 @@ fn an_unknown_hash_keeps_the_conversation_and_the_name_of_the_absent_file() {
     assert_eq!(files.len(), 1);
     let absent = BlobHash::of(b"absent");
     assert_eq!(files[0].blob, Some(absent));
-    let shown = reader.attachment(&messages[0].id, 0, 0);
+    // The message's text is its first block.
+    let shown = reader.attachment(&messages[0].id, 1, 0);
     let refusals = shown.unwrap().refusals;
     assert_eq!(refusals, [polylogue_store::assets::not_stored(&absent)]);
 }

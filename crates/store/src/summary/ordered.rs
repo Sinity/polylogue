@@ -222,6 +222,7 @@ pub(crate) struct EventRow {
     pub at: Option<i64>,
     /// Where its data is stored.
     pub data: crate::content::ContentRange,
+    pub hash: polylogue_model::BlobHash,
 }
 
 impl Suffix<EventRow> {
@@ -229,7 +230,7 @@ impl Suffix<EventRow> {
         self.fill(
             conn,
             "SELECT e.id, e.session_order, e.kind, e.at, s.content_group,
-                            s.content_start + s.content_length, s.data_length, e.pk
+                            s.content_start + s.content_length, s.data_length, e.pk, s.hash
                      FROM event e INDEXED BY event_session_order
                      JOIN event_parse s ON s.pk = e.statement_pk
                      WHERE e.session_pk = ?1",
@@ -247,6 +248,7 @@ impl Suffix<EventRow> {
                         start: r.get(5)?,
                         length: r.get(6)?,
                     },
+                    hash: polylogue_model::BlobHash(r.get(8)?),
                 })
             },
             |e| &e.key,

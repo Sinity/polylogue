@@ -171,7 +171,14 @@ impl EntryClass {
                 ClassAuthor::Tool => (WrittenBy::Tool, Some(PromptKind::Harness)),
             }
         };
-        let mut entry = super::event_entry("class", "class", None, 0, Vec::new());
+        let mut entry = super::event_entry(
+            "class",
+            "class",
+            None,
+            0,
+            crate::BlobHash::of(b""),
+            Vec::new(),
+        );
         entry.kind = entry_kind;
         entry.written_by = written_by;
         entry.prompt_kind = prompt_kind;

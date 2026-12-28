@@ -612,6 +612,7 @@ fn event_unit(
         &event.kind,
         event.at,
         event.data.length.max(0) as u64,
+        event.hash,
         data,
     )?;
     let encoded = encode(&entry, None)?;
@@ -1041,6 +1042,7 @@ fn event_item(
     kind: &str,
     at: Option<i64>,
     data_bytes: u64,
+    hash: polylogue_model::BlobHash,
     data: Option<&[u8]>,
 ) -> Result<IndexEntry> {
     let cleared = if kind == "microcompaction" {
@@ -1051,7 +1053,7 @@ fn event_item(
     } else {
         Vec::new()
     };
-    let mut entry = event_entry(id, kind, at, data_bytes, cleared);
+    let mut entry = event_entry(id, kind, at, data_bytes, hash, cleared);
     if kind == "compaction" {
         entry.compaction = data
             .map(crate::encoding::read_json::<polylogue_model::CompactionBoundary>)

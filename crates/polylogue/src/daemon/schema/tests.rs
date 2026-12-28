@@ -130,7 +130,7 @@ fn schema_tools_no_values_stored_revisions_and_unreadable_records() {
         10,
         b"{\"id\":\"private scalar\"}\nmalformed\n",
     );
-    stored.put(
+    let second = stored.put(
         "selected",
         "claude-code",
         true,
@@ -162,7 +162,7 @@ fn schema_tools_no_values_stored_revisions_and_unreadable_records() {
         schema.fields.keys().map(String::as_str).collect::<Vec<_>>(),
         ["", "/id"]
     );
-    assert_eq!(schema.selection[0].revision, Some(1));
+    assert_eq!(schema.selection[0].revision, Some(first));
     assert_eq!(report.selection.missing_revisions, ["missing"]);
     assert_eq!(report.selection.selected_inputs, 1);
     // The first revision holds 24 bytes of JSON and 10 of an unreadable line.
@@ -173,7 +173,10 @@ fn schema_tools_no_values_stored_revisions_and_unreadable_records() {
         assert!(!text.contains(secret));
     }
     let latest = stored.read(selection(Some("claude-code"), &["selected"], None));
-    assert_eq!(latest.origins["claude-code"].selection[0].revision, Some(2));
+    assert_eq!(
+        latest.origins["claude-code"].selection[0].revision,
+        Some(second)
+    );
     assert!(latest.origins["claude-code"].fields.contains_key("/count"));
     let wrong = stored.read(selection(Some("codex"), &["selected"], None));
     assert_eq!(

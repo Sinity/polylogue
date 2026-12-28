@@ -258,6 +258,15 @@ fn a_later_pack_carries_only_what_is_new_and_either_can_come_first() {
     assert_eq!(rows(&reversed), rows(&w));
 }
 
+/// How many packs count as here.
+fn complete(w: &WriterArchive) -> i64 {
+    let db = crate::archive::open_read(&w.archive.paths().inputs_db()).unwrap();
+    db.query_row("SELECT count(*) FROM pack WHERE complete = 1", [], |row| {
+        row.get(0)
+    })
+    .unwrap()
+}
+
 /// Stopped before any of the files commits, an import is completed by the
 /// next, and no pack counts as here before all of its records are.
 #[test]
@@ -270,16 +279,10 @@ fn an_import_stopped_between_files_is_completed_by_the_next() {
         let stopped = import_at(&restored, &pack);
         crate::fault::clear();
         stopped.unwrap_err();
-        assert!(
-            held(&restored).iter().any(|row| row.ends_with(" 0")),
-            "{file}"
-        );
+        assert_eq!(complete(&restored), 0, "{file}");
         import_at(&restored, &pack).unwrap();
         assert_eq!(rows(&restored), rows(&w), "{file}");
-        assert!(
-            !held(&restored).iter().any(|row| row.ends_with(" 0")),
-            "{file}"
-        );
+        assert_eq!(complete(&restored), 1, "{file}");
     }
 }
 

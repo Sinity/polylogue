@@ -16,6 +16,7 @@ fn plain(key: EntryKey, kind: EntryKind) -> IndexEntry {
         at: Some(1_788_256_800_000),
         tokens_line: 0,
         tokens_full: 0,
+        digest: 0,
         output_lines: 0,
         action: None,
         target: None,
@@ -41,6 +42,7 @@ fn call() -> IndexEntry {
     IndexEntry {
         tokens_line: 12,
         tokens_full: 27,
+        digest: 0x0403_0201,
         action: Some(ToolAction::Shell),
         target: Some("cargo test".into()),
         call_id: Some("toolu_1".into()),
@@ -71,7 +73,9 @@ fn header_and_call_store_the_documented_bytes() {
     let mut expected = vec![
         0x0d, // flags: block, action, target
         0x04, // call kind
-        0x02, 0x0c, 0x1e, // block, line tokens, full minus line zigzag
+        0x02, // block
+        0x01, 0x02, 0x03, 0x04, // digest
+        0x0c, 0x1e, // line tokens, full minus line zigzag
         0x00, // shell
         0x0a, // target length
     ];
@@ -140,6 +144,7 @@ fn an_event_entry_round_trips_with_its_typed_facts() {
     event.at = Some(-5);
     event.tokens_line = 8;
     event.tokens_full = 8;
+    event.digest = u32::MAX;
     event.event_kind = Some("compaction".into());
     event.boundary = Some(Boundary::Compaction);
     event.compaction = Some(polylogue_model::CompactionBoundary {
@@ -241,6 +246,7 @@ prop_compose! {
                 kind,
                 tokens_line: line,
                 tokens_full: full,
+                digest: block.map_or(0, |_| full as u32),
                 output_lines: lines,
                 action,
                 target,

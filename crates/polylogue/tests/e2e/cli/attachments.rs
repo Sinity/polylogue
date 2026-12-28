@@ -947,7 +947,13 @@ fn an_absent_body_and_a_wrong_size_read_alike_through_every_route() {
             args.extend(["--origin", "browser-capture"]);
         }
         let out = cli(env, &args);
-        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        // What a pack brings is stored when the import answers, and read after.
+        let code = if path.extension().is_some_and(|kind| kind == "pack") {
+            5
+        } else {
+            0
+        };
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
         assert_eq!(json(&out)["work"]["errors"], json!([]));
         assert_eq!(json(&out)["refused"], json!([]));
         wait_status(env, |status| status["store"]["messages"] == 3);
