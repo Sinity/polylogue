@@ -605,8 +605,7 @@ rules for what is pending and how sources are read.
   in the sessions readers open, new input, and the newest twentieth of the
   missing bytes ([upgrades](installing.md#rebuilding-the-index)).
 - **An index nobody reads yet is filled without what only reads need.**
-  This is an index built beside the serving one, or prepared on a copy of
-  the archive ([installing](installing.md#preparing-an-index-for-a-newer-release)).
+  This is an index built beside the serving one.
   Its batches store statements only: they compose no session rows, publish
   no transcript lines and defer most read indexes. The message and event
   period indexes stay in place. Only times with an end enter them, saving

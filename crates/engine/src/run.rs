@@ -184,20 +184,11 @@ impl Engine {
         } else if captures {
             again = self.capture.step(&self.pool, report, &mut self.phases)?;
         }
-        if !stopping
-            && self
-                .new_index
-                .as_ref()
-                .is_some_and(new_index::NewIndex::prepared)
-        {
-            self.step_new_index()?;
-            return Ok(false);
-        }
         self.catch_up
             .step(&self.pool, stopping, report, &mut self.phases)?;
         if !stopping {
             self.replace_large_backlog()?;
-            self.step_new_index()?;
+            self.step_new_index();
         }
         let waiting = !stopping
             && (!captures || self.capture.quiet())
@@ -478,9 +469,9 @@ impl Engine {
         }
     }
 
-    /// Reconstruct derived state on a copy. No command producers, capture
-    /// or interrupted authored imports may advance its recorded histories.
-    pub fn prepare_index(mut self) -> Result<RunSummary, EngineError> {
+    /// Brings the index to its archive and ends. No source is read and no
+    /// request taken.
+    pub fn catch_up_alone(mut self) -> Result<RunSummary, EngineError> {
         self.config.captures = false;
         let (tx, rx) = crossbeam_channel::unbounded();
         let status = Arc::new(SharedLoopStatus::new(LoopStatus::default()));

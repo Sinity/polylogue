@@ -304,17 +304,11 @@ The daemon weighs the backlog as soon as it is listed. If at least half of the s
 
 A read that names a session the index does not hold yet looks for stored files named after it. They are parsed before everything else, and the read waits for them within its deadline, for ten seconds at most. If they are not parsed by then it answers `not_yet_available`, and the files stay due. If no stored file is named after the session, the same answer comes at once. An export or a tool's database can hold a session its name does not show.
 
+No release needs an index built for it beforehand: the daemon chooses by the size of the backlog, and the rows are the same either way. To let a copy of an archive catch up without serving it, run `daemon --no-sources --until-idle` on the copy ([operations.md](operations.md#the-daemon)).
+
 A stop at any point keeps the work already done: the next start goes on with both indexes, and with the last step of the second one after the last range of messages it finished. Rebuilds preserve original input bytes, authored records and paid vectors.
 
-### Preparing an index for a newer release
-
-Run the new binary with `daemon --no-sources --until-idle` against a writable copy of an atomic archive snapshot while the current daemon serves. Preparation accepts no clients, resumes no authored imports or deliveries and makes no background model calls. Leave `--prepared-index` for selection on the serving archive. Use a copied index for a schema conversion or an empty index directory for a rebuild. The copy must keep the archive's identity and recorded inputs and authored state. Both the input and authored histories must already have commit identities in the serving archive before taking the snapshot. A copy that accepts independent input or authored writes cannot supply a prepared index.
-
-Stop the current daemon and place the closed index and its side files in one `generation-…` directory inside the serving archive's `index/` directory. A daemon with handoff support accepts `SIGUSR2` to finish accepted requests before stopping. Run the new daemon with `--prepared-index NAME`, where `NAME` is the directory name. The daemon checks the archive positions, table groups and search files, gives the index a fresh cursor identity, and uses the ordinary catch-up loop to take in archive commits that arrived after the snapshot. It syncs before selecting the index. Capture spools continue across the handoff.
-
-A failure before selection leaves the previous index selected. It does not undo archive format changes. Once selection succeeds, later starts of the new release use that selection. A reader that already pinned the previous files keeps them until it finishes. New requests resume when the new daemon starts listening.
-
-**Unused index files.** Every `generation-…` directory in `index/` other than the selected one, and the files of an index that is no longer selected, are deleted by the serving loop, not while the daemon opens (an unfinished replacement, marked by a file named `unfinished`, is kept and gone on with): from its first turn after it starts serving, and again after a rebuild or a prepared selection, each turn until no reader holds them. A generation placed in `index/` is therefore deleted by the next daemon that starts without `--prepared-index` naming it; one set aside for a rollback is moved out of `index/` before that start.
+**Unused index files.** Every `generation-…` directory in `index/` other than the selected one, and the files of an index that is no longer selected, are deleted by the serving loop, not while the daemon opens (an unfinished replacement, marked by a file named `unfinished`, is kept and gone on with): from its first turn after it starts serving, and again after a rebuild, each turn until no reader holds them. A generation somebody places in `index/` is therefore deleted at the next start; one set aside for a rollback is moved out of `index/` before that start.
 
 ### Moving to a new layout
 

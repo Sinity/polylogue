@@ -26,7 +26,6 @@ pub fn daemon(arguments: arguments::Daemon, call: &LocalCall<'_>) -> Result<Exit
     let run = crate::daemon::server::DaemonRun {
         // A corpus reads what it is given and finds nothing by itself.
         captures: !arguments.no_sources && corpus.is_none(),
-        prepared_index: arguments.prepared_index,
         while_used: corpus
             .filter(|_| arguments.until_unused)
             .map(|corpus| corpus.directory.clone()),

@@ -302,23 +302,21 @@ impl Archive {
     #[cfg(any(test, feature = "fixture"))]
     pub fn open_or_create(root: &Path) -> Result<(Self, ArchiveLock)> {
         let catalog = polylogue_model::Catalog::builtin_shared();
-        let (archive, lock, _) = Self::open_with_prepared_index(root, None, catalog, |_| {})?;
-        Ok((archive, lock))
+        Self::open_with_catalog(root, catalog, |_| {})
     }
 
     /// Claims and opens an archive at once, for tests: the two steps the
     /// daemon takes apart ([`Self::begin_open`], [`ArchiveLock::open`]).
     #[cfg(any(test, feature = "fixture"))]
-    pub fn open_with_prepared_index(
+    pub fn open_with_catalog(
         root: &Path,
-        prepared: Option<&std::ffi::OsStr>,
         catalog: std::sync::Arc<polylogue_model::Catalog>,
         mut step: impl FnMut(&'static str),
-    ) -> Result<(Self, ArchiveLock, Option<index_build::PreparedReplacement>)> {
+    ) -> Result<(Self, ArchiveLock)> {
         step("locking the archive");
         let mut lock = Self::begin_open(root, catalog)?;
-        let (archive, prepared) = lock.open(prepared, step)?;
-        Ok((archive, lock, prepared))
+        let archive = lock.open(step)?;
+        Ok((archive, lock))
     }
 
     /// Claims the archive without touching its scratch space or databases.
@@ -359,14 +357,9 @@ impl ArchiveLock {
 
     /// Opens only the archive bound to this lock, creating what a new one
     /// lacks. Without a usable index an empty one is installed, which
-    /// catch-up fills; a `prepared` index is checked, and its writer catches
-    /// up before selecting it. Keep the lock through writer shutdown,
-    /// including when startup itself fails.
-    pub fn open(
-        &mut self,
-        prepared: Option<&std::ffi::OsStr>,
-        mut step: impl FnMut(&'static str),
-    ) -> Result<(Archive, Option<index_build::PreparedReplacement>)> {
+    /// catch-up fills. Keep the lock through writer shutdown, including
+    /// when startup itself fails.
+    pub fn open(&mut self, mut step: impl FnMut(&'static str)) -> Result<Archive> {
         let archive = self.opening.take().ok_or_else(|| {
             StoreError::stored_data("this archive owner already attempted to open")
         })?;
@@ -423,16 +416,10 @@ impl ArchiveLock {
             metadata::write(&archive.paths, &json)?;
         }
         archive.state.write_hold.opened(json.authored_writes);
-        let replacement = if let Some(directory) = prepared {
-            step("checking the prepared index");
-            Some(index_build::open_prepared(&archive, directory)?)
-        } else {
-            // Unused index files are collected by the serving loop, so
-            // deleting an old generation never delays the start.
-            index_build::prepare(&archive, &mut step)?;
-            None
-        };
-        Ok((archive, replacement))
+        // Unused index files are collected by the serving loop, so
+        // deleting an old generation never delays the start.
+        index_build::prepare(&archive, &mut step)?;
+        Ok(archive)
     }
 }
 

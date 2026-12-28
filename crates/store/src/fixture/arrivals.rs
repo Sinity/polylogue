@@ -1272,7 +1272,7 @@ pub fn differences(first: &TestArchive, second: &TestArchive) -> String {
 pub fn built_once(world: &World) -> TestArchive {
     let settled = world.settled();
     stored_in(
-        TestArchive::preparing(),
+        TestArchive::unread(),
         &settled,
         &settled.ops(),
         &Schedule::flushed(),

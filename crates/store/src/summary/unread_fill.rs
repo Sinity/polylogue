@@ -1,6 +1,6 @@
-//! The first fill of an index nobody reads until it is selected: one built
-//! beside the serving index, or prepared on an archive copy. Its batches
-//! only store what the inputs state. Its end composes every session once
+//! The first fill of an index nobody reads until it is selected, because it
+//! is built beside the serving one. Its batches only store what the inputs
+//! state. Its end composes every session once
 //! from those statements, range by range, and its last
 //! transaction computes the marks transcripts and folds read, builds the
 //! indexes only reads use, which the fill leaves out, queues all prose for

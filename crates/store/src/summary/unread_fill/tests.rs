@@ -31,9 +31,9 @@ fn a_fill_stopped_halfway_ends_with_the_rows_of_a_served_index() {
         }
         w.writer.flush().unwrap();
     };
-    let mut filled = WriterArchive::preparing();
+    let mut filled = WriterArchive::unread();
     write(&mut filled, &["one", "two"]);
-    filled.restart_preparing();
+    filled.restart_unread();
     write(&mut filled, &["three"]);
     assert_eq!(filled.writer.summarize().unwrap(), 0);
     assert_eq!(count(&filled, LINES), 0);
@@ -65,7 +65,7 @@ fn a_served_index_has_the_indexes_reads_name() {
     use polylogue_model::{Precision, Timestamp};
 
     for resume_without_periods in [false, true] {
-        let mut w = WriterArchive::preparing();
+        let mut w = WriterArchive::unread();
         let mut interval = said("s", "one", 1_000);
         interval.at_precision = Some(Precision::Bounded);
         interval.at_until = Timestamp::from_unix_ms(1_500);
@@ -136,7 +136,7 @@ fn an_end_stopped_at_any_step_goes_on_from_there() {
     served.writer.summarize().unwrap();
     let mut stopped = 0;
     loop {
-        let mut filled = WriterArchive::preparing();
+        let mut filled = WriterArchive::unread();
         write(&mut filled, &first);
         crate::fault::arm(
             "write.fill_step",
@@ -148,7 +148,7 @@ fn an_end_stopped_at_any_step_goes_on_from_there() {
         filled.writer.index_filled();
         let ended = filled.writer.flush().unwrap().errors.is_empty();
         crate::fault::clear();
-        filled.restart_preparing();
+        filled.restart_unread();
         write(&mut filled, &later);
         filled.writer.index_filled();
         filled.writer.summarize().unwrap();
@@ -175,7 +175,7 @@ fn an_end_stopped_at_any_step_goes_on_from_there() {
 #[test]
 fn a_stopped_composition_repeats_no_finished_range() {
     let steps = |stops: &[u32]| {
-        let mut filled = WriterArchive::preparing();
+        let mut filled = WriterArchive::unread();
         let messages = (0..40)
             .map(|n| said("s", &format!("m{n}"), 1_000 * n))
             .collect();
@@ -189,7 +189,7 @@ fn a_stopped_composition_repeats_no_finished_range() {
             assert!(!filled.writer.flush().unwrap().errors.is_empty());
             begun += skip;
             crate::fault::clear();
-            filled.restart_preparing();
+            filled.restart_unread();
         }
         crate::fault::arm(
             "write.fill_step",
@@ -236,7 +236,7 @@ fn repeated_sources_in_a_fill_share_their_rows_and_keep_their_order() {
         }
         archive.writer.flush().unwrap();
     };
-    let mut filled = WriterArchive::preparing();
+    let mut filled = WriterArchive::unread();
     write(&mut filled);
     filled.writer.index_filled();
     filled.writer.summarize().unwrap();
@@ -299,7 +299,7 @@ fn a_fill_shows_an_event_two_recorders_wrote_once() {
         }
         archive.writer.flush().unwrap();
     };
-    let mut filled = WriterArchive::preparing();
+    let mut filled = WriterArchive::unread();
     write(&mut filled);
     filled.writer.index_filled();
     filled.writer.summarize().unwrap();
@@ -325,7 +325,7 @@ fn an_event_shared_across_ranges_keeps_both_sources_after_renaming() {
     use crate::fixture::writer::{event, sid};
     use polylogue_model::{Session, SessionKind};
     for order in [["s", "copy"], ["copy", "s"]] {
-        let mut w = WriterArchive::preparing();
+        let mut w = WriterArchive::unread();
         for name in order {
             let mut session = Session::new(sid(name), SessionKind::Main);
             if name == "s" {
@@ -387,7 +387,7 @@ fn the_first_transcript_shares_the_fold_across_pages() {
         w.write_underived("s", messages);
         assert!(w.writer.flush().unwrap().errors.is_empty());
     };
-    let mut filled = WriterArchive::preparing();
+    let mut filled = WriterArchive::unread();
     write(&mut filled);
     let before = super::super::lines::counted::now();
     filled.writer.index_filled();

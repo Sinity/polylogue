@@ -489,7 +489,6 @@ fn a_daemon_run_until_idle_exits_with_its_summary_and_reads_sources_only_when_as
     let sourceless = serve(
         &startup,
         DaemonRun {
-            prepared_index: None,
             captures: false,
             lifetime: polylogue_engine::Lifetime::UntilIdle,
             while_used: None,
@@ -509,7 +508,6 @@ fn a_daemon_run_until_idle_exits_with_its_summary_and_reads_sources_only_when_as
     let read = serve(
         &startup,
         DaemonRun {
-            prepared_index: None,
             captures: true,
             lifetime: polylogue_engine::Lifetime::UntilIdle,
             while_used: None,
@@ -1413,7 +1411,6 @@ fn isolated_startup(root: &std::path::Path) -> crate::config::Startup {
 fn finite_run() -> DaemonRun {
     DaemonRun {
         captures: false,
-        prepared_index: None,
         lifetime: polylogue_engine::Lifetime::UntilIdle,
         while_used: None,
     }
