@@ -1,0 +1,90 @@
+{
+  "message_attributes": [
+    "entrypoint",
+    "remoteSourced",
+    "requestSessionId"
+  ],
+  "sessions": [
+    {
+      "id": "claude-code:77aa0000-0000-4000-8000-0000000000a1",
+      "kind": "main",
+      "messages": [
+        {
+          "id": "claude-code:t-u1",
+          "role": "user",
+          "at": "2026-03-04T08:00:01.25Z",
+          "parent": null,
+          "text": "Fix the date parser.",
+          "attributes": {
+            "entrypoint": "cli",
+            "remoteSourced": true
+          }
+        },
+        {
+          "id": "claude-code:t-a1",
+          "role": "assistant",
+          "at": "2026-03-04T08:00:03.5Z",
+          "parent": "claude-code:t-u1",
+          "text": "I will look at the parser.\n\nIt rejects ISO dates.",
+          "attributes": {
+            "entrypoint": "cli",
+            "remoteSourced": true,
+            "requestSessionId": "0c5b1f7e-0000-5000-8000-0000000000a1"
+          }
+        },
+        {
+          "id": "claude-code:t-u2",
+          "role": "user",
+          "at": "2026-03-05T09:00:10Z",
+          "parent": "claude-code:t-a1",
+          "text": "Continue here.",
+          "attributes": {
+            "entrypoint": "cli"
+          }
+        },
+        {
+          "id": "claude-code:t-a3",
+          "role": "assistant",
+          "at": "2026-03-05T09:00:20Z",
+          "parent": "claude-code:t-u2",
+          "text": "Continuing.",
+          "attributes": {
+            "entrypoint": "cli"
+          }
+        }
+      ]
+    }
+  ],
+  "events": [
+    {
+      "session": "claude-code:77aa0000-0000-4000-8000-0000000000a1",
+      "kind": "attachment",
+      "at": "2026-03-05T09:00:00Z"
+    },
+    {
+      "session": "claude-code:77aa0000-0000-4000-8000-0000000000a1",
+      "kind": "session_url",
+      "at": "2026-03-05T09:00:00Z"
+    }
+  ],
+  "directories": [
+    {
+      "path": "/home/me/demo",
+      "at": "2026-03-04T08:00:01.25Z",
+      "until": "2026-03-05T09:00:20Z",
+      "was": {
+        "inside": {}
+      }
+    }
+  ],
+  "counts": {
+    "records": 6,
+    "used": {
+      "assistant": 3,
+      "attachment": 1,
+      "user": 2
+    },
+    "skipped": {},
+    "unreadable": {}
+  }
+}

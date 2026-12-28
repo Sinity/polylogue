@@ -927,6 +927,7 @@ const IMPORTED: OriginSpec = OriginSpec {
 const CLAUDE_CODE: OriginSpec = OriginSpec {
     name: crate::claude_code::ORIGIN,
     parts: parts!(crate::claude_code::PART, crate::inline_bytes::PART),
+    narrow_change: Some(crate::claude_code::COPIED_OUT_CHANGE),
     root: crate::claude_code::ROOT,
     locations: crate::claude_code::LOCATIONS,
     recognize: crate::claude_code::recognize,
@@ -955,6 +956,7 @@ pub static ORIGINS: &[OriginSpec] = &[
             crate::claude_code::side::PART,
             crate::inline_bytes::PART
         ),
+        narrow_change: Some(crate::claude_code::COPIED_OUT_CHANGE),
         root: crate::claude_code::ROOT,
         locations: crate::claude_code::side::SIDE_LOCATIONS,
         recognize: crate::claude_code::side::recognize_side,
@@ -969,6 +971,7 @@ pub static ORIGINS: &[OriginSpec] = &[
             crate::claude_code::side::PART,
             crate::inline_bytes::PART
         ),
+        narrow_change: Some(crate::claude_code::COPIED_OUT_CHANGE),
         root: crate::claude_code::ROOT,
         locations: crate::claude_code::side::HISTORY_LOCATIONS,
         recognize: crate::claude_code::side::recognize_history,
@@ -1220,6 +1223,7 @@ pub static ORIGINS: &[OriginSpec] = &[
             crate::inline_bytes::PART,
             crate::openai_chat::PART
         ),
+        narrow_change: Some(crate::claude_code::COPIED_OUT_CHANGE),
         root: crate::direct_llm_api::ROOT,
         locations: crate::direct_llm_api::LOCATIONS,
         recognize: crate::direct_llm_api::recognize,
@@ -1569,6 +1573,7 @@ pub static ORIGINS: &[OriginSpec] = &[
             crate::hook_spool::ENVELOPE_PART,
             crate::inline_bytes::PART
         ),
+        narrow_change: Some(crate::claude_code::COPIED_OUT_CHANGE),
         recognize_lines: Some(crate::harness_stream::recognize_lines),
         open: crate::harness_stream::open,
         ..IMPORTED
@@ -1583,6 +1588,7 @@ pub static ORIGINS: &[OriginSpec] = &[
             crate::hook_spool::ENVELOPE_PART,
             crate::inline_bytes::PART
         ),
+        narrow_change: Some(crate::claude_code::COPIED_OUT_CHANGE),
         arrival: Arrival::Spool,
         route: Route::Recorded,
         root: Root::STATE,

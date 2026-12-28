@@ -400,3 +400,30 @@ fn blank_codex_names_leave_the_previous_title_across_append_restart_and_replacem
         check(&mut engine, "Beta");
     }
 }
+
+/// Transcripts parsed under the version before the current one take the
+/// current one at the index's open, without their originals being read.
+#[test]
+fn claude_transcripts_of_the_version_before_are_not_read_again() {
+    let w = ClaudeHome::new();
+    w.append(
+        "s1.jsonl",
+        &(user("u1", "s1", "hello") + &assistant("a1", "s1", "hi")),
+    );
+    let pass = |w: &ClaudeHome| {
+        let (mut e, _lock) = w.engine(64 << 20);
+        let pass = e.run_until_idle().unwrap();
+        assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+        pass.bytes_read
+    };
+    assert_ne!(pass(&w), 0);
+    {
+        let (archive, _lock) = Archive::open_or_create(&w.root).unwrap();
+        polylogue_store::fixture::parse_before_narrow_change(&archive, "claude-code").unwrap();
+    }
+    let older =
+        "SELECT count(*) AS n FROM parse_state WHERE parser_version LIKE '%claude-code=14%'";
+    assert_eq!(w.count(older), 1);
+    assert_eq!(pass(&w), 0);
+    assert_eq!(w.count(older), 0);
+}
