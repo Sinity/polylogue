@@ -256,6 +256,35 @@ fn needs_nix_and_extension(files: &[String]) -> bool {
         })
 }
 
+// Nextest builds before filtering. The two example readers run in full and
+// local checks only. Any other reader, including an embed, keeps the build.
+fn deferred_examples(root: &Path, changes: &Changes) -> devkit::Result<bool> {
+    use devkit::select::Rule;
+    let files = changes.files();
+    if files.is_empty()
+        || !files
+            .iter()
+            .all(|f| f.starts_with("docs/") && f.ends_with(".md"))
+    {
+        return Ok(false);
+    }
+    let plan = Workspace::read(root)?.plan(changes)?;
+    let example = |rule: &Rule| {
+        let Rule::ReadByTests(package, names) = rule else {
+            return false;
+        };
+        package == "polylogue"
+            && names.iter().all(|name| {
+                matches!(
+                    name.as_str(),
+                    "every_docs_example_parses"
+                        | "published_mcp_calls_parse_with_the_serving_declarations"
+                )
+            })
+    };
+    Ok(plan.changed == plan.files.len() && plan.files.iter().all(|f| f.rules.iter().all(example)))
+}
+
 fn affected_changes(run: &mut Run, base: &Base) -> devkit::Result<Option<Changes>> {
     base.reference()
         .map(|reference| {
@@ -397,13 +426,13 @@ fn main() -> ExitCode {
             fmt_check(run)?;
             run.step("generated files", |_| Ok(generate(true)?))?;
             workspace_hack(run)?;
-            let check_packages = match &merge_base {
-                Some(reference) => {
-                    let diff = Changes::capture(&run.root, reference, &run.tree)?;
-                    needs_nix_and_extension(diff.files())
-                }
-                None => true,
-            };
+            let merge_changes = merge_base
+                .as_ref()
+                .map(|reference| Changes::capture(&run.root, reference, &run.tree))
+                .transpose()?;
+            let check_packages = merge_changes
+                .as_ref()
+                .is_none_or(|diff| needs_nix_and_extension(diff.files()));
             run.step("schema history", |run| {
                 Ok(schema_history::check_head(
                     &run.root,
@@ -424,6 +453,16 @@ fn main() -> ExitCode {
                 eprintln!(
                     "Merge changes confined to Rust and documentation. Skipping Nix and extension checks."
                 );
+            }
+            if let Some(diff) = &merge_changes
+                && run.step("documentation readers", |run| {
+                    deferred_examples(&run.root, diff)
+                })?
+            {
+                eprintln!(
+                    "Only the CLI and MCP example tests read these documents. Scheduled CI runs both."
+                );
+                return Ok(());
             }
             // A diff confined to Nix sources has no Rust to build or test.
             let files = changes.as_ref().map(Changes::files);

@@ -48,6 +48,78 @@ fn only_known_unrelated_changes_skip_nix_and_extension_checks() {
 }
 
 #[test]
+fn landing_skips_example_readers_but_builds_and_runs_the_affected_recovery_test() {
+    let dir = tempfile::tempdir_in(polylogue_sandbox::disk_scratch()).unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("app/src")).unwrap();
+    fs::create_dir(root.join("docs")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers=['app']\nresolver='3'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("app/Cargo.toml"),
+        "[package]\nname='polylogue'\nversion='0.1.0'\nedition='2024'\n",
+    )
+    .unwrap();
+    fs::write(root.join("app/src/lib.rs"), r#"
+#[test]
+fn every_docs_example_parses() { std::fs::read_dir("../docs").unwrap(); }
+#[test]
+fn published_mcp_calls_parse_with_the_serving_declarations() { std::fs::read_dir("../docs").unwrap(); }
+#[test]
+fn recovery() { assert_eq!(include_str!("../../docs/state.md"), "revised"); }
+"#).unwrap();
+    fs::write(root.join("docs/cli.md"), "example").unwrap();
+    fs::write(root.join("docs/state.md"), "fixture").unwrap();
+    fs::write(root.join(".gitignore"), "/target/\n").unwrap();
+    assert!(
+        devkit::cargo_command()
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "baseline"]);
+    let deferred = || {
+        let changes = Changes::capture(root, "HEAD", &devkit::Tree::observe(root)).unwrap();
+        deferred_examples(root, &changes).unwrap()
+    };
+    fs::write(root.join("docs/cli.md"), "revised").unwrap();
+    assert!(deferred());
+    let safety = || {
+        let mut run = Run::unrecorded("doc-examples", "test", &[]);
+        run.root = root.into();
+        let args = ["--base", "HEAD", "-E", MERGE_TESTS];
+        let mut options = nextest(test_arguments(&owned(&args)));
+        options.env.push((
+            "CARGO_TARGET_DIR".into(),
+            root.join("target").display().to_string(),
+        ));
+        options.allow_no_tests = true;
+        run.nextest("test", &options).unwrap();
+        run.tests
+    };
+    let tests = safety();
+    assert_eq!(tests.len(), 3);
+    assert!(tests.iter().all(|t| t.status.as_str() == "filtered"));
+    fs::write(root.join("docs/state.md"), "revised").unwrap();
+    assert!(!deferred());
+    assert!(
+        safety()
+            .iter()
+            .any(|t| t.name == "recovery" && t.status == TestStatus::Passed)
+    );
+    fs::write(root.join("docs/state.md"), "fixture").unwrap();
+    fs::write(root.join("app/src/main.rs"), "fn main() {}").unwrap();
+    assert!(!deferred());
+}
+
+#[test]
 fn the_workspace_hack_is_skipped_while_linked() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();

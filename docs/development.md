@@ -75,7 +75,10 @@ files under `crates/` and `xtask/` and
 Markdown under `docs/`. It builds the affected test targets and runs the affected safety
 cases selected by `MERGE_TESTS` in `xtask/src/main.rs`. These cover archive
 integrity, faults, schema changes, activation and recovery. Keep new safety
-suites in that selection. Scheduled master CI runs
+suites in that selection. When only Markdown under `docs/` changes and the
+only affected tests read CLI and MCP examples at runtime, the merge check
+skips their build. The safety filter would exclude both after compilation.
+Other readers and mixed changes retain normal selection. Scheduled master CI runs
 all-target Clippy and ordinary Rust
 cases. Local `lint` and full `check` still run Clippy.
 The report distinguishes filtered cases from passes. A signed `local-check`
