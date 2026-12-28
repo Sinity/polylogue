@@ -1,0 +1,204 @@
+about = "A fill killed while it reads or composes goes on, with files that grew since, to the index of a fresh build"
+
+[[file]]
+name = "one"
+at = ".claude/projects/-proj/one.jsonl"
+claude = [{ user = "one-1", session = "one", says = "question one" }, { user = "one-2", session = "one", says = "a question asked later" }]
+
+[[file]]
+name = "two"
+at = ".claude/projects/-proj/two.jsonl"
+claude = [{ user = "two-1", session = "two", says = "question two" }]
+
+[[file]]
+name = "three"
+at = ".claude/projects/-proj/three.jsonl"
+claude = [{ user = "three-1", session = "three", says = "question three" }]
+
+[[file]]
+name = "four"
+at = ".claude/projects/-proj/four.jsonl"
+claude = [{ user = "four-1", session = "four", says = "question four" }]
+
+[[file]]
+name = "five"
+at = ".claude/projects/-proj/five.jsonl"
+claude = [{ user = "five-1", session = "five", says = "question five" }]
+
+[[file]]
+name = "six"
+at = ".claude/projects/-proj/six.jsonl"
+claude = [{ user = "six-1", session = "six", says = "question six" }]
+
+[[file]]
+name = "seven"
+at = ".claude/projects/-proj/seven.jsonl"
+claude = [{ user = "seven-1", session = "seven", says = "question seven" }]
+
+[[file]]
+name = "eight"
+at = ".claude/projects/-proj/eight.jsonl"
+claude = [{ user = "eight-1", session = "eight", says = "question eight" }]
+
+[[file]]
+name = "nine"
+at = ".claude/projects/-proj/nine.jsonl"
+claude = [{ user = "nine-1", session = "nine", says = "question nine" }]
+
+[[file]]
+name = "ten"
+at = ".claude/projects/-proj/ten.jsonl"
+claude = [{ user = "ten-1", session = "ten", says = "question ten" }]
+
+[[file]]
+name = "eleven"
+at = ".claude/projects/-proj/eleven.jsonl"
+claude = [{ user = "eleven-1", session = "eleven", says = "question eleven" }]
+
+[[file]]
+name = "twelve"
+at = ".claude/projects/-proj/twelve.jsonl"
+claude = [{ user = "twelve-1", session = "twelve", says = "question twelve" }]
+
+[[file]]
+name = "arrived"
+at = ".claude/projects/-proj/arrived.jsonl"
+claude = [{ user = "arrived-1", session = "arrived", says = "a question of now" }]
+
+[[note]]
+name = "kept"
+about = "session:claude-code:twelve"
+text = "a note on the oldest session"
+
+[[way]]
+name = "killed while the originals are read, then a file goes on"
+steps = [
+  { write = { file = "one", lines = 1 } },
+  { aged = { file = "one", days = 20 } },
+  { write = { file = "two" } },
+  { aged = { file = "two", days = 30 } },
+  { write = { file = "three" } },
+  { aged = { file = "three", days = 40 } },
+  { write = { file = "four" } },
+  { aged = { file = "four", days = 50 } },
+  { write = { file = "five" } },
+  { aged = { file = "five", days = 60 } },
+  { write = { file = "six" } },
+  { aged = { file = "six", days = 70 } },
+  { write = { file = "seven" } },
+  { aged = { file = "seven", days = 80 } },
+  { write = { file = "eight" } },
+  { aged = { file = "eight", days = 90 } },
+  { write = { file = "nine" } },
+  { aged = { file = "nine", days = 100 } },
+  { write = { file = "ten" } },
+  { aged = { file = "ten", days = 110 } },
+  { write = { file = "eleven" } },
+  { aged = { file = "eleven", days = 120 } },
+  { write = { file = "twelve" } },
+  { aged = { file = "twelve", days = 130 } },
+  { author = "kept" },
+  "store",
+  { shows = 12 },
+  { fill_killed_at = { point = "parse", skip = 9 } },
+  { write = { file = "one" } },
+  { write = { file = "arrived" } },
+  "fill",
+  { shows = 13 },
+]
+
+[[way]]
+name = "killed between the last rows and their commit, then a file goes on"
+steps = [
+  { write = { file = "one", lines = 1 } },
+  { aged = { file = "one", days = 20 } },
+  { write = { file = "two" } },
+  { aged = { file = "two", days = 30 } },
+  { write = { file = "three" } },
+  { aged = { file = "three", days = 40 } },
+  { write = { file = "four" } },
+  { aged = { file = "four", days = 50 } },
+  { write = { file = "five" } },
+  { aged = { file = "five", days = 60 } },
+  { write = { file = "six" } },
+  { aged = { file = "six", days = 70 } },
+  { write = { file = "seven" } },
+  { aged = { file = "seven", days = 80 } },
+  { write = { file = "eight" } },
+  { aged = { file = "eight", days = 90 } },
+  { write = { file = "nine" } },
+  { aged = { file = "nine", days = 100 } },
+  { write = { file = "ten" } },
+  { aged = { file = "ten", days = 110 } },
+  { write = { file = "eleven" } },
+  { aged = { file = "eleven", days = 120 } },
+  { write = { file = "twelve" } },
+  { aged = { file = "twelve", days = 130 } },
+  { author = "kept" },
+  "store",
+  { shows = 12 },
+  { fill_killed_at = { point = "write.fill_step", skip = 2 } },
+  { write = { file = "one" } },
+  { write = { file = "arrived" } },
+  "fill",
+  { shows = 13 },
+]
+
+[facts]
+sessions = ["claude-code:one", "claude-code:two", "claude-code:three", "claude-code:four", "claude-code:five", "claude-code:six", "claude-code:seven", "claude-code:eight", "claude-code:nine", "claude-code:ten", "claude-code:eleven", "claude-code:twelve", "claude-code:arrived"]
+notes = ["session:claude-code:twelve: a note on the oldest session"]
+
+[[facts.session]]
+id = "claude-code:one"
+texts = ["question one", "a question asked later"]
+
+[[facts.session]]
+id = "claude-code:two"
+texts = ["question two"]
+
+[[facts.session]]
+id = "claude-code:three"
+texts = ["question three"]
+
+[[facts.session]]
+id = "claude-code:four"
+texts = ["question four"]
+
+[[facts.session]]
+id = "claude-code:five"
+texts = ["question five"]
+
+[[facts.session]]
+id = "claude-code:six"
+texts = ["question six"]
+
+[[facts.session]]
+id = "claude-code:seven"
+texts = ["question seven"]
+
+[[facts.session]]
+id = "claude-code:eight"
+texts = ["question eight"]
+
+[[facts.session]]
+id = "claude-code:nine"
+texts = ["question nine"]
+
+[[facts.session]]
+id = "claude-code:ten"
+texts = ["question ten"]
+
+[[facts.session]]
+id = "claude-code:eleven"
+texts = ["question eleven"]
+
+[[facts.session]]
+id = "claude-code:twelve"
+texts = ["question twelve"]
+
+[[facts.session]]
+id = "claude-code:arrived"
+texts = ["a question of now"]
+
+[facts.counts]
+messages = 14

@@ -169,6 +169,48 @@ fn an_end_stopped_at_any_step_goes_on_from_there() {
     assert!(stopped >= 6, "{stopped} steps");
 }
 
+/// What a stopped composition committed is not composed again: however
+/// often it is stopped, it takes the steps of one that was not, and the
+/// one that failed.
+#[test]
+fn a_stopped_composition_repeats_no_finished_range() {
+    let steps = |stops: &[u32]| {
+        let mut filled = WriterArchive::preparing();
+        let messages = (0..40)
+            .map(|n| said("s", &format!("m{n}"), 1_000 * n))
+            .collect();
+        filled.write("s", messages);
+        filled.writer.flush().unwrap();
+        let mut begun = 0;
+        for skip in stops {
+            crate::fault::clear();
+            crate::fault::arm("write.fill_step", "", crate::fault::Action::Fail, *skip, 1);
+            filled.writer.index_filled();
+            assert!(!filled.writer.flush().unwrap().errors.is_empty());
+            begun += skip;
+            crate::fault::clear();
+            filled.restart_preparing();
+        }
+        crate::fault::arm(
+            "write.fill_step",
+            "",
+            crate::fault::Action::Record,
+            0,
+            u32::MAX,
+        );
+        filled.writer.index_filled();
+        filled.writer.summarize().unwrap();
+        let last = crate::fault::recorded("write.fill_step").len() as u32;
+        crate::fault::clear();
+        assert_eq!(count(&filled, "SELECT count(*) FROM message"), 40);
+        begun + last
+    };
+    let whole = steps(&[]);
+    assert!(whole >= 6, "{whole} steps");
+    assert_eq!(steps(&[4]), whole);
+    assert_eq!(steps(&[3, 2]), whole);
+}
+
 /// A later range may contain both old statements and new messages.
 /// Tied and decreasing times must still inherit the prefix maximum.
 #[test]

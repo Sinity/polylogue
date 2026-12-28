@@ -208,7 +208,8 @@ fn schedule_cases(files: &[File], schedule: &Schedule) -> BTreeSet<&'static str>
                 found.insert("a tool database written");
             }
             ScheduleStep::Store => {}
-            // Only case files name a fault point or write into the archive.
+            // Only case files name a fault point, write into the archive or
+            // fill an index beside its readers.
             ScheduleStep::FailsAt { .. }
             | ScheduleStep::KilledAt { .. }
             | ScheduleStep::NewIndexKilledAt { .. }
@@ -221,7 +222,11 @@ fn schedule_cases(files: &[File], schedule: &Schedule) -> BTreeSet<&'static str>
             | ScheduleStep::OtherSpelling
             | ScheduleStep::Pack { .. }
             | ScheduleStep::ImportPack { .. }
-            | ScheduleStep::PackRefused { .. } => unreachable!("generated {step:?}"),
+            | ScheduleStep::PackRefused { .. }
+            | ScheduleStep::Aged { .. }
+            | ScheduleStep::FillHeld { .. }
+            | ScheduleStep::FillKilledAt { .. }
+            | ScheduleStep::Fill => unreachable!("generated {step:?}"),
         }
         unstored = matches!(step, ScheduleStep::Write { .. });
     }

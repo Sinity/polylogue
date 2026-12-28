@@ -104,6 +104,22 @@ pub enum ScheduleStep {
     Unreadable { file: usize },
     /// Gives the file a modification time far in the future.
     FutureTime { file: usize },
+    /// Gives the file a modification time so many days before now.
+    Aged { file: usize, days: u64 },
+    /// Drops the engine, deletes the index and has the loop fill it, with a
+    /// backlog that a second index is built for. While that one is held
+    /// complete and not yet serving, a file grows and a reader opens the
+    /// session `opens`: the serving index shows both. A reader opened
+    /// before the exchange answers the same after it.
+    FillHeld {
+        write: Option<(usize, usize)>,
+        opens: Option<&'static str>,
+    },
+    /// The same fill in a child process that is killed at `point`. The next
+    /// step starts from what it left on disk.
+    FillKilledAt { point: &'static str, skip: u32 },
+    /// Goes on with such a fill until the index is complete.
+    Fill,
     /// Builds a new index during which one parse fails as a busy database
     /// does: the index serves, and the chain is parsed by a later store.
     NewIndexFailsOnce,
@@ -295,6 +311,9 @@ pub fn store_child() -> ! {
         let since = request["since"].as_array().into_iter().flatten();
         let since = since.map(|path| path.as_str().expect("a path").into());
         write_pack(delivery.engine(), pack.as_ref(), since.collect()).ok();
+    } else if request["fill"] == true {
+        delivery.engine = None;
+        run(&mut delivery.filling_engine().0, Run::Loop);
     } else if request["new_index"] == true {
         run(delivery.engine(), Run::NewIndex);
     } else {
@@ -662,6 +681,26 @@ impl Delivery<'_> {
                     open.set_modified(future).unwrap();
                 }
             }
+            ScheduleStep::Aged { file, days } => {
+                let path = path_of(self.home, &self.files[file]);
+                let open = std::fs::File::options().write(true).open(path).unwrap();
+                let now = self.home.config(self.chunk).clock.now_ms() as u64;
+                let at = Duration::from_millis(now) - Duration::from_secs(days * 86_400);
+                open.set_modified(std::time::UNIX_EPOCH + at).unwrap();
+            }
+            ScheduleStep::FillHeld { write, opens } => self.fill_held(write, opens),
+            ScheduleStep::FillKilledAt { point, skip } => {
+                self.engine = None;
+                delete_index(&self.home.root);
+                self.killed_at(point, skip, serde_json::json!({"fill": true}));
+            }
+            ScheduleStep::Fill => {
+                self.engine = None;
+                let (mut engine, lock) = self.filling_engine();
+                let errors = run(&mut engine, Run::Loop);
+                assert!(only(&errors, self.broken), "{errors:?}");
+                self.engine = Some((engine, lock));
+            }
             ScheduleStep::NewIndexFailsOnce => {
                 fault::arm("parse", "", Action::Fail, 0, 1);
                 // The failure is shown while it lasts; the index serves.
@@ -788,6 +827,71 @@ impl Delivery<'_> {
                 }
             }
         }
+    }
+
+    /// An engine with one worker for which any backlog is a large one.
+    fn filling_engine(&self) -> (Engine, ArchiveLock) {
+        let (mut engine, lock) = self.engine_of(Some(1));
+        engine.config.replace_above = 1;
+        (engine, lock)
+    }
+
+    fn fill_held(&mut self, write: Option<(usize, usize)>, opens: Option<&'static str>) {
+        const SOON: Duration = Duration::from_secs(20);
+        self.engine = None;
+        delete_index(&self.home.root);
+        fault::arm("index.new.finished", "", Action::Hold, 0, 1);
+        let (mut engine, lock) = self.filling_engine();
+        let running = std::thread::spawn(move || {
+            let errors = run(&mut engine, Run::Loop);
+            (engine, errors)
+        });
+        while !fault::wait_held_within(Duration::from_millis(5)) && !running.is_finished() {}
+        assert!(fault::held(), "no second index was built");
+        // The hold ends whatever fails below, or the loop never does.
+        let release = fault::ReleaseOnDrop;
+        let home = self.home;
+        let shown = |session: &str| {
+            let id = polylogue_model::SessionId::parse(session).expect("a session ID");
+            home.read(|reader| reader.messages(&id, false)).len()
+        };
+        let soon = |what: &str, shown: &dyn Fn() -> bool| {
+            let until = std::time::Instant::now() + SOON;
+            while !shown() {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "{what} is not shown while the second index waits"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        if let Some((file, end)) = write {
+            let stored = || home.count("SELECT count(*) AS n FROM message");
+            let before = stored();
+            self.append(file, end);
+            soon("what arrived", &|| stored() > before);
+        }
+        if let Some(session) = opens {
+            assert_eq!(shown(session), 0, "{session} is not in the index yet");
+            soon(session, &|| shown(session) > 0);
+        }
+        let (errors, engine) = {
+            let reads = home.reads();
+            let reader = reads.reader().expect("a reader");
+            let sessions = || {
+                reader
+                    .query("SELECT count(*) AS n FROM session", &[])
+                    .expect("an open reader answers")
+            };
+            let before = sessions();
+            drop(release);
+            let (engine, errors) = running.join().expect("the engine's thread");
+            assert_eq!(sessions(), before, "an open reader's answer changed");
+            (errors, engine)
+        };
+        self.disarm();
+        assert!(only(&errors, self.broken), "{errors:?}");
+        self.engine = Some((engine, lock));
     }
 
     /// A file a step takes away is whole and stored first.
@@ -1050,6 +1154,8 @@ enum Run {
     UntilStopped,
     /// Until a new index, built beside the serving one, serves.
     NewIndex,
+    /// The daemon's loop, until it is idle.
+    Loop,
 }
 
 /// Runs `engine` and gives what failed.
@@ -1060,6 +1166,15 @@ fn run(engine: &mut Engine, how: Run) -> Vec<polylogue_model::Failure> {
             .run_until_idle()
             .map(|report| report.errors)
             .unwrap_or_default(),
+        Run::Loop => {
+            let (tx, rx) = crossbeam_channel::unbounded();
+            let status = Arc::new(SharedLoopStatus::default());
+            engine
+                .run(tx, rx, &status, Lifetime::UntilIdle, || {})
+                .expect("the loop")
+                .work
+                .errors
+        }
         Run::NewIndex => {
             let (tx, rx) = crossbeam_channel::unbounded();
             let status = Arc::new(SharedLoopStatus::default());

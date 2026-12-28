@@ -142,6 +142,10 @@ enum Step {
     Compress(String),
     Unreadable(String),
     FutureTime(String),
+    Aged(Aged),
+    FillHeld(FillHeld),
+    FillKilledAt(Point),
+    Fill,
     Import(String),
     ImportInterrupted(String),
     ImportKilledAt(ImportPoint),
@@ -221,6 +225,23 @@ struct Held {
     skip: u32,
     /// What grows while the store is held.
     write: Option<Until>,
+}
+
+/// A file last changed so many days ago.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Aged {
+    file: String,
+    days: u64,
+}
+
+/// What happens while a complete second index does not serve yet.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FillHeld {
+    write: Option<Until>,
+    /// The session a reader opens.
+    opens: Option<String>,
 }
 
 pub(super) fn read(path: &Path) -> Result<Case, String> {
@@ -582,6 +603,27 @@ fn schedule_step(
         Step::Compress(name) => To::Compress { file: file(name)? },
         Step::Unreadable(name) => To::Unreadable { file: file(name)? },
         Step::FutureTime(name) => To::FutureTime { file: file(name)? },
+        Step::Aged(aged) => To::Aged {
+            file: file(&aged.file)?,
+            days: aged.days,
+        },
+        Step::FillHeld(held) => To::FillHeld {
+            write: held.write.as_ref().map(until).transpose()?,
+            // Steps are copied freely; the few names a case opens stay.
+            opens: match &held.opens {
+                Some(session) => {
+                    polylogue_model::SessionId::parse(session)
+                        .map_err(|error| format!("{session}: {error}"))?;
+                    Some(session.clone().leak())
+                }
+                None => None,
+            },
+        },
+        Step::FillKilledAt(at) => To::FillKilledAt {
+            point: point(&at.point)?,
+            skip: at.skip,
+        },
+        Step::Fill => To::Fill,
         Step::Import(name) => To::Import {
             file: file(name)?,
             interrupted: false,
