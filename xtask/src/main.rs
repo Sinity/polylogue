@@ -405,7 +405,10 @@ fn main() -> ExitCode {
                 None => true,
             };
             run.step("schema history", |run| {
-                Ok(schema_history::check_head(&run.root)?)
+                Ok(schema_history::check_head(
+                    &run.root,
+                    merge_base.as_deref(),
+                )?)
             })?;
             if check_packages {
                 nix::check(run)?;
