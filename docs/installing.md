@@ -1,18 +1,82 @@
 # Installing and configuring
 
-Setting Polylogue up and keeping it: installing into harnesses, Chrome, shells and Google Drive, configuration and `set`, embedding with `embed`, the `demo` archive, several archives and machines, deployment, upgrades and moving to a new layout, and backup and restore. Running the daemon, `status`, notices and the change feed are [operations.md](operations.md); the command forms are [interfaces.md](interfaces.md#commands) and exit codes [interfaces.md#exit-codes](interfaces.md#exit-codes).
+Setting Polylogue up and keeping it: getting the package, installing into harnesses, Chrome, shells and Google Drive, configuration and `set`, embedding with `embed`, the `demo` archive, several archives and machines, deployment, upgrades and moving to a new layout, and backup and restore. Running the daemon, `status`, notices and the change feed are [operations.md](operations.md); the command forms are [interfaces.md](interfaces.md#commands) and exit codes [interfaces.md#exit-codes](interfaces.md#exit-codes).
 
-## Getting started
+## Getting the package
 
-Install the package by one of three paths. Each puts a `polylogue` command on `PATH`:
-
-- **Cargo**, from a checkout: `cargo install --locked --path crates/polylogue`. It installs into `~/.cargo/bin`.
-- **Nix**: `nix profile install github:Sinity/polylogue`.
-- **Home Manager**: import the flake's `homeModules.polylogue` and set `services.polylogue.enable = true` ([Deployment](#deployment)). The module also runs the daemon, so the next section is not needed.
+Install the package by one of three paths. Each puts a `polylogue` command on `PATH` and leads to the same first run ([Getting started](#getting-started)). Polylogue also runs `git` from `PATH` when it records which repository a session worked in.
 
 The two published GitHub releases (v0.2.0 and v0.3.0, Python wheels) are of the earlier Python Polylogue, not this one.
 
-Then build the demo archive and walk through it, see what wiring Claude Code would write, and wire it:
+### With Cargo
+
+This needs Git, a C compiler and [rustup](https://rustup.rs), which fetches the compiler version the checkout names. Run the install from the root of the checkout, because the build settings are there:
+
+```sh
+git clone https://github.com/Sinity/polylogue
+cd polylogue
+cargo install --locked --path crates/polylogue
+```
+
+It installs `~/.cargo/bin/polylogue`. rustup puts that directory on `PATH` for new shells.
+
+### With Nix
+
+The flake builds for x86_64 Linux. This needs the Nix features `nix-command` and `flakes`, for example with `experimental-features = nix-command flakes` in `~/.config/nix/nix.conf`:
+
+```sh
+nix profile install github:Sinity/polylogue
+```
+
+It installs `~/.nix-profile/bin/polylogue`.
+
+### With Home Manager
+
+The module also runs the daemon and can wire harnesses, so [running the daemon without Nix](#running-the-daemon-without-nix) is not needed. It needs at least one named archive. A complete `~/.config/home-manager/flake.nix` for the account `alice`:
+
+```nix
+{
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  inputs.home-manager.url = "github:nix-community/home-manager";
+  inputs.home-manager.inputs.nixpkgs.follows = "nixpkgs";
+  inputs.polylogue.url = "github:Sinity/polylogue";
+  outputs =
+    {
+      nixpkgs,
+      home-manager,
+      polylogue,
+      ...
+    }:
+    {
+      homeConfigurations.alice = home-manager.lib.homeManagerConfiguration {
+        pkgs = nixpkgs.legacyPackages.x86_64-linux;
+        modules = [
+          polylogue.homeModules.polylogue
+          {
+            home.username = "alice";
+            home.homeDirectory = "/home/alice";
+            home.stateVersion = "26.05";
+            services.polylogue = {
+              enable = true;
+              archives.main.path = "/home/alice/.local/share/polylogue";
+              harnesses = [ "claude-code" ];
+            };
+          }
+        ];
+      };
+    };
+}
+```
+
+```sh
+nix run github:nix-community/home-manager -- switch --flake ~/.config/home-manager#alice
+```
+
+The daemon then runs as the user service `polylogue-main.service`. The options are in [Deployment](#deployment).
+
+## Getting started
+
+Build the demo archive and walk through it, see what wiring Claude Code would write, and wire it:
 
 ```sh
 polylogue demo ~/morrow
@@ -24,7 +88,7 @@ The demo prints ten command lines against its own archive in `~/morrow` ([Demo](
 
 ### Running the daemon without Nix
 
-The daemon captures and serves the archive. Without the Home Manager module, run it as a systemd user unit. Save this as `~/.config/systemd/user/polylogue.service`. Its values are the ones the module sets, and `ExecStart` names the Cargo install:
+The daemon captures and serves the archive. Without the Home Manager module, run it as a systemd user unit. Save this as `~/.config/systemd/user/polylogue.service`. Its readiness, restart and stop values are the ones the module sets. `ExecStart` names the Cargo install; for `nix profile install` it is `%h/.nix-profile/bin/polylogue daemon`:
 
 ```ini
 [Unit]
@@ -204,7 +268,7 @@ Runtime files use `$XDG_RUNTIME_DIR/polylogue/<archive key>/`. When `XDG_RUNTIME
 
 - **The flake** exports `packages.polylogue`, `nixosModules.polylogue` and `homeModules.polylogue`. The modules' options are typed from the same declaration as the configuration above, through one shared settings library; a deployment only sets options. Any deployment works the same way; none is a dependency of Polylogue's behaviour.
 - **Primary mode** is not built in this version: a `sinex.toml` asking for it, or an archive whose `archive.json` records it, is refused at start with a `not_built` failure that names the mode, and the archive is left untouched. The binary reports its version and commit (`--version`, `status`).
-- **The Home Manager module** installs the native executable and the default archive's XDG configuration. Secondary archive commands select their own config and state. Give simultaneous archives distinct HTTP listeners or set `settings.http.listen = "off"` where the web reader is unused. When `programs.zsh.enable` is set, Home Manager installs the generated Zsh completion and picker script. Register harness hooks and MCP with [`polylogue install TARGET`](#installing) or the host's harness configuration.
+- **The Home Manager module** installs the native executable and the default archive's XDG configuration. Secondary archive commands select their own config and state. Give simultaneous archives distinct HTTP listeners or set `settings.http.listen = "off"` where the web reader is unused. When `programs.zsh.enable` is set, Home Manager installs the generated Zsh completion and picker script. `services.polylogue.harnesses` lists the harnesses that activation wires to the default archive with `polylogue install HARNESS`: `claude-code`, `codex` and `gemini-cli`. Taking a harness off the list removes nothing; `polylogue install HARNESS --remove` does. A host that manages the harness's files itself includes `services.polylogue.harnessFragments.HARNESS`, which holds what `--dry-run` prints for an empty home. Hermes is wired this way only.
 - The default user service publishes the managed MCP link at `%t/polylogue-mcp.sock` in the user manager's runtime directory. MCP launchers that need a stable route can set `POLYLOGUE_MCP_SOCKET` to this absolute path. Ordinary clients use the archive socket through their own environment.
 - Set `services.polylogue.voyageApiKeyFile` to the absolute runtime path of an optional raw Voyage key. Only the default daemon is launched with the key read from that file, if readable. Keep the file under the host's secret manager and pass its runtime path as a string. Restart the daemon after rotating the file.
 - Set `services.polylogue.browser.enable = true` to install the native executable's browser manifest and link the unpacked extension at `$XDG_DATA_HOME/polylogue/extension`. `services.polylogue.browser.userDataDirectories` defaults to `$XDG_CONFIG_HOME/google-chrome`. Load the linked directory once with **Load unpacked** in `chrome://extensions`. Use the same login XDG environment for Chrome and the daemon.
@@ -251,9 +315,9 @@ A failure before selection leaves the previous index selected. It does not undo 
 
 ### Moving to a new layout
 
-Check the declared archive formats first. For example, the change from format 5 to 6 adds import lookup indexes and a view to inputs, and derives revision standing for authored records. Opening a supported archive applies these changes in place. Rebuilding a derived index does not perform an archive downgrade.
+Compare the versions first. `share/polylogue/formats.json` in the Nix package names the version of each archive file that a release opens ([how the stored layout changes](archive.md#how-the-stored-layout-changes)). An archive file at an earlier version of the same layout gains the steps it lacks when it is opened. The numbering of the stored layout started again at version 1 on 28 December 2026, so an archive written by a build from before then is in another layout and is refused. Rebuilding a derived index does not change an archive's layout.
 
-If no declared transition covers the old layout, preserve the source and its reader. A move by fresh capture requires an inventory of the old archive, including historical material no longer present at source.
+For an archive in another layout, preserve the source and its reader. A move by fresh capture requires an inventory of the old archive, including historical material no longer present at source.
 
 1. Stop the old daemon. Keep its archive and the build that reads it available for validation and rollback.
 2. Inventory source files and all stored revisions, authored records, attachments and paid outputs. Use the old reader to export whole originals in each tool's layout ([capture](capture.md#earlier-stores)) and export authored records with their identities and evidence. Keep the original archive available for anything without a lossless transfer.

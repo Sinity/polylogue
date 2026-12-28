@@ -120,10 +120,11 @@ finally:
     daemon.wait(timeout=60)
 
 # Running the daemon without Nix: the unit as printed, then its lines. The
-# unit names a Cargo install; the guest has the package's binary there.
+# unit names a Cargo install; without one, the package's binary stands there.
 cargo = home / ".cargo/bin"
 cargo.mkdir(parents=True, exist_ok=True)
-(cargo / "polylogue").symlink_to(binary)
+if not (cargo / "polylogue").exists():
+    (cargo / "polylogue").symlink_to(binary)
 without_nix = section("Running the daemon without Nix")
 unit = blocks(without_nix, "ini")
 assert len(unit) == 1, without_nix
