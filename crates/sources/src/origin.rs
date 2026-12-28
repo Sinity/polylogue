@@ -1560,6 +1560,18 @@ pub static ORIGINS: &[OriginSpec] = &[
     },
     OriginSpec {
         import: Import {
+            alone: StandaloneRule::Structure("cloud session exchange"),
+            member: None,
+            holds_package: always,
+        },
+        name: crate::cloud_session::ORIGIN,
+        parts: parts!(crate::cloud_session::PART),
+        recognize_lines: Some(crate::cloud_session::recognize_lines),
+        open: crate::cloud_session::open,
+        ..IMPORTED
+    },
+    OriginSpec {
+        import: Import {
             alone: StandaloneRule::Structure("harness event stream"),
             member: None,
             holds_package: always,

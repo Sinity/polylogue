@@ -304,6 +304,7 @@ A mistyped `--origin` gives one `bad_value` error listing the importable origins
 | OpenTelemetry GenAI | OTLP-JSON `resourceSpans` | `otel-genai` |
 | ATIF trajectory | a JSON object whose `schema_version` begins with `ATIF-` ([corpora.md](corpora.md#atif)) | `atif`, or `hermes` for a file in Hermes's own layout |
 | Harness event streams | JSONL whose first JSON object is a Claude Code stream-json message (`session_id`, `uuid`) or `thread.started` of `codex exec --json`; notices printed before it are allowed | `harness-stream` ([above](#harness-event-streams)) |
+| Cloud session lines | JSONL whose first JSON object has a `schema` of `hosted-session/…` | `cloud-session` ([cloud-sessions.md](cloud-sessions.md)) |
 | TraceLab rounds | JSONL whose first record has `round_id`, `session_id`, `timing_events` and `tools` ([corpora.md](corpora.md#tracelab)) | `tracelab` |
 | OpenAI chat array | only with `--origin openai-chat`, since the shape has no reliable structure | `openai-chat` |
 | aider | `.aider.llm.history` and `.aider.chat.history.md`, together or each on its own (by name and first line) | `aider`: the LLM history is the session, the Markdown a companion document |

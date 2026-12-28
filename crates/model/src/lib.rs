@@ -29,6 +29,7 @@ pub mod capture_log;
 pub mod chain;
 pub mod chat;
 pub mod clock;
+pub mod cloud;
 pub mod missing;
 mod read_position;
 pub use clock::WallClock;
@@ -101,7 +102,8 @@ pub use message::{
 };
 pub use reports::{QuotaReport, UsageReport};
 pub use session::{
-    SESSION_URL_EVENT, Session, SessionKind, Title, TitleSource, session_url, session_url_reference,
+    SESSION_URL_EVENT, Session, SessionKind, Title, TitleSource, session_url, session_url_of,
+    session_url_reference,
 };
 pub use time::{
     Precision, SourceTime, TimeAccuracy, TimeAccuracyError, TimeQuality, Timestamp, local_clock,

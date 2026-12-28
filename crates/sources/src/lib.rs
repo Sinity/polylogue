@@ -21,6 +21,7 @@ pub mod chatgpt;
 pub(crate) mod chatgpt_space;
 pub(crate) mod claude_ai;
 pub mod claude_code;
+pub mod cloud_session;
 pub mod codex;
 pub(crate) mod codex_cloud;
 pub mod content_ids;

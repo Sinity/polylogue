@@ -1,0 +1,27 @@
+{
+  "sessions": [
+    {"id": "claude-code:session_example0003", "kind": "main", "messages": []},
+    {"id": "codex:019b8d99-6900-7000-8000-0000000000a1", "kind": "main", "messages": []}
+  ],
+  "links": [
+    {"kind": "reference", "reason": "send", "parent": "codex:019b8d99-6900-7000-8000-0000000000a3", "child": "claude-code:session_example0003"}
+  ],
+  "events": [
+    {"session": "codex:019b8d99-6900-7000-8000-0000000000a1", "kind": "cloud_session", "at": "2026-01-06T09:00:00Z"},
+    {"session": "claude-code:session_example0003", "kind": "cloud_session", "at": "2026-01-06T09:00:00Z"}
+  ],
+  "unknown_kinds": 1,
+  "counts": {
+    "records": 7,
+    "used": {"cloud_session": 2},
+    "skipped": {
+      "cloud_session: a version of the exchange format this build does not read": 1,
+      "cloud_session: a line of another format": 1
+    },
+    "unreadable": {
+      "?: malformed JSON: EOF while parsing a string at line 1 column 73": 1,
+      "cloud_session: a session ID that is not one of the provider's": 1,
+      "cloud_session: no store named": 1
+    }
+  }
+}

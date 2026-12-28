@@ -1,0 +1,424 @@
+//! What a provider reports that a cloud session used: token counters under
+//! the provider's own names, and amounts of money or allowance.
+//!
+//! A receipt covers one turn, or the whole session up to the end of a turn.
+//! Two totals of a session overlap, and the difference between them is not
+//! the later turn's use: a turn submitted elsewhere can lie between them. So
+//! a session's last total counts once, without saying which turn used what.
+
+use super::join::{CloudSession, Conflict};
+use super::line::{Fields, Gaps, Turn};
+use super::{CloudTime, gap};
+use crate::price::{Catalog, Unpriced, nano_usd};
+use crate::{Json, JsonExt as _, Usage};
+use query_language::number::Decimal;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+stored_names! {
+    /// What a receipt covers.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum Scope {
+        /// One turn.
+        Turn => "turn",
+        /// The whole session up to the end of the turn that has it.
+        SessionTotal => "session_total",
+        /// The provider does not say, or says it in a word not known here.
+        Unknown => "unknown",
+    }
+}
+
+/// Token counts as the provider reported them.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
+pub struct Receipt {
+    pub scope: Scope,
+    /// By the provider's names. One it did not report is absent.
+    pub counters: BTreeMap<String, u64>,
+    /// Which counter each one is a part of, `none` when it is counted apart,
+    /// or `unknown`.
+    pub included_in: BTreeMap<String, String>,
+    pub reported_by: Option<String>,
+}
+
+/// An amount a provider or client reported. Kinds are never added to each
+/// other or to a calculated cost.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
+pub struct ReportedAmount {
+    /// `billed`, `allowance` or `estimate`.
+    pub kind: String,
+    /// Exact decimal text.
+    pub value: String,
+    pub unit: String,
+    pub reported_by: Option<String>,
+}
+
+impl ReportedAmount {
+    pub(super) fn read(amount: &Json) -> Option<Self> {
+        let value = amount.text("value")?;
+        Decimal::parse(value)?;
+        Some(Self {
+            kind: amount.text("kind")?.to_owned(),
+            value: value.to_owned(),
+            unit: amount.text("unit")?.to_owned(),
+            reported_by: amount.text("reported_by").map(str::to_owned),
+        })
+    }
+
+    fn is_zero(&self) -> bool {
+        Decimal::parse(&self.value) == Decimal::parse("0")
+    }
+}
+
+const INPUT: &str = "input_tokens";
+const CACHE_READ: [&str; 2] = ["cached_input_tokens", "cache_read_input_tokens"];
+const CACHE_WRITE: [&str; 2] = ["cache_write_input_tokens", "cache_creation_input_tokens"];
+const OUTPUT: &str = "output_tokens";
+const REASONING: &str = "reasoning_output_tokens";
+
+/// How a counter relates to a total it could be a part of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Relation {
+    Part,
+    Apart,
+    Unknown,
+}
+
+/// A receipt in the kinds of token Polylogue counts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+pub struct Measured {
+    /// `input` and `output` stay unknown while it is unknown whether a cache
+    /// or reasoning counter is a part of them.
+    #[serde(flatten)]
+    pub usage: Usage,
+    /// The output with its reasoning, known when the split is not.
+    pub output_including_reasoning: Option<u64>,
+    /// Counters under names that are none of the kinds.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub other: BTreeMap<String, u64>,
+}
+
+/// Why a receipt has no API-equivalent price.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Unpriceable {
+    /// It is a total of the whole session, whose turns can have run on
+    /// several models at several times.
+    SessionTotal,
+    /// What it covers is unknown.
+    UnknownScope,
+    /// Whether the cache counters are a part of the input is unknown, so how
+    /// much input was not cached is too.
+    CacheSplit,
+    /// It counts tokens under a name that has no price here.
+    OtherCounter,
+    /// The price depends on the size of each prompt, and only their sum is
+    /// reported.
+    PromptSize,
+    /// The model the turn ran on, its counts or the price list leave it open.
+    Unpriced { reason: Unpriced },
+}
+
+impl Unpriceable {
+    pub fn words(&self) -> String {
+        match self {
+            Self::SessionTotal => "a session total, not split between turns".into(),
+            Self::UnknownScope => "what the counts cover is unknown".into(),
+            Self::CacheSplit => "how much of the input was cached is unknown".into(),
+            Self::OtherCounter => "counts tokens of a kind that has no price here".into(),
+            Self::PromptSize => "the price depends on the size of each prompt".into(),
+            Self::Unpriced {
+                reason: Unpriced::NoModel,
+            } => "the model that ran is not reported".into(),
+            Self::Unpriced { reason } => reason.words(),
+        }
+    }
+}
+
+impl Receipt {
+    /// Reads a receipt. One without counts, or with nothing but zeros where
+    /// the provider reports none, is missing, and `gaps` says why.
+    pub(super) fn read(usage: &Json, path: &str, gaps: &mut Gaps) -> Option<Self> {
+        let mut fields = Fields::of(usage);
+        let mut counters = BTreeMap::new();
+        for (name, count) in usage.object("counters").into_iter().flatten() {
+            if let Some(count) = count.as_u64() {
+                counters.insert(name.clone(), count);
+            } else if !count.is_null() {
+                gaps.insert(format!("{path}.counters.{name}"), gap::MALFORMED.into());
+            }
+        }
+        let missing = if counters.is_empty() {
+            Some(gap::NOT_REPORTED)
+        } else if counters.values().all(|count| *count == 0) {
+            Some(gap::ZERO_PLACEHOLDER)
+        } else {
+            None
+        };
+        if let Some(reason) = missing {
+            gaps.entry(path.to_owned())
+                .or_insert_with(|| reason.to_owned());
+            return None;
+        }
+        Some(Self {
+            scope: fields
+                .text("scope")
+                .and_then(|scope| Scope::from_name(&scope))
+                .unwrap_or(Scope::Unknown),
+            counters,
+            included_in: usage
+                .object("included_in")
+                .into_iter()
+                .flatten()
+                .filter_map(|(name, total)| Some((name.clone(), total.as_str()?.to_owned())))
+                .collect(),
+            reported_by: fields.text("reported_by"),
+        })
+    }
+
+    fn named(&self, names: &[&'static str]) -> Option<(&'static str, u64)> {
+        names
+            .iter()
+            .find_map(|name| Some((*name, *self.counters.get(*name)?)))
+    }
+
+    fn relation(&self, counter: &str, total: &str) -> Relation {
+        match self.included_in.get(counter).map(String::as_str) {
+            Some("none") => Relation::Apart,
+            Some(of) if of == total => Relation::Part,
+            _ => Relation::Unknown,
+        }
+    }
+
+    /// The counters by kind. A sum or remainder is made only from counters
+    /// whose relation the receipt states.
+    pub fn measured(&self) -> Measured {
+        let read = self.named(&CACHE_READ);
+        let write = self.named(&CACHE_WRITE);
+        let mut including = self.counters.get(INPUT).copied();
+        // A cache count the provider did not report leaves the split unknown.
+        let mut uncached = including.filter(|_| read.is_some());
+        for (name, count) in read.into_iter().chain(write) {
+            match self.relation(name, INPUT) {
+                Relation::Part => uncached = uncached.and_then(|input| input.checked_sub(count)),
+                Relation::Apart => including = including.and_then(|all| all.checked_add(count)),
+                Relation::Unknown => uncached = None,
+            }
+        }
+        let stated = self.counters.get(OUTPUT).copied();
+        let reasoning = self.counters.get(REASONING).copied();
+        let (output, output_including_reasoning) = match reasoning {
+            None => (stated, stated),
+            Some(count) => match self.relation(REASONING, OUTPUT) {
+                Relation::Part => (stated.and_then(|all| all.checked_sub(count)), stated),
+                Relation::Apart => (stated, stated.and_then(|own| own.checked_add(count))),
+                Relation::Unknown => (None, stated),
+            },
+        };
+        let known = |name: &str| {
+            [INPUT, OUTPUT, REASONING].contains(&name)
+                || read.is_some_and(|(read, _)| read == name)
+                || write.is_some_and(|(write, _)| write == name)
+        };
+        Measured {
+            usage: Usage {
+                input: uncached,
+                cached_input: read.map(|(_, count)| count),
+                cache_write: write.map(|(_, count)| count),
+                output,
+                reasoning,
+                input_including_cache: including,
+                ..Usage::default()
+            },
+            output_including_reasoning,
+            other: self
+                .counters
+                .iter()
+                .filter(|(name, count)| **count > 0 && !known(name))
+                .map(|(name, count)| (name.clone(), *count))
+                .collect(),
+        }
+    }
+}
+
+impl Turn {
+    /// Drops an amount of zero beside counts that are only placeholders: the
+    /// provider reported neither.
+    pub(super) fn without_placeholder_amounts(mut self) -> Self {
+        let placeholder = |gaps: &Gaps| {
+            gaps.get("usage")
+                .is_some_and(|reason| reason == gap::ZERO_PLACEHOLDER)
+        };
+        if placeholder(&self.gaps) && self.amounts.iter().any(ReportedAmount::is_zero) {
+            self.amounts.retain(|amount| !amount.is_zero());
+            self.gaps
+                .insert("amounts".into(), gap::ZERO_PLACEHOLDER.into());
+        }
+        self
+    }
+
+    /// What the turn would have cost at API list prices, in nano-USD, from
+    /// the model the provider says ran. A requested model prices nothing.
+    pub fn api_equivalent(&self, receipt: &Receipt, catalog: &Catalog) -> Result<i64, Unpriceable> {
+        match receipt.scope {
+            Scope::Turn => {}
+            Scope::SessionTotal => return Err(Unpriceable::SessionTotal),
+            Scope::Unknown => return Err(Unpriceable::UnknownScope),
+        }
+        let measured = receipt.measured();
+        if !measured.other.is_empty() {
+            return Err(Unpriceable::OtherCounter);
+        }
+        let usage = &measured.usage;
+        let model = self.observed_model.as_deref();
+        if model.is_some() && usage.input.is_none() && usage.input_including_cache.is_some() {
+            return Err(Unpriceable::CacheSplit);
+        }
+        let at = self.at().map(|time| time.at.unix_ms());
+        let priced = |prompt| {
+            catalog
+                .price_tokens(model, at, usage, prompt)
+                .map_err(|reason| Unpriceable::Unpriced { reason })
+        };
+        // A turn can send many prompts. When all of them together stay in
+        // the price of the shortest one, each of them does.
+        let cost = priced(0)?;
+        if priced(usage.total_input().unwrap_or(0))? != cost {
+            return Err(Unpriceable::PromptSize);
+        }
+        nano_usd(cost).ok_or(Unpriceable::Unpriced {
+            reason: Unpriced::Unmeasured,
+        })
+    }
+}
+
+/// What a session's receipts add up to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Counted<'s> {
+    /// The provider's total of the session up to the end of one turn. It
+    /// includes turns no line lists, and nothing says which turn used what.
+    SessionTotal {
+        turn: &'s Turn,
+        receipt: &'s Receipt,
+    },
+    /// Receipts of single turns, each counted once.
+    Turns(Vec<(&'s Turn, &'s Receipt)>),
+    /// No receipt, or none whose scope is known.
+    Nothing,
+    /// Receipts that contradict each other. None is counted.
+    Conflicting(Vec<Conflict>),
+}
+
+impl CloudSession {
+    /// The turns with a receipt, in the session's order of turns.
+    pub fn receipts(&self) -> impl Iterator<Item = (&Turn, &Receipt)> {
+        self.turns
+            .iter()
+            .filter_map(|turn| Some((turn, turn.usage.as_ref()?)))
+    }
+
+    /// What of the receipts can be counted without counting any use twice. A
+    /// turn whose receipts differ has none that stands: it is a gap like any
+    /// other, and what its neighbours state still counts.
+    pub fn counted(&self) -> Counted<'_> {
+        let of = |scope: Scope| -> Vec<(&Turn, &Receipt)> {
+            self.receipts()
+                .filter(|(_, receipt)| receipt.scope == scope)
+                .collect()
+        };
+        let totals = of(Scope::SessionTotal);
+        let turns = of(Scope::Turn);
+        let mut conflicts = Vec::new();
+        if !totals.is_empty() && !turns.is_empty() {
+            conflicts.push(Conflict::Scopes {
+                session_totals: totals.iter().map(|(turn, _)| turn.id.clone()).collect(),
+                turns: turns.iter().map(|(turn, _)| turn.id.clone()).collect(),
+            });
+        }
+        let ids: Vec<&str> = totals.iter().map(|(turn, _)| turn.id.as_str()).collect();
+        let last = match self.in_order(&ids) {
+            Some(order) => {
+                let ordered: Vec<(&Turn, &Receipt)> = order
+                    .iter()
+                    .filter_map(|id| totals.iter().find(|(turn, _)| turn.id == *id).copied())
+                    .collect();
+                conflicts.extend(decreasing(&ordered));
+                ordered.last().copied()
+            }
+            None => {
+                conflicts.push(Conflict::Order {
+                    turns: ids.iter().map(|id| (*id).to_owned()).collect(),
+                });
+                None
+            }
+        };
+        match (conflicts.is_empty(), last) {
+            (false, _) => Counted::Conflicting(conflicts),
+            (true, Some((turn, receipt))) => Counted::SessionTotal { turn, receipt },
+            (true, None) if turns.is_empty() => Counted::Nothing,
+            (true, None) => Counted::Turns(turns),
+        }
+    }
+
+    /// `turns` from the first to the last, when that is known: from one
+    /// store that lists them all, else from when each ended. `None` when
+    /// neither says, or when they contradict each other.
+    fn in_order(&self, turns: &[&str]) -> Option<Vec<String>> {
+        let listed = |order: &Vec<String>| -> Vec<String> {
+            order
+                .iter()
+                .filter(|id| turns.contains(&id.as_str()))
+                .cloned()
+                .collect()
+        };
+        let orders: BTreeSet<Vec<String>> = self.orders.iter().map(listed).collect();
+        let mut whole = orders.iter().filter(|order| order.len() == turns.len());
+        let order = match (whole.next(), whole.next()) {
+            (Some(order), None) => order.clone(),
+            (Some(_), Some(_)) => return None,
+            (None, _) => {
+                let mut ended: Vec<(&CloudTime, &str)> = turns
+                    .iter()
+                    .map(|id| {
+                        let turn = self.turns.iter().find(|turn| turn.id == *id)?;
+                        Some((turn.ended.as_ref()?, *id))
+                    })
+                    .collect::<Option<_>>()?;
+                ended.sort();
+                if ended.windows(2).any(|pair| pair[0].0.at == pair[1].0.at) {
+                    return None;
+                }
+                ended.into_iter().map(|(_, id)| id.to_owned()).collect()
+            }
+        };
+        // Every store's own order of the turns it lists has to agree.
+        let place = |id: &String| order.iter().position(|turn| turn == id);
+        orders
+            .iter()
+            .all(|listed| listed.iter().map(place).is_sorted())
+            .then_some(order)
+    }
+}
+
+/// Every counter that is smaller in a later total. A counter one of them
+/// does not report is compared with the last one that does.
+fn decreasing(totals: &[(&Turn, &Receipt)]) -> Vec<Conflict> {
+    let mut last = BTreeMap::<&str, (&str, u64)>::new();
+    let mut found = Vec::new();
+    for (turn, receipt) in totals {
+        for (counter, count) in &receipt.counters {
+            let before = last.insert(counter, (&turn.id, *count));
+            if let Some((earlier, before)) = before.filter(|(_, before)| before > count) {
+                found.push(Conflict::Decreasing {
+                    counter: counter.clone(),
+                    earlier: earlier.to_owned(),
+                    before,
+                    later: turn.id.clone(),
+                    after: *count,
+                });
+            }
+        }
+    }
+    found
+}
