@@ -222,10 +222,10 @@ fn a_slice_rebuilds_its_sessions_as_the_whole_archive_shows_them() {
             set: MorrowSet::Main,
         };
         // The slice's own catch-up from its stored originals alone.
-        let (mut engine, _lock) = slice.engine();
+        let (mut engine, lock) = slice.engine();
         let pass = engine.run_until_idle().expect("rebuild the slice");
         assert!(pass.errors.is_empty(), "{:?}", pass.errors);
-        drop(engine);
+        drop((engine, lock));
         let whole = morrow.view();
         let rebuilt = slice.view();
         let complete: BTreeSet<&str> = selection
