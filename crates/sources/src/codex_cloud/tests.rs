@@ -331,7 +331,7 @@ fn an_item_this_reader_does_not_know_leaves_a_block_and_unread_fields() {
             .iter()
             .map(|(path, count)| (path.as_str(), *count))
             .collect::<Vec<_>>(),
-        [("turns[].output_items[].payload", 1)]
+        [("task.turns[].output_items[].payload", 1)]
     );
 }
 
