@@ -76,7 +76,7 @@ Kinds are one closed declaration in the `model` crate. Each states the key's mea
 | `hidden` | — | optional reason | one per about | a session | `note --as hidden` | — |
 | `claim` | optional label | text, optional `check` ([Checked claims](#checked-claims)) | many | anything | `note --as claim` | `::claim` |
 | `finding` | optional label | text | many | anything; `derived_from` the `result:` or `query:` it rests on | `note --as finding` | `::finding` |
-| `decision` | optional label | text, optional `{alternatives, constraints, reverse_if}` | many | anything | `note --as decision` | `::decision` |
+| `decision` | optional label | text, optional `{alternatives, constraints, reverse_if}` | many | anything | `note --as decision --alternatives TEXT --constraints TEXT --reverse-if TEXT` | `::decision` |
 | `lesson`, `question`, `goal`, `problem`, `handoff`, `correction` | optional label | text | many | anything (`correction`: exactly what it corrects) | `note --as KIND` | `::<kind>` |
 | `forecast` | event name | `{probability, horizon, resolves_by}` | many | anything | `note --as forecast` | `::forecast` |
 | `judgment` | `accepted`, `rejected` or `deferred` | optional reason | one per about and author | exactly one annotation at an exact revision | `judge` | — |

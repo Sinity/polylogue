@@ -7,7 +7,7 @@ use polylogue_model::read::*;
 use std::fmt::Display;
 use web_shell::encode_url_component;
 
-mod page;
+pub(crate) mod page;
 
 pub fn escape(text: &str) -> String {
     maud::html! { (text) }.into_string()
@@ -121,7 +121,7 @@ fn figure_value(figure: &Figure) -> Markup {
 /// A destination no browser follows from here (`sandbox:`, `attachment:`, a
 /// control character) makes no link: the text is shown with the destination
 /// beside it, since a link to `#` would be a control that does nothing.
-fn markdown(text: &str) -> Markup {
+pub(crate) fn markdown(text: &str) -> Markup {
     use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, TagEnd};
     let text = &crate::terminal::escape(text);
     // The unsupported destination of each open link or image, innermost last.
@@ -198,6 +198,7 @@ pub fn reference_url(reference: &str) -> Option<String> {
         Reference::Document(id) => format!("/d/{}", encode_url_component(&id.to_string())),
         Reference::Message(id) => format!("/m/{}", encode_url_component(&id.to_string())),
         Reference::Annotation(_) => format!("/a/{}", encode_url_component(reference)),
+        Reference::Page(page) => format!("/page/{}", encode_url_component(&page.to_string())),
         // A saved result is its rows: it lists, and has no reading of its own.
         result @ Reference::Result { .. } => {
             format!(
@@ -213,7 +214,6 @@ pub fn reference_url(reference: &str) -> Option<String> {
                     | Reference::Run(_)
                     | Reference::Request(_)
                     | Reference::Query { .. }
-                    | Reference::Page(_)
                     | Reference::Study(_)
                     | Reference::Delivery(_)
             ) =>
