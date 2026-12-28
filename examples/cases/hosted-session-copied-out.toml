@@ -1,0 +1,57 @@
+about = "A Claude Code cloud session's transcript, copied out of its VM twice while it grew and continued by a local copy, is one session with each message once"
+
+# The transcript as a cloud session writes it in its VM, in the layout the
+# VM keeps it in.
+[[file]]
+name = "first copy"
+at = "exports/monday/.claude/projects/-home-user-demo/0c5b1f7e-0000-5000-8000-000000000001.jsonl"
+json_lines = [
+  { type = "user", uuid = "h1", sessionId = "0c5b1f7e-0000-5000-8000-000000000001", timestamp = "2026-03-04T08:00:01.250Z", entrypoint = "remote", origin = { kind = "human" }, promptSource = "sdk", message = { role = "user", content = "Fix the date parser." } },
+  { type = "attachment", uuid = "h2", parentUuid = "h1", sessionId = "0c5b1f7e-0000-5000-8000-000000000001", timestamp = "2026-03-04T08:00:01.300Z", entrypoint = "remote", attachment = { type = "remote_session_change", url = "https://claude.ai/code/session_01SyntheticHostedDemo01" } },
+  { type = "assistant", uuid = "h3", parentUuid = "h2", sessionId = "0c5b1f7e-0000-5000-8000-000000000001", timestamp = "2026-03-04T08:00:09.000Z", entrypoint = "remote", message = { id = "msg_h1", role = "assistant", content = [{ type = "text", text = "It accepts ISO dates now." }] } },
+]
+
+[[file]]
+name = "second copy"
+at = "exports/tuesday/.claude/projects/-home-user-demo/0c5b1f7e-0000-5000-8000-000000000001.jsonl"
+json_lines = [
+  { type = "user", uuid = "h1", sessionId = "0c5b1f7e-0000-5000-8000-000000000001", timestamp = "2026-03-04T08:00:01.250Z", entrypoint = "remote", origin = { kind = "human" }, promptSource = "sdk", message = { role = "user", content = "Fix the date parser." } },
+  { type = "attachment", uuid = "h2", parentUuid = "h1", sessionId = "0c5b1f7e-0000-5000-8000-000000000001", timestamp = "2026-03-04T08:00:01.300Z", entrypoint = "remote", attachment = { type = "remote_session_change", url = "https://claude.ai/code/session_01SyntheticHostedDemo01" } },
+  { type = "assistant", uuid = "h3", parentUuid = "h2", sessionId = "0c5b1f7e-0000-5000-8000-000000000001", timestamp = "2026-03-04T08:00:09.000Z", entrypoint = "remote", message = { id = "msg_h1", role = "assistant", content = [{ type = "text", text = "It accepts ISO dates now." }] } },
+  { type = "user", uuid = "h4", parentUuid = "h3", sessionId = "0c5b1f7e-0000-5000-8000-000000000001", timestamp = "2026-03-05T08:00:00.000Z", entrypoint = "remote", origin = { kind = "human" }, promptSource = "sdk", message = { role = "user", content = "Add a test." } },
+]
+
+# A local session that starts with the hosted records it continues.
+[[file]]
+name = "local copy"
+at = ".claude/projects/-home-me-demo/77aa0000-0000-4000-8000-000000000002.jsonl"
+json_lines = [
+  { type = "user", uuid = "h1", sessionId = "0c5b1f7e-0000-5000-8000-000000000001", timestamp = "2026-03-04T08:00:01.250Z", entrypoint = "remote", origin = { kind = "human" }, promptSource = "sdk", message = { role = "user", content = "Fix the date parser." } },
+  { type = "assistant", uuid = "h3", parentUuid = "h2", sessionId = "0c5b1f7e-0000-5000-8000-000000000001", timestamp = "2026-03-04T08:00:09.000Z", entrypoint = "remote", message = { id = "msg_h1", role = "assistant", content = [{ type = "text", text = "It accepts ISO dates now." }] } },
+  { type = "user", uuid = "l1", parentUuid = "h3", sessionId = "77aa0000-0000-4000-8000-000000000002", timestamp = "2026-03-06T08:00:00.000Z", entrypoint = "cli", promptSource = "typed", message = { role = "user", content = "Continue here." } },
+]
+
+[[way]]
+name = "each copy imported again, the older one last"
+steps = [
+  { import = "second copy" }, { import = "first copy" }, { import = "second copy" }, { import = "first copy" },
+  { write = { file = "local copy" } },
+]
+
+[[way]]
+name = "the local copy is there first"
+steps = [{ write = { file = "local copy" } }, "store", { import = "first copy" }, { import = "second copy" }]
+
+[facts]
+sessions = ["claude-code:0c5b1f7e-0000-5000-8000-000000000001", "claude-code:77aa0000-0000-4000-8000-000000000002"]
+
+[[facts.session]]
+id = "claude-code:0c5b1f7e-0000-5000-8000-000000000001"
+texts = ["Fix the date parser.", "It accepts ISO dates now.", "Add a test."]
+
+[[facts.session]]
+id = "claude-code:77aa0000-0000-4000-8000-000000000002"
+texts = ["Continue here."]
+
+[facts.counts]
+messages = 4
