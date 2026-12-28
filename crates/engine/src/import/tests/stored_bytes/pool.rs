@@ -121,7 +121,8 @@ fn an_index_being_replaced_follows_the_archive_and_then_serves() {
     let origin = polylogue_sources::origin::by_name("claude-code").unwrap();
     let step = serving
         .file_import()
-        .import_step(&path, origin, None, prepared);
+        .import_step(&path, origin, None, prepared)
+        .unwrap();
     let stored = serving.writer.archive().commit_group(vec![step]).unwrap();
     stored.outcome.into_iter().for_each(|one| {
         one.unwrap();
