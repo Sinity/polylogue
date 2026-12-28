@@ -43,13 +43,19 @@ impl ArchiveFile {
 pub const INPUTS: ArchiveFile = ArchiveFile {
     schema: ArchiveSchema::Inputs,
     application_id: 0x504c_696e,
-    steps: &[include_str!("schema/inputs/0001.sql")],
+    steps: &[
+        include_str!("schema/inputs/0001.sql"),
+        include_str!("schema/inputs/0002-entries.sql"),
+    ],
 };
 /// "PLau".
 pub const AUTHORED: ArchiveFile = ArchiveFile {
     schema: ArchiveSchema::Authored,
     application_id: 0x504c_6175,
-    steps: &[include_str!("schema/authored/0001.sql")],
+    steps: &[
+        include_str!("schema/authored/0001.sql"),
+        include_str!("schema/authored/0002-chain_numbers.sql"),
+    ],
 };
 /// "PLqu".
 pub const QUERIES: ArchiveFile = ArchiveFile {
@@ -61,7 +67,10 @@ pub const QUERIES: ArchiveFile = ArchiveFile {
 pub const VECTORS: ArchiveFile = ArchiveFile {
     schema: ArchiveSchema::Vectors,
     application_id: 0x504c_7665,
-    steps: &[include_str!("schema/vectors/0001.sql")],
+    steps: &[
+        include_str!("schema/vectors/0001.sql"),
+        include_str!("schema/vectors/0002-recorder.sql"),
+    ],
 };
 pub const ARCHIVE_FILES: [&ArchiveFile; 4] = [&INPUTS, &AUTHORED, &QUERIES, &VECTORS];
 
@@ -106,12 +115,18 @@ fn user_version(conn: &Connection, schema: &str) -> Result<u32> {
 
 /// The rows of `sqlite_schema` that `sql` creates, normalized.
 fn declared_rows(sql: &[&str]) -> Result<Vec<(String, String, String)>> {
-    let expected = Connection::open_in_memory()?;
-    crate::sql_functions::register(&expected)?;
+    schema_rows(&laid_out(sql)?, "main")
+}
+
+/// An empty database in memory with the tables `sql` creates.
+pub(crate) fn laid_out(sql: &[&str]) -> Result<Connection> {
+    let conn = Connection::open_in_memory()?;
+    crate::sql_functions::register(&conn)?;
+    archive_file::attach_no_inputs(&conn)?;
     for part in sql {
-        expected.execute_batch(part)?;
+        conn.execute_batch(part)?;
     }
-    schema_rows(&expected, "main")
+    Ok(conn)
 }
 
 /// How `stored` differs from `declared`, as "table x differs; index y is
