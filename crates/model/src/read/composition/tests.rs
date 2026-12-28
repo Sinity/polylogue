@@ -383,3 +383,32 @@ fn compaction_reports_missing_kept_context() {
     );
     assert_eq!(context.evicted.len(), 3);
 }
+
+#[test]
+fn messages_shown_elsewhere_are_one_line_however_many_sessions_show_them() {
+    let shown = |counts: &[u64]| {
+        let session = |n: usize| SessionId::parse(&format!("test:s{n}")).unwrap();
+        ShownElsewhere(
+            counts
+                .iter()
+                .enumerate()
+                .map(|(n, count)| (session(n), *count))
+                .collect(),
+        )
+        .sentence()
+    };
+    assert_eq!(shown(&[]), None);
+    assert_eq!(
+        shown(&[1]).unwrap(),
+        "1 of its messages is shown in session test:s0"
+    );
+    assert_eq!(
+        shown(&[4, 2]).unwrap(),
+        "6 of its messages are shown in 2 other sessions: test:s0 (4), test:s1 (2)"
+    );
+    assert_eq!(
+        shown(&[1; 10]).unwrap(),
+        "10 of its messages are shown in 10 other sessions: test:s0 (1), test:s1 (1), \
+         test:s2 (1), test:s3 (1), test:s4 (1), test:s5 (1), test:s6 (1), test:s7 (1) and 2 more"
+    );
+}

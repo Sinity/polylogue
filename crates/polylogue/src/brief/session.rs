@@ -171,6 +171,11 @@ pub(super) fn takeover(
         let selected = reader.select_messages(session, true)?;
         Ok((selected.len()?, selected.parents().issues.clone()))
     });
+    let elsewhere = fit
+        .read(reader, "messages shown elsewhere", || {
+            reader.shown_elsewhere(session)
+        })
+        .unwrap_or_default();
     let others = fit.read(reader, "annotations by other authors", || {
         unjudged_other_annotations(reader, std::slice::from_ref(&reference), context)
     });
@@ -209,6 +214,9 @@ pub(super) fn takeover(
     }
     if let Some((count, _)) = &messages {
         line(format_args!("Messages available: {count}"));
+    }
+    if let Some(said) = elsewhere.sentence() {
+        line(format_args!("{said}."));
     }
     for issue in messages.iter().flat_map(|(_, issues)| issues) {
         line(format_args!("Parents incomplete: {issue}"));

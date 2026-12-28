@@ -172,6 +172,43 @@ impl<'a> Reader<'a> {
         Ok((parts, parents, unstored))
     }
 
+    /// Where the messages are shown that `id`'s files state and its reading
+    /// has neither as its own nor as an inherited prefix; most first. Several
+    /// files can state one message without saying where they have it from,
+    /// and it is shown in one session only.
+    pub fn shown_elsewhere(&self, id: &SessionId) -> Result<polylogue_model::read::ShownElsewhere> {
+        let Some(pk) = self.session_pk(id)? else {
+            return Ok(polylogue_model::read::ShownElsewhere::default());
+        };
+        let conn = self.conn()?;
+        let inherited = if has_parent_history(conn, pk)? {
+            key_list(&parent_keys(conn, pk, id, KeyScope::Inherited)?.0)?
+        } else {
+            "[]".into()
+        };
+        let mut statement = conn.prepare_cached(concat!(
+            "WITH ",
+            crate::session_sql::session_names!(),
+            " SELECT s.id, count(*) FROM (
+                 SELECT DISTINCT p.message_pk AS pk
+                 FROM names n JOIN message_parse p ON p.session_id = n.stated_id
+                 WHERE p.apart = 2 AND p.message_pk IS NOT NULL
+                   AND p.message_pk NOT IN (SELECT value FROM json_each(?2))) stated
+             JOIN message m ON m.pk = stated.pk JOIN session s ON s.pk = m.session_pk
+             WHERE s.id <> ?1 GROUP BY s.pk ORDER BY count(*) DESC, s.id"
+        ))?;
+        let rows = statement.query_map([id.to_string(), inherited], |row| {
+            Ok((row.get::<_, String>(0)?, row.get(1)?))
+        })?;
+        rows.map(|row| {
+            let (session, messages) = row?;
+            let session = SessionId::parse(&session).map_err(StoreError::stored_data)?;
+            Ok((session, messages))
+        })
+        .collect::<Result<_>>()
+        .map(polylogue_model::read::ShownElsewhere)
+    }
+
     pub fn select_messages<'r>(
         &'r self,
         id: &SessionId,
