@@ -541,26 +541,37 @@ fn newest_is(latest: Option<RevisionPoint>, expected: Option<RevisionPoint>) -> 
     ))
 }
 
-/// The input an import is named by holds exactly the import's bytes. An
-/// empty one still owns an encoded empty frame.
+/// The input an import is named by holds exactly the import's bytes: the
+/// name is the hash of them together, and what the input holds had that hash
+/// when it was stored, in one blob or in several. Its extents still have to
+/// cover those bytes with stored blobs. An empty one still owns an encoded
+/// empty frame.
 fn holds_import(
     tx: &Connection,
     input: &str,
     known: RevisionPoint,
     body: &PreparedBody,
 ) -> Result<()> {
-    let [whole] = body.parts() else {
-        return Err(StoreError::internal("an import is one blob"));
-    };
-    let hash = &whole.hash().0[..];
-    let same: bool = tx.scalar(
-        "SELECT EXISTS(SELECT 1 FROM inputs.blob WHERE hash=?3 AND length=?4)
-            AND (SELECT CASE WHEN ?4 = 0 THEN count(*) = 0
-                 ELSE count(*) = 1 AND min(chain_offset)=0 AND min(blob_offset)=0
-                    AND min(length)=?4 AND min(blob)=?3 END
-                 FROM inputs.extent WHERE input=?1 AND chain=?2)",
-        params![input, known.chain, hash, body.len() as i64],
-    )?;
+    let whole = body
+        .whole()
+        .or_internal("an import is named by its complete bytes")?;
+    let same: bool = whole.to_string() == input
+        && tx.scalar(
+            "SELECT CASE WHEN ?3 = 0
+                 THEN EXISTS(SELECT 1 FROM inputs.blob WHERE hash=?4 AND length=0)
+                     AND NOT EXISTS(SELECT 1 FROM inputs.extent WHERE input=?1 AND chain=?2)
+                 ELSE (SELECT coalesce(sum(e.length), 0) = ?3
+                           AND coalesce(sum(e.chain_offset = e.before), 0) = count(*)
+                           AND count(b.hash) = count(*)
+                           AND (count(*) > 1 OR min(e.blob) = ?4)
+                       FROM (SELECT length, chain_offset, blob, blob_offset,
+                                 coalesce(sum(length) OVER (ORDER BY chain_offset
+                                     ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) AS before
+                             FROM inputs.extent WHERE input=?1 AND chain=?2) e
+                       LEFT JOIN inputs.blob b ON b.hash = e.blob
+                           AND e.blob_offset + e.length <= b.length) END",
+            params![input, known.chain, body.len() as i64, &whole.0[..]],
+        )?;
     if known.length != body.len() || !same {
         return Err(StoreError::Conflict(
             "an import named by its bytes holds other bytes".into(),

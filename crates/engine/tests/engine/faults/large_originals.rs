@@ -1,13 +1,13 @@
-//! A large imported original is encoded straight into its staged file and
-//! placed in its segment from there. A process killed while it is staged,
-//! after it is placed and before it is durable, after it is durable and
-//! before its commit, or after its commit leaves an archive that the next
-//! start continues from: the original reads back exactly, the check of
-//! stored bytes accepts it, and a changed byte in it is reported.
+//! A large imported original is encoded straight into a staged file, which
+//! gives the hash that names it, and its chunks are placed in a segment. A
+//! process killed while it is staged, after its chunks are placed and before
+//! they are durable, after they are durable and before their commit, or after
+//! their commit leaves an archive that the next start continues from: the
+//! original reads back exactly, the check of stored bytes accepts it, and a
+//! changed byte in one chunk is reported.
 use polylogue_store::fault::{self, Action};
 use polylogue_store::paths::HomePaths;
 use polylogue_testkit::{ClaudeHome, claude_user};
-use std::io::Read as _;
 use std::sync::Arc;
 
 /// More than the largest encoding held in memory, and incompressible
@@ -101,21 +101,68 @@ fn kill_at(w: &ClaudeHome, point: &str) {
     assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
 }
 
-fn stored_extent(w: &ClaudeHome, original: &[u8]) -> Option<hashed_blobs::Extent> {
-    let hash = hashed_blobs::Hash::of(original);
-    let inputs = rusqlite::Connection::open_with_flags(
+/// How many inputs, revisions, extents and blobs the whole archive has
+/// committed. It holds nothing but the import.
+fn committed(w: &ClaudeHome) -> [i64; 4] {
+    let inputs = inputs_db(w);
+    ["input", "revision", "extent", "blob"].map(|table| {
+        inputs
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    })
+}
+
+/// The ID of the archive's one input.
+fn only_input(w: &ClaudeHome) -> String {
+    let inputs = inputs_db(w);
+    let mut ids = inputs.prepare("SELECT id FROM input").unwrap();
+    let ids: Vec<String> = ids
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    <[String; 1]>::try_from(ids)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap()
+}
+
+fn inputs_db(w: &ClaudeHome) -> rusqlite::Connection {
+    rusqlite::Connection::open_with_flags(
         HomePaths::of(&w.root).inputs_db(),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
-    .unwrap();
-    let location: Option<Vec<u8>> = inputs
+    .unwrap()
+}
+
+/// The import's bytes, read through its newest revision.
+fn read_back(w: &ClaudeHome, id: &str) -> Vec<u8> {
+    let pool = w.reads();
+    let reader = pool.reader().unwrap();
+    let stored = reader
+        .latest_stored_chain(id)
+        .unwrap()
+        .expect("the import has a revision");
+    let blobs = HomePaths::of(&w.root).blobs();
+    reader
+        .stored_range(id, stored.chain, 0, stored.length, &blobs)
+        .unwrap()
+}
+
+/// Where the import's first chunk is stored.
+fn first_chunk(w: &ClaudeHome, id: &str) -> hashed_blobs::Extent {
+    let location: Vec<u8> = inputs_db(w)
         .query_row(
-            "SELECT location FROM blob WHERE hash = ?1",
-            [hash.0.to_vec()],
+            "SELECT b.location FROM extent e JOIN blob b ON b.hash = e.blob
+             WHERE e.input = ?1 ORDER BY e.chain_offset LIMIT 1",
+            [id],
             |row| row.get(0),
         )
-        .ok();
-    location.map(|location| hashed_blobs::Extent::decode(&location).unwrap())
+        .unwrap();
+    hashed_blobs::Extent::decode(&location).unwrap()
 }
 
 fn verify(w: &ClaudeHome) -> polylogue_store::verify::Verification {
@@ -132,6 +179,7 @@ fn verify(w: &ClaudeHome) -> polylogue_store::verify::Verification {
 #[test]
 fn a_large_original_survives_a_kill_at_each_step() {
     let original = large_original();
+    let hash = polylogue_model::BlobHash::of(&original).to_string();
     for (point, durable) in [
         ("staging.before_finish", false),
         ("segment.after_append", false),
@@ -142,10 +190,21 @@ fn a_large_original_survives_a_kill_at_each_step() {
         let w = ClaudeHome::new();
         let path = w.dir.path().join("large.jsonl");
         std::fs::write(&path, &original).unwrap();
-        // The archive exists before the child writes to it.
+        // The archive exists, and is empty, before the child writes to it.
         drop(w.engine(64 << 20));
+        assert_eq!(committed(&w), [0; 4], "{point}: before the import");
         kill_at(&w, point);
-        assert_eq!(stored_extent(&w, &original).is_some(), durable, "{point}");
+        if durable {
+            let [inputs, revisions, extents, blobs] = committed(&w);
+            assert_eq!((inputs, revisions), (1, 1), "{point}");
+            assert!(extents > 1 && blobs > 1, "{point}: stored in chunks");
+            assert!(
+                read_back(&w, &only_input(&w)) == original,
+                "{point}: before the start"
+            );
+        } else {
+            assert_eq!(committed(&w), [0; 4], "{point}");
+        }
 
         // The ordinary start: scratch is cleared, an uncommitted segment
         // tail is cut, and the import repeated finds what is stored.
@@ -159,24 +218,25 @@ fn a_large_original_survives_a_kill_at_each_step() {
             "{point}: {:?}",
             report.work.errors
         );
+        assert_eq!(report.already_stored.len(), usize::from(durable), "{point}");
+        assert_eq!(report.imported.len(), usize::from(!durable), "{point}");
         engine.run_until_idle().unwrap();
         drop(engine);
         drop(lock);
 
-        let extent = stored_extent(&w, &original).expect("stored after the restart");
-        let archive = HomePaths::of(&w.root).archive_dir();
-        let mut stored = Vec::new();
-        hashed_blobs::Reader::new(&archive)
-            .open(std::slice::from_ref(&extent), None)
-            .unwrap()
-            .read_to_end(&mut stored)
-            .unwrap();
-        assert!(stored == original, "{point}: stored bytes differ");
+        let id = only_input(&w);
+        assert_eq!(id, hash, "{point}: an import is named by its whole bytes");
+        assert!(
+            read_back(&w, &id) == original,
+            "{point}: stored bytes differ"
+        );
         let found = verify(&w);
         assert!(found.problems.is_empty(), "{point}: {:?}", found.problems);
         assert_eq!(found.blobs.mismatched, 0, "{point}");
 
-        // A changed byte inside the placed original is reported.
+        // A changed byte inside one chunk of it is reported.
+        let extent = first_chunk(&w, &id);
+        let archive = HomePaths::of(&w.root).archive_dir();
         use std::os::unix::fs::FileExt as _;
         let segment = std::fs::OpenOptions::new()
             .read(true)

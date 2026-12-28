@@ -18,21 +18,34 @@ use std::time::{Duration, Instant};
 /// The bytes one step brings, as the blobs that hold them in order. A
 /// repeated chunk is there at each of its places and shares one encoding.
 #[derive(Clone, Default)]
-pub struct PreparedBody(Vec<PreparedBytes>);
+pub struct PreparedBody {
+    parts: Vec<PreparedBytes>,
+    /// The hash of the bytes together, where it was taken of them.
+    whole: Option<BlobHash>,
+}
 
 impl From<PreparedBytes> for PreparedBody {
     fn from(whole: PreparedBytes) -> Self {
-        Self(vec![whole])
+        Self {
+            whole: Some(whole.hash()),
+            parts: vec![whole],
+        }
     }
 }
 
 impl PreparedBody {
     pub fn push(&mut self, next: PreparedBytes) {
-        self.0.push(next);
+        self.whole = self.parts.is_empty().then(|| next.hash());
+        self.parts.push(next);
+    }
+
+    /// The hash of the bytes together, when it is known.
+    pub(crate) fn whole(&self) -> Option<BlobHash> {
+        self.whole
     }
 
     pub fn len(&self) -> u64 {
-        self.0.iter().map(PreparedBytes::len).sum()
+        self.parts.iter().map(PreparedBytes::len).sum()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -40,14 +53,14 @@ impl PreparedBody {
     }
 
     pub(crate) fn parts(&self) -> &[PreparedBytes] {
-        &self.0
+        &self.parts
     }
 
     /// Read the exact staged bytes for reference discovery before commit.
     /// A record may span many chunks. Only one encoding is open at a time.
     pub fn reader(&self) -> impl std::io::Read + '_ {
         BodyReader {
-            parts: self.0.iter(),
+            parts: self.parts.iter(),
             current: None,
         }
     }
@@ -55,7 +68,7 @@ impl PreparedBody {
     /// Whether `stored`, as long as this, holds the same bytes. One blob is
     /// open at a time, so a body of any size is compared.
     pub(crate) fn equals(&self, mut stored: impl std::io::Read) -> Result<bool> {
-        for part in &self.0 {
+        for part in &self.parts {
             if !same_bytes(part.reader()?, &mut stored, part.len())? {
                 return Ok(false);
             }
@@ -175,7 +188,7 @@ impl Store {
     }
 
     pub(crate) fn files(&self) -> &[PreparedBytes] {
-        self.op.body().map_or(&[], |body| &body.0)
+        self.op.body().map_or(&[], |body| &body.parts)
     }
 
     /// What must hold before any of its bytes reach a segment.
@@ -190,14 +203,16 @@ impl Store {
                 .then_some(())
                 .or_invalid("a step without bytes needs its observation");
         };
-        if body.0.iter().any(|part| part.owner != root) {
+        if body.parts.iter().any(|part| part.owner != root) {
             return Err(StoreError::invalid(
                 "a private file belongs to another archive",
             ));
         }
         if self.input.route.is_imported()
-            && !matches!((&self.op, &body.0[..]), (Op::Replace { .. }, [whole])
-                if self.input.id == whole.hash().to_string())
+            && !(matches!(self.op, Op::Replace { .. })
+                && body
+                    .whole()
+                    .is_some_and(|whole| self.input.id == whole.to_string()))
         {
             return Err(StoreError::invalid(
                 "an import must be named by its complete bytes",
@@ -206,6 +221,23 @@ impl Store {
         Ok(())
     }
 }
+
+/// Hashes what is read through it.
+struct HashingReader<'a, R> {
+    reader: R,
+    hash: &'a mut blake3::Hasher,
+}
+
+impl<R: std::io::Read> std::io::Read for HashingReader<'_, R> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.reader.read(out)?;
+        self.hash.update(&out[..read]);
+        Ok(read)
+    }
+}
+
+/// The longest import kept as one blob, in bytes.
+pub const IMPORT_WHOLE: u64 = 64 << 10;
 
 /// The largest encoding held in memory rather than in a staged file.
 pub const MEMORY_ENCODING: u64 = 64 << 20;
@@ -459,6 +491,27 @@ impl crate::Archive {
             prepared.insert(hash, part.clone());
             body.push(part);
         }
+        Ok(body)
+    }
+
+    /// The bytes of an import, which names its input by the hash of them
+    /// together. Above [`IMPORT_WHOLE`] they are cut like a captured
+    /// document, so an export holding much of an earlier one, or of a
+    /// capture, shares its chunks.
+    pub fn prepare_import(&self, whole: PreparedBytes) -> Result<PreparedBody> {
+        if whole.len() <= IMPORT_WHOLE {
+            return Ok(whole.into());
+        }
+        let mut hash = blake3::Hasher::new();
+        let reader = std::io::BufReader::new(whole.reader()?);
+        let mut body = self.prepare_chunked(HashingReader {
+            reader,
+            hash: &mut hash,
+        })?;
+        if hash.finalize().as_bytes() != &whole.hash().0 {
+            return Err(StoreError::BlobCorrupt(whole.hash()));
+        }
+        body.whole = Some(whole.hash());
         Ok(body)
     }
 

@@ -160,6 +160,52 @@ impl Copied {
     }
 }
 
+/// What kept a log from being truncated after a copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kept {
+    /// A reader on an earlier state of the log stopped the copy short.
+    Reader,
+    /// A reader is still on the last frame of a wholly copied log.
+    ReaderAtEnd,
+    /// The writer committed while the log was copied.
+    Written,
+    /// The writer has a batch open.
+    Batch,
+    /// The copy or the truncation failed.
+    Failed,
+}
+
+/// How often each reason kept the log, for the writer's warning.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct KeptCounts([u64; 5]);
+
+impl KeptCounts {
+    pub(super) fn add(&mut self, kept: Kept) {
+        self.0[kept as usize] += 1;
+    }
+}
+
+impl std::fmt::Display for KeptCounts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const WHY: [&str; 5] = [
+            "stopped short by a reader",
+            "followed by a reader still on its end",
+            "overtaken by a commit",
+            "ended with a batch open",
+            "failed",
+        ];
+        write!(f, "{} copies", self.0.iter().sum::<u64>())?;
+        let counted = self.0.iter().zip(WHY).filter(|(count, _)| **count > 0);
+        for (nth, (count, why)) in counted.enumerate() {
+            write!(f, "{}{count} {why}", if nth == 0 { " (" } else { ", " })?;
+        }
+        if self.0.iter().any(|count| *count > 0) {
+            write!(f, ")")?;
+        }
+        Ok(())
+    }
+}
+
 /// Copies the log of `conn`'s main database into the database, waiting at
 /// most `wait` for readers still on an earlier state of the log (with no
 /// wait, SQLite copies as far as no reader or writer holds and returns).

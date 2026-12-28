@@ -299,7 +299,8 @@ fn a_conflicting_new_parsed_origin_is_refused_without_changing_stored_rows() {
     let origin = polylogue_sources::origin::by_name("chatgpt").unwrap();
     let step = e
         .file_import()
-        .import_step(&path, origin, Some(member), captured);
+        .import_step(&path, origin, Some(member), captured)
+        .unwrap();
     let mut report = ImportReport::default();
     e.import_one(&path, step, &mut report).unwrap();
     assert!(report.work.errors.iter().any(|error| {
