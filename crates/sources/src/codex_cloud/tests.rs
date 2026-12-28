@@ -225,3 +225,167 @@ fn cloud_shape_needs_nonempty_task_and_turn_ids() {
         &serde_json::json!({"id":"task_e_x","turns":[{"id":"m","role":"assistant"}]})
     ));
 }
+
+fn others(message: &Message) -> Vec<(&str, &Json)> {
+    message
+        .blocks
+        .iter()
+        .filter_map(|block| match block {
+            Block::Other { type_name, data } => Some((type_name.as_str(), data)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn input_items_without_content_are_facts_in_order_and_not_the_prompt() {
+    let step = parse_task(
+        serde_json::json!([{"id":"t1","role":"user","input_items":[
+            {"title":"Add a retry","body":"Description by its author.","base_ref":"main","head_ref":"retry"},
+            {"type":"message","role":"user","content":[{"content_type":"text","text":"Address the comment."}]},
+            {"path":"src/retry.rs","side":"RIGHT","line":12,"body":"This never stops."}
+        ]}]),
+        serde_json::json!({}),
+    );
+    let message = &step.output.messages[0].message;
+    assert_eq!(
+        message.blocks,
+        [
+            Block::Other {
+                type_name: "cloud_input_item".into(),
+                data: serde_json::json!({"title":"Add a retry","body":"Description by its author.","base_ref":"main","head_ref":"retry"}),
+            },
+            Block::Text {
+                text: "Address the comment.".into()
+            },
+            Block::Other {
+                type_name: "cloud_input_item".into(),
+                data: serde_json::json!({"path":"src/retry.rs","side":"RIGHT","line":12,"body":"This never stops."}),
+            },
+        ]
+    );
+    assert_eq!(message.text(), "Address the comment.");
+    assert!(!message.attrs.contains_key("input_items"));
+    assert!(step.counts.unread_fields.is_empty());
+}
+
+#[test]
+fn output_items_keep_the_pull_request_and_state_the_size_of_file_bodies() {
+    let step = parse_task(
+        serde_json::json!([{"id":"t2","role":"assistant","turn_status":"completed","output_items":[
+            {"content":[{"content_type":"text","text":"Done."}]},
+            {"type":"pr","pr_title":"Stop retrying","pr_message":"Bounds the loop.",
+             "output_diff":"+żółw\n","pre_apply_patch":{"src/a.rs":"SECRET-BODY"},
+             "files":[{"path":"src/a.rs","contents":"SECRET-BODY"},{"path":"src/b.rs","contents":""}]},
+            {"content":[{"content_type":"text","text":"Tests pass."}],"output_diff":"x"}
+        ]}]),
+        serde_json::json!({}),
+    );
+    let message = &step.output.messages[0].message;
+    assert_eq!(
+        message.blocks.iter().map(Block::text).collect::<Vec<_>>(),
+        [Some("Done."), None, Some("Tests pass."), None]
+    );
+    assert_eq!(
+        others(message),
+        [
+            (
+                "pr",
+                &serde_json::json!({"pr_title":"Stop retrying","pr_message":"Bounds the loop.",
+                    "output_diff":{"characters":6},"pre_apply_patch":{"fields":1},"files":{"items":2}})
+            ),
+            (
+                "cloud_output_item",
+                &serde_json::json!({"output_diff":{"characters":1}})
+            ),
+        ]
+    );
+    assert_eq!(message.attrs["turn_status"], "completed");
+    // Neither a row nor the field accounting repeats a file body.
+    assert!(
+        !serde_json::to_string(&step)
+            .unwrap()
+            .contains("SECRET-BODY")
+    );
+    assert!(step.counts.unread_fields.is_empty());
+}
+
+#[test]
+fn an_item_this_reader_does_not_know_leaves_a_block_and_unread_fields() {
+    let step = parse_task(
+        serde_json::json!([{"id":"t2","role":"assistant","output_items":[
+            {"type":"later_kind","payload":"p"}, {"type":"message","content":[]}, {"output_diff":null}
+        ]}]),
+        serde_json::json!({}),
+    );
+    assert_eq!(
+        others(&step.output.messages[0].message),
+        [
+            ("later_kind", &serde_json::json!({})),
+            ("cloud_output_item", &serde_json::json!({})),
+        ]
+    );
+    assert_eq!(
+        step.counts
+            .unread_fields
+            .iter()
+            .map(|(path, count)| (path.as_str(), *count))
+            .collect::<Vec<_>>(),
+        [("task.turns[].output_items[].payload", 1)]
+    );
+}
+
+#[test]
+fn text_of_another_speaker_or_direction_is_not_the_turns_own() {
+    let step = parse_task(
+        serde_json::json!([{"id":"t1","role":"user","input_items":[
+            {"type":"message","role":"assistant","content":[{"content_type":"text","text":"Earlier answer."}]},
+            {"type":"message","role":"user","content":[{"content_type":"text","text":"Go on."}]}
+        ],"output_items":[{"content":[{"content_type":"text","text":"Not said here."}]}]}]),
+        serde_json::json!({}),
+    );
+    let message = &step.output.messages[0].message;
+    assert_eq!(message.text(), "Go on.");
+    assert_eq!(
+        others(message),
+        [(
+            "text",
+            &serde_json::json!({"content_type":"text","text":"Earlier answer.","role":"assistant"})
+        )]
+    );
+    assert_eq!(
+        message.attrs["output_items"],
+        serde_json::json!({"items":1})
+    );
+}
+
+#[test]
+fn a_task_reads_the_same_each_time_and_stays_undated() {
+    let read = || {
+        parse_task(
+            serde_json::json!([
+                {"id":"t1","role":"user","input_items":[{"title":"A change","body":"Why."}]},
+                {"id":"t2","role":"assistant","previous_turn_id":"t1","output_items":[{"pr_title":"P","output_diff":"d"}]}
+            ]),
+            serde_json::json!({"archived":true}),
+        )
+    };
+    let step = read();
+    assert_eq!(
+        serde_json::to_value(&step).unwrap(),
+        serde_json::to_value(read()).unwrap()
+    );
+    // The provider states no time, and none is taken from an ID or a file.
+    assert_eq!(step.output.sessions[0].source_time(), None);
+    assert_eq!(
+        step.output
+            .messages
+            .iter()
+            .map(|row| (row.message.id.to_string(), row.message.source_time()))
+            .collect::<Vec<_>>(),
+        [
+            ("codex-cloud:t1".to_owned(), None),
+            ("codex-cloud:t2".to_owned(), None),
+        ]
+    );
+}

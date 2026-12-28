@@ -13,7 +13,7 @@ use std::path::Path;
 
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("codex-cloud", 1);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("codex-cloud", 2);
 
 pub const ORIGIN: &str = "codex-cloud";
 
@@ -35,6 +35,25 @@ pub fn open(_: &Path) -> Option<Parse> {
     Some(Parse::Export(Box::new(Cloud)))
 }
 pub(crate) struct Cloud;
+
+const ITEM_FACT: &str = "the item's block";
+const ITEM_FILES: &str = "the item's block states its size; the value stays in the stored bytes";
+
+/// What an item states beside `content`: the pull request or review comment
+/// a run was given, and the pull request it wrote.
+const ITEM_FACTS: [&str; 9] = [
+    "title",
+    "body",
+    "base_ref",
+    "head_ref",
+    "path",
+    "side",
+    "line",
+    "pr_title",
+    "pr_message",
+];
+/// The changes and file bodies of an item.
+const ITEM_BODIES: [&str; 3] = ["output_diff", "pre_apply_patch", "files"];
 
 static FIELDS: Fields = Fields::new(
     "task",
@@ -85,12 +104,36 @@ static FIELDS: Fields = Fields::new(
             "turns[].input_items[].content[].text",
             Rule::Read(T::String),
         ),
+        ("turns[].input_items[].title", Rule::ReadWhole(ITEM_FACT)),
+        ("turns[].input_items[].body", Rule::ReadWhole(ITEM_FACT)),
+        ("turns[].input_items[].base_ref", Rule::ReadWhole(ITEM_FACT)),
+        ("turns[].input_items[].head_ref", Rule::ReadWhole(ITEM_FACT)),
+        ("turns[].input_items[].path", Rule::ReadWhole(ITEM_FACT)),
+        ("turns[].input_items[].side", Rule::ReadWhole(ITEM_FACT)),
+        ("turns[].input_items[].line", Rule::ReadWhole(ITEM_FACT)),
         ("turns[].output_items", Rule::Read(T::Array)),
         ("turns[].output_items[]", Rule::Read(T::Object)),
         ("turns[].output_items[].type", Rule::Read(T::String)),
         ("turns[].output_items[].role", Rule::Read(T::String)),
         ("turns[].output_items[].content", Rule::Read(T::Array)),
         ("turns[].output_items[].content[]", Rule::Read(T::Object)),
+        (
+            "turns[].output_items[].pr_title",
+            Rule::ReadWhole(ITEM_FACT),
+        ),
+        (
+            "turns[].output_items[].pr_message",
+            Rule::ReadWhole(ITEM_FACT),
+        ),
+        (
+            "turns[].output_items[].output_diff",
+            Rule::ReadWhole(ITEM_FILES),
+        ),
+        (
+            "turns[].output_items[].pre_apply_patch",
+            Rule::ReadWhole(ITEM_FILES),
+        ),
+        ("turns[].output_items[].files", Rule::ReadWhole(ITEM_FILES)),
         (
             "turns[].output_items[].content[].content_type",
             Rule::Read(T::String),
@@ -196,32 +239,14 @@ pub(crate) fn task(task: &Json, sink: &mut Sink<'_>) -> Result<(), String> {
         let parent = turn
             .text("previous_turn_id")
             .and_then(|id| message_id(ORIGIN, id));
+        let (own, other) = if role == Role::User {
+            ("input_items", "output_items")
+        } else {
+            ("output_items", "input_items")
+        };
         let mut blocks = Vec::new();
-        let items = turn
-            .get(if role == Role::User {
-                "input_items"
-            } else {
-                "output_items"
-            })
-            .and_then(Json::as_array);
-        for item in items.into_iter().flatten() {
-            for part in item.array("content").into_iter().flatten() {
-                match part.text("content_type") {
-                    Some("text") => {
-                        if let Some(text) = part.str("text") {
-                            blocks.push(Block::Text { text: text.into() });
-                        }
-                    }
-                    Some(kind) => blocks.push(Block::Other {
-                        type_name: kind.into(),
-                        data: part.clone(),
-                    }),
-                    None => blocks.push(Block::Other {
-                        type_name: "cloud_content".into(),
-                        data: part.clone(),
-                    }),
-                }
-            }
+        for item in turn.array(own).into_iter().flatten() {
+            item_blocks(item, turn.str("role"), own, &mut blocks);
         }
         if let Some(instructions) = turn.text("custom_instructions") {
             session.instructions = Some(instructions.into());
@@ -230,14 +255,12 @@ pub(crate) fn task(task: &Json, sink: &mut Sink<'_>) -> Result<(), String> {
             session.git_branch = Some(branch.into());
         }
         let mut attrs = turn.as_object().cloned().unwrap_or_default();
-        for field in [
-            "id",
-            "role",
-            "previous_turn_id",
-            "input_items",
-            "output_items",
-        ] {
+        for field in ["id", "role", "previous_turn_id", own] {
             attrs.remove(field);
+        }
+        // Items of the other direction are not what this turn says.
+        if let Some(items) = attrs.get_mut(other) {
+            *items = size(items);
         }
         if let Some(Json::String(value)) = attrs.get("external_pull_request_id")
             && matches!(
@@ -274,5 +297,85 @@ pub(crate) fn task(task: &Json, sink: &mut Sink<'_>) -> Result<(), String> {
     sink.records.record("task", &RecordOutcome::Used);
     Ok(())
 }
+
+/// The blocks of one item, in its order: its content parts, then what it
+/// states beside them. Only the turn's own text is prose. A pull request's
+/// or a review comment's text is not the prompt, and one the run wrote is not
+/// its answer, so those are facts of an [`Block::Other`].
+fn item_blocks(item: &Json, turn_role: Option<&str>, field: &str, blocks: &mut Vec<Block>) {
+    let speaker = item
+        .text("role")
+        .filter(|role| turn_role.is_some_and(|turn| turn != *role));
+    let content = item.array("content");
+    for part in content.into_iter().flatten() {
+        let kind = part.text("content_type");
+        blocks.push(match (kind, part.str("text")) {
+            (Some("text"), Some(text)) if speaker.is_none() => Block::Text { text: text.into() },
+            _ => {
+                let mut data = part.clone();
+                if let (Some(speaker), Some(data)) = (speaker, data.as_object_mut()) {
+                    data.insert("role".into(), speaker.into());
+                }
+                Block::Other {
+                    type_name: kind.unwrap_or("cloud_content").into(),
+                    data,
+                }
+            }
+        });
+    }
+    let stated = |name: &str| item.get(name).filter(|value| !value.is_null());
+    let mut data = serde_json::Map::new();
+    for name in ITEM_FACTS {
+        if let Some(value) = stated(name) {
+            let value = if value.is_array() || value.is_object() {
+                size(value)
+            } else {
+                value.clone()
+            };
+            data.insert(name.into(), value);
+        }
+    }
+    for name in ITEM_BODIES {
+        if let Some(value) = stated(name) {
+            data.insert(name.into(), size(value));
+        }
+    }
+    if content.is_none()
+        && let Some(value) = stated("content")
+    {
+        data.insert("content".into(), size(value));
+    }
+    // An item without content leaves a block even when it states nothing
+    // this reader knows.
+    if data.is_empty() && content.is_some() {
+        return;
+    }
+    if let Some(speaker) = speaker {
+        data.insert("role".into(), speaker.into());
+    }
+    blocks.push(Block::Other {
+        type_name: item
+            .text("type")
+            .filter(|kind| *kind != "message")
+            .unwrap_or(if field == "input_items" {
+                "cloud_input_item"
+            } else {
+                "cloud_output_item"
+            })
+            .into(),
+        data: Json::Object(data),
+    });
+}
+
+/// How much a value holds, for one left in the stored bytes.
+fn size(value: &Json) -> Json {
+    match value {
+        Json::String(text) => serde_json::json!({ "characters": text.chars().count() }),
+        Json::Array(items) => serde_json::json!({ "items": items.len() }),
+        Json::Object(fields) => serde_json::json!({ "fields": fields.len() }),
+        scalar => scalar.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests;
