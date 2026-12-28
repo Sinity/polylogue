@@ -271,6 +271,10 @@ impl ResidentView {
 /// The sessions to hold, in the order they are filled, by session key.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ResidentOrder {
+    /// The index the session keys belong to.
+    index: String,
+    /// The queries.db commit `named` was read at.
+    queries: i64,
     /// Sessions with live events, latest first.
     pub live: Vec<i64>,
     /// Sessions active in the window, latest first.
@@ -384,15 +388,23 @@ impl ReadPool {
     /// with live events at `now`, those active since `since`, and those named
     /// by query runs started since `since`. With no cutoff only live
     /// sessions are wanted. Do not visit query history during replay.
+    ///
+    /// Finding the named sessions reads every query run since `since`, so
+    /// the names of the order `kept` stand for this one: always while
+    /// `keep_names`, and otherwise while no query has run since.
     pub fn resident_order(
         &self,
         now: i64,
         since: Option<i64>,
+        kept: Option<&ResidentOrder>,
+        keep_names: bool,
         limit: &ReadLimit,
     ) -> Result<ResidentOrder> {
         use polylogue_model::live::{LIVE_WINDOW_MS, STALE_FOR_MS};
         let reader = self.checkout(ConnectionClass::Background, limit)?;
         let conn = reader.conn()?;
+        let position = reader.read_position()?;
+        let (index, queries) = (position.index_instance, position.queries);
         let live = conn.values(
             "SELECT pk FROM session INDEXED BY session_live
              WHERE live_last_at >= ?1 AND has_transcript = 1
@@ -401,6 +413,7 @@ impl ReadPool {
         )?;
         let Some(since) = since else {
             return Ok(ResidentOrder {
+                index,
                 live,
                 ..Default::default()
             });
@@ -411,8 +424,15 @@ impl ReadPool {
              ORDER BY last_active_at DESC, id DESC",
             [since],
         )?;
-        let named = reader.recently_named_sessions(since)?;
+        let kept =
+            kept.filter(|kept| kept.index == index && (keep_names || kept.queries == queries));
+        let (named, queries) = match kept {
+            Some(kept) => (kept.named.clone(), kept.queries),
+            None => (reader.recently_named_sessions(since)?, queries),
+        };
         Ok(ResidentOrder {
+            index,
+            queries,
             live,
             recent,
             named,

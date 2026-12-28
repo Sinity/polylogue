@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 const RECENT_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 /// One turn's read; a foreground request also ends it.
 const TURN: Duration = Duration::from_millis(150);
-/// The order is read again at least this often while a fill continues.
+/// How long the sessions named by query runs stand before the runs of the
+/// window are read again; the order's other parts follow each commit. While
+/// a fill continues, the whole order is kept this long.
 const ORDER_KEPT: Duration = Duration::from_secs(60);
 /// How long catch-up must have been over before the full budget returns.
 const QUIET_BEFORE_GROWING: Duration = Duration::from_secs(60);
@@ -39,12 +41,21 @@ pub(crate) fn budget(daemon: &Daemon, catching_up: bool) -> u64 {
 }
 
 /// The sessions to hold, in fill order; live sessions alone while catching
-/// up.
-pub(crate) fn order(daemon: &Daemon, catching_up: bool) -> polylogue_store::Result<ResidentOrder> {
+/// up. The names of `kept` stand while `keep_names`, or no query has run.
+pub(crate) fn order(
+    daemon: &Daemon,
+    catching_up: bool,
+    kept: Option<&ResidentOrder>,
+    keep_names: bool,
+) -> polylogue_store::Result<ResidentOrder> {
     let now = daemon.clock.now_ms();
     let limit = ReadLimit::new(Duration::from_secs(5), daemon.archive.stop().clone());
     let since = (!catching_up).then(|| now.saturating_sub(RECENT_MS));
-    limit.scope(|| daemon.reads.resident_order(now, since, &limit))
+    limit.scope(|| {
+        daemon
+            .reads
+            .resident_order(now, since, kept, keep_names, &limit)
+    })
 }
 
 /// One turn toward `order` within `budget` bytes.
@@ -73,12 +84,16 @@ pub(crate) fn prepare(
 /// Runs turns until the daemon stops.
 pub(crate) fn run(daemon: &Daemon) {
     let stop = daemon.archive.stop();
-    // Query runs are not followed: the order reads them when it is read again.
+    // Query runs are not followed: the order reads them when its names are
+    // read again.
     let rest = CommitWait::new(daemon.writer().content_and_authored_commits(), stop);
     let mut caught_up_since: Option<Instant> = None;
-    // The order and budget of the turns since they were read, and what they
-    // were read for: catching up, and the budget shrunk.
+    // The order and budget of the turns since they were read, what they were
+    // read for (catching up, and the budget shrunk), and when the order's
+    // names were read.
     let mut plan: Option<(ResidentOrder, u64, (bool, bool), Instant)> = None;
+    // A commit may have changed the live and recent sessions.
+    let mut follow = false;
     while !stop.is_cancelled() {
         let catching_up = daemon.status_snapshot.catching_up();
         if catching_up {
@@ -87,17 +102,27 @@ pub(crate) fn run(daemon: &Daemon) {
             caught_up_since = Some(Instant::now());
         }
         let shrunk = caught_up_since.is_none_or(|since| since.elapsed() < QUIET_BEFORE_GROWING);
-        if plan.as_ref().is_none_or(|(_, _, read_for, at)| {
-            *read_for != (catching_up, shrunk) || at.elapsed() > ORDER_KEPT
-        }) {
+        let read_for = (catching_up, shrunk);
+        let kept = plan.take().filter(|(_, _, held, _)| *held == read_for);
+        let names_stand = kept
+            .as_ref()
+            .is_some_and(|(.., at)| at.elapsed() <= ORDER_KEPT);
+        plan = if names_stand && !follow {
+            kept
+        } else {
             let budget = budget(daemon, shrunk);
             let wanted = if budget == 0 {
                 Some(ResidentOrder::default())
             } else {
-                order(daemon, catching_up).ok()
+                let kept = kept.as_ref().map(|(order, ..)| order);
+                order(daemon, catching_up, kept, names_stand).ok()
             };
-            plan = wanted.map(|order| (order, budget, (catching_up, shrunk), Instant::now()));
-        }
+            let read_at = kept
+                .filter(|_| names_stand)
+                .map_or_else(Instant::now, |(.., at)| at);
+            wanted.map(|order| (order, budget, read_for, read_at))
+        };
+        follow = false;
         let outcome = plan
             .as_ref()
             .map(|(order, budget, ..)| prepare(daemon, order, *budget));
@@ -111,7 +136,7 @@ pub(crate) fn run(daemon: &Daemon) {
                 if rest.wait(Some(Instant::now() + wait)) == Woken::Stopped {
                     break;
                 }
-                plan = None;
+                follow = true;
                 if rest.stopped_within(BETWEEN_COMMITS) {
                     break;
                 }
