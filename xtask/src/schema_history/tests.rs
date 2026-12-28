@@ -107,7 +107,9 @@ fn a_branch_is_checked_as_the_one_change_it_publishes() {
     let root = fixture.path();
     git(root, &["init", "-q"]).unwrap();
     let base = commit(root, 1, MADE, PERSON);
-    commit(root, 1, edited, PERSON);
+    let published = commit(root, 1, edited, PERSON);
+    // Once published, the commit is its own merge base.
+    assert!(check_head(root, Some(&published)).is_err());
     // An edit stays refused behind a later commit, which alone changes nothing.
     commit(root, 1, edited, PERSON);
     check_head(root, None).unwrap();
