@@ -141,7 +141,7 @@ The opening `type` field identifies a Grok CLI `chat_history.jsonl` even when it
 - **Continued locally.** `claude --teleport` writes a local copy of the conversation, which live capture takes like any session. Copied records that keep the cloud session's ID and UUIDs are its messages, stored once. Which IDs teleport writes is not documented and has not been checked against a real copy. After a compaction it copies only what followed the summary.
 - **A name is not a transcript.** A page's address, a commit trailer, `bridge-pointer.json` and `remote-agents/*.meta.json` name a cloud run and make no session.
 
-**Other producers.** Codex Cloud tasks are origin `codex-cloud` with their own ID namespace (`task_e_…`), from `codex.json` in ChatGPT exports and from the extension.
+**Other producers.** Codex Cloud tasks are origin `codex-cloud` with their own ID namespace (`task_e_…`), from `codex.json` in ChatGPT exports and from the extension. The provider's tasks, turns and items state no time, so these sessions have no start and no last activity, and a time filter does not select them. An item without `content` is a block of its own in item order: a pull request or review comment given to the run, or the pull request it wrote, is kept as stated facts and is not the turn's prose. Diffs, patches and file bodies give their size there; the values stay in the stored export.
 
 ## Side files
 
