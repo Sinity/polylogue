@@ -181,6 +181,14 @@ At most one capture is made every 10 seconds; one that was due sooner is
 counted in `captures_refused` and waits for a later request. The latest 16
 are kept. The slow request itself has no statements, only its sample.
 
+`background` lists the threads that follow commits (`polylogue-notices`,
+`polylogue-status`, `polylogue-warm`, `polylogue-live`, `polylogue-acts` and
+`polylogue-embed`): the runs, SQLite steps and time of all their statements
+since the daemon started, and the 16 statements with the most steps, without
+literals or values. Work repeated after every commit shows here, though no
+single run of it is slow. Two readings some minutes apart give the rate. It
+is always recorded.
+
 When a paged read with a default or caller-supplied deadline (including a waiting listing) reaches its class budget or fails at its deadline, the daemon writes a slow read record to its journal and recent log (`polylogue status --log`). The record gives the operation, request identifier or a short hash of a caller-supplied identifier, whether the reply failed or was degraded, total daemon time, SQLite steps and the total time in each named stage, longest first. Checkout is named apart from its parts: `waiting for a free reader` when every reader is taken, and `opening a reader connection` when no idle one can be reused. Time a line spends outside its steps' named stages is named after the step's verb (`send`, `note`, `read`), and before the steps `resolving the selection`. Opening the snapshot is measured at its first use. Query history acknowledgements include waiting for the query writer to accept and commit the record. Encoding and sending the final reply have their own stages. A failed send counts as a failure. SQLite steps count virtual machine work. Stage times include any waits within the stage and do not identify their cause. The daemon also keeps the latest 32 slow reads in memory, the record's fields without its statements; `status` returns them as `slow_reads`, and its view shows them under `SLOW READS` with `--details` or `--log`, newest first, in the record's words.
 
 For a session page, the stages distinguish resolving the read, composing its session parts, selecting the message window and page positions, preparing the header, laying out page entries, and checking archive coverage for the reply.

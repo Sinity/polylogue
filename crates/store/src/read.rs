@@ -1252,6 +1252,9 @@ impl Reader<'_> {
     fn prepare(&self, conn: &Connection) -> Result<()> {
         if let Some(limit) = &self.limit {
             limit.install(conn)?;
+        } else if crate::activity::keeps_statements() {
+            // A request that had the connection before may have taken the hook off.
+            crate::activity::trace_statements(conn, crate::activity::Connection::Reader);
         }
         let (scope, stop, limit) = (
             self.scope.clone(),

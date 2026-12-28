@@ -659,6 +659,8 @@ impl ReadLimit {
                 TraceEventCodes::SQLITE_TRACE_STMT | TraceEventCodes::SQLITE_TRACE_PROFILE,
                 Some(trace_statement),
             );
+        } else if crate::activity::keeps_statements() {
+            crate::activity::trace_statements(conn, crate::activity::Connection::Reader);
         } else {
             conn.trace_v2(TraceEventCodes::empty(), None);
         }

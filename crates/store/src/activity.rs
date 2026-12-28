@@ -17,6 +17,10 @@
 //! counters for that execution. The hook finds the record through a
 //! thread-local; each connection runs on one thread at a time.
 //!
+//! A background thread that follows commits also keeps what each of its
+//! statements cost in total ([`keep_statements`]): work it repeats after
+//! every commit is never slow enough to be logged.
+//!
 //! It lives in the store beside the log, for the same reason: the store is
 //! the lowest crate whose threads run in the daemon.
 use polylogue_model::LockExt as _;
@@ -168,6 +172,8 @@ struct State {
     /// virtual machine steps: the index writer's record of its transactions
     /// reads them before and after each one ([`writer_statements`]).
     writer_statements: statements::WriterStatements,
+    /// What the statements of a thread that keeps them cost.
+    kept: Option<kept::Kept>,
     doing: Vec<ActivityEntry>,
     next_entry: u64,
     last_progress: Instant,
@@ -253,6 +259,7 @@ fn register() -> Arc<Record> {
         state: Mutex::new(State {
             worker: None,
             writer_statements: statements::WriterStatements::default(),
+            kept: None,
             doing: Vec::new(),
             next_entry: 0,
             last_progress: Instant::now(),
@@ -624,6 +631,10 @@ fn statement_ended(
                 let work = StatementCounters::read(stmt).since(running.counters_at_start);
                 state.writer_statements.record(&mut running, work, stmt);
             }
+            if let Some(kept) = &mut state.kept {
+                let work = StatementCounters::read(stmt).since(running.counters_at_start);
+                kept.add(&running.sql, work, measured);
+            }
             Some((running.sql, running.counters_at_start))
         })
         .ok()
@@ -671,6 +682,9 @@ fn report_slow_statement(
 }
 
 pub mod follow;
+mod kept;
+pub(crate) use kept::keeps_statements;
+pub use kept::{KeptStatement, KeptStatements, keep_statements, kept_statements};
 pub(crate) mod statements;
 pub use statements::{
     WriteStarts, WriterProfile, WriterStatement, enable_writer_profile, writer_profile,

@@ -273,6 +273,9 @@ pub struct Flight {
     pub captures: std::collections::VecDeque<Capture>,
     /// Captures that were due and not made, because another was too recent.
     pub captures_refused: u64,
+    /// What the statements of each thread that follows commits cost since it
+    /// started.
+    pub background: Vec<polylogue_store::activity::KeptStatements>,
 }
 
 /// What the daemon records of the requests it answers. Each level includes

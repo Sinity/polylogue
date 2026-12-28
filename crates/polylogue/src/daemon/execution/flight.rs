@@ -38,7 +38,9 @@ struct Recorder {
 }
 
 pub(crate) fn snapshot() -> Flight {
-    RECORDER.locked().flight.clone()
+    let mut flight = RECORDER.locked().flight.clone();
+    flight.background = polylogue_store::activity::kept_statements();
+    flight
 }
 
 /// Sets how much is recorded from here on; the binary decides at its start.

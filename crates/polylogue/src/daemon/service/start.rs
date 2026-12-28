@@ -53,6 +53,7 @@ impl Runtime {
                     "signal worker terminated",
                     None,
                 );
+            polylogue_store::activity::keep_statements();
             let result = crate::notices::run(daemon, stopped);
             if let Err(error) = &result {
                 polylogue_store::log!(error, "signal worker: {error}");
@@ -386,6 +387,7 @@ pub(crate) fn start_owned(
                     "acts worker terminated",
                     None,
                 );
+            polylogue_store::activity::keep_statements();
             acts::run_reports(daemon, act_reports_received)
         })?
     };
@@ -477,17 +479,22 @@ pub(crate) fn start_owned(
             "live event worker terminated",
             None,
         );
+        polylogue_store::activity::keep_statements();
         crate::live_events::run(daemon, paths, clock, stopped)
     })?);
     let daemon = Arc::clone(&runtime.daemon);
     runtime.warm = Some(polylogue_model::spawn_named("polylogue-warm", move || {
+        polylogue_store::activity::keep_statements();
         prepare_reads(&daemon)
     })?);
     if runtime.daemon.config.embeds_in_background {
         let daemon = Arc::clone(&runtime.daemon);
         runtime.embedding = Some(polylogue_model::spawn_named(
             "polylogue-embed",
-            move || crate::daemon::embedding::run(&daemon),
+            move || {
+                polylogue_store::activity::keep_statements();
+                crate::daemon::embedding::run(&daemon)
+            },
         )?);
     }
     Ok(runtime)
