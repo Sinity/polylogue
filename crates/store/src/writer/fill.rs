@@ -199,7 +199,7 @@ impl IndexWriterThread {
         self.merge_row_keys();
         self.copy_index_log();
         while !self.stop.is_cancelled() {
-            let message = if self.holds_back() {
+            let message = if self.holds_back() != turn::Hold::Nothing {
                 rx.recv_timeout(BATCH_IDLE).ok()
             } else {
                 rx.try_recv().ok()
@@ -208,9 +208,12 @@ impl IndexWriterThread {
                 Some(IndexWriterMessage::LogCopied(done)) => {
                     self.copying = None;
                     self.after_log_copy(done);
+                    if std::mem::take(&mut self.overtaken) {
+                        self.copy_overtaken_log();
+                    }
                 }
                 Some(message) => held_back.push_back(message),
-                None if self.holds_back() => {}
+                None if self.holds_back() != turn::Hold::Nothing => {}
                 None => return,
             }
         }

@@ -685,6 +685,8 @@ impl IndexWriter {
             log_copier: log_copy::LogCopier::start(path.clone(), queue.clone())?,
             page_bytes,
             copying: None,
+            overtaken: false,
+            all_held_until: None,
             copied_bytes: 0,
             log_per_row: 0.0,
             log_limit: if unread_fill {
@@ -1119,6 +1121,14 @@ struct IndexWriterThread {
     /// When the copy in progress was asked for. Until it ends, work nobody
     /// waits for is held back, so the log is not written while it is copied.
     copying: Option<std::time::Instant>,
+    /// A commit overtook the last copy of a log past its limit: the next
+    /// copy starts once this turn's work is done, and holds everything.
+    overtaken: bool,
+    /// Until when copies hold back also the work somebody waits for
+    /// ([`log_copy::ALL_HELD`]). Past that it stays set until the work held
+    /// so has gone on, and no new hold of this kind begins before: no write
+    /// is caught by two of them.
+    all_held_until: Option<std::time::Instant>,
     /// The index is in a fill nobody reads ([`crate::summary::unread_fill`]).
     unread_fill: bool,
     /// Log size at the last copy, reset when SQLite starts over.
@@ -1539,13 +1549,18 @@ impl IndexWriterThread {
     /// it stopped the copy short, or kept it from being truncated), the
     /// writer goes on holding back the work nobody waits for and copies
     /// again, each copy waiting up to
-    /// [`crate::archive::LOG_RESTART_WAIT`] for such readers, so the log
-    /// stays under that limit plus one batch and what somebody waits for.
+    /// [`crate::archive::LOG_RESTART_WAIT`] for such readers, so beyond
+    /// the limit the log takes in only the open batch, what somebody waits
+    /// for and what following the archive's commits writes.
     /// The readers it waits for are the summary folds and search batches,
     /// which hold their snapshot while they read one session or batch and
     /// never wait for the writer while they hold it, and readers' queries;
-    /// status names the read open longest ([`crate::timing::oldest_read`]). After the
-    /// limit's `hold` the writer goes on and says why.
+    /// status names the read open longest ([`crate::timing::oldest_read`]). A
+    /// commit made while the log was copied leaves only what it wrote for the
+    /// next copy, which therefore holds everything back, for at most
+    /// [`log_copy::ALL_HELD`]: small files captured one after another are all
+    /// waited for, and would overtake every copy. After the limit's `hold`
+    /// the writer goes on and says why.
     fn after_log_copy(&mut self, done: log_copy::Copied) {
         if done.busy {
             let since = *self
@@ -1613,6 +1628,10 @@ impl IndexWriterThread {
         {
             let since = *self.log_held.get_or_insert_with(std::time::Instant::now);
             if since.elapsed() < self.log_limit.hold {
+                if matches!(kept, Some(log_copy::Kept::Written | log_copy::Kept::Batch)) {
+                    self.overtaken = true;
+                    return;
+                }
                 if self.log_copier.copy(true) {
                     self.copying = Some(std::time::Instant::now());
                 }
@@ -1633,13 +1652,33 @@ impl IndexWriterThread {
         }
     }
 
-    /// Whether work nobody waits for waits for the log's copy. In a fill
-    /// nobody reads, batches go on beside the copy while the log is under
-    /// its limit: a longer log slows only readers.
-    fn holds_back(&self) -> bool {
-        self.copying.is_some()
-            && !(self.unread_fill
+    /// What waits for the log's copy. In a fill nobody reads, batches go on
+    /// beside the copy while the log is under its limit: a longer log slows
+    /// only readers.
+    fn holds_back(&self) -> turn::Hold {
+        if self.copying.is_none()
+            || (self.unread_fill
                 && crate::archive::log_bytes(self.page_bytes) < self.log_limit.bytes)
+        {
+            turn::Hold::Nothing
+        } else if self
+            .all_held_until
+            .is_some_and(|until| std::time::Instant::now() < until)
+        {
+            turn::Hold::Everything
+        } else {
+            turn::Hold::Unwaited
+        }
+    }
+
+    /// Copies what overtook the last copy, with nothing written meanwhile.
+    fn copy_overtaken_log(&mut self) {
+        self.commit_batch();
+        self.copy_index_log();
+        if self.copying.is_some() {
+            self.all_held_until
+                .get_or_insert_with(|| std::time::Instant::now() + log_copy::ALL_HELD);
+        }
     }
 
     /// Has the index log copied into the index once it has grown
@@ -1670,7 +1709,8 @@ impl IndexWriterThread {
         loop {
             crate::activity::statements::explain_pending(&self.index);
             self.cache.sample_cache(&self.index);
-            let first = match self.next_message(rx, &mut held_back, &mut idle_since) {
+            let hold = self.holds_back();
+            let first = match self.next_message(rx, hold, &mut held_back, &mut idle_since) {
                 turn::Next::Message(first) => first,
                 turn::Next::Nothing => continue,
                 turn::Next::Closed => break,
@@ -1681,8 +1721,8 @@ impl IndexWriterThread {
             // The subscription remembers the commit even if the wake
             // could not enter a full queue. Do not let bulk replay keep
             // a newly stored input invisible until its last parse.
-            let follow = self.follow.try_recv().is_ok();
-            let mut turn = turn::Turn::new(self.holds_back(), self.search.has_waits(), follow);
+            let follow = hold != turn::Hold::Everything && self.follow.try_recv().is_ok();
+            let mut turn = turn::Turn::new(hold, self.search.has_waits(), follow);
             // The rows this turn may take before the open batch's expected
             // log reaches [`BATCH_LOG_BYTES`]; the first group is taken all
             // the same.
@@ -1710,6 +1750,9 @@ impl IndexWriterThread {
             idle_since = Some(std::time::Instant::now());
             if turn.stopping {
                 break;
+            }
+            if std::mem::take(&mut self.overtaken) {
+                self.copy_overtaken_log();
             }
         }
         self.commit_batch();

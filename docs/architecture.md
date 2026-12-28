@@ -680,7 +680,10 @@ inside one transaction.
   copied into the index file and emptied while the writer holds back work
   nobody waits for. The writer tries to truncate a fully copied log without
   waiting for readers on its last frame. At the log limit the copy thread
-  spaces retries at least 50 ms apart so live writes can continue.
+  spaces retries at least 50 ms apart so live writes can continue. When a
+  commit overtook the copy, the next one, which has only that commit's pages
+  left, holds back every write for at most half a second: captures that
+  follow each other without a pause would otherwise overtake every copy.
   A reader that lasts very long (a query with no deadline)
   can keep the log growing until it ends; Polylogue does not end such a
   reader. The thresholds are in `crates/store/src/writer/log_copy.rs`.

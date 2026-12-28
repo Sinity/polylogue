@@ -23,8 +23,12 @@
 //! leaves the log growing until it ends.
 //! The copy starts after a commit leaves the log at 64 MiB or more. From
 //! 1 GiB the writer keeps holding back unwaited work and copies again until
-//! the log is truncated, so it stays under 1 GiB plus one batch; after a
-//! minute it goes on and logs why. The writer counts copies a reader cut
+//! the log is truncated, so beyond 1 GiB it takes in only the open batch,
+//! what somebody waits for and what following the archive writes; after a
+//! minute it goes on and logs why. A copy a commit overtook leaves only what
+//! that commit wrote: the next copy holds back every write, for at most
+//! [`ALL_HELD`], so that captures that never pause cannot overtake each copy.
+//! The writer counts copies a reader cut
 //! short, truncations a reader refused, the largest log a batch left and the
 //! time it held work back. Each full-text file's thread copies and
 //! truncates its own log with the same wait, holding back only its own
@@ -126,6 +130,7 @@ fn run(conn: &Connection, started: &Receiver<bool>, queue: &WriterQueue) {
             queue,
             copied: None,
         };
+        crate::fault::check("index.log_copy", "").ok();
         last_copy = Some(Instant::now());
         match copy(conn, wait) {
             Ok(copied) => done.copied = Some(copied),
@@ -139,6 +144,10 @@ fn run(conn: &Connection, started: &Receiver<bool>, queue: &WriterQueue) {
 }
 
 const RETRY: Duration = Duration::from_millis(50);
+
+/// The longest a write somebody waits for is held for the log. A copy that
+/// needs longer lets it go on and leaves a shorter rest for the next.
+pub(super) const ALL_HELD: Duration = Duration::from_millis(500);
 
 /// What one copy did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
