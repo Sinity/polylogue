@@ -58,7 +58,7 @@ pub(crate) use pending_chains::reads_path;
 pub use pending_chains::{FailedChain, PendingChain};
 pub(crate) use tool_pairs::tool_result_reference;
 mod notices;
-pub use notices::LastFirings;
+pub use notices::{LastFirings, UnsentBriefs};
 mod order;
 pub(crate) mod outliers;
 mod rows;

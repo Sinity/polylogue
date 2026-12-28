@@ -155,3 +155,27 @@ async fn a_stopped_receipt_read_preserves_the_desktop_workers_outcome() {
         }
     }
 }
+
+/// Commits close together share one evaluation, a second after the last one
+/// ended; the first commit after a quiet time is evaluated at once.
+#[test]
+fn commits_close_together_share_one_evaluation() {
+    let start = Instant::now();
+    let after = |ms| start + Duration::from_millis(ms);
+    let mut pace = Pace::default();
+    assert_eq!(pace.due, None);
+    pace.committed(after(0));
+    assert_eq!(pace.due, Some(after(0)));
+    pace.taken();
+    assert_eq!(pace.due, None);
+    pace.evaluated(after(20));
+    for commit in 0..100 {
+        pace.committed(after(30 + commit * 9));
+        assert_eq!(pace.due, Some(after(1_020)));
+    }
+    pace.taken();
+    pace.evaluated(after(1_050));
+    assert_eq!(pace.due, None);
+    pace.committed(after(9_000));
+    assert_eq!(pace.due, Some(after(9_000)));
+}
