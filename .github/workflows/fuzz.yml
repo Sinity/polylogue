@@ -35,19 +35,27 @@ jobs:
       # The corpus and any crash are kept outside the checkout: the run
       # fails when the checkout changes underneath it.
       - name: Fuzz ${{ matrix.target }} from its seeds
-        # Keep source locations for sanitizer reports without linking full
-        # type information for the entire instrumented application.
+        # Keep source locations for sanitizer reports without linking full type
+        # information, and optimize lightly: at the release level the hosted
+        # machine ended about one build in four while it compiled the fuzz
+        # target, before any input ran.
         env:
-          # The line target pulls in the CLI. Limit LLVM optimization work
-          # in that sanitizer build without changing the execution budget.
-          DEVKIT_FUZZ_RUSTFLAGS: >-
-            -Cdebuginfo=line-tables-only ${{ matrix.target == 'line' && '-Copt-level=1' || '' }}
+          DEVKIT_FUZZ_RUSTFLAGS: "-Cdebuginfo=line-tables-only -Copt-level=1"
           TARGET: ${{ matrix.target }}
           SECONDS_PER_TARGET: ${{ inputs.seconds || '1200' }}
         run: >-
           nix develop --no-update-lock-file --command cargo xtask fuzz run "$TARGET"
           --seconds "$SECONDS_PER_TARGET" --memory-mb 4096
           --output "$RUNNER_TEMP/fuzz-output/$TARGET"
+      - name: Show whether memory ran out
+        if: failure()
+        run: |
+          free --mebi
+          sudo dmesg --ctime | grep -i -E 'out of memory|oom|killed process' ||
+            echo "The kernel ended no process for memory."
+          sudo journalctl --since -2hours --no-pager |
+            grep -i -E 'earlyoom|oomd|low on memory|sigterm' | tail -n 40 ||
+            echo "No memory watcher ended a process."
       - name: Keep any crashing input
         if: failure()
         uses: actions/upload-artifact@v4
