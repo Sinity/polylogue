@@ -81,6 +81,9 @@ fn refilling_parse_workers_keeps_a_multipart_session_in_the_open_batch() {
     let mut config = w.config(CHUNK);
     config.workers = 3;
     config.bytes_in_flight = 2 * CHUNK;
+    // This counts the batches that parsing needs. A walk of the sources would
+    // end one more: its one report is answered after the open batch commits.
+    config.captures = false;
     let (archive, _lock) = Archive::open_or_create(&w.root).unwrap();
     let mut e = Engine::new(config, archive).unwrap();
     let before = (WHOLE_SESSIONS.get(), BATCHES.get());

@@ -57,9 +57,9 @@ impl Phases {
                 timed.part = timed.whole.child(phase);
             }
             None => {
-                let working = activity::doing("capturing and catching up");
+                let working = activity::doing(polylogue_model::missing::stages::WORKING);
                 let whole = activity::StageHandle::start_recurring(
-                    polylogue_model::missing::stages::CHECKING,
+                    polylogue_model::missing::stages::WORKING,
                 );
                 self.0 = Some(Timed {
                     phase,

@@ -75,7 +75,7 @@ type Ended = (String, Vec<Failure>);
 
 /// Steps that wait for something outside the archive (a provider, a slow
 /// filesystem), each on a thread of its own and one run of it at a time. The
-/// loop hears of a run when it ends, so a step that still runs is neither
+/// loop hears of a run when it ends, whether or not it has an inbox, so a step that still runs is neither
 /// working nor failed.
 pub(crate) struct Background {
     stop: Arc<AtomicBool>,
@@ -99,7 +99,7 @@ impl Background {
     pub fn start(
         &mut self,
         step: &str,
-        wake: Option<crossbeam_channel::Sender<crate::LoopMsg>>,
+        answered: crossbeam_channel::Sender<()>,
         work: impl FnOnce(&AtomicBool) -> Vec<Failure> + Send + 'static,
     ) -> std::io::Result<()> {
         if self.running(step) {
@@ -111,11 +111,10 @@ impl Background {
         let thread = polylogue_model::spawn_named(step, move || {
             let failures = polylogue_model::caught(|| work(&stop))
                 .unwrap_or_else(|panic| vec![Failure::new(&name, &panic)]);
-            // A loop that has ended takes no result and needs no wake.
+            // A loop that has ended takes no result and needs no wake; one
+            // told already looks at every result.
             ended.send((name, failures)).ok();
-            if let Some(wake) = wake {
-                wake.send(crate::LoopMsg::Changed).ok();
-            }
+            answered.try_send(()).ok();
         })?;
         self.running.insert(step.to_owned(), thread);
         Ok(())

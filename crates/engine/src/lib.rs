@@ -995,7 +995,8 @@ impl Engine {
             },
             answer.clone(),
         );
-        let catch_up = catch_up::CatchUp::new(writer.sender(), read_memory, config.chunk, answer)?;
+        let catch_up =
+            catch_up::CatchUp::new(writer.sender(), read_memory, config.chunk, answer.clone())?;
         pool.lend_to(&catch_up.writer);
         let reads = Arc::clone(&catch_up.reads);
         Ok(Self {
@@ -1005,6 +1006,7 @@ impl Engine {
                 Arc::clone(&blobs),
                 writer.sender(),
                 Arc::clone(&reads),
+                answer,
             ),
             config,
             archive,

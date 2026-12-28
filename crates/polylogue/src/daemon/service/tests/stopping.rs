@@ -787,22 +787,15 @@ fn status_reports_a_source_walk_and_what_the_loop_then_did() {
             thread
                 .doing
                 .first()
-                .is_some_and(|work| work.what == "capturing and catching up")
+                .is_some_and(|work| work.what == "walking source files")
         })
-        .expect("the loop is still working");
+        .expect("the sources are still being listed");
     let work: Vec<_> = walking
         .doing
         .iter()
         .map(|work| work.what.as_str())
         .collect();
-    assert_eq!(
-        work,
-        [
-            "capturing and catching up",
-            "finding source files",
-            "walking source files"
-        ]
-    );
+    assert_eq!(work, ["walking source files"]);
     let root = walking.doing.last().unwrap();
     assert_eq!(root.subject.as_deref(), source.to_str());
     assert!(walking.seconds_since_progress.unwrap() < root.seconds);

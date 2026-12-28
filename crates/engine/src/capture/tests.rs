@@ -366,8 +366,15 @@ fn a_path_named_during_a_walk_is_looked_at_ahead_of_the_walks_files() {
     let mut phases = crate::run::Phases::unseen();
     engine.capture.load(&mut phases).unwrap();
     engine.capture.walk();
-    engine.capture.look(&mut report, &mut phases).unwrap();
-    assert!(engine.capture.walked.is_some());
+    while !matches!(engine.capture.walk, Walk::Comparing(_)) {
+        engine.capture.look(&mut report, &mut phases).unwrap();
+        engine
+            .answered
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        engine.capture.take_results(&mut report);
+        engine.capture.look(&mut report, &mut phases).unwrap();
+    }
     assert_eq!(engine.capture.found.len(), 40);
     // Written now, while the walk's files wait to be compared.
     home.append(
@@ -378,8 +385,167 @@ fn a_path_named_during_a_walk_is_looked_at_ahead_of_the_walks_files() {
     engine.capture.look(&mut report, &mut phases).unwrap();
     assert_eq!(engine.capture.found.len(), 41);
     assert_eq!(engine.capture.found[0].file.path, home.file("now.jsonl"));
-    assert!(engine.capture.walked.is_some(), "the walk goes on");
+    assert!(
+        matches!(engine.capture.walk, Walk::Comparing(_)),
+        "the walk goes on"
+    );
     assert!(engine.capture.changed.is_empty());
+}
+
+/// The index writer commits its open batch before it answers a walk's
+/// report, so a walk makes one report and not one for each folder. A walk
+/// that finds nothing new commits no batch of its own.
+#[cfg(feature = "faults")]
+#[test]
+fn a_walk_of_many_folders_makes_one_report() {
+    use polylogue_store::fault::{self, Action};
+    let home = polylogue_testkit::ClaudeHome::new();
+    for n in 0..5 {
+        let name = format!("s{n}");
+        let folder = home.home.join(format!(".claude/projects/-p{n}"));
+        std::fs::create_dir_all(&folder).unwrap();
+        let line = polylogue_testkit::claude_user("u", &name, "kept");
+        std::fs::write(folder.join(format!("{name}.jsonl")), line).unwrap();
+    }
+    let (mut engine, _lock) = engine_of(&home);
+    let errors = engine.run_until_idle().unwrap().errors;
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(home.count("SELECT count(*) AS n FROM session"), 5);
+
+    fault::arm("write.coverage", "", Action::Record, 0, u32::MAX);
+    fault::arm("write.batch_commit", "", Action::Record, 0, u32::MAX);
+    let report = engine.run_until_idle().unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!((report.full_scans, report.inputs_seen), (1, 5));
+    assert_eq!(fault::recorded("write.coverage").len(), 1);
+    assert!(fault::recorded("write.batch_commit").is_empty());
+}
+
+/// Listing every source takes long on a busy disk. A file written meanwhile
+/// is stored and parsed before the listing ends, and the walk, which has not
+/// seen it, does not take it for gone.
+#[cfg(feature = "faults")]
+#[test]
+fn a_file_written_while_the_sources_are_listed_does_not_wait() {
+    use polylogue_store::fault::{self, Action};
+    let home = polylogue_testkit::ClaudeHome::new();
+    let line = polylogue_testkit::claude_user;
+    home.append("old.jsonl", &line("o", "old", "kept"));
+    let (mut engine, _lock) = engine_of(&home);
+    let errors = engine.run_until_idle().unwrap().errors;
+    assert!(errors.is_empty(), "{errors:?}");
+    let sessions = || home.count("SELECT count(*) AS n FROM session");
+    assert_eq!(sessions(), 1);
+
+    fault::arm("source.walk", "", Action::Hold, 0, 1);
+    let release = fault::ReleaseOnDrop;
+    engine.capture.walk();
+    let mut report = Report::default();
+    engine.drive(&mut report, None, |_| true).unwrap();
+    assert!(fault::wait_held_within(Duration::from_secs(10)));
+    // Written after the walk looked at its directory, as the watcher says.
+    home.append("now.jsonl", &line("n", "now", "written now"));
+    let now = home.file("now.jsonl");
+    engine.capture.changed.insert(now.clone());
+    let within = Instant::now() + Duration::from_secs(10);
+    engine
+        .drive(&mut report, Some(within), |_| sessions() == 2)
+        .unwrap();
+    assert_eq!(sessions(), 2, "it waits for the listing");
+    assert!(matches!(engine.capture.walk, Walk::Listing(_)));
+
+    drop(release);
+    let errors = engine.run_until_idle().unwrap().errors;
+    assert!(errors.is_empty(), "{errors:?}");
+    fault::clear();
+    assert_eq!(sessions(), 2);
+    assert!(engine.capture.locations[&now].facts.is_some());
+}
+
+/// Files that change after the walk has listed them, some named by the
+/// watcher and some missed by it, are taken as they are at the end: nothing
+/// older replaces them, a file that went is gone and one made anew is not.
+/// A walk asked for meanwhile begins after this one.
+#[cfg(feature = "faults")]
+#[test]
+fn files_that_change_after_they_were_listed_are_taken_as_they_are() {
+    use polylogue_store::fault::{self, Action};
+    let home = polylogue_testkit::ClaudeHome::new();
+    let line = polylogue_testkit::claude_user;
+    let all = ["grows", "grows-missed", "goes", "goes-missed", "returns"];
+    for name in all {
+        home.append(
+            &format!("{name}.jsonl"),
+            &line(&format!("{name}-1"), name, "first"),
+        );
+    }
+    let (mut engine, _lock) = engine_of(&home);
+    let errors = engine.run_until_idle().unwrap().errors;
+    assert!(errors.is_empty(), "{errors:?}");
+    let file = |name: &str| home.file(&format!("{name}.jsonl"));
+
+    fault::arm("source.walk", "", Action::Hold, 0, 1);
+    let release = fault::ReleaseOnDrop;
+    engine.capture.walk();
+    let mut report = Report::default();
+    engine.drive(&mut report, None, |_| true).unwrap();
+    assert!(fault::wait_held_within(Duration::from_secs(10)));
+    for name in ["grows", "grows-missed"] {
+        home.append(
+            &format!("{name}.jsonl"),
+            &line(&format!("{name}-2"), name, "second"),
+        );
+    }
+    for name in ["goes", "goes-missed", "returns"] {
+        std::fs::remove_file(file(name)).unwrap();
+    }
+    engine
+        .capture
+        .changed
+        .extend(["grows", "goes", "returns"].map(file));
+    let within = |seconds| Some(Instant::now() + Duration::from_secs(seconds));
+    let named_taken = |engine: &crate::Engine| {
+        let facts = |name: &str| engine.capture.locations[&file(name)].facts;
+        facts("goes").is_none() && facts("returns").is_none()
+    };
+    engine.drive(&mut report, within(10), named_taken).unwrap();
+    assert!(
+        named_taken(&engine),
+        "a file that went waits for the listing"
+    );
+    home.append("returns.jsonl", &line("anew-1", "anew", "made anew"));
+    engine.capture.changed.insert(file("returns"));
+    engine.capture.walk();
+    engine.drive(&mut report, None, |_| true).unwrap();
+    assert!(matches!(engine.capture.walk, Walk::Listing(_)));
+    assert!(engine.capture.walk_wanted, "it begins after this one");
+
+    // Only this walk's result counts below.
+    engine.capture.walk_wanted = false;
+    drop(release);
+    let settled = |engine: &crate::Engine| engine.quiet();
+    engine.drive(&mut report, within(10), settled).unwrap();
+    fault::clear();
+    assert!(settled(&engine));
+    assert!(report.errors.is_empty(), "{report:?}");
+    for name in ["grows", "grows-missed", "returns"] {
+        let now = FileFacts::of(&std::fs::metadata(file(name)).unwrap());
+        assert_eq!(
+            engine.capture.locations[&file(name)].facts,
+            Some(now),
+            "{name}"
+        );
+    }
+    for name in ["goes", "goes-missed"] {
+        assert_eq!(engine.capture.locations[&file(name)].facts, None, "{name}");
+    }
+    let messages = |session: &str| {
+        home.count(&format!(
+            "SELECT count(*) AS n FROM message m JOIN session s ON s.pk = m.session_pk
+             WHERE s.native_id = '{session}'"
+        ))
+    };
+    assert_eq!(["grows", "grows-missed", "anew"].map(messages), [2, 2, 1]);
 }
 
 /// A capture that panicked is recorded as failing and waits for its file
