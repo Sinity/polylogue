@@ -600,7 +600,11 @@ pub enum Wrapper {
     Plain,
     CountInstructions,
     Samply,
-    PerfRecord,
+    /// CPU samples, and every switch off a CPU when `blocked`.
+    PerfRecord {
+        blocked: bool,
+    },
+    Heaptrack,
 }
 
 impl Wrapper {
@@ -618,7 +622,8 @@ impl Wrapper {
             Wrapper::Plain => "none",
             Wrapper::CountInstructions => "perf-stat",
             Wrapper::Samply => "samply",
-            Wrapper::PerfRecord => "perf-record",
+            Wrapper::PerfRecord { .. } => "perf-record",
+            Wrapper::Heaptrack => "heaptrack",
         }
     }
 
@@ -651,7 +656,29 @@ impl Wrapper {
                 prefix.push("--".into());
                 prefix
             }
-            Wrapper::PerfRecord => {
+            Wrapper::PerfRecord { blocked: true } => {
+                let mut prefix = words(&[
+                    "perf",
+                    "record",
+                    "-e",
+                    "cycles/freq=999/u",
+                    "-e",
+                    "context-switches/period=1/",
+                    "--switch-events",
+                    "--call-graph",
+                    "fp",
+                    "-o",
+                ]);
+                prefix.push(file("perf.data"));
+                prefix.push("--".into());
+                prefix
+            }
+            Wrapper::Heaptrack => {
+                let mut prefix = words(&["heaptrack", "--record-only", "-o"]);
+                prefix.push(file("heaptrack.data"));
+                prefix
+            }
+            Wrapper::PerfRecord { blocked: false } => {
                 // Keep both the event and its call chains in user space.
                 let mut prefix = words(&[
                     "perf",

@@ -2319,7 +2319,12 @@ fn a_profiler_that_cannot_record_is_refused_before_anything_is_written() {
     let sample = dir.path().join("sample");
     let out = dir.path().join("runs");
     let Bench {
-        command: BenchCommand::Profile { tool, workload },
+        command:
+            BenchCommand::Profile {
+                tool,
+                blocked,
+                workload,
+            },
         ..
     } = bench_of(
         crate::Cli::try_parse_from([
@@ -2342,14 +2347,20 @@ fn a_profiler_that_cannot_record_is_refused_before_anything_is_written() {
         panic!("a profile");
     };
     let nowhere = |_: &str| None;
-    let error = profile::run(tool, &workload, nowhere, Some("2")).unwrap_err();
+    let error = profile::run(tool, blocked, &workload, nowhere, Some("2")).unwrap_err();
     assert!(error.contains("perf is not on PATH"), "{error}");
     let found = |_: &str| Some(PathBuf::from("/bin/perf"));
-    let error = profile::run(tool, &workload, found, Some("3\n")).unwrap_err();
+    let error = profile::run(tool, false, &workload, found, Some("3\n")).unwrap_err();
     assert!(error.contains("perf_event_paranoid is 3"), "{error}");
     assert!(!out.exists(), "a refused profile wrote {}", out.display());
-    assert_eq!(profile::unavailable(tool, found, Some("2")), None);
-    assert!(profile::unavailable(ProfileTool::Samply, found, Some("2")).is_some());
+    let unavailable =
+        |tool, blocked, level| profile::unavailable(tool, blocked, found, Some(level));
+    assert_eq!(unavailable(tool, false, "2"), None);
+    assert!(unavailable(ProfileTool::Samply, false, "2").is_some());
+    assert_eq!(unavailable(tool, true, "1"), None);
+    assert!(unavailable(tool, true, "2").is_some());
+    assert_eq!(unavailable(ProfileTool::Heaptrack, false, "4"), None);
+    assert!(unavailable(ProfileTool::Heaptrack, true, "1").is_some());
 }
 
 #[test]

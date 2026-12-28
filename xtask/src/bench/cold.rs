@@ -980,6 +980,7 @@ impl Run {
             let text = name.to_string_lossy();
             if text == "writer.json"
                 || text.starts_with("perf.data-")
+                || text.starts_with("heaptrack.data-")
                 || text.starts_with("profile.json.gz-")
             {
                 let target = match artifacts.as_ref() {

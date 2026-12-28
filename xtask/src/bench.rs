@@ -172,6 +172,9 @@ pub enum ProfileTool {
     /// `perf record --call-graph fp`: a `perf.data-N` per daemon, folded
     /// after the run into `perf.folded-N` and `perf-hot.json`.
     Perf,
+    /// heaptrack: allocations, the heap at its peak and what was left at
+    /// the end, by stack, of a build without its own allocator.
+    Heaptrack,
 }
 
 #[derive(Debug, clap::Args)]
@@ -319,9 +322,25 @@ pub enum BenchCommand {
     Profile {
         #[arg(long, value_enum)]
         tool: ProfileTool,
+        /// Under perf, also record where and how long threads wait.
+        #[arg(long)]
+        blocked: bool,
         #[command(subcommand)]
         workload: Workload,
     },
+    /// Compare the stacks of two profiled runs of the same work, given their
+    /// run directories: CPU samples, blocked time, allocations and heap by
+    /// function and kind of thread.
+    ProfileDiff {
+        before: PathBuf,
+        after: PathBuf,
+        /// Functions shown for each measure and direction.
+        #[arg(long, default_value_t = 20)]
+        top: usize,
+    },
+    /// The program whose known profile checks a profiler.
+    #[command(hide = true)]
+    Planted,
     /// What readers get from a build's archive and what it costs them: each
     /// call timed cold and warm against its latency class, with the SQLite
     /// steps the daemon spent on it. Given two builds over the same inputs,
@@ -586,8 +605,20 @@ pub fn execute(options: Bench) -> ExitCode {
             .and_then(|sets| answers::same(&sets.concat()))
             .map(|same| print(&same)),
         BenchCommand::Sql(command) => sql::run(&command).map(|report| print(&report)),
-        BenchCommand::Profile { tool, workload } => profile::run(
+        BenchCommand::ProfileDiff { before, after, top } => {
+            profile::diff::run(&before, &after, top).map(|report| print(&report))
+        }
+        BenchCommand::Planted => {
+            profile::planted();
+            Ok(())
+        }
+        BenchCommand::Profile {
             tool,
+            blocked,
+            workload,
+        } => profile::run(
+            tool,
+            blocked,
             &workload,
             daemon::which,
             fs::read_to_string("/proc/sys/kernel/perf_event_paranoid")

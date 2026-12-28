@@ -49,7 +49,7 @@ use invocation::Shape;
 use std::process::ExitCode;
 
 /// The unit tests run under the binary's allocator (`main.rs`).
-#[cfg(test)]
+#[cfg(all(test, feature = "mimalloc"))]
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
