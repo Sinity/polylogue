@@ -452,10 +452,10 @@ impl Compiler<'_> {
         selection: &polylogue_query::selection::Selection,
     ) -> Result<Option<i64>, QueryError> {
         fn top<'f>(filter: &'f Filter, out: &mut Vec<&'f Filter>) {
-            match filter {
+            query_language::depth::deeper(|| match filter {
                 Filter::All(all) => all.iter().for_each(|f| top(f, out)),
                 other => out.push(other),
-            }
+            })
         }
         if selection.unit != Unit::Annotations {
             return Ok(None);

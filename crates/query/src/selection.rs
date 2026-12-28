@@ -645,7 +645,7 @@ fn group_conjuncts(
                         conditions: written,
                     },
                 },
-                (!filters.is_empty()).then_some(Filter::All(filters)),
+                (!filters.is_empty()).then(|| Filter::All(filters.into())),
             ))
         } else {
             Some((condition.clone(), leaves.next()))

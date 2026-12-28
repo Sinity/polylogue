@@ -12,7 +12,7 @@ fn without_ranked_terms(
     unit: Unit,
     ranked: polylogue_query::search::SnippetIndex,
 ) -> Option<Filter> {
-    match filter {
+    query_language::depth::deeper(|| match filter {
         Filter::All(all) => {
             let mut rest = all
                 .iter()
@@ -21,7 +21,7 @@ fn without_ranked_terms(
             match rest.len() {
                 0 => None,
                 1 => rest.pop(),
-                _ => Some(Filter::All(rest)),
+                _ => Some(Filter::All(rest.into())),
             }
         }
         term if conditions::search_term(term, unit)
@@ -31,7 +31,7 @@ fn without_ranked_terms(
             None
         }
         _ => Some(filter.clone()),
-    }
+    })
 }
 
 /// The rows a ranked text search's non-text conditions select, from which

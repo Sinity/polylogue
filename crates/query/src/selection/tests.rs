@@ -244,19 +244,21 @@ fn snippet_terms_are_the_positive_words_by_index() {
         selection("sessions where retry -flaky output:panic | where \"back off\"")
             .search
             .terms,
-        Some(SnippetTerms::All(vec![
-            SnippetTerms::All(vec![word("panic", Output), word("retry", Prose)]),
-            word("back off", Prose),
-        ]))
+        Some(SnippetTerms::All(
+            vec![
+                SnippetTerms::All(vec![word("panic", Output), word("retry", Prose)].into()),
+                word("back off", Prose),
+            ]
+            .into()
+        ))
     );
     assert_eq!(
         selection("messages where retry OR (backoff thinking:x) OR session:abc")
             .search
             .terms,
-        Some(SnippetTerms::Any(vec![
-            word("backoff", Prose),
-            word("retry", Prose)
-        ]))
+        Some(SnippetTerms::Any(
+            vec![word("backoff", Prose), word("retry", Prose)].into()
+        ))
     );
     // Words do not search tool calls; their output does.
     assert_eq!(

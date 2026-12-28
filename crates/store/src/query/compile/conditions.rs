@@ -23,13 +23,13 @@ fn flatten<'b>(
 }
 fn all_of(filter: &Filter) -> Option<&[Filter]> {
     match filter {
-        Filter::All(all) => Some(all),
+        Filter::All(all) => Some(all.as_slice()),
         _ => None,
     }
 }
 fn any_of(filter: &Filter) -> Option<&[Filter]> {
     match filter {
-        Filter::Any(any) => Some(any),
+        Filter::Any(any) => Some(any.as_slice()),
         _ => None,
     }
 }
@@ -178,9 +178,9 @@ impl<'a> Compiler<'a> {
                     filter,
                     span,
                 } if single(prefix) => match related.iter_mut().find(|r| r.0 == prefix.as_str()) {
-                    Some(group) => group.3.push((**filter).clone()),
+                    Some(group) => group.3.push((***filter).clone()),
                     None => {
-                        related.push((prefix.as_str(), *target, *span, vec![(**filter).clone()]))
+                        related.push((prefix.as_str(), *target, *span, vec![(***filter).clone()]))
                     }
                 },
                 _ => {}
@@ -191,7 +191,7 @@ impl<'a> Compiler<'a> {
                 merged.push(Filter::Related {
                     prefix: (*prefix).to_owned(),
                     target: *target,
-                    filter: Box::new(Filter::All(filters.clone())),
+                    filter: Box::new(Filter::All(filters.clone().into())).into(),
                     span: *span,
                 });
             }

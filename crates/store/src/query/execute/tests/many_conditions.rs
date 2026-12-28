@@ -118,6 +118,8 @@ fn many_conditions_answer_as_a_few_at_a_time_do() {
             ("all, nested left", nested_left(&is_not, " AND "), &all),
             ("not all", format!("NOT ({})", is_not.join(" AND ")), &any),
         ] {
+            // Seen if a shape ends the process.
+            println!("{source}: {shape}");
             assert_eq!(
                 &asked.ids(source, &condition),
                 expected,

@@ -4,6 +4,7 @@
 use crate::{
     ast::*,
     filter::{FieldTest, Filter, Test},
+    nested::Nested,
 };
 use serde::Serialize;
 
@@ -27,8 +28,8 @@ pub enum SnippetTerms {
         text: String,
         index: SnippetIndex,
     },
-    All(Vec<SnippetTerms>),
-    Any(Vec<SnippetTerms>),
+    All(Nested<Vec<SnippetTerms>>),
+    Any(Nested<Vec<SnippetTerms>>),
 }
 
 impl SnippetTerms {
@@ -42,27 +43,27 @@ impl SnippetTerms {
                 _ => Some(format!("({})", parts.join(joiner))),
             }
         };
-        match self {
+        query_language::depth::deeper(|| match self {
             SnippetTerms::Word { text, index: own } if *own == index => {
                 polylogue_model::text::fts_phrase(text)
             }
             SnippetTerms::Word { .. } => None,
             SnippetTerms::All(parts) => group(parts, " AND "),
             SnippetTerms::Any(parts) => group(parts, " OR "),
-        }
+        })
     }
 
     /// The words and phrases searching `index`, for marking the excerpt.
     pub fn words<'t>(&'t self, index: SnippetIndex, out: &mut Vec<&'t str>) {
-        match self {
+        query_language::depth::deeper(|| match self {
             SnippetTerms::Word { text, index: own } if *own == index => out.push(text),
             SnippetTerms::Word { .. } => {}
             SnippetTerms::All(parts) | SnippetTerms::Any(parts) => {
-                for part in parts {
+                for part in parts.iter() {
                     part.words(index, out);
                 }
             }
-        }
+        })
     }
 }
 
@@ -130,14 +131,13 @@ pub fn positive_terms(filter: &Filter, unit: Unit) -> Option<SnippetTerms> {
     let collect = |all: &[Filter]| -> Vec<SnippetTerms> {
         all.iter().filter_map(|x| positive_terms(x, unit)).collect()
     };
-    let one =
-        |mut parts: Vec<SnippetTerms>, many: fn(Vec<SnippetTerms>) -> SnippetTerms| match parts
-            .len()
-        {
-            0 => None,
-            1 => parts.pop(),
-            _ => Some(many(parts)),
-        };
+    let one = |mut parts: Vec<SnippetTerms>,
+               many: fn(Nested<Vec<SnippetTerms>>) -> SnippetTerms| match parts.len()
+    {
+        0 => None,
+        1 => parts.pop(),
+        _ => Some(many(parts.into())),
+    };
     query_language::depth::deeper(|| match filter {
         Filter::Word(word) if crate::units::spec(unit).words.plain() => Some(SnippetTerms::Word {
             text: word.text.clone(),
