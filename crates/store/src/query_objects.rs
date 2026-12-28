@@ -87,16 +87,21 @@ pub(crate) fn apply_objects(
         ));
     }
     for object in objects {
-        let identity = query_language::identity::query_id_from_normal_form(
-            &object.normal_form,
-            &object.parameters,
-        );
-        if identity.map_err(StoreError::internal)? != object.id {
-            return Err(StoreError::internal(
-                "a query's identity differs from its normal form",
-            ));
-        }
+        check_identity(object)?;
         store_object(conn, object, commit_number)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn check_identity(object: &QueryObject) -> Result<()> {
+    let identity = query_language::identity::query_id_from_normal_form(
+        &object.normal_form,
+        &object.parameters,
+    );
+    if identity.map_err(StoreError::internal)? != object.id {
+        return Err(StoreError::internal(
+            "a query's identity differs from its normal form",
+        ));
     }
     Ok(())
 }
@@ -298,6 +303,15 @@ impl RunRow {
         }
         Ok(Some(outcome))
     }
+}
+
+/// The stored start and end of one run, for an export.
+pub(crate) fn run_parts(
+    conn: &Connection,
+    id: &str,
+) -> Result<(Option<QueryRun>, Option<QueryRunOutcome>)> {
+    let row = conn.one(&RunRow::OF, [id])?;
+    Ok((row.begun()?, row.ended()?))
 }
 
 pub(crate) fn lookup_run(

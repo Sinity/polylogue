@@ -402,17 +402,17 @@ fn a_sparse_message_lists_its_blocks_by_their_place_in_the_whole() {
                         panic!("a message's line")
                     };
                     assert_eq!(message, &sparse.id);
-                    let sizes = (line.body_bytes, line.tokens_line, line.tokens_full);
+                    let sizes = (line.tokens_line, line.tokens_full);
                     (*block, line.kind, sizes)
                 })
                 .collect();
             assert_eq!(
                 found,
                 [
-                    (None, EntryKind::Header, (Some(0), 13, 13)),
-                    (Some(0), EntryKind::Text, (Some(7), 3, 3)),
-                    (Some(2), EntryKind::Call, (Some(22), 9, 15)),
-                    (Some(4), EntryKind::Result, (Some(7), 0, 3)),
+                    (None, EntryKind::Header, (13, 13)),
+                    (Some(0), EntryKind::Text, (3, 3)),
+                    (Some(2), EntryKind::Call, (9, 15)),
+                    (Some(4), EntryKind::Result, (0, 3)),
                 ]
             );
             assert_eq!(lines[2].context_tokens, Some(33));

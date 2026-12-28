@@ -17,7 +17,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-code", 13);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-code", 14);
 pub const ORIGIN: &str = "claude-code";
 
 pub mod blocks;
@@ -1971,7 +1971,7 @@ impl ClaudeCode {
                     stem: child.native().to_string(),
                 },
             };
-            let embedded = embedded_record(embedded, data);
+            let embedded = embedded_record(embedded, data, v.get("sessionId"));
             let role = match embedded.text("type") {
                 Some("assistant") => Role::Assistant,
                 Some("user") => Role::User,
@@ -1999,8 +1999,10 @@ impl ClaudeCode {
 
 /// The agent message a progress record carries, as a record of the agent's
 /// own file. Some progress records wrap an API message; others hold the API
-/// message itself with its identity beside it.
-fn embedded_record(embedded: &Json, data: &Json) -> Json {
+/// message itself with its identity beside it. The agent's own file states
+/// the parent's `session` in each record, which names the files of long
+/// outputs; the copy leaves it to the progress record.
+fn embedded_record(embedded: &Json, data: &Json, session: Option<&Json>) -> Json {
     let mut embedded = embedded.clone();
     if let Some(object) = embedded.as_object_mut() {
         if !object.contains_key("message") {
@@ -2014,6 +2016,11 @@ fn embedded_record(embedded: &Json, data: &Json) -> Json {
             {
                 object.insert(key.into(), value.clone());
             }
+        }
+        if !object.contains_key("sessionId")
+            && let Some(session) = session
+        {
+            object.insert("sessionId".into(), session.clone());
         }
         if !object.contains_key("type")
             && let Some(role) = object.get("message").and_then(|m| m.get("role")).cloned()

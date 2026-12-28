@@ -53,7 +53,7 @@ fn resolve(
             &opened
         }
     };
-    if resolution.source != *attachment {
+    if resolution.source.stated() != attachment.stated() {
         return Err(polylogue_model::Reason::AttachmentDescriptorMismatch {
             message: message.to_string(),
             block,
@@ -72,13 +72,7 @@ fn resolve(
         })
     };
     if let Some(hash) = resolution.inline_blob() {
-        let extent = reader.blob_reader()?.extent(&hashed_blobs::Hash(hash.0))?;
-        if let Some(recorded) = attachment.size.filter(|size| *size != extent.decoded_len) {
-            return Ok(Availability::Unavailable(format!(
-                "the attachment records {recorded} bytes and its stored bytes are {}",
-                extent.decoded_len
-            )));
-        }
+        reader.blob_reader()?.extent(&hashed_blobs::Hash(hash.0))?;
         return Ok(place(None, Some(hash)));
     }
     if resolution.state == AttachmentState::Unavailable && !resolution.refusals.is_empty() {
@@ -131,9 +125,15 @@ pub(super) fn prepare(
         return Ok(item);
     };
     let (Some(message), Some(block)) = (&item.source.message, item.source.block) else {
-        *availability = ValueState::Unknown {
-            reason: Some("attachment has no recorded message and block".into()),
+        *availability = match attachment.blob {
+            Some(hash) if reader.stored_body(&hash)?.is_none() => ValueState::Unavailable {
+                reason: polylogue_store::assets::not_stored(&hash),
+            },
+            _ => ValueState::Unknown {
+                reason: Some("attachment has no recorded message and block".into()),
+            },
         };
+        **attachment = reader.sized(attachment)?;
         *inline_bytes = None;
         *verified_hash = None;
         *open = None;
@@ -162,6 +162,7 @@ pub(super) fn prepare(
     *verified_hash = None;
     *inline_bytes = None;
     *open = None;
+    **attachment = reader.sized(attachment)?;
     match resolved {
         Availability::Present(place) => {
             *availability = ValueState::known("present".into());

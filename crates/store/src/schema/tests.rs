@@ -5,6 +5,8 @@ use rusqlite::Connection;
 use std::collections::BTreeMap;
 use std::path::Path;
 
+mod earlier;
+
 fn id() -> ArchiveId {
     ArchiveId("0123456789abcdef0123456789abcdef".into())
 }

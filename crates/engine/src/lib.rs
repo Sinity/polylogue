@@ -804,6 +804,9 @@ pub struct ImportReport {
     pub imported: Vec<PathBuf>,
     /// Files whose bytes are already in the archive.
     pub already_stored: Vec<PathBuf>,
+    /// The packs among the files, and what became of their records.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub packs: Vec<PackImport>,
     /// What the import did.
     pub work: Report,
     /// When what the import stored can be read.
@@ -816,6 +819,24 @@ pub struct ImportReport {
     /// the accepted inputs as seen by a serving reader at or beyond this cut.
     #[serde(default)]
     pub position: polylogue_store::archive::writer::Position,
+}
+
+/// One imported pack (docs/archive.md: Packs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct PackImport {
+    pub path: PathBuf,
+    /// The pack's ID, the hash of its manifest.
+    pub pack: polylogue_model::BlobHash,
+    /// The records it holds, by kind.
+    pub records: std::collections::BTreeMap<String, u64>,
+    /// The same records by what became of them; empty for a dry run.
+    pub outcomes: std::collections::BTreeMap<String, u64>,
+    /// The first of the records that conflict with what is here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<String>,
+    /// What the pack states was left out of it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omissions: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize, schemars::JsonSchema)]

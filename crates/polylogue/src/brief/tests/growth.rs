@@ -243,3 +243,75 @@ fn a_fixed_budget_over_more_candidates() {
         ],
     );
 }
+
+/// The first hits of a search as the archive holds more that are weaker.
+#[test]
+fn the_best_hits_among_more_weaker_ones() {
+    use super::ranking::{context_of, fused, lists_of, ranked};
+    use polylogue_store::read::limit::ReadLimit;
+    const STEPS: &str = "sqlite_steps";
+    let family = Family {
+        name: "brief.search",
+        size: "weaker hits in the archive",
+        costs: &[(STEPS, Growth::Linear)],
+    };
+    let run = |size: u64, work: &mut Work, one_query: bool, asked: &str| {
+        let mut f = WriterArchive::new();
+        // Of different lengths, so that they rank apart as real text does.
+        let padding = |n: u64| "ordinary ".repeat(60 + n as usize % 400);
+        let messages = (0..size)
+            .map(|n| {
+                (
+                    format!("test:weak-{n:05}"),
+                    format!("wombat burrow {}", padding(n)),
+                )
+            })
+            .chain((0..5).map(|n| (format!("test:strong-{n}"), "wombat burrow".to_owned())))
+            .map(|(id, said_text)| {
+                said(
+                    "test:s1",
+                    &id,
+                    Role::Assistant,
+                    Some(T0),
+                    vec![text(&said_text)],
+                )
+            })
+            .collect();
+        f.write_session(session_of("test:s1", None, None, Some(T0)), messages);
+        let pool = f.reads().unwrap();
+        let context = fixture_context(Timestamp::from_unix_ms(T0).unwrap());
+        let limit = ReadLimit::without_deadline(Default::default()).with_statement_costs();
+        let mut found = limit.scope(|| {
+            let reader = pool.reader().unwrap();
+            let brief = context_of(&reader, &context);
+            let lists = lists_of(asked, None);
+            work.measure(|| {
+                if one_query {
+                    fused(&brief, &lists)
+                } else {
+                    ranked(&brief, &lists)
+                }
+            })
+        });
+        work.count(STEPS, limit.statement_steps());
+        found.truncate(5);
+        found.sort();
+        let strong: Vec<_> = (0..5).map(|n| format!("test:strong-{n}")).collect();
+        work.answer(&found, &strong);
+    };
+    family.check(
+        |size, work| run(size, work, false, "wombat burrow"),
+        &[
+            Control {
+                name: "reads every row of every list to rank them",
+                fails: Fails::CostsMore(STEPS),
+                run: &|size, work| run(size, work, true, "wombat burrow"),
+            },
+            Control {
+                name: "ranks the weaker hits first",
+                fails: Fails::Answers,
+                run: &|size, work| run(size, work, false, "ordinary"),
+            },
+        ],
+    );
+}

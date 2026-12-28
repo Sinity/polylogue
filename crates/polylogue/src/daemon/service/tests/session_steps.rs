@@ -1,0 +1,57 @@
+//! `--explain` of a named session says which step keeps it from being
+//! current, from the daemon's own capture of a real file.
+use crate::test_daemon::{self, Call, TestDaemon};
+use polylogue_store::fault::{self, Action};
+use serde_json::{Value, json};
+use std::io::Write as _;
+
+fn explained(d: &TestDaemon, selection: &str) -> Value {
+    crate::protocol::into_value(
+        Call::new("rows", json!({"selection": selection, "explain": true})).answer(&d.daemon),
+    )
+    .unwrap()["reply"]
+        .take()
+}
+
+#[test]
+fn a_file_whose_new_bytes_wait_for_capture_is_the_step_named_for_its_session() {
+    let d = test_daemon::start("a question about wombats");
+    let named = "session:claude-code:s1";
+    let current = explained(&d, named);
+    let session = &current["sessions"][0];
+    assert_eq!(session["session"], "claude-code:s1", "{current}");
+    assert_eq!(session["behind"], json!([]), "{current}");
+    let before = &session["files"][0];
+    assert_eq!(before["on_disk"], before["stored"], "{current}");
+    // A query names no session, so nothing is looked up for its rows.
+    let query = explained(&d, "wombats");
+    assert_eq!(query.get("sessions"), None, "{query}");
+
+    let added = polylogue_testkit::claude_user("u2", "s1", "and one about quolls");
+    fault::clear();
+    fault::arm("capture.writer_taken", "s1.jsonl", Action::Hold, 0, 1);
+    let release = fault::ReleaseOnDrop;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(before["path"].as_str().unwrap())
+        .unwrap()
+        .write_all(added.as_bytes())
+        .unwrap();
+    fault::wait_held();
+    let held = explained(&d, named);
+    let session = &held["sessions"][0];
+    assert_eq!(session["behind"], json!(["stored"]), "{held}");
+    let stored = before["stored"].as_u64().unwrap();
+    assert_eq!(session["files"][0]["stored"], stored, "{held}");
+    assert_eq!(
+        session["files"][0]["on_disk"],
+        stored + added.len() as u64,
+        "{held}"
+    );
+
+    drop(release);
+    d.wait_for(|status| status["store"]["messages"] == 2 && status["store"]["search_pending"] == 0);
+    fault::clear();
+    let after = explained(&d, named);
+    assert_eq!(after["sessions"][0]["behind"], json!([]), "{after}");
+}

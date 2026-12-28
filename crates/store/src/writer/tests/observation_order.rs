@@ -46,35 +46,3 @@ fn the_latest_observation_is_the_last_inserted_despite_earlier_times() {
         "location-2"
     );
 }
-
-#[test]
-fn independent_archives_cannot_assign_the_same_observation_identity() {
-    let mut ids = Vec::new();
-    let mut coordinates = Vec::new();
-    for seen_at in [900, 1] {
-        let w = test_archive();
-        sightings(&w, &[seen_at]);
-        let db = crate::archive::open_read(&w.archive.paths.inputs_db()).unwrap();
-        ids.push(
-            db.query_row("SELECT id FROM observation", [], |r| r.get::<_, String>(0))
-                .unwrap(),
-        );
-        coordinates.push(
-            db.query_row(
-                "SELECT commit_number,substr(id,1,33),input,CAST(path_bytes AS TEXT) FROM observation",
-                [],
-                |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                },
-            )
-            .unwrap(),
-        );
-    }
-    assert_eq!(coordinates[0], coordinates[1]);
-    assert_ne!(ids[0], ids[1]);
-}

@@ -166,7 +166,7 @@ pub fn batch(
             path: format!("/p/{input}"),
             path_bytes: format!("/p/{input}").into_bytes(),
             facts: None,
-            seen_at_ms: 1,
+            seen_at_ms: 0,
             import: None,
             container: None,
             database: None,
@@ -1487,7 +1487,7 @@ pub fn step(
         } else {
             crate::Change::Appended { from: start }
         },
-        observation: Some(seen("m", path, 1)),
+        observation: Some(seen("m", path, 0)),
         length,
         release: Default::default(),
         parse: vec![{

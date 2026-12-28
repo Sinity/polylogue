@@ -65,6 +65,16 @@ pub(in crate::writer) fn name_events(context: &Context<'_>) -> Result<()> {
     CompositionWork::new(context).affected_event_sessions(&mut names)
 }
 
+/// Shows the hook statements without an ID as the events that statements
+/// with one, a page of them after the row `after`, record. Returns the
+/// page's last row; naming a page again changes nothing.
+pub(in crate::writer) fn name_events_without_id(
+    context: &Context<'_>,
+    after: i64,
+) -> Result<Option<i64>> {
+    CompositionWork::new(context).name_page_without_id(after)
+}
+
 /// One transaction's part of the composition.
 pub(in crate::writer) struct FillStep<'a, 'c>(CompositionWork<'a, 'c>);
 

@@ -68,11 +68,15 @@ pub struct IndexEntry {
     /// Milliseconds since the epoch, when the source gave a time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<i64>,
-    pub body_bytes: Option<u64>,
     /// Estimated tokens of the one-line form.
     pub tokens_line: u64,
     /// Estimated tokens of the full form.
     pub tokens_full: u64,
+    /// Tells what the entry shows from what it showed before. Two texts can
+    /// cost the same tokens, and a cursor holds only while what it passed is
+    /// the same. Zero on a message's header.
+    #[serde(skip)]
+    pub digest: u32,
     /// Lines of a tool result's output, which the head-and-tail cut removes.
     #[serde(default)]
     pub output_lines: u64,
@@ -131,9 +135,9 @@ fn message_base(
         active_path: place.active_path,
         branch_point: place.branch_point,
         at,
-        body_bytes: Some(0),
         tokens_line: 0,
         tokens_full: 0,
+        digest: 0,
         output_lines: 0,
         action: None,
         target: None,
@@ -173,9 +177,9 @@ fn message_header(message: &Message, place: MessagePlace, written_by: WrittenBy)
 #[derive(Debug, Clone)]
 pub struct BlockMetrics {
     kind: EntryKind,
-    body_bytes: Option<u64>,
     tokens_line: u64,
     tokens_full: u64,
+    digest: u32,
     output_lines: u64,
     action: Option<ToolAction>,
     target: Option<String>,
@@ -185,9 +189,9 @@ impl BlockMetrics {
     pub fn of(block: &Block) -> Self {
         let mut entry = Self {
             kind: EntryKind::Other,
-            body_bytes: Some(0),
             tokens_line: 0,
             tokens_full: 0,
+            digest: 0,
             output_lines: 0,
             action: None,
             target: None,
@@ -195,9 +199,9 @@ impl BlockMetrics {
         match block {
             Block::Text { text } => {
                 entry.kind = EntryKind::Text;
-                entry.body_bytes = Some(text.len() as u64);
                 entry.tokens_full = estimate(text);
                 entry.tokens_line = entry.tokens_full;
+                entry.digest = digest(&[text]);
             }
             Block::Thinking {
                 text,
@@ -211,10 +215,10 @@ impl BlockMetrics {
                     } else {
                         EntryKind::Thinking
                     };
-                entry.body_bytes = block.text().map(|text| text.len() as u64);
                 let text = block.text().unwrap_or("");
                 entry.tokens_line = THINKING_LINE;
                 entry.tokens_full = estimate(text).max(THINKING_LINE);
+                entry.digest = digest(&[text]);
             }
             Block::ToolCall {
                 tool,
@@ -231,41 +235,44 @@ impl BlockMetrics {
                     .unwrap_or_else(|| first_string(input));
                 let target: String = target.chars().take(TARGET_CHARACTERS).collect();
                 let input_text = input.to_string();
-                entry.body_bytes = Some(input_text.len() as u64);
                 entry.tokens_line =
                     estimate(tool.as_deref().unwrap_or("tool")) + estimate(&target) + CALL_LINE;
                 entry.tokens_full = entry.tokens_line + estimate(&input_text);
+                entry.digest = digest(&[tool.as_deref().unwrap_or(""), &target, &input_text]);
                 entry.action = Some(*action);
                 entry.target = Some(target);
             }
             Block::ToolResult { output, .. } => {
                 entry.kind = EntryKind::Result;
-                entry.body_bytes = output.as_ref().map(|text| text.len() as u64);
                 let output = output.as_deref().unwrap_or("");
                 entry.output_lines = output.lines().count() as u64;
                 entry.tokens_line = 0;
                 entry.tokens_full = estimate(output);
+                entry.digest = digest(&[output]);
             }
             Block::Image(attachment) | Block::File(attachment) => {
                 entry.kind = EntryKind::Attachment;
-                entry.body_bytes = attachment.size;
                 entry.tokens_line =
                     estimate(attachment.name.as_deref().unwrap_or("attachment")) + CALL_LINE;
                 entry.tokens_full = entry.tokens_line;
+                let body = attachment.blob.map(|blob| blob.to_string());
+                entry.digest = digest(&[
+                    attachment.name.as_deref().unwrap_or(""),
+                    body.as_deref().unwrap_or(""),
+                ]);
             }
             // The body is never shown, so it takes no reading budget.
             Block::Encrypted { .. } => {
                 entry.kind = EntryKind::Other;
-                entry.body_bytes = None;
                 entry.tokens_line = CALL_LINE;
                 entry.tokens_full = CALL_LINE;
             }
             Block::Other { type_name, data } => {
                 let text = data.to_string();
                 entry.kind = EntryKind::Other;
-                entry.body_bytes = Some(text.len() as u64);
                 entry.tokens_line = estimate(type_name) + CALL_LINE;
                 entry.tokens_full = entry.tokens_line + estimate(&text);
+                entry.digest = digest(&[type_name, &text]);
             }
         }
         entry
@@ -307,9 +314,9 @@ pub fn measured_message_entries(
             block: Some(*ordinal),
         };
         let mut entry = message_base(message, place, written_by, key, metrics.kind);
-        entry.body_bytes = metrics.body_bytes;
         entry.tokens_line = metrics.tokens_line;
         entry.tokens_full = metrics.tokens_full;
+        entry.digest = metrics.digest;
         entry.output_lines = metrics.output_lines;
         entry.action = metrics.action;
         entry.target = metrics.target;
@@ -321,13 +328,14 @@ pub fn measured_message_entries(
     entries
 }
 
-/// The entry of one in-place event. `cleared` is what a microcompaction
-/// removed; empty for any other event.
+/// The entry of one in-place event. `hash` is its content's; `cleared` is
+/// what a microcompaction removed, empty for any other event.
 pub fn event_entry(
     id: &str,
     kind: &str,
     at: Option<i64>,
     data_bytes: u64,
+    hash: crate::BlobHash,
     cleared: Vec<String>,
 ) -> IndexEntry {
     let boundary = Boundary::of_event(kind);
@@ -345,9 +353,9 @@ pub fn event_entry(
         active_path: None,
         branch_point: false,
         at,
-        body_bytes: Some(data_bytes),
         tokens_line: tokens,
         tokens_full: tokens,
+        digest: short(hash.0),
         output_lines: 0,
         action: None,
         target: None,
@@ -365,6 +373,18 @@ const CALL_LINE: u64 = 4;
 const EVENT_LINE: u64 = 8;
 const HARNESS_LINE: u64 = 24;
 
+/// A digest of what a block shows, each part with its length.
+fn digest(parts: &[&str]) -> u32 {
+    let mut hasher = blake3::Hasher::new();
+    for part in parts {
+        hasher.update(&(part.len() as u64).to_le_bytes());
+        hasher.update(part.as_bytes());
+    }
+    short(*hasher.finalize().as_bytes())
+}
+fn short([a, b, c, d, ..]: [u8; 32]) -> u32 {
+    u32::from_le_bytes([a, b, c, d])
+}
 fn estimate(text: &str) -> u64 {
     estimate_tokens(text) as u64
 }

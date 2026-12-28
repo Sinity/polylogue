@@ -238,6 +238,8 @@ fn observe(
                     || reader.delivery(&id)?.is_none_or(|(record, _)| {
                         record.sender == polylogue_model::DeliverySender::Signal
                     })
+                    // What another archive delivered is not news here.
+                    || reader.delivery_is_history(&id)?
                 {
                     return Ok(Continue(()));
                 }
@@ -537,7 +539,7 @@ impl Worker {
             return Ok((due, vec![]));
         }
         let calendar = DayCalendar::new(context.clock.day.clone());
-        let output = advance(
+        let mut output = advance(
             &mut checkpoint,
             effective,
             observations,
@@ -545,6 +547,17 @@ impl Worker {
             &calendar,
             self.last.is_none(),
         )?;
+        // An archive restored into this one may have told of the same
+        // occurrence. The evaluator has used it up; nobody is told again.
+        let reader = d.reads.reader()?;
+        let mut news = Vec::with_capacity(output.deliveries.len());
+        for delivery in output.deliveries {
+            if !reader.delivery_is_history(delivery.id())? {
+                news.push(delivery);
+            }
+        }
+        output.deliveries = news;
+        drop(reader);
         let due = next_due(&checkpoint);
         // A fresh archive with no matches need not write authored history.
         // Retain the empty baseline so the first arrival is still new.

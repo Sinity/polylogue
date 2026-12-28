@@ -1,6 +1,6 @@
 [package]
 name = "polylogue-store"
-description = "The only code that opens SQLite: archive.db, index.db, embeddings.db, the blob layer and the writer"
+description = "The only code that opens SQLite: the archive's files, the index, the stored bytes and the writer"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

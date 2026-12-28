@@ -54,6 +54,8 @@ fn every_declared_statement_prepares_and_names_its_struct_fields() {
     crate::summary::lines::declared_rows(&mut check);
     crate::archive::writer::captured::declared_rows(&mut check);
     crate::blobs::declared_rows(&mut check);
+    crate::input_rows::declared_rows(&mut check);
+    crate::pack::declared_rows(&mut check);
     crate::session_bundle::declared_rows(&mut check);
     crate::verify::declared_rows(&mut check);
     crate::assets::declared_rows(&mut check);
@@ -84,6 +86,7 @@ fn every_declared_statement_prepares_and_names_its_struct_fields() {
         failures: Vec::new(),
     };
     crate::vectors::declared_rows(&mut check, &mut embedding_check);
+    crate::pack::declared_vector_rows(&mut embedding_check);
 
     check.failures.extend(embedding_check.failures);
     assert!(check.failures.is_empty(), "{:#?}", check.failures);

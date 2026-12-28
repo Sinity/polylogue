@@ -500,14 +500,14 @@ pub(crate) fn apply_resolving(
         if !reference.holds_text() {
             return Ok(None);
         }
-        Ok(
-            match crate::reference::link_hash(original, tx, reference)? {
-                crate::reference::LinkHash::Text(hash) => Some(hash),
-                crate::reference::LinkHash::Missing | crate::reference::LinkHash::NotApplicable => {
-                    None
-                }
-            },
-        )
+        use crate::reference::LinkHash;
+        match crate::reference::link_hash(original, tx, reference) {
+            Ok(LinkHash::Text(hash)) => Ok(Some(hash)),
+            Ok(LinkHash::Missing | LinkHash::NotApplicable) => Ok(None),
+            // What is named exists. Only the hash of its text is unknown.
+            Err(StoreError::ReferenceUnavailable { .. }) if reference.names_whole() => Ok(None),
+            Err(error) => Err(error),
+        }
     };
     let quote = |reference: &polylogue_model::Reference| {
         crate::reference::link_quote(original, tx, reference)

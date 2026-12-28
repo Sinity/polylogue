@@ -366,6 +366,68 @@ fn a_changed_earlier_message_moves_the_rewrite_version() {
     assert_matches_rows(&w, "s");
 }
 
+/// The last line of a transcript may grow in place without making cursors
+/// stale. Another text of the same length, alone or with a block after it,
+/// is a rewrite, as is another content of an event.
+#[test]
+fn a_last_line_changed_at_the_same_length_moves_the_rewrite_version() {
+    let said = |text: &str, more: Option<&str>| {
+        let mut message = message("r", Role::Assistant, text);
+        message
+            .blocks
+            .extend(more.map(|text| Block::Text { text: text.into() }));
+        batch("i1", Route::Live, 0, vec![row(0, message)], &["s"])
+    };
+    let happened = |detail: &str| {
+        let mut input = said("read the red page", None);
+        let mut event = polylogue_model::batch::EventRow::from(Event {
+            range: Some((50, 60)),
+            ..Event::new(
+                Some(sid("s")),
+                "notice",
+                Timestamp::from_unix_ms(9_000_000_000_000).map(|at| {
+                    polylogue_model::SourceTime::intrinsic(at, polylogue_model::Precision::Instant)
+                }),
+                Json::from(detail),
+            )
+        });
+        event.id = Some("claude-code:e".into());
+        input.parse[0].output.events.push(event);
+        input
+    };
+    let grown = said("read the red page", Some("and then the next"));
+    for (first, then, rewritten) in [
+        (
+            said("read the red page", None),
+            said("read the old page", None),
+            true,
+        ),
+        (
+            said("read the red page", None),
+            said("read the old page", Some("and then the next")),
+            true,
+        ),
+        (said("read the red page", None), grown, false),
+        (happened("red"), happened("old"), true),
+    ] {
+        let w = test_archive();
+        w.store_reading(first, Some(&SOURCE_RECORD)).unwrap();
+        w.writer.flush().unwrap();
+        let before = stored(&w, "s");
+        w.store_reading(then, Some(&SOURCE_RECORD)).unwrap();
+        w.writer.flush().unwrap();
+        let after = stored(&w, "s");
+        assert_eq!(
+            after.rewrite_version > before.rewrite_version,
+            rewritten,
+            "{:?} then {:?}",
+            before.entries,
+            after.entries
+        );
+        assert_matches_rows(&w, "s");
+    }
+}
+
 #[test]
 fn a_newly_stored_parent_link_moves_the_child_rewrite_version() {
     let w = test_archive();

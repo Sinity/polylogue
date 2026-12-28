@@ -53,6 +53,18 @@ fn stated_attachments_keep_message_and_sparse_positions() {
 }
 
 #[test]
+fn a_binding_can_stand_beside_the_hash_of_an_absent_body() {
+    let mut named = record();
+    let Block::File(attachment) = &mut named.message.blocks[1] else {
+        unreachable!()
+    };
+    attachment.blob = Some(BlobHash::of(b"never stored"));
+    named.source_version = named.message.content_hash().unwrap();
+    named.bindings[0].source_version = named.source_version;
+    assert_eq!(named.validate(), Ok(()));
+}
+
+#[test]
 fn binding_slots_refuse_every_mismatched_coordinate() {
     for invalid in [
         "version",
@@ -60,7 +72,6 @@ fn binding_slots_refuse_every_mismatched_coordinate() {
         "index",
         "id",
         "duplicate",
-        "blob",
         "input",
         "chain",
         "source_version",
@@ -84,12 +95,6 @@ fn binding_slots_refuse_every_mismatched_coordinate() {
             "index" => value.bindings[0].attachment = 1,
             "id" => value.bindings[0].source_id = "another:id".into(),
             "duplicate" => value.bindings.push(value.bindings[0].clone()),
-            "blob" => {
-                let Block::File(attachment) = &mut value.message.blocks[1] else {
-                    unreachable!()
-                };
-                attachment.blob = Some(BlobHash::of(b"other bytes"));
-            }
             "input" => value.bindings[0].candidates[0].sources[0].input.clear(),
             "chain" => value.bindings[0].candidates[0].sources[0].chain = 0,
             "source_version" => value.bindings[0].candidates[0].sources[0]

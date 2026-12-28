@@ -232,8 +232,8 @@ fn pending_chains_preserve_revision_import_and_parser_choices() {
             bytes.len() as u64,
         )
     };
-    b(Change::First, b"bbbbbbbbbb", 400);
-    b(Change::Rewritten, b"BBBBB", 1);
+    let b1 = b(Change::First, b"bbbbbbbbbb", 400);
+    let b2 = b(Change::Rewritten, b"BBBBB", 1);
     b(Change::Rewritten, b"bbbbbbbbbb", 1);
     // `a`, an export file seen as a file five times and imported three
     // times as it then stood: as the kept file first and last, as a Codex
@@ -261,26 +261,31 @@ fn pending_chains_preserve_revision_import_and_parser_choices() {
             length,
         )
     };
-    a(Change::First, &[b'1'; 20]);
+    let a1 = a(Change::First, &[b'1'; 20]);
     imported_a(20, b"/home/op/export", 10, "export-file");
-    for (fill, length) in [(b'2', 40), (b'3', 30), (b'4', 50)] {
-        a(Change::Rewritten, &vec![fill; length]);
-    }
+    let [a2, a3, a4] = [(b'2', 40), (b'3', 30), (b'4', 50)]
+        .map(|(fill, length)| a(Change::Rewritten, &vec![fill; length]));
     imported_a(50, b"/home/op/format", 1, "codex-rollout");
-    a(Change::Rewritten, &[b'5'; 7]);
+    let a5 = a(Change::Rewritten, &[b'5'; 7]);
     imported_a(7, b"/home/op/export", 300, "export-file");
     parsed(
         &fixture,
         ("a", "export-file"),
-        2,
+        a2,
         40,
         read_to("v", 12, false),
     );
-    parsed(&fixture, ("a", "export-file"), 3, 30, read_to("v", 2, true));
     parsed(
         &fixture,
         ("a", "export-file"),
-        4,
+        a3,
+        30,
+        read_to("v", 2, true),
+    );
+    parsed(
+        &fixture,
+        ("a", "export-file"),
+        a4,
         50,
         read_to("v", 50, true),
     );
@@ -289,7 +294,7 @@ fn pending_chains_preserve_revision_import_and_parser_choices() {
     // An import is named by its bytes.
     let z = polylogue_model::BlobHash::of(&[b'z'; 10]).to_string();
     let c = polylogue_model::BlobHash::of(&[b'c'; 10]).to_string();
-    store(
+    let z1 = store(
         &fixture,
         &z,
         "fallback",
@@ -308,7 +313,7 @@ fn pending_chains_preserve_revision_import_and_parser_choices() {
         10,
     );
     // `c`: only ever imported as the kept file.
-    store(
+    let c1 = store(
         &fixture,
         &c,
         "export-file",
@@ -353,14 +358,14 @@ fn pending_chains_preserve_revision_import_and_parser_choices() {
     let all = vec![
         // Newest activity first; each input's current chain before its
         // older ones, whatever their numbers.
-        expected(("b", Some(400)), 1, 10, true, native, false, None),
-        expected(("b", Some(400)), 2, 5, false, native, false, None),
-        expected(("a", Some(300)), 5, 7, true, format, false, None),
-        expected(("a", Some(300)), 2, 40, false, format, false, Some(12)),
-        expected(("a", Some(300)), 1, 20, false, format, false, None),
+        expected(("b", Some(400)), b1, 10, true, native, false, None),
+        expected(("b", Some(400)), b2, 5, false, native, false, None),
+        expected(("a", Some(300)), a5, 7, true, format, false, None),
+        expected(("a", Some(300)), a2, 40, false, format, false, Some(12)),
+        expected(("a", Some(300)), a1, 20, false, format, false, None),
         expected(
             (&z, Some(200)),
-            1,
+            z1,
             10,
             true,
             ("fallback", Some("/home/op/first")),
@@ -369,7 +374,7 @@ fn pending_chains_preserve_revision_import_and_parser_choices() {
         ),
         expected(
             (&c, Some(100)),
-            1,
+            c1,
             10,
             true,
             ("export-file", Some("/home/op/library_files.json")),
@@ -440,10 +445,11 @@ fn history_work(revisions: usize) -> u64 {
     let rows: Vec<_> = (1..=chains)
         .rev()
         .map(|k| {
-            // A rewrite's chain is numbered after the revision it starts.
+            // A rewrite's chain is numbered after the revision it starts,
+            // from 1 ms in microseconds on.
             expected(
                 ("synthetic", Some(1)),
-                (4 * k - 3) as i64,
+                (1000 + 4 * (k - 1)) as i64,
                 4,
                 k == chains,
                 ("codex-rollout", Some("/home/op/session.jsonl")),
@@ -659,12 +665,12 @@ fn the_list_follows_activity_then_input_and_leaves_out_inputs_with_nothing_pendi
             bytes.len() as u64,
         )
     };
-    native("a", Change::First, Some(1), &[b'a'; 10]);
+    let a1 = native("a", Change::First, Some(1), &[b'a'; 10]);
     let a = native("a", Change::Rewritten, Some(30), &[b'A'; 20]);
-    native("b", Change::First, Some(40), &[b'b'; 30]);
-    native("c", Change::First, Some(30), &[b'c'; 40]);
-    native("d", Change::First, None, &[b'd'; 5]);
-    native("e", Change::First, None, &[b'e'; 6]);
+    let b = native("b", Change::First, Some(40), &[b'b'; 30]);
+    let c = native("c", Change::First, Some(30), &[b'c'; 40]);
+    let d = native("d", Change::First, None, &[b'd'; 5]);
+    let e = native("e", Change::First, None, &[b'e'; 6]);
     let done = native("done", Change::First, Some(35), &[b'o'; 7]);
     parsed(&fixture, ("a", "native"), a, 20, read_to("old", 20, true));
     parsed(
@@ -692,13 +698,13 @@ fn the_list_follows_activity_then_input_and_leaves_out_inputs_with_nothing_pendi
         assert_eq!(
             actual,
             [
-                chain("b", 1, true),
-                chain("c", 1, true),
+                chain("b", b, true),
+                chain("c", c, true),
                 // An older parser's parse is pending again.
-                chain("a", 2, true),
-                chain("a", 1, false),
-                chain("e", 1, true),
-                chain("d", 1, true),
+                chain("a", a, true),
+                chain("a", a1, false),
+                chain("e", e, true),
+                chain("d", d, true),
             ],
             "{at_once} at once"
         );

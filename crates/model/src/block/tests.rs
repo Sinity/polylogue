@@ -162,6 +162,7 @@ fn every_block_kind_reports_its_attachments() {
         name: Some("a.png".into()),
         media_type: Some("image/png".into()),
         size: Some(1),
+        stated_size: None,
         blob: None,
         failure: None,
         url: None,
@@ -222,4 +223,17 @@ fn every_block_kind_reports_its_attachments() {
             "{kind:?}"
         );
     }
+}
+
+#[test]
+fn a_record_says_when_the_source_states_no_size() {
+    let shown = Attachment {
+        size: Some(18),
+        stated_size: Some(None),
+        ..Attachment::default()
+    };
+    let json = serde_json::to_value(&shown).unwrap();
+    assert_eq!(json.get("stated_size"), Some(&serde_json::Value::Null));
+    assert_eq!(serde_json::from_value::<Attachment>(json).unwrap(), shown);
+    assert_eq!(shown.stated(), Attachment::default());
 }

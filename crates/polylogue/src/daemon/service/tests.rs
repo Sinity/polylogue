@@ -569,7 +569,9 @@ fn read_and_query_share_stored_titles() {
     assert_eq!(std::fs::read(source).unwrap(), original);
 }
 
+mod held_writes;
 mod mode;
+mod session_steps;
 
 mod read_header;
 mod read_pages;

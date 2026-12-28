@@ -136,16 +136,16 @@ fn a_continued_read_keeps_the_earlier_cut() {
     let continued = store(&w, continuation.with_expected_head(1, 1, 3))
         .unwrap()
         .stored;
-    assert_eq!(first.revision, 1);
-    assert_eq!(first.revision, continued.revision);
+    // Each stored part is an entry of its own.
+    assert_eq!((first.revision, continued.revision), (1, 2));
     assert_eq!(first.chain, continued.chain);
     assert_eq!(stored_bytes(&w), b"abcdef");
 
     let reader = reads.reader().unwrap();
     let through = reader.read_position().unwrap().inputs as u64;
     assert!(through > cut);
-    // Same revision and observation, but the queued parser would read
-    // an obsolete end of the chain.
+    // The same observation, but the queued parser would read an obsolete
+    // end of the chain.
     assert!(!plan.current(&reader).unwrap());
     let conn = rusqlite::Connection::open(w.archive.paths.inputs_db()).unwrap();
     let counts: (i64, i64) = conn
@@ -155,7 +155,7 @@ fn a_continued_read_keeps_the_earlier_cut() {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
-    assert_eq!(counts, (1, 1));
+    assert_eq!(counts, (2, 1));
     assert_eq!(
         reader.captured_inputs_between(cut, through).unwrap(),
         ["input"]

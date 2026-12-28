@@ -397,18 +397,10 @@ pub(crate) fn start_owned(
         idle: Arc::new(tokio::sync::watch::channel(None).0),
         progress: steps.progress().clone(),
     };
-    // Hosted sessions outlive a daemon restart: their hosts, or Codex's
-    // app-server, kept them running; connect to each again.
-    steps.next("reattaching hosted sessions");
-    acts::recover_host_submissions(&runtime.daemon);
-    // Messages and notices left pending raise their sessions' mailbox flags;
-    // the index has not caught up yet, so none is closed before the live
-    // worker's sweep after the catch-up.
-    acts::finish_ended(
-        &runtime.daemon,
-        runtime.daemon.config.requests.now().unix_ms(),
-        true,
-    );
+    if !runtime.daemon.archive.write_hold().held() {
+        steps.next("reattaching hosted sessions");
+        resume_acts(&runtime.daemon);
+    }
     steps.next("starting the status worker");
     runtime.status_worker = Some(crate::daemon::scope::StatusWorker::start(
         Arc::clone(&runtime.daemon),
@@ -489,6 +481,18 @@ pub(crate) fn start_owned(
         )?);
     }
     Ok(runtime)
+}
+
+/// What a start does about live sessions before it takes requests. While
+/// authored writes are held it waits for the action that accepts them.
+pub(super) fn resume_acts(daemon: &Daemon) {
+    // Hosted sessions outlive a daemon restart: their hosts, or Codex's
+    // app-server, kept them running; connect to each again.
+    acts::recover_host_submissions(daemon);
+    // Messages and notices left pending raise their sessions' mailbox flags;
+    // the index has not caught up yet, so none is closed before the live
+    // worker's sweep after the catch-up.
+    acts::finish_ended(daemon, daemon.config.requests.now().unix_ms(), true);
 }
 
 /// Loads the vectors in use, then keeps the resident set filled.

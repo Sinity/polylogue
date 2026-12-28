@@ -1248,6 +1248,7 @@ fn asset(part: &Json, direction: AttachmentDirection) -> Attachment {
         name: None,
         media_type: part.text("mime_type").map(str::to_owned),
         size: part.u64("size_bytes"),
+        stated_size: None,
         blob: None,
         failure: None,
         url: pointer,
@@ -1268,6 +1269,7 @@ fn metadata_attachments(meta: &Json, direction: AttachmentDirection) -> Vec<Bloc
                 .map(str::to_owned)
                 .or_else(|| a.text("mimeType").map(str::to_owned)),
             size: a.u64("size"),
+            stated_size: None,
             blob: None,
             failure: None,
             url: None,

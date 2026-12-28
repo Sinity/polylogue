@@ -840,3 +840,177 @@ fn sparse_attachment_suppliers_keep_empty_and_conflicting_claims_through_transfe
         SECRET
     );
 }
+
+/// A capture can name a body the archive never received, and state a wrong
+/// size beside a hash. Every reading, an exported bundle and a pack say so
+/// for the first and show the stored length of the second.
+#[test]
+fn an_absent_body_and_a_wrong_size_read_alike_through_every_route() {
+    use base64::Engine as _;
+    use polylogue_model::{BlobHash, Block, bundle::Record, read::ValueState};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (absent, stored) = (
+        BlobHash::of(b"never stored"),
+        BlobHash::of(b"fetched file bytes"),
+    );
+    let responses: Vec<_> = ["lantern", "harbour", "compass"]
+        .iter()
+        .map(|word| {
+            json!({"responseId":word, "sender":"human", "message":format!("the {word} file"),
+                "fileAttachmentsMetadata":[{"fileMetadataId":format!("id-{word}"),
+                    "fileName":format!("{word}.txt"), "fileMimeType":"text/plain"}]})
+        })
+        .collect();
+    let receipt = |word: &str, body: Value| {
+        let mut receipt = body;
+        receipt["provider_attachment_id"] = json!(format!("id-{word}"));
+        receipt["message_provider_id"] = json!(word);
+        receipt
+    };
+    let capture = root.join("capture.json");
+    let bytes = base64::engine::general_purpose::STANDARD.encode(b"fetched file bytes");
+    std::fs::write(
+        &capture,
+        json!({"polylogue_capture_kind":"browser_llm_session", "schema_version":1,
+            "provenance":{"captured_at":"2026-03-01T10:00:00Z"},
+            "session":{"provider":"grok", "provider_session_id":"files", "turns":[], "attachments":[
+                receipt("lantern", json!({"blob":absent.to_string(), "size_bytes":7})),
+                receipt("harbour", json!({"blob":stored.to_string(), "size_bytes":99})),
+                receipt("compass", json!({"content_base64":bytes})),
+            ]},
+            "raw_provider_payload":{"conversation":{"conversationId":"files","title":"Files"},
+                "responses":{"responses":responses}}})
+        .to_string(),
+    )
+    .unwrap();
+
+    // Name, stated or stored size, and availability of each file shown.
+    let shown = |env: &crate::Fixture| -> Vec<(String, Option<u64>, ValueState<String>)> {
+        let page = typed_page(&cli(env, &["--json", "session:grok:files", "read"]));
+        page.document
+            .items
+            .into_iter()
+            .filter_map(|item| match item.kind {
+                ItemKind::Attachment {
+                    attachment,
+                    availability,
+                    open,
+                    ..
+                } => {
+                    assert_eq!(
+                        open.is_some(),
+                        availability.value().is_some_and(|state| state == "present")
+                    );
+                    Some((attachment.name.unwrap(), attachment.size, availability))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let why = polylogue_store::assets::not_stored(&absent);
+    let present = || ValueState::known("present".to_owned());
+    let expected = [
+        (
+            "lantern.txt".to_owned(),
+            Some(7),
+            ValueState::Unavailable {
+                reason: why.clone(),
+            },
+        ),
+        ("harbour.txt".to_owned(), Some(18), present()),
+        ("compass.txt".to_owned(), Some(18), present()),
+    ];
+    let check = |env: &crate::Fixture| {
+        assert_eq!(shown(env), expected);
+        for format in ["markdown", "html"] {
+            let out = cli(env, &["session:grok:files", "read", "--format", format]);
+            assert_eq!(out.status.code(), Some(0), "{out:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stdout).contains(&why),
+                "{out:?}"
+            );
+        }
+        let found = cli(env, &["--json", "lantern"]);
+        assert_eq!(found.status.code(), Some(0), "{found:?}");
+        assert!(String::from_utf8_lossy(&found.stdout).contains("grok:lantern"));
+        let bytes = cli(env, &["--json", "attachment:grok:lantern#1", "read"]);
+        assert_eq!(bytes.status.code(), Some(4), "{bytes:?}");
+        let said = [bytes.stdout, bytes.stderr].concat();
+        assert!(String::from_utf8_lossy(&said).contains(&why));
+        let bytes = cli(env, &["--json", "attachment:grok:harbour#1", "read"]);
+        assert_eq!(attachment_page(&json(&bytes))["size"], 18);
+    };
+    let import = |env: &crate::Fixture, path: &std::path::Path| {
+        let mut args = vec!["--json", "import", path.to_str().unwrap()];
+        if path == capture {
+            args.extend(["--origin", "browser-capture"]);
+        }
+        let out = cli(env, &args);
+        // What a pack brings is stored when the import answers, and read after.
+        let code = if path.extension().is_some_and(|kind| kind == "pack") {
+            5
+        } else {
+            0
+        };
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        assert_eq!(json(&out)["work"]["errors"], json!([]));
+        assert_eq!(json(&out)["refused"], json!([]));
+        wait_status(env, |status| status["store"]["messages"] == 3);
+    };
+
+    let first = crate::Fixture::under(&root.join("first"));
+    let _daemon: Daemon = start_daemon(&first);
+    import(&first, &capture);
+    check(&first);
+
+    // The version, body and sizes of each file an archive writes out.
+    let export = |env: &crate::Fixture, name: &str| {
+        let bundle = root.join(name);
+        std::fs::create_dir(&bundle).unwrap();
+        let to = bundle.to_str().unwrap();
+        let read = ["--json", "session:grok:files", "read", "--format", "jsonl"];
+        let out = cli(env, &[&read[..], &["--to", to]].concat());
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let names: Vec<_> = std::fs::read_dir(bundle.join("blobs"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, [stored.to_string()]);
+        let mut files = Vec::new();
+        for line in std::fs::read_to_string(bundle.join("records.jsonl"))
+            .unwrap()
+            .lines()
+        {
+            if let Record::Message(row) = serde_json::from_str(line).unwrap() {
+                for block in row.message.blocks {
+                    if let Block::File(file) = block {
+                        let body = (file.blob, file.size, file.stated_size);
+                        files.push((row.source_version, body));
+                    }
+                }
+            }
+        }
+        files
+    };
+    let written = export(&first, "bundle");
+    let bodies: Vec<_> = written.iter().map(|(_, body)| *body).collect();
+    assert_eq!(
+        bodies,
+        [
+            (Some(absent), Some(7), Some(Some(7))),
+            (Some(stored), Some(18), Some(Some(99))),
+            (Some(stored), Some(18), None)
+        ]
+    );
+    let pack = root.join("evidence.pack");
+    let out = cli(&first, &["--json", "dev", "pack", pack.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    for (name, source) in [("bundle", root.join("bundle")), ("pack", pack)] {
+        let env = crate::Fixture::under(&root.join(format!("from-{name}")));
+        let _daemon: Daemon = start_daemon(&env);
+        import(&env, &source);
+        check(&env);
+        assert_eq!(export(&env, &format!("again-{name}")), written);
+    }
+}

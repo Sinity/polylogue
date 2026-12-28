@@ -416,6 +416,13 @@ reasons! {
         "{path} has no file name";
     ArchiveModeMismatch "archive_mode_mismatch" => Refused { archive: String, recorded: String, requested: String }
         "archive {archive} is {recorded}, but configuration requests {requested}; select its recorded mode or another archive";
+    /// The archive serves reads and captures and takes no authored record yet.
+    AuthoredWritesHeld "authored_writes_held" => Refused {}
+        "this archive takes no notes, judgments, settings, requests or messages yet: its authored writes are held until the operator runs `polylogue accept-writes` from a terminal";
+    AuthoredWritesAccepted "authored_writes_accepted" => Refused {}
+        "this archive already accepts authored writes; they cannot be held again";
+    AcceptWritesNeedsOperator "accept_writes_needs_operator" => OperatorRequired {}
+        "only the operator opens a held archive for authored writes; the operator runs `polylogue accept-writes` from a terminal";
     ArchiveModeMissing "archive_mode_missing" => Refused { archive: String }
         "archive {archive} has no recorded mode; fix its configuration before creating it";
     /// Stored bytes whose record (`archive/inputs.db`) is missing.

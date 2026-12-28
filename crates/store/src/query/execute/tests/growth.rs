@@ -209,3 +209,124 @@ mod by_instructions {
         );
     }
 }
+
+/// Every session reads two files and edits one of them.
+fn editing_sessions(size: u64) -> Vec<(Session, Vec<Message>)> {
+    use polylogue_model::ToolAction::{FileEdit, FileRead};
+    let mut sessions = many_sessions("/synthetic", size as usize, 2, 0, LAST);
+    for (n, (_, messages)) in sessions.iter_mut().enumerate() {
+        let calls = [(FileRead, "a.rs"), (FileRead, "b.rs"), (FileEdit, "a.rs")];
+        messages[1].blocks = calls
+            .into_iter()
+            .enumerate()
+            .map(|(call, (action, file))| Block::ToolCall {
+                written_text: None,
+                run_by_script: false,
+                call_id: Some(format!("call-{n}-{call}")),
+                tool: Some("editor".into()),
+                action,
+                input: Value::Null,
+                command: None,
+                path: Some(format!("/synthetic/{n}/{file}")),
+            })
+            .collect();
+    }
+    sessions
+}
+
+/// The files of one session and their count, from a program `change`s.
+fn check_files(
+    size: u64,
+    work: &mut Work,
+    selection: &str,
+    change: impl Fn(&mut crate::query::Program),
+) {
+    let mut fixture = WriterArchive::new();
+    fixture.write_many(editing_sessions(size));
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let mut options = options();
+    options.fields = ["path", "reads", "edits"].map(String::from).to_vec();
+    options.page_size = Some(PAGE);
+    let mut program = crate::query::compile(selection, &options).unwrap();
+    change(&mut program);
+    let ((rows, count), steps) = work.measure(|| {
+        crate::fixture::steps(reader.conn().unwrap(), |_| {
+            (
+                page(&reader, &program, None),
+                reader.query_count(&program).unwrap(),
+            )
+        })
+    });
+    work.count(STEPS, steps);
+    let mut found: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            (
+                row["path"].as_str().unwrap().to_owned(),
+                row["reads"].as_i64().unwrap(),
+                row["edits"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    found.sort();
+    let files = [
+        ("/synthetic/3/a.rs".to_owned(), 1, 1),
+        ("/synthetic/3/b.rs".to_owned(), 1, 0),
+    ];
+    work.answer(&(found, count), &(files.to_vec(), Some((2, 0))));
+}
+
+#[test]
+fn the_files_of_one_session_or_directory() {
+    let family = Family {
+        name: "query.files",
+        size: "sessions in the archive",
+        costs: &[(STEPS, Growth::Constant)],
+    };
+    const ONE: &str = "files where session:test:many-3";
+    // The condition stands on the rows as well, so the answer stays right
+    // when every call of the archive is grouped first.
+    let group_everything = |statement: &mut String| {
+        let start = statement.find(" AND ft.").unwrap();
+        let end = start + statement[start..].find(" GROUP BY ft.").unwrap();
+        statement.replace_range(start..end, "");
+    };
+    // `session:` names the session, a related field its row, a path the calls.
+    for selection in [
+        ONE,
+        "files where session.id:test:many-3",
+        "files where path:\"/synthetic/3/\"",
+    ] {
+        family.check(
+            |size, work| check_files(size, work, selection, |_| {}),
+            &[
+                Control {
+                    name: "groups the calls of every session to choose the rows",
+                    fails: Fails::Grows(STEPS),
+                    run: &|size, work| {
+                        check_files(size, work, selection, |program| {
+                            group_everything(&mut program.statements.selected);
+                        });
+                    },
+                },
+                Control {
+                    name: "groups the calls of every session to read the page",
+                    fails: Fails::Grows(STEPS),
+                    run: &|size, work| {
+                        check_files(size, work, selection, |program| {
+                            group_everything(program.statements.hydration.as_mut().unwrap());
+                        });
+                    },
+                },
+                Control {
+                    name: "lists another session's files",
+                    fails: Fails::Answers,
+                    run: &|size, work| {
+                        check_files(size, work, "files where session:test:many-4", |_| {});
+                    },
+                },
+            ],
+        );
+    }
+}

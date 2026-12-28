@@ -32,8 +32,12 @@ mod object;
 pub use object::{ObjectRead, ObjectRecord};
 pub(crate) mod completeness;
 mod pending_chains;
-pub use completeness::{COUNT_BOUND, FileCount, FileCounts, FileState, ParserContract};
+pub use completeness::{
+    COUNT_BOUND, FileCount, FileCounts, FileState, ParserContract, UnreadOutputs,
+};
 mod captured;
+mod session_steps;
+pub use session_steps::{SessionFile, SessionPlace, SessionStep, SessionSteps};
 mod cursor_index_instance;
 pub use cursor_index_instance::{authenticate as authenticate_cursor, open_cursor};
 mod chain_state;
@@ -2073,9 +2077,10 @@ impl Reader<'_> {
             .read_range(store, start, end)
     }
 
-    /// The length of the stored body `hash`, also of one no input names.
+    /// The length of the stored body `hash`, also of one no input names;
+    /// `None` when there is none.
     pub fn stored_body(&self, hash: &polylogue_model::BlobHash) -> Result<Option<u64>> {
-        self.conn()?.scalar(
+        self.conn()?.scalar_optional(
             "SELECT length FROM inputs.blob WHERE hash=?1",
             [hash.0.as_slice()],
         )
@@ -2261,6 +2266,7 @@ pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
     check.row::<MessageRow>();
     check.row::<NamedCount>();
     parents::declared_rows(check);
+    session_steps::declared_rows(check);
     trace::declared_rows(check);
     revisions::declared_rows(check);
     tool_outcomes::declared_rows(check);

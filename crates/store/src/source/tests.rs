@@ -71,7 +71,7 @@ fn the_commit_through_a_prefix_is_the_commit_of_the_extent_holding_its_last_byte
     let conn = created(&paths, ArchiveSchema::Inputs);
     conn.execute_batch(
         "INSERT INTO inputs.input(id, origin) VALUES ('i', 'synthetic');
-         INSERT INTO inputs.revision(input, number, kind, chain, length, commit_number) VALUES ('i', 1, 'first', 1, 10, 3);
+         INSERT INTO inputs.revision(input, number, kind, chain, length, recorder, sequence, commit_number) VALUES ('i', 1, 'first', 1, 10, 1, 1, 3);
          INSERT INTO inputs.blob(hash, length, stored_length, location) VALUES (x'01', 10, 10, x'');
          INSERT INTO inputs.blob(hash, length, stored_length, location) VALUES (x'02', 10, 10, x'');
          INSERT INTO inputs.extent(input, chain, chain_offset, length, blob, blob_offset, commit_number) VALUES ('i', 1, 0, 10, x'01', 0, 3);

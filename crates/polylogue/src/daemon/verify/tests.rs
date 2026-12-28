@@ -48,7 +48,7 @@ fn verify_through_the_daemon_checks_the_archive_and_writes_a_new_manifest() {
     // The transcript's bytes, hashed here, are one of the revisions.
     let transcript = std::fs::read(daemon.home.join(".claude/projects/-p/s1.jsonl")).unwrap();
     let expected = format!(
-        "\t1\t{}\t{}",
+        "\t{}\t{}",
         transcript.len(),
         blake3::hash(&transcript).to_hex()
     );

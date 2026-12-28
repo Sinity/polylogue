@@ -222,10 +222,10 @@ fn a_slice_rebuilds_its_sessions_as_the_whole_archive_shows_them() {
             set: MorrowSet::Main,
         };
         // The slice's own catch-up from its stored originals alone.
-        let (mut engine, _lock) = slice.engine();
+        let (mut engine, lock) = slice.engine();
         let pass = engine.run_until_idle().expect("rebuild the slice");
         assert!(pass.errors.is_empty(), "{:?}", pass.errors);
-        drop(engine);
+        drop((engine, lock));
         let whole = morrow.view();
         let rebuilt = slice.view();
         let complete: BTreeSet<&str> = selection
@@ -254,7 +254,101 @@ fn a_slice_rebuilds_its_sessions_as_the_whole_archive_shows_them() {
                 whole.keys().collect::<Vec<_>>()
             );
         }
+        // It records on, after the last number the whole archive gave.
+        let last =
+            |root: &std::path::Path| entries(root, "SELECT sequence FROM recorder WHERE pk = 1")[0];
+        assert_eq!(last(&slice.root), last(&morrow.root));
+        let project = slice.home.join(".claude/projects/-slice");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            project.join("later.jsonl"),
+            polylogue_testkit::claude_user("later-1", "later", "a question asked of the slice"),
+        )
+        .unwrap();
+        let (mut engine, _lock) = slice.engine();
+        let pass = engine.run_until_idle().expect("capture into the slice");
+        assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+        assert_eq!(last(&slice.root), last(&morrow.root) + 1);
+        assert_eq!(
+            entries(&slice.root, "SELECT max(sequence) FROM revision"),
+            [last(&slice.root)]
+        );
     }
+}
+
+/// The whole numbers a query of an archive home's `inputs.db` answers.
+fn entries(root: &std::path::Path, sql: &str) -> Vec<i64> {
+    let conn = copy::read_only(&root.join("archive/inputs.db")).unwrap();
+    let mut statement = conn.prepare(sql).unwrap();
+    let rows = statement.query_map([], |r| r.get(0)).unwrap();
+    rows.collect::<Result<_, _>>().unwrap()
+}
+
+/// What an entry says of its bytes goes with its input, together with the
+/// blob it names. What came with packs belongs to no input: the copy leaves it
+/// out and says how much.
+#[test]
+fn a_slice_takes_what_is_said_of_its_entries_and_counts_what_it_leaves_out() {
+    let morrow = Morrow::build(MorrowSet::Main);
+    let source = morrow.root.join("archive");
+    let conn = rusqlite::Connection::open(source.join("inputs.db")).unwrap();
+    let ids: Vec<String> = conn
+        .prepare("SELECT DISTINCT input FROM revision ORDER BY input LIMIT 2")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let [kept, other] = ids.as_slice() else {
+        panic!("{ids:?}")
+    };
+    // Both entries name a blob that only the input left out holds.
+    conn.execute(
+        "INSERT INTO assembled(recorder, sequence, arrangement, sources, commit_number)
+         SELECT r.recorder, r.sequence, 'assigned', (SELECT blob FROM extent WHERE input = ?2
+             AND blob NOT IN (SELECT blob FROM extent WHERE input = ?1) LIMIT 1), r.commit_number
+         FROM (SELECT input, min(sequence) AS sequence FROM revision WHERE input IN (?1, ?2)
+             GROUP BY input) f JOIN revision r ON r.input = f.input AND r.sequence = f.sequence",
+        [kept, other],
+    )
+    .unwrap();
+    conn.execute_batch(
+        "INSERT INTO pack(id, complete, commit_number) SELECT hash, 1, 1 FROM blob LIMIT 1;
+         INSERT INTO pack_record(kind, identity, hash, conflict, record, pack, commit_number)
+         SELECT 'external', 'synthetic', X'00', 0, '{}', id, 1 FROM pack;",
+    )
+    .unwrap();
+    drop(conn);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let report = copy::archive(
+        &source,
+        &BTreeSet::from([kept.clone()]),
+        &root.join("archive"),
+    )
+    .unwrap();
+    assert_eq!(
+        report["inputs"]["rows_left_out"],
+        serde_json::json!({"pack": 1, "pack_record": 1})
+    );
+    assert_eq!(
+        entries(
+            root,
+            "SELECT count(*) FROM assembled a JOIN revision r
+                 ON r.recorder = a.recorder AND r.sequence = a.sequence
+             JOIN blob b ON b.hash = a.sources"
+        ),
+        [1]
+    );
+    assert_eq!(entries(root, "SELECT count(*) FROM assembled"), [1]);
+    assert_eq!(
+        entries(
+            root,
+            "SELECT count(*) FROM blob WHERE hash NOT IN (SELECT blob FROM extent)"
+        ),
+        [1]
+    );
+    assert!(copy::verify(&root.join("archive")).unwrap() > 1);
 }
 
 #[test]

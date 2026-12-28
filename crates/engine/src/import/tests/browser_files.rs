@@ -229,7 +229,7 @@ fn pending_files_survive_a_restart_and_known_hashes_can_be_reused() {
 }
 
 #[test]
-fn an_unknown_hash_keeps_the_conversation_and_leaves_the_file_not_fetched() {
+fn an_unknown_hash_keeps_the_conversation_and_the_name_of_the_absent_file() {
     let w = ClaudeHome::new();
     let (mut engine, _lock) = engine(&w, 64 << 20);
     let path = w.dir.path().join("capture.json");
@@ -267,5 +267,10 @@ fn an_unknown_hash_keeps_the_conversation_and_leaves_the_file_not_fetched() {
         })
         .collect();
     assert_eq!(files.len(), 1);
-    assert!(files[0].blob.is_none());
+    let absent = BlobHash::of(b"absent");
+    assert_eq!(files[0].blob, Some(absent));
+    // The message's text is its first block.
+    let shown = reader.attachment(&messages[0].id, 1, 0);
+    let refusals = shown.unwrap().refusals;
+    assert_eq!(refusals, [polylogue_store::assets::not_stored(&absent)]);
 }

@@ -17,6 +17,13 @@ use crate::query::fields::{self, Aliases, CALL_OUTCOME_VALUE, Expr};
 pub use polylogue_query::defaults::DefaultId;
 pub use polylogue_query::units::Unit;
 
+/// Where a source that groups another table's rows takes a condition on them.
+const WITHIN: &str = "{within}";
+
+/// Stands for the JSON array of a page's keys until the statement that
+/// reads its rows binds it.
+pub(super) const PAGE_KEYS: &str = "{page}";
+
 pub struct UnitSpec {
     pub from: Expr,
     /// The row key, `_pk` in the output. It can change when the index is
@@ -426,7 +433,22 @@ pub enum Via {
 
 impl UnitSpec {
     pub fn from(&self, a: &Aliases) -> String {
-        self.from.render(a, 0)
+        self.from_within(a, "")
+    }
+
+    /// The FROM clause with `condition` (` AND …`, or nothing) on the calls
+    /// a file's row groups ([`Self::groups_calls`]). SQLite carries no
+    /// condition with a subquery into a grouped source by itself, and would
+    /// group every call of the archive before testing one session.
+    pub fn from_within(&self, a: &Aliases, condition: &str) -> String {
+        self.from.render(a, 0).replace(WITHIN, condition)
+    }
+
+    /// The unit's rows group tool calls, read as `ft`, by their session:
+    /// a condition on the session alone holds for every call of a group or
+    /// for none, so it can also choose the calls that are grouped.
+    pub fn groups_calls(&self) -> bool {
+        matches!(self.from, Expr::Template(t) if t.contains(WITHIN))
     }
 
     /// The FROM clause for reading given rows by their key: the same joins
@@ -434,6 +456,22 @@ impl UnitSpec {
     /// table can lead (a block's page reads its blocks, not every message).
     pub fn keyed_from(&self, a: &Aliases) -> String {
         self.from(a).replace(" CROSS JOIN ", " JOIN ")
+    }
+
+    /// [`Self::keyed_from`] for the rows whose keys [`PAGE_KEYS`] holds. A
+    /// file's key is its first call, so only the sessions of those calls are
+    /// grouped again.
+    pub fn page_from(&self, a: &Aliases) -> String {
+        if !self.groups_calls() {
+            return self.keyed_from(a);
+        }
+        self.from_within(
+            a,
+            &format!(
+                " AND ft.session_pk IN (SELECT opening.session_pk FROM json_each({PAGE_KEYS}) page \
+                 CROSS JOIN tool_call opening ON opening.pk=page.value)"
+            ),
+        )
     }
 
     pub fn relation(&self, prefix: &str) -> Option<&'static Relation> {

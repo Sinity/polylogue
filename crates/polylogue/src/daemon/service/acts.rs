@@ -164,6 +164,11 @@ pub(crate) fn run_reports(
     reports: std::sync::mpsc::Receiver<crate::live_acts::Report>,
 ) {
     use crate::live_acts::Report;
+    // Reports wait in their channel; a stop ends the wait and they are read.
+    daemon
+        .archive
+        .write_hold()
+        .wait_accepted(daemon.archive.stop());
     let mut observer = Observer::start(&daemon);
     while let Ok(report) = reports.recv() {
         match report {

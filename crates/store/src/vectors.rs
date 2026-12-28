@@ -434,7 +434,7 @@ impl Vectors {
         Ok(vectors)
     }
 
-    fn write<T>(&self, apply: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+    pub(crate) fn write<T>(&self, apply: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
         if !self.writable {
             return Err(StoreError::invalid("a vector snapshot cannot write"));
         }
@@ -967,7 +967,7 @@ fn floats(bytes: &[u8]) -> Vec<f32> {
 /// same transaction. A loaded copy compares the revision with the rows it
 /// read after its last id ([`SearchFile::bring`]), so every changed row
 /// counts.
-fn raise_revision(tx: &Connection, key: &str, changed: i64) -> Result<()> {
+pub(crate) fn raise_revision(tx: &Connection, key: &str, changed: i64) -> Result<()> {
     if changed == 0 {
         return Ok(());
     }
@@ -1009,8 +1009,10 @@ fn record_call(
     .and_then(|nusd| i64::try_from(nusd).ok())
     .ok_or_else(|| StoreError::internal("a provider request's cost is out of range"))?;
     tx.execute(
-        "INSERT INTO vectors.provider_call(sent_at, provider, model, input_type, inputs, tokens, reported, free_tokens, cost_nusd)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT INTO vectors.provider_call(recorder, sequence, sent_at, provider, model, input_type, inputs, tokens, reported, free_tokens, cost_nusd)
+         SELECT a.value, 1 + coalesce((SELECT max(sequence) FROM vectors.provider_call WHERE recorder = a.value), 0),
+             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9
+         FROM vectors.meta a WHERE a.key = 'archive_id'",
         params![
             clock.now_ms(),
             call.provider,

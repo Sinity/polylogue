@@ -4,7 +4,7 @@ use polylogue_store::storage_failure::StorageFailure;
 
 fn failure(root: &Path) -> StorageFailure {
     StorageFailure {
-        path: root.join("archive.db-wal"),
+        path: root.join("inputs.db-wal"),
         message: "Input/output error (os error 5)".into(),
         errno: Some(5),
     }
@@ -23,7 +23,7 @@ fn a_remembered_failure_refuses_this_boot_and_names_the_file_and_errno() {
     )
     .unwrap();
     let stopped = previous(&path).expect_err("the failure is kept for this boot");
-    assert!(stopped.0.contains("archive.db-wal"), "{}", stopped.0);
+    assert!(stopped.0.contains("inputs.db-wal"), "{}", stopped.0);
     assert!(stopped.0.contains("errno 5"), "{}", stopped.0);
     std::fs::remove_file(&path).unwrap();
 }

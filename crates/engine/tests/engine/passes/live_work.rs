@@ -599,7 +599,7 @@ fn files_never_read_are_stored_newest_first_whatever_tool_wrote_them() {
     let order: Vec<i64> = archive
         .prepare(
             "SELECT r.file_mtime_ns / 1000000000 FROM input i
-             JOIN revision r ON r.input = i.id AND r.number = 1
+             JOIN revision r ON r.input = i.id AND r.kind = 'first'
              ORDER BY i.rowid",
         )
         .unwrap()
@@ -671,11 +671,11 @@ fn a_source_directory_created_while_watches_are_made_is_still_watched() {
             status.times_idle > idle && !status.busy
         })
         .expect("the loop goes idle again");
-    let stored = || w.count("SELECT count(*) AS n FROM inputs.revision");
+    let stored = || w.count("SELECT count(DISTINCT input) AS n FROM inputs.revision");
     let before = stored();
-    // The file appears whole, by a rename from outside the home: one
-    // revision, whether the loop finds it by its look at the new directory
-    // or by the watch on it.
+    // The file appears whole, by a rename from outside the home: one input,
+    // whether the loop finds it by its look at the new directory or by the
+    // watch on it.
     let whole = w.dir.path().join("g1.json");
     fs::write(&whole, super::capture_file(&["one"])).unwrap();
     fs::create_dir_all(captures.join("grok")).unwrap();

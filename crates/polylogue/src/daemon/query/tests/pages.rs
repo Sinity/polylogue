@@ -66,11 +66,11 @@ pub(super) fn count_execution_plans_do_not_change_page_cursor_binding(w: &Writer
     opts.clock = cursor.context.clock.clone();
     opts.random_seed = Some(cursor.context.random_seed);
     let mut program = polylogue_store::query::compile(request.text, &opts).unwrap();
-    page::check(&cursor, &program, &opts, false).unwrap();
+    page::place(&cursor, &program, &opts, false).unwrap();
     // Execution-plan spelling does not define the query's identity.
     program.statements =
         polylogue_store::query::Statements::derived("SELECT 1 AS _pk WHERE 0".into(), None, None);
-    page::check(&cursor, &program, &opts, false).unwrap();
+    page::place(&cursor, &program, &opts, false).unwrap();
     let other = reader
         .prepare_query_plan("messages where chrono | limit 1", &opts)
         .unwrap();

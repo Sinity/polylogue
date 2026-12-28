@@ -39,6 +39,7 @@ pub fn fold(text: &str) -> String {
             'ƶ' => out.push('z'),
             'Ƶ' => out.push('Z'),
             'ƚ' => out.push('l'),
+            'Ƚ' => out.push('L'),
             'ɉ' => out.push('j'),
             'Ɉ' => out.push('J'),
             'ɍ' => out.push('r'),

@@ -435,6 +435,10 @@ impl Stage {
 /// Runs turns until the daemon stops.
 pub(crate) fn run(daemon: &Daemon) {
     let stop = daemon.archive.stop();
+    // An archive on trial buys nothing by itself.
+    if !daemon.archive.write_hold().wait_accepted(stop) {
+        return;
+    }
     // New text arrives with content commits; a setting is an authored one.
     let rest = CommitWait::new(daemon.writer().content_and_authored_commits(), stop);
     // Waits for a stop (true), a setting, new content when `content`, or

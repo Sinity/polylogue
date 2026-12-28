@@ -717,3 +717,35 @@ fn a_query_that_expires_waiting_for_a_reader_is_not_offered_without_a_deadline()
     );
     assert!(offers(&statement), "{statement:?}");
 }
+
+#[test]
+fn a_query_of_one_session_is_not_told_to_name_one() {
+    for (query, one) in [
+        (
+            "files where session:claude-code:a (writes > 0 OR edits > 0)",
+            true,
+        ),
+        ("files where session.id:claude-code:a", true),
+        ("files where writes > 0", false),
+        ("files where session:claude-code:a OR writes > 0", false),
+    ] {
+        for ranks in [false, true] {
+            let limit = ReadLimit::new(Duration::ZERO, Default::default());
+            limit.scope(|| ReadLimit::runs_program(ranks));
+            let command_surface::Answer {
+                outcome: command_surface::Outcome::Error(error),
+                ..
+            } = stopped_read::<()>(
+                &polylogue_store::StoreError::ReadDeadlineExceeded,
+                "group",
+                Some(query),
+                &limit,
+            )
+            else {
+                panic!("expected a deadline refusal");
+            };
+            let hint = error.hint.unwrap();
+            assert_eq!(hint.contains("one session"), !one, "{query}: {hint}");
+        }
+    }
+}

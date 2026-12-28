@@ -88,16 +88,110 @@ const TAIL: &str = include_str!("../../../crates/store/src/read/notices/firings.
 const PATHS: &str = include_str!("../../../crates/store/src/writer/capture/paths.sql");
 const HISTORY: &str = "SELECT notice FROM authored.delivery WHERE notice IS NOT NULL";
 
-fn workloads(n: i64) -> rusqlite::Result<Vec<(&'static str, u64, String)>> {
+/// A new archive database with the tables this checkout's program makes: every
+/// numbered step of its folder, in order.
+fn archive_file(
+    dir: &Path,
+    name: &str,
+) -> Result<rusqlite::Connection, Box<dyn std::error::Error>> {
+    let conn = rusqlite::Connection::open(dir.join(format!("{name}.db")))?;
+    conn.execute_batch("PRAGMA synchronous=OFF")?;
+    if name == "authored" {
+        // Its steps look up entries.
+        let inputs = dir.join("inputs.db");
+        conn.execute("ATTACH ?1 AS inputs", [inputs.to_string_lossy()])?;
+    }
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/store/src/schema");
+    let mut steps = fs::read_dir(folder.join(name))?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<Result<Vec<_>, _>>()?;
+    steps.retain(|path| path.extension().is_some_and(|kind| kind == "sql"));
+    steps.sort();
+    for step in steps {
+        conn.execute_batch(&fs::read_to_string(step)?)?;
+    }
+    Ok(conn)
+}
+
+/// The path [`PATHS`] answers for the commits after `from` up to `to`, the
+/// steps it took and its plan.
+fn last_path(
+    conn: &rusqlite::Connection,
+    from: i64,
+    to: i64,
+) -> rusqlite::Result<(Vec<Vec<u8>>, u64, String)> {
+    let origins = r#"["side"]"#;
+    let plan = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {PATHS}"))?
+        .query_map(rusqlite::params![from, to, origins], |r| {
+            r.get::<_, String>(3)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .join("\n");
+    let mut stmt = conn.prepare(PATHS)?;
+    let paths = stmt
+        .query_map(rusqlite::params![from, to, origins], |r| r.get(2))?
+        .collect::<rusqlite::Result<_>>()?;
+    let steps = stmt.get_status(rusqlite::StatementStatus::VmStep);
+    Ok((paths, steps as u64, plan))
+}
+
+type Workloads = Vec<(&'static str, u64, String)>;
+
+fn workloads(n: i64) -> Result<Workloads, Box<dyn std::error::Error>> {
     use rusqlite::{Connection, StatementStatus};
-    let conn = Connection::open_in_memory()?;
-    conn.execute_batch(
-        "ATTACH ':memory:' AS authored;
-        CREATE TABLE authored.delivery(commit_number INTEGER NOT NULL,notice BLOB,body BLOB);
-        CREATE INDEX authored.delivery_commit_number ON delivery(commit_number);",
+    let dir = tempfile::tempdir()?;
+    // Input `a` is rewritten once in each of n commits. In the last it is also
+    // found at another path, and `b`, of another origin, is found once.
+    let inputs = archive_file(dir.path(), "inputs")?;
+    inputs.execute_batch(
+        "INSERT INTO recorder(pk, id, sequence) VALUES (1, 'synthetic', 0);
+         INSERT INTO input(id, origin) VALUES ('a','side'), ('b','other');",
     )?;
-    conn.execute("WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<?1)
-        INSERT INTO authored.delivery SELECT i, CASE WHEN i=?1 THEN X'01' END, zeroblob(128) FROM seq",[n])?;
+    inputs.execute(
+        "WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<?1)
+         INSERT INTO revision(input, number, kind, chain, length, seen_at, recorder, sequence,
+             commit_number)
+         SELECT 'a', i*1000, CASE i WHEN 1 THEN 'first' ELSE 'rewritten' END, i*1000, 1, i, 1, i, i
+         FROM seq",
+        [n],
+    )?;
+    let observe = "INSERT INTO observation(id, number, recorder, sequence, input, machine, kind,
+        revision, length, seen_at, commit_number, path_bytes) ";
+    inputs.execute(
+        &format!(
+            "{observe} SELECT printf('%016x-%s', number, input), number, recorder, sequence, input,
+                'm', kind, number, length, seen_at, commit_number, X'00' FROM revision"
+        ),
+        [],
+    )?;
+    let found = |input: &str, number: i64, sequence: i64, seen: i64, commit: i64, path: u8| {
+        inputs.execute(
+            &format!(
+                "{observe} VALUES (printf('%016x-%s', ?2, ?1), ?2, 1, ?3, ?1, 'm', 'back',
+                    NULL, 1, ?4, ?5, ?6)"
+            ),
+            rusqlite::params![input, number, sequence, seen, commit, [path]],
+        )
+    };
+    found("a", n * 1000 + 1, n + 1, n, n, 1)?;
+    found("b", n * 1000, n + 2, n, n, 2)?;
+    let authored = archive_file(dir.path(), "authored")?;
+    authored.execute(
+        "WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<?1)
+         INSERT INTO delivery(id, recipient_kind, sender, event, at, content_hash, bytes, body,
+             refs_json, notice, commit_number)
+         SELECT printf('%016x', i), 'operator', 'notice', 'synthetic', i, X'00', 128,
+             zeroblob(128), '[]', CASE WHEN i=?1 THEN X'01' END, i FROM seq",
+        [n],
+    )?;
+    drop(authored);
+
+    let conn = Connection::open_in_memory()?;
+    for name in ["inputs", "authored"] {
+        let path = dir.path().join(format!("{name}.db"));
+        conn.execute(&format!("ATTACH ?1 AS {name}"), [path.to_string_lossy()])?;
+    }
     let mut result = Vec::new();
     for (family, sql) in [("notice.history", HISTORY), ("notice.append", TAIL)] {
         let plan = conn.query_row(
@@ -116,59 +210,25 @@ fn workloads(n: i64) -> rusqlite::Result<Vec<(&'static str, u64, String)>> {
             plan,
         ));
     }
-    conn.execute_batch(
-        "ATTACH ':memory:' AS inputs;
-         CREATE TABLE inputs.input(id TEXT PRIMARY KEY,origin TEXT);
-         CREATE TABLE inputs.observation(id TEXT PRIMARY KEY,input TEXT,seen_at INTEGER,
-            commit_number INTEGER,path_bytes BLOB) WITHOUT ROWID;
-         CREATE INDEX inputs.observation_input ON observation(input,seen_at);
-         CREATE INDEX inputs.observation_commit_number ON observation(commit_number);
-         INSERT INTO inputs.input VALUES ('a','side'), ('b','other');",
+    let mut measure = |family, from, to, path: u8| -> rusqlite::Result<()> {
+        let (paths, steps, plan) = last_path(&conn, from, to)?;
+        assert_eq!(paths, [vec![path]], "{family}");
+        result.push((family, steps, plan));
+        Ok(())
+    };
+    measure("observation.latest", n - 1, n, 1)?;
+    // Reading the same commits after a later one must not restore an old path,
+    // also when the clock went backwards.
+    found("a", (n + 1) * 1000, n + 3, -5, n + 1, 3)?;
+    measure("observation.superseded", n - 1, n, 3)?;
+    // An append found where the input was is a revision alone.
+    inputs.execute(
+        "INSERT INTO revision(input, number, kind, chain, length, seen_at, recorder, sequence,
+             commit_number)
+         VALUES ('a', ?1*1000, 'appended', (?1-2)*1000, 2, ?1, 1, ?1+2, ?1)",
+        [n + 2],
     )?;
-    conn.execute(
-        "INSERT INTO inputs.observation
-        SELECT printf('%016x-00',commit_number),'a',commit_number,commit_number,X'00'
-        FROM authored.delivery",
-        [],
-    )?;
-    conn.execute(
-        "INSERT INTO inputs.observation VALUES
-        (printf('%016x-01',?1),'a',-1,?1,X'01'),(printf('%016x-02',?1),'b',0,?1,X'02'),
-        (printf('%016x-00',?1+1),'a',?1+1,?1+1,X'03')",
-        [n],
-    )?;
-    let origins = r#"["side"]"#;
-    let plan = conn
-        .prepare(&format!("EXPLAIN QUERY PLAN {PATHS}"))?
-        .query_map(rusqlite::params![n - 1, n, n, origins], |r| {
-            r.get::<_, String>(3)
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-        .join("\n");
-    let mut stmt = conn.prepare(PATHS)?;
-    let mut rows = stmt.query(rusqlite::params![n - 1, n, n, origins])?;
-    assert_eq!(rows.next()?.unwrap().get::<_, Vec<u8>>(2)?, [1]);
-    assert!(rows.next()?.is_none());
-    drop(rows);
-    result.push((
-        "observation.latest",
-        stmt.get_status(StatementStatus::VmStep) as u64,
-        plan.clone(),
-    ));
-    let previous = stmt.get_status(StatementStatus::VmStep);
-    // Replaying the same window under a later cut must not restore an old path.
-    assert!(!stmt.exists(rusqlite::params![n - 1, n, n + 1, origins])?);
-    result.push((
-        "observation.superseded",
-        (stmt.get_status(StatementStatus::VmStep) - previous) as u64,
-        plan,
-    ));
-    // A later commit remains authoritative if the clock went backwards.
-    conn.execute(
-        "UPDATE inputs.observation SET seen_at=-5 WHERE commit_number=?1",
-        [n + 1],
-    )?;
-    assert!(!stmt.exists(rusqlite::params![n - 1, n, n + 1, origins])?);
+    measure("observation.append", n + 1, n + 2, 3)?;
     Ok(result)
 }
 

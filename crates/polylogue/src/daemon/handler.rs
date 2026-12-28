@@ -53,6 +53,9 @@ pub(crate) trait Operation: 'static {
 pub(crate) struct Policy {
     /// Refused while writes are blocked; over HTTP only by POST.
     pub changes_archive: bool,
+    /// Writes authored records or reaches a session: refused while the
+    /// archive holds authored writes.
+    pub authors: bool,
     pub bound: ReadTimeLimit,
     /// A read's reply must remain in the index instance it started in.
     pub pin_scope: bool,
@@ -118,6 +121,7 @@ impl Policy {
     /// A read.
     pub(crate) const READ: Policy = Policy {
         changes_archive: false,
+        authors: false,
         bound: ReadTimeLimit::Whole,
         pin_scope: true,
         class: ConnectionClass::Ordinary,
@@ -130,8 +134,15 @@ impl Policy {
     /// A write.
     pub(crate) const WRITE: Policy = Policy {
         changes_archive: true,
+        authors: true,
         bound: ReadTimeLimit::None,
         ..Self::READ
+    };
+
+    /// A write of captured input, vectors or the index, none of it authored.
+    pub(crate) const DERIVED_WRITE: Policy = Policy {
+        authors: false,
+        ..Self::WRITE
     };
 }
 
@@ -653,6 +664,11 @@ fn respond<O: Operation>(
         .and_then(|()| crate::corpus::check_request(&daemon.config.paths, request))
     {
         return failure.answer();
+    }
+    if policy.authors
+        && let Err(error) = daemon.archive.write_hold().admit()
+    {
+        return Failure::store(&error).answer();
     }
     let class = policy.latency(row);
     let limit = limit(request.deadline, &policy, class, caller);

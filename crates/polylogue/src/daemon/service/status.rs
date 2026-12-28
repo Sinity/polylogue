@@ -655,6 +655,11 @@ fn compose(
         embedding: d.warm.embedding(),
         verification: None,
         pending_writes,
+        writes_held: d
+            .archive
+            .write_hold()
+            .held()
+            .then(|| polylogue_model::Reason::AuthoredWritesHeld {}.to_string()),
         extensions: d.extensions.locked().clone(),
         session_starts_without_context: None,
         loop_status,

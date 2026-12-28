@@ -21,11 +21,12 @@ fn segmented_asset_ranges_and_hashes_match_and_old_selections_refuse_rewrites() 
         path: "/synthetic/asset.bin".into(),
         path_bytes: b"/synthetic/asset.bin".to_vec(),
         facts: None,
-        seen_at_ms: 1,
+        seen_at_ms: 0,
         import: None,
         container: None,
         database: None,
     };
+    let mut newest = None;
     let split = 8; // Inside the UTF-8 sequence; this API delivers bytes.
     for (start, end, change) in [
         (0, split, Change::First),
@@ -45,8 +46,9 @@ fn segmented_asset_ranges_and_hashes_match_and_old_selections_refuse_rewrites() 
                 vec![file],
             )])
             .unwrap();
-        stored.pop().expect("one captured source chunk").unwrap();
+        newest = Some(stored.pop().expect("one captured source chunk").unwrap());
     }
+    let newest = newest.unwrap();
     // A separate receiving observation names this complete split original.
     let member = ImportMember {
         version: 1,
@@ -61,8 +63,8 @@ fn segmented_asset_ranges_and_hashes_match_and_old_selections_refuse_rewrites() 
             Batch {
                 input: input.clone(),
                 change: Change::Observed {
-                    revision: 1,
-                    chain: 1,
+                    revision: newest.stored.revision,
+                    chain: newest.stored.chain,
                 },
                 observation: Some(Observation {
                     import: Some(member),
@@ -232,7 +234,7 @@ fn ranged_observations_cover_completion_and_appends_only_at_the_same_location() 
         "ATTACH DATABASE ':memory:' AS inputs;
          CREATE TABLE inputs.revision(input TEXT,number INTEGER,chain INTEGER,length INTEGER,commit_number INTEGER);
          CREATE TABLE inputs.observation(id TEXT,input TEXT,revision INTEGER,chain INTEGER,length INTEGER,
-             commit_number INTEGER,kind TEXT,machine TEXT,path_bytes BLOB,file_length INTEGER);
+             number INTEGER,kind TEXT,machine TEXT,path_bytes BLOB,file_length INTEGER);
          INSERT INTO inputs.revision VALUES ('body',1,1,10,1),('body',2,1,12,2),('body',3,1,14,4);
          INSERT INTO inputs.observation VALUES
              ('a','body',1,NULL,3,1,'first','machine',x'61',10),

@@ -218,11 +218,7 @@ impl ExportParser for OpenRouter {
             first.as_ref(),
             &mut Sink::new(&mut output, &mut records, 0..length),
         );
-        Ok(Some(ParseStep::whole(
-            output,
-            records.finish().map_err(|e| e.to_string())?,
-            length,
-        )))
+        ParseStep::begin(output, records, length)
     }
 
     fn item(

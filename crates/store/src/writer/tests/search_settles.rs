@@ -13,7 +13,7 @@ use std::sync::mpsc::{Sender, channel};
 use std::time::Duration;
 
 /// A session whose one message holds the tool output `body`.
-fn output_batch(name: &str, body: &str) -> Batch {
+pub(super) fn output_batch(name: &str, body: &str) -> Batch {
     let mut message = text_message(name, name, Role::Assistant, "", None);
     message.blocks = vec![crate::fixture::writer::result_block(
         "call",
@@ -723,6 +723,7 @@ fn prepare_written_entry(w: &TestArchive) -> (i64, crate::text_rows::WrittenEntr
     let index = crate::archive::open_read(&w.archive.index_db()).unwrap();
     let entries = crate::text_rows::pending_entries(
         &index,
+        None,
         crate::text_rows::SEARCH_BYTES,
         crate::text_rows::FIRST_SEARCH_KEY,
         crate::text_rows::LAST_SEARCH_KEY,

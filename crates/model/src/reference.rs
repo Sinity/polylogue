@@ -497,6 +497,14 @@ impl Reference {
                 | Self::Alternate { .. }
         )
     }
+    /// Whether it names something by its identity alone, whose text can be
+    /// partly unrecorded without putting in doubt what is named.
+    pub fn names_whole(&self) -> bool {
+        matches!(
+            self,
+            Self::Session(_) | Self::Message(_) | Self::MessageRange { .. } | Self::Document(_)
+        )
+    }
     /// The message this names, or holds the block, attachment or span it names.
     pub fn message(&self) -> Option<&MessageId> {
         match self {

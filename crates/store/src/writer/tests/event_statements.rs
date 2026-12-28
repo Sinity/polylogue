@@ -709,3 +709,221 @@ fn one_step_stating_an_event_under_a_copy_and_the_session_writes_one_row() {
         )
     );
 }
+
+/// A hook event of session `s` at one instant. The recorder of summer 2026
+/// wrote it to one file with `id` and to another without.
+fn hook_line(id: Option<&str>, prompt: &str, start: u64) -> Event {
+    let mut event = stated("hook_user_prompt_submit", 1_000, (start, start + 10));
+    event.data = json!({"prompt": prompt});
+    if let Some(id) = id {
+        event.data["event_id"] = json!(id);
+    }
+    event
+}
+
+/// Each shown event's name with the number of statements shown as it.
+fn named(w: &TestArchive) -> Vec<(String, i64)> {
+    rows(
+        w,
+        "SELECT e.id, (SELECT count(*) FROM event_parse p
+             WHERE coalesce(p.shown_as,p.event_id)=e.id) AS statements
+         FROM event e ORDER BY e.id",
+    )
+    .iter()
+    .map(|row| {
+        (
+            row["id"].as_str().unwrap().to_owned(),
+            row["statements"].as_i64().unwrap(),
+        )
+    })
+    .collect()
+}
+
+fn event_name(event: &Event) -> String {
+    crate::encoding::event_content_id(event).unwrap()
+}
+
+/// The lines two recorders wrote: two prompts of equal text in one second
+/// and one of another text with an ID each, the same without, and one that
+/// only the recorder without IDs kept.
+fn two_recorders() -> [(&'static str, Vec<Event>); 2] {
+    [
+        (
+            "with-ids",
+            vec![
+                hook_line(Some("a"), "again", 0),
+                hook_line(Some("b"), "again", 10),
+                hook_line(Some("c"), "other", 20),
+            ],
+        ),
+        (
+            "without-ids",
+            vec![
+                hook_line(None, "again", 0),
+                hook_line(None, "other", 10),
+                hook_line(None, "alone", 20),
+            ],
+        ),
+    ]
+}
+
+/// The four events of [`two_recorders`] with their statements.
+fn events_of_both() -> Vec<(String, i64)> {
+    let name = |id, prompt| event_name(&hook_line(id, prompt, 0));
+    let equal = [name(Some("a"), "again"), name(Some("b"), "again")];
+    let first = equal.iter().min().unwrap().clone();
+    let second = equal.iter().max().unwrap().clone();
+    let mut events = vec![
+        (first, 2),
+        (second, 1),
+        (name(Some("c"), "other"), 2),
+        (name(None, "alone"), 1),
+    ];
+    events.sort();
+    events
+}
+
+#[test]
+fn an_event_two_recorders_wrote_is_shown_once_whichever_is_read_first() {
+    let read = |mut inputs: Vec<(&'static str, Vec<Event>)>, reverse: bool| {
+        if reverse {
+            inputs.reverse();
+        }
+        let w = test_archive();
+        for (input, events) in inputs {
+            w.store_reading(stating(input, Route::Live, events), Some(&SOURCE_RECORD))
+                .unwrap();
+        }
+        w
+    };
+    for reverse in [false, true] {
+        let w = read(two_recorders().into(), reverse);
+        assert_eq!(named(&w), events_of_both(), "reverse: {reverse}");
+        assert_eq!(
+            rows(&w, "SELECT count(*) AS n FROM event_parse"),
+            [json!({"n": 6})]
+        );
+    }
+    // One file can hold the lines of both, as the converted day files do.
+    let [(_, mut all), (_, without)] = two_recorders();
+    for (n, mut event) in without.into_iter().enumerate() {
+        event.range = Some((100 + 10 * n as u64, 110 + 10 * n as u64));
+        all.push(event);
+    }
+    assert_eq!(named(&read(vec![("both", all)], false)), events_of_both());
+}
+
+#[test]
+fn a_line_that_names_its_process_is_no_second_recording() {
+    let mut own = hook_line(Some("a"), "again", 0);
+    own.data["harness_pid"] = json!(41);
+    let w = test_archive();
+    for (input, event) in [("own", own.clone()), ("other", hook_line(None, "again", 0))] {
+        w.store_reading(
+            stating(input, Route::Live, vec![event]),
+            Some(&SOURCE_RECORD),
+        )
+        .unwrap();
+    }
+    let mut expected = vec![
+        (event_name(&own), 1),
+        (event_name(&hook_line(None, "again", 0)), 1),
+    ];
+    expected.sort();
+    assert_eq!(named(&w), expected);
+}
+
+#[test]
+fn withdrawing_either_recording_leaves_the_event_of_the_other() {
+    let start = || {
+        let w = test_archive();
+        for (input, events) in two_recorders() {
+            w.store_reading(stating(input, Route::Live, events), Some(&SOURCE_RECORD))
+                .unwrap();
+        }
+        w
+    };
+    let name = |id, prompt| event_name(&hook_line(id, prompt, 0));
+    let sorted = |mut events: Vec<(String, i64)>| {
+        events.sort();
+        events
+    };
+
+    // Without the lines that have no ID, each other line is its own event.
+    let w = start();
+    replace(
+        &w,
+        stating(
+            "without-ids",
+            Route::Live,
+            vec![hook_line(None, "alone", 20)],
+        ),
+    );
+    assert_eq!(
+        named(&w),
+        sorted(vec![
+            (name(Some("a"), "again"), 1),
+            (name(Some("b"), "again"), 1),
+            (name(Some("c"), "other"), 1),
+            (name(None, "alone"), 1),
+        ])
+    );
+
+    // Without the first of two equal events, the line is shown as the second;
+    // without "c", its line is an event of its own.
+    let w = start();
+    let (first, second) = if name(Some("a"), "again") < name(Some("b"), "again") {
+        ("a", "b")
+    } else {
+        ("b", "a")
+    };
+    assert!(named(&w).contains(&(name(Some(first), "again"), 2)));
+    replace(
+        &w,
+        stating(
+            "with-ids",
+            Route::Live,
+            vec![hook_line(Some(second), "again", 10)],
+        ),
+    );
+    assert_eq!(
+        named(&w),
+        sorted(vec![
+            (name(Some(second), "again"), 2),
+            (name(None, "other"), 1),
+            (name(None, "alone"), 1),
+        ])
+    );
+}
+
+/// Lines of a session's copy follow it to the session shown, together.
+#[test]
+fn an_event_two_recorders_wrote_moves_with_its_copied_session() {
+    for alias_first in [false, true] {
+        let w = test_archive();
+        let name_copy = || {
+            let mut names = stating("names", Route::Live, vec![]);
+            names.parse[0].output.sessions[0].aliases.push(sid("copy"));
+            w.store_reading(names, Some(&SOURCE_RECORD)).unwrap();
+        };
+        if alias_first {
+            name_copy();
+        }
+        for (input, id) in [("without-ids", None), ("with-ids", Some("a"))] {
+            let mut line = hook_line(id, "again", 0);
+            line.session = Some(sid("copy"));
+            let mut read = batch(input, Route::Live, 0, vec![], &["copy"]);
+            read.parse[0].output.push_event(line);
+            w.store_reading(read, Some(&SOURCE_RECORD)).unwrap();
+        }
+        if !alias_first {
+            name_copy();
+        }
+        assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+        assert_eq!(
+            named(&w),
+            [(event_name(&hook_line(Some("a"), "again", 0)), 2)],
+            "alias first: {alias_first}"
+        );
+    }
+}

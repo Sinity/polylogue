@@ -266,7 +266,7 @@ pub(crate) fn parse_commit(
     let observation = conn
         .query_row(
             "SELECT o.id,o.seen_at FROM inputs.observation o WHERE o.input=?1 AND o.commit_number<=?2
-             ORDER BY o.commit_number DESC, o.id DESC LIMIT 1",
+             ORDER BY o.id DESC LIMIT 1",
             rusqlite::params![input, sequence],
             |row| <(_, _)>::try_from(row),
         )

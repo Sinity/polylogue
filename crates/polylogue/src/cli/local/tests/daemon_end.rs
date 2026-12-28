@@ -4,7 +4,7 @@ use polylogue_store::storage_failure::StorageFailure;
 
 fn failure() -> StorageFailure {
     StorageFailure {
-        path: "/home/op/archive/archive.db-wal".into(),
+        path: "/home/op/archive/inputs.db-wal".into(),
         message: "Input/output error (os error 5)".into(),
         errno: Some(5),
     }

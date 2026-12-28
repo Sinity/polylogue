@@ -330,7 +330,6 @@ fn atomic_members_share_one_commit_and_rollback() {
                 (
                     Ok(stored.clone()),
                     ParsedBatch::prepare(
-                        &sender,
                         ParsedChain {
                             input: batch.input.clone(),
                             chain: stored.chain,
@@ -338,7 +337,6 @@ fn atomic_members_share_one_commit_and_rollback() {
                         },
                         batch.parse.clone(),
                         InFlight::default(),
-                        &[],
                     )
                     .unwrap(),
                 )

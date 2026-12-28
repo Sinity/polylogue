@@ -94,20 +94,20 @@ fn every_client_describes_a_daemon_it_cannot_reach_by_its_published_phase() {
     let failed = json!({"boot": this_process()["boot"], "pid": 1, "start": 1});
     publish(
         &env,
-        json!({"phase":"stopped_for_storage","process":failed,"failure":"archive.db: disk sync failed"}),
+        json!({"phase":"stopped_for_storage","process":failed,"failure":"inputs.db: disk sync failed"}),
     );
     agree(
         &env,
         &mut mcp,
-        json!({"name":"daemon_stopped_for_storage","fields":{"failure":"archive.db: disk sync failed"}}),
-        "the daemon stopped for a storage failure and does not start again until the machine reboots: archive.db: disk sync failed",
+        json!({"name":"daemon_stopped_for_storage","fields":{"failure":"inputs.db: disk sync failed"}}),
+        "the daemon stopped for a storage failure and does not start again until the machine reboots: inputs.db: disk sync failed",
     );
     // A daemon started now refuses, and says why.
     let out = command(&env).arg("daemon").output().unwrap();
     assert!(!out.status.success());
     assert!(
         String::from_utf8_lossy(&out.stderr).contains(
-            "archive.db: disk sync failed; refusing to start until the machine has rebooted"
+            "inputs.db: disk sync failed; refusing to start until the machine has rebooted"
         ),
         "{out:?}"
     );

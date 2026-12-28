@@ -481,6 +481,7 @@ impl<'a> Compiler<'a> {
         let mut matching = vec![];
         self.record_reads(|reads| {
             reads.postings = true;
+            reads.output |= index == Index::Output;
             reads.ranks |= top.is_some();
         });
         if top.is_some() {
@@ -657,7 +658,7 @@ impl<'a> Compiler<'a> {
         };
         let exact = names_session(origins, "s", column, id, false, &mut numbered);
         let prefix = names_session(origins, "s", column, id, true, &mut numbered);
-        self.id_checks.push(IdCheck {
+        self.check_id(IdCheck {
             word: id.to_owned(),
             reference,
             sql: format!(
@@ -694,6 +695,12 @@ impl<'a> Compiler<'a> {
         })
     }
 
+    /// Has the reader look for what a session reference names. A condition
+    /// compiled again, to explain the answer, is one check.
+    fn check_id(&mut self, check: IdCheck) {
+        super::combine::join(&mut self.id_checks, &mut vec![check]);
+    }
+
     /// `column` is the ID of the one session that states it has the page.
     fn declared_url(&mut self, column: &str, url: &str) -> String {
         let of = |url: &str| {
@@ -702,7 +709,7 @@ impl<'a> Compiler<'a> {
                  WHERE u.url = {url}"
             )
         };
-        self.id_checks.push(IdCheck {
+        self.check_id(IdCheck {
             word: url.to_owned(),
             reference: true,
             sql: format!("{} LIMIT 5", of("?1")),

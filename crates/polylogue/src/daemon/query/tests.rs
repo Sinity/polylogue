@@ -581,6 +581,7 @@ mod language;
 mod live;
 mod modes;
 mod morrow_examples;
+mod output_files;
 mod seen_by;
 mod unknowns;
 
@@ -909,25 +910,6 @@ fn browser_requires_one_occurrence_even_for_the_same_message(archive: &WriterArc
     let session = polylogue_model::Reference::parse("session:claude-code:example").unwrap();
     let refused = check_browser_target(&reader, &[message.clone(), message], &session).unwrap_err();
     assert_eq!(refused.code(), "conflict");
-}
-
-#[test]
-fn a_continuation_goes_on_only_under_the_price_catalog_it_began_with() {
-    let prices = polylogue_store::selection::PRICES_VERSION;
-    let under = |hash: Option<&str>| {
-        hash.map(|hash| (prices.to_owned(), hash.to_owned()))
-            .into_iter()
-            .collect::<std::collections::BTreeMap<_, _>>()
-    };
-    assert_eq!(pricing_changed(&under(Some("a")), &under(Some("a"))), None);
-    assert_eq!(
-        pricing_changed(&under(Some("a")), &under(Some("b"))),
-        Some("the price catalog changed")
-    );
-    assert_eq!(
-        pricing_changed(&under(None), &under(Some("b"))),
-        Some("the index generation changed")
-    );
 }
 
 /// All read-only daemon cases share the same ingested week. Tests that

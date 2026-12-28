@@ -5,6 +5,7 @@
 /// Points checked by the store, engine and application.
 #[cfg(any(test, feature = "faults"))]
 pub const DECLARED_POINTS: &[&str] = &[
+    "archive.accept_writes",
     "archive.file_ready",
     "archive.step",
     "assets.install",
@@ -82,6 +83,11 @@ pub const DECLARED_POINTS: &[&str] = &[
     "write.user",
     "write.user_owned",
     "write.user_queued",
+    "pack.blobs",
+    "pack.blobs_stored",
+    "pack.records",
+    "pack.restored",
+    "pack.sealed",
 ];
 
 /// What an armed point does when reached.

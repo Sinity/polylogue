@@ -273,7 +273,14 @@ fn varied_entries() -> Vec<IndexEntry> {
             _ => None,
         };
         if let Some(kind) = event {
-            out.push(event_entry(&format!("e{index}"), kind, None, 40, vec![]));
+            out.push(event_entry(
+                &format!("e{index}"),
+                kind,
+                None,
+                40,
+                crate::BlobHash::of(b""),
+                vec![],
+            ));
         }
     }
     out

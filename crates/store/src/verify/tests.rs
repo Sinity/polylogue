@@ -43,7 +43,7 @@ impl Stored {
                 path: format!("/home/op/{input}"),
                 path_bytes: format!("/home/op/{input}").into_bytes(),
                 facts: None,
-                seen_at_ms: 1,
+                seen_at_ms: 0,
                 import: None,
                 container: None,
                 database: None,

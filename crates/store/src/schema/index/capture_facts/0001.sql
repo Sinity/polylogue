@@ -7,9 +7,8 @@
 
 -- One input's activity time (the newest of its files'
 -- modification times, or for an import of an export the newest message time
--- its scan found), for newest-first
--- catch-up (was archive.db `replay_order`, kept by triggers there; now
--- written by catch-up as it takes in inputs.db commits).
+-- its scan found), for newest-first catch-up. Catch-up writes it as it takes
+-- in inputs.db commits.
 CREATE TABLE catch_up_order (
   input             TEXT PRIMARY KEY,
   format            TEXT NOT NULL,
@@ -29,8 +28,32 @@ CREATE TABLE side_file (
   input             TEXT PRIMARY KEY,        -- inputs.db input.id
   origin            TEXT NOT NULL,           -- the tool whose file it is ('claude-code'), or the input's origin
   kind              TEXT NOT NULL,           -- polylogue_sources::locations::SideKind, e.g. 'tool output'
-  session_id        TEXT                     -- '<origin>:<native id>' as session.id spells it
+  session_id        TEXT,                    -- '<origin>:<native id>' as session.id spells it
+  file              TEXT,                    -- a tool output's '<session_id>/<file name>'; NULL: another kind, or no session
+  revision          INTEGER                  -- of a row with a file: its newest inputs.db revision when taken in
 ) STRICT, WITHOUT ROWID;
+CREATE INDEX side_file_file ON side_file(file) WHERE file IS NOT NULL;
+-- The search entries of the results that name a file follow its bytes.
+CREATE TRIGGER side_file_added AFTER INSERT ON side_file WHEN NEW.file IS NOT NULL BEGIN
+  UPDATE output_file SET state = iif(EXISTS(
+      SELECT 1 FROM side_file s WHERE s.file = output_file.file AND s.revision IS NOT NULL),
+      'waiting', 'absent')
+    WHERE file = NEW.file;
+  INSERT INTO output_pending(text_id, wanted)
+    SELECT DISTINCT text_id, 1 FROM output_file WHERE file = NEW.file AND text_id IS NOT NULL
+    ON CONFLICT (text_id) DO UPDATE SET wanted = 1;
+END;
+CREATE TRIGGER side_file_changed AFTER UPDATE OF file, revision ON side_file
+WHEN OLD.file IS NOT NEW.file OR OLD.revision IS NOT NEW.revision BEGIN
+  UPDATE output_file SET state = iif(EXISTS(
+      SELECT 1 FROM side_file s WHERE s.file = output_file.file AND s.revision IS NOT NULL),
+      'waiting', 'absent')
+    WHERE file IN (OLD.file, NEW.file);
+  INSERT INTO output_pending(text_id, wanted)
+    SELECT DISTINCT text_id, 1 FROM output_file
+    WHERE file IN (OLD.file, NEW.file) AND text_id IS NOT NULL
+    ON CONFLICT (text_id) DO UPDATE SET wanted = 1;
+END;
 CREATE INDEX side_file_session ON side_file(session_id) WHERE session_id IS NOT NULL;
 CREATE INDEX side_file_kind ON side_file(origin, kind);
 

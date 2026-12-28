@@ -481,3 +481,54 @@ fn relations_read_in_coordinate_order_whatever_was_stored_first() {
     // The remaining statement gives the same visible relation in the same place.
     assert_eq!(relationship_version(&w), before);
 }
+
+/// Spawn links without a call take their numbers in the order they arrive.
+/// The rows that carry such a number are compared by the link they stand
+/// for, so two arrival orders give the same index.
+#[test]
+fn spawn_links_numbered_in_another_order_compare_as_the_same_index() {
+    let stored_in = |parents: [&str; 2]| {
+        let w = test_archive();
+        for parent in parents {
+            let child = format!("{parent}-child");
+            let mut reading = batch(
+                parent,
+                Route::Live,
+                0,
+                vec![row(
+                    0,
+                    text_message(&format!("{parent}-m"), parent, Role::User, "hello", None),
+                )],
+                &[parent, &child],
+            );
+            reading.parse[0].output.links.push(polylogue_model::Link {
+                kind: LinkKind::Spawn,
+                ..relation(parent, &child)
+            });
+            w.store_reading(reading, Some(&SOURCE_RECORD)).unwrap();
+        }
+        assert!(w.writer.flush().unwrap().errors.is_empty());
+        w
+    };
+    let numbers = |w: &TestArchive| -> Vec<(String, i64)> {
+        crate::archive::open_read(&w.archive.index_db())
+            .unwrap()
+            .prepare("SELECT parent_id, link FROM spawn_card ORDER BY parent_id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    let (one, other) = (stored_in(["a", "b"]), stored_in(["b", "a"]));
+    let (first, second) = (numbers(&one), numbers(&other));
+    assert_eq!(first.len(), 2);
+    assert_ne!(first, second, "the two orders number the links differently");
+    let compared =
+        crate::index_rows::compare(&one.archive.index_db(), &other.archive.index_db(), 5).unwrap();
+    assert!(
+        compared.differences.is_empty(),
+        "{:?}",
+        compared.differences
+    );
+}

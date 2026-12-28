@@ -1,6 +1,7 @@
 //! How a test states one step of an input: what changed, and the rows a
 //! parse of it gave. The archive gets the [`Store`] it amounts to, found
 //! from what is stored, and the index the [`Parsed`] rows.
+use crate::input_rows::EntryNumber;
 use crate::read::RevisionPoint;
 use crate::staging::{Op, PreparedBody, PreparedBytes, Store};
 use crate::writer::{ParseCheckpoint, ParsePart, Parsed};
@@ -138,6 +139,7 @@ impl crate::archive::writer::ArchiveSender {
         let archive = self.location();
         let conn = crate::index::file::archive_sources(&archive.paths)?;
         let mut heads = HashMap::<String, Option<RevisionPoint>>::new();
+        let mut newest = HashMap::<String, i64>::new();
         let mut steps = Vec::new();
         for PreparedBatch {
             batch,
@@ -228,17 +230,25 @@ impl crate::archive::writer::ArchiveSender {
                     (Op::Replace { over, first, body }, batch.observation)
                 }
             };
+            // Later steps of the unit name what this one makes.
+            let newest = match newest.entry(batch.input.id.clone()) {
+                std::collections::hash_map::Entry::Occupied(known) => known.into_mut(),
+                std::collections::hash_map::Entry::Vacant(new) => {
+                    new.insert(EntryNumber::newest(&conn, &batch.input.id)?)
+                }
+            };
+            *newest = EntryNumber::number(*newest, seen.as_ref().map(|seen| seen.seen_at_ms));
+            let number = *newest;
             if let Op::Append { to, body, .. } = &op {
                 heads.insert(
                     batch.input.id.clone(),
                     Some(RevisionPoint {
-                        number: to.number + i64::from(seen.is_some()),
+                        number,
                         chain: to.chain,
                         length: to.length + body.len(),
                     }),
                 );
             } else if let Op::Replace { body, .. } = &op {
-                let number = stored.map_or(1, |head| head.number + 1);
                 heads.insert(
                     batch.input.id.clone(),
                     Some(RevisionPoint {

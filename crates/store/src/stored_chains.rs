@@ -125,10 +125,6 @@ const READS: &str = "CASE WHEN pl_reads(reading.format, NULL) THEN 1
 /// `?1` through `?2` changed: chains added or made longer, and those of an
 /// input the commits observed or imported again, which can change how all of
 /// its chains are read.
-///
-/// A revision made longer by a later commit keeps the commit that added it,
-/// so the bytes added are found by their extents; an empty chain has no
-/// extent and is found by its revision.
 fn chains_of_commits() -> String {
     format!(
         "WITH changed AS MATERIALIZED (
@@ -137,9 +133,6 @@ fn chains_of_commits() -> String {
              FROM (
                  SELECT input, chain, length AS stored, kind = 'imported' AS imported
                  FROM inputs.revision WHERE commit_number > ?1 AND commit_number <= ?2
-                 UNION ALL
-                 SELECT input, chain, chain_offset + length, 0
-                 FROM inputs.extent WHERE commit_number > ?1 AND commit_number <= ?2
                  UNION ALL
                  SELECT known.input, known.chain, known.stored, 0 FROM (
                      SELECT input FROM inputs.observation WHERE commit_number > ?1 AND commit_number <= ?2

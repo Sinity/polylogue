@@ -314,6 +314,27 @@ impl Reader<'_> {
             .map(Some)
     }
 
+    /// The text a search read of the result in `block`, when it is more than
+    /// the `part` the transcript holds.
+    pub(crate) fn whole_output(&self, block: i64, part: &str) -> Result<Option<String>> {
+        let conn = self.conn()?;
+        let named: Option<i64> = conn.value(
+            "SELECT text_id FROM output_file WHERE block_pk = ?1",
+            [block],
+        )?;
+        let Some(source) = named
+            .map(|text| crate::text_rows::entry_source(conn, text))
+            .transpose()?
+            .flatten()
+            .filter(crate::text_rows::EntrySource::has_file)
+        else {
+            return Ok(None);
+        };
+        let (text, _) =
+            crate::text_rows::whole_output(Some(&self.pool.archive), &source, part.to_owned())?;
+        Ok(Some(text))
+    }
+
     /// One selected original call or result position. An unavailable
     /// or orphan result stays absent; only current shown blocks are read.
     /// The caller releases this pair before preparing another call's payload.

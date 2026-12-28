@@ -54,7 +54,11 @@ pub(crate) fn of(
         .into_iter()
         .filter(|problem| Some(problem.as_str()) != figures)
         .collect();
-    let (state, words) = state(status, &problems);
+    let (state, mut words) = state(status, &problems);
+    // Beside whatever else is said, on every client.
+    if status.writes_held.is_some() {
+        words.push_str(" · authored writes held");
+    }
     let mut headline = Headline {
         state,
         words,

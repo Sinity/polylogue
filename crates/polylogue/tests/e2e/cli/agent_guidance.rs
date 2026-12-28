@@ -88,103 +88,100 @@ fn help_runs_offline_and_the_daemon_serves_the_full_manual() {
     );
 }
 
+/// The hook's real limit, from the start of its process: a daemon that
+/// takes the request and never answers leaves Gemini the notice, and is
+/// told of no delivery. On a busy host the hook may not get as far as the
+/// daemon; its answer is the same. What a daemon's answer becomes is
+/// checked where the hook's time can be given
+/// (`daemon_answers_reach_gemini`, in the hook's own tests).
 #[test]
-fn gemini_start_and_prompt_events_request_context_through_respond() {
-    for (event, payload, delivery_event, expected) in [
-        (
-            "SessionStart",
-            json!({"session_id":"current","cwd":"/synthetic/project","source":"resume"}),
-            "resume",
-            json!({"steps":[{"verb":"brief", "cwd":"/synthetic/project","for":"gemini-cli:current","source":"resume"}]}),
-        ),
-        (
-            "BeforeAgent",
-            json!({"session_id":"current","prompt":"Continue https://chatgpt.com/c/previous and inspect src/parser.rs"}),
-            "session_brief",
-            json!({"steps":[{"verb":"brief", "mentions":["session:chatgpt:previous"], "for":"gemini-cli:current"}]}),
-        ),
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let archive = dir.path().join("archive");
-        std::fs::create_dir(&archive).unwrap();
-        let socket = crate::Fixture::under(dir.path()).socket();
-        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
-        let listener = UnixListener::bind(socket).unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut line = String::new();
-            BufReader::new(&stream).read_line(&mut line).unwrap();
-            let request: Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(request["operation"], "rows");
-            assert_eq!(request["arguments"], expected);
-            assert!(
-                request["request_id"]
-                    .as_str()
-                    .is_some_and(|id| !id.is_empty())
-            );
-            // Capture and preparation spend the same entry deadline as this request.
-            assert!(
-                request["deadline"]
-                    .as_u64()
-                    .is_some_and(|milliseconds| (1..1_500).contains(&milliseconds)),
-                "{request}"
-            );
-            let delivery = format!("{}-1", request["request_id"].as_str().unwrap());
-            let prepared = json!({
-                "event": delivery_event,
-                "empty": false,
-                "text": "Synthetic context",
-                "refs": [],
-                "left_out": [],
-            });
-            let answer = command_surface::Answer::ok(json!({
-                "kind":"steps", "reply":{"resolved":null, "steps":[{
-                    "verb":"brief", "request_id":delivery,
-                    "outcome":{"status":"done", "reply":{"kind":"brief", "reply":{
-                        "delivery":delivery, "prepared":prepared
-                    }}}
-                }]}
-            }));
-            write!(
-                stream,
-                "event: answer\ndata: {}\n\n",
-                serde_json::to_string(&answer).unwrap()
-            )
-            .unwrap();
-            let (mut stream, _) = listener.accept().unwrap();
-            line.clear();
-            BufReader::new(&stream).read_line(&mut line).unwrap();
-            let request: Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(request["operation"], "internal delivery-event");
-            assert_eq!(request["arguments"]["delivery"], delivery);
-            assert_eq!(request["arguments"]["outcome"], "delivered");
-            write!(
-                stream,
-                "event: answer\ndata: {}\n\n",
-                serde_json::to_string(&command_surface::Answer::ok(json!({}))).unwrap()
-            )
-            .unwrap();
+fn a_daemon_that_never_answers_leaves_gemini_the_timeout_notice() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("archive")).unwrap();
+    let socket = crate::Fixture::under(dir.path()).socket();
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let listener = UnixListener::bind(socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let ended = AtomicBool::new(false);
+    let (requests, out, took) = std::thread::scope(|scope| {
+        // Holds each connection until the hook leaves it. Ends with the hook.
+        let silent = scope.spawn(|| -> std::io::Result<Vec<String>> {
+            let mut requests = Vec::new();
+            loop {
+                let last = ended.load(Ordering::Acquire);
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false)?;
+                        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+                        let mut request = String::new();
+                        BufReader::new(stream).read_to_string(&mut request)?;
+                        // Its time can run out before it has asked.
+                        if !request.is_empty() {
+                            requests.push(request);
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if last {
+                            return Ok(requests);
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
         });
-        let mut child = crate::command(dir.path())
-            .args(["internal", "hook", event, "--harness", "gemini-cli"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(&serde_json::to_vec(&payload).unwrap())
-            .unwrap();
-        let out = child.wait_with_output().unwrap();
-        assert!(out.status.success(), "{out:?}");
-        assert_eq!(
-            gemini_hook_output(&out),
-            json!({"hookSpecificOutput":{"hookEventName":event,"additionalContext":"Synthetic context"}})
+        let started = Instant::now();
+        let hook = || -> std::io::Result<Output> {
+            let mut child = crate::command(dir.path())
+                .args([
+                    "internal",
+                    "hook",
+                    "SessionStart",
+                    "--harness",
+                    "gemini-cli",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            let payload =
+                json!({"session_id":"current","cwd":"/synthetic/project","source":"resume"});
+            let mut stdin = child.stdin.take().ok_or(std::io::ErrorKind::BrokenPipe)?;
+            let written = stdin.write_all(payload.to_string().as_bytes());
+            drop(stdin);
+            let out = child.wait_with_output()?;
+            written.map(|()| out)
+        };
+        let out = hook();
+        let took = started.elapsed();
+        ended.store(true, Ordering::Release);
+        (silent.join(), out, took)
+    });
+    let requests = requests.unwrap().unwrap();
+    let out = out.unwrap();
+    assert_eq!(
+        gemini_hook_output(&out),
+        json!({"hookSpecificOutput":{
+            "hookEventName":"SessionStart",
+            "additionalContext":"Polylogue context timed out; continue with the current task and local instructions."
+        }}),
+        "{out:?}"
+    );
+    assert!(
+        took >= Duration::from_millis(1_400),
+        "gave up after {took:?}"
+    );
+    assert!(requests.len() <= 1, "{requests:?}");
+    for request in requests {
+        let request: Value = serde_json::from_str(&request).unwrap();
+        assert_eq!(request["operation"], "rows");
+        assert!(
+            request["deadline"]
+                .as_u64()
+                .is_some_and(|milliseconds| (1..1_500).contains(&milliseconds)),
+            "{request}"
         );
-        server.join().unwrap();
     }
 }
 

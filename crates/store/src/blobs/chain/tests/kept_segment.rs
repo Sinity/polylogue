@@ -17,8 +17,8 @@ fn archive() -> (Fixture, Placed) {
     )
     .unwrap();
     tx.execute(
-        "INSERT INTO inputs.revision(input,number,kind,chain,length,commit_number)
-         VALUES ('input',2,'rewritten',2,?1,2)",
+        "INSERT INTO inputs.revision(input,number,kind,chain,length,recorder,sequence,commit_number)
+         VALUES ('input',2,'rewritten',2,?1,1,2,2)",
         [length(&placed.edited) as i64],
     )
     .unwrap();

@@ -55,7 +55,14 @@ fn whole(session: &str, entries: &[IndexEntry]) -> CompositionPart {
 
 fn compacted() -> Vec<IndexEntry> {
     let mut out = entries("one", 3);
-    out.push(event_entry("boundary", "compaction", None, 10, Vec::new()));
+    out.push(event_entry(
+        "boundary",
+        "compaction",
+        None,
+        10,
+        crate::BlobHash::of(b""),
+        Vec::new(),
+    ));
     let mut summary = message("one", 99, Role::User);
     summary.prompt_kind = Some(PromptKind::CompactionSummary);
     out.extend(message_entries(&summary, &[0], MessagePlace::default()));
@@ -132,7 +139,14 @@ fn replacement_history_in_the_boundary_makes_the_context_incomplete() {
 #[test]
 fn an_incomplete_newest_boundary_never_falls_back_to_an_older_summary() {
     let mut entries = compacted();
-    entries.push(event_entry("second", "compaction", None, 10, Vec::new()));
+    entries.push(event_entry(
+        "second",
+        "compaction",
+        None,
+        10,
+        crate::BlobHash::of(b""),
+        Vec::new(),
+    ));
     entries.extend(message_entries(
         &message("one", 9, Role::User),
         &[0],
@@ -216,6 +230,7 @@ fn a_microcompaction_removes_the_results_it_names_before_it() {
         "microcompaction",
         None,
         10,
+        crate::BlobHash::of(b""),
         boundary.removed_calls,
     ));
     // A later result with a cleared ID is not removed by an earlier event.
@@ -238,7 +253,14 @@ fn a_microcompaction_removes_the_results_it_names_before_it() {
 #[test]
 fn compaction_keeps_later_messages_in_recorded_order() {
     let mut source = entries("kept", 3);
-    let mut boundary = event_entry("boundary", "compaction", None, 10, Vec::new());
+    let mut boundary = event_entry(
+        "boundary",
+        "compaction",
+        None,
+        10,
+        crate::BlobHash::of(b""),
+        Vec::new(),
+    );
     boundary.compaction = Some(crate::CompactionBoundary {
         kept: vec![
             message("kept", 2, Role::User).id,
@@ -288,7 +310,14 @@ fn compaction_keeps_later_messages_in_recorded_order() {
 #[test]
 fn a_listed_kept_message_does_not_hide_the_kept_range() {
     let mut source = entries("kept", 3);
-    let mut boundary = event_entry("boundary", "compaction", None, 10, Vec::new());
+    let mut boundary = event_entry(
+        "boundary",
+        "compaction",
+        None,
+        10,
+        crate::BlobHash::of(b""),
+        Vec::new(),
+    );
     boundary.compaction = Some(crate::CompactionBoundary {
         kept: vec![message("kept", 2, Role::User).id],
         kept_range: Some(crate::KeptRange {

@@ -257,8 +257,17 @@ pub struct Attachment {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_type: Option<String>,
+    /// The length of the stored body; until that is stored, as stated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
+    /// The size the source states, where a record shows another in `size` or
+    /// the named body is not stored; null where the source states none.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub stated_size: Option<Option<u64>>,
     /// The bytes, when they were inline or found on disk and stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blob: Option<BlobHash>,
@@ -274,7 +283,21 @@ pub struct Attachment {
     pub direction: AttachmentDirection,
 }
 
+/// A field that is there, also when it is null.
+fn present<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<Option<u64>>, D::Error> {
+    Option::deserialize(value).map(Some)
+}
+
 impl Attachment {
+    /// The attachment as its source states it, without what a record adds.
+    pub fn stated(&self) -> Self {
+        let mut stated = self.clone();
+        if let Some(size) = stated.stated_size.take() {
+            stated.size = size;
+        }
+        stated
+    }
+
     /// The block a file makes by its media type: an image when the type
     /// says so, else a file.
     pub fn into_block(self) -> Block {

@@ -35,7 +35,7 @@ impl Operation for RebuildIndex {
         Ok(Policy {
             bound: ReadTimeLimit::CallerOnly,
             class: ConnectionClass::Background,
-            ..Policy::WRITE
+            ..Policy::DERIVED_WRITE
         })
     }
 
@@ -59,6 +59,36 @@ impl Operation for RebuildIndex {
             Ok(Err(failure)) => Ok(error(polylogue_model::Code::Io, failure)),
             Err(_) => Ok(loop_stopped()),
         }
+    }
+}
+
+/// The operator's one action that has a held archive take authored writes.
+pub(crate) struct AcceptWrites;
+impl Operation for AcceptWrites {
+    type Arguments = protocol::NoArguments;
+    type Reply = protocol::status::WritesAccepted;
+    const PRINT: fn(&Self::Reply, TextStyle) -> String = print::writes_accepted;
+
+    fn policy(_: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
+        Ok(Policy::DERIVED_WRITE)
+    }
+
+    fn run(_: Self::Arguments, call: &Call<'_>) -> Result<Answer<Self::Reply>, Failure> {
+        if call.invocation.authorship.author != polylogue_model::Author::Operator {
+            return Err(polylogue_model::Reason::AcceptWritesNeedsOperator {}.into());
+        }
+        let daemon = call.daemon;
+        let were_held = daemon
+            .archive
+            .accept_authored_writes(|| super::start::resume_acts(daemon))?;
+        if were_held {
+            // The loop applies the markers it left; `status` drops the hold.
+            if let Ok(sender) = daemon.loop_tx.lock() {
+                sender.send(polylogue_engine::LoopMsg::Changed).ok();
+            }
+            daemon.status.changed();
+        }
+        Ok(Answer::ok(protocol::status::WritesAccepted { were_held }))
     }
 }
 
@@ -510,7 +540,7 @@ impl Operation for AssistantEvent {
                 "storing an assistant event requires the local producer",
             ));
         }
-        Ok(Policy::WRITE)
+        Ok(Policy::DERIVED_WRITE)
     }
 
     fn run(frame: Self::Arguments, call: &Call<'_>) -> Result<Answer<Self::Reply>, Failure> {
@@ -538,6 +568,64 @@ impl Operation for AssistantEvent {
     }
 }
 
+pub(crate) struct Pack;
+impl Operation for Pack {
+    type Arguments = protocol::pack::Arguments;
+    type Reply = protocol::pack::Written;
+    const PRINT: fn(&Self::Reply, TextStyle) -> String = crate::print::pack;
+
+    /// It reads the whole archive, at idle priority and with no deadline
+    /// but the caller's.
+    fn policy(_: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
+        Ok(Policy {
+            bound: ReadTimeLimit::CallerOnly,
+            class: ConnectionClass::Background,
+            ..Policy::READ
+        })
+    }
+
+    fn run(arguments: Self::Arguments, call: &Call<'_>) -> Result<Answer<Self::Reply>, Failure> {
+        let file = call.path(&arguments.file, "pack path")?;
+        if file.exists() {
+            return Err(Failure::bad_request(format!(
+                "{} exists; name a new file",
+                file.display()
+            )));
+        }
+        let selection = polylogue_store::pack::Selection {
+            since: arguments
+                .since
+                .iter()
+                .map(|path| call.path(path, "pack path"))
+                .collect::<Result<_, _>>()?,
+            ..polylogue_store::pack::Selection::default()
+        };
+        let d = call.daemon;
+        let written = d.requests.background().and_then(|_turn| {
+            d.archive.export_pack(
+                &file,
+                &selection,
+                crate::protocol::wire::revision().unwrap_or("not recorded"),
+                d.clock.now_ms(),
+                &|| {
+                    d.requests.idle()?;
+                    call.limit.check()
+                },
+            )
+        });
+        Ok(match written {
+            Ok(written) => Answer::ok(protocol::pack::Written {
+                file,
+                pack: written.pack,
+                bytes: written.bytes,
+                records: written.counts,
+                omissions: written.omissions.iter().map(ToString::to_string).collect(),
+            }),
+            Err(error) => store_error(&error),
+        })
+    }
+}
+
 pub(crate) struct Import;
 impl Operation for Import {
     type Arguments = protocol::import::Arguments;
@@ -549,7 +637,7 @@ impl Operation for Import {
         if arguments.provider().is_none() {
             return Ok(Policy {
                 class: ConnectionClass::Background,
-                ..Policy::WRITE
+                ..Policy::DERIVED_WRITE
             });
         }
         let mut policy = if arguments.job.is_some() && !arguments.cancel {
@@ -868,7 +956,7 @@ impl Operation for Embed {
     /// A confirmed build writes vectors; a preview reads.
     fn policy(arguments: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
         Ok(if arguments.yes {
-            Policy::WRITE
+            Policy::DERIVED_WRITE
         } else {
             Policy::READ
         })
@@ -1204,7 +1292,7 @@ impl Operation for Recompute {
         Ok(Policy {
             bound: ReadTimeLimit::CallerOnly,
             class: ConnectionClass::Background,
-            ..Policy::WRITE
+            ..Policy::DERIVED_WRITE
         })
     }
     fn run(arguments: Self::Arguments, call: &Call<'_>) -> Result<Answer<AgainReply>, Failure> {
@@ -1253,7 +1341,7 @@ impl Operation for Reparse {
         Ok(Policy {
             bound: ReadTimeLimit::CallerOnly,
             class: ConnectionClass::Background,
-            ..Policy::WRITE
+            ..Policy::DERIVED_WRITE
         })
     }
     fn run(arguments: Self::Arguments, call: &Call<'_>) -> Result<Answer<AgainReply>, Failure> {

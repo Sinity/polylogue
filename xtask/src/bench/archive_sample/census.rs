@@ -53,6 +53,8 @@ pub struct Input {
     pub origin: String,
     /// The sum over its chains of each chain's longest revision.
     pub logical_bytes: u64,
+    /// Steps that stored bytes or returned to earlier ones. A file longer than
+    /// one stored part has one for each part.
     pub revisions: u64,
     pub chains: u64,
     /// Compressed as stored by its source (a zstd file).
