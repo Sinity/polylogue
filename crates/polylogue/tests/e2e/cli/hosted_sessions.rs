@@ -63,7 +63,7 @@ fn a_transcript_copied_out_of_a_cloud_vm_opens_by_its_page_and_shows_it() {
     for name in [".credentials.json", ".claude.json", "sessions/371.demo.key"] {
         write(&copied.join(name), "{\"token\":\"synthetic-secret\"}");
     }
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
 
     let report = import(&env, &copied);
     let mut imported = report.imported.clone();
@@ -120,7 +120,7 @@ fn a_link_or_a_pointer_to_a_cloud_run_makes_no_session_of_it() {
         &project.join("local/remote-agents/r1.meta.json"),
         &format!("{{\"url\":\"{PAGE}\"}}"),
     );
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
 
     assert_eq!(sessions(&env, "sessions"), ["claude-code:local"]);
     let found = cli(&env, &["--json", PAGE]);
