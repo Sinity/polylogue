@@ -306,8 +306,9 @@ fn transcript(w: &WriterArchive, session: &str) -> Vec<(String, String)> {
 /// answer is the transcript of an archive that only ever saw the result.
 #[test]
 fn a_transcript_after_more_of_it_changed() {
-    const LENGTH: u64 = 1_000;
-    let first = |size: u64| (LENGTH - size) / 2;
+    // A change of more prompts takes a longer session, never a smaller size.
+    let length = |size: u64| size.max(1_000);
+    let first = |size: u64| (length(size) - size) / 2;
     let text = |n: u64, size: u64| {
         if (first(size)..first(size) + size).contains(&n) {
             "another question"
@@ -317,16 +318,15 @@ fn a_transcript_after_more_of_it_changed() {
     };
     let linear = Family {
         name: "transcript.changed",
-        size: "prompts changed of 1,000",
+        size: "prompts changed, of 1,000 or as many as change",
         costs: LINEAR,
     };
     let run = |size: u64, work: &mut Work, missed: u64, whole: bool| {
-        // The larger sizes change every prompt there is.
-        let size = size.min(LENGTH);
         crate::activity::enable_writer_profile();
         let mut w = WriterArchive::new();
-        let all =
-            |of: &dyn Fn(u64) -> &'static str| (0..LENGTH).flat_map(|n| prompt(n, of(n))).collect();
+        let all = |of: &dyn Fn(u64) -> &'static str| {
+            (0..length(size)).flat_map(|n| prompt(n, of(n))).collect()
+        };
         w.write("s", all(&|_| "a question"));
         w.restart();
         count(&mut w, work, |w| {

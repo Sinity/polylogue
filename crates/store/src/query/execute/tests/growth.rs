@@ -2,7 +2,7 @@
 //! The generator says which sessions are the newest.
 use super::*;
 use crate::fixture::writer::many_sessions;
-use polylogue_growth::{Control, Fails, Family, Growth, INSTRUCTIONS, Work};
+use polylogue_growth::{ALLOCATED, Control, Fails, Family, Growth, INSTRUCTIONS, Work};
 
 const STEPS: &str = "sqlite_steps";
 const PAGE: u64 = 10;
@@ -137,7 +137,7 @@ fn compiling_a_query_of_many_conditions() {
     let family = Family {
         name: "query.compile",
         size: "conditions",
-        costs: &[(INSTRUCTIONS, Growth::Linear)],
+        costs: &[(INSTRUCTIONS, Growth::Linear), (ALLOCATED, Growth::Linear)],
     };
     let once = |size, first, work: &mut Work| {
         conditions(size, first, work, |work, text, options, _| {
@@ -149,7 +149,7 @@ fn compiling_a_query_of_many_conditions() {
         &[
             Control {
                 name: "compiles it again for every ten conditions",
-                fails: Fails::Grows(INSTRUCTIONS),
+                fails: Fails::Grows(ALLOCATED),
                 run: &|size, work| {
                     conditions(size, 0, work, |work, text, options, _| {
                         work.measure(|| {
@@ -170,37 +170,42 @@ fn compiling_a_query_of_many_conditions() {
     );
 }
 
-#[test]
-fn preparing_the_statement_of_many_conditions() {
-    let family = Family {
-        name: "query.prepare",
-        size: "conditions",
-        costs: &[(INSTRUCTIONS, Growth::Linear)],
-    };
-    let prepared = |size: u64, first, times: u64, work: &mut Work| {
-        conditions(size, first, work, |work, text, options, conn| {
-            let program = compiled(text, options);
-            work.measure(|| {
-                for _ in 0..times {
-                    std::hint::black_box(conn.prepare(&program.statements.selected).unwrap());
-                }
+/// Families that only the instructions can judge (docs/testing.md).
+mod by_instructions {
+    use super::*;
+
+    #[test]
+    fn preparing_the_statement_of_many_conditions() {
+        let family = Family {
+            name: "query.prepare",
+            size: "conditions",
+            costs: &[(INSTRUCTIONS, Growth::Linear)],
+        };
+        let prepared = |size: u64, first, times: u64, work: &mut Work| {
+            conditions(size, first, work, |work, text, options, conn| {
+                let program = compiled(text, options);
+                work.measure(|| {
+                    for _ in 0..times {
+                        std::hint::black_box(conn.prepare(&program.statements.selected).unwrap());
+                    }
+                });
+                program
             });
-            program
-        });
-    };
-    family.check(
-        |size, work| prepared(size, 0, 1, work),
-        &[
-            Control {
-                name: "prepares it again for every ten conditions",
-                fails: Fails::Grows(INSTRUCTIONS),
-                run: &|size, work| prepared(size, 0, 1 + size / 10, work),
-            },
-            Control {
-                name: "leaves the first condition out",
-                fails: Fails::Answers,
-                run: &|size, work| prepared(size, 1, 1, work),
-            },
-        ],
-    );
+        };
+        family.check(
+            |size, work| prepared(size, 0, 1, work),
+            &[
+                Control {
+                    name: "prepares it again for every ten conditions",
+                    fails: Fails::Grows(INSTRUCTIONS),
+                    run: &|size, work| prepared(size, 0, 1 + size / 10, work),
+                },
+                Control {
+                    name: "leaves the first condition out",
+                    fails: Fails::Answers,
+                    run: &|size, work| prepared(size, 1, 1, work),
+                },
+            ],
+        );
+    }
 }

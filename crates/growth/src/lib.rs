@@ -12,13 +12,17 @@
 //! figures (docs/testing.md).
 //!
 //! Only counts are judged. Time depends on the host and is reported.
+//!
+//! A family that only [`INSTRUCTIONS`] can judge stands in the module
+//! `growth::by_instructions`. On a host that does not count them it fails as
+//! not measured, so a run there leaves that module out by name.
 
 mod counters;
 mod report;
 #[cfg(test)]
 mod tests;
 
-pub use counters::{Allocations, Counted, count, held, peak};
+pub use counters::{Allocations, Counted, count, counts_instructions, held, peak};
 pub use report::{Problem, Report, Sample};
 
 use std::collections::BTreeMap;
@@ -52,7 +56,7 @@ pub const ALLOWANCE: f64 = 0.25;
 pub const MORE: f64 = 1.15;
 
 /// The user instructions of the measured part. Not every host counts them:
-/// a family that can names a second cost.
+/// a family that can names a second cost, which its controls fail by.
 pub const INSTRUCTIONS: &str = "instructions";
 /// Bytes the measured part allocated, in a binary with [`Allocations`].
 pub const ALLOCATED: &str = "allocated_bytes";
@@ -83,6 +87,16 @@ pub enum Fails {
     CostsMore(&'static str),
     /// Its answer is wrong.
     Answers,
+}
+
+impl Fails {
+    /// The cost that rejects it.
+    fn by(self) -> Option<&'static str> {
+        match self {
+            Fails::Grows(cost) | Fails::CostsMore(cost) => Some(cost),
+            Fails::Answers => None,
+        }
+    }
 }
 
 /// What a run of one size records.
@@ -151,6 +165,15 @@ pub fn sizes() -> Vec<u64> {
 }
 
 impl Family<'_> {
+    /// Whether nothing but the instructions shows that the operation, or a
+    /// control, takes too much.
+    fn needs_instructions(&self, controls: &[Control<'_>]) -> bool {
+        self.costs.iter().all(|(cost, _)| *cost == INSTRUCTIONS)
+            || controls
+                .iter()
+                .any(|control| control.fails.by() == Some(INSTRUCTIONS))
+    }
+
     /// Runs one variant at each size.
     pub fn measure(&self, sizes: &[u64], run: impl Fn(u64, &mut Work)) -> Report {
         let samples = sizes
@@ -186,10 +209,27 @@ impl Family<'_> {
         let small = self.measure(SMALL, &run);
         let sizes = sizes();
         let larger = (sizes != SMALL).then(|| self.measure(&sizes, &run));
-        let report = larger.as_ref().unwrap_or(&small);
+        let mut report = larger.unwrap_or_else(|| small.clone());
+        let by_instructions = self.needs_instructions(controls);
+        if let Some(test) = std::thread::current().name()
+            && test.contains("growth::")
+        {
+            assert_eq!(
+                test.contains("growth::by_instructions::"),
+                by_instructions,
+                "{}: the module says whether only {INSTRUCTIONS} judge a family",
+                self.name
+            );
+        }
+        if by_instructions {
+            report.require(INSTRUCTIONS);
+        }
         let mut rejected = Vec::new();
         let mut accepted = Vec::new();
         for control in controls {
+            if control.fails.by() == Some(INSTRUCTIONS) && small.not_measured(INSTRUCTIONS) {
+                continue;
+            }
             let variant = self.measure(SMALL, control.run);
             match variant.rejected_for(control.fails, &small) {
                 Some(reason) => rejected.push((control.name.to_owned(), reason)),

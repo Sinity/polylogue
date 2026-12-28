@@ -183,50 +183,6 @@ fn spawn_relations(size: u64) -> Vec<Relation> {
         .collect()
 }
 
-#[test]
-fn merging_the_statements_of_one_relation() {
-    let family = Family {
-        name: "lineage.merge",
-        size: "calls, each stated twice",
-        costs: &[(INSTRUCTIONS, Growth::Linear)],
-    };
-    family.check(
-        |size, work| {
-            let statements = spawn_statements(size);
-            let found = work.measure(|| relations(&statements));
-            work.answer(&found, &spawn_relations(size));
-        },
-        &[
-            Control {
-                name: "compares each statement with those before it",
-                fails: Fails::Grows(INSTRUCTIONS),
-                run: &|size, work| {
-                    let statements = spawn_statements(size);
-                    let found = work.measure(|| {
-                        let again = (0..statements.len()).filter(|&at| {
-                            let call = &statements[at].spawning_call;
-                            statements[..at].iter().any(|s| s.spawning_call == *call)
-                        });
-                        std::hint::black_box(again.count());
-                        relations(&statements)
-                    });
-                    work.answer(&found, &spawn_relations(size));
-                },
-            },
-            Control {
-                name: "keeps both statements of a call",
-                fails: Fails::Answers,
-                run: &|size, work| {
-                    let statements = spawn_statements(size);
-                    let mut found = work.measure(|| relations(&statements));
-                    found.extend(relations(&statements));
-                    work.answer(&found, &spawn_relations(size));
-                },
-            },
-        ],
-    );
-}
-
 const CONFLICTS: Family<'_> = Family {
     name: "lineage.conflicts",
     size: "pairs of a branch point and a call",
@@ -295,46 +251,95 @@ fn merge_and_retract(
     work.answer(&found, &conflicting_relations(size, false));
 }
 
-#[test]
-fn merging_statements_that_conflict() {
-    CONFLICTS.check(
-        |size, work| merge_and_retract(size, work, relations),
-        &[
-            Control {
-                name: "looks for what completes a statement among all of them",
-                fails: Fails::Grows(INSTRUCTIONS),
-                run: &|size, work| {
-                    merge_and_retract(size, work, |statements| {
-                        let completed = statements.iter().filter(|part| {
-                            statements.iter().any(|whole| {
-                                whole.spawning_call.is_some()
-                                    && whole.branch_point == part.branch_point
-                            })
+/// Families that only the instructions can judge (docs/testing.md).
+mod by_instructions {
+    use super::*;
+
+    #[test]
+    fn merging_the_statements_of_one_relation() {
+        let family = Family {
+            name: "lineage.merge",
+            size: "calls, each stated twice",
+            costs: &[(INSTRUCTIONS, Growth::Linear)],
+        };
+        family.check(
+            |size, work| {
+                let statements = spawn_statements(size);
+                let found = work.measure(|| relations(&statements));
+                work.answer(&found, &spawn_relations(size));
+            },
+            &[
+                Control {
+                    name: "compares each statement with those before it",
+                    fails: Fails::Grows(INSTRUCTIONS),
+                    run: &|size, work| {
+                        let statements = spawn_statements(size);
+                        let found = work.measure(|| {
+                            let again = (0..statements.len()).filter(|&at| {
+                                let call = &statements[at].spawning_call;
+                                statements[..at].iter().any(|s| s.spawning_call == *call)
+                            });
+                            std::hint::black_box(again.count());
+                            relations(&statements)
                         });
-                        std::hint::black_box(completed.count());
-                        relations(statements)
-                    });
+                        work.answer(&found, &spawn_relations(size));
+                    },
                 },
-            },
-            Control {
-                name: "keeps a statement that another completes",
-                fails: Fails::Answers,
-                run: &|size, work| {
-                    merge_and_retract(size, work, |statements| {
-                        let mut found = relations(statements);
-                        let partial = statements.iter().filter(|s| s.input_pk == 3);
-                        found.extend(partial.map(|s| Relation {
-                            branch_point: s.branch_point.clone(),
-                            spawning_call: None,
-                            copies_prefix: s.copies_prefix,
-                            evidence: s.evidence.clone(),
-                            source_chain: s.source_chain,
-                            input_pk: s.input_pk,
-                        }));
-                        found
-                    });
+                Control {
+                    name: "keeps both statements of a call",
+                    fails: Fails::Answers,
+                    run: &|size, work| {
+                        let statements = spawn_statements(size);
+                        let mut found = work.measure(|| relations(&statements));
+                        found.extend(relations(&statements));
+                        work.answer(&found, &spawn_relations(size));
+                    },
                 },
-            },
-        ],
-    );
+            ],
+        );
+    }
+
+    #[test]
+    fn merging_statements_that_conflict() {
+        CONFLICTS.check(
+            |size, work| merge_and_retract(size, work, relations),
+            &[
+                Control {
+                    name: "looks for what completes a statement among all of them",
+                    fails: Fails::Grows(INSTRUCTIONS),
+                    run: &|size, work| {
+                        merge_and_retract(size, work, |statements| {
+                            let completed = statements.iter().filter(|part| {
+                                statements.iter().any(|whole| {
+                                    whole.spawning_call.is_some()
+                                        && whole.branch_point == part.branch_point
+                                })
+                            });
+                            std::hint::black_box(completed.count());
+                            relations(statements)
+                        });
+                    },
+                },
+                Control {
+                    name: "keeps a statement that another completes",
+                    fails: Fails::Answers,
+                    run: &|size, work| {
+                        merge_and_retract(size, work, |statements| {
+                            let mut found = relations(statements);
+                            let partial = statements.iter().filter(|s| s.input_pk == 3);
+                            found.extend(partial.map(|s| Relation {
+                                branch_point: s.branch_point.clone(),
+                                spawning_call: None,
+                                copies_prefix: s.copies_prefix,
+                                evidence: s.evidence.clone(),
+                                source_chain: s.source_chain,
+                                input_pk: s.input_pk,
+                            }));
+                            found
+                        });
+                    },
+                },
+            ],
+        );
+    }
 }

@@ -44,6 +44,11 @@ pub enum Problem {
         size: u64,
         cost: &'static str,
     },
+    /// This host does not count the cost, and the family cannot be judged
+    /// without it.
+    NotMeasured {
+        cost: &'static str,
+    },
     /// Between the two largest sizes the cost grew with this exponent.
     Grows {
         cost: &'static str,
@@ -60,6 +65,9 @@ impl Display for Problem {
             Problem::NoAnswer { size } => write!(f, "size {size} compared no answer"),
             Problem::NoSample { size } => write!(f, "size {size} is missing"),
             Problem::NoCost { size, cost } => write!(f, "size {size} does not state {cost}"),
+            Problem::NotMeasured { cost } => {
+                write!(f, "not measured: this host does not count {cost}")
+            }
             Problem::Grows {
                 cost,
                 exponent,
@@ -80,6 +88,8 @@ pub struct Report {
     pub samples: Vec<Sample>,
     pub problems: Vec<Problem>,
     costs: Vec<(&'static str, Growth)>,
+    /// Costs of the family that this host does not count.
+    not_measured: Vec<&'static str>,
 }
 
 impl Report {
@@ -88,13 +98,12 @@ impl Report {
         let counts_instructions = samples
             .iter()
             .any(|sample| sample.costs.contains_key(INSTRUCTIONS));
-        let costs: Vec<_> = family
+        let (costs, left): (Vec<_>, Vec<_>) = family
             .costs
             .iter()
-            .filter(|(cost, _)| *cost != INSTRUCTIONS || counts_instructions)
             .copied()
-            .collect();
-        assert!(!costs.is_empty(), "{}: nothing can be counted", family.name);
+            .partition(|(cost, _)| *cost != INSTRUCTIONS || counts_instructions);
+        let not_measured = left.into_iter().map(|(cost, _)| cost).collect();
         let mut problems = Vec::new();
         for &size in sizes {
             let Some(sample) = samples.iter().find(|sample| sample.size == size) else {
@@ -143,6 +152,18 @@ impl Report {
             samples,
             problems,
             costs,
+            not_measured,
+        }
+    }
+
+    pub(crate) fn not_measured(&self, cost: &str) -> bool {
+        self.not_measured.contains(&cost)
+    }
+
+    /// Makes the lack of `cost` a problem.
+    pub(crate) fn require(&mut self, cost: &'static str) {
+        if self.not_measured(cost) {
+            self.problems.push(Problem::NotMeasured { cost });
         }
     }
 
@@ -189,6 +210,7 @@ impl Report {
             .collect();
         json!({
             "family": self.family, "size": self.size, "samples": samples, "costs": costs,
+            "not_measured": self.not_measured,
             "problems": self.problems.iter().map(ToString::to_string).collect::<Vec<_>>(),
         })
     }
@@ -230,6 +252,9 @@ impl Display for Report {
             if let Some(seconds) = sample.seconds {
                 write!(f, "  {:.3} ms", seconds * 1000.0)?;
             }
+        }
+        for cost in &self.not_measured {
+            write!(f, "\n  {cost}: not measured on this host")?;
         }
         for problem in &self.problems {
             write!(f, "\n  {problem}")?;

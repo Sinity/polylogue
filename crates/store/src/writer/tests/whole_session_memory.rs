@@ -4,7 +4,8 @@
 //! holds grows with the IDs of its events, never with all their
 //! statements at once.
 use super::*;
-use std::alloc::{GlobalAlloc, Layout, System};
+use polylogue_growth::Allocations;
+use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicIsize, Ordering};
 
@@ -51,22 +52,23 @@ fn add(bytes: isize) {
     RISE.fetch_max(now - low, Ordering::Relaxed);
 }
 
-// SAFETY: every call is forwarded to `System`; the counters only observe.
+// SAFETY: every call is forwarded to the allocator that counts for
+// the growth families; the counters only observe.
 #[allow(unsafe_code)]
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let ptr = unsafe { System.alloc(layout) };
+        let ptr = unsafe { Allocations.alloc(layout) };
         if !ptr.is_null() {
             add(layout.size() as isize);
         }
         ptr
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) };
+        unsafe { Allocations.dealloc(ptr, layout) };
         add(-(layout.size() as isize));
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        let new = unsafe { System.realloc(ptr, layout, new_size) };
+        let new = unsafe { Allocations.realloc(ptr, layout, new_size) };
         if !new.is_null() {
             add(new_size as isize - layout.size() as isize);
         }
