@@ -387,7 +387,7 @@ fn file_import_dry_run_shows_the_plan_and_stores_no_bytes_or_sessions() {
     let digest = blake3::hash(bytes.as_bytes()).to_string();
     std::fs::write(&first, line("u1", "first", "the first import")).unwrap();
     std::fs::write(&second, &bytes).unwrap();
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     let first = first.to_str().unwrap();
     let second = second.to_str().unwrap();
 
