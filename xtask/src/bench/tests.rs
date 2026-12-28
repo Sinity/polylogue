@@ -1648,6 +1648,30 @@ fn import_items_and_recorded_discovery_make_one_population() {
 }
 
 #[test]
+fn a_daemon_that_ends_while_left_alone_has_no_idle_cost() {
+    let dir = tempfile::tempdir().unwrap();
+    let left_alone = |script: &str, time| {
+        let unit = unit::Unit::start(
+            "left-alone",
+            &["/bin/sh".into(), "-c".into(), script.into()],
+            &[("PATH".into(), std::env::var_os("PATH").unwrap())],
+            &unit::Limits {
+                inherited: true,
+                ..Default::default()
+            },
+            &dir.path().join("log"),
+            dir.path(),
+        )
+        .unwrap();
+        let spent = unit.left_alone(time);
+        unit.finish(None, std::time::Duration::from_secs(5));
+        spent
+    };
+    assert!(left_alone("exit 0", std::time::Duration::from_secs(20)).is_none());
+    assert!(left_alone("exec sleep 30", std::time::Duration::from_millis(200)).is_some());
+}
+
+#[test]
 fn the_measured_unit_takes_its_priority_from_arguments() {
     use clap::Parser;
     let Bench {
