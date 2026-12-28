@@ -26,7 +26,7 @@ The benchmark driver uses testkit’s daemon client and activity encoder. Keep t
 
 For store unit tests use `cargo xtask test -p polylogue-store --lib`. These use the child-process helpers in `polylogue-sandbox` without building the engine or a second copy of the store. Run the public query compiler cases with `cargo xtask test -p polylogue-store-contract --test contract`. The query integration cases use archives built through the engine and share its test binary. Run them with `cargo xtask test -p polylogue-engine --test engine -E 'test(/^store::/)'`.
 
-Declare external files and directories that tests read under `package.metadata.devkit.read-by-tests` in the package manifest. The `docs` directory declaration covers added and deleted pages. The check verifies reader names against the reported tests in each selected package, including filtered and ignored cases.
+A changed file outside a package selects the tests whose sources name it, such as `include_str!("../../../README.md")` or `../../docs` joined to the manifest directory. A changed data file there also selects every other test, unless a package declares under `package.metadata.devkit.read-by-tests` in its manifest which tests read it. The check verifies declared reader names against the reported tests in each selected package, including filtered and ignored cases.
 
 For related edits, combine cases in a warm checkout, for example `cargo xtask test -p polylogue-store --lib -E 'test(first_case) | test(second_case)'`. For quick feedback, a recent pass on a nearby revision can justify skipping a rerun after an unrelated edit. The [landing queue](#landing) checks the combined tree.
 
@@ -184,7 +184,7 @@ A version change can schedule work across the entire archive even for a
 small append. For installation, service configuration and real-client
 acceptance, deploy the selected package and repeat the relevant client probe.
 
-Use `--watch` to subscribe to source changes before the first build and restart after a successful rebuild. The watcher skips the scratch root and build outputs. A failed build leaves the previous daemon serving. Each checkout builds and serves one development daemon at a time from its own sources. Use `--binary PATH` instead of `--watch` to serve a prebuilt binary. Stopping the command stops the daemon, including on Ctrl-C or SIGTERM.
+Use `--watch` to subscribe to source changes before the first build and restart after a successful rebuild. The watcher skips the scratch root and build outputs. A build that fails to compile, or compiles and does not start, leaves the previous daemon serving; a new build that already upgraded the archive can keep the previous one from starting again, and the next working build then serves. `runtime.json` in the root names the process, socket, web address, archive and CLI. Its `stale` is null while the current sources serve and otherwise says why they do not. Each checkout builds and serves one development daemon at a time from its own sources. Use `--binary PATH` instead of `--watch` to serve a prebuilt binary. Stopping the command stops the daemon, including on Ctrl-C or SIGTERM.
 
 ## Measuring
 

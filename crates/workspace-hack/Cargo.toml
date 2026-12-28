@@ -34,6 +34,7 @@ hashed-blobs = { git = "https://github.com/Sinity/polylogue-sinex-common", branc
 indexmap = { version = "2", features = ["serde"] }
 jiff = { version = "0.2", features = ["serde", "tzdb-bundle-always"] }
 memchr = { version = "2" }
+notify = { version = "8" }
 num-traits = { version = "0.2", default-features = false, features = ["std"] }
 once_cell = { version = "1" }
 percent-encoding = { version = "2" }
