@@ -842,8 +842,10 @@ impl Delivery<'_> {
         delete_index(&self.home.root);
         fault::arm("index.new.finished", "", Action::Hold, 0, 1);
         let (mut engine, lock) = self.filling_engine();
+        let (inbox, messages) = crossbeam_channel::unbounded();
+        let tx = inbox.clone();
         let running = std::thread::spawn(move || {
-            let errors = run(&mut engine, Run::Loop);
+            let errors = run_loop(&mut engine, tx, messages);
             (engine, errors)
         });
         while !fault::wait_held_within(Duration::from_millis(5)) && !running.is_finished() {}
@@ -873,7 +875,15 @@ impl Delivery<'_> {
         }
         if let Some(session) = opens {
             assert_eq!(shown(session), 0, "{session} is not in the index yet");
+            let id = polylogue_model::SessionId::parse(session).expect("a session ID");
+            let files = home.read(|reader| polylogue_engine::want::missing(reader, &id));
+            let wants = polylogue_engine::want::Wants::default();
+            let want = wants.ask(&id, files, |message| {
+                inbox.send(message).expect("the loop runs");
+            });
             soon(session, &|| shown(session) > 0);
+            // The files are wanted for as long as somebody asks.
+            drop(want);
         }
         let (errors, engine) = {
             let reads = home.reads();
@@ -1168,12 +1178,7 @@ fn run(engine: &mut Engine, how: Run) -> Vec<polylogue_model::Failure> {
             .unwrap_or_default(),
         Run::Loop => {
             let (tx, rx) = crossbeam_channel::unbounded();
-            let status = Arc::new(SharedLoopStatus::default());
-            engine
-                .run(tx, rx, &status, Lifetime::UntilIdle, || {})
-                .expect("the loop")
-                .work
-                .errors
+            run_loop(engine, tx, rx)
         }
         Run::NewIndex => {
             let (tx, rx) = crossbeam_channel::unbounded();
@@ -1194,6 +1199,20 @@ fn run(engine: &mut Engine, how: Run) -> Vec<polylogue_model::Failure> {
             summary.work.errors
         }
     }
+}
+
+/// The daemon's loop on this inbox, until it is idle.
+fn run_loop(
+    engine: &mut Engine,
+    tx: crossbeam_channel::Sender<LoopMsg>,
+    rx: crossbeam_channel::Receiver<LoopMsg>,
+) -> Vec<polylogue_model::Failure> {
+    let status = Arc::new(SharedLoopStatus::default());
+    engine
+        .run(tx, rx, &status, Lifetime::UntilIdle, || {})
+        .expect("the loop")
+        .work
+        .errors
 }
 
 /// Whether nothing failed but the broken file.

@@ -193,13 +193,8 @@ impl Engine {
             self.step_new_index()?;
             return Ok(false);
         }
-        self.catch_up.step(
-            &self.pool,
-            self.new_index.is_some(),
-            stopping,
-            report,
-            &mut self.phases,
-        )?;
+        self.catch_up
+            .step(&self.pool, stopping, report, &mut self.phases)?;
         if !stopping {
             self.replace_large_backlog()?;
             self.step_new_index()?;
@@ -820,6 +815,10 @@ impl Engine {
                 self.catch_up.walk_again();
                 self.backlog_judged = false;
                 self.recomputing = true;
+                true
+            }
+            LoopMsg::Wanted { want, inputs } => {
+                self.catch_up.want(want, inputs);
                 true
             }
             LoopMsg::NewIndex { parent, reply } => {

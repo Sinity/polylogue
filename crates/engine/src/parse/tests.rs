@@ -763,7 +763,7 @@ fn parsed_between_two_commits(_: &mut crate::Engine) -> crate::Report {
 /// parse that keeps what it made counts its whole stored length.
 #[test]
 fn a_document_longer_than_a_part_is_a_long_task_also_when_the_walk_found_it() {
-    use crate::pool::Kind;
+    use crate::pool::{Found, Kind, Turn};
     use polylogue_model::chain::ChainState;
     let home = ClaudeHome::new();
     let (engine, _lock) = crate::import::tests::engine(&home, 64);
@@ -791,7 +791,15 @@ fn a_document_longer_than_a_part_is_a_long_task_also_when_the_walk_found_it() {
             observed_at: Some(1),
             sidecar: None,
         };
-        let task = super::Pending::of(pending, walked, 64)
+        let found = if walked {
+            Found::Listed(Turn {
+                at: 0,
+                early: false,
+            })
+        } else {
+            Found::Committed(std::cmp::Reverse(Some(1)))
+        };
+        let task = super::Pending::of(pending, found, 64)
             .expect("a pending chain")
             .task(engine.writer(), results.clone());
         (task.kind, task.long, task.keeps, task.work.bytes())

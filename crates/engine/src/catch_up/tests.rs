@@ -55,7 +55,7 @@ fn a_start_with_nothing_pending_ends_at_its_first_step() {
     let mut report = Report::default();
     engine
         .catch_up
-        .step(&engine.pool, false, false, &mut report, &mut engine.phases)
+        .step(&engine.pool, false, &mut report, &mut engine.phases)
         .unwrap();
     assert!(engine.catch_up.walked() && engine.catch_up.quiet());
 }
@@ -83,7 +83,7 @@ fn a_long_list_leaves_capture_its_turn() {
     let mut report = Report::default();
     engine
         .catch_up
-        .step(&engine.pool, false, false, &mut report, &mut engine.phases)
+        .step(&engine.pool, false, &mut report, &mut engine.phases)
         .unwrap();
     engine.capture_line(&home, "arrived", "arrived", 9);
     let arrived = SessionId::parse("claude-code:arrived").unwrap();
@@ -168,7 +168,7 @@ fn a_capture_before_the_walk_opens_keeps_its_priority() {
     let release = fault::ReleaseOnDrop;
     engine
         .catch_up
-        .step(&engine.pool, false, false, &mut report, &mut engine.phases)
+        .step(&engine.pool, false, &mut report, &mut engine.phases)
         .unwrap();
     assert!(fault::wait_held_within(Duration::from_secs(30)));
     engine.writer.flush_rows().unwrap();
@@ -274,11 +274,11 @@ fn publication_holds_input_without_holding_pool_and_coalesces_reconsideration() 
     engine.catch_up.judge([input.clone(), input.clone()]);
     engine
         .catch_up
-        .step(&engine.pool, false, false, &mut report, &mut engine.phases)
+        .step(&engine.pool, false, &mut report, &mut engine.phases)
         .unwrap();
     assert!(engine.pool.idle());
     assert!(engine.catch_up.ready.is_empty());
-    assert_eq!(engine.catch_up.inputs[&input].after, Some(false));
+    assert_eq!(engine.catch_up.inputs[&input].after, Some(COMMITTED));
     drop(guard);
     engine.finish_catch_up(&mut report).unwrap();
     fault::clear();
@@ -415,6 +415,116 @@ fn a_chain_lost_with_a_refused_unit_is_read_again_at_once() {
     assert_eq!(home.texts(session), [session]);
 }
 
+/// The names of the ready inputs' files, the next first.
+fn ready(catch: &CatchUp) -> Vec<String> {
+    let reader = catch.reads.reader().unwrap();
+    catch
+        .ready
+        .iter()
+        .map(|place| {
+            let input = &place.input.0;
+            let pending = reader
+                .pending_chains_for(&[input.as_str()], parser_versions())
+                .unwrap();
+            let path = pending[0].path.as_ref().unwrap();
+            path.file_stem().unwrap().to_str().unwrap().to_owned()
+        })
+        .collect()
+}
+
+/// The list is taken newest first, and of every five inputs one from its
+/// end. A session a reader waits for goes before all of it; when the reader
+/// has left, its input stays due.
+#[test]
+fn a_wanted_session_goes_first_and_the_end_of_the_list_has_its_share() {
+    let home = ClaudeHome::new();
+    let (mut engine, _lock) = crate::import::tests::engine_with_workers(&home, 1 << 20, 2);
+    for n in 0..10_u64 {
+        engine.capture_line(&home, &format!("s{n}"), &format!("m{n}"), 100 - n);
+    }
+    let catch = &mut engine.catch_up;
+    catch.walk_again();
+    catch.begin_walk().unwrap();
+    catch.read_listed(2, &mut engine.phases);
+    catch.read_set_aside().unwrap();
+    assert_eq!(
+        ready(catch),
+        ["s0", "s1", "s2", "s3", "s9", "s4", "s5", "s6"]
+    );
+    assert!(
+        matches!(&catch.walk, Walk::Listed { reached: Some(at), .. }
+            if at.unix_ms() == 94_000),
+        "the input taken early counted as reached"
+    );
+
+    let wants = crate::want::Wants::default();
+    let session = polylogue_model::SessionId::parse("claude-code:s8").unwrap();
+    let files = {
+        let reader = catch.reads.reader().unwrap();
+        crate::want::missing(&reader, &session).unwrap()
+    };
+    assert_eq!(files.len(), 1);
+    let mut sent = Vec::new();
+    let want = wants.ask(&session, files.clone(), |message| sent.push(message));
+    let again = wants.ask(&session, files, |_| panic!("one request for both"));
+    assert!(Arc::ptr_eq(&want, &again));
+    let [
+        crate::LoopMsg::Wanted {
+            want: asked,
+            inputs,
+        },
+    ] = &sent[..]
+    else {
+        panic!("one message");
+    };
+    catch.want(asked.clone(), inputs.clone());
+    catch.read_set_aside().unwrap();
+    catch.answer_wants();
+    assert_eq!(ready(catch)[..2], ["s8", "s0"]);
+    let now = Instant::now();
+    assert!(!want.wait(now, RETRY_AFTER, || Ok::<_, ()>(())).unwrap());
+
+    drop((want, again));
+    catch.answer_wants();
+    catch.read_set_aside().unwrap();
+    assert!(catch.wants.is_empty());
+    assert!(matches!(
+        catch.ready.first().unwrap().rank,
+        Rank::Parse(Found::Committed(_))
+    ));
+    engine.run_until_idle().unwrap();
+    assert_eq!(home.texts("s8"), ["m8"]);
+}
+
+/// Of the list, an index that another one replaces parses only its share
+/// of bytes; what is committed or waited for is parsed all the same.
+#[test]
+fn an_index_to_be_replaced_parses_its_share_of_the_list() {
+    let home = ClaudeHome::new();
+    let (mut engine, _lock) = crate::import::tests::engine_with_workers(&home, 1 << 20, 1);
+    for n in 0..6_u64 {
+        engine.capture_line(&home, &format!("s{n}"), "text", 100 - n);
+    }
+    let one = std::fs::metadata(home.file("s0.jsonl")).unwrap().len();
+    engine.catch_up.walk_again();
+    engine.catch_up.share_list(Some(one * 5 / 2));
+    let shown = |home: &ClaudeHome| home.count("SELECT count(*) AS n FROM session");
+    let until = Instant::now() + Duration::from_secs(30);
+    engine
+        .drive_catch_up(&mut Report::default(), Some(until), |engine| {
+            Ok(engine.catch_up.listed_left == Some(0) && shown(&home) == 2)
+        })
+        .unwrap();
+    assert_eq!(shown(&home), 2);
+    engine.catch_up.share_list(None);
+    engine
+        .drive_catch_up(&mut Report::default(), Some(until), |engine| {
+            Ok(engine.quiet() && shown(&home) == 6)
+        })
+        .unwrap();
+    assert_eq!(shown(&home), 6);
+}
+
 #[test]
 fn a_full_page_of_live_parses_leaves_room_to_plan_the_walk() {
     let home = ClaudeHome::new();
@@ -425,10 +535,7 @@ fn a_full_page_of_live_parses_leaves_room_to_plan_the_walk() {
     catch.begin_walk().unwrap();
     for n in 0..READ_AHEAD_PER_WORKER {
         catch.ready.insert(Place {
-            rank: Rank::Parse {
-                walked: false,
-                activity: Reverse(None),
-            },
+            rank: Rank::Parse(Found::Committed(Reverse(None))),
             input: Reverse(format!("live-{n}")),
         });
     }
@@ -450,7 +557,7 @@ fn an_append_during_decoding_reads_each_record_once() {
     let guard = fault::ReleaseOnDrop;
     engine
         .catch_up
-        .step(&engine.pool, false, false, &mut report, &mut engine.phases)
+        .step(&engine.pool, false, &mut report, &mut engine.phases)
         .unwrap();
     assert!(fault::wait_held_within(Duration::from_secs(10)));
     engine.capture_line(&home, "growing", "second", 2);

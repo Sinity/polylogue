@@ -92,6 +92,7 @@ mod log_copy;
 pub(crate) mod parses;
 mod recompute;
 pub(crate) mod rows;
+mod schedule;
 mod search;
 pub(crate) mod session_rows;
 pub(crate) mod statements;
@@ -698,6 +699,7 @@ impl IndexWriter {
             copies_short_logged: None,
             follow,
             archive_behind: false,
+            behind_since: None,
             published: Arc::clone(&queue.published),
             stop: stop.clone(),
             commits: commits.clone(),
@@ -1077,6 +1079,8 @@ struct IndexWriterThread {
     /// Archive commits are being taken in step by step and some are left
     /// ([`Self::follow_archive`]).
     archive_behind: bool,
+    /// Since when, or since the last interval taken in.
+    behind_since: Option<std::time::Instant>,
     published: Arc<WriterPublication>,
     /// inputs.db and authored.db, read only.
     archive_reads: Connection,
@@ -1254,11 +1258,9 @@ impl OpenBatch {
         self.written.elapsed() >= BATCH_IDLE
     }
 
-    /// How long the writer waits for its next message before committing.
-    fn wait(&self) -> std::time::Duration {
-        BATCH_IDLE
-            .saturating_sub(self.written.elapsed())
-            .min(BATCH_AGE.saturating_sub(self.started.elapsed()))
+    /// When it commits if no message comes before.
+    fn commits_at(&self) -> std::time::Instant {
+        (self.written + BATCH_IDLE).min(self.started + BATCH_AGE)
     }
 }
 
@@ -1641,24 +1643,16 @@ impl IndexWriterThread {
     }
 
     fn run(&mut self, rx: &Receiver<IndexWriterMessage>) {
-        // The logs were truncated since the writer last had work.
-        let mut idle_truncated = false;
+        let mut idle_since = Some(std::time::Instant::now());
         let mut held_back = turn::HeldBack::new();
         loop {
             crate::activity::statements::explain_pending(&self.index);
             self.cache.sample_cache(&self.index);
-            if self
-                .copying
-                .is_some_and(|since| since.elapsed() > log_copy::COPY_LIMIT)
-            {
-                self.copying = None;
-            }
-            let first = match self.next_message(rx, &mut held_back, &mut idle_truncated) {
+            let first = match self.next_message(rx, &mut held_back, &mut idle_since) {
                 turn::Next::Message(first) => first,
                 turn::Next::Nothing => continue,
                 turn::Next::Closed => break,
             };
-            idle_truncated = false;
             let _busy: crate::timing::TimedStageTimer =
                 crate::timing::start_stage(crate::timing::TimedStage::Writer);
             let _doing: crate::activity::ActivityGuard = crate::activity::doing("writing");
@@ -1691,6 +1685,7 @@ impl IndexWriterThread {
             self.settle_search(&mut turn, &mut held_back);
             self.end_batch(&mut turn);
             self.answer(turn.waiting, rx, &mut held_back);
+            idle_since = Some(std::time::Instant::now());
             if turn.stopping {
                 break;
             }

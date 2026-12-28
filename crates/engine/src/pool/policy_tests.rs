@@ -3,7 +3,12 @@
 //! sequences, for one to four workers. A schedule is a sequence of
 //! events given to [`Policy`]; nothing here has a thread.
 
-use super::policy::{After, Ask, Held, Kind, Policy, Rank, Shape, Wait};
+use super::policy::{After, Ask, Found, Held, Kind, Policy, Rank, Shape, Turn, Wait};
+use std::cmp::Reverse;
+
+fn turn(at: u64) -> Found {
+    Found::Listed(Turn { at, early: false })
+}
 
 /// A kind of task a schedule may bring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,9 +70,12 @@ impl Spec {
 
     /// The shape the engine gives such a task, the `n`th to arrive.
     fn shape(self, n: u64) -> Shape {
-        let parse = |walked| Rank::Parse {
-            walked,
-            activity: std::cmp::Reverse(Some(n as i64)),
+        let parse = |listed| {
+            Rank::Parse(if listed {
+                turn(n)
+            } else {
+                Found::Committed(Reverse(Some(n as i64)))
+            })
         };
         let (kind, rank, long) = match self {
             Self::Changed => (Kind::Other, Rank::Changed, false),
@@ -617,10 +625,7 @@ fn of_two_tasks_of_one_rank_the_one_begun_goes_first() {
     let mut policy: Policy<u8> = Policy::new(1, 1);
     let shape = Shape {
         kind: Kind::Other,
-        rank: Rank::Parse {
-            walked: true,
-            activity: std::cmp::Reverse(Some(5)),
-        },
+        rank: Rank::Parse(turn(5)),
         bytes: 1,
         long: false,
         keeps: false,
@@ -654,10 +659,7 @@ fn a_chain_waiting_for_room_holds_no_other_task_up() {
     let mut policy: Policy<u8> = Policy::new(3, LIMIT);
     let parse = |n: i64, bytes, keeps| Shape {
         kind: Kind::Other,
-        rank: Rank::Parse {
-            walked: false,
-            activity: std::cmp::Reverse(Some(n)),
-        },
+        rank: Rank::Parse(Found::Committed(Reverse(Some(n)))),
         bytes,
         long: keeps,
         keeps,
@@ -734,10 +736,7 @@ fn tasks_set_aside_at_once_count_each_others_rows() {
     let mut policy: Policy<u8> = Policy::new(2, LIMIT);
     let shape = Shape {
         kind: Kind::Other,
-        rank: Rank::Parse {
-            walked: false,
-            activity: std::cmp::Reverse(Some(1)),
-        },
+        rank: Rank::Parse(Found::Committed(Reverse(Some(1)))),
         bytes: 1,
         long: false,
         keeps: false,
@@ -768,9 +767,12 @@ fn tasks_set_aside_at_once_count_each_others_rows() {
 fn live_and_listed_parses_can_both_wait_for_a_long_or_export_slot() {
     for kind in [Kind::Long, Kind::Export] {
         let mut policy = Policy::new(1, 100);
-        let rank = |walked| Rank::Parse {
-            walked,
-            activity: std::cmp::Reverse(None),
+        let rank = |listed| {
+            Rank::Parse(if listed {
+                turn(1)
+            } else {
+                Found::Committed(Reverse(None))
+            })
         };
         for id in 0..super::policy::WAITING_PER_WORKER {
             assert!(policy.admits(kind, rank(false)));

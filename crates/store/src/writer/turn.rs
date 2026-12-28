@@ -22,8 +22,10 @@
 //! gets its turn is dropped with the queue, which its caller reads as
 //! [`StoreError::WriterGone`].
 
+use super::schedule::{Choice, Own};
 use super::*;
 use std::collections::VecDeque;
+use std::time::Instant;
 
 /// Messages nobody waits for, held while the index log is copied.
 pub(super) type HeldBack = VecDeque<IndexWriterMessage>;
@@ -272,64 +274,67 @@ impl Turn {
 }
 
 impl IndexWriterThread {
-    /// The next message to act on, waiting for it only as long as the open
-    /// batch, the archive's commits and the idle work allow.
+    /// What the writer holds, for [`schedule::choose`].
+    fn schedule(&mut self, held_back: &HeldBack, idle_since: Option<Instant>) -> schedule::State {
+        self.behind_since = self
+            .archive_behind
+            .then(|| self.behind_since.unwrap_or_else(Instant::now));
+        schedule::State {
+            copy_until: self
+                .copying
+                .filter(|_| self.holds_back())
+                .map(|since| since + log_copy::COPY_LIMIT),
+            held_back: !held_back.is_empty(),
+            batch_until: self.batch.as_ref().map(OpenBatch::commits_at),
+            behind_since: self.behind_since,
+            idle_since,
+        }
+    }
+
+    /// The next message to act on, waiting for it only as long as the
+    /// writer's own work allows.
     pub(super) fn next_message(
         &mut self,
         rx: &Receiver<IndexWriterMessage>,
         held_back: &mut HeldBack,
-        idle_truncated: &mut bool,
+        idle_since: &mut Option<Instant>,
     ) -> Next {
-        use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
-        if self.holds_back() {
-            // Only the copy's end, or work somebody waits for, is acted on.
-            return match rx.recv_timeout(BATCH_AGE) {
-                Ok(message) => Next::Message(message),
-                Err(RecvTimeoutError::Timeout) => Next::Nothing,
-                Err(RecvTimeoutError::Disconnected) => Next::Closed,
-            };
-        }
-        if let Some(message) = held_back.pop_front() {
-            return Next::Message(message);
-        }
-        if let Some(batch) = &self.batch {
-            // An open batch commits once nothing more arrives.
-            return match rx.recv_timeout(batch.wait()) {
-                Ok(message) => Next::Message(message),
-                Err(RecvTimeoutError::Timeout) => {
-                    self.commit_batch();
-                    Next::Nothing
+        use std::sync::mpsc::RecvTimeoutError;
+        let now = Instant::now();
+        let own = match schedule::choose(&self.schedule(held_back, *idle_since), now) {
+            Choice::HeldBack => {
+                return held_back.pop_front().map_or(Next::Nothing, Next::Message);
+            }
+            Choice::Queue(None) => return rx.recv().map_or(Next::Closed, Next::Message),
+            Choice::Queue(Some((until, own))) => {
+                match rx.recv_timeout(until.saturating_duration_since(now)) {
+                    Ok(message) => return Next::Message(message),
+                    Err(RecvTimeoutError::Disconnected) => return Next::Closed,
+                    Err(RecvTimeoutError::Timeout) => own,
                 }
-                Err(RecvTimeoutError::Disconnected) => Next::Closed,
-            };
-        }
-        if self.archive_behind {
-            // Catch up one interval per turn, yielding to queued work.
-            return match rx.try_recv() {
-                Ok(message) => Next::Message(message),
-                Err(TryRecvError::Empty) => {
-                    self.follow_and_report();
-                    Next::Nothing
-                }
-                Err(TryRecvError::Disconnected) => Next::Closed,
-            };
-        }
-        if *idle_truncated {
-            return rx.recv().map_or(Next::Closed, Next::Message);
-        }
-        // Idle, the write-ahead logs are truncated once
-        // (docs/operations.md, idle and steady-state work).
-        match rx.recv_timeout(IDLE_AFTER) {
-            Ok(message) => Next::Message(message),
-            Err(RecvTimeoutError::Timeout) => {
+            }
+            Choice::Now(own) => own,
+        };
+        match own {
+            Own::EndCopy => self.copying = None,
+            Own::CommitBatch => self.commit_batch(),
+            Own::Follow => {
+                self.behind_since = None;
+                self.follow_and_report();
+            }
+            Own::Idle => {
+                // The write-ahead logs are truncated once
+                // (docs/operations.md, idle and steady-state work).
                 while self.merge_row_keys() {}
-                *idle_truncated = true;
+                *idle_since = None;
                 self.restart_logs();
                 crate::archive::shrink_memory(&self.index);
-                Next::Nothing
             }
-            Err(RecvTimeoutError::Disconnected) => Next::Closed,
         }
+        if idle_since.is_some() {
+            *idle_since = Some(Instant::now());
+        }
+        Next::Nothing
     }
 
     /// Applies the values of summary folds. A fold reads the unordered

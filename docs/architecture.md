@@ -54,8 +54,8 @@ while the installed index serves.
 its data. Whatever can be done for one input alone is done on every core at
 once, and the serial work only commits ([pipeline](#pipeline)).
 
-**One path.** Each index takes in pending chains newest first with the same
-parser and writer. The result does not depend on the order in which inputs
+**One path.** Each index takes in pending chains with the same parser and
+writer: what a reader waits for, then what just arrived, then the newest. The result does not depend on the order in which inputs
 arrived or how many times their bytes were read ([one path](#one-path)).
 
 **Configuration only where the choice is open.** A behaviour with a dominant
@@ -547,8 +547,13 @@ rules for what is pending and how sources are read.
   first: a file's modification time, an export's newest message time once
   its scan has found it. Ties go by descending ID, inputs with no time come
   last, and an input's older chains follow its current one. A time later
-  than when Polylogue saw the file counts as when it was seen. `status`
-  says how far back the walk has reached.
+  than when Polylogue saw the file counts as when it was seen. Of every
+  five inputs taken from the list one is its last, so those with no time do
+  not wait for all others. `status` says how far back the walk has reached.
+- **What a reader opens goes first.** A read that names a session the index
+  does not hold has the stored files named after it parsed before anything
+  else, and waits for them without holding a reader. Equal requests share one
+  entry. When the last has left, the files stay pending like others.
 - **Live work goes first without starving the rest.** A changed file is
   stored before anything else, and a chain committed while catch-up runs (a
   file being written now, an import) is parsed before the chains the walk
@@ -595,9 +600,10 @@ rules for what is pending and how sources are read.
   Readers already running finish on their old files, and capture continues
   throughout. Cancelling before the switch abandons the new index, while a
   stop of the daemon leaves it to be gone on with at the next start. The
-  daemon begins such a build by itself when most of the archive has no parse
-  in the serving index: the last week is taken in first, then the rest goes
-  into the new index only ([upgrades](installing.md#rebuilding-the-index)).
+  daemon begins such a build by itself, at once, when most of the archive
+  has no parse in the serving index. Until the switch the serving index takes
+  in the sessions readers open, new input, and the newest twentieth of the
+  missing bytes ([upgrades](installing.md#rebuilding-the-index)).
 - **An index nobody reads yet is filled without what only reads need.**
   This is an index built beside the serving one, or prepared on a copy of
   the archive ([installing](installing.md#preparing-an-index-for-a-newer-release)).

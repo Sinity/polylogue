@@ -67,8 +67,7 @@ fn a_same_cut_retry_due_during_settlement_runs_only_after_selection() {
     fault::clear();
 }
 
-/// Forty files last changed before the recent week and two within it, all
-/// stored, beside an index emptied as a change of its tables leaves it.
+/// Forty old files and two newer ones, all stored, beside an index
 fn emptied_index() -> ClaudeHome {
     let home = ClaudeHome::new();
     let write = |session: &str, text: &str, days_ago: u64| {
@@ -119,12 +118,11 @@ fn parsed(home: &ClaudeHome) -> i64 {
     home.count("SELECT count(*) AS n FROM session")
 }
 
-/// Over an emptied index the loop first takes in the last week, then fills
-/// a second index with everything while the first one serves, and swaps. A
-/// stop in between leaves the second index, and the next start goes on
-/// with it.
+/// Over an emptied index the loop fills a second index with everything while
+/// the first one serves and takes in the newest sessions, and swaps. A stop
+/// in between leaves the second index, and the next start goes on with it.
 #[test]
-fn a_large_backlog_is_filled_beside_the_recent_sessions_and_across_a_stop() {
+fn a_large_backlog_is_filled_beside_the_newest_sessions_and_across_a_stop() {
     fault::clear();
     let home = emptied_index();
     fault::arm("index.new.finished", "", Action::Hold, 0, 1);
@@ -149,7 +147,7 @@ fn a_large_backlog_is_filled_beside_the_recent_sessions_and_across_a_stop() {
             .unwrap();
         assert!(
             engine.new_index.is_some(),
-            "the last week became readable only with the second index"
+            "the newest sessions became readable only with the second index"
         );
         assert!(
             parsed(&home) < 42,
@@ -181,7 +179,7 @@ fn a_large_backlog_is_filled_beside_the_recent_sessions_and_across_a_stop() {
     fault::clear();
 }
 
-/// The week the serving index takes in first is part of the fill's time,
+/// What the serving index takes in meanwhile is part of the fill's time,
 /// and does not keep it from being compared with the next.
 #[test]
 fn a_fill_in_two_stages_leaves_its_time_for_the_next() {
