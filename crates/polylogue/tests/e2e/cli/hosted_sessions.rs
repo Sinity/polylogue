@@ -102,7 +102,9 @@ fn a_transcript_copied_out_of_a_cloud_vm_opens_by_its_page_and_shows_it() {
     let again = import(&env, &transcript);
     assert!(again.imported.is_empty(), "{again:?}");
     assert_eq!(again.already_stored.as_slice(), [transcript]);
-    assert_eq!(sessions(&env, "sessions"), [id]);
+    let mut stored = sessions(&env, "sessions");
+    stored.sort();
+    assert_eq!(stored, [id, "claude-code:agent-h1".to_owned()]);
 }
 
 #[test]
@@ -122,7 +124,7 @@ fn a_link_or_a_pointer_to_a_cloud_run_makes_no_session_of_it() {
 
     assert_eq!(sessions(&env, "sessions"), ["claude-code:local"]);
     let found = cli(&env, &["--json", PAGE]);
-    assert_eq!(json(&found)["code"], "not_found", "{found:?}");
+    assert_eq!(json(&found)["error"]["code"], "not_found", "{found:?}");
 
     let link = dir.path().join("link.txt");
     write(&link, PAGE);
