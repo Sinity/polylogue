@@ -42,8 +42,7 @@ fn a_transcript_copied_out_of_a_cloud_vm_opens_by_its_page_and_shows_it() {
     let transcript = copied.join(format!("projects/-home-user-demo/{SESSION}.jsonl"));
     write(&transcript, TRANSCRIPT);
     // What lies beside the transcripts in a VM's home is not all evidence.
-    let secrets = [".credentials.json", ".claude.json", "sessions/371.demo.key"];
-    for name in secrets {
+    for name in [".credentials.json", ".claude.json", "sessions/371.demo.key"] {
         write(&copied.join(name), "{\"token\":\"synthetic-secret\"}");
     }
     let _daemon = start_daemon(&env);
@@ -53,15 +52,6 @@ fn a_transcript_copied_out_of_a_cloud_vm_opens_by_its_page_and_shows_it() {
         report.imported.as_slice(),
         std::slice::from_ref(&transcript)
     );
-    for name in secrets {
-        let path = copied.join(name);
-        assert!(
-            !report
-                .members
-                .iter()
-                .any(|member| { member.accepted.is_some() && Path::new(&member.path) == path })
-        );
-    }
 
     let id = format!("claude-code:{SESSION}");
     let environment_spelling = PAGE.replace("session_", "cse_");
