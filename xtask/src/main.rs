@@ -125,6 +125,42 @@ const MERGE_TESTS: &str = concat!(
     "test(/damag|torn_|truncat|failed_sync|sync_failure|failed_write|failed_final_spool/)",
 );
 
+// The startup brief spends its fixed budget on the generated agent manual
+// before it lists sessions. A new argument can displace a whole title.
+// The settings catalog likewise has a consumer outside its defining crate.
+fn merge_tests(files: &[String]) -> String {
+    let mut filter = MERGE_TESTS.to_owned();
+    let mut include = |name: &str| {
+        filter.push_str(&format!(" | (binary_id(=polylogue) & test(={name}))"));
+    };
+    if files
+        .iter()
+        .any(|file| file == "crates/model/src/settings.rs")
+    {
+        include("tests::every_catalog_key_changes_an_output");
+    }
+    let mut sources = files
+        .iter()
+        .filter_map(|file| file.strip_prefix("crates/polylogue/src/"));
+    if sources.any(|path| {
+        matches!(
+            path,
+            "commands.rs"
+                | "explain.rs"
+                | "explain/card.md"
+                | "explain/guide.md"
+                | "mcp.rs"
+                | "cli/calling_process.rs"
+                | "protocol.rs"
+        ) || path.strip_prefix("protocol/").is_some_and(|module| {
+            module.ends_with(".rs") && !module.contains('/') && module != "tests.rs"
+        })
+    }) {
+        include("brief::tests::a_directory_of_many_sessions_lists_whole_titles");
+    }
+    filter
+}
+
 /// Set by a workflow whose hosts may not count instructions. Everywhere else
 /// a missing counter fails the families that need it.
 const MAY_NOT_COUNT: &str = "POLYLOGUE_MAY_NOT_COUNT_INSTRUCTIONS";
@@ -473,11 +509,12 @@ fn main() -> ExitCode {
                 let mut args = base_arguments(changes.as_ref().map(Changes::base));
                 // Only the host supplies this base. Devkit intersects it with
                 // our filter and clears it for children and isolated retries.
-                if merge_base.is_some() {
+                if let Some(diff) = &merge_changes {
+                    let filter = merge_tests(diff.files());
                     eprintln!(
-                        "Pre-release merge check: building affected tests, running {MERGE_TESTS}. Clippy and ordinary Rust tests deferred to scheduled master CI."
+                        "Pre-release merge check: building affected tests, running {filter}. Clippy and ordinary Rust tests deferred to scheduled master CI."
                     );
-                    args.extend(["-E".into(), MERGE_TESTS.into()]);
+                    args.extend(["-E".into(), filter]);
                 } else {
                     clippy(run)?;
                 }

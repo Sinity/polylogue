@@ -47,6 +47,111 @@ fn only_known_unrelated_changes_skip_nix_and_extension_checks() {
     }
 }
 
+fn landing_tests(root: &Path) -> Vec<devkit::TestOutcome> {
+    let mut run = Run::unrecorded("landing", "test", &[]);
+    run.root = root.into();
+    let changes = Changes::capture(root, "HEAD", &devkit::Tree::observe(root)).unwrap();
+    let filter = merge_tests(changes.files());
+    let args = ["--base", "HEAD", "-E", &filter];
+    let mut options = nextest(test_arguments(&owned(&args)));
+    options.env.push((
+        "CARGO_TARGET_DIR".into(),
+        root.join("target").display().to_string(),
+    ));
+    options.allow_no_tests = true;
+    run.nextest("test", &options).unwrap();
+    run.tests
+}
+
+#[test]
+fn landing_checks_the_consumers_of_settings_and_the_generated_manual() {
+    let dir = tempfile::tempdir_in(polylogue_sandbox::disk_scratch()).unwrap();
+    let root = dir.path();
+    let write = |path: &str, text: &str| {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write(
+        "Cargo.toml",
+        "[workspace]\nmembers=['crates/*']\nresolver='3'\n",
+    );
+    write(".gitignore", "/target/\n");
+    write(
+        "crates/model/Cargo.toml",
+        "[package]\nname='polylogue-model'\nversion='0.1.0'\nedition='2024'\n",
+    );
+    write("crates/model/src/lib.rs", "pub mod settings;");
+    let settings = "crates/model/src/settings.rs";
+    let declaration = |path, text: &str| write(path, &format!("pub const TEXT: &str = {text:?};"));
+    declaration(settings, "old");
+    write(
+        "crates/polylogue/Cargo.toml",
+        "[package]\nname='polylogue'\nversion='0.1.0'\nedition='2024'\n[dependencies]\npolylogue-model={path='../model'}\n",
+    );
+    let steps = "crates/polylogue/src/protocol/steps.rs";
+    let verbs = "crates/polylogue/src/protocol/verbs.rs";
+    let annotate = "crates/polylogue/src/daemon/verbs/annotate.rs";
+    declaration(steps, "note(text)");
+    declaration(verbs, "note");
+    write(annotate, "pub fn note() {}");
+    write(
+        "crates/polylogue/src/lib.rs",
+        r#"
+mod protocol { pub mod steps; pub mod verbs; }
+fn manual() -> String { format!("{} {}", protocol::steps::TEXT, protocol::verbs::TEXT) }
+mod tests {
+    #[test] fn every_catalog_key_changes_an_output() {
+        assert_eq!(polylogue_model::settings::TEXT, "page.look");
+    }
+    #[test] fn ordinary() {}
+}
+mod brief { mod tests {
+    #[test] fn a_directory_of_many_sessions_lists_whole_titles() {
+        assert!(crate::manual().contains("alternatives"));
+    }
+}}
+"#,
+    );
+    devkit::cargo_metadata(root, &["--offline"]).unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "baseline"]);
+    let selected = || {
+        let mut names: Vec<_> = landing_tests(root)
+            .into_iter()
+            .filter(|test| test.status == TestStatus::Passed)
+            .map(|test| test.name)
+            .collect();
+        names.sort();
+        names
+    };
+
+    let catalog = "tests::every_catalog_key_changes_an_output";
+    let brief = "brief::tests::a_directory_of_many_sessions_lists_whole_titles";
+    declaration(settings, "page.look");
+    assert_eq!(selected(), [catalog]);
+
+    // Earlier files already select both packages in a mixed change.
+    write(
+        "crates/model/src/lib.rs",
+        "pub mod settings; pub mod page {}",
+    );
+    write(annotate, "pub fn note(alternatives: &[String]) {}");
+    write("docs/pages.md", "Page arrangements");
+    declaration(steps, "note(text, alternatives?)");
+    declaration(verbs, "note --alternatives x");
+    assert_eq!(selected(), [brief, catalog]);
+
+    declaration(settings, "old");
+    declaration(verbs, "note");
+    assert_eq!(selected(), [brief]);
+    declaration(steps, "note(text)");
+    assert!(selected().is_empty());
+    declaration(verbs, "note --alternatives x");
+    assert_eq!(selected(), [brief]);
+}
+
 #[test]
 fn landing_skips_example_readers_but_builds_and_runs_the_affected_recovery_test() {
     let dir = tempfile::tempdir_in(polylogue_sandbox::disk_scratch()).unwrap();
@@ -91,26 +196,13 @@ fn recovery() { assert_eq!(include_str!("../../docs/state.md"), "revised"); }
     };
     fs::write(root.join("docs/cli.md"), "revised").unwrap();
     assert!(deferred());
-    let safety = || {
-        let mut run = Run::unrecorded("doc-examples", "test", &[]);
-        run.root = root.into();
-        let args = ["--base", "HEAD", "-E", MERGE_TESTS];
-        let mut options = nextest(test_arguments(&owned(&args)));
-        options.env.push((
-            "CARGO_TARGET_DIR".into(),
-            root.join("target").display().to_string(),
-        ));
-        options.allow_no_tests = true;
-        run.nextest("test", &options).unwrap();
-        run.tests
-    };
-    let tests = safety();
+    let tests = landing_tests(root);
     assert_eq!(tests.len(), 3);
     assert!(tests.iter().all(|t| t.status.as_str() == "filtered"));
     fs::write(root.join("docs/state.md"), "revised").unwrap();
     assert!(!deferred());
     assert!(
-        safety()
+        landing_tests(root)
             .iter()
             .any(|t| t.name == "recovery" && t.status == TestStatus::Passed)
     );
