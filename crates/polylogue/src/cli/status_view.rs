@@ -1457,6 +1457,12 @@ fn counters(status: &Answer, now_ms: i64) -> Vec<String> {
     if counters.writer.messages > 0 || counters.writer.statements > 0 {
         lines.push(format!("index writer {}", counters.writer));
     }
+    if let Some(ms) = status.loop_status.since_start.max_parse_wait_ms {
+        lines.push(format!(
+            "longest completed parse wait {}",
+            duration(ms, polylogue_render::DurationUnit::Second)
+        ));
+    }
     if let Some(wait) = &status.loop_status.parse_wait {
         let ms = u64::try_from(now_ms.saturating_sub(wait.since.unix_ms())).unwrap_or_default();
         lines.push(format!(

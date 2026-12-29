@@ -198,9 +198,9 @@ The run rotates through a recent listing, the old link, the search, the
 brief and a recent body. It records the first useful and complete answers
 on the launch clock and retains failed attempts. A final cycle checks the
 finished index outside the under-load distribution. A wrong or incomplete
-final answer fails the run. `max_observed_parse_wait_seconds` samples the
-oldest pending wait at status receipt. Shorter waits between polls can go
-unobserved.
+final answer fails the run. `max_parse_wait_seconds` takes the longest
+completed wait from the daemon reports, including waits entirely between
+polls. A kill loses completions after the last report before it.
 
 The daemon test `short_reads_and_briefs_queued_behind_ordinary_readers` holds a snapshot in every ordinary reader slot until the request reaches the pool wait. It returns one slot and prints the median and p95 of elapsed time, reader wait and remaining time over 20 attempts per question, both at rest and with a reparse held. This measures a controlled queue on Morrow. A held reparse does not reproduce contention from a working writer.
 

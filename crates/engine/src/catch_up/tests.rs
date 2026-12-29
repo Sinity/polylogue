@@ -535,7 +535,10 @@ fn a_wait_counts_from_its_beginning_until_the_rows_are_read() {
         "reader"
     );
 
-    engine.run_until_idle().unwrap();
+    let before = since.elapsed().as_millis();
+    let report = engine.run_until_idle().unwrap();
+    let after = since.elapsed().as_millis();
+    assert!((before..=after).contains(&u128::from(report.max_parse_wait_ms.unwrap())));
     assert_eq!(home.texts("waits"), ["once"]);
     assert_eq!(engine.catch_up.parse_wait(1_000_000_000_000), None);
 }

@@ -764,6 +764,10 @@ impl CatchUp {
         );
         match done.end {
             End::Done => {
+                if let Some((since, _)) = self.inputs[input].parsing {
+                    let ms = u64::try_from(since.elapsed().as_millis()).ok();
+                    report.max_parse_wait_ms = report.max_parse_wait_ms.max(ms);
+                }
                 self.retries.ended(&failing);
             }
             End::Stopped | End::Refused | End::Yielded => {

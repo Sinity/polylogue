@@ -941,7 +941,9 @@ fn details_show_the_process_counters() {
         reason: "backlog".into(),
         since: at(240_000),
     });
+    status.loop_status.since_start.max_parse_wait_ms = Some(120_000);
     let waits = render(&status, &[], &wide);
+    assert!(waits.contains("longest completed parse wait 2m"), "{waits}");
     let expected = "longest wait to be parsed 4m so far (backlog)";
     assert!(waits.contains(expected), "{expected}\nin\n{waits}");
     status.counters.as_mut().unwrap().writer.messages = 0;

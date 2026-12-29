@@ -465,6 +465,9 @@ pub struct Report {
     pub bytes_read: u64,
     #[serde(default, skip_serializing_if = "CaptureTimes::is_empty")]
     pub file_capture: CaptureTimes,
+    /// Longest wait from discovery through successful parse publication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_parse_wait_ms: Option<u64>,
     /// Prefix bytes compared on each source, including comparisons that failed.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub prefix_bytes_by_origin: BTreeMap<String, u64>,
@@ -511,6 +514,7 @@ impl Report {
         self.inputs_changed += next.inputs_changed;
         self.bytes_read += next.bytes_read;
         self.file_capture.add(next.file_capture);
+        self.max_parse_wait_ms = self.max_parse_wait_ms.max(next.max_parse_wait_ms);
         for (origin, bytes) in next.prefix_bytes_by_origin {
             *self.prefix_bytes_by_origin.entry(origin).or_default() += bytes;
         }

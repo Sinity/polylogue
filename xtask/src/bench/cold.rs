@@ -1042,6 +1042,10 @@ fn pid_of(status: &Value) -> Option<u32> {
 pub fn product_counters(object: &Value) -> Vec<(String, f64)> {
     let mut counters = Vec::new();
     for (name, value) in object.as_object().into_iter().flatten() {
+        // An append run subtracts these counters at its two boundaries.
+        if name == "max_parse_wait_ms" {
+            continue;
+        }
         match value {
             Value::Number(n) => counters.extend(n.as_f64().map(|v| (name.clone(), v))),
             Value::Object(inner) => counters.extend(
@@ -1212,16 +1216,6 @@ pub fn search_word(title: &str) -> Option<String> {
         .filter(|w| w.chars().count() >= 5)
         .max_by_key(|w| w.chars().count())
         .map(str::to_lowercase)
-}
-
-/// Age at receipt of status. Work that began and ended between polls is unseen.
-fn parse_wait_seconds(status: &Value) -> Option<f64> {
-    let since = polylogue_model::Timestamp::parse_rfc3339(status["parse_wait"]["since"].as_str()?)?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?;
-    let age = now.as_secs_f64() - since.unix_ms() as f64 / 1000.0;
-    (age >= 0.0).then_some(age)
 }
 
 /// Fixed questions for a replay of stored originals. The IDs come from the
@@ -1822,7 +1816,6 @@ pub fn run(
             .saturating_sub(started.elapsed())
             .min(Duration::from_secs(600)),
     )?;
-    let mut max_wait = parse_wait_seconds(&first);
     let mut pid = pid_of(&first);
     let affinity = pid
         .and_then(|pid| fs::read_to_string(format!("/proc/{pid}/status")).ok())
@@ -1906,9 +1899,6 @@ pub fn run(
             run.client.status()
         };
         let seconds = started.elapsed().as_secs_f64();
-        if let Some(wait) = status.as_ref().and_then(parse_wait_seconds) {
-            max_wait = Some(max_wait.map_or(wait, |previous| previous.max(wait)));
-        }
         let activity = run.client.origin_activity().unwrap_or_default();
         probes += 2;
         let observation = Observation {
@@ -1984,9 +1974,6 @@ pub fn run(
                     .saturating_sub(started.elapsed())
                     .min(Duration::from_secs(600)),
             )?;
-            if let Some(wait) = parse_wait_seconds(&after) {
-                max_wait = Some(max_wait.map_or(wait, |previous| previous.max(wait)));
-            }
             pid = pid_of(&after);
             let mut restart = json!({
                 "at": at.to_string(), "killed_seconds": seconds,
@@ -2223,7 +2210,15 @@ pub fn run(
             restart["spent_getting_back"]["read_bytes"].as_f64(),
         );
     }
-    figures.time("max_observed_parse_wait_seconds", max_wait);
+    // Take the maximum across daemon lifetimes, including before a restart.
+    let max_wait = observations
+        .iter()
+        .filter_map(|o| o.status.as_ref()?["since_start"]["max_parse_wait_ms"].as_u64())
+        .max();
+    figures.time(
+        "max_parse_wait_seconds",
+        max_wait.map(|ms| ms as f64 / 1000.0),
+    );
     let under_load = timings.len() - final_reads;
     let mut reads = read_figures(&mut figures, &timings[..under_load]);
     let bad_answer = timings[under_load..]
