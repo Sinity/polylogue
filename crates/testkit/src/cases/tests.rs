@@ -372,3 +372,26 @@ fn the_browser_message_must_still_open_its_attachment() {
         "{error}"
     );
 }
+
+#[test]
+fn the_claim_and_translation_must_still_refer_to_the_right_original() {
+    for (claim, reason) in [
+        (true, "the claims, entry 1"),
+        (false, "translation does not match the source"),
+    ] {
+        let mut case = Case::read(&case_dir().join("restore-while-live.toml")).unwrap();
+        for record in &mut case.authored {
+            match record {
+                Authored::Claim { evidence, .. } if claim => {
+                    *evidence = "message:claude-code:m1".into()
+                }
+                Authored::Translation { original, .. } if !claim => {
+                    *original = "a different original".into()
+                }
+                _ => {}
+            }
+        }
+        let failure = case.run().unwrap_err().to_string();
+        assert!(failure.contains(reason), "{failure}");
+    }
+}

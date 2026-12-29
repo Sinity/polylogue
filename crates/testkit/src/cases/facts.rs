@@ -18,6 +18,8 @@ pub struct Facts {
     pub session: Vec<SessionFacts>,
     /// The notes as `ABOUT: TEXT`, in the order they were written.
     pub notes: Option<Stated<Vec<String>>>,
+    pub claims: Option<Stated<Vec<String>>>,
+    pub translations: Option<Stated<Vec<String>>>,
     /// The briefs sent as `SESSION: TEXT`, in the order they were sent.
     pub briefs: Option<Stated<Vec<String>>>,
     #[serde(default)]
@@ -36,6 +38,8 @@ pub struct SessionFacts {
     pub with_parents: Option<Stated<Vec<String>>>,
     /// The kinds of its events, in order. A repeated event is there twice.
     pub events: Option<Stated<Vec<String>>>,
+    /// Native hook IDs, with multiplicity. Tied hooks need no order by ID.
+    pub hook_ids: Option<Stated<Vec<String>>>,
     /// Message, zero-based block and slot, and digest of each available body.
     pub attachments: Option<Stated<Vec<String>>>,
 }
@@ -83,6 +87,7 @@ impl Facts {
                     && s.texts.is_none()
                     && s.with_parents.is_none()
                     && s.events.is_none()
+                    && s.hook_ids.is_none()
                     && s.attachments.is_none()
             })
             .map(|s| format!("the facts of {} state nothing", s.id))
@@ -97,6 +102,7 @@ impl Facts {
                 &mut session.texts,
                 &mut session.with_parents,
                 &mut session.events,
+                &mut session.hook_ids,
                 &mut session.attachments,
             ];
             for fact in lists.into_iter().flatten() {
@@ -106,7 +112,15 @@ impl Facts {
                 title.locate(text);
             }
         }
-        for fact in [&mut self.notes, &mut self.briefs].into_iter().flatten() {
+        for fact in [
+            &mut self.notes,
+            &mut self.claims,
+            &mut self.translations,
+            &mut self.briefs,
+        ]
+        .into_iter()
+        .flatten()
+        {
             fact.locate(text);
         }
         let counts = &mut self.counts;
@@ -149,14 +163,22 @@ impl Facts {
         })
         .or_else(|| self.session.iter().find_map(|s| s.first_difference(home)))
         .or_else(|| {
-            let fact = self.notes.as_ref()?;
-            let shown = authored::notes(home);
-            list("the notes", fact.line(), fact.value(), &shown)
-        })
-        .or_else(|| {
-            let fact = self.briefs.as_ref()?;
-            let shown = authored::briefs(home);
-            list("the briefs sent", fact.line(), fact.value(), &shown)
+            let read = |fact: &Option<Stated<Vec<String>>>,
+                        what: &str,
+                        show: fn(&ClaudeHome) -> Vec<String>| {
+                let fact = fact.as_ref()?;
+                list(what, fact.line(), fact.value(), &show(home))
+            };
+            read(&self.notes, "the notes", authored::notes)
+                .or_else(|| read(&self.claims, "the claims", authored::claims))
+                .or_else(|| {
+                    read(
+                        &self.translations,
+                        "the translations",
+                        authored::translations,
+                    )
+                })
+                .or_else(|| read(&self.briefs, "the briefs sent", authored::briefs))
         })
         .or_else(|| self.counts.first_difference(home))
     }
@@ -190,10 +212,29 @@ impl SessionFacts {
         texts_differ(&self.texts, "the texts", false)
             .or_else(|| texts_differ(&self.with_parents, "the texts with inherited history", true))
             .or_else(|| {
-                let fact = self.events.as_ref()?;
+                if self.events.is_none() && self.hook_ids.is_none() {
+                    return None;
+                }
                 let events = home.read(|reader| reader.events(&id));
-                let kinds: Vec<_> = events.into_iter().map(|event| event.kind).collect();
-                list(&what("the events"), fact.line(), fact.value(), &kinds)
+                if let Some(fact) = &self.events {
+                    let kinds = events
+                        .iter()
+                        .map(|event| event.kind.clone())
+                        .collect::<Vec<_>>();
+                    if let Some(diff) = list(&what("the events"), fact.line(), fact.value(), &kinds)
+                    {
+                        return Some(diff);
+                    }
+                }
+                let fact = self.hook_ids.as_ref()?;
+                let mut ids = events
+                    .iter()
+                    .filter_map(|event| event.data.get("event_id")?.as_str().map(str::to_owned))
+                    .collect::<Vec<_>>();
+                let mut expected = fact.value().clone();
+                ids.sort();
+                expected.sort();
+                list(&what("the hook IDs"), fact.line(), &expected, &ids)
             })
             .or_else(|| {
                 let fact = self.attachments.as_ref()?;

@@ -36,6 +36,10 @@ without facts are errors.
 - `[[note]]` (`name`, `about`, `text`) and `[[brief]]` (`name`, `session`,
   `text`): what is written into the archive itself, at its step or when the
   files are complete. A brief was sent and delivered.
+- `[[claim]]` (`name`, `about`, `evidence`, `text`) records a claim and
+  the reference it cites. `[[translation]]` (`name`, `message`, `original`,
+  `from`, `to`, `text`) aligns a translation to a single-block message.
+  The original text fixes both hashes even before that message arrives.
 - `[[body]]` (`name`, `text`, `count`): a body stored by its hash alone, which
   no file holds; with `count` that many, each with its number after the text.
 - `[[way]]`: `name`, `chunk` (the most one part of a parse reads) and `steps`.
@@ -65,6 +69,7 @@ without facts are errors.
   - `{ append_lines = { file, from, to } }` writes the lines after the first
     `from` one at a time and stores each before the next.
   - `{ shows = N }` changes nothing: N sessions with a transcript are shown.
+    `{ waiting = N }` counts those known only by their events.
   - `"seed_vectors"` stores synthetic answers for one query in two embedding
     spaces. `"check_vectors"` checks both results and purchase totals.
   - `"other_spelling"` reaches the home by another path from here on.
@@ -75,7 +80,7 @@ without facts are errors.
     either stops it at a fault point, and it must then be asked again.
     `{ pack_refused = NAME }`: the pack it builds on is not here, so it is
     refused. An archive restored from packs must not lack a body it names.
-  - `{ author = NAME }` writes a note, a brief or a body. `"leave_archive"` exports
+  - `{ author = NAME }` writes the named record. `"leave_archive"` exports
     what was authored and goes on in an empty archive over the same files; a
     read of the archive that was left is a failure. `"bring_authored"`
     imports the export, and fails if a brief could then be sent again.
@@ -84,9 +89,11 @@ without facts are errors.
 - `[facts]`: `sessions` (every one with a transcript) and `waiting` (every one
   known only from events).
   `notes` (`"ABOUT: TEXT"`) and `briefs` (`"SESSION: TEXT"`) list what was
-  authored, in the order of its time.
+  authored, in the order of its time. `claims` lists `"ABOUT <- EVIDENCE: TEXT"`.
+  `translations` lists `"translation:LANG MESSAGE_REF BLOCK_REF: TEXT"`.
+  The reader must find the current translation and matching block hash.
 - `[[facts.session]]`: `id` and any of `title`, `texts`, `with_parents`,
-  `events`, `attachments`. List available attachments as
+  `events`, `hook_ids` (all native IDs, with multiplicity), `attachments`. List available attachments as
   `"MESSAGE BLOCK SLOT DIGEST"` in message order, counting blocks and slots
   from zero. The reader hashes the bytes it can open.
 - `[facts.counts]`: `messages`, `tool_calls`, `events`.

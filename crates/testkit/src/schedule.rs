@@ -167,6 +167,8 @@ pub enum ScheduleStep {
     },
     /// Nothing happens: so many sessions with a transcript are shown.
     Shows { sessions: usize },
+    /// Sessions known only by events at this point.
+    Waiting { sessions: usize },
     /// Store two synthetic query answers and their purchase receipts.
     SeedVectors,
     /// Check exact answers by key and that each purchase appears once.
@@ -443,6 +445,7 @@ impl Schedule {
             | ScheduleStep::SeedVectors
             | ScheduleStep::CheckVectors
             | ScheduleStep::Shows { .. }
+            | ScheduleStep::Waiting { .. }
             | ScheduleStep::BringAuthored { .. }
             | ScheduleStep::PackRefused { .. }
             | ScheduleStep::Import {
@@ -778,6 +781,15 @@ impl Delivery<'_> {
             }
             ScheduleStep::SeedVectors => authored::seed_vectors(self.engine()),
             ScheduleStep::CheckVectors => authored::check_vectors(self.engine()),
+            ScheduleStep::Waiting { sessions } => {
+                let waiting = self
+                    .home
+                    .count("SELECT count(*) AS n FROM session WHERE has_transcript = 0");
+                assert_eq!(
+                    waiting, sessions as i64,
+                    "sessions still without transcripts"
+                );
+            }
             ScheduleStep::Shows { sessions } => {
                 let shown = self
                     .home
