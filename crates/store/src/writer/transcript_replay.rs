@@ -12,7 +12,10 @@ impl<'a> TranscriptReplay<'a> {
     pub fn new(source: &'a Reader<'_>) -> Result<Self> {
         let reader = source.transient_index()?;
         let mut pending = rows::Pending::default();
-        pending.names.counter = reader.read_position()?.index;
+        // This index is composed in one transaction from empty. Its initial
+        // rewrite versions must stay stable across later live commits. The
+        // cursor separately binds the selected input revisions.
+        pending.names.counter = 1;
         Ok(Self { reader, pending })
     }
 
