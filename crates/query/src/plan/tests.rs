@@ -355,45 +355,130 @@ fn object_requirements_follow_typed_sources_not_scalar_spelling() {
         format!("sessions where query:{id}"),
         format!("sessions | union(query:{id})"),
     ] {
-        let parsed = crate::parse::with_catalog(&text, &Bindings::default().catalog()).unwrap();
-        assert_eq!(referenced_query_ids(&parsed), vec![id], "{text}");
+        let mut parsed = crate::parse::with_catalog(&text, &Bindings::default().catalog()).unwrap();
+        assert_eq!(
+            saved_dependencies(&mut parsed)
+                .query_ids()
+                .collect::<Vec<_>>(),
+            [id],
+            "{text}"
+        );
     }
     for text in [
         format!("sessions where repo:\"query:{id}\""),
         format!("\"query:{id}\""),
         "query:saved-name".into(),
     ] {
-        let parsed = crate::parse::with_catalog(&text, &Bindings::default().catalog()).unwrap();
-        assert!(referenced_query_ids(&parsed).is_empty(), "{text}");
+        let mut parsed = crate::parse::with_catalog(&text, &Bindings::default().catalog()).unwrap();
+        assert!(
+            saved_dependencies(&mut parsed).query_ids().next().is_none(),
+            "{text}"
+        );
     }
 }
 
 #[test]
 fn saved_name_requirements_follow_typed_nodes_without_rebinding_payloads() {
     let catalog = Bindings::default().catalog();
-    let parsed = crate::parse::with_catalog(
+    let mut parsed = crate::parse::with_catalog(
         "query:Historical(text=\"query:Payload\") | union (sessions where query:Filter AND title:\"query:Scalar\") | intersect (query:Nested)",
         &catalog,
     ).unwrap();
+    let dependencies = saved_dependencies(&mut parsed);
     assert_eq!(
-        referenced_saved_names(&parsed),
-        ["Filter", "Historical", "Nested"]
+        dependencies.names,
+        ["Filter", "Historical", "Nested"].map(String::from).into()
     );
-    assert!(referenced_query_ids(&parsed).is_empty());
+    assert!(dependencies.query_ids().next().is_none());
     for text in [
         "sessions where query:Historical AND query:Historical",
         "sessions where id in (query:Historical)",
     ] {
-        let parsed = crate::parse::with_catalog(text, &catalog).unwrap();
-        assert_eq!(referenced_saved_names(&parsed), ["Historical"], "{text}");
+        let mut parsed = crate::parse::with_catalog(text, &catalog).unwrap();
+        assert_eq!(
+            saved_dependencies(&mut parsed).names,
+            [String::from("Historical")].into(),
+            "{text}"
+        );
     }
     for text in [
         "\"query:Historical\"",
         "sessions where title:\"query:Historical\"",
     ] {
-        let parsed = crate::parse::with_catalog(text, &catalog).unwrap();
-        assert!(referenced_saved_names(&parsed).is_empty(), "{text}");
+        let mut parsed = crate::parse::with_catalog(text, &catalog).unwrap();
+        assert!(saved_dependencies(&mut parsed).names.is_empty(), "{text}");
     }
+}
+
+#[test]
+fn saved_dependencies_distinguish_results_and_names_in_one_tree() {
+    let mut parsed = crate::parse::with_catalog(
+        r#"sessions where query:project AND in:result:kept AND title:"result:ignored" | union (result:other) | intersect (result:other)"#,
+        &Bindings::default().catalog(),
+    ).unwrap();
+    let dependencies = saved_dependencies(&mut parsed);
+    assert_eq!(dependencies.names, [String::from("project")].into());
+    assert_eq!(
+        dependencies.results,
+        ["kept", "other"].map(String::from).into()
+    );
+}
+
+#[test]
+fn a_saved_source_under_share_expands_in_the_group_input() {
+    fn share(query: &mut Query) -> &mut Condition {
+        let TransformKind::Aggregate { aggregates } = &mut query.transforms[1].kind else {
+            panic!("expected aggregate")
+        };
+        let AggregateFunction::Share(share) = &mut aggregates[0].function else {
+            panic!("expected share")
+        };
+        share
+    }
+    let options = bindings();
+    let parse = |text| crate::parse::with_catalog(text, &options.catalog()).unwrap();
+    let mut query = parse(r#"sessions | group by kind | agg share(cwd = "/wanted") as wanted"#);
+    // Construct the nested condition directly so this checks expansion
+    // independently of which conditions the grammar admits inside share.
+    let nested = parse("sessions where id in (query:project)");
+    let Source::Unit {
+        condition: Some(condition),
+        ..
+    } = &nested.source
+    else {
+        panic!("expected condition")
+    };
+    *share(&mut query) = condition.clone();
+    assert_eq!(
+        saved_dependencies(&mut query).names,
+        [String::from("project")].into()
+    );
+
+    let mut expanded = crate::compile::source::expand_ast(query, &options, None).unwrap();
+    let ConditionKind::In { query, .. } = &share(&mut expanded).kind else {
+        panic!("expected membership")
+    };
+    assert!(
+        matches!(&query.source, Source::Unit { unit, condition: Some(_), .. } if unit == "sessions")
+    );
+}
+
+#[test]
+fn a_nested_saved_cycle_reports_the_outer_condition_and_chain() {
+    let mut options = bindings();
+    for (name, body) in [("project", "query:alias"), ("alias", "query:project")] {
+        options.saved.get_mut(name).unwrap()[0].body = crate::SavedQueryBody::Available {
+            syntax: body.into(),
+            parsed: Default::default(),
+        };
+    }
+    let text = "sessions where id in (query:project)";
+    let error = crate::compile::source::expand(text, &options).unwrap_err();
+    let QueryError::Invalid { message, position } = error else {
+        panic!("expected a cycle refusal")
+    };
+    assert_eq!(&text[position..], "id in (query:project)");
+    assert!(message.contains("project -> alias -> project"));
 }
 
 mod metadata;
