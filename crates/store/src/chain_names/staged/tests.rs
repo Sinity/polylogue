@@ -86,3 +86,52 @@ fn explicit_positions_precede_counts_and_an_empty_alias_is_not_a_missing_alias()
     assert_eq!(names.content_count(&name).unwrap(), 2);
     assert_eq!(names.content_before(&name, 2).unwrap(), 1);
 }
+
+#[test]
+fn restarting_a_replacement_reproduces_the_uninterrupted_parse() {
+    use polylogue_sources::chain_names::{ChainNames, NoEarlierRows};
+
+    let mut parent = row(10);
+    parent.id_kind = IdKind::Content;
+    parent.message.id = content_ids::named(&sid("s"), Role::Assistant, &"same", 10).unwrap();
+    let mut late = row(12);
+    late.message.parent = Some(parent.message.id.clone());
+    let mut again = parent.clone();
+    again.offset = 11;
+    again.end = 12;
+    again.message.id = content_ids::named(&sid("s"), Role::Assistant, &"same", 11).unwrap();
+    let mut early = row(5);
+    early.message.parent = Some(late.message.id.clone());
+    let steps = [early, parent, again, late].map(|m| {
+        let mut out = Output::default();
+        out.messages.push(m);
+        out
+    });
+    let mut memory = ChainNames::new(NoEarlierRows);
+    let mut expected = steps.clone();
+    for out in &mut expected {
+        let start = out.messages[0].offset;
+        memory.settle_from(out, start).unwrap();
+    }
+    assert_eq!(
+        expected[3].messages[0].message.parent.as_ref(),
+        Some(&expected[1].messages[0].message.id)
+    );
+    assert_ne!(
+        expected[1].messages[0].message.id,
+        expected[2].messages[0].message.id
+    );
+    let dir = tempfile::tempdir().unwrap();
+    for stop in 1..=steps.len() {
+        let mut staged = StagedNames::new(dir.path()).unwrap();
+        for (mut out, want) in steps.clone().into_iter().zip(&expected).take(stop) {
+            let start = out.messages[0].offset;
+            staged.settle_from(&mut out, start).unwrap();
+            assert_eq!(&out, want);
+        }
+        // An interrupted replacement publishes no prefix. A new one reads
+        // the original chain from zero, even after an ID was renumbered.
+        drop(staged);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
+}
