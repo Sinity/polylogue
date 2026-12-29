@@ -445,7 +445,14 @@ impl Reader<'_> {
         if let Some(result) = &result {
             indexed_as(&result.block, &fact.call.call_id, true)?;
         }
-        let duration_ms = match fact.reported_duration_ms {
+        let stated = match result.as_ref().map(|result| &result.block) {
+            Some(Block::ToolResult {
+                reported_duration_ms,
+                ..
+            }) => *reported_duration_ms,
+            _ => None,
+        };
+        let duration_ms = match stated.or(fact.reported_duration_ms) {
             Some(duration) => ValueState::known(duration),
             None => ValueState::Unknown {
                 reason: Some("no reported duration".into()),

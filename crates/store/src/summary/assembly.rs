@@ -12,6 +12,7 @@
 //! whatever order the records arrived.
 
 mod lists;
+pub(crate) mod submissions;
 
 use super::duplicates::Mark;
 use super::{Key, event_order};
@@ -70,13 +71,38 @@ impl Assembly {
         }
         let lists = Lists::of(conn, session_pk, &rows, &records)?;
         let entries = lists.entries()?;
-        let order = lists.order(&entries)?;
-        Ok(Some(Self {
+        let submissions = submissions::of(&rows);
+        let order = lists.order(&entries, &submissions)?;
+        let marks = entries.marks(&rows);
+        let mut assembly = Self {
             session_pk,
-            marks: entries.marks(&rows),
+            marks,
             order,
             rows,
-        }))
+        };
+        if !submissions.is_empty() {
+            let held = submissions::marks(conn, &assembly, &submissions)?;
+            assembly.marks.extend(held);
+        }
+        Ok(Some(assembly))
+    }
+
+    /// The places of the messages in the lists: where in them each is, and
+    /// the order it gets.
+    ///
+    /// Beside them the session can hold other messages, and events that
+    /// follow none, which have only a time. So a place keeps the latest time
+    /// up to it, as it does along one input.
+    fn places(&self) -> impl Iterator<Item = (usize, i64, Vec<u8>)> {
+        let mut latest = None;
+        self.order.iter().enumerate().filter_map(move |(n, item)| {
+            let Item::Message(pk) = *item else {
+                return None;
+            };
+            latest = latest.max(self.rows[item].at);
+            let order = session_order::message_order(latest, ORIGIN, n as i64, 0);
+            Some((n, pk, order))
+        })
     }
 
     pub(super) fn take_marks(&mut self) -> HashMap<i64, Mark> {
@@ -87,26 +113,17 @@ impl Assembly {
     /// keys that changed, and those of other events that follow the
     /// messages, are added to `moved`.
     pub(super) fn place(&self, tx: &Connection, moved: &mut Vec<Key>) -> Result<()> {
-        // Beside the lists' messages the session can hold others, and events
-        // that follow none, which have only a time. So a place keeps the
-        // latest time up to it, as it does along one input.
-        let mut latest = None;
-        let mut messages = Vec::new();
-        for (n, item) in self.order.iter().enumerate() {
-            if let Item::Message(pk) = *item {
-                let row = &self.rows[item];
-                latest = latest.max(row.at);
-                let order = session_order::message_order(latest, ORIGIN, n as i64, 0);
-                if order != row.order {
-                    tx.prepare_cached("UPDATE message SET session_order = ?2 WHERE pk = ?1")?
-                        .execute(params![pk, order])?;
-                    moved.extend([
-                        Key::message(&row.order, &row.id),
-                        Key::message(&order, &row.id),
-                    ]);
-                    event_order::place_following(tx, pk, moved)?;
-                }
-                messages.push((n, pk, order));
+        let messages: Vec<_> = self.places().collect();
+        for (_, pk, order) in &messages {
+            let row = &self.rows[&Item::Message(*pk)];
+            if *order != row.order {
+                tx.prepare_cached("UPDATE message SET session_order = ?2 WHERE pk = ?1")?
+                    .execute(params![pk, order])?;
+                moved.extend([
+                    Key::message(&row.order, &row.id),
+                    Key::message(order, &row.id),
+                ]);
+                event_order::place_following(tx, *pk, moved)?;
             }
         }
         self.place_events(tx, &messages, moved)

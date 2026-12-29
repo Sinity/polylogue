@@ -77,6 +77,21 @@ struct Call {
     result: Option<i64>,
 }
 
+/// What no history says the place of.
+enum Alone {
+    Call(Call),
+    Message(i64),
+}
+
+impl Alone {
+    fn first(&self) -> Item {
+        Item::Message(match self {
+            Self::Call(call) => call.call,
+            Self::Message(pk) => *pk,
+        })
+    }
+}
+
 impl Entries {
     fn last_form(&self, entry: i64) -> i64 {
         self.ended.get(&entry).copied().unwrap_or(entry)
@@ -172,7 +187,9 @@ impl<'a> Lists<'a> {
             let last = self.last_event.entry(event).or_insert(n);
             *last = n.max(*last);
         }
-        for record in self.records.iter().filter(|record| record.is_history()) {
+        let of_history =
+            |record: &&RetrievedRecord| record.schema() == Some(thread::HISTORY_SCHEMA);
+        for record in self.records.iter().filter(of_history) {
             let retrieved = record.event.as_deref().and_then(|id| shown.get(id));
             for (&event, &parse) in retrieved.into_iter().zip(&record.parses) {
                 self.events.entry(parse).or_default().push(Between {
@@ -315,6 +332,10 @@ impl<'a> Lists<'a> {
         self.rows[&item].at
     }
 
+    fn time_and_name(&self, message: i64) -> (Option<i64>, &'a str) {
+        (self.at_time(Item::Message(message)), self.name(message))
+    }
+
     /// The calls of one file. The result of a call is the next message of
     /// its list.
     fn calls(&self, parse: Parse) -> Result<Vec<Call>> {
@@ -397,8 +418,9 @@ impl<'a> Lists<'a> {
     /// What it lacks follows what it follows in the last history that has
     /// it, and what other histories have there from an earlier time. A
     /// decoded call and its result follow the entry they were decoded from,
-    /// and stand where their time puts them when that entry is not known.
-    pub(super) fn order(&self, entries: &Entries) -> Result<Vec<Item>> {
+    /// and stand where their time puts them when that entry is not known. So
+    /// does what was sent to the session.
+    pub(super) fn order(&self, entries: &Entries, submissions: &[i64]) -> Result<Vec<Item>> {
         let mut order = Order::default();
         if let Some(&latest) = self.histories.last() {
             for item in self.list(latest)? {
@@ -427,19 +449,27 @@ impl<'a> Lists<'a> {
         for (entry, call) in &entries.calls {
             order.insert_call(Some(Item::Message(*entry)), call);
         }
-        let mut alone = BTreeMap::new();
+        let mut alone: BTreeMap<_, _> = submissions
+            .iter()
+            .map(|&pk| (self.time_and_name(pk), Alone::Message(pk)))
+            .collect();
         for &parse in &self.calls {
             for call in self.calls(parse)? {
-                let item = Item::Message(call.call);
-                if !order.contains(item) {
-                    alone.insert((self.at_time(item), self.name(call.call)), call);
+                if !order.contains(Item::Message(call.call)) {
+                    alone.insert(self.time_and_name(call.call), Alone::Call(call));
                 }
             }
         }
         let (mut before, own) = (None, HashSet::new());
-        for call in alone.into_values() {
-            before = self.by_time(before, &own, Item::Message(call.call), &order);
-            before = Some(order.insert_call(before, &call));
+        for item in alone.into_values() {
+            before = self.by_time(before, &own, item.first(), &order);
+            before = Some(match item {
+                Alone::Call(call) => order.insert_call(before, &call),
+                Alone::Message(_) => {
+                    order.insert(before, item.first());
+                    item.first()
+                }
+            });
         }
         Ok(order.iter().collect())
     }

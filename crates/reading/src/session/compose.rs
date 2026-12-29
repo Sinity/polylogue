@@ -22,6 +22,8 @@ pub(super) struct SessionIndex {
     pub counts: ItemCounts,
     /// The records retrieved of a cloud session.
     pub retrieved: Vec<RetrievedRecord>,
+    /// The prompts of it that hold, within them, a message sent to it.
+    pub holding: HashSet<MessageId>,
 }
 
 /// A session's index, or `None` when the session is not stored.
@@ -32,12 +34,18 @@ pub(super) fn session_index(
     let Some(state) = reader.item_state(session)? else {
         return Ok(None);
     };
+    let retrieved = reader.retrieved_records(session)?;
+    let sent_to = retrieved.iter().any(RetrievedRecord::is_submission);
     Ok(Some(Arc::new(SessionIndex {
         pk: state.session_pk,
         versions: state.versions,
         entries: state.entries,
         counts: state.counts,
-        retrieved: reader.retrieved_records(session)?,
+        retrieved,
+        holding: match sent_to {
+            true => reader.prompts_with_submissions(session)?,
+            false => HashSet::new(),
+        },
     })))
 }
 

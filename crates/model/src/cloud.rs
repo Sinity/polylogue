@@ -20,6 +20,7 @@ mod join;
 mod line;
 mod receipt;
 mod snapshot;
+mod submission;
 pub mod thread;
 
 pub use join::{CloudSession, Conflict, Store};
@@ -32,6 +33,7 @@ pub use snapshot::{
     CLOUD_RECORD_EVENT, CLOUD_SNAPSHOT_EVENT, Completeness, Extent, IN_PROGRESS, OpenTurn,
     RecordFile, Retrieval, SNAPSHOT_SCHEMA, SNAPSHOT_SCHEMA_NAME, Snapshot,
 };
+pub use submission::{SUBMISSION_SCHEMA, Submission, is_submission, submission};
 
 use crate::{Precision, SessionId, SourceTime, Timestamp, is_uuid, session_url, session_url_of};
 

@@ -1,0 +1,105 @@
+about = "A message sent to a cloud session is shown once when a copy holds it, alone or within a longer prompt, and stays, as sent, when none does"
+
+[[file]]
+name = "copy"
+at = ".local/state/polylogue/cloud/snapshots/claude/session_01SyntheticTeleport010/20260304T100000Z-000000000001.jsonl"
+json_lines = [
+  { type = "user", uuid = "h1", sessionId = "77aa0000-0000-4000-8000-000000000011", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:10.000Z", remoteSourced = true, message = { role = "user", content = "Find out why the build is slow." } },
+  { type = "attachment", uuid = "h0", parentUuid = "h1", sessionId = "77aa0000-0000-4000-8000-000000000011", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:10.100Z", remoteSourced = true, attachment = { type = "remote_session_change", url = "https://claude.ai/code/session_01SyntheticTeleport010" } },
+  { type = "assistant", uuid = "h2", parentUuid = "h0", sessionId = "77aa0000-0000-4000-8000-000000000011", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:30.000Z", remoteSourced = true, message = { id = "msg_h1", role = "assistant", model = "claude-opus-4-1", content = [{ type = "text", text = "The linker takes most of it." }], usage = { input_tokens = 10, output_tokens = 1 } } },
+  { type = "attachment", uuid = "h3", parentUuid = "h2", sessionId = "77aa0000-0000-4000-8000-000000000011", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:10:20.000Z", remoteSourced = true, attachment = { type = "queued_command", commandMode = "prompt", prompt = "Try another linker." } },
+  { type = "assistant", uuid = "h4", parentUuid = "h3", sessionId = "77aa0000-0000-4000-8000-000000000011", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:11:00.000Z", remoteSourced = true, message = { id = "msg_h2", role = "assistant", model = "claude-opus-4-1", content = [{ type = "text", text = "Half the time now." }], usage = { input_tokens = 10, output_tokens = 1 } } },
+  { type = "user", uuid = "h5", parentUuid = "h4", sessionId = "77aa0000-0000-4000-8000-000000000011", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:30:05.000Z", remoteSourced = true, message = { role = "user", content = "A note from the build machine.\n\nMeasure it again, twice.\n\nWrite the numbers down." } },
+  { type = "assistant", uuid = "h6", parentUuid = "h5", sessionId = "77aa0000-0000-4000-8000-000000000011", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:31:00.000Z", remoteSourced = true, message = { id = "msg_h3", role = "assistant", model = "claude-opus-4-1", content = [{ type = "text", text = "41 s and 40 s." }], usage = { input_tokens = 10, output_tokens = 1 } } },
+]
+
+[[file]]
+name = "copy, described"
+describes = { record = "copy", retrieved_at = "2026-03-04T10:00:00Z" }
+
+# Its receipt was found after the session had begun.
+[[file]]
+name = "the launch"
+at = ".local/state/polylogue/cloud/snapshots/claude/session_01SyntheticTeleport010/20260304T090000Z-000000000010.jsonl"
+json = { schema = "agentctl-confirmed-submission/1", provider = "claude", session_id = "session_01SyntheticTeleport010", kind = "external_launch", job_id = "job-00", queued = "2026-03-04T09:40:00+01:00", receipt_sha256 = "0000000000000000000000000000000000000000000000000000000000000000", text = "Find out why the build is slow.\n", sha256 = "e3b720902ff10e17f7eeb1651fa980adf76d818bf42833657e927ee9dcc63755" }
+
+[[file]]
+name = "the launch, described"
+describes = { record = "the launch", retrieved_at = "2026-03-04T09:00:00Z" }
+
+[[file]]
+name = "a follow-up from the queue"
+at = ".local/state/polylogue/cloud/snapshots/claude/session_01SyntheticTeleport010/20260304T090100Z-000000000011.jsonl"
+json = { schema = "agentctl-confirmed-submission/1", provider = "claude", session_id = "session_01SyntheticTeleport010", kind = "followup", job_id = "job-01", queued = "2026-03-04T08:10:00Z", receipt_sha256 = "0000000000000000000000000000000000000000000000000000000000000001", text = "Try another linker.", sha256 = "93068cc30b7eaf042e15db89f2463eec129a4f24d970307b06d249ac5616ed7b" }
+
+[[file]]
+name = "a follow-up from the queue, described"
+describes = { record = "a follow-up from the queue", retrieved_at = "2026-03-04T09:01:00Z" }
+
+[[file]]
+name = "a follow-up within a longer prompt"
+at = ".local/state/polylogue/cloud/snapshots/claude/session_01SyntheticTeleport010/20260304T090200Z-000000000012.jsonl"
+json = { schema = "agentctl-confirmed-submission/1", provider = "claude", session_id = "session_01SyntheticTeleport010", kind = "followup", job_id = "job-02", queued = "2026-03-04T08:30:00Z", receipt_sha256 = "0000000000000000000000000000000000000000000000000000000000000002", text = "Measure it again, twice.", sha256 = "024dfc2b5884b1ec03ac3260f7897071c8ce275447f458bd3080af8913a6a59a" }
+
+[[file]]
+name = "a follow-up within a longer prompt, described"
+describes = { record = "a follow-up within a longer prompt", retrieved_at = "2026-03-04T09:02:00Z" }
+
+[[file]]
+name = "a follow-up no copy holds"
+at = ".local/state/polylogue/cloud/snapshots/claude/session_01SyntheticTeleport010/20260304T090300Z-000000000013.jsonl"
+json = { schema = "agentctl-confirmed-submission/1", provider = "claude", session_id = "session_01SyntheticTeleport010", kind = "followup", job_id = "job-03", queued = "2026-03-04T08:20:00Z", receipt_sha256 = "0000000000000000000000000000000000000000000000000000000000000003", text = "Then commit it.", sha256 = "8db3e1234ced6eb702a7eb1e96ba9fef644f8db75313006f4a51e8e4edf45e48" }
+
+[[file]]
+name = "a follow-up no copy holds, described"
+describes = { record = "a follow-up no copy holds", retrieved_at = "2026-03-04T09:03:00Z" }
+
+# Its words begin the first prompt, which another one is.
+[[file]]
+name = "one of a kind nobody knows"
+at = ".local/state/polylogue/cloud/snapshots/claude/session_01SyntheticTeleport010/20260304T090400Z-000000000014.jsonl"
+json = { schema = "agentctl-confirmed-submission/1", provider = "claude", session_id = "session_01SyntheticTeleport010", kind = "handoff", job_id = "job-04", queued = "2026-03-04T09:00:00Z", receipt_sha256 = "0000000000000000000000000000000000000000000000000000000000000004", text = "Find out", sha256 = "2ca4f1a04337204b5b44e5bcf5b15d9535e5748cf5e89b203fae40b978df4b53" }
+
+[[file]]
+name = "one of a kind nobody knows, described"
+describes = { record = "one of a kind nobody knows", retrieved_at = "2026-03-04T09:04:00Z" }
+
+[[way]]
+name = "what was sent first"
+steps = [
+  { write = { file = "the launch" } }, { write = { file = "the launch, described" } },
+  { write = { file = "a follow-up from the queue" } }, { write = { file = "a follow-up from the queue, described" } },
+  { write = { file = "a follow-up within a longer prompt" } }, { write = { file = "a follow-up within a longer prompt, described" } },
+  { write = { file = "a follow-up no copy holds" } }, { write = { file = "a follow-up no copy holds, described" } },
+  { write = { file = "one of a kind nobody knows" } }, { write = { file = "one of a kind nobody knows, described" } },
+  "store", { shows = 1 },
+  { write = { file = "copy" } }, { write = { file = "copy, described" } }, "store",
+]
+
+[[way]]
+name = "the copy first, then what was sent, the last first"
+steps = [
+  { write = { file = "copy" } }, { write = { file = "copy, described" } }, "store",
+  { write = { file = "one of a kind nobody knows" } }, { write = { file = "one of a kind nobody knows, described" } }, "store",
+  { write = { file = "a follow-up no copy holds" } }, { write = { file = "a follow-up no copy holds, described" } }, "store",
+  { write = { file = "a follow-up within a longer prompt" } }, { write = { file = "a follow-up within a longer prompt, described" } }, "store",
+  { write = { file = "a follow-up from the queue" } }, { write = { file = "a follow-up from the queue, described" } }, "store",
+  { write = { file = "the launch" } }, { write = { file = "the launch, described" } }, "store",
+]
+
+[facts]
+sessions = ["claude-code:session_01SyntheticTeleport010"]
+
+[[facts.session]]
+id = "claude-code:session_01SyntheticTeleport010"
+holds = [
+  "user: Find out why the build is slow.",
+  "assistant: The linker takes most of it.",
+  "user: Try another linker.",
+  "assistant: Half the time now.",
+  "user: Then commit it.",
+  "user: A note from the build machine.\n\nMeasure it again, twice.\n\nWrite the numbers down.",
+  "assistant: 41 s and 40 s.",
+  "user: Find out",
+]
+responses = 3

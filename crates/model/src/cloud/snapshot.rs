@@ -199,7 +199,8 @@ impl Snapshot {
 pub struct RecordFile {
     /// The file's name. Its description has the same.
     pub name: String,
-    /// The format the file says it is in.
+    /// The format the file says it is in. A transcript that the provider's
+    /// own client wrote says it nowhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<String>,
     /// The version of the client that supplied it, as the file gives it.
@@ -227,6 +228,11 @@ impl RecordFile {
         Self::deserialize(data).ok()
     }
 
+    /// Whether the file is a transcript in the client's own format.
+    pub fn is_transcript(&self) -> bool {
+        self.schema.is_none() && self.unread.is_none()
+    }
+
     /// Whether the provider was still working when the file was made.
     pub fn is_running(&self) -> bool {
         self.open_turns
@@ -235,13 +241,23 @@ impl RecordFile {
     }
 }
 
-/// What all records retrieved of a session say of it together, which is what
-/// a reading shows at its head.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// What is known of a cloud session's history from all the records of it
+/// together, which is what a reading shows at its head.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Retrieval {
+    /// The records that were retrieved, and when.
     pub records: u64,
-    pub first_at: Timestamp,
-    pub last_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_at: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_at: Option<Timestamp>,
+    /// The copies of the session in the client's own files on this machine,
+    /// which nobody described.
+    #[serde(default)]
+    pub copies: u64,
+    /// The messages known to have been sent to it.
+    #[serde(default)]
+    pub submissions: u64,
     /// The state of the session at `last_history_at`, when the last record
     /// was retrieved that holds its history.
     #[serde(default, skip_serializing_if = "Option::is_none")]

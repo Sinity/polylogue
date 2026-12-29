@@ -712,6 +712,11 @@ pub(super) fn lay_out(
             } else if let Some(active) = entry.entry.active_path {
                 facts.branch = Some(active).into();
             }
+            if let EntryKey::Message { message, .. } = &key
+                && composed.indexes[entry.part].holding.contains(message)
+            {
+                facts.notes.push(layout_facts::HOLDS_SUBMISSION.into());
+            }
             layout_facts::present(reader, &record, &mut facts, options, alternates)?;
             let membership = match &key {
                 EntryKey::Message { message, .. } if options.view == View::Context || bounded => {

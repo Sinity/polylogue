@@ -2,6 +2,7 @@
 //! records remain unchanged; offsets describe the existing emitted item order.
 use super::Error;
 use polylogue_model::annotation::AnnotationKind;
+use polylogue_model::cloud::Submission;
 use polylogue_model::{Block, MessageId, is_harness_message, read::*};
 use polylogue_store::Reader;
 use polylogue_store::cloud::{DecodedCall, RetrievedRecord};
@@ -528,6 +529,10 @@ fn attachment_item(
     }
 }
 
+/// What a prompt says that holds more than a message sent to the session.
+pub(super) const HOLDS_SUBMISSION: &str =
+    "holds, within it, a message that was sent to the session and acknowledged";
+
 /// What a call decoded from an entry nobody could name says of itself.
 fn decoded_call_note(place: DecodedCall) -> &'static str {
     match place {
@@ -582,6 +587,9 @@ pub(super) fn present(
     }
     if let Some(place) = reader.decoded_call(&row.message.session, &row.message.id)? {
         facts.notes.push(decoded_call_note(place).into());
+    }
+    if let Some(submission) = Submission::of(&row.message) {
+        facts.notes.push(submission.describe());
     }
     if keys.is_empty() {
         return Ok(());

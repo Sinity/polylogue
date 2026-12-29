@@ -18,11 +18,13 @@
 mod calls;
 mod history;
 mod record;
+mod submission;
+mod transcript;
 
 use crate::RecordOutcome;
 use crate::document::Sink;
 use crate::fields::{ExpectedType as T, Fields, KnownKinds, Rule};
-use crate::parse::{DocumentParser, Parse};
+use crate::parse::{DocumentParser, Output, Parse};
 use crate::time::rfc3339;
 use polylogue_model::cloud::{
     CLOUD_SNAPSHOT_EVENT, Extent, Provider, SNAPSHOT_SCHEMA_NAME, Snapshot,
@@ -173,7 +175,10 @@ pub fn open(path: &Path) -> Option<Parse> {
     if place.describes {
         return Some(Parse::Document(Box::new(Description(place))));
     }
-    Some(Parse::Export(Box::new(record::Record::new(place))))
+    Some(match place.format {
+        Format::Transcript => Parse::Lines(Box::new(transcript::Transcript::new(place))),
+        Format::Record | Format::Export => Parse::Export(Box::new(record::Record::new(place))),
+    })
 }
 
 /// Everything a description says is kept in its event. The declaration says
@@ -247,7 +252,7 @@ impl Description {
         if snapshot.session != *session {
             return RecordOutcome::unreadable("the description names another session");
         }
-        declare(session, sink);
+        declare(session, sink.out);
         sink.push_event(Event::new(
             Some(session.clone()),
             CLOUD_SNAPSHOT_EVENT,
@@ -262,10 +267,10 @@ impl Description {
 }
 
 /// States the session a record and its description are about.
-fn declare(session: &SessionId, sink: &mut Sink<'_>) {
+fn declare(session: &SessionId, out: &mut Output) {
     let mut declared = Session::new(session.clone(), SessionKind::Main);
     declared.set_time(polylogue_model::cloud::created(session));
-    sink.out.sessions.push(declared);
+    out.sessions.push(declared);
 }
 
 #[cfg(test)]

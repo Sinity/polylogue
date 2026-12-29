@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 mod active_path;
 pub(crate) mod ask;
-mod assembly;
+pub(crate) mod assembly;
 pub(crate) mod counts;
 pub(crate) mod duplicates;
 mod event_order;

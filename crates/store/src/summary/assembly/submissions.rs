@@ -1,0 +1,245 @@
+//! Which prompt of a cloud session each message is that was sent to it
+//! ([`polylogue_model::cloud::Submission`]).
+//!
+//! That a message was sent does not show that the session got it. A prompt
+//! in a record of the session shows it, and then the session shows the
+//! message once, as that record has it. A record can also lack a message,
+//! or hold it inside a longer prompt. So each prompt is at most one
+//! submission's, equal texts go first, and a submission that no prompt is
+//! stays a message of the session that says how it is known.
+
+use super::super::duplicates::Mark;
+use super::lists::Item;
+use super::{Assembly, Row};
+use crate::Result;
+use polylogue_model::cloud::{self, Submission};
+use polylogue_model::{Block, Json};
+use rusqlite::{Connection, OptionalExtension as _};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// Why a submission is not shown beside the prompt that is it.
+const HELD: &str = "a record of the session holds the message that was sent";
+/// Why it is not shown when the prompt holds more than it.
+pub(crate) const HELD_WITHIN: &str =
+    "a record of the session holds the message that was sent, within a longer one";
+
+/// How much later than the session the sender's clock can put a message, in
+/// milliseconds.
+const CLOCKS: i64 = 120_000;
+
+/// A message sent to the session.
+struct Sent {
+    pk: i64,
+    at: Option<i64>,
+    launched: bool,
+    text: String,
+}
+
+/// A prompt some record of the session holds.
+struct Prompt {
+    pk: i64,
+    at: Option<i64>,
+    text: String,
+}
+
+impl Prompt {
+    /// Whether the session can have got the message here. One it began with
+    /// is before all others, whatever the clocks say.
+    fn can_be(&self, sent: &Sent) -> bool {
+        let in_time = match (sent.at, self.at) {
+            (Some(sent), Some(got)) => sent <= got.saturating_add(CLOCKS),
+            _ => true,
+        };
+        sent.launched || in_time
+    }
+}
+
+/// The submissions among the rows of a session, the earliest first.
+pub(super) fn of(rows: &HashMap<Item, Row>) -> Vec<i64> {
+    let mut found: Vec<_> = rows
+        .iter()
+        .filter_map(|(item, row)| match item {
+            Item::Message(pk) if cloud::is_submission(&row.id) => Some((row.at, &row.id, *pk)),
+            _ => None,
+        })
+        .collect();
+    found.sort_unstable();
+    found.into_iter().map(|(.., pk)| pk).collect()
+}
+
+/// The submissions a record of the session holds, each with that record's
+/// prompt.
+pub(super) fn marks(
+    conn: &Connection,
+    assembly: &Assembly,
+    submissions: &[i64],
+) -> Result<HashMap<i64, Mark>> {
+    let row = |pk| &assembly.rows[&Item::Message(pk)];
+    let mut sent = Vec::with_capacity(submissions.len());
+    for &pk in submissions {
+        let text = text(conn, pk)?;
+        // A record without its text can be any prompt.
+        if !text.is_empty() {
+            sent.push(Sent {
+                pk,
+                at: row(pk).at,
+                launched: launched(conn, pk)?,
+                text,
+            });
+        }
+    }
+    let prompts = match sent.is_empty() {
+        true => Vec::new(),
+        false => prompts(conn, assembly)?,
+    };
+    let held = held(&sent, &prompts).into_iter().zip(&sent);
+    Ok(held
+        .filter_map(|(held, sent)| {
+            let (prompt, why) = held?;
+            Some((sent.pk, (row(prompts[prompt].pk).id.clone(), why)))
+        })
+        .collect())
+}
+
+/// For each message sent, the prompt that is it and how that shows. Both
+/// lists are in their order.
+fn held(sent: &[Sent], prompts: &[Prompt]) -> Vec<Option<(usize, &'static str)>> {
+    let mut alike = BTreeMap::<&str, (Vec<usize>, Vec<usize>)>::new();
+    for (n, sent) in sent.iter().enumerate() {
+        alike.entry(&sent.text).or_default().0.push(n);
+    }
+    for (n, prompt) in prompts.iter().enumerate() {
+        if let Some((_, equal)) = alike.get_mut(prompt.text.as_str()) {
+            equal.push(n);
+        }
+    }
+    let mut held = vec![None; sent.len()];
+    let mut taken = HashSet::new();
+    for (submissions, equal) in alike.into_values() {
+        for (n, prompt) in paired(sent, prompts, submissions, equal) {
+            taken.insert(prompt);
+            held[n] = Some((prompt, HELD));
+        }
+    }
+    for (sent, held) in sent.iter().zip(&mut held) {
+        if held.is_some() {
+            continue;
+        }
+        let mut holding = (0..prompts.len()).filter(|&n| {
+            !taken.contains(&n) && prompts[n].can_be(sent) && holds(&prompts[n].text, &sent.text)
+        });
+        if let (Some(prompt), None) = (holding.next(), holding.next()) {
+            taken.insert(prompt);
+            *held = Some((prompt, HELD_WITHIN));
+        }
+    }
+    held
+}
+
+/// Pairs the messages sent with one text and the prompts that have it.
+fn paired(
+    sent: &[Sent],
+    prompts: &[Prompt],
+    submissions: Vec<usize>,
+    mut equal: Vec<usize>,
+) -> Vec<(usize, usize)> {
+    let mut pairs = Vec::new();
+    let (launches, follow_ups): (Vec<_>, Vec<_>) =
+        submissions.into_iter().partition(|&n| sent[n].launched);
+    let mut launches = launches.into_iter();
+    // The session begins with what launched it.
+    if equal.first() == Some(&0)
+        && let Some(launch) = launches.next()
+    {
+        pairs.push((launch, equal.remove(0)));
+    }
+    // From the last one back, each takes the next prompt after it. So the
+    // one that is left when a record lacks a prompt is one that no prompt
+    // follows, and a prompt the session got in another way much later is
+    // nobody's.
+    let (mut got, mut of) = (Vec::new(), Vec::new());
+    for n in follow_ups.into_iter().rev() {
+        let next = equal.iter().position(|&at| prompts[at].can_be(&sent[n]));
+        if let Some(next) = next {
+            got.push(equal.remove(next));
+            of.push(n);
+        }
+    }
+    // The session got them in the order in which they were sent.
+    got.sort_unstable();
+    of.sort_unstable();
+    pairs.extend(of.into_iter().zip(got));
+    // Where a record lacks the beginning, or holds something before it.
+    pairs.extend(launches.zip(equal));
+    pairs
+}
+
+/// What the session was told, in its order: neither what the harness wrote,
+/// a summary of its own among it, nor a submission.
+fn prompts(conn: &Connection, assembly: &Assembly) -> Result<Vec<Prompt>> {
+    let mut statement = conn.prepare_cached(
+        "SELECT pk FROM message
+         WHERE session_pk = ?1 AND role = 'user' AND written_by IN ('human', 'model', 'unknown')",
+    )?;
+    let mut found = statement
+        .query_map([assembly.session_pk], |row| row.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let row = |pk| &assembly.rows[&Item::Message(pk)];
+    found.retain(|&pk| !cloud::is_submission(&row(pk).id));
+    let listed: HashMap<_, _> = assembly
+        .places()
+        .map(|(_, pk, order)| (pk, order))
+        .collect();
+    found.sort_by_key(|pk| (listed.get(pk).unwrap_or(&row(*pk).order), &row(*pk).id));
+    found
+        .into_iter()
+        .map(|pk| {
+            Ok(Prompt {
+                pk,
+                at: row(pk).at,
+                text: text(conn, pk)?,
+            })
+        })
+        .collect()
+}
+
+/// The text of a message, without the space around it.
+fn text(conn: &Connection, pk: i64) -> Result<String> {
+    let blocks = crate::ordered_blocks::of_message(conn, pk, false)?;
+    let texts: Vec<&str> = blocks
+        .iter()
+        .filter_map(|block| match block {
+            Block::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    Ok(texts.join("\n").trim().to_owned())
+}
+
+fn launched(conn: &Connection, pk: i64) -> Result<bool> {
+    let submission: Option<String> = conn
+        .prepare_cached(
+            "SELECT json_extract(attrs_json, '$.attrs.submission') FROM message WHERE pk = ?1",
+        )?
+        .query_row([pk], |row| row.get(0))
+        .optional()?
+        .flatten();
+    let submission = submission.and_then(|text| serde_json::from_str::<Json>(&text).ok());
+    Ok(submission.is_some_and(|kept| Submission::read(&kept).is_some_and(|it| it.launched())))
+}
+
+/// Whether `prompt` holds the whole of `sent`, as words of its own.
+fn holds(prompt: &str, sent: &str) -> bool {
+    let joined = |left: Option<char>, right: Option<char>| {
+        let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+        word(left) && word(right)
+    };
+    prompt.match_indices(sent).any(|(start, _)| {
+        let end = start + sent.len();
+        !joined(prompt[..start].chars().next_back(), sent.chars().next())
+            && !joined(sent.chars().next_back(), prompt[end..].chars().next())
+    })
+}
+
+#[cfg(test)]
+mod tests;

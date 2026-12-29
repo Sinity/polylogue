@@ -1655,8 +1655,8 @@ pub(crate) fn session_figure_lines(header: &ReadHeader) -> Option<Vec<String>> {
     Some(lines)
 }
 
-/// How far what was retrieved of a cloud session goes. Nothing after that
-/// time is known, and what the records may lack is said, not assumed.
+/// How far the records of a cloud session go. Nothing after them is known,
+/// and what they may lack is said, not assumed.
 fn retrieval_line(retrieval: &Retrieval, zone: &jiff::tz::TimeZone) -> String {
     let moment = |at| {
         format!(
@@ -1665,13 +1665,25 @@ fn retrieval_line(retrieval: &Retrieval, zone: &jiff::tz::TimeZone) -> String {
             polylogue_model::local_clock(at, zone)
         )
     };
-    let records = match retrieval.records {
-        1 => "1 record".to_owned(),
-        n => format!("{n} records"),
+    let counted = |n: u64, one: &str, more: &str| match n {
+        1 => format!("1 {one}"),
+        n => format!("{n} {more}"),
     };
-    let mut parts = vec![format!("retrieved from the cloud: {records}")];
-    match retrieval.last_history_at {
-        Some(at) => {
+    let mut parts = Vec::new();
+    if retrieval.records > 0 {
+        let records = counted(retrieval.records, "record", "records");
+        parts.push(format!("retrieved from the cloud: {records}"));
+    }
+    if retrieval.copies > 0 {
+        let copies = counted(retrieval.copies, "copy", "copies");
+        parts.push(format!("copied from the cloud by its client: {copies}"));
+    }
+    if parts.is_empty() {
+        let messages = counted(retrieval.submissions, "message", "messages");
+        return format!("nothing retrieved from the cloud: only what was sent there ({messages})");
+    }
+    match (retrieval.last_history_at, retrieval.last_at) {
+        (Some(at), _) => {
             parts.push(format!("history as of {}", moment(at)));
             if retrieval.running {
                 parts.push("still running then".into());
@@ -1679,12 +1691,14 @@ fn retrieval_line(retrieval: &Retrieval, zone: &jiff::tz::TimeZone) -> String {
             if retrieval.disconnected {
                 parts.push("the connection was lost".into());
             }
-            parts.push(retrieval.completeness.describe());
         }
-        None => parts.push(format!(
-            "last {}, no history among them",
-            moment(retrieval.last_at)
-        )),
+        (None, Some(last)) if retrieval.copies == 0 => {
+            parts.push(format!("last {}, no history among them", moment(last)));
+        }
+        _ => {}
+    }
+    if retrieval.last_history_at.is_some() || retrieval.copies > 0 {
+        parts.push(retrieval.completeness.describe());
     }
     if !retrieval.not_read.is_empty() {
         parts.push(format!("not read: {}", retrieval.not_read.join(", ")));

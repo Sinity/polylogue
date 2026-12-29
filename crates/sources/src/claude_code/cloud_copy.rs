@@ -28,6 +28,26 @@ pub(crate) fn is_marked(v: &Json) -> bool {
     v.bool(MARK) == Some(true)
 }
 
+/// Whether a record says that the harness ran at the provider.
+pub(crate) fn ran_remotely(v: &Json) -> bool {
+    v.text("entrypoint")
+        .is_some_and(|entry| entry.starts_with("remote"))
+}
+
+/// Whether a record is a prompt that a person or a program gave the harness,
+/// so that a turn begins with it.
+pub(crate) fn is_prompt(v: &Json) -> bool {
+    let Some(message) = v.get("message").filter(|_| v.str("type") == Some("user")) else {
+        return false;
+    };
+    let content = message.get("content").unwrap_or(&Json::Null);
+    v.bool("isCompactSummary") != Some(true)
+        && matches!(
+            blocks::prompt_kind(v, content),
+            PromptKind::Prose | PromptKind::Model
+        )
+}
+
 /// Whether a record is the cloud session's in this file. A fork of the local
 /// session repeats such records too, and says where it has them from.
 pub(super) fn is_copy(v: &Json) -> bool {
@@ -110,7 +130,9 @@ impl ClaudeCode {
         if let Some(session) = stated_session(v) {
             // A fork's record is one of the copy that it was forked from.
             let forked_from = v.get("forkedFrom").and_then(|fork| fork.text("sessionId"));
-            claim(forked_from.or(self.local_session(v)), session, out);
+            if let Some(local) = forked_from.or(self.local_session(v)) {
+                claim(&part_of(local), session, out);
+            }
         }
         let Some(local) = self.local_session(v) else {
             return;
@@ -142,8 +164,10 @@ impl ClaudeCode {
 
     /// What the first record of a copy says of the sessions it is about.
     fn begin_copy(&self, v: &Json, local: &str, out: &mut Output) {
+        // Whoever retrieved a file for the session says whose it is, and the
+        // client that made it is of no interest until it goes on by itself.
         if let File::Retrieved { session } = &self.file {
-            return claim(Some(local), session.clone(), out);
+            return claim(&part_of(local), session.clone(), out);
         }
         let Some((part, id)) = session_id(&part_of(local)).zip(session_id(local)) else {
             return;
@@ -161,14 +185,10 @@ impl ClaudeCode {
     }
 }
 
-/// States that the copy the local session `local` was started with is one of
-/// `session`.
-fn claim(local: Option<&str>, session: SessionId, out: &mut Output) {
-    let Some(part) = local.and_then(|local| session_id(&part_of(local))) else {
-        return;
-    };
+/// States that `name` names `session` too.
+pub(crate) fn claim(name: &str, session: SessionId, out: &mut Output) {
     let mut claimant = Session::new(session, SessionKind::Main);
-    claimant.aliases = vec![part];
+    claimant.aliases.extend(session_id(name));
     state(out, claimant);
 }
 

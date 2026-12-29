@@ -1,0 +1,92 @@
+about = "A message known only as sent gives way to the prompt of a history retrieved later"
+
+[[file]]
+name = "history"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000b2/20260304T082000Z-000000000001.jsonl"
+text = '''{"schema":"codex-typed-history/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000b2","version":"rust-v0.180.0","turns":[{"id":"turn-1","status":"Completed","started_at":1772611200,"completed_at":1772611260,"duration_ms":60000,"error":null},{"id":"turn-2","status":"Completed","started_at":1772611800,"completed_at":1772611860,"duration_ms":60000,"error":null},{"id":"turn-3","status":"Completed","started_at":1772612100,"completed_at":1772612160,"duration_ms":60000,"error":null}],"items":[{"turn_id":"turn-1","started_at_ms":1772611200100,"completed_at_ms":1772611200100,"item":{"type":"user","id":"item-1","client_id":null,"content":[{"text":"Start with the parser."}]}},{"turn_id":"turn-1","started_at_ms":1772611259000,"completed_at_ms":1772611260000,"item":{"type":"assistant","id":"item-2","text":"It reads the first line.","phase":"FinalAnswer"}},{"turn_id":"turn-2","started_at_ms":1772611800100,"completed_at_ms":1772611800100,"item":{"type":"user","id":"item-3","client_id":null,"content":[{"text":"Continue."}]}},{"turn_id":"turn-2","started_at_ms":1772611859000,"completed_at_ms":1772611860000,"item":{"type":"assistant","id":"item-4","text":"It reads the second.","phase":"FinalAnswer"}},{"turn_id":"turn-3","started_at_ms":1772612100100,"completed_at_ms":1772612100100,"item":{"type":"user","id":"item-5","client_id":null,"content":[{"text":"Continue."}]}},{"turn_id":"turn-3","started_at_ms":1772612159000,"completed_at_ms":1772612160000,"item":{"type":"assistant","id":"item-6","text":"It reads the third.","phase":"FinalAnswer"}}]}'''
+
+[[file]]
+name = "history, described"
+describes = { record = "history", retrieved_at = "2026-03-04T08:20:00Z" }
+
+[[file]]
+name = "later history"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000b2/20260304T084000Z-000000000002.jsonl"
+text = '''{"schema":"codex-typed-history/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000b2","version":"rust-v0.180.0","turns":[{"id":"turn-1","status":"Completed","started_at":1772611200,"completed_at":1772611260,"duration_ms":60000,"error":null},{"id":"turn-2","status":"Completed","started_at":1772611800,"completed_at":1772611860,"duration_ms":60000,"error":null},{"id":"turn-3","status":"Completed","started_at":1772612100,"completed_at":1772612160,"duration_ms":60000,"error":null},{"id":"turn-4","status":"Completed","started_at":1772612400,"completed_at":1772612460,"duration_ms":60000,"error":null}],"items":[{"turn_id":"turn-1","started_at_ms":1772611200100,"completed_at_ms":1772611200100,"item":{"type":"user","id":"item-1","client_id":null,"content":[{"text":"Start with the parser."}]}},{"turn_id":"turn-1","started_at_ms":1772611259000,"completed_at_ms":1772611260000,"item":{"type":"assistant","id":"item-2","text":"It reads the first line.","phase":"FinalAnswer"}},{"turn_id":"turn-2","started_at_ms":1772611800100,"completed_at_ms":1772611800100,"item":{"type":"user","id":"item-3","client_id":null,"content":[{"text":"Continue."}]}},{"turn_id":"turn-2","started_at_ms":1772611859000,"completed_at_ms":1772611860000,"item":{"type":"assistant","id":"item-4","text":"It reads the second.","phase":"FinalAnswer"}},{"turn_id":"turn-3","started_at_ms":1772612100100,"completed_at_ms":1772612100100,"item":{"type":"user","id":"item-5","client_id":null,"content":[{"text":"Continue."}]}},{"turn_id":"turn-3","started_at_ms":1772612159000,"completed_at_ms":1772612160000,"item":{"type":"assistant","id":"item-6","text":"It reads the third.","phase":"FinalAnswer"}},{"turn_id":"turn-4","started_at_ms":1772612400100,"completed_at_ms":1772612400100,"item":{"type":"user","id":"item-7","client_id":null,"content":[{"text":"Continue."}]}},{"turn_id":"turn-4","started_at_ms":1772612459000,"completed_at_ms":1772612460000,"item":{"type":"assistant","id":"item-8","text":"It reads the fourth.","phase":"FinalAnswer"}}]}'''
+
+[[file]]
+name = "later history, described"
+describes = { record = "later history", retrieved_at = "2026-03-04T08:40:00Z" }
+
+[[file]]
+name = "the launch"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000b2/20260304T090000Z-000000000016.jsonl"
+text = '''{"schema":"agentctl-confirmed-submission/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000b2","kind":"launch","job_id":"job-10","queued":"2026-03-04T07:59:58Z","receipt_sha256":"0000000000000000000000000000000000000000000000000000000000000010","text":"Start with the parser.","sha256":"ca888ca0d996c238890a979a9a255b0b98103d29de5740545b9f2d5d4e1aaf5e"}
+'''
+
+[[file]]
+name = "the launch, described"
+describes = { record = "the launch", retrieved_at = "2026-03-04T09:00:00Z" }
+
+[[file]]
+name = "the first follow-up"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000b2/20260304T090100Z-000000000017.jsonl"
+text = '''{"schema":"agentctl-confirmed-submission/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000b2","kind":"followup","job_id":"job-11","queued":"2026-03-04T08:09:58Z","receipt_sha256":"0000000000000000000000000000000000000000000000000000000000000011","text":"Continue.","sha256":"f3daf2941865055833e9db4c9bab5d1280281952bb1699514a28ee4c67256573"}'''
+
+[[file]]
+name = "the first follow-up, described"
+describes = { record = "the first follow-up", retrieved_at = "2026-03-04T09:01:00Z" }
+
+[[file]]
+name = "the second follow-up"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000b2/20260304T090200Z-000000000018.jsonl"
+text = '''{"schema":"agentctl-confirmed-submission/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000b2","kind":"followup","job_id":"job-12","queued":"2026-03-04T08:14:58Z","receipt_sha256":"0000000000000000000000000000000000000000000000000000000000000012","text":"Continue.","sha256":"f3daf2941865055833e9db4c9bab5d1280281952bb1699514a28ee4c67256573"}
+'''
+
+[[file]]
+name = "the second follow-up, described"
+describes = { record = "the second follow-up", retrieved_at = "2026-03-04T09:02:00Z" }
+
+[[file]]
+name = "the third follow-up"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000b2/20260304T090300Z-000000000019.jsonl"
+text = '''{"schema":"agentctl-confirmed-submission/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000b2","kind":"followup","job_id":"job-13","queued":"2026-03-04T08:19:30Z","receipt_sha256":"0000000000000000000000000000000000000000000000000000000000000013","text":"Continue.","sha256":"f3daf2941865055833e9db4c9bab5d1280281952bb1699514a28ee4c67256573"}'''
+
+[[file]]
+name = "the third follow-up, described"
+describes = { record = "the third follow-up", retrieved_at = "2026-03-04T09:03:00Z" }
+
+[[way]]
+name = "in the order of the retrievals"
+steps = [
+  { write = { file = "the launch" } }, { write = { file = "the launch, described" } }, "store",
+  { write = { file = "the first follow-up" } }, { write = { file = "the first follow-up, described" } }, { write = { file = "the second follow-up" } }, { write = { file = "the second follow-up, described" } }, { write = { file = "the third follow-up" } }, { write = { file = "the third follow-up, described" } }, "store",
+  { write = { file = "history" } }, { write = { file = "history, described" } }, "store",
+  "restart", { write = { file = "later history" } }, { write = { file = "later history, described" } }, "store",
+]
+
+[[way]]
+name = "the later history first"
+steps = [
+  { write = { file = "later history" } }, { write = { file = "later history, described" } }, "store",
+  { write = { file = "the third follow-up" } }, { write = { file = "the third follow-up, described" } }, "store",
+  { write = { file = "history" } }, { write = { file = "history, described" } }, "store",
+  { write = { file = "the first follow-up" } }, { write = { file = "the first follow-up, described" } }, "store",
+  { write = { file = "the second follow-up" } }, { write = { file = "the second follow-up, described" } }, { write = { file = "the launch" } }, { write = { file = "the launch, described" } }, "store",
+]
+
+[facts]
+sessions = ["codex:019b8d99-6900-7000-8000-0000000000b2"]
+
+[[facts.session]]
+id = "codex:019b8d99-6900-7000-8000-0000000000b2"
+holds = [
+  "user: Start with the parser.",
+  "assistant: It reads the first line.",
+  "user: Continue.",
+  "assistant: It reads the second.",
+  "user: Continue.",
+  "assistant: It reads the third.",
+  "user: Continue.",
+  "assistant: It reads the fourth.",
+]

@@ -1,0 +1,56 @@
+about = "The transcript a cloud session has on the machine it ran on, retrieved, is that session's without a mark, and joins a teleported copy of it"
+
+[[file]]
+name = "transcript of the machine"
+at = ".local/state/polylogue/cloud/snapshots/claude/session_01SyntheticTeleport007/20260304T090000Z-000000000001.jsonl"
+json_lines = [
+  { type = "queue-operation", operation = "enqueue", timestamp = "2026-03-04T08:00:00.500Z", sessionId = "0c5b1f7e-0000-5000-8000-000000000007", content = "Bump the version." },
+  { type = "user", uuid = "f1", sessionId = "0c5b1f7e-0000-5000-8000-000000000007", cwd = "/home/user/demo", gitBranch = "claude/bump", version = "2.1.350", entrypoint = "remote", timestamp = "2026-03-04T08:00:01.000Z", message = { role = "user", content = "Bump the version." } },
+  { type = "attachment", uuid = "f0", parentUuid = "f1", sessionId = "0c5b1f7e-0000-5000-8000-000000000007", cwd = "/home/user/demo", gitBranch = "claude/bump", version = "2.1.350", entrypoint = "remote", timestamp = "2026-03-04T08:00:01.100Z", attachment = { type = "remote_session_change", url = "https://claude.ai/code/session_01SyntheticTeleport007" } },
+  { type = "assistant", uuid = "f2", parentUuid = "f0", sessionId = "0c5b1f7e-0000-5000-8000-000000000007", cwd = "/home/user/demo", gitBranch = "claude/bump", version = "2.1.350", entrypoint = "remote", timestamp = "2026-03-04T08:00:05.000Z", message = { id = "msg_f1", role = "assistant", model = "claude-opus-4-1", content = [{ type = "text", text = "It is 1.4.0 now." }], usage = { input_tokens = 10, output_tokens = 1 } } },
+  { type = "last-prompt", lastPrompt = "Bump the version.", sessionId = "0c5b1f7e-0000-5000-8000-000000000007" },
+]
+
+[[file]]
+name = "transcript of the machine, described"
+describes = { record = "transcript of the machine", retrieved_at = "2026-03-04T09:00:00Z", with = { completeness = { start = "complete", middle = "complete", end = "complete" } } }
+
+[[file]]
+name = "teleported copy"
+at = ".claude/projects/-home-me-demo/77aa0000-0000-4000-8000-000000000010.jsonl"
+json_lines = [
+  { type = "user", uuid = "f1", sessionId = "77aa0000-0000-4000-8000-000000000010", cwd = "/home/me/demo", gitBranch = "main", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:01.000Z", remoteSourced = true, message = { role = "user", content = "Bump the version." } },
+  { type = "attachment", uuid = "f0", parentUuid = "f1", sessionId = "77aa0000-0000-4000-8000-000000000010", cwd = "/home/me/demo", gitBranch = "main", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:01.100Z", remoteSourced = true, attachment = { type = "remote_session_change", url = "https://claude.ai/code/session_01SyntheticTeleport007" } },
+  { type = "assistant", uuid = "f2", parentUuid = "f0", sessionId = "77aa0000-0000-4000-8000-000000000010", cwd = "/home/me/demo", gitBranch = "main", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:05.000Z", remoteSourced = true, message = { id = "msg_f1", role = "assistant", model = "claude-opus-4-1", content = [{ type = "text", text = "It is 1.4.0 now." }], usage = { input_tokens = 99, output_tokens = 9 } } },
+]
+
+[[way]]
+name = "the copy first"
+steps = [
+  { write = { file = "teleported copy" } }, "store",
+  { write = { file = "transcript of the machine" } }, { write = { file = "transcript of the machine, described" } }, "store",
+]
+
+[facts]
+sessions = [
+  "claude-code:77aa0000-0000-4000-8000-000000000010",
+  "claude-code:session_01SyntheticTeleport007",
+]
+
+[[facts.session]]
+id = "claude-code:session_01SyntheticTeleport007"
+texts = ["Bump the version.", "It is 1.4.0 now."]
+responses = 1
+
+[[facts.session]]
+id = "claude-code:77aa0000-0000-4000-8000-000000000010"
+texts = []
+responses = 0
+
+# The counts of the record that was not copied: 10 and 1 tokens, at 15 and 75
+# USD a million.
+[facts.usage]
+responses = 1
+input_tokens = 10
+output_tokens = 1
+api_cost_nusd = 225_000

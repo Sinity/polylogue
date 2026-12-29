@@ -6,17 +6,18 @@
 
 use super::calls::{self, Calls};
 use super::history::{self, History};
-use super::{Format, Place};
+use super::{Format, Place, submission};
 use crate::document::Sink;
 use crate::export::{
     ExportParser, ExportState, Input, ItemSink, ScanError, ScanStats, first_field,
+    scan_nested_unique,
 };
 use crate::parse::{Output, ParseStep};
 use crate::{RecordOutcome, Records};
 use polylogue_model::cloud::{CLOUD_RECORD_EVENT, Provider, RecordFile};
 use polylogue_model::{Event, IdKind, Json, JsonExt as _, MessageId, SessionId};
 
-const RECORD: &str = "retrieved record";
+pub(super) const RECORD: &str = "retrieved record";
 
 pub(super) struct Record {
     place: Place,
@@ -32,6 +33,8 @@ enum Body {
     Unread,
     History(History),
     Calls(Calls),
+    /// The wrapper is all of it.
+    Submission,
 }
 
 impl Record {
@@ -82,6 +85,11 @@ impl ExportParser for Record {
                 (self.wrapper, self.body) = (wrapper, Body::Calls(calls));
                 stats
             }
+            Some(submission::SCHEMA) => {
+                let (wrapper, stats) = scan_nested_unique(reader, &[], |_, _| Ok(()))?;
+                (self.wrapper, self.body) = (wrapper, Body::Submission);
+                stats
+            }
             schema => {
                 self.leave(match schema {
                     Some(_) => "a format this build does not read".to_owned(),
@@ -91,12 +99,8 @@ impl ExportParser for Record {
             }
         };
         self.file.version = self.wrapper.text("version").map(str::to_owned);
-        // The description says whose record this is. One that says otherwise
-        // itself is read into neither session.
-        match owner(&self.wrapper) {
-            Some(own) if own == session => {}
-            Some(other) => self.leave(format!("it says it is a record of {other}")),
-            None => self.leave("it names no session of the provider".to_owned()),
+        if let Some(why) = misplaced(&self.wrapper, &session) {
+            self.leave(why);
         }
         Ok(stats)
     }
@@ -106,7 +110,7 @@ impl ExportParser for Record {
         let mut records = Records::default();
         let mut sink = Sink::new(&mut output, &mut records, 0..length);
         let session = &self.place.session;
-        super::declare(session, &mut sink);
+        super::declare(session, sink.out);
         match &mut self.body {
             Body::Unread => {}
             Body::History(history) => {
@@ -115,6 +119,10 @@ impl ExportParser for Record {
                 self.file.open_turns = history.begin(&mut sink);
             }
             Body::Calls(_) => sink.records.fields(RECORD, &self.wrapper, &calls::WRAPPER),
+            Body::Submission => {
+                let outcome = submission::read(session, &self.wrapper, &mut sink)?;
+                sink.records.record(submission::SUBMISSION, &outcome);
+            }
         }
         sink.push_event(Event::new(
             Some(session.clone()),
@@ -141,7 +149,7 @@ impl ExportParser for Record {
         match &mut self.body {
             Body::History(history) => history.entry(bytes, sink, state),
             Body::Calls(calls) => calls.call(bytes, sink, state),
-            Body::Unread => {
+            Body::Unread | Body::Submission => {
                 sink.records.record(
                     "entry of a retrieved record",
                     &RecordOutcome::skipped("the record is not read"),
@@ -159,10 +167,16 @@ fn pass_over(reader: &mut dyn Input) -> Result<ScanStats, ScanError> {
     Ok(ScanStats::default())
 }
 
-/// The session a file says it is a record of.
-fn owner(wrapper: &Json) -> Option<SessionId> {
-    let provider = wrapper.str("provider").and_then(Provider::from_name)?;
-    provider.session(wrapper.str("session_id")?)
+/// Why nothing is read of a record that says itself whose it is, when that
+/// is not `session`. Its description says it is, so neither of the two
+/// sessions takes it.
+pub(super) fn misplaced(record: &Json, session: &SessionId) -> Option<String> {
+    let provider = record.str("provider").and_then(Provider::from_name);
+    match provider.and_then(|provider| provider.session(record.str("session_id")?)) {
+        Some(own) if own == *session => None,
+        Some(other) => Some(format!("it says it is a record of {other}")),
+        None => Some("it names no session of the provider".to_owned()),
+    }
 }
 
 /// The ID of what a record of `session` holds under `name`.

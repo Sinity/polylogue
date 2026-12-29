@@ -1,0 +1,81 @@
+about = "A teleported copy that lies here and is delivered too, by a client that wrote only of itself beside it, gives one cloud session with each message once"
+
+# The copy as Claude Code keeps it. What its client wrote of itself is
+# unmarked.
+[[file]]
+name = "local copy"
+at = ".claude/projects/-home-me-demo/77aa0000-0000-4000-8000-000000000008.jsonl"
+json_lines = [
+  { type = "permission-mode", permissionMode = "default", sessionId = "77aa0000-0000-4000-8000-000000000008" },
+  { type = "user", uuid = "d1", sessionId = "77aa0000-0000-4000-8000-000000000008", cwd = "/home/me/demo", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:01.000Z", remoteSourced = true, message = { role = "user", content = "Name the slowest test." } },
+  { type = "attachment", uuid = "d0", parentUuid = "d1", sessionId = "77aa0000-0000-4000-8000-000000000008", cwd = "/home/me/demo", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:01.100Z", remoteSourced = true, attachment = { type = "remote_session_change", url = "https://claude.ai/code/session_01SyntheticTeleport005" } },
+  { type = "assistant", uuid = "d2", parentUuid = "d0", sessionId = "77aa0000-0000-4000-8000-000000000008", cwd = "/home/me/demo", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:02.000Z", remoteSourced = true, message = { id = "msg_d1", role = "assistant", model = "claude-opus-4-1", content = [{ type = "tool_use", id = "toolu_d1", name = "Bash", input = { command = "cargo test" } }], usage = { input_tokens = 10, output_tokens = 1 } } },
+  { type = "user", uuid = "d3", parentUuid = "d2", sessionId = "77aa0000-0000-4000-8000-000000000008", cwd = "/home/me/demo", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:30.000Z", remoteSourced = true, message = { role = "user", content = [{ type = "tool_result", tool_use_id = "toolu_d1", content = "parses_every_date 27 s" }] } },
+  { type = "assistant", uuid = "d4", parentUuid = "d3", sessionId = "77aa0000-0000-4000-8000-000000000008", cwd = "/home/me/demo", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:31.000Z", remoteSourced = true, message = { id = "msg_d2", role = "assistant", model = "claude-opus-4-1", content = [{ type = "text", text = "It is parses_every_date." }], usage = { input_tokens = 20, output_tokens = 2 } } },
+  { type = "user", uuid = "d5", parentUuid = "d4", sessionId = "77aa0000-0000-4000-8000-000000000008", cwd = "/home/me/demo", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-05T08:00:00.000Z", isMeta = true, message = { role = "user", content = "This session continues on another machine." } },
+]
+
+# The same bytes, retrieved. The description comes later than the copy.
+[[file]]
+name = "delivered copy"
+at = ".local/state/polylogue/cloud/snapshots/claude/session_01SyntheticTeleport005/20260305T080000Z-000000000001.jsonl"
+json_lines = [
+  { type = "permission-mode", permissionMode = "default", sessionId = "77aa0000-0000-4000-8000-000000000008" },
+  { type = "user", uuid = "d1", sessionId = "77aa0000-0000-4000-8000-000000000008", cwd = "/home/me/demo", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:01.000Z", remoteSourced = true, message = { role = "user", content = "Name the slowest test." } },
+  { type = "attachment", uuid = "d0", parentUuid = "d1", sessionId = "77aa0000-0000-4000-8000-000000000008", cwd = "/home/me/demo", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:01.100Z", remoteSourced = true, attachment = { type = "remote_session_change", url = "https://claude.ai/code/session_01SyntheticTeleport005" } },
+  { type = "assistant", uuid = "d2", parentUuid = "d0", sessionId = "77aa0000-0000-4000-8000-000000000008", cwd = "/home/me/demo", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:02.000Z", remoteSourced = true, message = { id = "msg_d1", role = "assistant", model = "claude-opus-4-1", content = [{ type = "tool_use", id = "toolu_d1", name = "Bash", input = { command = "cargo test" } }], usage = { input_tokens = 10, output_tokens = 1 } } },
+  { type = "user", uuid = "d3", parentUuid = "d2", sessionId = "77aa0000-0000-4000-8000-000000000008", cwd = "/home/me/demo", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:30.000Z", remoteSourced = true, message = { role = "user", content = [{ type = "tool_result", tool_use_id = "toolu_d1", content = "parses_every_date 27 s" }] } },
+  { type = "assistant", uuid = "d4", parentUuid = "d3", sessionId = "77aa0000-0000-4000-8000-000000000008", cwd = "/home/me/demo", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:31.000Z", remoteSourced = true, message = { id = "msg_d2", role = "assistant", model = "claude-opus-4-1", content = [{ type = "text", text = "It is parses_every_date." }], usage = { input_tokens = 20, output_tokens = 2 } } },
+  { type = "user", uuid = "d5", parentUuid = "d4", sessionId = "77aa0000-0000-4000-8000-000000000008", cwd = "/home/me/demo", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-05T08:00:00.000Z", isMeta = true, message = { role = "user", content = "This session continues on another machine." } },
+]
+
+[[file]]
+name = "its description"
+describes = { record = "delivered copy", retrieved_at = "2026-03-05T08:00:00Z" }
+
+[[way]]
+name = "found here first"
+steps = [
+  { write = { file = "local copy" } }, "store",
+  { write = { file = "delivered copy" } }, "store", { write = { file = "its description" } }, "store",
+]
+
+[[way]]
+name = "delivered first"
+steps = [
+  { write = { file = "delivered copy" } }, "store", { shows = 0 },
+  { write = { file = "its description" } }, "store", { shows = 1 },
+  { write = { file = "local copy" } }, "store",
+]
+
+[facts]
+sessions = [
+  "claude-code:77aa0000-0000-4000-8000-000000000008",
+  "claude-code:session_01SyntheticTeleport005",
+]
+
+[[facts.session]]
+id = "claude-code:session_01SyntheticTeleport005"
+holds = [
+  "user: Name the slowest test.",
+  "call Bash: cargo test",
+  "result: parses_every_date 27 s",
+  "assistant: It is parses_every_date.",
+]
+responses = 2
+
+# What the client wrote of itself is in its own file.
+[[facts.session]]
+id = "claude-code:77aa0000-0000-4000-8000-000000000008"
+texts = ["This session continues on another machine."]
+responses = 0
+
+[facts.counts]
+messages = 5
+tool_calls = 1
+
+[facts.usage]
+responses = 2
+input_tokens = 30
+output_tokens = 3
+api_cost_nusd = 675_000

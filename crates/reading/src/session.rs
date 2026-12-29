@@ -327,8 +327,7 @@ pub(super) fn figures(
         }),
         unit: Some("ms".into()),
     });
-    if let Some(retrieval) = polylogue_store::cloud::retrieval(&reader.retrieved_records(session)?)
-    {
+    if let Some(retrieval) = reader.retrieval(session)? {
         figures.push(Figure {
             name: "retrieved".into(),
             value: ValueState::known(serde_json::json!(retrieval)),

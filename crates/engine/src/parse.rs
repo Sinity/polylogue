@@ -47,7 +47,8 @@ pub(crate) struct Pending {
     /// The chain has a parse, which reading it from its first byte
     /// replaces in one transaction.
     pub reparse: bool,
-    /// The input came by import: it never grows.
+    /// The input never grows: it came by import, or with a description of
+    /// all its bytes.
     pub finished: bool,
     /// Why it is parsed now, which is its place among the waiting tasks.
     pub found: Found,
@@ -108,7 +109,7 @@ impl Pending {
             chain: pending.chain,
             stored: pending.stored,
             from,
-            finished: pending.imported,
+            finished: pending.imported || origin.described_files.is_some(),
             found,
             long: whole && left > chunk,
         })

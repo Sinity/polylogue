@@ -2169,7 +2169,7 @@ fn queued_prompt(v: &Json) -> Option<(&Json, Option<PromptKind>)> {
 /// The alias row of a record that is not a message: a child naming it as its
 /// parent belongs under the nearest message above it; a compaction boundary
 /// points there through `logicalParentUuid`.
-fn alias_row(record: Record<'_>, v: &Json, out: &mut Output) {
+pub(crate) fn alias_row(record: Record<'_>, v: &Json, out: &mut Output) {
     let Some(name) = v.text("uuid").and_then(message_id) else {
         return;
     };
