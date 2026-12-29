@@ -301,10 +301,7 @@ const ROWS_PER_TRANSACTION: usize = 50_000;
 /// counted against the parse pool's limit until the writer accepts or refuses it
 /// ([`InFlight`]), so that limit bounds their memory, not this depth. The
 /// writer commits every group waiting at the start of its turn together,
-/// up to [`ROWS_PER_TRANSACTION`] and [`BYTES_PER_TRANSACTION`]; with four
-/// waiting at most, a pass over many small files committed some twenty
-/// files per transaction, each transaction rewriting a page of every index
-/// it touched.
+/// up to [`ROWS_PER_TRANSACTION`] and [`BYTES_PER_TRANSACTION`].
 const QUEUE: usize = 256;
 
 /// Input bytes taken from the queue per turn. The writer releases each
