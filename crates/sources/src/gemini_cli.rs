@@ -19,7 +19,7 @@ use crate::document::{Kind, ShapeKey, Sink, message_id, session_id, time_of};
 use crate::export::{ExportParser, ExportState, ItemSink, ScanError, ScanStats};
 use crate::fields::ExpectedType as T;
 use crate::fields::{Fields, Rule};
-use crate::parse::{Output, Parse};
+use crate::parse::Parse;
 use crate::{RecordOutcome, Records};
 use polylogue_model::{
     Block, Event, Json, Message, PromptKind, Role, Session, SessionKind, TitleSource, ToolAction,
@@ -214,41 +214,25 @@ impl ExportParser for GeminiCli {
         length: u64,
         _first: Option<&[u8]>,
     ) -> Result<Option<crate::parse::ParseStep>, String> {
-        let mut output = Output::default();
-        let records = if let Some(recording) = self.recording.take() {
-            let jsonl::Recording {
-                metadata,
-                mut records,
-                project_range,
-                kind_range,
-                first_message: _,
-            } = recording;
-            if let Some(doc) = metadata {
-                self.start_session(
-                    &doc,
-                    SessionFieldRanges {
-                        kind: kind_range,
-                        project: project_range,
-                    },
-                    &mut Sink::new(&mut output, &mut records, 0..length),
-                );
-            }
-            records
+        let (doc, stated, records) = if let Some(recording) = self.recording.take() {
+            let stated = SessionFieldRanges {
+                kind: recording.kind_range,
+                project: recording.project_range,
+            };
+            (recording.metadata, stated, recording.records)
         } else {
             let doc = self
                 .state
                 .metadata
                 .take()
                 .ok_or("session metadata not scanned")?;
-            let mut records = Records::default();
-            self.start_session(
-                &doc,
-                SessionFieldRanges::default(),
-                &mut Sink::new(&mut output, &mut records, 0..length),
-            );
-            records
+            (Some(doc), SessionFieldRanges::default(), Records::default())
         };
-        crate::parse::ParseStep::begin(output, records, length)
+        crate::parse::ParseStep::begin_with(records, length, |sink| {
+            if let Some(doc) = doc {
+                self.start_session(&doc, stated, sink);
+            }
+        })
     }
     fn item(
         &mut self,
