@@ -399,7 +399,18 @@ fn no_space_for_the_call_index_leaves_the_purchases_for_the_next_open() {
     }
     let path = paths.vectors_db();
     let vectors = inspect(&path, &VECTORS, true, &id()).unwrap();
-    vectors.forbid_growth();
+    // Make the next allocation fail with SQLITE_FULL on this connection only.
+    let conn = vectors.connection();
+    let pages: u32 = conn
+        .query_row("PRAGMA page_count", [], |row| row.get(0))
+        .unwrap();
+    let limit: u32 = conn
+        .query_row(&format!("PRAGMA max_page_count={pages}"), [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(limit, pages);
+
     let error = vectors.finish(&id()).unwrap_err();
     assert!(
         matches!(&error, StoreError::Sqlite(rusqlite::Error::SqliteFailure(code, _))

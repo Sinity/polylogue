@@ -54,7 +54,7 @@ impl EntryId {
         self.original().map_or_else(|| self.clone(), |(id, _)| id)
     }
 
-    pub(super) fn original(&self) -> Option<(Self, BlobHash)> {
+    pub(crate) fn original(&self) -> Option<(Self, BlobHash)> {
         let mut parts = self.0.strip_prefix("fork:")?.splitn(3, ':');
         let sequence: i64 = parts.next()?.parse().ok()?;
         let hash = BlobHash::parse(parts.next()?).ok()?;
@@ -81,7 +81,7 @@ pub struct Entry {
     /// For an append, the revision supplying the prefix. For a look, the
     /// revision seen. A chain alone cannot distinguish divergent prefixes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub basis: Option<(EntryId, String, BlobHash)>,
+    pub basis: Option<(EntryId, Option<String>, BlobHash)>,
     /// 1, 2, ... without gaps in its recorder.
     pub sequence: i64,
     /// Microseconds on the recorder's clock, raised where needed so that it
@@ -541,6 +541,16 @@ impl Entry {
         EntryId(self.recorder.clone(), self.sequence)
     }
 
+    pub(super) fn rename(&mut self, id: EntryId) {
+        let own = self.id();
+        if let Some(bytes) = self.step.bytes_mut()
+            && bytes.chain == own
+        {
+            bytes.chain = id.clone();
+        }
+        (self.recorder, self.sequence) = (id.0, id.1);
+    }
+
     /// Stable even when another copy converted the same input again or
     /// stored it under a qualified name. The basis is a separate edge,
     /// so computing this never has to walk back through a long chain.
@@ -569,16 +579,13 @@ impl Entry {
     pub(super) fn check(&self, name: &str) -> Result<()> {
         let wrong = |what: &str| Err(malformed(name, what));
         if self.commit.as_deref().is_some_and(|id| !witness(id))
-            || self
-                .basis
-                .as_ref()
-                .is_some_and(|(of, id, _)| !witness(id) || of.1 < 1 || of == &self.id())
+            || self.basis.as_ref().is_some_and(|(of, id, _)| {
+                id.as_deref().is_some_and(|id| !witness(id)) || of.1 < 1 || of == &self.id()
+            })
             || (self.recorder.starts_with("fork:")
-                && (self.commit.is_none()
-                    || self.id().original().is_none_or(|(of, hash)| {
-                        of.0.starts_with("fork:") || of.qualified(hash) != self.id()
-                    })
-                    || self.id().original().map(|(_, hash)| hash) != Some(self.fingerprint()?)))
+                && (self.id().original().is_none_or(|(of, hash)| {
+                    of.0.starts_with("fork:") || of.qualified(hash) != self.id()
+                }) || self.id().original().map(|(_, hash)| hash) != Some(self.fingerprint()?)))
         {
             return wrong("invalid originating commit or fork name");
         }

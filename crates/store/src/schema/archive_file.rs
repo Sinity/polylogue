@@ -91,19 +91,9 @@ pub fn inspect<'a>(
 }
 
 impl Inspected<'_> {
-    /// Make the next allocation fail with SQLITE_FULL on this connection only.
     #[cfg(test)]
-    pub(super) fn forbid_growth(&self) {
-        let conn = self.conn.as_ref().unwrap();
-        let pages: u32 = conn
-            .query_row("PRAGMA page_count", [], |row| row.get(0))
-            .unwrap();
-        let limit: u32 = conn
-            .query_row(&format!("PRAGMA max_page_count={pages}"), [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert_eq!(limit, pages);
+    pub(super) fn connection(&self) -> &Connection {
+        self.conn.as_ref().unwrap()
     }
 
     /// Whether the file lacks steps this build has.

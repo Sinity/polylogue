@@ -49,6 +49,7 @@ const TABLES: &str = "
     PRAGMA synchronous = OFF;
     -- What the packs named in the selection carry: blobs and records by hash.
     CREATE TABLE carried(hash BLOB PRIMARY KEY) STRICT, WITHOUT ROWID;
+    CREATE TABLE acquisitions(hash BLOB PRIMARY KEY) STRICT, WITHOUT ROWID;
     -- The blobs this pack's records name.
     CREATE TABLE named(hash BLOB PRIMARY KEY) STRICT, WITHOUT ROWID;
     -- The annotations the requests here wrote.
@@ -177,21 +178,9 @@ impl Export<'_> {
                 {
                     match canonical(line, &name)? {
                         Record::Entry(entry) => {
-                            if let Some(here) = entry_at(self.inputs, &entry.id())?
-                                && !super::rows::same_statement(&here, &entry)
-                            {
-                                return Err(StoreError::Conflict(format!(
-                                    "{} differs from the base pack. Export without --since to include both histories.",
-                                    entry.id()
-                                )));
-                            }
-                        }
-                        Record::Conflict(conflict)
-                            if matches!(*conflict.record, Record::Entry(_)) =>
-                        {
-                            return Err(StoreError::Conflict(
-                                "The base pack contains disputed acquisitions. Export without --since.".into(),
-                            ));
+                            // A dispute can fill a manifest range but cannot
+                            // stand in for the readable statement it names.
+                            self.mark("acquisitions", entry.fingerprint()?)?;
                         }
                         Record::Blob(blob) => self.mark("carried", blob.blob)?,
                         record @ (Record::Vector(_) | Record::QueryVector(_)) => {
@@ -321,6 +310,22 @@ impl Export<'_> {
             .try_for_each(|record| self.writer.record(record))
     }
 
+    fn covered(&self, after: &BTreeMap<String, i64>, entry: &super::Entry) -> Result<bool> {
+        if after
+            .get(&entry.recorder)
+            .is_none_or(|last| entry.sequence > *last)
+        {
+            return Ok(false);
+        }
+        if self.holds("acquisitions", entry.fingerprint()?)? {
+            return Ok(true);
+        }
+        Err(StoreError::Conflict(format!(
+            "{} is absent or different in the base pack. Export without --since to include both histories.",
+            entry.id()
+        )))
+    }
+
     /// Every entry after those given, in the order they were recorded.
     fn entries(
         &mut self,
@@ -338,12 +343,11 @@ impl Export<'_> {
         let mut entries = entries.query([])?;
         while let Some(row) = entries.next()? {
             let id = EntryId(row.get(0)?, row.get(1)?);
-            if after.get(&id.0).is_some_and(|last| id.1 <= *last) {
-                continue;
-            }
             check()?;
             let entry = entry_at(inputs, &id)?.or_stored("an entry's rows are gone")?;
-            self.put(&Record::Entry(Box::new(entry)))?;
+            if !self.covered(after, &entry)? {
+                self.put(&Record::Entry(Box::new(entry)))?;
+            }
         }
         // Entries no row states: they are kept as their recorder stated them.
         let mut kept = inputs.prepare(
@@ -363,9 +367,7 @@ impl Export<'_> {
                 self.put_new(&Record::Conflict(Conflict {
                     record: Box::new(record),
                 }))?;
-            } else if after
-                .get(&entry.recorder)
-                .is_none_or(|last| entry.sequence > *last)
+            } else if !self.covered(after, entry)?
                 && !inputs.exists(
                     "SELECT EXISTS(SELECT 1 FROM inputs.recorder n JOIN inputs.revision v
                          ON v.recorder = n.pk AND v.sequence = ?2 WHERE n.id = ?1)
@@ -373,6 +375,7 @@ impl Export<'_> {
                          ON o.recorder = n.pk AND o.sequence = ?2 WHERE n.id = ?1)",
                     params![entry.recorder, entry.sequence],
                 )?
+                && entry_at(inputs, &entry.id())?.as_ref() == Some(entry.as_ref())
             {
                 self.put(&record)?;
             }

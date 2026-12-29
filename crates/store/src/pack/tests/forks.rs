@@ -174,8 +174,15 @@ fn the_shorter_copy_keeps_its_location_and_the_prefix_it_actually_saw() {
     expected.push((8, "log".into(), "/b".into(), Fact::Look("baseB".into())));
     let ap = export(&a, "a.pack", &[]);
     let bp = export(&b, "b.pack", &[]);
-    for (w, other) in [(&a, &bp), (&b, &ap)] {
+    for (w, other, own) in [(&a, &bp, 5), (&b, &ap, 3)] {
         admit(w, other);
+        let db = crate::archive::open_read(&w.archive.paths().inputs_db()).unwrap();
+        let recorded: i64 = db
+            .query_row("SELECT sequence FROM recorder WHERE pk=1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(recorded, own);
         onward(w, &expected);
     }
 }
@@ -235,6 +242,56 @@ fn perform(w: &WriterArchive, history: &mut History, at: i64, path: &str, action
     history.push((at, input, path.into(), fact));
 }
 
+fn replay(common: &[u8], branches: Vec<(u8, bool, Vec<u8>)>) {
+    let mut copies = Vec::new();
+    let mut expected = Vec::new();
+    for (i, (order, delta, ops)) in branches.into_iter().enumerate() {
+        let w = numbers::recording_as(ID);
+        let mut list = Vec::new();
+        perform(&w, &mut list, 1, "/a", 1);
+        for (j, &op) in common.iter().enumerate() {
+            perform(&w, &mut list, 2 + j as i64, "/a", op);
+        }
+        let start = list.len();
+        if i == 0 {
+            expected = list.clone();
+        }
+        let base = export(&w, "base.pack", &[]);
+        for (j, op) in ops.into_iter().enumerate() {
+            perform(
+                &w,
+                &mut list,
+                10 + i as i64 + 3 * j as i64,
+                ["/a", "/b", "/c"][i],
+                op,
+            );
+        }
+        expected.extend_from_slice(&list[start..]);
+        let pack = if delta {
+            export(&w, "later.pack", &[&base])
+        } else {
+            export(&w, "all.pack", &[])
+        };
+        copies.push((order, w, base, pack));
+    }
+    expected.sort_by_key(|event| event.0);
+    copies.sort_by_key(|copy| copy.0);
+    let receiver = &copies[0].1;
+    for (_, _, base, pack) in &copies[1..] {
+        admit(receiver, base);
+        admit(receiver, pack);
+    }
+    onward(receiver, &expected);
+}
+
+#[test]
+fn the_earlier_copy_was_longer_than_the_recent_one() {
+    replay(
+        &[0],
+        vec![(2, true, vec![0, 0, 0, 0]), (1, false, vec![0, 2])],
+    );
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 12, max_shrink_iters: 8, ..ProptestConfig::default() })]
     #[test]
@@ -242,32 +299,6 @@ proptest! {
         common in prop::collection::vec(0u8..6,0..4),
         branches in prop::collection::vec((any::<u8>(),any::<bool>(),prop::collection::vec(0u8..6,1..7)),2..4),
     ) {
-        let mut copies = Vec::new();
-        let mut expected = Vec::new();
-        for (i,(order,delta,ops)) in branches.into_iter().enumerate() {
-            let w = numbers::recording_as(ID);
-            let mut list = Vec::new();
-            perform(&w,&mut list,1,"/a",1);
-            for (j,&op) in common.iter().enumerate() {
-                perform(&w,&mut list,2+j as i64,"/a",op);
-            }
-            let start = list.len();
-            if i==0 { expected = list.clone(); }
-            let base = export(&w,"base.pack",&[]);
-            for (j,op) in ops.into_iter().enumerate() {
-                perform(&w,&mut list,10+i as i64+3*j as i64,["/a","/b","/c"][i],op);
-            }
-            expected.extend_from_slice(&list[start..]);
-            let pack = if delta {export(&w,"later.pack",&[&base])} else {export(&w,"all.pack",&[])};
-            copies.push((order,w,base,pack));
-        }
-        expected.sort_by_key(|event|event.0);
-        copies.sort_by_key(|copy|copy.0);
-        let receiver = &copies[0].1;
-        for (_,_,base,pack) in &copies[1..] {
-            admit(receiver,base);
-            admit(receiver,pack);
-        }
-        onward(receiver,&expected);
+        replay(&common, branches);
     }
 }

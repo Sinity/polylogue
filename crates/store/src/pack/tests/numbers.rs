@@ -297,3 +297,24 @@ fn the_pack_statement_cannot_replace_the_only_readable_continuation() {
         "{broken:?}"
     );
 }
+
+#[test]
+fn an_equal_repack_supplies_a_missing_commit_and_a_dispute_does_not_block_every_delta() {
+    for order in [["stream", "witnessed"], ["witnessed", "stream"]] {
+        let w = WriterArchive::new();
+        for name in order {
+            assert!(import(&w, name).unwrap().conflicts.is_empty());
+        }
+        let fork = import(&w, "fork").unwrap();
+        assert!(fork.conflicts.is_empty(), "{fork:?}");
+        let report = import(&w, "contradiction").unwrap();
+        assert_eq!(report.conflicts.len(), 1);
+        let base = export(&w, "base.pack", &[]);
+        let delta = export(&w, "delta.pack", &[&base]);
+        assert!(entries(&delta).is_empty());
+        let next = WriterArchive::new();
+        import_at(&next, &base).unwrap();
+        let more = import_at(&next, &delta).unwrap();
+        assert!(more.conflicts.is_empty());
+    }
+}

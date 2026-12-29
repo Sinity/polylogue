@@ -311,6 +311,30 @@ fn recorder_cut(
             found.problem(ProblemKind::Incomplete, id, "missing recorder tail");
         }
     }
+    // A longer, independently recording copy can supply a contiguous
+    // tail without advancing our *native* next sequence. Count only those
+    // logical numbers that are actually present under a qualified name.
+    let mut additional = recovery
+        .recorders
+        .iter()
+        .filter_map(|(id, &last)| {
+            crate::pack::EntryId(id.clone(), last)
+                .original()
+                .map(|(of, _)| of)
+        })
+        .collect::<Vec<_>>();
+    additional.sort_unstable();
+    for crate::pack::EntryId(origin, sequence) in additional {
+        let last = recovery.recorders.entry(origin.clone()).or_default();
+        if sequence > last.saturating_add(1) {
+            found.problem(
+                ProblemKind::Incomplete,
+                &origin,
+                "missing entry before a qualified acquisition",
+            );
+        }
+        *last = (*last).max(sequence);
+    }
     Ok(())
 }
 
@@ -649,6 +673,7 @@ fn compare(paths: &HomePaths, before: &HomePaths, found: &mut Verification) -> R
                 let equal = format!("n.\"{col}\" IS o.\"{col}\"");
                 same.push(match (table.as_str(), col.as_str()) {
                     ("notice_state", "body" | "commit_number") => continue,
+                    ("pack_record","conflict") => format!("({equal} OR (o.kind='entry' AND o.conflict=1 AND n.conflict=0))"),
                     // Either half can arrive first. Never relax the shared
                     // identity, binding or hash, or an already present half.
                     ("query_run", "outcome" | "count" | "exact" | "finished_at" | "outcome_record") =>

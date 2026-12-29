@@ -33,7 +33,7 @@ const TABLES: &str = "
         recorder INTEGER NOT NULL, sequence INTEGER NOT NULL, stamp INTEGER NOT NULL,
         input TEXT NOT NULL, of_recorder INTEGER NOT NULL, of_sequence INTEGER NOT NULL,
         start INTEGER, length INTEGER, group_number INTEGER NOT NULL,
-        line_start INTEGER NOT NULL, line_length INTEGER NOT NULL, basis TEXT,
+        line_start INTEGER NOT NULL, line_length INTEGER NOT NULL, basis TEXT, witnessed INTEGER NOT NULL,
         PRIMARY KEY(recorder, sequence)
     ) STRICT, WITHOUT ROWID;
     CREATE INDEX entry_chain ON entry(of_recorder, of_sequence, stamp) WHERE start IS NOT NULL;
@@ -172,19 +172,39 @@ impl Contents {
                 "SELECT r.id, e.sequence FROM (
                      SELECT recorder, sequence, stamp,
                             lag(stamp) OVER (PARTITION BY recorder, input ORDER BY sequence) AS before
-                     FROM entry
+                     FROM entry WHERE witnessed=0
                  ) e JOIN recorder r ON r.pk = e.recorder WHERE e.stamp <= e.before LIMIT 1",
                 [],
                 |row| Ok(EntryId(row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        match fallen {
-            Some(id) => Err(malformed(
+        if let Some(id) = fallen {
+            return Err(malformed(
                 id,
                 "its stamp is not above the one before it of its input",
-            )),
-            None => Ok(()),
+            ));
         }
+        // Two branches can interleave under a foreign recorder. Only a
+        // dependency, not an adjacent sequence, orders witnessed entries.
+        let reversed = self
+            .found
+            .query_row(
+                "SELECT r.id,e.sequence FROM entry e JOIN recorder r ON r.pk=e.recorder
+             JOIN recorder b ON b.id=e.basis ->> '$[0][0]'
+             JOIN entry p ON p.recorder=b.pk AND p.sequence=e.basis ->> '$[0][1]'
+             WHERE e.basis IS NOT NULL AND (p.stamp>=e.stamp OR p.input<>e.input OR p.start IS NULL)
+             LIMIT 1",
+                [],
+                |row| Ok(EntryId(row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some(id) = reversed {
+            return Err(malformed(
+                id,
+                "its basis is not an earlier revision of its input",
+            ));
+        }
+        Ok(())
     }
 
     /// Whether head, blobs, groups, manifest and foot fill the file.
@@ -382,8 +402,8 @@ impl Contents {
     /// A delta can continue a branch stored under another name here.
     fn held_basis(&self, archive: &Connection, basis: Option<String>) -> Result<Option<Entry>> {
         let Some(line) = basis else { return Ok(None) };
-        let (id, commit, hash): (EntryId, String, BlobHash) = serde_json::from_str(&line)?;
-        super::rows::basis_entry(archive, &id, &commit, hash)
+        let (id, commit, hash): (EntryId, Option<String>, BlobHash) = serde_json::from_str(&line)?;
+        super::rows::basis_entry(archive, &id, commit.as_deref(), hash)
     }
 
     fn holds(&self, id: &EntryId) -> Result<bool> {
@@ -439,7 +459,8 @@ impl Contents {
             // started it, which can be shorter.
             let seen: Option<i64> = row.get(5)?;
             if seen.is_some_and(|length| length > held)
-                && !self.chain_reaches(archive, &of, &input, seen)?
+                && (row.get::<_, Option<String>>(8)?.is_some()
+                    || !self.chain_reaches(archive, &of, &input, seen)?)
             {
                 return Err(malformed(id, format!("it saw more than {of} held")));
             }
@@ -669,7 +690,7 @@ impl Reading<'_> {
         let new = self
             .found
             .prepare_cached(
-                "INSERT INTO entry VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                "INSERT INTO entry VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                  ON CONFLICT DO NOTHING",
             )?
             .execute(params![
@@ -697,6 +718,7 @@ impl Reading<'_> {
                     .as_ref()
                     .map(serde_json::to_string)
                     .transpose()?,
+                entry.commit.is_some() || entry.basis.is_some(),
             ])?;
         if new == 0 {
             return Err(malformed(
