@@ -417,11 +417,11 @@ fn changing_the_counts_rule_republishes_total_and_per_tool_counts() {
     let read = || {
         let pool = w.reads().unwrap();
         let reader = pool.reader().unwrap();
-        let page = reader.query_page(&program, None).unwrap();
+        let mut page = reader.query_page(&program, None).unwrap();
         assert!(!page.more);
         assert_eq!(page.rows.len(), 1);
-        assert_eq!(page.rows[0]["outcome"], "error");
-        assert_eq!(page.rows[0]["count"], 1);
+        crate::query::execute::present(&program, &mut page.rows[0]).unwrap();
+        assert_eq!(page.rows, [json!({"outcome": "error", "count": 1})]);
     };
     read();
     super::mark_moved_versions(&mut index, &super::builtin_versions()).unwrap();
