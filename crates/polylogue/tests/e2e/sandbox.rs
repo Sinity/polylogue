@@ -161,27 +161,23 @@ fn daemon_under_a_marker_parent() {
     std::fs::create_dir_all(&project).unwrap();
     std::fs::write(project.join("inside.jsonl"), session_line("i1", "inside")).unwrap();
     let env = crate::Fixture::under(&root);
-    let port = env.sandbox().listen().port();
-    assert_ne!(port, DEFAULT_PORT);
     let mut command = env.command();
     command.arg("daemon").stderr(Stdio::piped());
     let mut daemon = crate::cli::Daemon::spawn(&mut command).unwrap();
     // The daemon reports its web reader right after it starts serving.
     let mut stderr = BufReader::new(daemon.stderr.take().unwrap());
-    let mut web = String::new();
-    loop {
-        web.clear();
-        assert_ne!(stderr.read_line(&mut web).unwrap(), 0, "the daemon stopped");
-        if web.contains("polylogue: web reader") {
-            break;
-        }
-    }
-    assert_eq!(
-        web.trim_end(),
-        format!("<6>polylogue: web reader on http://127.0.0.1:{port}/")
-    );
+    let web = web_reader_line(&mut stderr);
+    let address: std::net::SocketAddr = web
+        .strip_prefix("<6>polylogue: web reader on http://")
+        .and_then(|url| url.strip_suffix('/'))
+        .unwrap_or_else(|| panic!("{web}"))
+        .parse()
+        .unwrap();
+    assert_eq!(address.ip(), std::net::Ipv4Addr::LOCALHOST);
+    assert_ne!(address.port(), 0);
+    assert_ne!(address.port(), DEFAULT_PORT);
     std::thread::spawn(move || std::io::copy(&mut stderr, &mut std::io::sink()));
-    let mut http = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut http = std::net::TcpStream::connect(address).unwrap();
     http.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .unwrap();
     let mut reply = String::new();
@@ -277,6 +273,11 @@ fn cargo_xtask_run_serves_its_scratch_archive_and_stops_with_its_daemon() {
         serde_json::from_slice(&status.stdout).unwrap();
     let status = answer.value().unwrap();
     assert_eq!(status["pid"], daemon);
+    let origin = status["web"]["origin"].as_str().unwrap();
+    assert_eq!(printed["web reader"], format!("{origin}/"));
+    let runtime: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("runtime.json")).unwrap()).unwrap();
+    assert_eq!(runtime["web"], printed["web reader"]);
     assert_eq!(status["archive"], printed["archive"]);
     assert_eq!(status["caught_up"], true, "{status}");
     assert_eq!(status["store"]["stored_bytes"], 0, "{status}");
@@ -338,9 +339,10 @@ fn socket_status(env: &crate::Fixture) -> (serde_json::Value, Vec<String>) {
 fn a_daemon_whose_web_address_is_taken_starts_its_reader_once_the_address_is_free() {
     let root = tempfile::tempdir().unwrap();
     let env = crate::Fixture::under(root.path());
-    let address = env.sandbox().listen();
-    let holder = std::net::TcpListener::bind(address).unwrap();
+    let holder = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = holder.local_addr().unwrap();
     let mut command = env.command();
+    command.env("POLYLOGUE_LISTEN", address.to_string());
     command.arg("daemon").stderr(Stdio::piped());
     let mut daemon = crate::cli::Daemon::spawn(&mut command).unwrap();
     let mut stderr = BufReader::new(daemon.stderr.take().unwrap());

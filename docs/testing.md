@@ -91,7 +91,7 @@ One end-to-end harness: the real `polylogue` binary runs as a daemon over a temp
 
 `the_daemon_reopens_the_archive_after_sigterm_and_sigkill` checks through the CLI that a standalone daemon lists and reads the original session after restart and lists a new session from a file written while the daemon was stopped.
 
-**Isolation.** A run over synthetic data finds its inputs under a synthetic home. Every daemon and CLI a scenario, `cargo xtask run` or `bench readers` spawns runs in the `polylogue-sandbox` environment. It clears the inherited environment, points `HOME`, the XDG directories and `TMPDIR` under its root, and names a free web port. Its `PATH` starts with a directory of stand-ins for every declared harness program, each failing as a missing program does, so no sandboxed process runs a harness installed on the host. The tools discover inputs in their default locations within that environment ([development](development.md#a-daemon-to-probe)). `polylogue demo` and the first-build bench construct their engine configuration with the synthetic home and no root overrides, so the environment is not consulted (the bench's sample listing alone reads the root variables, to find the real inputs). The `sandbox` cases check it through the real binary: under a parent whose `HOME`, XDG directories, tool variables and `POLYLOGUE_LISTEN` point at a marker directory full of the tools' files, the daemon records only the sandbox's session and leaves the marker untouched, also while the default web port is taken, where its web reader listens on the sandbox's port; and `cargo xtask run` answers `status` from its scratch archive and leaves no process once stopped. The end-to-end tests go one step further than the sandbox, which passes the rest of `PATH` through: every process of a test's fixture, the daemon and its clients alike, has as its whole `PATH` a directory of links to the tools the tests name (Git, the shells whose completion is tested, and the few programs their shell lines and stand-in harness scripts run), with a test's stand-in harness directory before it when it has one. No harness is among them, so a test can start only a harness it stands in for, never one installed on the host with its real sessions and quota; starting one with no stand-in fails as not found, and a test holds that.
+**Isolation.** A run over synthetic data finds its inputs under a synthetic home. Every daemon and CLI a scenario, `cargo xtask run` or `bench readers` spawns runs in the `polylogue-sandbox` environment. It clears the inherited environment, points `HOME`, the XDG directories and `TMPDIR` under its root, and lets the daemon bind an ephemeral loopback port. Its `PATH` starts with a directory of stand-ins for every declared harness program, each failing as a missing program does, so no sandboxed process runs a harness installed on the host. The tools discover inputs in their default locations within that environment ([development](development.md#a-daemon-to-probe)). `polylogue demo` and the first-build bench construct their engine configuration with the synthetic home and no root overrides, so the environment is not consulted (the bench's sample listing alone reads the root variables, to find the real inputs). The `sandbox` cases check it through the real binary: under a parent whose `HOME`, XDG directories, tool variables and `POLYLOGUE_LISTEN` point at a marker directory full of the tools' files, the daemon records only the sandbox's session and leaves the marker untouched, also while the default web port is taken, where its web reader serves the address it reported; and `cargo xtask run` answers `status` from its scratch archive and leaves no process once stopped. The end-to-end tests go one step further than the sandbox, which passes the rest of `PATH` through: every process of a test's fixture, the daemon and its clients alike, has as its whole `PATH` a directory of links to the tools the tests name (Git, the shells whose completion is tested, and the few programs their shell lines and stand-in harness scripts run), with a test's stand-in harness directory before it when it has one. No harness is among them, so a test can start only a harness it stands in for, never one installed on the host with its real sessions and quota; starting one with no stand-in fails as not found, and a test holds that.
 
 **Primary mode** is not built in this version, so no test runs against Sinex. The daemon tests check that start refuses a primary configuration or archive (`a_sinex_toml_asking_for_primary_mode_refuses_the_start`). When primary mode is built, its tests run Morrow against a real Sinex stack: the replies must equal standalone's, again after a rebuild from Sinex, and through backup and restore ([primary-mode.md](primary-mode.md)).
 
@@ -218,6 +218,42 @@ OpenTelemetry collector would add an export boundary without supplying
 the SQLite counters or the thread clocks.
 
 **Growth of single operations.** A crate shows that the cost of an operation grows as its size does in tests in a module `growth`, with `polylogue_growth::Family`: the sizes, how each counted cost may grow (not at all, or in proportion), an answer computed another way at every size, and slow or wrong variants the check must reject, each for the reason it names. The suite takes sizes 10, 100 and 1,000. A cost whose exponent between the two largest sizes is more than 0.25 above the declared one fails, as does a size without an answer or a cost. Costs are counts (user instructions of the measuring thread where the host counts them, bytes allocated, SQLite steps, bytes decoded); times are only reported. A family that nothing but instructions can judge stands in the module `growth::by_instructions` and fails as not measured where the host does not count them. The hosted workflows set `POLYLOGUE_MAY_NOT_COUNT_INSTRUCTIONS`: on such a host `cargo xtask test` and `check` then skip that module and say so. The merge check never sets it.
+
+The control baseline and the requested series share one observation per
+size. A missing answer, cost or rejected control disqualifies a result.
+Each result names the test executable and its BLAKE3 digest. Replicates
+on each side of a comparison must use one build. The requested sizes,
+answer counts, measured costs and named controls must agree across sides.
+The curve lists exponents for adjacent sizes. Only the last pair judges
+growth. Use counts for comparisons because these runs do not establish
+host quiet. Search page peaks cover Rust allocations, excluding SQLite.
+JSONL sink bytes count transfers into output buffers, including any staging
+in the delivery path under test, and exclude internal encoder copies.
+
+Use **test name fragments** for selection, for example
+`comparing_appends` for `capture.prefix`. That family checks the unread
+suffix and counts bytes compared separately from stored bytes decoded.
+`parse.zstd` measures concatenated frame decoding. `chain.shared` checks
+noncontiguous slices of one blob. `lineage.alias` measures global member
+resolution and `writer.occurrences` replays equal text under distinct IDs.
+`tokens.reported` checks Claude Code usage, including unknown counters,
+separately from the `utf8-words-v1` presentation estimator.
+`search.deep` takes a page from the ranked prefix across files, while
+`query.repeat` reuses a listing cursor on one connection. `encode.jsonl`
+checks typed frames and `encode.pack` restores the exported binary body
+outside the timed region. `encode.capture` verifies streamed bodies against
+a framed digest. `encode.mcp` counts wire bytes for escaped text and linked
+attachments. `linked_session_under_readers` runs `writer.linked` with seven
+settled appends while a reader checks search and session membership.
+It reports fill time and completed reads separately. Writer edits also
+count SQL executions and returned and changed rows.
+
+The restore-while-live case interrupts a
+delta after the live writer resumes and checks the session count before
+and after the missing transcript arrives. Two synthetic query vectors for
+the same text in different embedding spaces and their purchase totals
+must survive a repeated import and restart.
+
 
 ```sh
 cargo xtask bench growth --largest 100000 --out DIR [NAME...]

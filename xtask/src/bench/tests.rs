@@ -924,6 +924,7 @@ fn recorded(cpu: f64, wall: f64) -> results::BenchResults {
     figures.time("wall_seconds", Some(wall));
     figures.work("cpu_seconds", Some(cpu));
     results::BenchResults {
+        binary_hash: None,
         final_status: Value::Null,
         reads: Value::Null,
         answers: Value::Null,
@@ -1161,6 +1162,28 @@ fn the_product_s_own_records_are_read_from_its_output() {
         unit::perf_instructions("<not counted>,,instructions:u,0,0,,"),
         None
     );
+}
+
+#[test]
+fn phase_counters_are_deltas_but_peak_is_for_the_whole_unit() {
+    let before = unit::Accounting {
+        cpu_seconds: Some(2.),
+        read_bytes: Some(100),
+        written_bytes: Some(200),
+        memory_peak: Some(4096),
+    };
+    let after = unit::Accounting {
+        cpu_seconds: Some(2.5),
+        read_bytes: Some(95),
+        written_bytes: Some(230),
+        memory_peak: Some(4096),
+    };
+    let mut figures = results::Figures::default();
+    figures.phase("idle.", after.since(before));
+    assert_eq!(figures.get("idle.cpu_seconds"), Some(0.5));
+    assert_eq!(figures.get("idle.read_bytes"), None);
+    assert_eq!(figures.get("idle.written_bytes"), Some(30.));
+    assert_eq!(figures.0.len(), 3);
 }
 
 #[test]

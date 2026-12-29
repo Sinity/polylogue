@@ -330,3 +330,59 @@ fn the_files_of_one_session_or_directory() {
         );
     }
 }
+
+#[test]
+fn repeating_a_prepared_page() {
+    let run = |repeats: u64, work: &mut Work, passes: u64, stale: bool| {
+        let mut fixture = WriterArchive::new();
+        fixture.write_many(many_sessions("/synthetic", 20, 2, 0, LAST));
+        fixture.writer.summarize().unwrap();
+        let pool = fixture.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let mut opts = options();
+        opts.fields = vec!["id".into()];
+        opts.page_size = Some(PAGE);
+        let program = crate::query::compile("sessions", &opts).unwrap();
+        let first = page(&reader, &program, None);
+        let after: Vec<_> = program
+            .order
+            .iter()
+            .map(|key| first.last().unwrap()[&key.column].clone())
+            .collect();
+        let expected: Vec<_> = (0..PAGE).rev().map(|n| format!("test:many-{n}")).collect();
+        let read = || page(&reader, &program, (!stale).then_some(after.as_slice()));
+        for _ in 0..repeats {
+            let (rows, steps) = work.measure(|| {
+                crate::fixture::steps(reader.conn().unwrap(), |_| {
+                    for _ in 1..passes {
+                        read();
+                    }
+                    read()
+                })
+            });
+            work.count(STEPS, steps);
+            let found: Vec<_> = rows.iter().map(|row| row["id"].as_str().unwrap()).collect();
+            work.answer(&found, &expected);
+        }
+    };
+    Family {
+        name: "query.repeat",
+        size: "requests on one connection",
+        costs: &[(STEPS, Growth::Linear)],
+    }
+    .check(
+        |n, w| run(n, w, 1, false),
+        &[
+            Control {
+                name: "executes twice per request",
+                fails: Fails::CostsMore(STEPS),
+                run: &|n, w| run(n, w, 2, false),
+            },
+            Control {
+                name: "forgets the cursor",
+                fails: Fails::Answers,
+                run: &|n, w| run(n, w, 1, true),
+            },
+        ],
+    );
+}
