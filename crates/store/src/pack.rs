@@ -18,6 +18,7 @@ mod writer;
 
 pub(crate) use authored::admit;
 pub use container::{Cut, Exporter, Group, GroupKind, Manifest, Omission, Pack, Place};
+pub(crate) use export::visit_queries;
 pub use export::{Exported, Selection};
 pub use graph::Contents;
 pub use import::{Imported, PackRecords};

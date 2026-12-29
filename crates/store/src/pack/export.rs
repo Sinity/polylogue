@@ -111,7 +111,10 @@ impl Archive {
         export.entries(&after, check)?;
         export.others(check)?;
         export.bodies()?;
-        export.queries(check)?;
+        visit_queries(&inputs, |record| {
+            check()?;
+            export.put_new(&record)
+        })?;
         export.authored(check)?;
         export.vectors(check)?;
         export.blobs(self.blobs()?.root(), check)?;
@@ -239,33 +242,6 @@ impl Export<'_> {
         )
     }
 
-    /// Every query and every run, in the order written.
-    fn queries(&mut self, check: impl Fn() -> Result<()>) -> Result<()> {
-        let conn = self.inputs;
-        let mut queries =
-            conn.prepare("SELECT hash FROM queries.query ORDER BY commit_number, hash")?;
-        let mut queries = queries.query([])?;
-        while let Some(row) = queries.next()? {
-            check()?;
-            let key: String = row.get(0)?;
-            let object =
-                crate::query_objects::query_object_on(conn, &key)?.or_stored("a query is gone")?;
-            self.put_new(&Record::Query(Query::of(&object)?))?;
-        }
-        let mut runs = conn.prepare(
-            "SELECT id FROM queries.query_run
-             ORDER BY commit_number IS NULL, commit_number, started_at, id",
-        )?;
-        let mut runs = runs.query([])?;
-        while let Some(row) = runs.next()? {
-            check()?;
-            let id: String = row.get(0)?;
-            let (run, outcome) = crate::query_objects::run_parts(conn, &id)?;
-            self.put_new(&Record::Run(Run::of(&id, run.as_ref(), outcome.as_ref())?))?;
-        }
-        Ok(())
-    }
-
     /// Every request in the order written, then the annotations no request
     /// here wrote and those that imports carried.
     fn authored(&mut self, check: impl Fn() -> Result<()>) -> Result<()> {
@@ -302,29 +278,31 @@ impl Export<'_> {
 
     /// Every vector, what the provider refused and what was paid.
     fn vectors(&mut self, check: impl Fn() -> Result<()>) -> Result<()> {
+        let mut gathered = super::vectors::Gathered::default();
         let conn = self.inputs;
-        let this = std::cell::RefCell::new(self);
-        super::vectors::export(
-            conn,
-            |record| {
-                check()?;
-                Ok(!this.borrow().holds("carried", hash_of(record)?)?)
-            },
-            |values, records| {
-                let mut this = this.borrow_mut();
-                let blob = BlobHash::of(values);
-                // The archive can hold the same bytes for another reason.
-                // They are then copied with its other blobs.
-                if !values.is_empty()
-                    && (!this.holds("named", blob)? || this.holds("carried", blob)?)
-                {
-                    this.writer.blob(values)?;
-                }
-                records
-                    .iter()
-                    .try_for_each(|record| this.writer.record(record))
-            },
-        )
+        super::vectors::visit(conn, |record, values| {
+            check()?;
+            if !self.holds("carried", hash_of(&record)?)? {
+                gathered.add(record, values, &mut |bytes, records| {
+                    self.vector_blob(bytes, records)
+                })?;
+            }
+            Ok(())
+        })?;
+        gathered.flush(&mut |bytes, records| self.vector_blob(bytes, records))
+    }
+
+    fn vector_blob(&mut self, values: &[u8], records: Vec<Record>) -> Result<()> {
+        // A blob held for another reason is copied with the archive blobs.
+        if !values.is_empty() {
+            let blob = BlobHash::of(values);
+            if !self.holds("named", blob)? || self.holds("carried", blob)? {
+                self.writer.blob(values)?;
+            }
+        }
+        records
+            .iter()
+            .try_for_each(|record| self.writer.record(record))
     }
 
     /// Every entry after those given, in the order they were recorded.
@@ -517,4 +495,31 @@ fn hash_of(record: &Record) -> Result<BlobHash> {
     let line = canonical_json::canonical_json(record)
         .map_err(|error| super::malformed(record.identity(), error))?;
     Ok(BlobHash::of(&line))
+}
+
+/// Every query and every run, in the order written.
+pub(crate) fn visit_queries(
+    conn: &Connection,
+    mut accept: impl FnMut(Record) -> Result<()>,
+) -> Result<()> {
+    let mut queries =
+        conn.prepare("SELECT hash FROM queries.query ORDER BY commit_number, hash")?;
+    let mut queries = queries.query([])?;
+    while let Some(row) = queries.next()? {
+        let key: String = row.get(0)?;
+        let object =
+            crate::query_objects::query_object_on(conn, &key)?.or_stored("a query is gone")?;
+        accept(Record::Query(Query::of(&object)?))?;
+    }
+    let mut runs = conn.prepare(
+        "SELECT id FROM queries.query_run
+             ORDER BY commit_number IS NULL, commit_number, started_at, id",
+    )?;
+    let mut runs = runs.query([])?;
+    while let Some(row) = runs.next()? {
+        let id: String = row.get(0)?;
+        let (run, outcome) = crate::query_objects::run_parts(conn, &id)?;
+        accept(Record::Run(Run::of(&id, run.as_ref(), outcome.as_ref())?))?;
+    }
+    Ok(())
 }

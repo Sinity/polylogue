@@ -317,9 +317,16 @@ fn assert_same_as_uninterrupted(paths: &crate::paths::HomePaths) {
                 &conn,
                 "SELECT name FROM main.sqlite_schema WHERE type='table'",
             ) {
+                // Each independent upgrade invalidates the old index with
+                // new random identities. The same commits must survive.
+                let columns = if table == "commit_identity" {
+                    "commit_number, length(identity)"
+                } else {
+                    "*"
+                };
                 for (from, to) in [("main", "fresh"), ("fresh", "main")] {
                     let difference = format!(
-                        r#"SELECT * FROM {from}."{table}" EXCEPT SELECT * FROM {to}."{table}""#
+                        r#"SELECT {columns} FROM {from}."{table}" EXCEPT SELECT {columns} FROM {to}."{table}""#
                     );
                     assert_eq!(
                         lines(&conn, &difference),

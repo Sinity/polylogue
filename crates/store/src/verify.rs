@@ -103,6 +103,20 @@ row! {
                FROM inputs.extent x) g
          WHERE g.start != g.previous_end
          ORDER BY g.input, g.chain, g.start";
+        const LOST_INPUTS = "SELECT o.id AS subject, 'observation without its revision' AS detail
+         FROM inputs.observation o
+         WHERE NOT EXISTS (SELECT 1 FROM inputs.revision r
+             WHERE r.input=o.input AND r.number=coalesce(o.revision, o.chain))
+         UNION ALL
+         SELECT r.input || '#' || r.number, 'revision without its chain'
+         FROM inputs.revision r
+         WHERE NOT EXISTS (SELECT 1 FROM inputs.chain c WHERE c.input=r.input AND c.number=r.chain)
+         UNION ALL
+         SELECT lower(hex(c.hash)), 'incomplete container membership'
+         FROM inputs.container c LEFT JOIN inputs.container_member m ON m.container=c.hash
+         GROUP BY c.hash
+         HAVING count(m.position) <> c.member_count OR min(m.position) < 0 OR max(m.position) >= c.member_count
+         ORDER BY subject";
         const UNCOVERED_REVISIONS = "WITH coverage AS (
             SELECT input, chain, max(chain_offset + length) AS end_offset FROM inputs.extent GROUP BY input, chain
          )
@@ -371,7 +385,7 @@ pub fn verify(
 ) -> Result<Verification> {
     let mut found = Verification::default();
     let rows_started = Instant::now();
-    let last_blob = {
+    let (last_blob, required) = {
         let _checking: crate::activity::ActivityGuard =
             crate::activity::doing("checking archive rows");
         pace(&|| ())?;
@@ -413,7 +427,7 @@ pub fn verify(
         found.timings.manifest_ms = Some(ms);
         crate::log!(info, "hashed archive revision manifest in {ms} ms");
     }
-    found.finish();
+    found.finish(&required);
     Ok(found)
 }
 
@@ -428,8 +442,8 @@ fn rows(
     conn: &rusqlite::Connection,
     paths: &crate::paths::HomePaths,
     found: &mut Verification,
-) -> Result<Option<i64>> {
-    recovery::records(conn, paths, found)?;
+) -> Result<(Option<i64>, std::collections::BTreeMap<String, u64>)> {
+    let required = recovery::records(conn, paths, found)?;
     let one = |sql: &str| -> Result<i64> { conn.scalar(sql, []) };
     found.counts = Counts {
         inputs: count(one("SELECT count(*) FROM inputs.input")?),
@@ -478,6 +492,7 @@ fn rows(
             &ProblemRow::EXTENTS_OUTSIDE_BLOBS,
         ),
         (ProblemKind::ExtentGap, &ProblemRow::EXTENT_GAPS),
+        (ProblemKind::Incomplete, &ProblemRow::LOST_INPUTS),
         (
             ProblemKind::RevisionUncovered,
             &ProblemRow::UNCOVERED_REVISIONS,
@@ -487,7 +502,10 @@ fn rows(
             found.problem(kind, subject, detail);
         }
     }
-    conn.scalar("SELECT max(rowid) FROM inputs.blob", [])
+    Ok((
+        conn.scalar("SELECT max(rowid) FROM inputs.blob", [])?,
+        required,
+    ))
 }
 
 /// SQLite's `quick_check` of every database a reader attaches but the
@@ -715,6 +733,7 @@ fn blob_bytes(
                         .is_some_and(|limit| limit <= *end)
                 })
             {
+                found.blobs.mismatched += 1;
                 found.problem(
                     ProblemKind::BlobCatalog,
                     hex::encode(&hash),

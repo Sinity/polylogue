@@ -1252,6 +1252,35 @@ fn a_delivery_seen_in_the_recipients_own_transcript_is_in_conversation() {
     assert_eq!(outcome(), "in_conversation");
 }
 
+pub(super) fn delivery_feed(env: &crate::Fixture, after: Option<&str>) -> (String, Vec<String>) {
+    let mut args = vec!["--json", "dev", "feed"];
+    if let Some(after) = after {
+        args.extend(["--after", after]);
+    }
+    let out = super::cli(env, &args);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let position = lines
+        .iter()
+        .find_map(|line| {
+            line.pointer("/position")
+                .filter(|_| line["type"] == "complete")
+                .and_then(Value::as_str)
+        })
+        .unwrap_or_else(|| panic!("no complete line in {lines:?}"))
+        .to_owned();
+    let deliveries: Vec<String> = lines
+        .iter()
+        .filter(|line| line["type"] == "change" && line["change"]["kind"] == "delivery")
+        .map(|line| line["change"]["ref"].as_str().unwrap().to_owned())
+        .collect();
+    (position, deliveries)
+}
+
 /// Deliveries are changes on the archive side of the change feed: a
 /// program following it by position sees a message when it is recorded and
 /// again when its outcome changes (operations.md, The change feed).
@@ -1259,34 +1288,7 @@ fn a_delivery_seen_in_the_recipients_own_transcript_is_in_conversation() {
 fn the_change_feed_carries_deliveries_and_their_outcomes() {
     let root = tempfile::tempdir().unwrap();
     let (env, _daemon) = fixture(root.path(), "claude", "#!/bin/sh\nexit 99\n");
-    let feed = |after: Option<&str>| {
-        let mut args = vec!["--json", "dev", "feed"];
-        if let Some(after) = after {
-            args.extend(["--after", after]);
-        }
-        let out = cli(&env, &args);
-        assert_eq!(out.status.code(), Some(0), "{out:?}");
-        let lines: Vec<Value> = String::from_utf8(out.stdout)
-            .unwrap()
-            .lines()
-            .filter_map(|line| serde_json::from_str(line).ok())
-            .collect();
-        let position = lines
-            .iter()
-            .find_map(|line| {
-                line.pointer("/position")
-                    .filter(|_| line["type"] == "complete")
-                    .and_then(Value::as_str)
-            })
-            .unwrap_or_else(|| panic!("no complete line in {lines:?}"))
-            .to_owned();
-        let deliveries: Vec<String> = lines
-            .iter()
-            .filter(|line| line["type"] == "change" && line["change"]["kind"] == "delivery")
-            .map(|line| line["change"]["ref"].as_str().unwrap().to_owned())
-            .collect();
-        (position, deliveries)
-    };
+    let feed = |after: Option<&str>| delivery_feed(&env, after);
     let (before, _) = feed(None);
     let delivery = message_waiting_for_s1(root.path(), &env);
     let (recorded, changed) = feed(Some(&before));

@@ -15,8 +15,13 @@ pub struct Recovery {
     pub commit_numbers: BTreeMap<String, u64>,
     /// Committed ends, excluding unsynced or uncommitted tails.
     pub segments: BTreeMap<String, u64>,
+    /// Last held sequence of each recorder, including entries kept verbatim.
+    pub recorders: BTreeMap<String, i64>,
     pub packs: u64,
+    pub bodies: u64,
     pub originals: u64,
+    pub queries: u64,
+    pub runs: u64,
     pub requests: u64,
     pub annotations: u64,
     pub deliveries: u64,
@@ -26,7 +31,30 @@ pub struct Recovery {
 }
 
 impl Verification {
-    pub(super) fn finish(&mut self) {
+    pub(super) fn finish(&mut self, required: &BTreeMap<String, u64>) {
+        if let Some(r) = &self.recovery {
+            for (name, count) in [
+                ("body", r.bodies),
+                ("external", r.originals),
+                ("query", r.queries),
+                ("run", r.runs),
+                ("request", r.requests),
+                ("annotation", r.annotations),
+                ("provider_call", r.purchases),
+                ("vector", r.vectors),
+                ("query_vector", r.query_vectors),
+            ] {
+                if let Some(&minimum) = required.get(name)
+                    && count < minimum
+                {
+                    self.problem(
+                        ProblemKind::Incomplete,
+                        name,
+                        format!("a pack contains {minimum} records, only {count} remain"),
+                    );
+                }
+            }
+        }
         if let Some(recovery) = &mut self.recovery {
             recovery.complete = self.problems.is_empty()
                 && self.blobs.checked == self.counts.blobs
@@ -39,8 +67,18 @@ impl Verification {
 /// collecting tails or looking for sources. The caller supplies its home.
 pub fn restored(root: &Path, against: Option<&Path>) -> Result<Verification> {
     let paths = HomePaths::of(root);
-    let mut found = Verification::default();
+    let mut found = Verification {
+        recovery: Some(Recovery::default()),
+        ..Verification::default()
+    };
     let conn = Connection::open_in_memory()?;
+    if !paths.archive_json().is_file() {
+        found.problem(
+            ProblemKind::Incomplete,
+            "archive.json",
+            "missing archive identity",
+        );
+    }
     for schema in ArchiveSchema::ALL {
         let path = schema.path(&paths);
         if !path.is_file() {
@@ -67,16 +105,23 @@ pub fn restored(root: &Path, against: Option<&Path>) -> Result<Verification> {
             &mut found,
         )?;
         schema_check(&conn, file, &mut found)?;
+        if conn.scalar::<u32>(&format!("PRAGMA {name}.user_version"), [])? < file.version() {
+            found.problem(
+                ProblemKind::Schema,
+                name,
+                "open a working copy with this release to finish upgrading it",
+            );
+        }
     }
     found.timings.databases_ms = elapsed_ms(started);
     if !found.problems.is_empty() {
         return Ok(found);
     }
     let started = Instant::now();
-    let last = rows(&conn, &paths, &mut found)?;
+    let (last, required) = rows(&conn, &paths, &mut found)?;
     vectors(&conn, &mut found)?;
     if let Some(before) = against {
-        compare(&conn, &HomePaths::of(before), &mut found)?;
+        compare(&paths, &HomePaths::of(before), &mut found)?;
     }
     found.timings.rows_ms = elapsed_ms(started);
     let started = Instant::now();
@@ -88,7 +133,7 @@ pub fn restored(root: &Path, against: Option<&Path>) -> Result<Verification> {
         |first, last| conn.all(&BlobRow::BATCH, params![first, last, BLOB_BATCH]),
     )?;
     found.timings.blobs_ms = elapsed_ms(started);
-    found.finish();
+    found.finish(&required);
     Ok(found)
 }
 
@@ -99,16 +144,33 @@ fn file_cut(
     found: &mut Verification,
 ) -> Result<()> {
     let name = file.name();
-    let id: String = conn.scalar(
+    let id: Option<String> = conn.scalar_optional(
         &format!("SELECT value FROM {name}.meta WHERE key='archive_id'"),
         [],
     )?;
-    if id != recovery.archive_id {
-        found.problem(ProblemKind::InvalidRecord, name, "another archive's file");
+    if id.as_ref() != Some(&recovery.archive_id) {
+        found.problem(
+            ProblemKind::InvalidRecord,
+            name,
+            "missing or different archive identity",
+        );
     }
-    recovery
-        .commit_numbers
-        .insert(name.into(), crate::source::commit_number(conn, file)?);
+    let number = crate::source::commit_number(conn, file)?;
+    if !conn.exists(
+        &format!("SELECT EXISTS(SELECT 1 FROM {name}.meta WHERE key='commit_number')"),
+        [],
+    )? {
+        found.problem(ProblemKind::Incomplete, name, "missing commit number");
+    }
+    if matches!(file, ArchiveSchema::Inputs | ArchiveSchema::Authored)
+        && !conn.exists(
+            &format!("SELECT EXISTS(SELECT 1 FROM {name}.commit_identity WHERE commit_number=?1)"),
+            [number],
+        )?
+    {
+        found.problem(ProblemKind::Incomplete, name, "missing commit identity");
+    }
+    recovery.commit_numbers.insert(name.into(), number);
     let mut check = conn.prepare(&format!("PRAGMA {name}.foreign_key_check"))?;
     let mut missing = check.query([])?;
     while let Some(row) = missing.next()? {
@@ -131,7 +193,7 @@ pub(super) fn records(
     conn: &Connection,
     paths: &HomePaths,
     found: &mut Verification,
-) -> Result<()> {
+) -> Result<BTreeMap<String, u64>> {
     let metadata = crate::archive::metadata::read(paths)?
         .ok_or_else(|| StoreError::stored_data("missing archive.json"))?;
     if metadata.files.len() != ArchiveSchema::ALL.len()
@@ -157,22 +219,7 @@ pub(super) fn records(
     ] {
         file_cut(conn, file, &mut recovery, found)?;
     }
-    // A recorder commits its sequence with its entries. A missing middle
-    // entry is a hole even if every surviving blob still reads correctly.
-    let mut gaps = conn.prepare(
-        "WITH entries AS (
-           SELECT recorder, sequence FROM inputs.revision
-           UNION SELECT recorder, sequence FROM inputs.observation
-           UNION SELECT n.pk, json_extract(k.record,'$.sequence')
-           FROM inputs.pack_record k JOIN inputs.recorder n ON n.id=json_extract(k.record,'$.recorder')
-           WHERE k.kind='entry' AND k.conflict=0
-         )
-         SELECT n.id FROM inputs.recorder n LEFT JOIN entries e ON e.recorder=n.pk
-         GROUP BY n.pk HAVING count(e.sequence)<>n.sequence OR coalesce(max(e.sequence),0)<>n.sequence
-            OR min(e.sequence)<1")?;
-    for id in gaps.query_map([], |row| row.get::<_, String>(0))? {
-        found.problem(ProblemKind::Incomplete, id?, "recorder sequence has a hole");
-    }
+    recorder_cut(conn, &mut recovery, found)?;
     let mut segments = conn.prepare("SELECT name, committed_length FROM inputs.segment_file")?;
     let mut rows = segments.query([])?;
     while let Some(row) = rows.next()? {
@@ -195,14 +242,91 @@ pub(super) fn records(
         }
         recovery.segments.insert(name, end);
     }
+    if let Err(error) = crate::pack::visit_queries(conn, |record| {
+        if let Err(error) = record.check("queries") {
+            found.problem(
+                ProblemKind::InvalidRecord,
+                record.identity(),
+                error.to_string(),
+            );
+        }
+        match record {
+            Record::Query(_) => recovery.queries += 1,
+            Record::Run(_) => recovery.runs += 1,
+            _ => unreachable!("only queries and runs"),
+        }
+        Ok(())
+    }) {
+        found.problem(ProblemKind::InvalidRecord, "queries", error.to_string());
+    }
+    authored(conn, found);
+    let required = packs(conn, paths, &mut recovery, found)?;
+    found.recovery = Some(recovery);
+    Ok(required)
+}
+
+fn recorder_cut(
+    conn: &Connection,
+    recovery: &mut Recovery,
+    found: &mut Verification,
+) -> Result<()> {
+    // An entry can be both a revision and an observation, or be kept
+    // verbatim without either (a second recorder saw the same bytes).
+    let mut entries = conn.prepare(
+        "WITH held(id, sequence) AS (
+           SELECT n.id, r.sequence FROM inputs.revision r JOIN inputs.recorder n ON n.pk=r.recorder
+           UNION SELECT n.id, o.sequence FROM inputs.observation o JOIN inputs.recorder n ON n.pk=o.recorder
+           UNION SELECT record->>'recorder', record->>'sequence'
+             FROM inputs.pack_record WHERE kind='entry' AND conflict=0 AND json_valid(record)
+         )
+         SELECT id, min(sequence), max(sequence), count(*) FROM held GROUP BY id")?;
+    let mut rows = entries.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let last: i64 = row.get(2)?;
+        if row.get::<_, i64>(1)? != 1 || row.get::<_, i64>(3)? != last {
+            found.problem(ProblemKind::Incomplete, &id, "recorder sequence has a hole");
+        }
+        recovery.recorders.insert(id, last);
+    }
+    let mut recorders = conn.prepare("SELECT id, sequence FROM inputs.recorder")?;
+    let mut rows = recorders.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        if *recovery.recorders.entry(id.clone()).or_default() < row.get::<_, i64>(1)? {
+            found.problem(ProblemKind::Incomplete, id, "missing recorder tail");
+        }
+    }
+    Ok(())
+}
+
+fn authored(conn: &Connection, found: &mut Verification) {
     if let Err(error) = crate::authored_records::visit(conn, &mut |prepared| {
         crate::authored_records::validate(prepared)?;
         for fact in &prepared.effect.annotations {
-            if crate::annotations::get(conn, &fact.id)?.is_none() {
+            if crate::annotations::get(conn, &fact.id)?.map(|a| a.fact)
+                != Some(crate::annotations::canonical_fact(fact)?)
+            {
                 found.problem(
                     ProblemKind::Incomplete,
                     &prepared.request.id,
-                    format!("missing annotation {}", fact.id),
+                    format!("missing or changed annotation {}", fact.id),
+                );
+            }
+        }
+        for change in &prepared.effect.deliveries {
+            let delivery = &change.delivery;
+            let stored = crate::authored_records::delivery_events(conn, &delivery.id)?;
+            if !crate::authored_records::delivery_stored(conn, delivery)?
+                || !change
+                    .added_events
+                    .iter()
+                    .all(|event| stored.contains(event))
+            {
+                found.problem(
+                    ProblemKind::Incomplete,
+                    &prepared.request.id,
+                    format!("missing delivery or outcome {}", delivery.id),
                 );
             }
         }
@@ -214,7 +338,18 @@ pub(super) fn records(
             error.to_string(),
         );
     }
+}
+
+fn packs(
+    conn: &Connection,
+    paths: &HomePaths,
+    recovery: &mut Recovery,
+    found: &mut Verification,
+) -> Result<BTreeMap<String, u64>> {
     let blobs = Arc::new(paths.blobs());
+    // A pack cannot repeat an identity within a kind. Different packs
+    // may overlap, so their counts are lower bounds and must not be added.
+    let mut required = BTreeMap::<String, u64>::new();
     let mut packs = conn.prepare("SELECT id, complete FROM inputs.pack ORDER BY id")?;
     let mut rows = packs.query([])?;
     while let Some(row) = rows.next()? {
@@ -229,6 +364,30 @@ pub(super) fn records(
         }
         match crate::pack::manifest(conn, &blobs, id) {
             Ok(manifest) => {
+                for (kind, count) in manifest.counts {
+                    let minimum = required.entry(kind).or_default();
+                    *minimum = count.max(*minimum);
+                }
+                for (recorder, &(_, last)) in manifest
+                    .cut
+                    .get(&crate::pack::GroupKind::Inputs)
+                    .into_iter()
+                    .flatten()
+                {
+                    if recovery
+                        .recorders
+                        .get(recorder)
+                        .copied()
+                        .unwrap_or_default()
+                        < last
+                    {
+                        found.problem(
+                            ProblemKind::Incomplete,
+                            id.to_string(),
+                            format!("requires entries of {recorder} through {last}"),
+                        );
+                    }
+                }
                 for parent in manifest.requires {
                     if !conn.exists(
                         "SELECT EXISTS(SELECT 1 FROM inputs.pack WHERE id=?1 AND complete=1)",
@@ -256,8 +415,19 @@ pub(super) fn records(
             ),
         }
     }
+    kept_records(conn, paths, &blobs, recovery, found)?;
+    Ok(required)
+}
+
+fn kept_records(
+    conn: &Connection,
+    paths: &HomePaths,
+    blobs: &Arc<crate::blobs::Blobs>,
+    recovery: &mut Recovery,
+    found: &mut Verification,
+) -> Result<()> {
     let mut kept =
-        conn.prepare("SELECT identity, hash, record, conflict FROM inputs.pack_record")?;
+        conn.prepare("SELECT identity, hash, record, conflict, kind FROM inputs.pack_record")?;
     let mut rows = kept.query([])?;
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
@@ -270,15 +440,31 @@ pub(super) fn records(
             );
             continue;
         }
-        let record: Record = serde_json::from_str(&line)?;
+        let Ok(record) = serde_json::from_str::<Record>(&line) else {
+            found.problem(ProblemKind::InvalidRecord, id, "cannot decode pack record");
+            continue;
+        };
+        if record.identity() != id || record.kind() != row.get::<_, String>(4)? {
+            found.problem(
+                ProblemKind::InvalidRecord,
+                id,
+                "pack record has another identity",
+            );
+            continue;
+        }
+        if matches!(record, Record::Body(_)) {
+            recovery.bodies += 1;
+        }
         if let Record::External(original) = &record {
             recovery.originals += 1;
-            if !original_present(conn, paths, &blobs, original)? {
-                found.problem(
+            match original_present(conn, paths, blobs, original) {
+                Ok(true) => {}
+                Ok(false) => found.problem(
                     ProblemKind::Incomplete,
                     id,
                     format!("missing original: {}", original.reason),
-                );
+                ),
+                Err(error) => found.problem(ProblemKind::RevisionUnreadable, id, error.to_string()),
             }
             continue;
         }
@@ -300,7 +486,6 @@ pub(super) fn records(
             }
         }
     }
-    found.recovery = Some(recovery);
     Ok(())
 }
 
@@ -339,30 +524,40 @@ fn original_present(
 pub(super) fn vectors(conn: &Connection, found: &mut Verification) -> Result<()> {
     let mut recovery = found.recovery.take().expect("archive rows checked first");
     file_cut(conn, ArchiveSchema::Vectors, &mut recovery, found)?;
-    // Use the pack codecs and their dimension and call checks. This reads
-    // the paid values without a provider, a second format or a saved pack.
-    crate::pack::vectors::export(
-        conn,
-        |_| Ok(true),
-        |_, records| {
-            for record in records {
-                if let Err(error) = record.check("vectors") {
+    let mut last = None;
+    if let Err(error) = crate::pack::vectors::visit(conn, |record, _| {
+        if let Err(error) = record.check("vectors") {
+            found.problem(
+                ProblemKind::InvalidRecord,
+                record.identity(),
+                error.to_string(),
+            );
+        }
+        match record {
+            // The reader visits calls by recorder and sequence.
+            Record::ProviderCall(call) => {
+                let previous = last
+                    .as_ref()
+                    .filter(|(id, _)| id == &call.recorder)
+                    .map_or(0, |(_, n)| *n);
+                if previous != call.sequence.saturating_sub(1) {
                     found.problem(
-                        ProblemKind::InvalidRecord,
-                        record.identity(),
-                        error.to_string(),
+                        ProblemKind::Incomplete,
+                        &call.recorder,
+                        format!("missing purchases before {}", call.sequence),
                     );
                 }
-                match record {
-                    Record::ProviderCall(_) => recovery.purchases += 1,
-                    Record::Vector(_) => recovery.vectors += 1,
-                    Record::QueryVector(_) => recovery.query_vectors += 1,
-                    _ => {}
-                }
+                last = Some((call.recorder, call.sequence));
+                recovery.purchases += 1;
             }
-            Ok(())
-        },
-    )?;
+            Record::Vector(_) => recovery.vectors += 1,
+            Record::QueryVector(_) => recovery.query_vectors += 1,
+            _ => {}
+        }
+        Ok(())
+    }) {
+        found.problem(ProblemKind::InvalidRecord, "vectors", error.to_string());
+    }
     found.recovery = Some(recovery);
     Ok(())
 }
@@ -370,7 +565,7 @@ pub(super) fn vectors(conn: &Connection, found: &mut Verification) -> Result<()>
 /// Check containment, not equal row counts: a new write is welcome, but
 /// cannot stand in for the row it displaced. Probe the current primary key
 /// for each earlier row instead of sorting two full copies of the archive.
-fn compare(conn: &Connection, before: &HomePaths, found: &mut Verification) -> Result<()> {
+fn compare(paths: &HomePaths, before: &HomePaths, found: &mut Verification) -> Result<()> {
     for file in crate::schema::ARCHIVE_FILES {
         let schema = file.schema.name();
         let old = Connection::open_in_memory()?;
@@ -379,11 +574,15 @@ fn compare(conn: &Connection, before: &HomePaths, found: &mut Verification) -> R
             found.problem(ProblemKind::Schema, schema, reason);
             continue;
         }
-        let path: String = conn.scalar(
-            "SELECT file FROM pragma_database_list WHERE name=?1",
-            [schema],
-        )?;
-        crate::source::attach_as(&old, Path::new(&path), "current")?;
+        if old.scalar::<u32>(&format!("PRAGMA {schema}.user_version"), [])? != file.version() {
+            found.problem(
+                ProblemKind::Schema,
+                schema,
+                "the comparison needs the same archive layout",
+            );
+            continue;
+        }
+        crate::source::attach_as(&old, &file.schema.path(paths), "current")?;
         let mut tables = old.prepare(&format!(
             "SELECT name FROM {schema}.sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'"
         ))?;
@@ -398,7 +597,8 @@ fn compare(conn: &Connection, before: &HomePaths, found: &mut Verification) -> R
                 let equal = format!("n.\"{col}\" IS o.\"{col}\"");
                 same.push(match (table.as_str(), col.as_str()) {
                     ("notice_state", "body" | "commit_number") => continue,
-                    ("key_revision", "revision") | ("segment_file", "committed_length") => format!("n.{col} >= o.{col}"),
+                    ("revision", "agreed") => format!("({equal} OR (o.agreed IS NULL AND n.agreed=1))"),
+                    ("recorder", "sequence") | ("key_revision", "revision") | ("segment_file", "committed_length") => format!("n.{col} >= o.{col}"),
                     ("meta", "value") => format!("({equal} OR (o.key IN ('commit_number','capture_commit') AND CAST(n.value AS INTEGER)>=CAST(o.value AS INTEGER))
                         OR CASE WHEN o.key='filled' AND json_valid(n.value) THEN
                         n.value ->> 'space' = o.value ->> 'space' AND json_type(n.value,'$.text')='integer'

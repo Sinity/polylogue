@@ -54,6 +54,8 @@ fn a_pack_restores_later_writes_once_without_repeating_their_effects() {
     };
     let checked = import(&["--dry-run"]);
     assert!(checked.imported.is_empty() && checked.packs[0].outcomes.is_empty());
+    let (before, empty) = live_acts::delivery_feed(&second, None);
+    assert!(empty.is_empty());
     let report = import(&[]);
     assert_eq!(report.imported, std::slice::from_ref(&pack));
     assert_eq!(report.packs[0].records, checked.packs[0].records);
@@ -66,6 +68,12 @@ fn a_pack_restores_later_writes_once_without_repeating_their_effects() {
         report.packs[0].outcomes.keys().collect::<Vec<_>>(),
         ["accepted"]
     );
+    // Resume from this archive's own position, never a cursor from the
+    // other side of a rollback with a different commit history.
+    wait_caught_up(&second);
+    let (position, deliveries) = live_acts::delivery_feed(&second, Some(&before));
+    assert_eq!(deliveries.len(), 2);
+    assert_ne!(deliveries[0], deliveries[1]);
     let repeated = import(&[]);
     assert_eq!(repeated.already_stored, [pack]);
     assert_eq!(
@@ -74,6 +82,9 @@ fn a_pack_restores_later_writes_once_without_repeating_their_effects() {
     );
     drop(daemon);
     let daemon = start_daemon(&second);
+    wait_caught_up(&second);
+    let (_, new) = live_acts::delivery_feed(&second, Some(&position));
+    assert!(new.is_empty(), "{new:?}");
     let out = cli(&second, &["claude-code:moved", "read"]);
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("the tide tables"), "{text}");
@@ -85,15 +96,19 @@ fn a_pack_restores_later_writes_once_without_repeating_their_effects() {
     let live = &live["verification"]["recovery"];
     assert_eq!(live["complete"], true, "{live}");
     drop(daemon);
-    let out = cli(
-        &second,
-        &[
+    // A rescue machine need not have the service's time zone, client
+    // directory, daemon or index.
+    let out = command(&second)
+        .env("TZ", "UTC0")
+        .env_remove("XDG_RUNTIME_DIR")
+        .args([
             "dev",
             "verify",
             second.archive().to_str().unwrap(),
             "--json",
-        ],
-    );
+        ])
+        .output()
+        .unwrap();
     assert!(out.status.success(), "{out:?}");
     let verified: polylogue_store::verify::Verification =
         serde_json::from_slice(&out.stdout).unwrap();
@@ -120,6 +135,31 @@ fn a_pack_restores_later_writes_once_without_repeating_their_effects() {
         )
         .unwrap();
     assert_eq!(paid, (140, vec![0, 0, 128, 63, 0, 0, 0, 0]));
+    drop(db);
+
+    // Every original blob is still readable. The pack cannot be called
+    // complete once an outcome and its independent purchase are lost.
+    for (path, table) in [
+        (paths.authored_db(), "delivery_event"),
+        (paths.vectors_db(), "provider_call"),
+    ] {
+        let db = polylogue_store::archive::open_write(&path, 1).unwrap();
+        assert_eq!(db.execute(&format!("DELETE FROM {table}"), []).unwrap(), 1);
+    }
+    let out = cli(
+        &second,
+        &[
+            "dev",
+            "verify",
+            second.archive().to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    let lost: polylogue_store::verify::Verification = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(!lost.recovery.unwrap().complete);
+    assert!(lost.problems.iter().any(|p| p.detail.contains("delivery")));
+    assert!(lost.problems.iter().any(|p| p.subject == "provider_call"));
 }
 
 /// Use the production writers with a synthetic provider response. The

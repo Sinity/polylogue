@@ -206,6 +206,25 @@ fn an_export_of_imported_packs_restores_the_same_evidence() {
         import_at(&again, part).unwrap();
     }
     assert_eq!(evidence(&again), evidence(&w));
+    let restored = || crate::verify::restored(again.archive.paths().home(), None).unwrap();
+    let check = restored();
+    assert!(check.recovery.as_ref().unwrap().complete, "{check:?}");
+    // All entries and bytes are still present. Deleting the base's
+    // admission alone breaks the delta's stated dependency.
+    let parent = Pack::open(&base).unwrap().id;
+    crate::archive::open_write(&again.archive.paths().inputs_db(), 1)
+        .unwrap()
+        .execute("DELETE FROM pack WHERE id=?1", [&parent.0[..]])
+        .unwrap();
+    let broken = restored();
+    assert!(!broken.recovery.as_ref().unwrap().complete);
+    assert!(
+        broken
+            .problems
+            .iter()
+            .any(|problem| problem.detail.contains(&parent.to_string())),
+        "{broken:?}"
+    );
     let once = WriterArchive::new();
     import_at(&once, &whole).unwrap();
     assert_eq!(evidence(&once), evidence(&w));

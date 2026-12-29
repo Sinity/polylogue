@@ -591,6 +591,16 @@ fn verifies_the_prose_index_and_reports_damage() {
 }
 
 #[test]
+fn the_observation_cannot_replace_the_revision_in_the_same_entry() {
+    let stored = two_inputs();
+    stored.edit("DELETE FROM revision WHERE input='growing' AND number=2");
+    let found = stored.verify(None);
+    assert_eq!(kinds(&found), [ProblemKind::Incomplete]);
+    assert!(found.problems[0].detail.contains("observation"));
+    assert!(!found.recovery.unwrap().complete);
+}
+
+#[test]
 fn an_external_original_needs_its_whole_revision_even_when_split() {
     use crate::pack::{Exporter, External, PackWriter, Record};
     use polylogue_model::BlobHash;
@@ -635,6 +645,11 @@ fn an_external_original_needs_its_whole_revision_even_when_split() {
     assert!(closed.recovery.unwrap().complete);
     stored.edit("UPDATE pack SET complete=0");
     assert_eq!(kinds(&check()), [ProblemKind::Incomplete]);
+    stored.edit("UPDATE pack SET complete=1; DELETE FROM pack_record WHERE kind='external'");
+    let lost = check();
+    assert_eq!(kinds(&lost), [ProblemKind::Incomplete]);
+    assert_eq!(lost.problems[0].subject, "external");
+    assert!(!lost.recovery.unwrap().complete);
 }
 
 #[test]
