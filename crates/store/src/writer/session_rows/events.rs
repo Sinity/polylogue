@@ -42,6 +42,7 @@ impl Time {
 }
 
 /// One chain's statement under its original event ID.
+#[derive(PartialEq)]
 struct EventStatement {
     input_pk: i64,
     input: String,
@@ -64,39 +65,6 @@ struct EventStatement {
     without_id: Option<i64>,
     /// Its fields, then its data.
     piece: ContentPiece,
-}
-
-impl EventStatement {
-    /// Whether both say the same of the event.
-    fn says_the_same(&self, other: &Self) -> bool {
-        (
-            &self.session,
-            &self.after,
-            self.route,
-            self.position,
-            self.start,
-            self.length,
-            &self.kind,
-            &self.time,
-            &self.hash,
-            &self.imported,
-            self.without_id,
-            self.piece,
-        ) == (
-            &other.session,
-            &other.after,
-            other.route,
-            other.position,
-            other.start,
-            other.length,
-            &other.kind,
-            &other.time,
-            &other.hash,
-            &other.imported,
-            other.without_id,
-            other.piece,
-        )
-    }
 }
 
 /// A statement and the projection that currently selects it.
@@ -123,8 +91,7 @@ const NAMES: &str = "SELECT p.pk,p.event_id,p.shown_as,p.after_message_id,
     p.content_group,p.content_start,p.content_length,p.data_length,e.pk,p.session_id,p.kind
     FROM event_parse p LEFT JOIN event e ON e.statement_pk=p.pk";
 const SESSION_NAMES: &str = "p.session_id=?1 AND p.pk>?2 ORDER BY p.pk LIMIT ?3";
-const WRITTEN_NAMES: &str = "p.pk IN (SELECT value FROM json_each(?1))";
-const SHOWN_SOURCES: &str = "p.pk IN (SELECT value FROM json_each(?1))";
+const SOURCE_KEYS: &str = "p.pk IN (SELECT value FROM json_each(?1))";
 /// The statements that would have a name of this key without their ID.
 const WITH_ID: &str = "SELECT event_id,session_id,after_message_id,
     content_group,content_start,content_length,data_length
@@ -163,10 +130,10 @@ const CHAIN_STATES: &str =
 
 #[cfg(test)]
 pub(crate) fn statement_reads() -> Vec<String> {
-    [OWN, SHOWN_SOURCES]
+    [OWN, SOURCE_KEYS]
         .into_iter()
         .map(|filter| format!("{STATEMENT} WHERE {filter}"))
-        .chain([SESSION_NAMES, WRITTEN_NAMES].map(|filter| format!("{NAMES} WHERE {filter}")))
+        .chain([SESSION_NAMES, SOURCE_KEYS].map(|filter| format!("{NAMES} WHERE {filter}")))
         .chain(
             [
                 AFFECTED_SESSIONS,
@@ -890,14 +857,7 @@ pub(in crate::writer) fn are_stored(
             };
             if own.hash != prepared.hash
                 || own.piece.length != prepared.fields_length as i64
-                || !own.says_the_same(&event_statement(
-                    source,
-                    step,
-                    index,
-                    id,
-                    own.piece,
-                    Vec::new(),
-                )?)
+                || own != &event_statement(source, step, index, id, own.piece, Vec::new())?
                 || !pieces.compare(conn, step, prepared, own)?.1
             {
                 return Ok(false);
@@ -994,7 +954,7 @@ pub(in crate::writer) fn write(
         let statement = event_statement(chain, step, i, id, piece, earlier_sources)?;
         if existing
             .as_ref()
-            .is_some_and(|previous| previous.source.says_the_same(&statement))
+            .is_some_and(|previous| previous.source == statement)
         {
             if repeated.contains(id.as_str())
                 && let Some(previous) = existing
@@ -1101,7 +1061,7 @@ impl CompositionWork<'_, '_> {
         &mut self,
         filter: &str,
         params: impl rusqlite::Params,
-        touched: &mut ChangedNames,
+        mut changed: Option<&mut BTreeSet<String>>,
     ) -> Result<Option<i64>> {
         let tx = self.tx();
         let mut query = tx.prepare_cached(&format!("{NAMES} WHERE {filter}"))?;
@@ -1130,11 +1090,16 @@ impl CompositionWork<'_, '_> {
                     ContentPiece::of(row, 4)?,
                 )?,
             };
-            if prior != next {
-                touched.events.insert(prior.unwrap_or_else(|| id.clone()));
-                changes.push((pk, next.clone(), row.get::<_, Option<i64>>(8)?));
+            let moved = prior != next;
+            if let Some(ids) = changed.as_deref_mut() {
+                if moved {
+                    ids.insert(prior.unwrap_or_else(|| id.clone()));
+                }
+                ids.insert(next.clone().unwrap_or(id));
             }
-            touched.events.insert(next.unwrap_or(id));
+            if moved {
+                changes.push((pk, next, row.get::<_, Option<i64>>(8)?));
+            }
         }
         drop(rows);
         for (pk, next, selected) in changes {
@@ -1199,7 +1164,11 @@ impl CompositionWork<'_, '_> {
         }
         let found: Vec<i64> = found.into_iter().collect();
         for page in found.chunks(page_size()) {
-            self.resolve_event_names(WRITTEN_NAMES, [serde_json::to_string(page)?], touched)?;
+            self.resolve_event_names(
+                SOURCE_KEYS,
+                [serde_json::to_string(page)?],
+                Some(&mut touched.events),
+            )?;
         }
         Ok(())
     }
@@ -1224,6 +1193,24 @@ impl CompositionWork<'_, '_> {
         Ok(last)
     }
 
+    /// Only an incremental edit needs the destinations that changed.
+    /// A fill selects every event after all the names are settled.
+    pub(super) fn name_session_events(
+        &mut self,
+        session: &str,
+        mut changed: Option<&mut BTreeSet<String>>,
+    ) -> Result<()> {
+        let mut last = 0i64;
+        while let Some(pk) = self.resolve_event_names(
+            SESSION_NAMES,
+            params![session, last, page_size()],
+            changed.as_deref_mut(),
+        )? {
+            last = pk;
+        }
+        Ok(())
+    }
+
     pub(super) fn affected_event_sessions(&mut self, touched: &mut ChangedNames) -> Result<()> {
         let mut stated = BTreeSet::new();
         for session in &touched.whole {
@@ -1234,14 +1221,7 @@ impl CompositionWork<'_, '_> {
         let tx = self.tx();
         for session in stated {
             touched.event_rows.remove(&Some(session.clone()));
-            let mut last = 0i64;
-            while let Some(pk) = self.resolve_event_names(
-                SESSION_NAMES,
-                params![session, last, page_size()],
-                touched,
-            )? {
-                last = pk;
-            }
+            self.name_session_events(&session, Some(&mut touched.events))?;
         }
         for (session, rows) in std::mem::take(&mut touched.event_rows) {
             // A statement can only move with its own session or an
@@ -1256,7 +1236,11 @@ impl CompositionWork<'_, '_> {
                 continue;
             }
             for page in rows.chunks(page_size()) {
-                self.resolve_event_names(WRITTEN_NAMES, [serde_json::to_string(page)?], touched)?;
+                self.resolve_event_names(
+                    SOURCE_KEYS,
+                    [serde_json::to_string(page)?],
+                    Some(&mut touched.events),
+                )?;
             }
         }
         self.name_events_without_id(touched)?;
@@ -1521,7 +1505,7 @@ pub(crate) fn event_parses(conn: &Connection, event_pk: i64) -> Result<Vec<Event
     let mut reader = crate::content::Reader::default();
     each(
         conn,
-        SHOWN_SOURCES,
+        SOURCE_KEYS,
         [serde_json::to_string(&shown)?],
         |StoredEvent {
              pk,

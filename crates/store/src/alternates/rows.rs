@@ -35,25 +35,6 @@ pub(crate) fn get(conn: &Connection, id: &str) -> Result<Option<Alternate>> {
     let mut rows = statement.query([id])?;
     rows.next()?.map(alternate).transpose()
 }
-pub(super) fn visit(
-    conn: &Connection,
-    filter: &str,
-    value: Option<i64>,
-    mut f: impl FnMut(Alternate) -> Result<()>,
-) -> Result<()> {
-    let mut statement = conn.prepare(&format!(
-        "SELECT {COLUMNS} FROM authored.alternate {filter} ORDER BY id"
-    ))?;
-    let mut rows = if let Some(value) = value {
-        statement.query([value])?
-    } else {
-        statement.query([])?
-    };
-    while let Some(row) = rows.next()? {
-        f(alternate(row)?)?;
-    }
-    Ok(())
-}
 pub(super) fn part(row: &rusqlite::Row<'_>) -> Result<AlternatePart> {
     use crate::row::Columns;
     Ok(AlternatePart {

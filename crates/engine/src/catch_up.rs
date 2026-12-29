@@ -37,6 +37,9 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
+mod waits;
+pub use waits::{ParseWait, ParseWaits, WaitedAs};
+
 /// Listed inputs whose chains are read ahead of the workers, per worker.
 const READ_AHEAD_PER_WORKER: usize = 4;
 /// Of this many listed inputs taken, one is the last of the list and not the
@@ -72,6 +75,10 @@ struct InputWork {
     state: InputState,
     /// Why a new plan was requested; the most urgent of the reasons.
     after: Option<Found>,
+    /// Since when what is not handed to a worker waits.
+    since: Option<Instant>,
+    /// The same of the chain a worker or the writer has.
+    parsing: Option<(Instant, Found)>,
 }
 
 #[derive(Default)]
@@ -104,6 +111,8 @@ pub(crate) struct CatchUp {
     wants: Vec<Wanted>,
     wanted: u64,
     walk: Walk,
+    /// The longest wait that ended.
+    longest_ended: Option<waits::Ended>,
     /// The inputs commit number whose inputs have all been looked at.
     looked_through: u64,
     /// Chains whose parse failed for a cause other than their bytes.
@@ -128,6 +137,8 @@ enum Walk {
     /// The listed inputs whose chains are not read yet, newest activity first.
     Listed {
         left: VecDeque<String>,
+        /// When the list was read.
+        since: Instant,
         stage: polylogue_store::activity::StageHandle,
         /// The oldest activity of the inputs read so far.
         reached: Option<polylogue_model::Timestamp>,
@@ -159,6 +170,7 @@ impl CatchUp {
             wants: Vec::new(),
             wanted: 0,
             walk: Walk::Wanted(through),
+            longest_ended: None,
             looked_through: 0,
             retries: Retries::default(),
             results: crossbeam_channel::unbounded(),
@@ -246,7 +258,12 @@ impl CatchUp {
     /// Judges the chains of `input` at a later step, for the most urgent of
     /// the reasons there are.
     fn read_later(&mut self, input: String, found: Found) {
+        let since = match &self.walk {
+            Walk::Listed { since, .. } if found.listed() => *since,
+            _ => Instant::now(),
+        };
         let work = self.inputs.entry(input).or_default();
+        work.since.get_or_insert(since);
         let mut found = work.after.map_or(found, |after| after.min(found));
         if let Some(front) = work.plan.front() {
             found = found.min(front.found);
@@ -402,6 +419,7 @@ impl CatchUp {
         stage.total(left.len() as u64);
         self.walk = Walk::Listed {
             left: left.into(),
+            since: Instant::now(),
             stage,
             reached: None,
         };
@@ -503,6 +521,7 @@ impl CatchUp {
     fn release(&mut self, input: &str) {
         let work = self.inputs.get_mut(input).expect("active input");
         work.state = InputState::Idle;
+        work.parsing = None;
         if work.after.is_none() {
             if let Some(next) = work.plan.front() {
                 self.ready.insert(place(next));
@@ -599,6 +618,11 @@ impl CatchUp {
             if listed && let Some(left) = &mut self.listed_left {
                 *left = left.saturating_sub(chain.stored - chain.from);
             }
+            work.parsing = work.since.map(|since| (since, chain.found));
+            // Its siblings wait on; without any, only a new request waits.
+            if work.plan.is_empty() {
+                work.since = None;
+            }
             work.state = InputState::Parsing;
             pool.submit(chain.task(self.writer.clone(), self.results.0.clone()));
         }
@@ -665,7 +689,7 @@ impl CatchUp {
                     if failure.code == polylogue_model::Code::Stale =>
                 {
                     if !stopping {
-                        self.read_later(input.clone(), done.chain.found);
+                        self.parse_again(input.clone(), done.chain.found);
                     }
                     self.release(&input);
                 }
@@ -680,7 +704,7 @@ impl CatchUp {
                     self.release(&input);
                 }
                 Some(PublicationOutcome::Unknown) => {
-                    self.read_later(input, done.chain.found);
+                    self.parse_again(input, done.chain.found);
                     return Err(polylogue_store::StoreError::WriterGone.into());
                 }
             }
@@ -695,16 +719,20 @@ impl CatchUp {
             done.chain.sidecar.clone(),
         );
         match done.end {
-            End::Done => self.retries.ended(&failing),
+            End::Done => {
+                self.wait_ended(input);
+                self.retries.ended(&failing);
+            }
             End::Stopped | End::Refused | End::Yielded => {
                 if !stopping {
-                    self.read_later(input.to_owned(), done.chain.found);
+                    self.parse_again(input.to_owned(), done.chain.found);
                 }
             }
             End::Content { failure, recorded } => {
                 let failure = Failure::new(done.chain.subject(), &failure);
                 report.errors.push(failure.clone());
                 if recorded {
+                    self.wait_ended(input);
                     self.retries.ended(&failing);
                 } else {
                     self.retries

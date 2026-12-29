@@ -248,9 +248,8 @@ pub(crate) fn call_reason(t: &str, m: &str) -> String {
 /// count, since what it ran is unknown. The search walks the session's
 /// messages between the script's call and its result, then each message's
 /// blocks and their calls, so its cost follows that span, not the number of
-/// script-run calls in the whole session: the join order is fixed and the
-/// session test on the call (`+`) cannot pick `tool_call_script`, which
-/// would read every script-run call of the session for each message.
+/// script-run calls in the whole session. Keep the join order fixed and
+/// look up each call by its block, not by its session.
 pub fn counts_as_action(t: &str) -> String {
     format!(
         "NOT (coalesce({t}.action,'') = 'code' AND {t}.result_message_id IS NOT NULL AND EXISTS (\

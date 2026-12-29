@@ -301,10 +301,7 @@ const ROWS_PER_TRANSACTION: usize = 50_000;
 /// counted against the parse pool's limit until the writer accepts or refuses it
 /// ([`InFlight`]), so that limit bounds their memory, not this depth. The
 /// writer commits every group waiting at the start of its turn together,
-/// up to [`ROWS_PER_TRANSACTION`] and [`BYTES_PER_TRANSACTION`]; with four
-/// waiting at most, a pass over many small files committed some twenty
-/// files per transaction, each transaction rewriting a page of every index
-/// it touched.
+/// up to [`ROWS_PER_TRANSACTION`] and [`BYTES_PER_TRANSACTION`].
 const QUEUE: usize = 256;
 
 /// Input bytes taken from the queue per turn. The writer releases each
@@ -429,30 +426,14 @@ impl Writer {
         Self::start_on(archive, files, false)
     }
 
-    /// Starts the writers of an archive copy whose index nobody reads
-    /// until it is prepared: an index still empty is filled as one
-    /// ([`crate::summary::unread_fill`]).
-    pub fn start_preparing(archive: &Archive) -> Result<Self> {
+    /// Fills the selected index as a replacement is filled
+    /// ([`crate::summary::unread_fill`]), so that a test compares one index
+    /// before and after its fill ends.
+    #[cfg(any(test, feature = "fixture"))]
+    pub(crate) fn start_unread(archive: &Archive) -> Result<Self> {
         archive.stop().check()?;
         let files = archive.index_files_at(&archive.index_db())?;
         Self::start_on(archive, files, true)
-    }
-
-    /// Starts the ordinary writers with the catalog still private.
-    pub fn start_prepared(
-        archive: &Archive,
-        prepared: crate::archive::index_build::PreparedReplacement,
-    ) -> Result<Self> {
-        archive.stop().check()?;
-        let files = prepared.0;
-        if files.path.parent().and_then(std::path::Path::parent)
-            != Some(&archive.paths.index_dir().canonicalize()?)
-        {
-            return Err(StoreError::invalid(
-                "the prepared index belongs to another location",
-            ));
-        }
-        Self::start_on(archive, files, false)
     }
 
     fn start_on(archive: &Archive, files: Arc<IndexFiles>, unread: bool) -> Result<Self> {
@@ -477,15 +458,6 @@ impl Writer {
             archive: Some(archive_writer),
             index,
         })
-    }
-
-    /// Selects this writer's prepared index once it has read the archive
-    /// through the same position the writer has committed.
-    pub fn publish_prepared(&self, ready: ReadyIndex) -> Result<Selection> {
-        self.index
-            .queue
-            .location
-            .select_ready(&self.index.files, ready, None, || {})
     }
 
     /// A cheap handle the parse pool's threads send through.

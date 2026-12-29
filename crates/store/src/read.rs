@@ -1626,15 +1626,15 @@ impl Reader<'_> {
         }))
     }
 
-    /// Commit of the shown stored rows, including all contributing sparse
-    /// parses. A parse of a source file uses its source extent commit; an
-    /// older record without one stays unknown.
+    #[cfg(any(test, feature = "fixture"))]
     pub fn message_commit(&self, id: &MessageId) -> Result<Option<u64>> {
         Ok(self.message_commit_and_path(id)?.0)
     }
 
     /// The physical message's standing and commit come from the same
-    /// selection. The compact transcript index marks only off-path entries.
+    /// selection, including all contributing sparse parses. A source file
+    /// contributes its extent commit. An older record without one stays
+    /// unknown. The transcript index marks only off-path entries.
     pub fn message_commit_and_path(&self, id: &MessageId) -> Result<(Option<u64>, Option<bool>)> {
         let conn = self.conn()?;
         let id = crate::chain_names::resolved_message(conn, id)?;

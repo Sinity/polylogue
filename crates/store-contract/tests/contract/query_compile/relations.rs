@@ -488,20 +488,24 @@ fn call_counts_keep_visible_messages_unnamed_tools_and_script_children() {
         [json!({"count":1})]
     );
 
-    // A duplicate can appear before summaries have caught up. The message
-    // marks in the reader's snapshot decide visibility immediately.
+    // The writer publishes a changed duplicate mark and the pending
+    // session together. The old summary must not hide the change.
     fixture.writer.stop();
     let writer = polylogue_store::archive::open_write(&fixture.archive.index_db(), 64).unwrap();
     writer
         .execute_batch(
-            "UPDATE message SET duplicate_of='claude-code:run' WHERE id='claude-code:on'",
+            "BEGIN;
+             UPDATE message SET duplicate_of='claude-code:run' WHERE id='claude-code:on';
+             INSERT INTO summary_pending(session_pk, from_order)
+             SELECT session_pk, session_order FROM message WHERE id='claude-code:on';
+             COMMIT;",
         )
         .unwrap();
     assert_eq!(rows(&fixture, "tool_calls | count"), [json!({"count":2})]);
 }
 
 /// A count of failed calls narrowed by session conditions reads the tool
-/// failures summary for current sessions and the calls of pending ones, in
+/// and outcome counts for current sessions and the calls of pending ones, in
 /// every spelling, and answers what the calls themselves answer.
 #[test]
 fn counts_of_failed_calls_agree_with_their_calls_in_every_spelling() {
@@ -597,7 +601,7 @@ fn counts_of_failed_calls_agree_with_their_calls_in_every_spelling() {
                 .unwrap()
                 .statements
                 .selected
-                .contains("tool_error_counts"),
+                .contains("tool_counts"),
             "{text}"
         );
         assert!(
@@ -605,7 +609,7 @@ fn counts_of_failed_calls_agree_with_their_calls_in_every_spelling() {
                 .unwrap()
                 .statements
                 .selected
-                .contains("tool_error_counts")
+                .contains("tool_counts")
         );
         let answer = rows(&fixture, &calls(text));
         assert!(!answer.is_empty(), "{text}");
@@ -630,7 +634,7 @@ fn counts_of_failed_calls_agree_with_their_calls_in_every_spelling() {
             .unwrap()
             .statements
             .selected
-            .contains("tool_error_counts")
+            .contains("tool_counts")
     );
     assert_eq!(
         rows_with(&fixture, text, compile(text, &with_fields)),
@@ -647,7 +651,7 @@ fn counts_of_failed_calls_agree_with_their_calls_in_every_spelling() {
                 .unwrap()
                 .statements
                 .selected
-                .contains("tool_error_counts")
+                .contains("tool_counts")
         );
         assert_eq!(rows(&fixture, text), rows(&fixture, &calls(text)), "{text}");
     }
@@ -666,7 +670,7 @@ fn counts_of_failed_calls_agree_with_their_calls_in_every_spelling() {
         .execute_batch(
             "INSERT INTO summary_pending(session_pk, from_order)
          SELECT pk, X'' FROM session WHERE id='claude-code:named';
-         UPDATE session SET tool_error_counts='[[\"Shell\",100]]' WHERE id='claude-code:named';",
+         UPDATE session SET tool_counts='[[\"Shell\",\"error\",100]]' WHERE id='claude-code:named';",
         )
         .unwrap();
     for (text, answer) in spellings.iter().zip(&expected) {
@@ -763,7 +767,9 @@ fn failed_call_counts_follow_late_script_evidence_and_results() {
         }
     };
     let projected = |fixture: &WriterArchive| {
-        fixture.rows("SELECT error_count, tool_error_counts FROM session")
+        let row = &fixture.rows("SELECT error_count, tool_counts FROM session")[0];
+        let counts: Value = serde_json::from_str(row["tool_counts"].as_str().unwrap()).unwrap();
+        (row["error_count"].as_u64().unwrap(), counts)
     };
     let mut fixture = WriterArchive::new();
     fixture.events = vec![active(2, "claude-code:results")];
@@ -772,10 +778,16 @@ fn failed_call_counts_follow_late_script_evidence_and_results() {
         &fixture,
         json!([{"tool":"Bash","count":2}, {"tool":"Edit","count":1}, {"tool":null,"count":1}]),
     );
-    assert_eq!(
-        projected(&fixture),
-        [json!({"error_count":4,"tool_error_counts":"[[null,1],[\"Bash\",2],[\"Edit\",1]]"})]
+    let outstanding = (
+        4,
+        json!([
+            [null, "error", 1],
+            ["Bash", "error", 2],
+            ["Edit", "error", 1],
+            ["Read", "unknown", 1]
+        ]),
     );
+    assert_eq!(projected(&fixture), outstanding);
     fixture.write("late", vec![off_path.clone()]);
     assert_eq!(
         fixture.rows("SELECT on_active_path FROM message WHERE id='claude-code:script'"),
@@ -788,10 +800,7 @@ fn failed_call_counts_follow_late_script_evidence_and_results() {
         &fixture,
         json!([{"tool":"Bash","count":2}, {"tool":"Edit","count":1}, {"tool":null,"count":1}]),
     );
-    assert_eq!(
-        projected(&fixture),
-        [json!({"error_count":4,"tool_error_counts":"[[null,1],[\"Bash\",2],[\"Edit\",1]]"})]
-    );
+    assert_eq!(projected(&fixture), outstanding);
     assert_eq!(
         rows(&fixture, "tool_calls where outcome:error | limit 2 | count"),
         [json!({"count":2})]
@@ -804,9 +813,15 @@ fn failed_call_counts_follow_late_script_evidence_and_results() {
     assert_groups(&fixture, expected.clone());
     assert_eq!(
         projected(&fixture),
-        [
-            json!({"error_count":5,"tool_error_counts":"[[null,1],[\"Bash\",2],[\"Edit\",1],[\"Read\",1]]"})
-        ]
+        (
+            5,
+            json!([
+                [null, "error", 1],
+                ["Bash", "error", 2],
+                ["Edit", "error", 1],
+                ["Read", "error", 1]
+            ])
+        )
     );
     let mut fresh = WriterArchive::new();
     fresh.events = vec![

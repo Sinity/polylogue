@@ -56,17 +56,30 @@ fn texts(w: &TestArchive) -> Vec<String> {
         .collect()
 }
 
-/// Records every write to the message, block and tool call rows and to the
-/// message statements in `row_write`, from now on.
+/// Records every write to the message, block, tool call, event and relation
+/// rows and to the message statements in `row_write`, from now on.
 fn record_row_writes(w: &TestArchive) {
     assert!(w.writer.flush().unwrap().errors.is_empty());
     let conn = crate::archive::open_write(&w.archive.index_db(), 1).unwrap();
     let mut sql = String::from("CREATE TABLE row_write(what TEXT NOT NULL) STRICT;");
-    for table in ["message", "block", "tool_call", "message_parse"] {
+    for table in [
+        "message",
+        "block",
+        "tool_call",
+        "message_parse",
+        "event",
+        "session_link",
+        "message_marker",
+        "message_route",
+    ] {
+        let key = match table {
+            "message_marker" | "message_route" => "message_pk",
+            _ => "rowid",
+        };
         for (event, row) in [("INSERT", "new"), ("UPDATE", "new"), ("DELETE", "old")] {
             sql.push_str(&format!(
                 "CREATE TRIGGER row_write_{table}_{event} AFTER {event} ON {table} BEGIN
-                   INSERT INTO row_write VALUES ('{event} {table} ' || {row}.rowid); END;"
+                   INSERT INTO row_write VALUES ('{event} {table} ' || {row}.{key}); END;"
             ));
         }
     }
@@ -78,6 +91,29 @@ fn row_writes(w: &TestArchive) -> Vec<String> {
         .iter()
         .map(|row| row["what"].as_str().unwrap().to_owned())
         .collect()
+}
+
+/// After checking which rows moved, compare every derived table, including
+/// the summaries and search entries, with a first fill of the final reading.
+fn assert_as_filled(w: &TestArchive, reading: Batch) {
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    // The test's write log is the only table that records the edit itself.
+    crate::archive::open_write(&w.archive.index_db(), 1)
+        .unwrap()
+        .execute("DELETE FROM row_write", [])
+        .unwrap();
+    let fresh = TestArchive::unread();
+    fresh.store_reading(reading, Some(&SOURCE_RECORD)).unwrap();
+    fresh.writer.index_filled();
+    fresh.writer.summarize().unwrap();
+    assert!(fresh.writer.flush().unwrap().errors.is_empty());
+    let compared =
+        crate::index_rows::compare(&w.archive.index_db(), &fresh.archive.index_db(), 5).unwrap();
+    assert!(
+        compared.differences.is_empty(),
+        "{:?}",
+        compared.differences
+    );
 }
 
 /// Replace the parse of the current chain, including all its appends.
@@ -210,25 +246,35 @@ fn a_replacement_writes_only_what_it_changes() {
 
 /// A field no block or call row holds changes the message's row alone: the
 /// blocks point at the content's new place and stay, with their calls and
-/// search entries, and the rows are those of a first build.
+/// search entries, the event after it and the session's relation are not
+/// written, and the rows are those of a first build.
 #[test]
 fn a_message_changed_outside_its_blocks_keeps_their_rows() {
     let model = |model: &str| {
         let mut messages = with_call();
+        messages[0] = said("a", "::note: keep this marker", 1_000);
         for message in &mut messages {
             message.model = Some(model.into());
         }
-        stating("chain", Route::Live, messages)
+        let mut read = stating("chain", Route::Live, messages);
+        let after = Some("claude-code:a");
+        read.parse[0].output.events =
+            vec![crate::fixture::writer::event("claude-code:s", "synthetic", 1_500, after).into()];
+        read.parse[0].output.links = vec![crate::fixture::writer::link(
+            polylogue_model::LinkKind::Resume,
+            "claude-code:before",
+            "claude-code:s",
+        )];
+        read
     };
-    const ROWS: &str = "SELECT m.id,m.model,b.position,b.kind,hex(t.hash) AS text,c.command,
-            c.outcome,c.result_message_id FROM message m JOIN block b ON b.message_pk=m.pk
-         LEFT JOIN text t ON t.id=b.text_id LEFT JOIN tool_call c ON c.call_block_pk=b.pk
-         ORDER BY m.id,b.position";
     let w = test_archive();
     w.store_reading(model("before"), Some(&SOURCE_RECORD))
         .unwrap();
     w.writer.summarize().unwrap();
     let shown = texts(&w);
+    const MARKERS: &str =
+        "SELECT block,offset,id,problem FROM message_marker ORDER BY block,offset";
+    assert_eq!(rows(&w, MARKERS).len(), 1);
     record_row_writes(&w);
     replace(&w, model("after"));
     w.writer.summarize().unwrap();
@@ -238,19 +284,57 @@ fn a_message_changed_outside_its_blocks_keeps_their_rows() {
         "the content did not move: {writes:?}"
     );
     assert!(
-        writes.iter().all(|write| write.starts_with("UPDATE")),
+        writes.iter().all(|write| write.starts_with("UPDATE")
+            && !write.contains(" event ")
+            && !write.contains(" session_link ")
+            && !write.contains(" message_marker ")
+            && !write.contains(" message_route ")),
         "{writes:?}"
     );
     assert_eq!(texts(&w), shown);
+    assert_eq!(
+        rows(
+            &w,
+            "SELECT count(*) AS events, (SELECT count(*) FROM session_link) AS links FROM event"
+        ),
+        [json!({"events": 1, "links": 1})]
+    );
+    assert_eq!(
+        rows(
+            &w,
+            "SELECT model, count(*) AS messages FROM message GROUP BY model"
+        ),
+        [json!({"model": "after", "messages": 3})]
+    );
+    assert_as_filled(&w, model("after"));
+}
 
-    let first = test_archive();
-    first
-        .store_reading(model("after"), Some(&SOURCE_RECORD))
+#[test]
+fn correcting_the_call_time_keeps_the_block_and_pairing() {
+    let reading = |ms| {
+        let mut messages = with_call();
+        messages[1].at = Timestamp::from_unix_ms(ms);
+        stating("chain", Route::Live, messages)
+    };
+    let w = test_archive();
+    w.store_reading(reading(2_000), Some(&SOURCE_RECORD))
         .unwrap();
-    first.writer.summarize().unwrap();
-    let after = rows(&w, ROWS);
-    assert_eq!(after, rows(&first, ROWS));
-    assert!(after.iter().all(|row| row["model"] == "after"));
+    w.writer.summarize().unwrap();
+    record_row_writes(&w);
+    replace(&w, reading(2_100));
+    w.writer.summarize().unwrap();
+    let writes = row_writes(&w);
+    assert!(
+        writes.iter().all(|write| write.starts_with("UPDATE")),
+        "{writes:?}"
+    );
+    const CALL: &str = "SELECT at,result_at,outcome,result_message_id FROM tool_call";
+    let call = rows(&w, CALL);
+    assert_eq!(call[0]["at"], 2_100);
+    assert_eq!(call[0]["result_at"], 3_000);
+    assert_eq!(call[0]["outcome"], "ok");
+    assert_eq!(call[0]["result_message_id"], "claude-code:result");
+    assert_as_filled(&w, reading(2_100));
 }
 
 /// A capture log restating whole conversations, in two records: the first

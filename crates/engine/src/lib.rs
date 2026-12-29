@@ -44,6 +44,7 @@ use std::time::{Duration, Instant};
 
 mod assistant;
 pub use assistant::StoredAssistantEvent;
+pub use catch_up::{ParseWait, ParseWaits, WaitedAs};
 pub use fill_time::{FillStage, SecondIndex, SlowFill};
 pub use growth::{CaptureStall, STALLED_AFTER};
 
@@ -607,6 +608,9 @@ pub struct LoopStatus {
     /// The full index being built beside the serving one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub second_index: Option<SecondIndex>,
+    /// How long stored files wait to be parsed.
+    #[serde(default)]
+    pub parse_waits: ParseWaits,
 }
 
 /// The running loop's [`LoopStatus`] and a count of the changes to what
@@ -958,17 +962,6 @@ impl Engine {
     /// Starts the writers on an archive the caller has locked.
     pub fn new(config: Config, archive: Archive) -> Result<Self, EngineError> {
         let writer = Writer::start(&archive)?;
-        Self::on(config, archive, writer)
-    }
-
-    /// [`Engine::new`] for [`Engine::prepare_index`]: nothing reads the
-    /// index before it is prepared.
-    pub fn preparing(config: Config, archive: Archive) -> Result<Self, EngineError> {
-        let writer = Writer::start_preparing(&archive)?;
-        Self::on(config, archive, writer)
-    }
-
-    fn on(config: Config, archive: Archive, writer: Writer) -> Result<Self, EngineError> {
         let config = config.fit_workers_to_readers();
         let engine = Self::with_writer(config, archive, writer)?;
         polylogue_store::log!(

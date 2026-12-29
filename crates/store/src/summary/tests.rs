@@ -392,23 +392,46 @@ fn a_summary_upgrade_logs_its_population_once_and_recomputes_after_reopen() {
 }
 
 #[test]
-fn changing_the_counts_rule_republishes_total_and_per_tool_errors() {
+fn changing_the_counts_rule_republishes_total_and_per_tool_counts() {
     let mut w = WriterArchive::new();
     w.write("a", bash("a", 1, 1_000, "exit 1", false, "failed"));
-    let query = "SELECT error_count, tool_error_counts FROM session";
-    let expected = json!({"error_count": 1, "tool_error_counts": "[[\"Bash\",1]]"});
+    let query = "SELECT error_count, tool_counts FROM session";
+    let expected = json!({"error_count": 1, "tool_counts": "[[\"Bash\",\"error\",1]]"});
     assert_eq!(one(&w, query), expected);
     w.writer.stop();
     let mut index = crate::archive::open_write(&w.archive.index_db(), 64).unwrap();
-    age_ordered_rule(&index, "counts", 2);
+    age_ordered_rule(&index, "counts", 4);
     index
         .execute(
-            "UPDATE session SET error_count=0, tool_error_counts=NULL",
-            [],
+            "UPDATE session SET error_count=0, tool_counts=?1",
+            [r#"[["Bash",1]]"#],
         )
         .unwrap();
+    let options = crate::fixture::options::query_options(
+        "2026-10-29T12:00:00Z",
+        "Etc/UTC",
+        0,
+        &["claude-code"],
+    );
+    let program = crate::query::compile("tool_calls | group by outcome", &options).unwrap();
+    let read = || {
+        let pool = w.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let page = reader.query_page(&program, None).unwrap();
+        assert!(!page.more);
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(page.rows[0]["outcome"], "error");
+        assert_eq!(page.rows[0]["count"], 1);
+    };
+    read();
+    super::mark_moved_versions(&mut index, &super::builtin_versions()).unwrap();
+    drop(index);
+    read();
+    let mut index = crate::archive::open_write(&w.archive.index_db(), 64).unwrap();
     assert_eq!(super::run(&mut index).unwrap(), 1);
     assert_eq!(one(&w, query), expected);
+    read();
+    assert_eq!(super::run(&mut index).unwrap(), 0);
 }
 
 /// Two inputs about one session, written in the given order.

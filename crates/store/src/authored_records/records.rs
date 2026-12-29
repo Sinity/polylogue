@@ -1,24 +1,12 @@
-//! Typed authored row codecs shared by new writes and restore.
+//! Typed authored row codecs, and the one insertion of a resolved effect that
+//! new writes and restore share.
 use super::*;
 use crate::row::decode_name;
 use crate::row::{Rows as _, row};
 use polylogue_model::Timestamp;
 use polylogue_model::authored::*;
 use polylogue_model::user::ImportJob;
-use std::collections::BTreeSet;
 use std::ops::ControlFlow;
-
-row! {
-    struct AuthoredIdRow {
-        id: String,
-    }
-    statements {
-        const DELIVERIES_AT = "SELECT id FROM authored.delivery WHERE commit_number=?1
-            UNION SELECT delivery FROM authored.delivery_event WHERE commit_number=?1 ORDER BY 1";
-        const IMPORT_JOBS_AT = "SELECT id FROM authored.import_job WHERE commit_number=?1
-            UNION SELECT job FROM authored.import_job_event WHERE commit_number=?1 ORDER BY 1";
-    }
-}
 
 row! {
     struct DeliveryEventRow {
@@ -33,8 +21,6 @@ row! {
     statements {
         const OF_DELIVERY = concat!("SELECT outcome,at,detail,request,channel,reason,chat FROM authored.delivery_event ev
             WHERE delivery=?1 ORDER BY ", event_order!("(SELECT execution FROM authored.delivery WHERE id=?1)", "ev", ""));
-        const OF_DELIVERY_AT = "SELECT outcome,at,detail,request,channel,reason,chat FROM authored.delivery_event
-            WHERE delivery=?1 AND commit_number=?2 ORDER BY at,request";
     }
 }
 
@@ -63,13 +49,9 @@ row! {
 fn time(at: i64) -> Result<Timestamp> {
     Timestamp::from_unix_ms(at).or_stored("authored timestamp is out of range")
 }
-pub(crate) fn delivery_events(
-    conn: &Connection,
-    id: &str,
-    counter: Option<i64>,
-) -> Result<Vec<DeliveryEvent>> {
+pub(crate) fn delivery_events(conn: &Connection, id: &str) -> Result<Vec<DeliveryEvent>> {
     let mut events = Vec::new();
-    let mut add_event = |row: DeliveryEventRow| {
+    let _flow = conn.each(&DeliveryEventRow::OF_DELIVERY, [id], |row| {
         events.push(DeliveryEvent {
             request: row.request,
             at: time(row.at)?,
@@ -88,36 +70,28 @@ pub(crate) fn delivery_events(
             },
         });
         Ok(ControlFlow::Continue(()))
-    };
-    let _flow = match counter {
-        Some(counter) => conn.each(
-            &DeliveryEventRow::OF_DELIVERY_AT,
-            params![id, counter],
-            &mut add_event,
-        )?,
-        None => conn.each(&DeliveryEventRow::OF_DELIVERY, [id], &mut add_event)?,
-    };
+    })?;
     Ok(events)
 }
 /// One delivery with all its events.
 pub(crate) fn delivery_from(conn: &Connection, id: &str) -> Result<DeliveryRecord> {
-    Ok(DeliveryRecord {
-        events: delivery_events(conn, id, None)?,
-        ..delivery(conn, id)?
-    })
+    known_delivery(conn, id)?.ok_or_else(|| StoreError::NotFound(format!("delivery {id}")))
 }
 pub(crate) fn known_delivery(conn: &Connection, id: &str) -> Result<Option<DeliveryRecord>> {
-    let known = conn
-        .prepare_cached("SELECT 1 FROM authored.delivery WHERE id=?1")?
-        .exists([id])?;
-    known.then(|| delivery_from(conn, id)).transpose()
+    let Some(mut known) = prepared_delivery(conn, id)? else {
+        return Ok(None);
+    };
+    known.events = delivery_events(conn, id)?;
+    Ok(Some(known))
 }
 /// One delivery as it was prepared, without its events.
-fn delivery(conn: &Connection, id: &str) -> Result<DeliveryRecord> {
-    let row = conn.one(&DeliveryRow::OF_ID, [id])?;
+pub(crate) fn prepared_delivery(conn: &Connection, id: &str) -> Result<Option<DeliveryRecord>> {
+    let Some(row) = conn.maybe(&DeliveryRow::OF_ID, [id])? else {
+        return Ok(None);
+    };
     let sender = decode_name(2, row.sender)?;
     let event = decode_name(3, row.event)?;
-    Ok(DeliveryRecord {
+    Ok(Some(DeliveryRecord {
         signal: crate::notices::metadata(conn, id)?,
         id: id.into(),
         prepared: polylogue_model::user::Delivery {
@@ -151,41 +125,7 @@ fn delivery(conn: &Connection, id: &str) -> Result<DeliveryRecord> {
         },
         at: time(row.at)?,
         events: Vec::new(),
-    })
-}
-
-pub(crate) fn capture(
-    conn: &Connection,
-    request: &UserRequest,
-    counter: i64,
-) -> Result<AuthoredEffect> {
-    let mut effect = AuthoredEffect::default();
-    let mut delivery_ids: BTreeSet<String> = conn
-        .all(&AuthoredIdRow::DELIVERIES_AT, [counter])?
-        .into_iter()
-        .map(|row| row.id)
-        .collect();
-    delivery_ids.extend(crate::notices::capture(
-        conn,
-        request,
-        counter,
-        &mut effect,
-    )?);
-    for id in delivery_ids {
-        effect.deliveries.push(DeliveryChange {
-            delivery: delivery(conn, &id)?,
-            added_events: delivery_events(conn, &id, Some(counter))?,
-        });
-    }
-    for AuthoredIdRow { id } in conn.all(&AuthoredIdRow::IMPORT_JOBS_AT, [counter])? {
-        effect.import_jobs.push(ImportJobChange {
-            job: crate::import_jobs::header(conn, &id)?
-                .ok_or_else(|| StoreError::NotFound(id.clone()))?,
-            added_events: crate::import_jobs::events_at(conn, &id, counter)?,
-        });
-    }
-    effect.alternates = crate::alternates::capture(conn, request, counter)?;
-    Ok(effect)
+    }))
 }
 
 /// Every saved result passes here: its reply body is taken apart by the one
@@ -195,8 +135,12 @@ pub(crate) fn insert_saved_result(
     conn: &Connection,
     value: &SavedResult,
     counter: i64,
-) -> Result<u64> {
-    let decoded = crate::selection::decode_saved_result_body(&value.id, &value.rows_json)?;
+    parts: Option<crate::selection::SavedParts>,
+) -> Result<()> {
+    let decoded = match parts {
+        Some(parts) => parts,
+        None => crate::selection::decode_saved_result_body(&value.id, &value.rows_json)?,
+    };
     let source = &decoded.source;
     conn.execute(
         "INSERT INTO authored.saved_result(id,name,query,ran_at,read_position,unit,shape,columns_json,
@@ -238,42 +182,38 @@ pub(crate) fn insert_saved_result(
             ])?;
         }
     }
-    Ok(decoded.rows.len() as u64)
+    Ok(())
 }
-pub(crate) fn insert_delivery(
+/// Whether this delivery is stored already. Another one under its ID is a
+/// conflict; where it may run is this archive's own fact.
+pub(crate) fn delivery_stored(conn: &Connection, value: &DeliveryRecord) -> Result<bool> {
+    let Some(old) = prepared_delivery(conn, &value.id)? else {
+        return Ok(false);
+    };
+    let mut old_signal = old.signal;
+    let mut new_signal = value.signal.clone();
+    for signal in [&mut old_signal, &mut new_signal].into_iter().flatten() {
+        signal.execution = RunsHere::Historical;
+    }
+    if old.prepared != value.prepared || old.at != value.at || old_signal != new_signal {
+        return Err(StoreError::Conflict(value.id.clone()));
+    }
+    Ok(true)
+}
+
+fn insert_delivery(
     conn: &Connection,
     value: &DeliveryRecord,
     counter: i64,
-    historical: bool,
+    execution: RunsHere,
 ) -> Result<()> {
-    let d = &value.prepared;
-    let existing: bool = conn
-        .prepare("SELECT 1 FROM authored.delivery WHERE id=?1")?
-        .exists([&value.id])?;
-    if existing {
-        let old = delivery(conn, &value.id)?;
-        let mut old_signal = old.signal;
-        let mut new_signal = value.signal.clone();
-        for signal in [&mut old_signal, &mut new_signal].into_iter().flatten() {
-            signal.execution = RunsHere::Historical;
-        }
-        if old.prepared != value.prepared || old.at != value.at || old_signal != new_signal {
-            return Err(StoreError::Conflict(value.id.clone()));
-        }
+    if delivery_stored(conn, value)? {
         return Ok(());
     }
-    // A restored delivery is history: its act never runs here, whatever
-    // events it lacks.
-    let execution = if historical {
-        RunsHere::Historical
-    } else {
-        RunsHere::Live
-    };
+    let d = &value.prepared;
     conn.execute("INSERT INTO authored.delivery(id,recipient_kind,recipient_id,sender,event,cwd,at,content_hash,bytes,body,refs_json,left_out_json,commit_number,read_position,execution,channel,control,chat) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",params![value.id,d.recipient_kind,d.recipient_id,d.sender.as_str(),d.event.as_str(),d.cwd,value.at.unix_ms(),&blake3::hash(d.text.as_bytes()).as_bytes()[..],crate::to_i64(d.text.len(), "delivery size is out of range")?,crate::encoding::pack_text(&d.text)?,serde_json::to_string(&d.refs)?,serde_json::to_string(&d.left_out)?,counter,d.read_position.as_ref().map(ToString::to_string),execution.as_str(),d.channel.map(|c| c.as_str()),d.control.as_ref().map(serde_json::to_string).transpose()?,d.chat.as_ref().map(serde_json::to_string).transpose()?])?;
     if let Some(mut signal) = value.signal.clone() {
-        if historical {
-            signal.execution = RunsHere::Historical;
-        }
+        signal.execution = execution;
         conn.execute(
             "UPDATE authored.delivery SET notice=?2 WHERE id=?1",
             params![value.id, pack(&signal)?],
@@ -306,7 +246,7 @@ fn append_new<E: PartialEq>(
 }
 
 /// One delivery event row, keyed by the request that recorded it.
-pub(crate) fn insert_delivery_event(
+fn insert_delivery_event(
     conn: &Connection,
     delivery: &str,
     event: &DeliveryEvent,
@@ -325,7 +265,7 @@ pub(crate) fn insert_delivery_event(
 }
 fn append_delivery(conn: &Connection, change: &DeliveryChange, counter: i64) -> Result<()> {
     let id = &change.delivery.id;
-    let known = delivery_events(conn, id, None)?;
+    let known = delivery_events(conn, id)?;
     let steps = change.delivery.events.iter().chain(&change.added_events);
     crate::chat_turns::refuse_foreign_steps(conn, id, &known, steps)?;
     append_new(
@@ -336,7 +276,12 @@ fn append_delivery(conn: &Connection, change: &DeliveryChange, counter: i64) -> 
         |event| insert_delivery_event(conn, id, event, counter),
     )
 }
-fn insert_import_job(conn: &Connection, value: &ImportJob, counter: i64) -> Result<()> {
+fn insert_import_job(
+    conn: &Connection,
+    value: &ImportJob,
+    counter: i64,
+    execution: RunsHere,
+) -> Result<()> {
     if let Some(old) = crate::import_jobs::header(conn, &value.id)? {
         if old.provider != value.provider
             || old.since != value.since
@@ -347,7 +292,7 @@ fn insert_import_job(conn: &Connection, value: &ImportJob, counter: i64) -> Resu
         return Ok(());
     }
     let value = ImportJob {
-        execution: RunsHere::Historical,
+        execution,
         ..value.clone()
     };
     crate::import_jobs::insert(conn, &value, counter)
@@ -370,28 +315,63 @@ fn append_import_job_events(
     )
 }
 
-/// Inserts the rows of a request accepted elsewhere. They are history here:
-/// their actions never run and their checkpoints are not this host's.
-pub(super) fn restore(conn: &Connection, effect: &AuthoredEffect, counter: i64) -> Result<()> {
-    crate::annotations::apply_revisions(conn, &effect.annotations, &effect.alternates, counter)?;
+/// Inserts what a resolved request changed. The rows of one accepted elsewhere
+/// are history here: their actions never run, their events can be partly
+/// known, and their checkpoints are not this host's. The annotations of one
+/// accepted here are stored already, because each of its statements is
+/// resolved against the ones before it ([`crate::annotations`]).
+pub(super) fn insert(
+    conn: &Connection,
+    effect: &AuthoredEffect,
+    counter: i64,
+    execution: RunsHere,
+    mut saved: Option<crate::selection::SavedParts>,
+) -> Result<()> {
+    let restored = execution == RunsHere::Historical;
+    let annotations = if restored {
+        effect.annotations.as_slice()
+    } else {
+        &[]
+    };
+    crate::annotations::apply_revisions(conn, annotations, &effect.alternates, counter)?;
+    // A live Save resolved its one body to report its exact row count.
+    // Restored results arrive as recorded bytes.
     for value in &effect.saved_rows {
-        insert_saved_result(conn, value, counter)?;
+        insert_saved_result(conn, value, counter, saved.take())?;
     }
-    for value in &effect.deliveries {
-        insert_delivery(conn, &value.delivery, counter, true)?;
-        append_delivery(conn, value, counter)?;
+    for change in &effect.deliveries {
+        insert_delivery(conn, &change.delivery, counter, execution)?;
+        if restored {
+            append_delivery(conn, change, counter)?;
+        } else {
+            for event in &change.added_events {
+                insert_delivery_event(conn, &change.delivery.id, event, counter)?;
+            }
+        }
     }
-    crate::notices::restore(conn, effect, counter)?;
-    for value in &effect.import_jobs {
-        insert_import_job(conn, &value.job, counter)?;
-        append_import_job_events(conn, value, counter)?;
+    for event in &effect.notice_events {
+        crate::notices::insert_event(conn, event, counter)?;
+    }
+    if !restored {
+        for checkpoint in &effect.notice_checkpoints {
+            crate::notices::store_checkpoint(conn, checkpoint, counter)?;
+        }
+    }
+    for change in &effect.import_jobs {
+        insert_import_job(conn, &change.job, counter, execution)?;
+        if restored {
+            append_import_job_events(conn, change, counter)?;
+        } else {
+            for event in &change.added_events {
+                crate::import_jobs::insert_event(conn, &change.job.id, event, counter)?;
+            }
+        }
     }
     Ok(())
 }
 
 #[cfg(test)]
 pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
-    check.row::<AuthoredIdRow>();
     check.row::<DeliveryEventRow>();
     check.row::<DeliveryRow>();
 }

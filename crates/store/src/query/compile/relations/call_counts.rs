@@ -1,7 +1,6 @@
-//! Counts by tool and session fields need only the tool name, session key
-//! and multiplicity. Failed calls already have a per-session summary.
-//! For a whole-population count the calls themselves supply these fields,
-//! with message visibility checked from the sparse set of marked messages.
+//! Additive counts over whole sessions. Combine stored multiplicities with
+//! rows from sessions whose figures are stale or whose live call can turn
+//! an unknown outcome into a pending one.
 use super::*;
 use polylogue_query::defaults::DefaultId;
 use polylogue_query::fields::FieldId;
@@ -49,10 +48,10 @@ fn on_session(filter: &Filter) -> bool {
     })
 }
 
-/// The unit defaults, optionally restricted to failures in selected sessions.
+/// The default call population in selected sessions, optionally failures only.
 pub(super) struct CallCount<'q> {
-    /// None counts all calls. Some restricts failures to these sessions.
-    failures: Option<Vec<&'q Filter>>,
+    sessions: Vec<&'q Filter>,
+    failures: bool,
     visible: bool,
     keys: Option<&'q [query_language::ast::Column]>,
     aggregates: &'q [Aggregate],
@@ -78,20 +77,13 @@ impl Compiler<'_> {
             [NotDuplicate, OnActivePath, CountedCalls] => false,
             _ => return None,
         };
-        // A selective query should seek its own calls, not read marks from
-        // other sessions. Only failures have a summary for restricted scopes.
-        let failures = if selection.filter.is_some() {
-            let (errors, sessions): (Vec<_>, Vec<_>) = selection
-                .conjuncts()
-                .into_iter()
-                .partition(|filter| failed_calls(filter));
-            if errors.is_empty() || !sessions.iter().all(|filter| on_session(filter)) {
-                return None;
-            }
-            Some(sessions)
-        } else {
-            None
-        };
+        let (errors, sessions): (Vec<_>, Vec<_>) = selection
+            .conjuncts()
+            .into_iter()
+            .partition(|filter| failed_calls(filter));
+        if !sessions.iter().all(|filter| on_session(filter)) {
+            return None;
+        }
         let (keys, aggregates, at) = match transforms {
             [group, rest @ ..] if group_keys(group).is_some() => match rest {
                 [] => (group_keys(group), &[][..], group.span.start),
@@ -110,7 +102,8 @@ impl Compiler<'_> {
             }
         }
         Some(CallCount {
-            failures,
+            sessions,
+            failures: !errors.is_empty(),
             visible,
             keys,
             aggregates,
@@ -132,61 +125,57 @@ impl Compiler<'_> {
         if counting.visible {
             conditions.push(units::default_sql(DefaultId::Visible, &shown.a));
         }
-        let sql = if let Some(sessions) = &counting.failures {
-            if !sessions.is_empty() {
-                conditions.push(self.lower_conjuncts(
-                    sessions,
-                    &shown,
-                    LoweringContext::plain(false),
-                )?);
-            }
-            format!(
-                "WITH shown AS MATERIALIZED (
-                    SELECT {s}.pk AS _session, {s}.tool_error_counts AS counts, {current} AS ready
-                    FROM session {s} WHERE {where_shown}
-                 )
-                 SELECT h._session, json_extract(entry.value, '$[0]') AS tool,
-                        json_extract(entry.value, '$[1]') AS _count
-                 FROM shown h JOIN json_each(h.counts) entry WHERE h.ready
-                 UNION ALL
-                 SELECT h._session, t.tool, count(*)
-                 FROM shown h CROSS JOIN tool_call t ON t.session_pk = h._session
-                 JOIN block b ON b.pk = t.call_block_pk JOIN message m ON m.pk = b.message_pk
-                 WHERE NOT h.ready AND {failed}
-                 GROUP BY h._session, t.tool",
-                current = crate::session_sql::current(s, "counts"),
-                where_shown = and_all(&conditions),
-                failed = crate::session_sql::failed_calls("t", "m"),
-            )
+        if !counting.sessions.is_empty() {
+            conditions.push(self.lower_conjuncts(
+                &counting.sessions,
+                &shown,
+                LoweringContext::plain(false),
+            )?);
+        }
+        let restrict = if counting.failures {
+            " WHERE outcome='error'"
         } else {
-            // An unmarked message is shown by both defaults. Only marked
-            // messages can exclude a call. Both block keys are non-null.
-            format!(
-                "SELECT t.session_pk AS _session, t.tool, 1 AS _count
-                 FROM tool_call t JOIN session {s} ON {s}.pk = t.session_pk
-                 WHERE {shown} AND {counted} AND t.call_block_pk NOT IN (
-                     SELECT b.pk FROM message m INDEXED BY message_marked
-                     CROSS JOIN block b ON b.message_pk = m.pk
-                     WHERE (m.on_active_path IS NOT NULL OR m.duplicate_of IS NOT NULL)
-                       AND NOT ({own})
-                 )",
-                shown = and_all(&conditions),
-                counted = fields::counts_as_action("t"),
-                own = fields::own_messages("m", None),
-            )
+            ""
         };
+        let sql = format!(
+            "WITH shown AS MATERIALIZED (
+                SELECT {s}.pk AS _session, {s}.tool_counts AS counts, {s}.live_facts,
+                       ({current} AND json_extract({s}.live_facts,'$.open_call.call_id') IS NULL) AS ready
+                FROM session {s} WHERE {where_shown}
+             ), calls AS (
+                SELECT s._session, json_extract(entry.value,'$[0]') AS tool,
+                       nullif(json_extract(entry.value,'$[1]'),'unknown') AS outcome,
+                       json_extract(entry.value,'$[2]') AS _count
+                FROM shown s CROSS JOIN json_each(s.counts) entry WHERE s.ready
+                UNION ALL
+                SELECT s._session, t.tool, {outcome}, 1
+                FROM shown s CROSS JOIN tool_call t ON t.session_pk=s._session
+                JOIN block b ON b.pk=t.call_block_pk JOIN message m ON m.pk=b.message_pk
+                WHERE NOT s.ready AND {own} AND {counted}
+             ) SELECT * FROM calls{restrict}",
+            current = crate::session_sql::current(s, "counts"),
+            where_shown = and_all(&conditions),
+            outcome = fields::Aliases::plain().expand(fields::CALL_OUTCOME_VALUE),
+            counted = fields::counts_as_action("t"),
+            own = fields::own_messages("m", None),
+        );
         relation.rows = RowSql::Derived(sql);
         relation.count = None;
         relation.members = None;
-        relation.columns = vec![RelationColumn::native(
-            Column {
-                name: "tool".into(),
-                kind: ColKind::Text,
-                reference: None,
-            },
-            Unit::ToolCalls,
-            "tool",
-        )];
+        relation.columns = ["tool", "outcome"]
+            .into_iter()
+            .map(|name| {
+                RelationColumn::native(
+                    Column {
+                        name: name.into(),
+                        kind: ColKind::Text,
+                        reference: None,
+                    },
+                    Unit::ToolCalls,
+                    name,
+                )
+            })
+            .collect();
         relation.sources = vec![
             RowSource {
                 prefix: String::new(),
@@ -211,7 +200,7 @@ impl Compiler<'_> {
     }
 }
 
-/// The tool name or a field of the call's session
+/// The tool name, outcome or a field of the call's session
 /// as the unit names it (bare, or after `session.`).
 fn count_field(
     compiler: &mut Compiler<'_>,
@@ -223,12 +212,12 @@ fn count_field(
             .filter(|id| id.declaration().unit == Unit::Sessions)
             .map(|_| name)
     });
-    if name == "tool" {
+    if matches!(name, "tool" | "outcome") {
         return Ok((String::new(), ColKind::Text));
     }
     let Some(field) = session_field else {
         return Err(QueryError::Invalid {
-            message: format!("{name} is not a tool name or session field"),
+            message: format!("{name} is not a tool name, outcome or session field"),
             position: at,
         });
     };

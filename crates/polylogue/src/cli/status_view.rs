@@ -123,7 +123,7 @@ pub(crate) fn render(status: &Answer, view: &View<'_>) -> String {
             },
         ),
         ("MEMORY", memory(status)),
-        ("COUNTERS", counters(status)),
+        ("COUNTERS", counters(status, view.now_ms)),
         ("THREADS", threads(status, view)),
         ("RECENT", recent(status, view)),
         (
@@ -1378,10 +1378,32 @@ fn threads(status: &Answer, view: &View<'_>) -> Vec<String> {
 /// Kinds of thread `COUNTERS` names, most CPU first.
 const THREAD_KINDS_SHOWN: usize = 8;
 
+/// `longest wait to be parsed 4m so far (backlog) · 12s ended (new)`.
+fn parse_waits(waits: &polylogue_engine::ParseWaits, now_ms: i64) -> Option<String> {
+    let words = |wait: &polylogue_engine::ParseWait, state: &str| {
+        let until = wait.until.map_or(now_ms, |until| until.unix_ms());
+        format!(
+            "{} {state} ({})",
+            duration(
+                u64::try_from(until.saturating_sub(wait.since.unix_ms())).unwrap_or_default(),
+                polylogue_render::DurationUnit::Second
+            ),
+            wait.waited_as.as_str()
+        )
+    };
+    let waiting = waits.waiting.as_ref().map(|wait| words(wait, "so far"));
+    let ended = waits
+        .longest_ended
+        .as_ref()
+        .map(|wait| words(wait, "ended"));
+    let parts: Vec<String> = waiting.into_iter().chain(ended).collect();
+    (!parts.is_empty()).then(|| format!("longest wait to be parsed {}", parts.join(" · ")))
+}
+
 /// With `--details`, the daemon process since it started: its CPU,
-/// seconds per pipeline stage, CPU per kind of thread, and the index
-/// writer's work.
-fn counters(status: &Answer) -> Vec<String> {
+/// seconds per pipeline stage, CPU per kind of thread, the index
+/// writer's work and the longest waits for a parse.
+fn counters(status: &Answer, now_ms: i64) -> Vec<String> {
     let Some(counters) = &status.counters else {
         return Vec::new();
     };
@@ -1448,6 +1470,7 @@ fn counters(status: &Answer) -> Vec<String> {
     if counters.writer.messages > 0 || counters.writer.statements > 0 {
         lines.push(format!("index writer {}", counters.writer));
     }
+    lines.extend(parse_waits(&status.loop_status.parse_waits, now_ms));
     lines
 }
 

@@ -6,6 +6,9 @@
 //! it: the response key of a message (`message_parse.response_key`), the
 //! content name of a content-named message (`message_parse.content_name`)
 //! and the alias rows (`message_alias`).
+mod staged;
+pub use staged::StagedNames;
+
 use crate::ConnExt as _;
 use crate::archive::index_build::IndexFiles;
 use crate::{Archive, Result, StoreError};

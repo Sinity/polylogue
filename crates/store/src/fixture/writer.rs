@@ -585,19 +585,19 @@ impl WriterArchive {
     }
 
     /// An archive whose empty index nobody reads until its fill ends.
-    pub(crate) fn preparing() -> Self {
+    pub(crate) fn unread() -> Self {
         let dir = tempfile::tempdir().expect("temporary directory");
         let root = dir.path().join("archive");
         let (archive, lock) = open_counting(&root).expect("open the archive");
-        let writer = Writer::start_preparing(&archive).expect("start the writer");
+        let writer = Writer::start_unread(&archive).expect("start the writer");
         Self::with_writer(dir, archive, lock, writer)
     }
 
     /// Stops the writer and goes on filling an index nobody reads.
     #[cfg(test)]
-    pub(crate) fn restart_preparing(&mut self) {
+    pub(crate) fn restart_unread(&mut self) {
         self.writer.stop();
-        self.writer = Writer::start_preparing(&self.archive).expect("start the writer");
+        self.writer = Writer::start_unread(&self.archive).expect("start the writer");
     }
 
     /// An archive at `root`, for a test that serves it once this value is
@@ -636,8 +636,8 @@ impl WriterArchive {
         adjust: impl FnOnce(Archive) -> Archive,
     ) -> Self {
         count(root);
-        let (archive, lock, _) = Archive::open_with_prepared_index(root, None, catalog, |_| {})
-            .expect("open the archive");
+        let (archive, lock) =
+            Archive::open_with_catalog(root, catalog, |_| {}).expect("open the archive");
         // The archive's open created its empty index; the writer catches up
         // into it as the daemon's does.
         Self::start(dir, adjust(archive), lock)
@@ -692,8 +692,8 @@ impl WriterArchive {
         change(&index);
         // Another test spawning a process can briefly inherit the lock
         // until exec closes the descriptor.
-        let (archive, lock, _) = loop {
-            match Archive::open_with_prepared_index(&root, None, catalog.clone(), |_| {}) {
+        let (archive, lock) = loop {
+            match Archive::open_with_catalog(&root, catalog.clone(), |_| {}) {
                 Err(StoreError::Locked { .. }) => {
                     std::thread::sleep(std::time::Duration::from_millis(10))
                 }

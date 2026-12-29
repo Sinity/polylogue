@@ -152,9 +152,8 @@ fn catalog_changes_reported_cost_without_an_index_write_and_unpriced_stays_unkno
     };
     let before = index_file();
     {
-        let (reopened, _lock, _) =
-            crate::Archive::open_with_prepared_index(&left_root, None, Arc::clone(&second), |_| {})
-                .unwrap();
+        let (reopened, _lock) =
+            crate::Archive::open_with_catalog(&left_root, Arc::clone(&second), |_| {}).unwrap();
         assert_eq!(reopened.price_hash(), second.hash());
         let readers = crate::ReadPool::open(&reopened).unwrap();
         let reader = readers.reader().unwrap();

@@ -238,8 +238,8 @@ fn record(conn: &Connection, versions: &BTreeMap<String, GroupVersion>) {
     crate::meta_set(conn, "group_versions", json).unwrap();
 }
 
-/// Leaves the index as it was before `step`, the last SQL file of `group`:
-/// without what the file creates, and recorded with one file fewer.
+/// Remove the objects created by this step. Later index removals can
+/// safely run again when this fixture opens.
 fn take_back(
     conn: &Connection,
     versions: &mut BTreeMap<String, GroupVersion>,
@@ -251,7 +251,9 @@ fn take_back(
         let (kind, name) = (words.next().unwrap(), words.next().unwrap());
         conn.execute_batch(&format!("DROP {kind} {name}")).unwrap();
     }
-    versions.get_mut(group).unwrap().steps -= 1;
+    let declared = GROUPS.iter().find(|g| g.name == group).unwrap();
+    versions.get_mut(group).unwrap().steps =
+        declared.steps.iter().position(|sql| *sql == step).unwrap() as u32;
     record(conn, versions);
 }
 
@@ -259,18 +261,28 @@ fn take_back(
 /// `parse` group, whose recreation would start the index empty.
 #[test]
 fn a_group_gains_a_later_file_and_keeps_its_rows() {
-    let (conn, mut versions) = index();
-    let whole = schema_rows(&conn, "main").unwrap();
+    let (fresh, mut versions) = index();
+    let whole = schema_rows(&fresh, "main").unwrap();
+    let conn = Connection::open_in_memory().unwrap();
+    crate::sql_functions::register(&conn).unwrap();
+    for group in GROUPS {
+        let version = versions.get_mut(group.name).unwrap();
+        version.steps = match group.name {
+            "parse" => 5,
+            "capture_facts" => 2,
+            "places" => 1,
+            "live" => 2,
+            _ => version.steps,
+        };
+        for step in &group.steps[..version.steps as usize] {
+            conn.execute_batch(step).unwrap();
+        }
+    }
+    record(&conn, &versions);
     conn.execute_batch(
         "INSERT INTO content_group(id, hash, length, body) VALUES (1, randomblob(32), 1, x'00');",
     )
     .unwrap();
-    take_back(
-        &conn,
-        &mut versions,
-        "parse",
-        GROUPS[1].steps.last().unwrap(),
-    );
     assert_ne!(schema_rows(&conn, "main").unwrap(), whole);
     assert_eq!(check_groups(&conn).unwrap(), GroupCheck::Current);
     assert_eq!(schema_rows(&conn, "main").unwrap(), whole);
@@ -452,6 +464,9 @@ fn an_index_from_before_the_status_totals_is_kept_and_counts_at_once() {
         );
         let stored = crate::meta_get(&conn, "group_versions").unwrap().unwrap();
         let mut versions = serde_json::from_str(&stored).unwrap();
+        crate::sql_functions::register(&conn).unwrap();
+        conn.execute_batch("ALTER TABLE session RENAME COLUMN tool_counts TO tool_error_counts")
+            .unwrap();
         for (group, step) in [
             (
                 "capture_facts",

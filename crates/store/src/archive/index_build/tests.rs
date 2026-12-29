@@ -179,197 +179,47 @@ fn copy_tree(from: &Path, to: &Path) {
 }
 
 #[test]
-fn a_prepared_index_requires_the_same_archive_history_at_its_cut() {
+fn a_reader_in_another_process_keeps_its_index_and_a_restart_keeps_the_selection() {
     use crate::fixture::writer::{WriterArchive, prose};
-    use crate::paths::HomePaths;
-
-    let dir = tempfile::tempdir().unwrap();
-    let source = HomePaths::of(&dir.path().join("source"));
-    let fork = HomePaths::of(&dir.path().join("fork"));
-    let append = |paths: &HomePaths, session: &str| {
-        let mut fixture = WriterArchive::at(paths.home());
-        fixture.write(session, prose(session, 1, 1_000, session));
-        fixture.writer.stop();
-    };
-    append(&source, "common");
-    copy_tree(&source.archive_dir(), &fork.archive_dir());
-    append(&source, "source-only");
-    append(&fork, "fork-only");
-
-    let identity = |paths| {
-        crate::archive::metadata::read(paths)
-            .unwrap()
-            .unwrap()
-            .archive_id
-    };
-    assert_eq!(identity(&source), identity(&fork));
-    let cut = file::archive_position(&source).unwrap();
-    assert_eq!(cut, file::archive_position(&fork).unwrap());
-    for (paths, own, other) in [
-        (&source, "claude-code:source-only", "claude-code:fork-only"),
-        (&fork, "claude-code:fork-only", "claude-code:source-only"),
-    ] {
-        let pool = crate::ReadPool::observe(paths).unwrap();
-        let reader = pool.reader().unwrap();
-        let rows = reader
-            .query("SELECT id FROM session ORDER BY id", &[])
-            .unwrap();
-        assert!(rows.iter().any(|row| row["id"] == own));
-        assert!(rows.iter().all(|row| row["id"] != other));
-    }
-    let built = source.index_db().canonicalize().unwrap();
-    let index = Connection::open(&built).unwrap();
-    assert_eq!(file::index_position(&index).unwrap(), cut);
-    assert!(crate::schema::groups::prepared(&index).unwrap());
-    drop(index);
-
-    let name = std::ffi::OsStr::new("generation-CopiedCandidate1");
-    for paths in [&source, &fork] {
-        copy_tree(built.parent().unwrap(), &paths.index_dir().join(name));
-    }
-    append(&source, "legitimate-tail");
-    assert!(file::archive_position(&source).unwrap().inputs > cut.inputs);
-
-    let open = |paths: &HomePaths| {
-        Archive::open_with_prepared_index(
-            paths.home(),
-            Some(name),
-            polylogue_model::Catalog::builtin_shared(),
-            |_| {},
-        )
-    };
-    let (opened, lock, candidate) = open(&source).unwrap();
-    assert!(candidate.is_some());
-    assert_eq!(opened.index_db().canonicalize().unwrap(), built);
-    drop((candidate, lock, opened));
-
-    let serving = fork.index_db().canonicalize().unwrap();
-    assert!(open(&fork).is_err(), "a diverged copy was accepted");
-    assert_eq!(fork.index_db().canonicalize().unwrap(), serving);
-    append(&fork, "fork-tail");
-    assert!(file::archive_position(&fork).unwrap().inputs > cut.inputs);
-    assert!(
-        open(&fork).is_err(),
-        "an advanced diverged copy was accepted"
-    );
-    assert_eq!(fork.index_db().canonicalize().unwrap(), serving);
-}
-
-#[test]
-fn selecting_a_prepared_index_keeps_external_snapshots_and_accepts_a_restarted_selection() {
-    let dir = tempfile::tempdir().unwrap();
-    let (archive, lock) = Archive::open_or_create(dir.path()).unwrap();
-    let old = archive.index_db().canonicalize().unwrap();
-    let serving = crate::ReadPool::open(&archive).unwrap();
-    let served = serving.reader().unwrap();
-    let delivery = served.scope_token();
-    let observer = crate::ReadPool::observe(archive.paths()).unwrap();
+    let mut fixture = WriterArchive::new();
+    fixture.write("base", prose("base", 1, 1, "shared input"));
+    let paths = fixture.archive.paths().clone();
+    let old = fixture.archive.index_db().canonicalize().unwrap();
+    let observer = crate::ReadPool::observe(&paths).unwrap();
     let started = observer.reader().unwrap();
     let before = started.read_position().unwrap();
-    assert_eq!(served.read_position().unwrap(), before);
-    let replacement = archive.prepare_replacement().unwrap();
-    let candidate = replacement
-        .path
-        .parent()
-        .unwrap()
-        .file_name()
-        .unwrap()
-        .to_owned();
-    let replacement_path = replacement.path.clone();
-    // An incomplete set of table groups cannot take the serving index's place.
-    let conn = archive.open_index_writer_at(&replacement, 8).unwrap();
-    crate::meta_set(
-        &conn,
-        crate::schema::groups::RECOMPUTE_QUEUE,
-        "[\"session\"]",
-    )
-    .unwrap();
-    assert!(open_prepared(&archive, &candidate).is_err());
-    assert_eq!(archive.index_db().canonicalize().unwrap(), old);
-    crate::meta_set(&conn, crate::schema::groups::RECOMPUTE_QUEUE, "[]").unwrap();
-    drop(conn);
-    drop(lock);
-    drop(replacement);
-    assert!(matches!(
-        served.read_position(),
-        Err(crate::StoreError::Stopped)
-    ));
-    assert!(matches!(serving.reader(), Err(crate::StoreError::Stopped)));
-    assert!(matches!(
-        delivery.check(),
-        Err(crate::StoreError::ScopeChanged)
-    ));
-    drop(served);
-    drop(serving);
 
-    let (selected, lock, prepared) = Archive::open_with_prepared_index(
-        dir.path(),
-        Some(&candidate),
-        polylogue_model::Catalog::builtin_shared(),
-        |_| {},
-    )
-    .unwrap();
-    assert_eq!(selected.index_db().canonicalize().unwrap(), old);
-    let writer = crate::Writer::start_prepared(&selected, prepared.unwrap()).unwrap();
-    let replayed = writer.archive_position();
-    crate::fault::arm(
-        "index.install.before_rename",
-        &dir.path().to_string_lossy(),
-        crate::fault::Action::Fail,
-        0,
-        1,
-    );
-    assert!(
-        writer
-            .publish_prepared(writer.prepare_selection(replayed, 100).unwrap().unwrap())
-            .is_err()
-    );
-    assert_eq!(selected.index_db().canonicalize().unwrap(), old);
-    crate::fault::arm(
-        "index.install.after_rename",
-        &dir.path().to_string_lossy(),
-        crate::fault::Action::Fail,
-        0,
-        1,
-    );
+    let mut candidate = fixture.writer.start_replacement().unwrap();
+    let through = fixture.writer.archive_position();
+    candidate.followed(through, None).unwrap();
+    candidate.index_filled();
+    let ready = candidate.prepare_selection(through, 100).unwrap().unwrap();
     assert!(matches!(
-        writer.publish_prepared(writer.prepare_selection(replayed, 100).unwrap().unwrap()),
-        Ok(Selection::Selected(Err(_)))
+        fixture
+            .writer
+            .publish_replacement(&mut candidate, ready, None, |_| {}),
+        Ok(Selection::Selected(Ok(())))
     ));
-    drop(writer);
+    drop(candidate);
+    let selected = fixture.archive.index_db().canonicalize().unwrap();
+    assert_ne!(selected, old);
     let next = observer.reader().unwrap().read_position().unwrap();
-    assert_eq!(
-        selected.index_db().canonicalize().unwrap(),
-        replacement_path
-    );
     assert_ne!(before.index_instance, next.index_instance);
     assert_eq!(started.read_position().unwrap(), before);
-    assert!(old.exists());
 
-    drop(lock);
-    let (again, _lock, prepared) = Archive::open_with_prepared_index(
-        dir.path(),
-        Some(&candidate),
-        polylogue_model::Catalog::builtin_shared(),
-        |_| {},
-    )
-    .unwrap();
-    let writer = crate::Writer::start_prepared(&again, prepared.unwrap()).unwrap();
-    assert!(matches!(
-        writer
-            .publish_prepared(
-                writer
-                    .prepare_selection(writer.archive_position(), 100)
-                    .unwrap()
-                    .unwrap()
-            )
-            .unwrap(),
-        Selection::Selected(Ok(()))
-    ));
-    assert_eq!(again.index_db().canonicalize().unwrap(), replacement_path);
-    let renewed = crate::ReadPool::open(&again).unwrap();
-    assert_eq!(renewed.reader().unwrap().read_position().unwrap(), next);
-    assert_eq!(observer.reader().unwrap().read_position().unwrap(), next);
+    let fixture = fixture.reopen_after(|index| {
+        assert_eq!(index.canonicalize().unwrap(), selected);
+    });
+    assert_eq!(fixture.archive.index_db().canonicalize().unwrap(), selected);
+    assert_eq!(
+        observer
+            .reader()
+            .unwrap()
+            .read_position()
+            .unwrap()
+            .index_instance,
+        next.index_instance
+    );
     assert_eq!(started.read_position().unwrap(), before);
 }
 
@@ -448,20 +298,6 @@ fn equal_and_later_counters_do_not_prove_a_restored_inputs_or_authored_branch() 
                     now.inputs > cut.inputs
                 });
             }
-            let serving = fork.index_db().canonicalize().unwrap();
-            let name = "generation-PrivateCatalog01";
-            let candidate = fork.index_dir().join(name);
-            copy_tree(catalog.parent().unwrap(), &candidate);
-            assert!(matches!(
-                Archive::open_with_prepared_index(
-                    fork.home(),
-                    Some(name.as_ref()),
-                    polylogue_model::Catalog::builtin_shared(),
-                    |_| {},
-                ),
-                Err(StoreError::Invalid(_))
-            ));
-            assert_eq!(fork.index_db().canonicalize().unwrap(), serving);
             restore_generation(&fork, &catalog);
             rejects_restored_history(&fork);
         }
@@ -517,16 +353,6 @@ fn interrupted_newest_first_fill_proves_its_suffix_and_resumes_only_on_its_own_b
     );
     drop(catalog);
     assert!(IndexState::read_paths(&source).unwrap().serves());
-    let name = interrupted.parent().unwrap().file_name().unwrap();
-    assert!(matches!(
-        Archive::open_with_prepared_index(
-            source.home(),
-            Some(name),
-            polylogue_model::Catalog::builtin_shared(),
-            |_| {},
-        ),
-        Err(StoreError::Invalid(_))
-    ));
     restore_generation(&fork, &interrupted);
     rejects_restored_history(&fork);
 

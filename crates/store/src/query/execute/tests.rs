@@ -59,7 +59,9 @@ fn group_rows(reader: &crate::Reader<'_>, query: &str) -> Vec<Value> {
     let mut options = options();
     options.fields.clear();
     options.page_size = Some(20);
-    options.origins.push("codex".into());
+    options
+        .origins
+        .extend(["codex".to_owned(), "claude-code".to_owned()]);
     let program = crate::query::compile(query, &options).unwrap();
     let mut page = reader.query_page(&program, None).unwrap();
     assert!(!page.more);
