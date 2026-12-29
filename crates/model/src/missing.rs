@@ -74,10 +74,9 @@ pub struct Missing {
     /// equal for a steady rate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left_seconds: Option<[u64; 2]>,
-    /// For [`MissingKind::IndexBuilding`]: the activity time the
-    /// newest-first walk has reached. Every session last active after it
-    /// is parsed or queued; of those last active before it, not all are
-    /// in the index yet.
+    /// For [`MissingKind::IndexBuilding`], the input activity time the
+    /// newest-first walk has reached. An unread file can contain messages
+    /// from any period, including dates later than this time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reached: Option<crate::Timestamp>,
 }
@@ -204,13 +203,13 @@ impl Missing {
                     said.push(time_left(left));
                 }
                 format!(
-                    "the index is being filled from the stored files, newest first: {}{}",
+                    "the index is filling newest first {}{}",
                     match self.reached {
                         Some(reached) => format!(
-                            "sessions last active before {} are not all in it yet",
+                            "and has reached files dated {}, but results for any period may be incomplete",
                             utc_minute(reached)
                         ),
-                        None => "this reply covers only the part indexed so far".to_owned(),
+                        None => "and this reply covers only the part indexed so far".to_owned(),
                     },
                     if said.is_empty() {
                         String::new()
