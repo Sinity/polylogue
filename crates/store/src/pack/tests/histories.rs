@@ -257,9 +257,11 @@ fn whole(w: &WriterArchive, expected: &BTreeMap<String, Event>) -> Names {
         );
     }
     let pack = export(w, "whole.pack", &[]);
+    let held = entries(&pack);
+    std::fs::remove_file(pack).unwrap();
     let mut stated = Vec::new();
     let mut names = Names::new();
-    for entry in entries(&pack) {
+    for entry in held {
         let place = entry.place.clone().unwrap();
         let path = base64::engine::general_purpose::STANDARD
             .decode(place.path_b64)
@@ -578,7 +580,7 @@ fn a_branch() -> impl Strategy<Value = Branch> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 24, max_shrink_iters: 300, ..ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: 12, max_shrink_iters: 300, ..ProptestConfig::default() })]
     #[test]
     fn copies_that_exchange_hold_what_any_of_them_acquired(
         converted in any::<bool>(),

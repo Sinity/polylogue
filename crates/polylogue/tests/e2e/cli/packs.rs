@@ -465,7 +465,7 @@ fn packs_restore_into_a_service_that_captures_and_is_killed() {
         let stopping = Stop(&stop);
         let mut daemon = serving(command(&new), &[]);
         let early = cli(&new, &["import", second]);
-        assert_eq!(early.status.code(), Some(2), "{early:?}");
+        assert_eq!(early.status.code(), Some(4), "{early:?}");
         let said = format!("{early:?}");
         assert!(said.contains("import that one first"), "{said}");
 

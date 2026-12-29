@@ -339,7 +339,8 @@ fn an_archive_that_mixed_another_copys_entries_with_its_own_takes_no_pack() {
         w
     };
     let w = copy("/a", &["ours"]);
-    let pack = export(&copy("/b", &["theirs", "last"]), "other.pack", &[]);
+    let other = copy("/b", &["theirs", "last"]);
+    let pack = export(&other, "other.pack", &[]);
     admit(&w, &pack);
     see(&w, "since", ("/a", 9), First, b"since");
     let inputs = w.archive.paths().inputs_db();

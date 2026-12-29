@@ -384,9 +384,11 @@ pub(super) fn same_statement(held: &Entry, given: &Entry) -> bool {
     *held == given
 }
 
-/// Whether two sightings of equal length name two revisions of one chain. An
-/// earlier release named the start of the chain, without a basis, where this
-/// one names the revision that held the bytes.
+/// Whether two sightings differ only in the revision they name. An earlier
+/// release named the start of the chain, without a basis, where this one
+/// names the revision that held the bytes. That revision states the start of
+/// its chain, by the name it had where it was recorded: here the same name
+/// can be another copy's entry.
 fn same_look(conn: &Connection, held: &Entry, given: &Entry) -> Result<bool> {
     let (
         Step::Seen { revision: of, .. },
@@ -397,19 +399,30 @@ fn same_look(conn: &Connection, held: &Entry, given: &Entry) -> Result<bool> {
     else {
         return Ok(false);
     };
-    if held.basis.is_some() && given.basis.is_some() {
-        return Ok(false);
-    }
+    let (exact, start) = match (&held.basis, &given.basis) {
+        (Some(_), None) => (of, named),
+        (None, Some(_)) => (named, of),
+        _ => return Ok(false),
+    };
     let mut alike = given.clone();
     if let Step::Seen { revision, .. } = &mut alike.step {
         revision.clone_from(of);
     }
-    if !same_statement(held, &alike) {
+    let bare = |entry: &Entry| {
+        let mut entry = entry.clone();
+        entry.basis = None;
+        entry.statement()
+    };
+    if bare(held) != bare(&alike) {
         return Ok(false);
     }
-    let input = held.input.id.as_str();
-    let chain = physical_chain(conn, input, of)?;
-    Ok(chain.is_some() && chain == physical_chain(conn, input, named)?)
+    Ok(read_entry(conn, exact, false)?
+        .and_then(|seen| {
+            seen.step
+                .bytes()
+                .map(|bytes| bytes.chain.unqualified() == start.unqualified())
+        })
+        .unwrap_or(false))
 }
 
 /// Whether two statements of one entry say the same. Stored bytes can be cut
