@@ -2,30 +2,32 @@ use super::*;
 use serde_json::{Value, json};
 
 fn fixture() -> WriterArchive {
-    written(
-        [("a", "east", 1), ("b", "east", 3), ("c", "west", 5)]
-            .into_iter()
-            .map(|(id, repo, tokens)| {
-                let session = format!("claude-code:{id}");
-                let mut response = message_in(
-                    &session,
-                    &format!("claude-code:m-{id}"),
-                    Role::Assistant,
-                    1_000,
-                    vec![],
-                );
-                response.usage = polylogue_model::Usage {
-                    input: Some(tokens),
-                    ..Default::default()
-                };
-                let placed = Session {
-                    cwd: vec![format!("/checkouts/{repo}")],
-                    ..session_of(&session)
-                };
-                (placed, vec![response])
-            })
-            .collect(),
-    )
+    written(repo_sessions())
+}
+
+fn repo_sessions() -> Vec<(Session, Vec<Message>)> {
+    [("a", "east", 1), ("b", "east", 3), ("c", "west", 5)]
+        .into_iter()
+        .map(|(id, repo, tokens)| {
+            let session = format!("claude-code:{id}");
+            let mut response = message_in(
+                &session,
+                &format!("claude-code:m-{id}"),
+                Role::Assistant,
+                1_000,
+                vec![],
+            );
+            response.usage = polylogue_model::Usage {
+                input: Some(tokens),
+                ..Default::default()
+            };
+            let placed = Session {
+                cwd: vec![format!("/checkouts/{repo}")],
+                ..session_of(&session)
+            };
+            (placed, vec![response])
+        })
+        .collect()
 }
 
 /// The message `id` of `session` (full IDs) in `role` at `at` ms, with no
@@ -145,11 +147,19 @@ fn rows_with(
     let program = program.unwrap_or_else(|error| panic!("{text}: {error}"));
     let reads = fixture.reads().unwrap();
     let reader = reads.reader().unwrap();
+    presented(&reader, text, &program)
+}
+
+fn presented(
+    reader: &polylogue_store::read::Reader<'_>,
+    text: &str,
+    program: &Program,
+) -> Vec<Value> {
     let mut rows = reader
-        .query_rows(&program)
+        .query_rows(program)
         .unwrap_or_else(|error| panic!("{text}: {error}"));
     for row in &mut rows {
-        polylogue_store::query::execute::present(&program, row).unwrap();
+        polylogue_store::query::execute::present(program, row).unwrap();
     }
     rows
 }
@@ -349,51 +359,63 @@ fn session_model_groups_count_each_recorded_membership_once() {
 }
 
 #[test]
-fn a_grouped_row_count_reads_the_selected_relation_once() {
-    let fixture = fixture();
-    let query = "sessions | group by repo | count";
-    let program = compile(query, &opts()).unwrap();
-    let sql = &program.statements.selected;
-    assert!(!sql.contains("JOIN _step1 r ON"), "{sql}");
-    assert_eq!(
-        rows(&fixture, query),
-        [
-            json!({"repo":"east", "count":2}),
-            json!({"repo":"west", "count":1})
-        ]
-    );
-}
-
-#[test]
-fn counts_by_tool_skip_unmarked_message_pages() {
-    let session = "claude-code:batch";
-    // The production metadata makes each message occupy its own page.
-    let messages = (0..128)
-        .map(|i| {
-            let id = format!("claude-code:call-{i}");
-            let mut message = message_in(
-                session,
-                &id,
-                Role::Assistant,
-                i,
-                vec![shell_block(&id, "date")],
-            );
-            message.production.phase = Some("x".repeat(2048));
-            message
-        })
-        .collect();
-    let fixture = written(vec![(session_of(session), messages)]);
-    let pool = fixture.reads().unwrap();
-    let reader = pool.reader().unwrap();
-    let program = c("tool_calls | group by tool | count");
-    reader.take_page_reads().unwrap();
-    let mut answer = reader.query_rows(&program).unwrap();
-    let pages = reader.take_page_reads().unwrap();
-    for row in &mut answer {
-        polylogue_store::query::execute::present(&program, row).unwrap();
+fn grouped_counts_skip_unmarked_message_pages() {
+    let mut sessions = repo_sessions();
+    let (session, messages) = &mut sessions[0];
+    let session_id = session.id.to_string();
+    // Each call adds a message page, but no session or group.
+    messages.extend((0..128).map(|i| {
+        let id = format!("claude-code:call-{i}");
+        let mut message = message_in(
+            &session_id,
+            &id,
+            Role::Assistant,
+            2000 + i,
+            vec![shell_block(&id, "date")],
+        );
+        message.production.phase = Some("x".repeat(2048));
+        message
+    }));
+    let fixture = written(sessions);
+    for (query, expected) in [
+        (
+            "sessions | group by repo | count",
+            vec![
+                json!({"repo":"east", "count":2}),
+                json!({"repo":"west", "count":1}),
+            ],
+        ),
+        (
+            "tool_calls | group by tool | count",
+            vec![json!({"tool":"Bash","count":128})],
+        ),
+    ] {
+        // Start each query with a fresh page cache.
+        let pool = fixture.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let program = c(query);
+        reader.take_page_reads().unwrap();
+        let answer = presented(&reader, query, &program);
+        let pages = reader.take_page_reads().unwrap();
+        assert_eq!(answer, expected, "{query}");
+        assert!(
+            pages < 64,
+            "{query}: read {pages} pages for 128 unmarked calls"
+        );
+        // A scan of the padded messages must still miss at least half the pages.
+        let scan = reader
+            .query(
+                "SELECT count(*) AS n FROM message WHERE length(attrs_json) >= 2048",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(scan[0]["n"], 128);
+        let remaining = reader.take_page_reads().unwrap();
+        assert!(
+            remaining >= 64,
+            "{query}: only {remaining} more pages to scan"
+        );
     }
-    assert_eq!(answer, [json!({"tool":"Bash","count":128})]);
-    assert!(pages < 64, "read {pages} pages for 128 unmarked calls");
 }
 
 #[test]
@@ -545,6 +567,11 @@ fn counts_of_failed_calls_agree_with_their_calls_in_every_spelling() {
                 )],
             ));
         }
+        // Every question includes this session. Its successful calls add
+        // no failures, but a pending session must inspect them all.
+        if id == "named" {
+            messages.extend(shell_turn(&session, "claude-code:success", &["true"; 512]));
+        }
         let placed = Session {
             cwd: vec![format!("/checkouts/{repo}")],
             ..session_of(&session)
@@ -593,28 +620,32 @@ fn counts_of_failed_calls_agree_with_their_calls_in_every_spelling() {
             1,
         )
     };
-    let spellings: Vec<&str> = questions.iter().flat_map(|(a, b)| [*a, *b]).collect();
+    let mut with_fields = opts();
+    with_fields.fields = vec!["tool".into(), "session.title".into()];
+    let normal = opts();
+    let spellings = questions
+        .iter()
+        .flat_map(|(a, b)| [(*a, &normal), (*b, &normal)])
+        .chain([(questions[0].0, &with_fields)]);
+    let measured = |fixture: &WriterArchive, text: &str, options: &Options| {
+        let limit = polylogue_store::read::limit::ReadLimit::without_deadline(Default::default())
+            .with_statement_costs();
+        let pool = fixture.reads().unwrap();
+        let program = compile(text, options).unwrap();
+        limit.scope(|| {
+            let reader = pool.reader().unwrap();
+            let start = limit.statement_steps();
+            let answer = presented(&reader, text, &program);
+            (answer, limit.statement_steps() - start)
+        })
+    };
     let mut expected = vec![];
-    for text in &spellings {
-        assert!(
-            compile(text, &opts())
-                .unwrap()
-                .statements
-                .selected
-                .contains("tool_counts"),
-            "{text}"
-        );
-        assert!(
-            !compile(&calls(text), &opts())
-                .unwrap()
-                .statements
-                .selected
-                .contains("tool_counts")
-        );
+    for (text, options) in spellings {
         let answer = rows(&fixture, &calls(text));
         assert!(!answer.is_empty(), "{text}");
-        assert_eq!(rows(&fixture, text), answer, "{text}");
-        expected.push(answer);
+        let (actual, steps) = measured(&fixture, text, options);
+        assert_eq!(actual, answer, "{text}");
+        expected.push((text, options, answer, steps));
     }
     // A name a skipped stage dropped, or one that does not exist, is
     // refused on both paths: binding refuses it before either is lowered.
@@ -625,38 +656,16 @@ fn counts_of_failed_calls_agree_with_their_calls_in_every_spelling() {
         assert!(compile(text, &opts()).is_err(), "{text}");
         assert!(compile(&calls(text), &opts()).is_err(), "{text}");
     }
-    // The `--fields` columns are what each call shows; they change no count.
-    let mut with_fields = opts();
-    with_fields.fields = vec!["tool".into(), "session.title".into()];
-    let text = "tool_calls where outcome:error | group by tool | count";
-    assert!(
-        compile(text, &with_fields)
-            .unwrap()
-            .statements
-            .selected
-            .contains("tool_counts")
-    );
-    assert_eq!(
-        rows_with(&fixture, text, compile(text, &with_fields)),
-        expected[0]
-    );
     // `child.` reads the sessions a call spawned, not the call's session:
     // the calls answer it.
     for text in [
         "tool_calls where outcome:error child.kind:subagent | group by tool | count",
         "tool_calls where outcome:error child.kind:subagent | count",
     ] {
-        assert!(
-            !compile(text, &opts())
-                .unwrap()
-                .statements
-                .selected
-                .contains("tool_counts")
-        );
         assert_eq!(rows(&fixture, text), rows(&fixture, &calls(text)), "{text}");
     }
     assert_eq!(
-        expected[0],
+        expected[0].2,
         [
             json!({"tool":"Shell", "count":2}),
             json!({"tool":null, "count":1}),
@@ -673,8 +682,13 @@ fn counts_of_failed_calls_agree_with_their_calls_in_every_spelling() {
          UPDATE session SET tool_counts='[[\"Shell\",\"error\",100]]' WHERE id='claude-code:named';",
         )
         .unwrap();
-    for (text, answer) in spellings.iter().zip(&expected) {
-        assert_eq!(&rows(&fixture, text), answer, "{text}");
+    for &(text, options, ref answer, ready) in &expected {
+        let (actual, pending) = measured(&fixture, text, options);
+        assert_eq!(&actual, answer, "{text}");
+        assert!(
+            ready > 0 && ready * 2 < pending,
+            "{text}: {ready} steps with current counts, {pending} with 512 extra calls to inspect"
+        );
     }
     // A settled session with an obsolete counts stamp also reads its calls.
     writer
@@ -684,8 +698,12 @@ fn counts_of_failed_calls_agree_with_their_calls_in_every_spelling() {
              AND session_pk=(SELECT pk FROM session WHERE id='claude-code:named');",
         )
         .unwrap();
-    for (text, answer) in spellings.iter().zip(&expected) {
-        assert_eq!(&rows(&fixture, text), answer, "{text}");
+    for &(text, options, ref answer, _) in &expected {
+        assert_eq!(
+            &rows_with(&fixture, text, compile(text, options)),
+            answer,
+            "{text}"
+        );
     }
 }
 
