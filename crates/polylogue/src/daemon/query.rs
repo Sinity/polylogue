@@ -456,7 +456,7 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
             .binding
             .original()
             .expect("a listing begins an original run");
-        !page::read_positions_unchanged(&binding.replay.context, &position, index_file)
+        page::check_positions(&binding.replay.context, &position, index_file).is_err()
     }) {
         *started = None;
     }
@@ -1223,9 +1223,11 @@ use polylogue_store::query::execute::{enrich, present, why};
 mod tests;
 
 /// Compile with the same archive settings and calling session as execution.
-pub fn explain(reader: &Reader<'_>, ask: QueryRequest<'_>) -> Result<Value, Failure> {
+pub fn explain(
+    reader: &Reader<'_>,
+    ask: QueryRequest<'_>,
+) -> Result<polylogue_store::query::explain::Explanation, Failure> {
     let options = execution_options(reader, &ask, uuid::Uuid::now_v7().as_u128() as u64)?;
     let bindings = reader.selection_definitions(ask.text, &options.origins)?;
-    let explanation = polylogue_store::query::explain::query(ask.text, &bindings, &options)?;
-    Ok(json!({"subject": "query", "explanation": explanation}))
+    polylogue_store::query::explain::query(ask.text, &bindings, &options).map_err(Failure::from)
 }

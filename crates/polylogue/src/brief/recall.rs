@@ -30,6 +30,8 @@ const NEIGHBOUR: usize = 480;
 /// share the query's words alone are not repetitions.
 const QUOTE_WORDS: usize = 6;
 
+pub(super) const PROMPT_BEFORE_A_HIT: &str = "the prompt before a hit";
+
 /// One message the search found, with what the brief read of it.
 pub(super) struct Candidate {
     pub passage: Passage,
@@ -161,7 +163,7 @@ impl Words {
 /// Places the candidates: see the module's order. `query` holds the words
 /// as the index compares them.
 pub(super) fn place(query: &[String], candidates: Vec<Candidate>) -> Vec<Entry> {
-    let query: Vec<String> = query.iter().map(|word| key(word)).collect();
+    let enough = if query.len() >= 3 { 2 } else { 1 };
     struct Read {
         entry: Entry,
         order: usize,
@@ -170,7 +172,7 @@ pub(super) fn place(query: &[String], candidates: Vec<Candidate>) -> Vec<Entry> 
     let mut read: Vec<Read> = candidates
         .into_iter()
         .enumerate()
-        .map(|(order, candidate)| {
+        .filter_map(|(order, candidate)| {
             let text = &candidate.passage.text;
             let words = keyed(text);
             let holds: Vec<String> = query
@@ -178,10 +180,15 @@ pub(super) fn place(query: &[String], candidates: Vec<Candidate>) -> Vec<Entry> 
                 .filter(|q| words.iter().any(|(word, _, _)| word == *q))
                 .cloned()
                 .collect();
-            let dense = densest(&words, &query, PASSAGE);
+            // The preceding prompt is context for its reply. It also earns
+            // an entry of its own only when enough distinct words match.
+            if candidate.found_in == [PROMPT_BEFORE_A_HIT] && holds.len() < enough {
+                return None;
+            }
+            let dense = densest(&words, query, PASSAGE);
             let focus = dense.map_or((0, 0), |(from, to)| (words[from].1, words[to].2));
             let keys: Vec<String> = words.into_iter().map(|(word, _, _)| word).collect();
-            Read {
+            Some(Read {
                 entry: Entry {
                     candidate,
                     holds,
@@ -194,7 +201,7 @@ pub(super) fn place(query: &[String], candidates: Vec<Candidate>) -> Vec<Entry> 
                     keys,
                     dense,
                 },
-            }
+            })
         })
         .collect();
     // The earliest statement of a passage keeps it; an undated message

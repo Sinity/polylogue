@@ -75,27 +75,36 @@ fn invalid(message: &str) -> Failure {
     Failure::from(Error::new(ErrorKind::InvalidQuery, message, 0))
 }
 
-/// Whether the recorded read positions are still reachable from the current
-/// ones: same index instance and index file, counters not ahead.
-pub(crate) fn read_positions_unchanged<C>(
+/// A newer snapshot can resume an earlier position in the same index.
+/// Distinguish an index replacement from a reader behind the cursor.
+pub(super) fn check_positions<C>(
     context: &CursorContext<C>,
     position: &ReadPosition,
     index_file: (u64, u64),
-) -> bool {
-    let at_most = |key: &str, bound: i64| {
-        context
-            .read_positions
-            .get(key)
-            .and_then(|value| value.parse::<i64>().ok())
-            .is_some_and(|value| value <= bound)
-    };
-    context.read_positions.get("index_instance") == Some(&position.index_instance)
-        && context.read_positions.get("index_file")
-            == Some(&format!("{}:{}", index_file.0, index_file.1))
-        && at_most("index", position.index)
-        && at_most("inputs", position.inputs)
-        && at_most("authored", position.authored)
-        && at_most("queries", position.queries)
+) -> Result<(), Failure> {
+    let saved = &context.read_positions;
+    if saved.get("index_instance") != Some(&position.index_instance)
+        || saved.get("index_file") != Some(&format!("{}:{}", index_file.0, index_file.1))
+    {
+        return Err(Failure::stale_cursor("the index was replaced"));
+    }
+    for (name, current) in [
+        ("index", position.index),
+        ("inputs", position.inputs),
+        ("authored", position.authored),
+        ("queries", position.queries),
+    ] {
+        if saved
+            .get(name)
+            .and_then(|v| v.parse::<i64>().ok())
+            .is_none_or(|v| v > current)
+        {
+            return Err(Failure::stale_cursor(format!(
+                "the cursor's {name} position is unavailable"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The full-text publication a listing reads, as its cursor seals it; none
@@ -226,6 +235,7 @@ pub(super) fn bind(
     index_file: (u64, u64),
     options: &Options,
 ) -> Result<Continuation, Failure> {
+    check_positions(authenticated.context(), position, index_file)?;
     authenticated
         .bind(
             query_id,
@@ -240,10 +250,7 @@ pub(super) fn bind(
                     ))
                 }
             },
-            |context| {
-                context.clock.day == options.clock.day
-                    && read_positions_unchanged(context, position, index_file)
-            },
+            |context| context.clock.day == options.clock.day,
         )
         .map_err(Failure::from)
 }

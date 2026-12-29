@@ -479,7 +479,7 @@ fn read_as_matches_the_selection_and_declared_field_phrase(w: &WriterArchive) {
         let pool = w.reads().unwrap();
         let r = pool.reader().unwrap();
         let plan = explain(&r, ask(text)).unwrap();
-        assert_eq!(plan["explanation"]["program"]["read_as"], expected);
+        assert_eq!(plan.program.read_as, expected);
     }
 }
 

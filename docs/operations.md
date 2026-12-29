@@ -139,7 +139,7 @@ Pure writes, including imports, await their committed result without a read dead
 
 **Deadlines are interactive defaults.** A read whose row declares no latency class, called with the default deadline, stops after 30 seconds; `--deadline none` lifts it. The CLI's socket timeout is the deadline plus 50 ms, so a hung daemon never hangs a shell. Any caller lifts a deadline (`--deadline MS`, `--deadline none`; `deadline: null` over MCP and HTTP); cancellation is in [query.md](query.md#deadlines).
 
-A stopped read names the stage that ran out and reports elapsed time for the named stages it reached. A page or similarity stage suggests a shorter query only when the query has no top-level time bound on its unit's main time field. Other stages, and queries already bounded in time, say "rerun with `--deadline none`, or narrow to one session", unless the read ran a query that ranks its rows or stopped before its query was lowered: that read says "narrow to one session or a shorter time range" and is not offered without a deadline ([query.md](query.md#deadlines)). A query that names its session is not told to name one. Recall and briefs give that same hint without a query-shaped suggestion, including when an inner page or similarity stage stopped.
+A stopped read names the stage that ran out and reports elapsed time for the named stages it reached. A page or similarity stage suggests a shorter query only when the query has no top-level time bound on its unit's main time field. Other stages, and queries already bounded in time, say "rerun with `--deadline none`, or narrow to one session", unless the read ran a query that ranks its rows or stopped before its query was lowered: that read says "narrow to one session or a shorter time range" and is not offered without a deadline ([query.md](query.md#deadlines)). When the selection already names a session, both the daemon and the CLI at its socket deadline omit the suggestion to narrow to one session. Recall and briefs give that same hint without a query-shaped suggestion, including when an inner page or similarity stage stopped.
 
 The index writer can replay archive facts before composing a message.
 Its statement and page counters cover all writer work through the latest
@@ -343,7 +343,7 @@ Status refreshes the pending counts after commits and samples the rate at most e
 
 ## Notices
 
-In `status`, a known rule with unavailable inputs carries its own `held` reason beside its name and author. The separate `held` list covers worker failures and retained rules whose definition is unavailable.
+In `status`, a known rule with unavailable inputs carries its own `held` reason beside its name and author. The separate `held` list covers worker failures and retained rules whose definition is unavailable. An edited watch keeps its annotation family ID. While the edit is held, the last confirmed policy and its checkpoint remain in place. Only a confirmed revision replaces that policy.
 
 Polylogue's notices use the common [signals](https://github.com/Sinity/polylogue-sinex-common/blob/master/crates/signals/README.md) rule schema, evaluator, interrupt budget and desktop notifications.
 

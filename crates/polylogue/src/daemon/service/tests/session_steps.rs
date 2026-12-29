@@ -23,7 +23,7 @@ fn a_file_whose_new_bytes_wait_for_capture_is_the_step_named_for_its_session() {
     assert_eq!(session["behind"], json!([]), "{current}");
     let before = &session["files"][0];
     assert_eq!(before["on_disk"], before["stored"], "{current}");
-    // A query names no session, so nothing is looked up for its rows.
+    // Never resolve matching rows just to explain a query.
     let query = explained(&d, "wombats");
     assert_eq!(query.get("sessions"), None, "{query}");
 
@@ -41,6 +41,17 @@ fn a_file_whose_new_bytes_wait_for_capture_is_the_step_named_for_its_session() {
     let held = explained(&d, named);
     let session = &held["sessions"][0];
     assert_eq!(session["behind"], json!(["stored"]), "{held}");
+    let queries = [
+        "sessions where id:claude-code:s1 | sort by last_active desc",
+        "messages where session:claude-code:s1 quolls",
+    ];
+    for query in queries {
+        assert_eq!(
+            explained(&d, query)["sessions"],
+            held["sessions"],
+            "{query}"
+        );
+    }
     let stored = before["stored"].as_u64().unwrap();
     assert_eq!(session["files"][0]["stored"], stored, "{held}");
     assert_eq!(
@@ -54,4 +65,11 @@ fn a_file_whose_new_bytes_wait_for_capture_is_the_step_named_for_its_session() {
     fault::clear();
     let after = explained(&d, named);
     assert_eq!(after["sessions"][0]["behind"], json!([]), "{after}");
+    for query in queries {
+        assert_eq!(
+            explained(&d, query)["sessions"],
+            after["sessions"],
+            "{query}"
+        );
+    }
 }

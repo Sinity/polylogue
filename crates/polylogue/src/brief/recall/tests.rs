@@ -193,3 +193,26 @@ fn recall_bounds_a_single_oversized_matching_token() {
     let (a, b) = around(&word, entries[0].focus, PASSAGE);
     assert_eq!(&word[a..b], "z".repeat(PASSAGE));
 }
+
+#[test]
+fn a_preceding_prompt_needs_distinct_words_but_a_direct_hit_does_not() {
+    let prompt = |id, text| Candidate {
+        found_in: vec![PROMPT_BEFORE_A_HIT],
+        ..candidate(passage(id, "human", None, text))
+    };
+    let placed = place(
+        &query(&["restic", "backup", "volume"]),
+        vec![
+            prompt("repeated", "restic restic"),
+            prompt("two", "RESTIC volume"),
+            candidate(passage("direct", "human", None, "backup")),
+        ],
+    );
+    assert_eq!(
+        placed
+            .into_iter()
+            .map(|e| e.candidate.passage.message)
+            .collect::<Vec<_>>(),
+        ["two", "direct"]
+    );
+}
