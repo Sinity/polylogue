@@ -1129,13 +1129,14 @@ impl CompositionWork<'_, '_> {
                     ContentPiece::of(row, 4)?,
                 )?,
             };
+            let moved = prior != next;
             if let Some(ids) = changed.as_deref_mut() {
-                if prior != next {
+                if moved {
                     ids.insert(prior.unwrap_or_else(|| id.clone()));
                 }
                 ids.insert(next.clone().unwrap_or(id));
             }
-            if prior != next {
+            if moved {
                 changes.push((pk, next, row.get::<_, Option<i64>>(8)?));
             }
         }
