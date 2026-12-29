@@ -758,3 +758,17 @@ fn deep_normal_form_on_small_stack() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn a_saved_unquoted_star_reports_the_authored_correction() {
+    let mut options = bindings();
+    let text = "sessions where repo:morr*";
+    options.saved.get_mut("project").unwrap()[0].body = crate::SavedQueryBody::Available {
+        syntax: text.into(),
+        parsed: Default::default(),
+    };
+    let error = prepare("query:project", &options).unwrap_err();
+    assert_eq!(error.suggestion(), Some(r#"sessions where repo ^ "morr""#));
+    prepare(error.suggestion().unwrap(), &options).unwrap();
+    assert_eq!(options.saved["project"][0].executable_text().unwrap(), text);
+}

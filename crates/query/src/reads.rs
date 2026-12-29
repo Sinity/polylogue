@@ -8,7 +8,41 @@ use query_language::catalog::Catalog;
 
 pub(crate) fn parse(text: &str, catalog: &Catalog) -> Result<Query, query_language::Error> {
     count(|counts| counts.parses += 1);
-    query_language::parse::parse(text, catalog)
+    query_language::parse::parse_with_patterns(text, catalog, pattern)
+}
+
+// Only scalar fields can appear in an expression. A session's tool and
+// path matches are shortcuts for conditions on the session's tool calls.
+fn pattern(unit: &str, name: &str) -> query_language::parse::Pattern {
+    use crate::{
+        ColKind,
+        ast::Unit,
+        fields::{self, FieldId::*, Kind},
+    };
+    use query_language::parse::Pattern::*;
+    let Some(unit) = Unit::from_name(unit) else {
+        return Scalar;
+    };
+    let id = match name.split_once('.') {
+        Some(("call" | "child", _)) => return LiteralOnly,
+        Some((prefix, field)) => {
+            fields::relation(unit, prefix).and_then(|u| fields::lookup(u, field))
+        }
+        None => fields::lookup_with_session(unit, name),
+    };
+    let Some(id) = id else { return Scalar };
+    let field = id.declaration();
+    if field.column_kind() != ColKind::Text || field.origin_values {
+        return LiteralOnly;
+    }
+    match id {
+        SessionsTool | SessionsPath if !name.contains('.') => Exists("tool_calls"),
+        SessionsRepo | SessionsCwd | SessionsModel | SessionsProject | SessionsStartedIn
+        | MessagesWorkedIn | MessagesStartedIn | ToolCallsMcpServer | ToolCallsCommand
+        | ToolCallsPath | ToolCallsRepo | ToolCallsProject | RunsOutcome => Scalar,
+        _ if field.kind == Kind::Special => LiteralOnly,
+        _ => Scalar,
+    }
 }
 
 pub(crate) fn bind(query: &Query, catalog: &Catalog) -> Result<BoundQuery, query_language::Error> {

@@ -438,3 +438,58 @@ fn money_total_and_average_do_not_depend_on_input_order() {
     assert_eq!(no_rows["total"], 0);
     assert!(no_rows["mean"].is_null());
 }
+
+#[test]
+fn star_corrections_compile_and_select_the_intended_values() {
+    let fixture = fixture();
+    for (field, predicate) in [
+        ("repo:e*", r#"repo ^ "e""#),
+        ("cwd:/checkouts/e*", r#"glob(cwd, "/checkouts/e*") = true"#),
+        ("repo:e*t", r#"glob(repo, "e*t") = true"#),
+    ] {
+        let text = format!("sessions where {field} | sort by id");
+        let error = polylogue_query::parse(&text).unwrap_err();
+        let correction = error.suggestion().unwrap();
+        assert_eq!(
+            correction,
+            format!("sessions where {predicate} | sort by id")
+        );
+        assert_eq!(
+            rows(&fixture, correction)
+                .iter()
+                .map(|r| r["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["claude-code:a", "claude-code:b"]
+        );
+    }
+    for field in ["tool", "path"] {
+        let error = polylogue_query::parse(&format!("sessions where {field}:abc*")).unwrap_err();
+        let correction = error.suggestion().unwrap();
+        assert_eq!(
+            correction,
+            format!(r#"sessions where exists tool_calls({field} ^ "abc")"#)
+        );
+        assert!(rows(&fixture, correction).is_empty());
+    }
+}
+
+#[test]
+fn every_catalog_pattern_suggestion_binds_and_lowers() {
+    let options = opts();
+    let mut failures = Vec::new();
+    let catalog = polylogue_query::catalog::catalog(&options.bindings().origins);
+    for unit in &catalog.units {
+        for field in &unit.fields {
+            for pattern in ["pre*", "pre*fix"] {
+                let input = format!("{} where {}:{pattern}", unit.name, field.name);
+                if let Err(error) = polylogue_query::parse::with_catalog(&input, &catalog)
+                    && let Some(query) = error.suggestion()
+                    && let Err(why) = compile(query, &options)
+                {
+                    failures.push(format!("{input} -> {query}: {why}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
