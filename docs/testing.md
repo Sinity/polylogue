@@ -227,12 +227,23 @@ suffix and counts bytes compared separately from stored bytes decoded.
 `parse.zstd` measures concatenated frame decoding. `chain.shared` checks
 noncontiguous slices of one blob. `lineage.alias` measures global member
 resolution and `writer.occurrences` replays equal text under distinct IDs.
+`tokens.reported` checks Claude Code usage, including unknown counters,
+separately from the `utf8-words-v1` presentation estimator.
 `search.deep` takes a page from the ranked prefix across files, while
 `query.repeat` reuses a listing cursor on one connection. `encode.jsonl`
 checks typed frames and `encode.pack` restores the exported binary body
-outside the timed region. The restore-while-live case also interrupts a
+outside the timed region. `encode.capture` verifies streamed bodies against
+a framed digest. `encode.mcp` counts wire bytes for escaped text and linked
+attachments. `linked_session_under_readers` runs `writer.linked` with seven
+settled appends while a reader checks search and session membership.
+It reports fill time and completed reads separately. Writer edits also
+count SQL executions and returned and changed rows.
+
+The restore-while-live case interrupts a
 delta after the live writer resumes and checks the session count before
-and after the missing transcript arrives.
+and after the missing transcript arrives. Two synthetic query vectors for
+the same text in different embedding spaces and their purchase totals
+must survive a repeated import and restart.
 
 
 ```sh

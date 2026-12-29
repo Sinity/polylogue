@@ -65,6 +65,8 @@ without facts are errors.
   - `{ append_lines = { file, from, to } }` writes the lines after the first
     `from` one at a time and stores each before the next.
   - `{ shows = N }` changes nothing: N sessions with a transcript are shown.
+  - `"seed_vectors"` stores synthetic answers for one query in two embedding
+    spaces. `"check_vectors"` checks both results and purchase totals.
   - `"other_spelling"` reaches the home by another path from here on.
   - `{ pack = { name, since } }` writes a pack of the archive as it is, with
     `since` one that holds what the named pack does not.
@@ -84,5 +86,7 @@ without facts are errors.
   `notes` (`"ABOUT: TEXT"`) and `briefs` (`"SESSION: TEXT"`) list what was
   authored, in the order of its time.
 - `[[facts.session]]`: `id` and any of `title`, `texts`, `with_parents`,
-  `events`.
+  `events`, `attachments`. List available attachments as
+  `"MESSAGE BLOCK SLOT DIGEST"` in message order, counting blocks and slots
+  from zero. The reader hashes the bytes it can open.
 - `[facts.counts]`: `messages`, `tool_calls`, `events`.

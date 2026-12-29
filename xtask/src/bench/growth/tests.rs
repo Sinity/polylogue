@@ -83,6 +83,10 @@ fn every_crate_with_families_is_built() {
 fn an_empty_series_or_an_unchecked_answer_cannot_be_compared() {
     for (field, value) in [
         ("/samples", json!([])),
+        ("/samples/1/size", json!(10)),
+        ("/samples/0/size", Value::Null),
+        ("/samples/0/seconds", Value::Null),
+        ("/samples/1/costs", json!({"steps": 10, "rows": null})),
         ("/samples/0/answers", json!(0)),
         ("/samples/1/costs", json!({})),
         ("/controls/rejected", json!([])),

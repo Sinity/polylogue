@@ -167,6 +167,10 @@ pub enum ScheduleStep {
     },
     /// Nothing happens: so many sessions with a transcript are shown.
     Shows { sessions: usize },
+    /// Store two synthetic query answers and their purchase receipts.
+    SeedVectors,
+    /// Check exact answers by key and that each purchase appears once.
+    CheckVectors,
     /// A store held at `point` while a file grows to an end.
     HeldAt {
         point: &'static str,
@@ -436,6 +440,8 @@ impl Schedule {
             | ScheduleStep::Remove { .. }
             | ScheduleStep::Author { .. }
             | ScheduleStep::LeaveArchive
+            | ScheduleStep::SeedVectors
+            | ScheduleStep::CheckVectors
             | ScheduleStep::Shows { .. }
             | ScheduleStep::BringAuthored { .. }
             | ScheduleStep::PackRefused { .. }
@@ -770,6 +776,8 @@ impl Delivery<'_> {
                 let path = self.place_export(file);
                 self.killed_at(point, skip, serde_json::json!({"import": path}));
             }
+            ScheduleStep::SeedVectors => authored::seed_vectors(self.engine()),
+            ScheduleStep::CheckVectors => authored::check_vectors(self.engine()),
             ScheduleStep::Shows { sessions } => {
                 let shown = self
                     .home

@@ -30,3 +30,5 @@ fn streaming_verifier_requires_the_complete_frame() {
     assert!(!verifier.verifies());
     assert!(Header::of(b"").verifier().verifies());
 }
+
+mod growth;

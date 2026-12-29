@@ -18,6 +18,58 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+// Two answers for the same query in different embedding spaces. Only the
+// current key can answer a lookup in that space, even after a second import.
+const CURRENT: &str = "synthetic/current/2/document/unit";
+const STALE: &str = "synthetic/older/2/document/unit";
+const QUERY: &str = "why is the build slow";
+
+pub(crate) fn seed_vectors(engine: &Engine) {
+    use polylogue_store::vectors::{ProviderCall, Vectors};
+    let vectors = Vectors::writer(&engine.archive, 256).expect("open query vectors");
+    let clock = polylogue_model::WallClock::fixed("2026-10-07T10:00:00Z".parse().unwrap());
+    for (key, values) in [(STALE, [0., 1.]), (CURRENT, [1., 0.])] {
+        let call = ProviderCall {
+            provider: "synthetic".into(),
+            model: "fixture".into(),
+            query: true,
+            inputs: 1,
+            tokens: 7,
+            reported: true,
+            free_allowance: 0,
+            pico_usd_per_token: 20000,
+        };
+        let values = if key == CURRENT && *PLANTED.locked() == Some(Defect::StaleVector) {
+            [0., 1.]
+        } else {
+            values
+        };
+        vectors
+            .put_bought_query_vector(key, QUERY, &values, Some(&call), &clock)
+            .expect("store the answer with its receipt");
+    }
+}
+
+pub(crate) fn check_vectors(engine: &Engine) {
+    let vectors = polylogue_store::vectors::Vectors::snapshot(&engine.archive, 256)
+        .expect("read restored vectors");
+    let lookup = |key: &str, text: &str| vectors.query_vector(&[key.to_owned()], text).unwrap();
+    assert_eq!(
+        lookup(CURRENT, QUERY),
+        Some(vec![1., 0.]),
+        "the current query vector changed"
+    );
+    assert_eq!(lookup(STALE, QUERY), Some(vec![0., 1.]));
+    assert_eq!(lookup(CURRENT, "a different query"), None);
+    let sent = vectors.sent(0).expect("read provider receipts");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        (sent[0].month_calls, sent[0].tokens),
+        (2, 14),
+        "a purchase disappeared or was billed again"
+    );
+}
+
 /// Something a case writes into the archive itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Authored {
@@ -382,6 +434,8 @@ fn export_authored(home: &ClaudeHome, path: &Path) {
 /// case fails for that reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Defect {
+    /// A vector from an older embedding space is stored as current.
+    StaleVector,
     /// Of two hook lines that differ only by ID, the second is taken for a
     /// repetition and left out.
     LosesAnEqualEvent,

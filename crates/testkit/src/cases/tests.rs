@@ -335,3 +335,40 @@ fn a_file_seen_through_another_path_returns_to_its_earlier_chain() {
         );
     }
 }
+
+#[test]
+fn the_restored_query_must_use_the_right_embedding_space() {
+    use crate::authored::{Defect, plant};
+    let mut case = Case::read(&case_dir().join("restore-while-live.toml")).unwrap();
+    case.ways.retain(|(_, way)| {
+        way.steps
+            .iter()
+            .any(|step| matches!(step, crate::schedule::ScheduleStep::CheckVectors))
+    });
+    assert_eq!(case.ways.len(), 1);
+    plant(Some(Defect::StaleVector));
+    let failure = case.run();
+    plant(None);
+    let failure = failure.unwrap_err().to_string();
+    assert!(
+        failure.contains("the current query vector changed"),
+        "{failure}"
+    );
+}
+
+#[test]
+fn the_browser_message_must_still_open_its_attachment() {
+    let mut case = Case::read(&case_dir().join("restore-while-live.toml")).unwrap();
+    let file = case
+        .files
+        .iter_mut()
+        .find(|f| f.path.ends_with("held.pfile"))
+        .unwrap();
+    file.path = "unobserved/held.pfile".into();
+    let error = case.run().unwrap_err().to_string();
+    assert!(
+        error.contains("the attachments of chatgpt:fixture")
+            && error.contains("only this entry is missing"),
+        "{error}"
+    );
+}

@@ -36,6 +36,8 @@ pub struct SessionFacts {
     pub with_parents: Option<Stated<Vec<String>>>,
     /// The kinds of its events, in order. A repeated event is there twice.
     pub events: Option<Stated<Vec<String>>>,
+    /// Message, zero-based block and slot, and digest of each available body.
+    pub attachments: Option<Stated<Vec<String>>>,
 }
 
 /// Exact numbers of rows. A count left out is not checked.
@@ -81,6 +83,7 @@ impl Facts {
                     && s.texts.is_none()
                     && s.with_parents.is_none()
                     && s.events.is_none()
+                    && s.attachments.is_none()
             })
             .map(|s| format!("the facts of {} state nothing", s.id))
     }
@@ -94,6 +97,7 @@ impl Facts {
                 &mut session.texts,
                 &mut session.with_parents,
                 &mut session.events,
+                &mut session.attachments,
             ];
             for fact in lists.into_iter().flatten() {
                 fact.locate(text);
@@ -190,6 +194,25 @@ impl SessionFacts {
                 let events = home.read(|reader| reader.events(&id));
                 let kinds: Vec<_> = events.into_iter().map(|event| event.kind).collect();
                 list(&what("the events"), fact.line(), fact.value(), &kinds)
+            })
+            .or_else(|| {
+                let fact = self.attachments.as_ref()?;
+                let shown = home.read(|reader| {
+                    let mut shown = Vec::new();
+                    for message in reader.messages(&id, false)? {
+                        for (block, body) in message.blocks.iter().enumerate() {
+                            for index in 0..body.attachments().len() {
+                                let result = reader.attachment(&message.id, block, index)?;
+                                for file in &result.matches {
+                                    let hash = reader.attachment_hash(file)?;
+                                    shown.push(format!("{} {block} {index} {hash}", message.id));
+                                }
+                            }
+                        }
+                    }
+                    Ok(shown)
+                });
+                list(&what("the attachments"), fact.line(), fact.value(), &shown)
             })
     }
 }

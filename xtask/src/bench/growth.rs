@@ -132,11 +132,18 @@ fn results(family: &Value) -> Result<Results, String> {
             .as_array()
             .is_some_and(|controls| !controls.is_empty())
         && samples.len() >= 2
+        && samples
+            .windows(2)
+            .all(|pair| pair[0]["size"].as_u64() < pair[1]["size"].as_u64())
         && samples.iter().all(|sample| {
-            sample["answers"].as_u64().is_some_and(|n| n > 0)
+            sample["size"].as_u64().is_some_and(|size| size > 0)
+                && sample["seconds"]
+                    .as_f64()
+                    .is_some_and(|seconds| seconds >= 0.)
+                && sample["answers"].as_u64().is_some_and(|n| n > 0)
                 && sample["costs"]
                     .as_object()
-                    .is_some_and(|counts| counts.values().any(Value::is_u64))
+                    .is_some_and(|counts| !counts.is_empty() && counts.values().all(Value::is_u64))
         });
     Ok(Results {
         workload: "growth",

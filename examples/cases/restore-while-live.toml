@@ -108,16 +108,16 @@ steps = [
 name = "a sealed prefix, live tail and delayed hooks across a repeated delta"
 steps = [
   { write = { file = "morning", lines = 2 } }, { write = { file = "hooks", lines = 1 } }, "store",
-  { author = "claim" }, { author = "brief" }, { pack = { name = "base" } },
+  { author = "claim" }, { author = "brief" }, "seed_vectors", { pack = { name = "base" } },
   { write = { file = "hooks" } }, { write = { file = "capture" } }, { write = { file = "image" } }, "store",
   { pack = { name = "delta", since = "base" } }, "leave_archive",
-  { pack_refused = "delta" }, { import_pack = { name = "base" } },
+  { pack_refused = "delta" }, { import_pack = { name = "base" } }, "check_vectors",
   { held_at = { point = "write.archive_commit", write = { file = "morning" } } },
   { author = "later" }, { write = { file = "again" } }, "store",
-  { import_pack = { name = "delta", killed_at = "pack.records" } },
+  { import_pack = { name = "delta", fails_at = "pack.records" } },
   { import_pack = { name = "delta" } }, "store", { shows = 2 },
   { write = { file = "late" } }, "store", { shows = 3 },
-  { import_pack = { name = "delta" } }, { import_pack = { name = "base" } }, "restart", "store",
+  { import_pack = { name = "delta" } }, { import_pack = { name = "base" } }, "restart", "store", "check_vectors",
 ]
 
 [facts]
@@ -147,6 +147,7 @@ events = ["hook_session_start"]
 id = "chatgpt:fixture"
 title = "Attachment example"
 texts = ["Caption this image."]
+attachments = ["chatgpt:message-upload 1 0 d421a60bff1621f522c1470dbb031ee1a2ed960e955501816dd5229e457854b8"]
 
 [facts.counts]
 messages = 5

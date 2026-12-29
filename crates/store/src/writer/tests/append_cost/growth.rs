@@ -51,13 +51,29 @@ fn session(length: u64, readable: bool) -> WriterArchive {
     w
 }
 
-/// The writer's costs so far, in the order of [`COSTS`].
-fn done(w: &WriterArchive) -> [u64; 3] {
+const COUNTERS: [&str; 6] = [
+    STEPS,
+    FOLDED,
+    PAGES,
+    "sql_calls",
+    "rows_changed",
+    "rows_returned",
+];
+
+/// The writer's costs so far, in the order of [`COUNTERS`].
+fn done(w: &WriterArchive) -> [u64; 6] {
     // The writer adds up the pages it read when it takes its next request.
     assert!(w.writer.flush().unwrap().errors.is_empty());
     let profile = crate::activity::writer_profile();
     let folded = crate::summary::rows_summarized();
-    [profile.vm_steps, folded, profile.pages_read]
+    [
+        profile.vm_steps,
+        folded,
+        profile.pages_read,
+        profile.statements.iter().map(|s| s.executions).sum(),
+        profile.statements.iter().map(|s| s.rows_changed).sum(),
+        profile.statements.iter().map(|s| s.rows_returned).sum(),
+    ]
 }
 
 /// Counts what the writer does for `step` and its summaries.
@@ -68,8 +84,11 @@ fn count(w: &mut WriterArchive, work: &mut Work, step: impl FnOnce(&mut WriterAr
         step(w);
         w.writer.summarize().unwrap();
     });
-    let after = done(w);
-    for (at, (cost, _)) in COSTS.iter().enumerate() {
+    record(work, before, done(w));
+}
+
+fn record(work: &mut Work, before: [u64; 6], after: [u64; 6]) {
+    for (at, cost) in COUNTERS.into_iter().enumerate() {
         work.count(cost, after[at] - before[at]);
     }
 }
@@ -562,6 +581,163 @@ fn equal_prompt_occurrences_survive_a_retransmission() {
                 name: "folds equal bodies",
                 fails: Fails::Answers,
                 run: &|n, w| run(n, w, 1, true),
+            },
+        ],
+    );
+}
+
+/// Append beside a reader checking status, search and parent membership
+/// from the same snapshot. Fill changes the parent midway through the child.
+#[test]
+fn linked_session_under_readers() {
+    use crate::fixture::writer::sid;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    crate::activity::enable_writer_profile();
+    let run = |size: u64, sample: &mut Work, extra: u32, omit: bool| {
+        let length = u32::try_from(size).unwrap();
+        let mut w = WriterArchive::new();
+        w.write("parent", prose("parent", 0, 100, "walrus"));
+        w.writer.finish_search().unwrap();
+        let pool = w.reads().unwrap();
+        let (stop, stopping) = mpsc::channel();
+        let (ready, first_read) = mpsc::sync_channel(0);
+        let readers = std::thread::spawn(move || {
+            let mut reads = 0;
+            let mut final_read = false;
+            loop {
+                {
+                    let reader = pool.reader().unwrap();
+                    reader.status().unwrap();
+                    let conn = reader.conn().unwrap();
+                    let hits: i64 = conn
+                        .query_row("SELECT count(*) FROM prose('\"walrus\"')", [], |r| r.get(0))
+                        .unwrap();
+                    assert_eq!(hits, 1);
+                    let count: i64 = conn
+                        .query_row(
+                            "SELECT count(*) FROM message m JOIN session s ON s.pk=m.session_pk
+                         WHERE s.id='claude-code:parent'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    let entries = reader.item_index(&sid("parent")).unwrap().unwrap().entries;
+                    assert_eq!(entries.len(), 2 * count as usize);
+                    if reads == 0 {
+                        assert_eq!(count, 1);
+                        ready.send(()).unwrap();
+                    }
+                    reads += 1;
+                    if final_read {
+                        assert_eq!(count, 2);
+                        return reads;
+                    }
+                }
+                final_read = !matches!(
+                    stopping.recv_timeout(Duration::from_millis(10)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                );
+            }
+        });
+        first_read.recv().unwrap();
+        let started = Instant::now();
+        let mut previous = MessageId::parse("claude-code:parent-p0").unwrap();
+        for half in [0..length / 2, length / 2..length] {
+            let end = half.end;
+            for start in half.step_by(5000) {
+                let mut messages = Vec::new();
+                for n in start..end.min(start.saturating_add(5000)) {
+                    let mut m = prose("s", n, 1000 + i64::from(n), "question")
+                        .pop()
+                        .unwrap();
+                    m.parent = Some(previous);
+                    previous = m.id.clone();
+                    messages.push(m);
+                }
+                if start == 0 {
+                    w.links = vec![link(LinkKind::Spawn, "claude-code:parent", SESSION)];
+                }
+                w.write_underived("s", messages);
+            }
+            if end == length / 2 {
+                w.write_underived("parent", prose("parent", 1, 200, "later"));
+            }
+        }
+        w.writer.summarize().unwrap();
+        w.writer.finish_search().unwrap();
+        let fill = started.elapsed();
+        let mut times = Vec::new();
+        for n in 0..7 + extra - u32::from(omit) {
+            let mut m = prose("s", length + n, 200_000 + i64::from(n), "question")
+                .pop()
+                .unwrap();
+            m.parent = Some(previous);
+            previous = m.id.clone();
+            let from = u64::from(n) * 100;
+            let append = batch("append", Route::Live, from, vec![row(from, m)], &["s"]);
+            let before = done(&w);
+            let start = Instant::now();
+            sample.measure(|| {
+                w.store_reading(append, Some(&[b'x'; 100])).unwrap();
+                w.writer.summarize().unwrap();
+                w.writer.finish_search().unwrap();
+            });
+            let elapsed = start.elapsed();
+            let after = done(&w);
+            record(sample, before, after);
+            times.push((elapsed, after[0] - before[0], after[1] - before[1]));
+        }
+        stop.send(()).unwrap();
+        let reads = readers.join().unwrap();
+        let pool = w.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let status = reader.status().unwrap();
+        assert_eq!((status.search_pending, status.summaries_pending), (0, 0));
+        sample.answer(
+            &status.totals.unwrap().messages,
+            &(size + 9 + u64::from(extra)),
+        );
+        sample.count("reader_snapshots", reads);
+        sample.count(
+            "fill_microseconds",
+            u64::try_from(fill.as_micros()).unwrap(),
+        );
+        // This is the process high-water mark through this size, including
+        // earlier sizes. A fresh process is needed for an isolated peak.
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status")
+            && let Some(kib) = status.lines().find_map(|line| {
+                line.strip_prefix("VmHWM:")?
+                    .split_whitespace()
+                    .next()?
+                    .parse::<u64>()
+                    .ok()
+            })
+        {
+            sample.count("process_peak_kib", kib);
+        }
+        eprintln!(
+            "linked {length}: fill {fill:?}, {reads} reads, appends (time, VM steps, rows) {times:?}"
+        );
+    };
+    Family {
+        name: "writer.linked",
+        size: "messages in a linked session",
+        costs: &[(STEPS, Growth::Constant)],
+    }
+    .check(
+        |n, w| run(n, w, 0, false),
+        &[
+            Control {
+                name: "writes seven more prompts",
+                fails: Fails::CostsMore(STEPS),
+                run: &|n, w| run(n, w, 7, false),
+            },
+            Control {
+                name: "loses the last append",
+                fails: Fails::Answers,
+                run: &|n, w| run(n, w, 0, true),
             },
         ],
     );

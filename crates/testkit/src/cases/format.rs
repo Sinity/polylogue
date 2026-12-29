@@ -155,6 +155,8 @@ enum Step {
     HeldAt(Held),
     AppendLines(Lines),
     Shows(usize),
+    SeedVectors,
+    CheckVectors,
     OtherSpelling,
     Pack(PackStep),
     ImportPack(PackStep),
@@ -649,6 +651,8 @@ fn schedule_step(
             point: point(&at.point)?,
             skip: at.skip,
         },
+        Step::SeedVectors => To::SeedVectors,
+        Step::CheckVectors => To::CheckVectors,
         Step::Shows(sessions) => To::Shows {
             sessions: *sessions,
         },
