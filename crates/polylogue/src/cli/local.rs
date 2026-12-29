@@ -166,6 +166,36 @@ pub fn browser_host(
     ))
 }
 
+pub fn verify(arguments: arguments::Verify, call: &LocalCall<'_>) -> Result<ExitCode, ExitCode> {
+    use std::path::Path;
+    let json = call.parsed.json;
+    let result = polylogue_store::verify::restored(
+        Path::new(&arguments.root),
+        arguments.against.as_deref().map(Path::new),
+    )
+    .map_err(|error| {
+        crate::cli::fail_with(
+            call.output,
+            json,
+            &crate::protocol::store_failure(&error),
+            &[],
+        )
+    })?;
+    if json {
+        print!("{}", crate::print::json(&result, super::style(call.output)));
+    } else {
+        print!(
+            "{}",
+            crate::print::verification(&result, super::style(call.output))
+        );
+    }
+    Ok(if result.recovery.is_some_and(|r| r.complete) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(5)
+    })
+}
+
 /// `dev discover ROOT`: every file the daemon's discovery walk finds with
 /// ROOT as home, newest first, one line each (one JSON object with
 /// `--json`). It opens no archive and needs no daemon.

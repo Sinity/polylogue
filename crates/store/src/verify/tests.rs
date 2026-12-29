@@ -589,3 +589,76 @@ fn verifies_the_prose_index_and_reports_damage() {
     let found = verify_index(&pool, &mut |_| Ok(())).unwrap();
     assert_eq!(kinds(&found), [ProblemKind::Database], "{found:?}");
 }
+
+#[test]
+fn an_external_original_needs_its_whole_revision_even_when_split() {
+    use crate::pack::{Exporter, External, PackWriter, Record};
+    use polylogue_model::BlobHash;
+
+    let stored = Stored::new();
+    let paths = stored.archive.paths();
+    let pack = paths.home().join("outside.pack");
+    let mut writer = PackWriter::create(&pack, &paths.scratch_dir()).unwrap();
+    writer
+        .record(&Record::External(External {
+            input: "outside".into(),
+            origin: "test-bytes".into(),
+            hash: Some(BlobHash::of(b"first and second")),
+            length: 16,
+            reason: "ordinary backup".into(),
+        }))
+        .unwrap();
+    writer
+        .finish(
+            Exporter {
+                archive: "elsewhere".into(),
+                build: "fixture".into(),
+                at: 1,
+            },
+            vec![],
+            vec![],
+        )
+        .unwrap();
+    stored
+        .archive
+        .import_pack(stored.writer.archive(), &pack, &|| Ok(()))
+        .unwrap();
+    let check = || restored(paths.home(), None).unwrap();
+    let missing = check();
+    assert!(!missing.recovery.unwrap().complete);
+    assert_eq!(missing.problems[0].subject, "outside");
+    stored.store("outside", 0, b"first ");
+    assert!(!check().recovery.unwrap().complete);
+    stored.store("outside", 6, b"and second");
+    let closed = check();
+    assert_eq!(closed.problems, []);
+    assert!(closed.recovery.unwrap().complete);
+    stored.edit("UPDATE pack SET complete=0");
+    assert_eq!(kinds(&check()), [ProblemKind::Incomplete]);
+}
+
+#[test]
+fn a_newer_cut_must_still_hold_the_earlier_values() {
+    let stored = two_inputs();
+    stored.writer.flush().unwrap();
+    let paths = stored.archive.paths();
+    let before = tempfile::tempdir().unwrap();
+    let old = crate::paths::HomePaths::of(before.path());
+    std::fs::create_dir(old.archive_dir()).unwrap();
+    for file in crate::schema::ARCHIVE_FILES {
+        let conn = rusqlite::Connection::open(file.schema.path(paths)).unwrap();
+        conn.execute("VACUUM INTO ?1", [file.schema.path(&old).to_str().unwrap()])
+            .unwrap();
+    }
+    let check = || restored(paths.home(), Some(before.path())).unwrap();
+    stored.store("later", 0, b"new evidence");
+    let later = check();
+    assert_eq!(later.problems, []);
+    assert!(later.recovery.unwrap().complete);
+    assert_eq!(later.counts.inputs, 3);
+    stored.edit("UPDATE input SET origin='another' WHERE id='whole'");
+    let changed = check();
+    assert!(!changed.recovery.unwrap().complete);
+    assert_eq!(kinds(&changed), [ProblemKind::Lost]);
+    assert_eq!(changed.problems[0].subject, "inputs.input");
+}

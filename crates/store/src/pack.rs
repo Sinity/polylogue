@@ -13,7 +13,7 @@ mod graph;
 mod import;
 mod records;
 mod rows;
-mod vectors;
+pub(crate) mod vectors;
 mod writer;
 
 pub(crate) use authored::admit;
@@ -27,6 +27,15 @@ pub use records::{
     Run, Step, StepBytes, Vector, VectorFailure,
 };
 pub use writer::PackWriter;
+
+/// The manifest retained at admission, addressed by the pack ID.
+pub(crate) fn manifest(
+    conn: &rusqlite::Connection,
+    blobs: &crate::blobs::Blobs,
+    id: polylogue_model::BlobHash,
+) -> crate::Result<Manifest> {
+    container::canonical(&crate::blobs::read(conn, blobs, &id)?, "manifest")
+}
 
 /// Whether the file at `path` starts as a pack does. A damaged pack still
 /// does, and its import says what is wrong with it. Only a regular file is

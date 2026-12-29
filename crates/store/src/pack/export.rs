@@ -501,8 +501,7 @@ impl Export<'_> {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut omissions = stated.to_vec();
         for id in packs {
-            let manifest = crate::blobs::read(self.inputs, blobs, &id)?;
-            let manifest: super::Manifest = canonical(&manifest, "manifest")?;
+            let manifest = super::manifest(self.inputs, blobs, id)?;
             for omission in manifest.omissions {
                 if !omissions.contains(&omission) {
                     omissions.push(omission);

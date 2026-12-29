@@ -12,6 +12,9 @@
 //! ordered by input and number, so that a manifest computed independently
 //! from another copy of the same inputs can be compared byte for byte.
 
+mod recovery;
+pub use recovery::{Recovery, restored};
+
 use crate::ConnExt as _;
 use crate::row::{Rows as _, Statement, row};
 use crate::{ReadPool, Result, StoreError};
@@ -183,6 +186,8 @@ pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
 /// What one verification found.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Verification {
+    /// Absent for an index-only check.
+    pub recovery: Option<Recovery>,
     /// Row counts in one consistent read, taken before the bytes are read.
     pub counts: Counts,
     /// Elapsed milliseconds including waits for foreground work.
@@ -289,6 +294,12 @@ pub struct Problem {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ProblemKind {
+    /// An imported pack, parent, referenced record or original is missing.
+    Incomplete,
+    /// An old durable row is absent or has changed after a restart.
+    Lost,
+    /// A file or row belongs to another cut or has invalid contents.
+    InvalidRecord,
     /// Stored bytes differ from the committed digest or the blob's name, or
     /// cannot be read.
     BlobBytes,
@@ -364,7 +375,12 @@ pub fn verify(
         let _checking: crate::activity::ActivityGuard =
             crate::activity::doing("checking archive rows");
         pace(&|| ())?;
-        rows(pool, &mut found)?
+        let reader = pool.reader()?;
+        let conn = reader.conn()?;
+        for ProblemRow { subject, detail } in conn.all(&ProblemRow::BODIES_MISSING, [])? {
+            found.problem(ProblemKind::BodyMissing, subject, detail);
+        }
+        rows(conn, &reader.archive().paths, &mut found)?
     };
     found.timings.rows_ms = elapsed_ms(rows_started);
     crate::log!(
@@ -377,7 +393,11 @@ pub fn verify(
     databases(pool, &mut found, false)?;
     found.timings.databases_ms = elapsed_ms(pages_started);
     let blobs_started = Instant::now();
-    blob_bytes(pool, blobs.root(), last_blob, &mut found, pace)?;
+    blob_bytes(blobs.root(), last_blob, &mut found, pace, |first, last| {
+        pool.reader()?
+            .conn()?
+            .all(&BlobRow::BATCH, params![first, last, BLOB_BATCH])
+    })?;
     found.timings.blobs_ms = elapsed_ms(blobs_started);
     crate::log!(
         info,
@@ -393,6 +413,7 @@ pub fn verify(
         found.timings.manifest_ms = Some(ms);
         crate::log!(info, "hashed archive revision manifest in {ms} ms");
     }
+    found.finish();
     Ok(found)
 }
 
@@ -403,9 +424,12 @@ fn count(n: i64) -> u64 {
 }
 
 /// Counts, per-class counts, counters and extent structure, in one read.
-fn rows(pool: &ReadPool, found: &mut Verification) -> Result<Option<i64>> {
-    let reader = pool.reader()?;
-    let conn = reader.conn()?;
+fn rows(
+    conn: &rusqlite::Connection,
+    paths: &crate::paths::HomePaths,
+    found: &mut Verification,
+) -> Result<Option<i64>> {
+    recovery::records(conn, paths, found)?;
     let one = |sql: &str| -> Result<i64> { conn.scalar(sql, []) };
     found.counts = Counts {
         inputs: count(one("SELECT count(*) FROM inputs.input")?),
@@ -458,7 +482,6 @@ fn rows(pool: &ReadPool, found: &mut Verification) -> Result<Option<i64>> {
             ProblemKind::RevisionUncovered,
             &ProblemRow::UNCOVERED_REVISIONS,
         ),
-        (ProblemKind::BodyMissing, &ProblemRow::BODIES_MISSING),
     ] {
         for ProblemRow { subject, detail } in conn.all(statement, [])? {
             found.problem(kind, subject, detail);
@@ -509,7 +532,7 @@ fn databases(pool: &ReadPool, found: &mut Verification, index_only: bool) -> Res
         reader.archive().paths.clone()
     };
     let vectors = paths.vectors_db();
-    if !index_only && vectors.try_exists()? {
+    if !index_only {
         let conn = rusqlite::Connection::open_with_flags(
             &vectors,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -525,6 +548,10 @@ fn databases(pool: &ReadPool, found: &mut Verification, index_only: bool) -> Res
         let attached = rusqlite::Connection::open_in_memory()?;
         crate::source::attach(&attached, &paths, &[crate::source::ArchiveSchema::Vectors])?;
         schema_check(&attached, &crate::schema::VECTORS, found)?;
+        if found.databases.last().is_some_and(|db| db.result == ["ok"]) {
+            attached.execute_batch("BEGIN")?;
+            recovery::vectors(&attached, found)?;
+        }
     }
     Ok(())
 }
@@ -621,11 +648,11 @@ fn quick_check(
 /// descriptor against the catalog's sizes, its encoded bytes against the
 /// committed digest and, for a plain blob, its decoded bytes against its name.
 fn blob_bytes(
-    pool: &ReadPool,
     root: &Path,
     last_blob: Option<i64>,
     found: &mut Verification,
     pace: &mut PaceFn<'_>,
+    mut read: impl FnMut(i64, i64) -> Result<Vec<BlobRow>>,
 ) -> Result<()> {
     let _checking: crate::activity::ActivityGuard =
         crate::activity::doing("checking archive blobs");
@@ -635,12 +662,7 @@ fn blob_bytes(
     };
     let mut first = i64::MIN;
     loop {
-        let batch = {
-            let reader = pool.reader()?;
-            reader
-                .conn()?
-                .all(&BlobRow::BATCH, params![first, last_blob, BLOB_BATCH])?
-        };
+        let batch = read(first, last_blob)?;
         let Some(last) = batch.last() else {
             return Ok(());
         };
@@ -682,6 +704,21 @@ fn blob_bytes(
                         "catalog size {size} stored {stored_size}; descriptor size {} stored {}",
                         extent.decoded_len, extent.len
                     ),
+                );
+                continue;
+            }
+            if let Some(recovery) = &found.recovery
+                && !recovery.segments.get(&extent.segment).is_some_and(|end| {
+                    extent
+                        .offset
+                        .checked_add(extent.len)
+                        .is_some_and(|limit| limit <= *end)
+                })
+            {
+                found.problem(
+                    ProblemKind::BlobCatalog,
+                    hex::encode(&hash),
+                    "outside the committed segment",
                 );
                 continue;
             }

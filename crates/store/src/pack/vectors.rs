@@ -325,7 +325,7 @@ pub(super) fn placeless(record: &Record) -> Record {
 
 /// Every record of vectors.db `wanted` answers for, each time with the bytes
 /// of one blob of values, which are empty for records that name none.
-pub(super) fn export(
+pub(crate) fn export(
     conn: &Connection,
     wanted: impl Fn(&Record) -> Result<bool>,
     mut write: impl FnMut(&[u8], Vec<Record>) -> Result<()>,

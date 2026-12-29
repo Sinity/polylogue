@@ -370,7 +370,7 @@ impl Record {
     }
 
     /// The blob ranges it names, and the blobs it names whole.
-    pub(super) fn blobs(&self) -> (&[Extent], Option<BlobHash>) {
+    pub(crate) fn blobs(&self) -> (&[Extent], Option<BlobHash>) {
         match self {
             Self::Entry(entry) => (
                 entry.step.bytes().map_or(&[][..], |bytes| &bytes.extents),
@@ -394,7 +394,7 @@ impl Record {
     }
 
     /// Refuses what this record alone shows to be wrong.
-    pub(super) fn check(&self, name: &str) -> Result<()> {
+    pub(crate) fn check(&self, name: &str) -> Result<()> {
         match self {
             Self::Entry(entry) => entry.check(name),
             Self::Member(member) => bytes_of(&member.path_b64, name).map(drop),

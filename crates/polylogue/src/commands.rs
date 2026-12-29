@@ -428,6 +428,12 @@ pub static COMMANDS: &[Command] = &[
         ..cli(CommandRunner::Local(&Local(crate::cli::schema::diff)))
     },
     Command {
+        name: "dev verify",
+        examples: &["polylogue dev verify /home/op/restored --json"],
+        help: "Check a stopped archive without an index or daemon, optionally against an earlier copy",
+        ..cli(CommandRunner::Local(&Local(local::verify)))
+    },
+    Command {
         name: "dev discover",
         examples: &["polylogue dev discover /home/op --json"],
         help: "List every file the daemon's discovery finds with ROOT as home, newest first, without an archive or daemon",
