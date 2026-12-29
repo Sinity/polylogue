@@ -34,7 +34,7 @@ impl From<PreparedBytes> for PreparedBody {
 }
 
 impl PreparedBody {
-    pub fn push(&mut self, next: PreparedBytes) {
+    pub(crate) fn push(&mut self, next: PreparedBytes) {
         self.whole = self.parts.is_empty().then(|| next.hash());
         self.parts.push(next);
     }
