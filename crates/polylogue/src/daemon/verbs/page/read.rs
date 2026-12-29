@@ -75,13 +75,8 @@ pub(crate) fn read(
     check(&step)?;
     let mut request = crate::daemon::verbs::read::request_for(step, printed(reference))?;
     let context = call.context()?;
-    let deadline = context
-        .invocation()
-        .accepted_request()
-        .map_or(Default::default(), |r| r.deadline);
-    // Earlier steps may have changed the page: only this read starts again.
-    let page = render(&mut request, reference, call, &context, deadline);
-    super::super::presentation::restarting(page, &request, &context, deadline)
+    let page = render(&mut request, reference, call, &context);
+    super::super::read::restarting(page, &mut request, &context)
 }
 
 fn render(
@@ -89,7 +84,6 @@ fn render(
     reference: &RevisionReference,
     call: &Call<'_>,
     context: &Context,
-    deadline: command_surface::Deadline,
 ) -> Result<StepDone, Failure> {
     let reader = call.reader()?;
     // A page read at a past position shows the page, its slots and the
@@ -206,21 +200,14 @@ fn render(
         version: Some(version(&reader, &shown, &slots, &unreadable, as_of)?),
     };
     let contents = request.options.view == View::Contents;
-    super::super::presentation::render(
-        request,
-        &reader,
-        context,
-        deadline,
-        listing,
-        |index, evaluation| {
-            if let Some(slot) = slots.get(index) {
-                item(&reader, evaluation, call.limit, slot, as_of, contents)
-            } else {
-                let (slot, error) = &unreadable[index - slots.len()];
-                Ok(unreadable_item(slot, error))
-            }
-        },
-    )
+    super::super::presentation::render(request, &reader, context, listing, |index, evaluation| {
+        if let Some(slot) = slots.get(index) {
+            item(&reader, evaluation, call.limit, slot, as_of, contents)
+        } else {
+            let (slot, error) = &unreadable[index - slots.len()];
+            Ok(unreadable_item(slot, error))
+        }
+    })
 }
 
 /// What a page's cursor rests on: its record, its slots in order and the
