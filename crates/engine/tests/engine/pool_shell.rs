@@ -26,6 +26,13 @@ mod sys {
     pub(crate) use shuttle::thread::JoinHandle;
     use std::cell::Cell;
 
+    pub(crate) fn during(_: &(&'static str, String), part: impl FnOnce() -> bool) -> bool {
+        part()
+    }
+
+    pub(crate) fn give_way() {}
+    pub(crate) fn report_panic(_: &str) {}
+
     pub(crate) fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         mutex
             .lock()
@@ -176,6 +183,7 @@ impl Tasks {
             long: false,
             // Every fifth keeps what it made until it is answered.
             keeps: id % 5 == 4,
+            doing: ("script", id.to_string()),
             work: Box::new(Counted {
                 parts: 1 + id % 3,
                 panics,
@@ -531,6 +539,7 @@ fn a_task_that_can_run_goes_to_an_idle_worker_while_another_is_being_ended() {
             rank: Rank::New(n),
             long: false,
             keeps: false,
+            doing: ("long", n.to_string()),
             work,
             lost: Box::new(|_| {}),
         };
