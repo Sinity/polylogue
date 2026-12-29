@@ -1527,8 +1527,9 @@ impl IndexWriterThread {
     /// status names the read open longest ([`crate::timing::oldest_read`]). A
     /// commit made while the log was copied leaves only what it wrote for the
     /// next copy, which therefore holds everything back for a moment, from
-    /// [`log_copy::ALL_HELD`] to [`log_copy::ALL_HELD_MOST`]: small files captured one after another are all
-    /// waited for, and would overtake every copy. After the limit's `hold`
+    /// [`log_copy::ALL_HELD`] to [`log_copy::ALL_HELD_MOST`]: small files
+    /// captured one after another are all waited for, and would overtake every
+    /// copy. After the limit's `hold`
     /// the writer goes on and says why.
     fn after_log_copy(&mut self, done: log_copy::Copied) {
         if done.busy {
@@ -1575,6 +1576,8 @@ impl IndexWriterThread {
             }
         };
         let truncated = kept.is_none();
+        self.all_held
+            .copy_ended(kept, done.waited_for_reader, std::time::Instant::now());
         match kept {
             Some(kept) => self.log_kept.add(kept),
             None => self.log_kept = log_copy::KeptCounts::default(),
@@ -1589,7 +1592,6 @@ impl IndexWriterThread {
         self.copied_bytes = log;
         if truncated {
             self.log_hold_spent = false;
-            self.all_held.log_truncated();
         }
         if !truncated
             && !self.log_hold_spent

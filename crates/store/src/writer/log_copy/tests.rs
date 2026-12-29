@@ -205,25 +205,59 @@ fn the_warning_counts_each_reason_apart() {
     );
 }
 
-/// How long a copy and its sync take is up to the drive, so a hold that was
-/// too short is followed by one twice as long, until the log is truncated.
+/// How long a copy and its sync take is up to the drive, so a hold that ended
+/// before its copy is followed by one twice as long, until the log is
+/// truncated.
 #[test]
-fn a_hold_on_every_write_doubles_until_the_log_is_truncated() {
-    let start = Instant::now();
+fn a_hold_doubles_when_its_copy_took_longer() {
+    let second = Duration::from_secs(1);
+    let mut now = Instant::now();
     let mut held = AllHeld::default();
-    assert!(!held.holds(start));
     let mut lengths = Vec::new();
-    for _ in 0..7 {
-        held.begin(start);
-        lengths.push(held.until.unwrap().duration_since(start).as_millis());
+    for _ in 0..5 {
+        held.begin(now);
+        let until = held.until.unwrap();
+        lengths.push((until - now).as_millis());
         // Writes it held have not gone on: no second hold catches them.
-        held.begin(start + Duration::from_secs(60));
-        assert!(held.holds(start));
-        assert!(!held.holds(start + ALL_HELD_MOST));
+        held.begin(until + second);
+        assert!(held.holds(now) && !held.holds(until));
         held.end();
+        now = until + second;
+        held.copy_ended(Some(Kept::Written), false, now);
     }
-    assert_eq!(lengths, [500, 1_000, 2_000, 4_000, 8_000, 16_000, 16_000]);
-    held.log_truncated();
-    held.begin(start);
-    assert_eq!(held.until, Some(start + Duration::from_millis(500)));
+    assert_eq!(lengths, [500, 1_000, 2_000, 4_000, 4_000]);
+    held.copy_ended(None, false, now);
+    held.begin(now);
+    assert_eq!(held.until, Some(now + ALL_HELD));
+}
+
+/// A minute in which a reader stops copies short, stays on the end of the
+/// log or keeps a copy waiting, and commits overtake others in time.
+#[test]
+fn a_reader_never_lengthens_a_hold() {
+    let ms = Duration::from_millis;
+    let start = Instant::now();
+    let mut now = start;
+    let mut held = AllHeld::default();
+    while now < start + Duration::from_secs(60) {
+        for (kept, waited, took) in [
+            (Kept::Written, true, ms(1_900)),
+            (Kept::Reader, true, ms(2_000)),
+            (Kept::ReaderAtEnd, false, ms(700)),
+            (Kept::Batch, false, ms(100)),
+            (Kept::Reader, false, ms(20)),
+        ] {
+            held.begin(now);
+            assert_eq!(held.until, Some(now + ALL_HELD));
+            now += took;
+            held.copy_ended(Some(kept), waited, now);
+            if matches!(kept, Kept::Reader | Kept::ReaderAtEnd) {
+                assert!(!held.holds(now), "{kept:?}");
+            }
+            held.end();
+            // A copy no write was held for says nothing of the hold.
+            now += ms(900);
+            held.copy_ended(Some(Kept::Written), false, now);
+        }
+    }
 }

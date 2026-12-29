@@ -28,9 +28,10 @@
 //! minute it goes on and logs why. A copy a commit overtook leaves only what
 //! that commit wrote: the next copy holds back every write for a moment, so that
 //! captures that never pause cannot overtake each copy. The moment is
-//! [`ALL_HELD`] and doubles with every copy overtaken again, up to
-//! [`ALL_HELD_MOST`], until the log is truncated: how long a copy and its sync
-//! take is up to the drive.
+//! [`ALL_HELD`]. It doubles, up to [`ALL_HELD_MOST`], each time it ended before
+//! the copy it was for did: how long a copy and its sync take is up to the
+//! drive. Holding writes gains nothing against a reader, so a copy that one
+//! kept waiting or stopped short never lengthens it and ends it at once.
 //! The writer counts copies a reader cut
 //! short, truncations a reader refused, the largest log a batch left and the
 //! time it held work back. Each full-text file's thread copies and
@@ -149,12 +150,16 @@ fn run(conn: &Connection, started: &Receiver<bool>, queue: &WriterQueue) {
 const RETRY: Duration = Duration::from_millis(50);
 
 /// How long the first copy after an overtaken one holds a write somebody
-/// waits for. A copy that needs longer lets it go on, and the next holds for
-/// twice as long.
+/// waits for. If the copy needs longer, the write goes on and the next hold
+/// lasts twice as long.
 pub(super) const ALL_HELD: Duration = Duration::from_millis(500);
 
-/// The longest a write somebody waits for is held for the log at a time.
-pub(super) const ALL_HELD_MOST: Duration = Duration::from_secs(16);
+/// The longest a write somebody waits for is held for the log at a time. The
+/// copy it is held for has little to write: what came in during the copy
+/// before. A drive that needs longer than this for that lets the log grow
+/// until a copy is faster or the writes pause, which is better than an answer
+/// that takes longer still.
+pub(super) const ALL_HELD_MOST: Duration = Duration::from_secs(4);
 
 /// The hold on every write while a copy makes good one a commit overtook.
 #[derive(Debug, Clone, Copy)]
@@ -163,6 +168,8 @@ pub(super) struct AllHeld {
     /// have gone on, and no new hold begins before: no write is caught by
     /// two of them.
     pub until: Option<Instant>,
+    /// Until when the copy under way was to have every write held.
+    for_copy: Option<Instant>,
     /// How long the next one lasts.
     next: Duration,
 }
@@ -171,6 +178,7 @@ impl Default for AllHeld {
     fn default() -> Self {
         Self {
             until: None,
+            for_copy: None,
             next: ALL_HELD,
         }
     }
@@ -180,7 +188,7 @@ impl AllHeld {
     pub(super) fn begin(&mut self, now: Instant) {
         if self.until.is_none() {
             self.until = Some(now + self.next);
-            self.next = (self.next * 2).min(ALL_HELD_MOST);
+            self.for_copy = self.until;
         }
     }
 
@@ -193,9 +201,21 @@ impl AllHeld {
         self.until = None;
     }
 
-    /// The log is empty again: the next hold is as short as the first.
-    pub(super) fn log_truncated(&mut self) {
-        self.next = ALL_HELD;
+    /// A copy ended at `now` and `kept` kept the log, or nothing did.
+    pub(super) fn copy_ended(&mut self, kept: Option<Kept>, waited_for_reader: bool, now: Instant) {
+        let held_until = self.for_copy.take();
+        match kept {
+            None => self.next = ALL_HELD,
+            Some(Kept::Written | Kept::Batch) => {
+                if !waited_for_reader && held_until.is_some_and(|until| until <= now) {
+                    self.next = (self.next * 2).min(ALL_HELD_MOST);
+                }
+            }
+            Some(Kept::Reader | Kept::ReaderAtEnd) => {
+                self.until = self.until.map(|until| until.min(now));
+            }
+            Some(Kept::Failed) => {}
+        }
     }
 }
 
@@ -206,6 +226,8 @@ pub(super) struct Copied {
     /// wait ended: the log was copied only up to what that reader sees, and
     /// it cannot start over until the reader has moved on.
     pub busy: bool,
+    /// It waited for such a reader, whether or not that one then moved on.
+    pub waited_for_reader: bool,
     /// Frames in the log.
     pub log: u64,
     /// Frames in the log now copied into the index.
@@ -275,6 +297,7 @@ pub(super) fn copy(conn: &Connection, wait: Duration) -> Result<Copied> {
     // PASSIVE can copy a committed prefix alongside an open write batch.
     // It reports success even when readers kept it short of the end.
     let started = Instant::now();
+    let mut waited_for_reader = false;
     loop {
         let (busy, log, frames) =
             conn.query_row("PRAGMA main.wal_checkpoint(PASSIVE)", [], |row| {
@@ -286,6 +309,7 @@ pub(super) fn copy(conn: &Connection, wait: Duration) -> Result<Copied> {
             })?;
         let copied = Copied {
             busy: busy != 0 || frames < log,
+            waited_for_reader,
             log: u64::try_from(log).unwrap_or(0),
             frames: u64::try_from(frames).unwrap_or(0),
         };
@@ -293,6 +317,7 @@ pub(super) fn copy(conn: &Connection, wait: Duration) -> Result<Copied> {
         if !copied.busy || left.is_zero() {
             return Ok(copied);
         }
+        waited_for_reader = true;
         std::thread::sleep(left.min(RETRY));
     }
 }
