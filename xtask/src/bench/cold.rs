@@ -1664,7 +1664,7 @@ pub fn run(
     let poll = Duration::from_secs(args.poll_seconds);
     let mut missed = 0;
     let mut failure = None;
-    let outcome = loop {
+    let mut outcome = loop {
         let remaining = timeout.saturating_sub(started.elapsed());
         if remaining.is_zero() {
             break "timeout";
@@ -1793,11 +1793,13 @@ pub fn run(
         }
     };
     let end_seconds = started.elapsed().as_secs_f64();
-    let idle = (outcome == "completed" && args.idle_seconds > 0).then(|| {
-        let before = unit.accounting();
-        thread::sleep(Duration::from_secs(args.idle_seconds));
-        unit.accounting().since(before)
-    });
+    let mut idle = None;
+    if outcome == "completed" && args.idle_seconds > 0 {
+        idle = unit.left_alone(Duration::from_secs(args.idle_seconds));
+        if idle.is_none() {
+            outcome = "daemon_exited";
+        }
+    }
     stop.store(true, Ordering::Relaxed);
     // Close the measurement window before requesting shutdown. Finish any
     // probe already in flight on the serving daemon and keep its result.
