@@ -1020,6 +1020,7 @@ mod reader_fidelity;
 mod assistant;
 #[cfg(target_os = "linux")]
 mod attachments;
+mod hosted_sessions;
 mod import_outcomes;
 
 mod python;

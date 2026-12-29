@@ -742,7 +742,7 @@ impl Binder<'_> {
                 position: span.start,
             });
         }
-        if let Some(url) = polylogue_model::session_url(text) {
+        if let Some(url) = polylogue_model::session_url_reference(text) {
             return Ok(Filter::SessionUrl { url, span });
         }
         if text.starts_with("http://") || text.starts_with("https://") {

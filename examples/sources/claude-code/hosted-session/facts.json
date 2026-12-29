@@ -1,0 +1,126 @@
+{
+  "message_attributes": [
+    "entrypoint",
+    "prompt_source"
+  ],
+  "sessions": [
+    {
+      "id": "claude-code:0c5b1f7e-4d21-5a63-8b90-1f2e3d4c5b6a",
+      "kind": "main",
+      "title": "Fix the date parser",
+      "messages": [
+        {
+          "id": "claude-code:h-u1",
+          "role": "user",
+          "at": "2026-03-04T08:00:01.25Z",
+          "parent": null,
+          "text": "Fix the date parser.",
+          "attributes": {
+            "entrypoint": "remote",
+            "prompt_source": "sdk"
+          }
+        },
+        {
+          "id": "claude-code:h-t1",
+          "role": "system",
+          "at": "2026-03-04T08:00:01.3Z",
+          "parent": "claude-code:h-u1",
+          "text": "Attribution for commits: https://claude.ai/code/session_01SyntheticHostedDemo01",
+          "attributes": {}
+        },
+        {
+          "id": "claude-code:h-a1",
+          "role": "assistant",
+          "at": "2026-03-04T08:00:03.5Z",
+          "parent": "claude-code:h-t1",
+          "text": "I will look at the parser.",
+          "attributes": {
+            "entrypoint": "remote"
+          },
+          "calls": [
+            {
+              "name": "Bash",
+              "command": "cat src/date.rs",
+              "result": {
+                "outcome": "ok",
+                "text": "fn parse() {}"
+              }
+            }
+          ]
+        },
+        {
+          "id": "claude-code:h-u2",
+          "role": "user",
+          "at": "2026-03-04T08:00:05Z",
+          "parent": "claude-code:h-a1",
+          "text": "",
+          "attributes": {
+            "entrypoint": "remote"
+          }
+        },
+        {
+          "id": "claude-code:h-a3",
+          "role": "assistant",
+          "at": "2026-03-04T08:00:09Z",
+          "parent": "claude-code:h-u2",
+          "text": "The parser now accepts ISO dates.",
+          "attributes": {
+            "entrypoint": "remote"
+          }
+        }
+      ]
+    }
+  ],
+  "events": [
+    {
+      "session": "claude-code:0c5b1f7e-4d21-5a63-8b90-1f2e3d4c5b6a",
+      "kind": "queue",
+      "at": "2026-03-04T08:00:00Z"
+    },
+    {
+      "session": "claude-code:0c5b1f7e-4d21-5a63-8b90-1f2e3d4c5b6a",
+      "kind": "queue",
+      "at": "2026-03-04T08:00:00.1Z"
+    },
+    {
+      "session": "claude-code:0c5b1f7e-4d21-5a63-8b90-1f2e3d4c5b6a",
+      "kind": "attachment",
+      "at": "2026-03-04T08:00:01.3Z"
+    },
+    {
+      "session": "claude-code:0c5b1f7e-4d21-5a63-8b90-1f2e3d4c5b6a",
+      "kind": "session_url",
+      "at": "2026-03-04T08:00:01.3Z"
+    },
+    {
+      "session": "claude-code:0c5b1f7e-4d21-5a63-8b90-1f2e3d4c5b6a",
+      "kind": "last_prompt",
+      "at": null
+    }
+  ],
+  "directories": [
+    {
+      "path": "/home/user/demo",
+      "at": "2026-03-04T08:00:01.25Z",
+      "until": "2026-03-04T08:00:09Z",
+      "was": {
+        "inside": {}
+      }
+    }
+  ],
+  "counts": {
+    "records": 11,
+    "used": {
+      "assistant": 3,
+      "attachment": 1,
+      "custom-title": 1,
+      "last-prompt": 1,
+      "queue-operation": 2,
+      "user": 2
+    },
+    "skipped": {},
+    "unreadable": {
+      "?: malformed JSON: EOF while parsing a string at line 1 column 78": 1
+    }
+  }
+}

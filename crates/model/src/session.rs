@@ -227,5 +227,15 @@ pub fn session_url(text: &str) -> Option<String> {
     (!id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric())).then(|| address.to_owned())
 }
 
+/// The page a written address names: as [`session_url`] reads it, or with the
+/// ID as a cloud session's environment spells it (`cse_ID`), which names the
+/// same page. No transcript is known to state that spelling.
+pub fn session_url_reference(text: &str) -> Option<String> {
+    session_url(text).or_else(|| {
+        let id = text.strip_prefix("https://claude.ai/code/cse_")?;
+        session_url(&format!("https://claude.ai/code/session_{id}"))
+    })
+}
+
 #[cfg(test)]
 mod tests;

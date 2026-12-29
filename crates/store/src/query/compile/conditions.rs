@@ -702,11 +702,16 @@ impl<'a> Compiler<'a> {
     }
 
     /// `column` is the ID of the one session that states it has the page.
+    /// The transcripts of a session's agents repeat its page, so they count
+    /// only where no main session states it.
     fn declared_url(&mut self, column: &str, url: &str) -> String {
+        let main = polylogue_model::SessionKind::Main.as_str();
         let of = |url: &str| {
             format!(
                 "SELECT us.id FROM session_url u JOIN session us ON us.pk = u.session_pk \
-                 WHERE u.url = {url}"
+                 WHERE u.url = {url} AND (us.kind = '{main}' OR NOT EXISTS(\
+                 SELECT 1 FROM session_url mu JOIN session ms ON ms.pk = mu.session_pk \
+                 WHERE mu.url = {url} AND ms.kind = '{main}'))"
             )
         };
         self.check_id(IdCheck {

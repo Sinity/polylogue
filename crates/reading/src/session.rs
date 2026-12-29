@@ -17,6 +17,7 @@ use polylogue_model::Reason;
 use polylogue_model::{MessageId, Reference, SessionId, bundle::Record, read::*};
 use polylogue_store::Reader;
 use polylogue_store::requests::{RequestAttribution, ShapeEvidence};
+use polylogue_store::selection::ProviderPage;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -360,9 +361,13 @@ pub(super) fn figures(
     });
     figures.push(Figure {
         name: "url".into(),
-        value: Reader::conversation_url(session).map_or(ValueState::NotApplicable, |url| {
-            ValueState::known(url.into())
-        }),
+        value: match reader.provider_page(session)? {
+            ProviderPage::Known(url) => ValueState::known(url.into()),
+            ProviderPage::None => ValueState::NotApplicable,
+            ProviderPage::Pending => ValueState::Unknown {
+                reason: Some("the session's summary is pending".into()),
+            },
+        },
         unit: None,
     });
     Ok(figures)
