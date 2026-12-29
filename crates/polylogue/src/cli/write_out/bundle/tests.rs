@@ -112,6 +112,60 @@ fn bundle_selection_keeps_repeated_occurrences_when_records_are_deduplicated() {
         references
     );
 }
+/// A file of the bundle links to the files of the sessions it can open, and
+/// leaves the command for one that is not in it.
+#[test]
+fn rendered_files_link_to_the_sessions_beside_them() {
+    let open = |id: &str| ItemKind::Indicator {
+        time: None,
+        indicator: IndicatorKind::Compacted,
+        text: String::new(),
+        expand: Some(Box::new(ReadyCall {
+            request: command_surface::RunnableRequest::new(
+                "rows",
+                serde_json::json!({"selection": format!("session:codex:{id}"),
+                    "steps": [{"verb": "read"}]}),
+                "open",
+            ),
+        })),
+    };
+    for (format, extension) in [(Format::Markdown, "md"), (Format::Html, "html")] {
+        let root = tempfile::tempdir().unwrap();
+        let destination = root.path().join("bundle");
+        let mut sink = Bundle::new(&destination, begin(), format).unwrap();
+        let mut first = session("first");
+        let ReadRecord::Original { parts, .. } = &mut first else {
+            unreachable!("a session is an original record")
+        };
+        for id in ["a/../b", "elsewhere"] {
+            parts.push(ReadPart::Item(ReadItem {
+                source: Source::record("session:codex:first"),
+                kind: open(id),
+            }));
+        }
+        sink.push(first).unwrap();
+        sink.push(session("a/../b")).unwrap();
+        sink.finish(complete(2)).unwrap();
+
+        assert!(
+            destination
+                .join(format!("codex/a%2F%2E%2E%2Fb.{extension}"))
+                .is_file()
+        );
+        let url = format!("codex/a%252F%252E%252E%252Fb.{extension}");
+        let page =
+            fs::read_to_string(destination.join(format!("codex/first.{extension}"))).unwrap();
+        let index = fs::read_to_string(destination.join(format!("index.{extension}"))).unwrap();
+        let link = |url: &str| match format {
+            Format::Html => format!("href=\"{url}\""),
+            _ => format!("]({url})"),
+        };
+        assert!(page.contains(&link(&format!("../{url}"))), "{page}");
+        assert!(index.contains(&link(&url)), "{index}");
+        assert!(page.contains("session:codex:elsewhere"), "{page}");
+        assert!(!page.contains("elsewhere."), "{page}");
+    }
+}
 #[test]
 fn bundle_formats_pin_inventory_and_keep_source_records() {
     for format in [Format::Json, Format::Jsonl, Format::Markdown, Format::Html] {

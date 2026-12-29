@@ -182,11 +182,17 @@ pub(crate) fn markdown(text: &str) -> Markup {
 /// stream does not, so it cannot promise a forward link to another session.
 /// Repeated readings share the first heading's fragment.
 #[derive(Default)]
-pub struct Export {
+pub struct Export<'a> {
     sessions: std::collections::HashMap<String, std::cell::Cell<bool>>,
+    /// Sessions written to other files of the same export.
+    pub(crate) files: Option<&'a SessionFiles>,
 }
 
-impl Export {
+/// The file of each session of an export, as a URL relative to the files
+/// that link to it, by its reference.
+pub type SessionFiles = std::collections::BTreeMap<String, String>;
+
+impl<'a> Export<'a> {
     pub(crate) fn from_header(header: &ReadHeader) -> Self {
         use polylogue_model::bundle::BundleSelection;
         if header.view.takes_message_range()
@@ -201,11 +207,12 @@ impl Export {
         Self::default()
     }
 
-    pub(crate) fn sessions<'a>(ids: impl Iterator<Item = &'a polylogue_model::SessionId>) -> Self {
+    pub(crate) fn sessions<'s>(ids: impl Iterator<Item = &'s polylogue_model::SessionId>) -> Self {
         Self {
             sessions: ids
                 .map(|id| (format!("session:{id}"), std::cell::Cell::new(false)))
                 .collect(),
+            files: None,
         }
     }
 
@@ -214,19 +221,25 @@ impl Export {
         (!self.sessions.get(&target)?.replace(true)).then_some(target)
     }
 
-    fn link(&self, call: &ReadyCall) -> Option<String> {
+    /// Where the export itself holds what `call` reads.
+    pub(crate) fn link(&self, call: &ReadyCall) -> Option<String> {
         let request = &call.request;
         let selection = request.arguments.get("selection")?.as_str()?;
         let [step] = request.arguments.get("steps")?.as_array()?.as_slice() else {
             return None;
         };
-        (request.operation == "rows"
-            && step["verb"] == "read"
-            && request.cursor.is_none()
-            && step.get("cursor").is_none()
-            && step.get("fixed_run").is_none()
-            && self.sessions.contains_key(selection))
-        .then(|| format!("#{}", encode_url_component(selection)))
+        if request.operation != "rows"
+            || step["verb"] != "read"
+            || request.cursor.is_some()
+            || step.get("cursor").is_some()
+            || step.get("fixed_run").is_some()
+        {
+            return None;
+        }
+        if self.sessions.contains_key(selection) {
+            return Some(format!("#{}", encode_url_component(selection)));
+        }
+        self.files?.get(selection).cloned()
     }
 }
 
@@ -236,7 +249,7 @@ pub(crate) struct Rendering<'a> {
     pub zone: &'a jiff::tz::TimeZone,
     pub commands: Option<&'a OperationDeclarations>,
     /// Only the web reader can navigate live routes or use scripted controls.
-    pub export: Option<&'a Export>,
+    pub export: Option<&'a Export<'a>>,
 }
 
 impl Rendering<'_> {
@@ -438,7 +451,7 @@ fn card(card: &Card, rendering: &Rendering<'_>) -> Result<Markup, Failure> {
         Card::Delegation { card } => { h3 { "→ " (&card.child) } dl { dt { "Objective" } dd { (value(&card.objective)) } dt { "Result" } dd { (value(&card.result)) } dt { "Duration (ms)" } dd { (value(&card.duration_ms)) } dt { "Cost" } dd { (value(&card.cost)) } dt { "Result use" } dd { (value(&card.result_use)) } } p { "Retries: " (card.retries.join(", ")) } @if let Some(call)=&card.open { (ready(call, rendering)?) } },
     } } })
 }
-impl Export {
+impl Export<'_> {
     /// A script-free fragment with only local reading links.
     pub fn item(
         &self,
