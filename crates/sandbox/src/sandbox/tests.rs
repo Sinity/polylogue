@@ -20,14 +20,13 @@ fn a_sandbox_replaces_every_inherited_variable() {
     let text = String::from_utf8(output.stdout).unwrap();
     let values: BTreeMap<&str, &str> = text.lines().filter_map(|l| l.split_once('=')).collect();
     let path = format!("/run/sandbox/harnesses:{}", std::env::var("PATH").unwrap());
-    let listen = sandbox.listen().to_string();
     assert_eq!(
         values,
         BTreeMap::from([
             ("HOME", "/run/sandbox/home"),
             ("LANG", "C.UTF-8"),
             ("PATH", path.as_str()),
-            ("POLYLOGUE_LISTEN", listen.as_str()),
+            ("POLYLOGUE_LISTEN", "127.0.0.1:0"),
             ("TMPDIR", "/run/sandbox/tmp"),
             ("XDG_CACHE_HOME", "/run/sandbox/cache"),
             ("XDG_CONFIG_HOME", "/run/sandbox/config"),
@@ -39,12 +38,10 @@ fn a_sandbox_replaces_every_inherited_variable() {
 }
 
 #[test]
-fn a_sandbox_names_a_loopback_port_and_writes_one_deployment() {
+fn a_sandbox_writes_one_deployment() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let sandbox = Sandbox::new(dir.path()).unwrap();
-    assert!(sandbox.listen().ip().is_loopback());
-    assert_ne!(sandbox.listen().port(), 0);
     sandbox.create_directories().unwrap();
     let runtime = std::fs::metadata(dir.path().join("runtime")).unwrap();
     assert_eq!(runtime.permissions().mode() & 0o777, 0o700);

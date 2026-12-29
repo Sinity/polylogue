@@ -34,11 +34,10 @@ hashed-blobs = { git = "https://github.com/Sinity/polylogue-sinex-common", branc
 indexmap = { version = "2", features = ["serde"] }
 jiff = { version = "0.2", features = ["serde", "tzdb-bundle-always"] }
 memchr = { version = "2" }
-notify = { version = "8" }
 num-traits = { version = "0.2", default-features = false, features = ["std"] }
 once_cell = { version = "1" }
 percent-encoding = { version = "2" }
-proc-macro2 = { version = "1", features = ["span-locations"] }
+proc-macro2 = { version = "1" }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 query-language = { git = "https://github.com/Sinity/polylogue-sinex-common", branch = "master", default-features = false, features = ["conformance"] }
 quote = { version = "1" }
@@ -46,7 +45,6 @@ rand = { version = "0.10" }
 rand_core = { version = "0.6", default-features = false, features = ["std"] }
 regex-automata = { version = "0.4", default-features = false, features = ["hybrid", "meta", "nfa", "perf", "std", "unicode"] }
 regex-syntax = { version = "0.8" }
-rusqlite = { version = "0.40", features = ["backup", "blob", "bundled", "fallible_uint", "hooks", "trace", "vtab", "window"] }
 rustix = { version = "1", features = ["event", "net", "process", "pty", "termios"] }
 schemars = { version = "1", features = ["chrono04", "uuid1"] }
 serde = { version = "1", features = ["alloc", "derive", "rc"] }
@@ -55,7 +53,6 @@ serde_json = { version = "1", features = ["arbitrary_precision", "float_roundtri
 smallvec = { version = "1", default-features = false, features = ["const_new"] }
 stable_deref_trait = { version = "1" }
 syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
-syn-f595c2ba2a3f28df = { package = "syn", version = "2", features = ["extra-traits", "full", "visit", "visit-mut"] }
 tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time", "tracing"] }
 tokio-util = { version = "0.7", features = ["codec", "io", "rt"] }
 toml_datetime = { version = "1", features = ["serde"] }
@@ -71,7 +68,7 @@ cc = { version = "1", default-features = false, features = ["parallel"] }
 hashbrown = { version = "0.17", default-features = false, features = ["default-hasher", "inline-more"] }
 indexmap = { version = "2", features = ["serde"] }
 memchr = { version = "2" }
-proc-macro2 = { version = "1", features = ["span-locations"] }
+proc-macro2 = { version = "1" }
 quote = { version = "1" }
 serde = { version = "1", features = ["alloc", "derive", "rc"] }
 serde_core = { version = "1", features = ["alloc", "rc"] }
@@ -87,10 +84,14 @@ futures-channel = { version = "0.3" }
 getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "client-proxy", "http1", "server", "service"] }
+libc = { version = "0.2" }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "xdp"] }
 mio = { version = "1", features = ["net", "os-ext"] }
 rustix = { version = "1", default-features = false, features = ["stdio"] }
 sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
+
+[target.x86_64-unknown-linux-gnu.build-dependencies]
+libc = { version = "0.2" }
 
 ### END HAKARI SECTION

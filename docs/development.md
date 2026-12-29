@@ -12,7 +12,7 @@ The local merge check builds in a fresh target inside the job's scratch director
 
 ## While writing
 
-Type-check a package and its tests with `cargo xtask compile -p PACKAGE --tests` (`compile` on a job runner). Run the tests you write or change with `cargo xtask test -p PACKAGE --lib -E 'test(NAME)'` (`focused`). Use `focused -- --workspace` for the whole suite. Use `--test NAME` for an integration target or `-p polylogue --lib` for the application's unit tests. The default targets are those marked for testing, including opted-in examples. Each package declares the features its tests need in its dev dependencies. Declare shared dependency features in `[workspace.dependencies]` and run `cargo xtask gen` after changing dependencies or features.
+Type-check a package and its tests with `cargo xtask compile -p PACKAGE --tests` (`compile` on a job runner). Run the tests you write or change with `cargo xtask test -p PACKAGE --lib -E 'test(NAME)'` (`focused`). Use `focused -- --workspace` for the whole suite. Use `--test NAME` for an integration target or `-p polylogue --lib` for the application's unit tests. The default targets are those marked for testing, including opted-in examples. Each package declares the features its tests need in its dev dependencies. Enable devkit’s CLI, benchmark and server features only in xtask so sandbox consumers need only the daemon helpers. Declare shared dependency features in `[workspace.dependencies]` and run `cargo xtask gen` after changing dependencies or features.
 
 On this host, start cold tests with `focused` and cold type checks with `compile`. They share warm verification checkouts. For a custom compiler invocation use `exec --snapshot`. Use live `exec` only for an already warm local target or a required ignored override. For example, in a dedicated worktree with a warm incremental target run
 
@@ -26,7 +26,7 @@ The benchmark driver uses testkit’s daemon client and activity encoder. Keep t
 
 For store unit tests use `cargo xtask test -p polylogue-store --lib`. These use the child-process helpers in `polylogue-sandbox` without building the engine or a second copy of the store. Run the public query compiler cases with `cargo xtask test -p polylogue-store-contract --test contract`. The query integration cases use archives built through the engine and share its test binary. Run them with `cargo xtask test -p polylogue-engine --test engine -E 'test(/^store::/)'`.
 
-A changed file outside a package selects the tests whose sources name it, such as `include_str!("../../../README.md")` or `../../docs` joined to the manifest directory. A changed data file there also selects every other test, unless a package declares under `package.metadata.devkit.read-by-tests` in its manifest which tests read it. The check verifies declared reader names against the reported tests in each selected package, including filtered and ignored cases.
+A changed file outside a package selects the tests whose sources name it, such as `include_str!("../../../README.md")` or `../../docs` joined to the manifest directory. A changed data file there also selects every other test, unless a package declares under `package.metadata.devkit.read-by-tests` in its manifest which tests read it. The check verifies declared reader names against the reported tests in each selected package, including filtered and ignored cases. It uses the original inventory even after a test failure. A failed reader check rules out a host retry.
 
 For related edits, combine cases in a warm checkout, for example `cargo xtask test -p polylogue-store --lib -E 'test(first_case) | test(second_case)'`. For quick feedback, a recent pass on a nearby revision can justify skipping a rerun after an unrelated edit. The [landing queue](#landing) checks the combined tree.
 
@@ -46,6 +46,9 @@ operation names alongside the declarations.
 
 `cargo xtask check` runs formatting, generated file checks, quick Nix checks,
 schema history, extension installation and checks, Clippy and the Rust suite.
+A failed validation, including a denied lint, leaves the check failed while
+independent steps and tests continue. A compilation error stops the build.
+Standalone `lint` still stops at the first failure.
 The schema check compares an ordinary commit to its first parent and checks
 each transition in a staged batch. Run it in a checkout with Git history.
 Use `--changed` or `--base REF` to narrow the Rust tests while developing.
@@ -73,9 +76,16 @@ workspace-hack, schema history and any package checks. It skips
 quick Nix and extension checks only for nonempty diffs confined to Rust
 files under `crates/` and `xtask/` and
 Markdown under `docs/`. It builds the affected test targets and runs the affected safety
-cases selected by `MERGE_TESTS` in `xtask/src/main.rs`. These cover archive
+cases selected by `merge_tests` in `xtask/src/main.rs`. These cover archive
 integrity, faults, schema changes, activation and recovery. Keep new safety
-suites in that selection. When only Markdown under `docs/` changes and the
+suites in that selection. Changes to the settings catalog or its cases in
+`crates/polylogue/src/tests.rs` check that each key affects its consumer.
+Changes to the agent manual or the command and protocol declarations that
+supply it check how many whole session titles fit beside the manual in the
+startup brief. The same check runs for changes to `brief.rs`,
+`brief/directory.rs`, `brief/fit.rs` or `brief/tests.rs` in that crate.
+
+When only Markdown under `docs/` changes and the
 only affected tests read CLI and MCP examples at runtime, the merge check
 skips their build. The safety filter would exclude both after compilation.
 Other readers and mixed changes retain normal selection. Scheduled master CI runs
@@ -132,8 +142,8 @@ path from a second terminal to read the conversation, or open the printed web
 address. Reuse `"$dev_root"` to keep the archive and inputs across restarts. The printed `archive:` line is the archive the started daemon reports serving. The root's `config/polylogue/polylogue.toml` is written only when missing; if one already there sends the daemon to another archive, a `note:` line under it says which file, why, and the `archive = ` line that serves the root's own.
 Omit `--root` for a temporary archive removed on shutdown. The sandbox passes
 through `PATH`, clears the rest of the inherited environment, and sets
-`HOME`, the XDG directories and `TMPDIR` under the root. It chooses a free
-web port. Use a fresh root and the printed CLI to keep source discovery and
+`HOME`, the XDG directories and `TMPDIR` under the root. The daemon binds an ephemeral
+loopback port and reports its URL in the banner and `runtime.json`. Use a fresh root and the printed CLI to keep source discovery and
 client requests within the temporary deployment. The
 `cargo_xtask_run_serves_its_scratch_archive_and_stops_with_its_daemon`
 scenario exercises this launcher with `--binary` and a parent environment

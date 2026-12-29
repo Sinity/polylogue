@@ -170,6 +170,15 @@ impl Report {
     /// The reason this variant is rejected, when it is the one named.
     /// `operation` is the series of the real one.
     pub(crate) fn rejected_for(&self, fails: Fails, operation: &Report) -> Option<String> {
+        // An interrupted or unmeasured control proves nothing, even when
+        // another size had the intended defect.
+        if self
+            .problems
+            .iter()
+            .any(|problem| !matches!(problem, Problem::Grows { .. } | Problem::WrongAnswer { .. }))
+        {
+            return None;
+        }
         match fails {
             Fails::Grows(named) => self.problems.iter().find_map(|problem| {
                 let grows = matches!(problem, Problem::Grows { cost, .. } if *cost == named);
@@ -205,7 +214,8 @@ impl Report {
             .iter()
             .map(|&(cost, growth)| {
                 json!({"cost": cost, "expected_exponent": growth.exponent(),
-                       "exponent": last_exponent(&self.samples, cost)})
+                       "exponent": last_exponent(&self.samples, cost),
+                       "curve": self.samples.windows(2).map(|pair| last_exponent(pair, cost)).collect::<Vec<_>>()})
             })
             .collect();
         json!({
@@ -217,9 +227,17 @@ impl Report {
 
     /// Writes `<dir>/<family>.json` whole or not at all: a run that is
     /// killed leaves none.
-    pub(crate) fn write(&self, dir: &Path, rejected: &[(String, String)], accepted: &[String]) {
+    pub(crate) fn write(
+        &self,
+        dir: &Path,
+        expected: &[&str],
+        rejected: &[(String, String)],
+        accepted: &[String],
+    ) {
         let mut value = self.to_json();
+        value["executable"] = json!(std::env::current_exe().expect("growth test executable"));
         value["controls"] = json!({
+            "expected": expected,
             "rejected": rejected.iter().map(|(name, why)| json!({"name": name, "why": why})).collect::<Vec<_>>(),
             "accepted": accepted,
         });
