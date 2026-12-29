@@ -840,10 +840,12 @@ fn watch_ignores_baseline_and_fires_once_per_logical_session() {
     );
     fixture.pause_notices();
     let d = &fixture.daemon;
+    // Ask for both physical rows. The default listing already groups
+    // forks and would hide a missing logical-root lookup in the evaluator.
     let response = crate::test_daemon::Call::new(
         "rows",
         json!({
-            "selection":"sessions","steps":[{"verb":"save","name":"new-sessions","watch":true}]
+            "selection":"sessions where physical:true","steps":[{"verb":"save","name":"new-sessions","watch":true}]
         }),
     )
     .by_operator()
