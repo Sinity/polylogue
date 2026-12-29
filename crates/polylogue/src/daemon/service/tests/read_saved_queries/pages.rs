@@ -200,7 +200,7 @@ fn saved_query_stream_emits_history_records_before_selected_rows() {
     d.pause_notices();
     save(&d.daemon, "stream-focus", "focus", "sessions", false);
     let expected = read(&d.daemon, "query:focus");
-    let request = crate::daemon::verbs::read::request_for(
+    let mut request = crate::daemon::verbs::read::request_for(
         crate::protocol::steps::ReadStep {
             delivery: ReadDelivery::Stream,
             format: Some("jsonl".into()),
@@ -216,8 +216,14 @@ fn saved_query_stream_emits_history_records_before_selected_rows() {
     let operation = d.daemon.operation_context(&actor).unwrap();
     let reader = d.daemon.reads.reader().unwrap();
     let mut bytes = Vec::new();
-    polylogue_reading::stream(&reader, d.daemon.as_ref(), &request, &operation, &mut bytes)
-        .unwrap();
+    polylogue_reading::stream(
+        &reader,
+        d.daemon.as_ref(),
+        &mut request,
+        &operation,
+        &mut bytes,
+    )
+    .unwrap();
     let records = std::str::from_utf8(&bytes)
         .unwrap()
         .split("\n\n")

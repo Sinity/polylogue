@@ -222,7 +222,7 @@ pub(crate) fn stream(
         items,
         output,
     )?;
-    Ok(crate::protocol::read(footer, &missing))
+    Ok(crate::protocol::read(footer, &missing, &[], false))
 }
 
 fn plain_view() -> polylogue_model::read::View {

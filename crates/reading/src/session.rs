@@ -884,26 +884,20 @@ pub(super) fn page(
     request: &ReadRequest,
     operation: &Arc<crate::operation::Context>,
     scope: Scope,
+    (opened, key): super::PageStart<'_>,
 ) -> Result<(ReadPage, Vec<polylogue_model::user::SeenMark>, Reference), Error> {
     let (_, _, digest) = super::page_terms(request);
-    let key = super::cursor_seal(reader)?;
-    let opened = request
-        .cursor
-        .as_deref()
-        .map(|text| {
-            let opened = PageCursor::open(text, &key).map_err(super::cursor_failure)?;
-            opened
-                .check(&request.target, &digest)
-                .map_err(super::cursor_failure)?;
-            Ok::<_, Error>(opened)
-        })
-        .transpose()?;
+    if let Some(opened) = opened {
+        opened
+            .check(&request.target, &digest)
+            .map_err(super::cursor_failure)?;
+    }
     let mut reading = SessionReading::open(
         reader,
         request,
         operation,
         scope,
-        opened.as_ref(),
+        opened,
         Neighbours::default(),
         None,
     )?;
@@ -918,7 +912,7 @@ pub(super) fn page(
         operation,
         &reading,
         header,
-        (opened.as_ref(), &key),
+        (opened, key),
     )?;
     Ok((page, marks, reading.addressed))
 }

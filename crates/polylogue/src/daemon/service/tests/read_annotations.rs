@@ -962,7 +962,7 @@ pub(super) fn context_stream(
     Vec<polylogue_model::bundle::Record>,
     ReadFooter,
 ) {
-    let request = polylogue_reading::ReadRequest {
+    let mut request = polylogue_reading::ReadRequest {
         start: Default::default(),
         references: None,
         accepted_question: None,
@@ -982,7 +982,8 @@ pub(super) fn context_stream(
     let operation = d.operation_context(&actor).unwrap();
     let reader = d.reads.reader().unwrap();
     let mut bytes = Vec::new();
-    let complete = polylogue_reading::stream(&reader, d, &request, &operation, &mut bytes).unwrap();
+    let complete =
+        polylogue_reading::stream(&reader, d, &mut request, &operation, &mut bytes).unwrap();
     let frames = command_surface::SseDecoder::new().push(&bytes).unwrap();
     assert_eq!(frames.first().unwrap().event, "begin");
     assert_eq!(frames.last().unwrap().event, "complete");
@@ -1128,7 +1129,7 @@ fn context_stream_stops_on_scope_reset_and_cancellation_before_source_frames() {
             polylogue_reading::stream(
                 &reader,
                 d.daemon.as_ref(),
-                &polylogue_reading::ReadRequest {
+                &mut polylogue_reading::ReadRequest {
                     start: Default::default(),
                     references: None,
                     accepted_question: None,

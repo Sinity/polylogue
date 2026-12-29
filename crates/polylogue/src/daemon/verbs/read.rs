@@ -265,12 +265,9 @@ pub(crate) fn page(
     } else if history.is_some() && matches!(request.references.as_deref(), Some([_, _, ..])) {
         request.fixed_run = Some(polylogue_reading::operation::new_run_id());
     }
-    polylogue_reading::resolve_start(&reader, &context, &mut request)
-        .map_err(|error| failure(error, &request, context.invocation().accepted_request()))?;
-    let request = polylogue_reading::with_alternates(&reader, call.daemon, request.clone())
-        .map_err(|error| failure(error, &request, context.invocation().accepted_request()))?;
-    let (page, marks) = polylogue_reading::page(&reader, call.daemon, &request, &context, history)
-        .map_err(|error| failure(error, &request, context.invocation().accepted_request()))?;
+    let (page, marks) =
+        polylogue_reading::page(&reader, call.daemon, &mut request, &context, history)
+            .map_err(|error| failure(error, &request, context.invocation().accepted_request()))?;
     use polylogue_model::authorship::Channel;
     if !historical_transcript
         && !marks.is_empty()
@@ -291,28 +288,8 @@ pub(crate) fn page(
     let empty = page.document.footer.shown == 0
         && page.document.footer.coverage.is_empty()
         && matches!(&page.document.header.kind, HeaderKind::Query { .. });
-    let mut answer = crate::protocol::read(page, &pending);
-    if !missing.is_empty() {
-        answer.outcome = match answer.outcome {
-            command_surface::Outcome::Ok(value) | command_surface::Outcome::Empty(value) => {
-                command_surface::Outcome::Degraded { value, missing }
-            }
-            command_surface::Outcome::Degraded {
-                value,
-                missing: mut notes,
-            } => {
-                notes.extend(missing);
-                command_surface::Outcome::Degraded {
-                    value,
-                    missing: notes,
-                }
-            }
-            error => error,
-        };
-    } else if empty {
-        if let command_surface::Outcome::Ok(value) = answer.outcome {
-            answer.outcome = command_surface::Outcome::Empty(value);
-        }
+    let mut answer = crate::protocol::read(page, &pending, &missing, empty);
+    if empty && missing.is_empty() {
         answer.envelope.notes.push("no rows matched".into());
     }
     Ok(answer)
@@ -392,22 +369,11 @@ pub(crate) fn stream(
 ) -> Result<Answer<ReadFooter>, Failure> {
     let reader = call.reader()?;
     polylogue_store::read::limit::ReadLimit::set_stage("read resolve");
-    polylogue_reading::resolve_start(&reader, context, &mut request)
-        .map_err(|error| failure(error, &request, context.invocation().accepted_request()))?;
-    let request = polylogue_reading::with_alternates(&reader, call.daemon, request.clone())
-        .map_err(|error| failure(error, &request, context.invocation().accepted_request()))?;
     let missing = call.daemon.missing(&reader)?;
-    let footer = polylogue_reading::stream(&reader, call.daemon, &request, context, output)
+    let footer = polylogue_reading::stream(&reader, call.daemon, &mut request, context, output)
         .map_err(|error| failure(error, &request, context.invocation().accepted_request()))?;
     let empty = footer.counts.is_empty() && footer.coverage.is_empty();
-    let mut answer = crate::protocol::read(footer, &missing);
-    if empty {
-        answer.outcome = match answer.outcome {
-            command_surface::Outcome::Ok(footer) => command_surface::Outcome::Empty(footer),
-            outcome => outcome,
-        };
-    }
-    Ok(answer)
+    Ok(crate::protocol::read(footer, &missing, &[], empty))
 }
 
 fn reference_names(request: &ReadRequest) -> Vec<String> {

@@ -14,7 +14,21 @@ fn explained(d: &TestDaemon, selection: &str) -> Value {
 }
 
 #[test]
-fn a_file_whose_new_bytes_wait_for_capture_is_the_step_named_for_its_session() {
+fn explanations_agree_while_capture_is_held() {
+    check("stored");
+}
+
+#[test]
+fn explanations_agree_while_summaries_are_held() {
+    check("summary");
+}
+
+#[test]
+fn explanations_agree_while_search_is_held() {
+    check("search_text");
+}
+
+fn check(step: &str) {
     let d = test_daemon::start("a question about wombats");
     let named = "session:claude-code:s1";
     let current = explained(&d, named);
@@ -29,7 +43,20 @@ fn a_file_whose_new_bytes_wait_for_capture_is_the_step_named_for_its_session() {
 
     let added = polylogue_testkit::claude_user("u2", "s1", "and one about quolls");
     fault::clear();
-    fault::arm("capture.writer_taken", "s1.jsonl", Action::Hold, 0, 1);
+    let writer = d.daemon.writer();
+    let commits = writer.completion_commits();
+    let pause = match step {
+        "summary" => Some(writer.pause_summary_for_test()),
+        "stored" => {
+            fault::arm("capture.writer_taken", "s1.jsonl", Action::Hold, 0, 1);
+            None
+        }
+        "search_text" => {
+            fault::arm("search.before_apply", "", Action::Hold, 0, 1);
+            None
+        }
+        _ => unreachable!(),
+    };
     let release = fault::ReleaseOnDrop;
     std::fs::OpenOptions::new()
         .append(true)
@@ -37,10 +64,24 @@ fn a_file_whose_new_bytes_wait_for_capture_is_the_step_named_for_its_session() {
         .unwrap()
         .write_all(added.as_bytes())
         .unwrap();
-    fault::wait_held();
+    if let Some(summary) = &pause {
+        summary.wait().unwrap();
+        writer.finish_search().unwrap();
+    } else {
+        fault::wait_held();
+        if step == "search_text" {
+            // Search and summaries publish independently. Let only the
+            // summary catch up before asking which step is behind.
+            while writer.summaries_pending().unwrap() != 0 {
+                commits
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap();
+            }
+        }
+    }
     let held = explained(&d, named);
     let session = &held["sessions"][0];
-    assert_eq!(session["behind"], json!(["stored"]), "{held}");
+    assert_eq!(session["behind"], json!([step]), "{held}");
     let queries = [
         "sessions where id:claude-code:s1 | sort by last_active desc",
         "messages where session:claude-code:s1 quolls",
@@ -52,14 +93,16 @@ fn a_file_whose_new_bytes_wait_for_capture_is_the_step_named_for_its_session() {
             "{query}"
         );
     }
-    let stored = before["stored"].as_u64().unwrap();
-    assert_eq!(session["files"][0]["stored"], stored, "{held}");
-    assert_eq!(
-        session["files"][0]["on_disk"],
-        stored + added.len() as u64,
-        "{held}"
-    );
-
+    if step == "stored" {
+        let stored = before["stored"].as_u64().unwrap();
+        assert_eq!(session["files"][0]["stored"], stored, "{held}");
+        assert_eq!(
+            session["files"][0]["on_disk"],
+            stored + added.len() as u64,
+            "{held}"
+        );
+    }
+    drop(pause);
     drop(release);
     d.wait_for(|status| status["store"]["messages"] == 2 && status["store"]["search_pending"] == 0);
     fault::clear();

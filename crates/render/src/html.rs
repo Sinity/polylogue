@@ -1,5 +1,5 @@
 //! Maud fragments shared by the web reader and script-free HTML exports.
-use crate::encode::value_text;
+use crate::encode::{attachment_notes, value_text};
 use crate::live;
 use command_surface::{Failure, FailureKind, OperationDeclarations};
 use maud::{Markup, PreEscaped, html};
@@ -312,14 +312,6 @@ fn ready(call: &ReadyCall, rendering: &Rendering<'_>) -> Result<Markup, Failure>
     )
 }
 /// The notes after an attachment's description, shared with the text encoders.
-fn attachment_notes(
-    supplied_by: &ValueState<String>,
-    availability: &ValueState<String>,
-) -> Vec<String> {
-    let mut notes = Vec::new();
-    crate::encode::attachment_notes(supplied_by, availability, |note| notes.push(note));
-    notes
-}
 fn edit(edit: &EditView) -> Markup {
     html! { section class="edit" { h3 { (&edit.path) } p { (crate::encode::edit_status(edit)) } pre { (value_text(&edit.diff)) } } }
 }

@@ -2,22 +2,22 @@
 use super::*;
 use polylogue_store::selection::SelectionRow;
 
-pub(crate) enum Rows<'a> {
-    Selection(&'a ReadSelection<'a>),
-    SavedQuery(&'a ReadSelection<'a>, &'a crate::saved_query::SavedQuery),
+pub(super) enum Rows<'a> {
+    Selection(&'a CompiledTarget<'a>),
     Object(&'a ReadRecord, ReadRecordKind),
 }
 
 impl Rows<'_> {
     pub(crate) fn history(&self) -> Option<&crate::saved_query::SavedQuery> {
         match self {
-            Self::SavedQuery(_, history) => Some(history),
+            Self::Selection(compiled) => compiled.history,
             _ => None,
         }
     }
 }
 
-pub(crate) struct RowStart {
+pub(super) struct RowStart {
+    pub history_seed: Option<polylogue_model::BlobHash>,
     pub row: Option<OrderPosition>,
     pub place: Option<ItemPlace>,
     /// Where a row read as a session resumes, and its accepted start.
@@ -26,11 +26,27 @@ pub(crate) struct RowStart {
     pub direction: ReadDirection,
 }
 
+impl RowStart {
+    pub(super) fn first(history_seed: Option<polylogue_model::BlobHash>) -> Self {
+        Self {
+            history_seed,
+            row: None,
+            place: None,
+            within: None,
+            session_read: None,
+            direction: ReadDirection::After,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn visit_rows(
+pub(super) fn visit_rows(
     reader: &Reader<'_>,
     rows: &Rows<'_>,
-    rendering: &Rendering<'_>,
+    services: &impl ReadServices,
+    request: &ReadRequest,
+    operation: &Arc<Context>,
+    object_facts: Option<&LayoutFacts>,
     start: &RowStart,
     places: &mut Places,
     footer: &mut ReadFooter,
@@ -41,10 +57,19 @@ pub(crate) fn visit_rows(
             "a row reading continues forward or backward only",
         ));
     }
+    let rendering = &Rendering {
+        assess_method: &|method| services.assess_method(reader, operation, method),
+        check_claim: &|check| services.check_claim(reader, operation, check),
+        ready_attachment: &|at| services.attachment_call(reader, at),
+        request,
+        operation,
+        page: request.delivery == ReadDelivery::Page,
+        object_facts,
+        history_seed: start.history_seed,
+    };
     let backwards = start.direction == ReadDirection::Before;
     let (selection, history) = match rows {
-        Rows::Selection(selection) => (*selection, None),
-        Rows::SavedQuery(selection, history) => (*selection, Some(*history)),
+        Rows::Selection(compiled) => (compiled.selection, compiled.history),
         Rows::Object(record, kind) => {
             let at = SelectionLocator {
                 row: start.place.map_or(0, |place| place.selection.row),
@@ -66,7 +91,7 @@ pub(crate) fn visit_rows(
             let empty_facts = LayoutFacts::default();
             let layout = layout_facts::Layout {
                 attachments: None,
-                options: rendering.options,
+                options: &request.options,
                 facts: rendering.object_facts.unwrap_or(&empty_facts),
                 selected: &selected,
                 ready_attachment: rendering.ready_attachment,
@@ -128,7 +153,7 @@ pub(crate) fn visit_rows(
                 .is_some_and(|at| at.values != row.position.values);
         first = false;
         if moved {
-            return Err(missing_row(rendering.target));
+            return Err(missing_row(&request.target));
         }
         Ok(())
     };
@@ -155,7 +180,7 @@ pub(crate) fn visit_rows(
             .current
             .as_ref()
             .map(|own| own.rows[0].position.clone())
-            .ok_or_else(|| missing_row(rendering.target))?;
+            .ok_or_else(|| missing_row(&request.target))?;
         selection.visit(
             reader,
             polylogue_store::read::VisitFrom::Before(&row),
@@ -182,7 +207,7 @@ pub(crate) fn visit_rows(
             Ok(flow(keep))
         })?;
         if first && !in_history && start.place.is_some() {
-            return Err(missing_row(rendering.target));
+            return Err(missing_row(&request.target));
         }
     }
     keep = keep && walk.advance(None)?;
@@ -398,7 +423,7 @@ struct Walk<'a, 'pool, 'read, 'emit> {
 impl<'a, 'pool> Walk<'a, 'pool, '_, '_> {
     fn group(&self, row: SelectionRow) -> Result<Group, Error> {
         let scope = if self.rendering.request.delivery != ReadDelivery::Bundle
-            && self.rendering.options.view.takes_message_range()
+            && self.rendering.request.options.view.takes_message_range()
             && let Some(target) = &row.target
         {
             session::reference_scope(self.reader, target.reference())?
@@ -455,7 +480,7 @@ impl<'a, 'pool> Walk<'a, 'pool, '_, '_> {
         before: Option<(MessageId, MessageId)>,
         after: Option<(MessageId, MessageId)>,
     ) -> Result<bool, Error> {
-        if self.rendering.options.view == View::Context
+        if self.rendering.request.options.view == View::Context
             && matches!(self.selection, ReadSelection::Query { .. })
         {
             return Err(Error::invalid_query(
@@ -464,7 +489,7 @@ impl<'a, 'pool> Walk<'a, 'pool, '_, '_> {
         }
         let start = self.start.take();
         if start.is_some_and(|start| start.place.is_some() && start.within.is_none()) {
-            return Err(missing_row(self.rendering.target));
+            return Err(missing_row(&self.rendering.request.target));
         }
         let target = row
             .target
@@ -528,14 +553,14 @@ impl<'a, 'pool> Walk<'a, 'pool, '_, '_> {
     fn visit_records(&mut self, row: &SelectionRow) -> Result<bool, Error> {
         let start = self.start.take();
         if start.is_some_and(|start| start.within.is_some()) {
-            return Err(missing_row(self.rendering.target));
+            return Err(missing_row(&self.rendering.request.target));
         }
         let place = start.and_then(|start| start.place);
         self.places.begin(RowPlace {
             row: Some(row.position.clone()),
             ..Default::default()
         });
-        let options = self.rendering.options;
+        let options = &self.rendering.request.options;
         let at = self.places.at(
             0,
             ReadRecordLocator {
@@ -563,7 +588,7 @@ impl<'a, 'pool> Walk<'a, 'pool, '_, '_> {
                 polylogue_store::measure::time::session_intervals(self.reader, &id.to_string())?;
             intervals.sort_by_key(|v| std::cmp::Reverse(v.duration_ms()));
             if place.is_some_and(|p| p.selection != at || p.item >= intervals.len() as u64) {
-                return Err(missing_row(self.rendering.target));
+                return Err(missing_row(&self.rendering.request.target));
             }
             let mut items = intervals.into_iter().enumerate();
             while let Some((index, interval)) = if self.backwards {
@@ -604,7 +629,7 @@ impl<'a, 'pool> Walk<'a, 'pool, '_, '_> {
             // A committed session also exports its original metadata.
             let Some(commit) = commit else {
                 if place.is_some_and(|place| place.selection != at || place.item != 0) {
-                    return Err(missing_row(self.rendering.target));
+                    return Err(missing_row(&self.rendering.request.target));
                 }
                 return (self.emit)(Emission::Item(
                     at,
@@ -734,7 +759,7 @@ impl<'a, 'pool> Walk<'a, 'pool, '_, '_> {
         mut facts: LayoutFacts,
     ) -> Result<bool, Error> {
         let (reader, rendering) = (self.reader, self.rendering);
-        let options = rendering.options;
+        let options = &rendering.request.options;
         if options.view == View::Raw
             && let records::SelectedRecord::Original(original) = &record
             && let polylogue_model::bundle::Record::Document(row) = original.as_ref()
@@ -744,12 +769,18 @@ impl<'a, 'pool> Walk<'a, 'pool, '_, '_> {
                 .push(documents::raw_record(reader, &row.document.id)?);
         }
         if let records::SelectedRecord::Original(original) = &record {
-            layout_facts::present(reader, original, &mut facts, options, rendering.alternates)?;
+            layout_facts::present(
+                reader,
+                original,
+                &mut facts,
+                options,
+                &rendering.request.alternates,
+            )?;
             if options.annotations() {
                 if !matches!(options.view, View::Raw) {
                     super::authored::observations(
                         reader,
-                        rendering.at,
+                        rendering.operation.invocation().at,
                         original,
                         &mut facts,
                         rendering,
@@ -759,7 +790,7 @@ impl<'a, 'pool> Walk<'a, 'pool, '_, '_> {
                     reader,
                     original,
                     &mut facts,
-                    rendering.at,
+                    rendering.operation.invocation().at,
                     options.annotation_at(),
                 )?;
             }

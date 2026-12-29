@@ -40,8 +40,6 @@ pub(crate) struct ShownEntries<'r, 'c> {
     spans: Vec<Span>,
     total: u64,
     physical: Vec<usize>,
-    #[cfg(test)]
-    windows: std::cell::Cell<(usize, usize)>,
 }
 
 /// Rows read per window at first; later windows of one page read more.
@@ -61,8 +59,6 @@ impl<'r, 'c> ShownEntries<'r, 'c> {
             spans: Vec::new(),
             total: 0,
             physical: Vec::new(),
-            #[cfg(test)]
-            windows: Default::default(),
         };
         for &(part, start, end) in &runs.spans {
             if start >= end {
@@ -253,15 +249,6 @@ impl<'r, 'c> ShownEntries<'r, 'c> {
                     window,
                     |class| profile.shows(class),
                 )?;
-                #[cfg(test)]
-                {
-                    let (calls, bytes) = self.windows.get();
-                    let size: usize = rows
-                        .iter()
-                        .map(|r| serde_json::to_vec(&r.entry).unwrap().len())
-                        .sum();
-                    self.windows.set((calls + 1, bytes + size));
-                }
                 window = (window * 2).min(256);
                 let Some(last) = rows.last() else { break };
                 if forward {

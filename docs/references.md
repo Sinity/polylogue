@@ -32,7 +32,7 @@ Designs not built are in [unbuilt.md](unbuilt.md#references).
 | `delivery:<id>` | one delivery of a brief, message or notice to a session ([agent-context.md](agent-context.md#deliveries)) |
 | `file:<path>@<commit>` | a file at a commit, read through git |
 | `file:<path>@<commit>#L<a>-L<b>`, `file:<path>@<commit>#L<a>` | lines a to b, or line a, of a file at a commit, both ends included (`file:src/parse.rs@4e1d2c9#L40-L58`) |
-| `file:<path>#L<n>` | line n of a file as the archive's captured edits left it; a relative path is under `here`. `read --view trace` names the tool call that last wrote it ([reading.md](reading.md#views)) |
+| `file:<path>#L<n>` | line n of a recorded Git object read. `read --view trace` gives the revision and matching edits where available. A match alone cannot establish the last writer ([reading.md](reading.md#views)) |
 | `repo:<name>`, `cwd:<path>` | a repository, a working directory; used as scopes |
 | `url:<absolute URL>` | an outside page, stored as text; reading the reference never fetches it |
 | `sinex:<kind>/<id>` | a Sinex object in the shared global form, for example `sinex:ev/<event id>`. Sinex owns its kinds and identities ([Sinex query](https://github.com/Sinity/sinex/blob/master/docs/query.md)); Polylogue resolves it through Sinex's API when Sinex is reachable and shows it `unavailable` otherwise |

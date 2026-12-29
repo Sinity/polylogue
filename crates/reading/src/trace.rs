@@ -107,6 +107,7 @@ pub(super) fn page(
     request: &ReadRequest,
     operation: &Arc<Context>,
     history: Option<HistorySlot>,
+    start: super::PageStart<'_>,
 ) -> Result<ReadPage, Error> {
     prepare(
         reader,
@@ -124,6 +125,7 @@ pub(super) fn page(
                 request,
                 operation,
                 &rows::Rows::Object(&record, ReadRecordKind::Presentation),
+                start,
                 snapshot,
                 header,
                 digest,

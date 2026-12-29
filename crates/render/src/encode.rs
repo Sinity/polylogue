@@ -64,8 +64,13 @@ pub struct Encoder<'a, W: Write> {
     working_copy: bool,
 }
 impl<'a, W: Write> Encoder<'a, W> {
+    /// A ready call as the command the reader runs.
     fn call_text(&self, call: &ReadyCall) -> io::Result<String> {
-        follow_up_text(self.options, call)
+        let commands = self.options.commands.ok_or_else(|| {
+            io::Error::other("rendering a ready call requires operation declarations")
+        })?;
+        crate::commands::follow_up(commands, self.options.via, &call.request)
+            .map_err(io::Error::other)
     }
 
     fn fragment(
@@ -784,13 +789,6 @@ impl<'a, W: Write> Encoder<'a, W> {
         Ok(())
     }
 }
-/// A ready call as the command the reader runs.
-fn follow_up_text(options: EncodeOptions<'_>, call: &ReadyCall) -> io::Result<String> {
-    let commands = options.commands.ok_or_else(|| {
-        io::Error::other("rendering a ready call requires operation declarations")
-    })?;
-    crate::commands::follow_up(commands, options.via, &call.request).map_err(io::Error::other)
-}
 fn git_observation(observation: &polylogue_model::read::GitObservation) -> String {
     use polylogue_model::read::GitObservation::*;
     match observation {
@@ -1369,10 +1367,10 @@ pub(crate) fn attachment_line(
         attachment.name.as_deref().unwrap_or("unnamed attachment"),
         attachment_details(attachment)
     );
-    attachment_notes(supplied_by, availability, |note| {
+    for note in attachment_notes(supplied_by, availability) {
         line.push_str(" · ");
         line.push_str(&note);
-    });
+    }
     line
 }
 
@@ -1380,14 +1378,15 @@ pub(crate) fn attachment_line(
 pub(crate) fn attachment_notes(
     supplied_by: &ValueState<String>,
     availability: &ValueState<String>,
-    mut note: impl FnMut(String),
-) {
-    if let Some(supplier) = supplied_by.value() {
-        note(format!("supplied by {supplier}"));
-    }
-    if availability.value().is_none_or(|state| state != "present") {
-        note(value_text(availability));
-    }
+) -> impl Iterator<Item = String> {
+    let supplier = supplied_by
+        .value()
+        .map(|name| format!("supplied by {name}"));
+    let status = availability
+        .value()
+        .is_none_or(|state| state != "present")
+        .then(|| value_text(availability));
+    supplier.into_iter().chain(status)
 }
 
 /// `media type, size` of an attachment, each `unknown` when not recorded.
