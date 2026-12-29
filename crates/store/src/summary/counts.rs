@@ -3,10 +3,10 @@
 //!
 //! The effect of a later result on earlier script calls is known only at
 //! the end. Count the calls once there, outside the ordered checkpoints.
-use super::Output;
 use super::ordered::{Context, MessageRow, OrderedSummary, ResumeCheck, SessionRow};
-use crate::Result;
+use super::{Kind, Output, Summary, Version};
 use crate::session_sql::{COUNT_COLUMNS, CountPopulation};
+use crate::{OptionExt as _, Result};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
@@ -61,7 +61,7 @@ impl Value {
 impl OrderedSummary for Counts {
     type State = State;
     const NAME: &'static str = "counts";
-    const VERSION: i64 = 5;
+    const VERSION: i64 = 4;
 
     fn step(
         state: &mut State,
@@ -78,30 +78,42 @@ impl OrderedSummary for Counts {
         Ok(ResumeCheck::Continue)
     }
 
-    fn end(state: &State, cx: &Context<'_>, out: &mut Output) -> Result<()> {
-        let mut value = state.value.clone();
-        let groups: Vec<(Option<String>, String, i64)> = cx
-            .conn
+    fn end(state: &State, _: &Context<'_>, out: &mut Output) -> Result<()> {
+        out.counts = Some(Projection {
+            value: state.value.clone(),
+            tool_counts: None,
+        });
+        Ok(())
+    }
+}
+
+/// A change to the grouped result leaves the message checkpoints valid.
+/// Compute the groups and both call totals together before publication.
+pub(super) const TOOL_COUNTS: Summary = Summary {
+    name: "tool_counts",
+    version: Version::Rules(1),
+    kind: Kind::AfterOrdered(|conn, pk, out| {
+        let counts = out.counts.as_mut().or_internal("missing ordered counts")?;
+        let groups: Vec<(Option<String>, String, i64)> = conn
             .prepare_cached(&format!(
                 "SELECT t.tool,t.outcome,count(*) {}
                  GROUP BY t.tool,t.outcome ORDER BY t.tool,t.outcome",
                 CountPopulation::Calls.source("=?1")
             ))?
-            .query_map([cx.session_pk], |row| <(_, _, _)>::try_from(row))?
+            .query_map([pk], |row| <(_, _, _)>::try_from(row))?
             .collect::<rusqlite::Result<_>>()?;
         for (_, outcome, n) in &groups {
-            value.tool_calls += n;
+            counts.value.tool_calls += n;
             if outcome == "error" {
-                value.errors += n;
+                counts.value.errors += n;
             }
         }
-        let tool_counts = (!groups.is_empty())
+        counts.tool_counts = (!groups.is_empty())
             .then(|| serde_json::to_string(&groups))
             .transpose()?;
-        out.counts = Some(Projection { value, tool_counts });
         Ok(())
-    }
-}
+    }),
+};
 
 /// The counts computed from all the session's rows in SQL: what a read of a
 /// session whose summaries are pending shows.

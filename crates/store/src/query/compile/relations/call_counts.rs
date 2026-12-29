@@ -153,7 +153,7 @@ impl Compiler<'_> {
                 JOIN block b ON b.pk=t.call_block_pk JOIN message m ON m.pk=b.message_pk
                 WHERE NOT s.ready AND {own} AND {counted}
              ) SELECT * FROM calls{restrict}",
-            current = crate::session_sql::current(s, "counts"),
+            current = crate::session_sql::current(s, "tool_counts"),
             where_shown = and_all(&conditions),
             outcome = fields::Aliases::plain().expand(fields::CALL_OUTCOME_VALUE),
             counted = fields::counts_as_action("t"),

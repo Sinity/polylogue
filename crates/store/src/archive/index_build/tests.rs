@@ -372,6 +372,110 @@ fn interrupted_newest_first_fill_proves_its_suffix_and_resumes_only_on_its_own_b
 }
 
 #[test]
+fn an_added_step_upgrades_the_serving_index_but_restarts_an_interrupted_replacement() {
+    use crate::fixture::writer::{WriterArchive, prose};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut fixture = WriterArchive::at(dir.path());
+    fixture.write("first", prose("first", 1, 1, "first input"));
+    // Stop the private writer after it has queued the first input for
+    // parsing, then capture another input on the still-serving writer.
+    let first = fixture.writer.archive_position();
+    let candidate = fixture.writer.start_replacement().unwrap();
+    candidate.followed(first, None).unwrap();
+    drop(candidate);
+    fixture.write("last", prose("last", 1, 2, "last input"));
+    let selected = fixture.archive.index_db().canonicalize().unwrap();
+    let cut = fixture.writer.archive_position();
+    assert!(cut.inputs > first.inputs);
+    drop(fixture);
+
+    // The same version can resume the partial build after a restart.
+    let interrupted = {
+        let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+        let files = archive.unfinished_replacement().unwrap().unwrap();
+        let conn = super::super::open_read(&files.path).unwrap();
+        assert_eq!(file::index_position(&conn).unwrap(), first);
+        assert_eq!(
+            conn.scalar::<String>("SELECT input FROM catch_up_order", [])
+                .unwrap(),
+            "input-first"
+        );
+        files.path.clone()
+    };
+    // Both files lack the same in-place upgrade. Only the serving file
+    // runs the step. The private file must match before it can resume.
+    for path in [&selected, &interrupted] {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "CREATE INDEX live_interval_end ON live_interval(ended_at);
+             UPDATE meta SET value = json_set(value, '$.live.steps', 2)
+             WHERE key = 'group_versions';",
+        )
+        .unwrap();
+    }
+
+    let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+    assert_eq!(archive.index_db().canonicalize().unwrap(), selected);
+    let serving = archive.open_index_read().unwrap();
+    assert_eq!(file::index_position(&serving).unwrap(), cut);
+    assert!(crate::schema::groups::prepared(&serving).unwrap());
+    let replacement = archive.prepare_replacement().unwrap();
+    assert_ne!(replacement.path, interrupted);
+    let empty = super::super::open_read(&replacement.path).unwrap();
+    assert_eq!(file::index_position(&empty).unwrap(), Position::default());
+    assert_eq!(
+        empty
+            .scalar::<i64>("SELECT count(*) FROM catch_up_order", [])
+            .unwrap(),
+        0
+    );
+    assert!(sweep(&archive).unwrap());
+    assert!(!interrupted.exists());
+    assert!(selected.exists());
+}
+
+#[test]
+fn opening_a_newer_parse_layout_selects_an_empty_index_and_retires_the_old_one() {
+    use crate::fixture::writer::{WriterArchive, prose};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut fixture = WriterArchive::at(dir.path());
+    fixture.write("kept", prose("kept", 1, 1, "kept in the archive"));
+    let old = fixture.archive.index_db().canonicalize().unwrap();
+    let cut = fixture.writer.archive_position();
+    drop(fixture);
+    // Stand in for a release with one additional parse step.
+    let future = crate::archive::open_write(&old, 16).unwrap();
+    crate::sql_functions::register(&future).unwrap();
+    future
+        .execute_batch(
+            "ALTER TABLE session ADD COLUMN extra TEXT;
+             UPDATE meta SET value = json_set(value, '$.parse.steps',
+                 json_extract(value, '$.parse.steps') + 1) WHERE key = 'group_versions';",
+        )
+        .unwrap();
+    drop(future);
+
+    let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+    assert_ne!(archive.index_db().canonicalize().unwrap(), old);
+    let conn = archive.open_index_read().unwrap();
+    assert_eq!(
+        IndexStart::recorded(&conn).unwrap(),
+        Some(IndexStart::TablesChanged)
+    );
+    assert_eq!(file::index_position(&conn).unwrap(), Position::default());
+    assert_eq!(
+        conn.scalar::<i64>("SELECT count(*) FROM session", [])
+            .unwrap(),
+        0
+    );
+    assert!(sweep(&archive).unwrap());
+    assert!(!old.exists());
+    assert_eq!(file::archive_position(archive.paths()).unwrap(), cut);
+}
+
+#[test]
 fn a_tail_between_sync_and_rename_leaves_routing_untouched_until_replay() {
     use crate::fixture::writer::{WriterArchive, prose};
     let mut fixture = WriterArchive::new();

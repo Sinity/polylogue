@@ -128,6 +128,7 @@ const ALL: &[Summary] = &[
         version: Version::Ordered,
         kind: Kind::Ordered,
     },
+    counts::TOOL_COUNTS,
     session::SUMMARY,
     triage::SUMMARY,
     tokens::SUMMARY,

@@ -680,7 +680,7 @@ fn counts_of_failed_calls_agree_with_their_calls_in_every_spelling() {
     writer
         .execute_batch(
             "DELETE FROM summary_pending;
-             UPDATE summary_state SET version='0' WHERE name='ordered'
+             UPDATE summary_state SET version='0' WHERE name='tool_counts'
              AND session_pk=(SELECT pk FROM session WHERE id='claude-code:named');",
         )
         .unwrap();
