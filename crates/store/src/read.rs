@@ -868,6 +868,13 @@ impl ReadPool {
         self.acquire(ConnectionClass::Ordinary, limit::ReadLimit::current())
     }
 
+    /// A reader for work beside a loop that reads through this pool too: one
+    /// thread at a time has one, so of two connections the loop always finds
+    /// one free.
+    pub fn background_reader(&self) -> Result<Reader<'_>> {
+        self.acquire(ConnectionClass::Background, limit::ReadLimit::current())
+    }
+
     /// Checks of SQLite's file structure need a new connection. FTS5's
     /// integrity check can use a cached segment list from an earlier read.
     pub(crate) fn verification_reader(&self) -> Result<Reader<'_>> {

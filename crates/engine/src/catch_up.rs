@@ -159,7 +159,7 @@ impl CatchUp {
         writer.wake_catch_up(wake.clone());
         let through = writer.archive().committed_position();
         Ok(Self {
-            reads: Arc::new(writer.read_pool(1, read_memory)?),
+            reads: Arc::new(writer.read_pool(crate::Config::LOOP_READERS as usize, read_memory)?),
             markers_through: None,
             writer,
             chunk,

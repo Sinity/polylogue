@@ -434,6 +434,9 @@ impl Capture {
             return Ok(());
         }
         self.capture_checked = Some(Instant::now());
+        for path in self.databases.keys().cloned().collect::<Vec<_>>() {
+            self.know(&path)?;
+        }
         let sources: Vec<_> = self
             .databases
             .iter()

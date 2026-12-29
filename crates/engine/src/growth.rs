@@ -142,7 +142,7 @@ impl Growth {
             .filter(|file| !file.origin.is_row_dump(&file.path) && collect::recognize(file))
             .map(|file| (file.path.clone(), crate::compressed::is_compressed(&file)))
             .collect();
-        let reader = reads.reader()?;
+        let reader = reads.background_reader()?;
         for (path, at) in due {
             let committed = if let Some(compressed) = captured.get(&path) {
                 reader

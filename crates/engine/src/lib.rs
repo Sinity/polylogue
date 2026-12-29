@@ -290,6 +290,8 @@ impl Config {
     // needs one extra reader, without a chain reservation.
     const CHAIN_BYTES_PER_WORKER: u64 = 2 * polylogue_store::blobs::CHAIN_CACHE_KIB * 1024;
     const MIN_READER_BYTES: u64 = 3 * 1024;
+    /// One for the loop itself and one for what runs beside it.
+    const LOOP_READERS: u64 = 2;
 
     // Independent of the input range: a tiny range may name a large
     // response. Workers have already been checked when sizing readers.
@@ -302,7 +304,7 @@ impl Config {
     pub fn fit_workers_to_readers(mut self) -> Self {
         let slots = self
             .reader_memory_bytes
-            .saturating_sub(Self::MIN_READER_BYTES)
+            .saturating_sub(Self::LOOP_READERS * Self::MIN_READER_BYTES)
             / (Self::CHAIN_BYTES_PER_WORKER + Self::MIN_READER_BYTES);
         // Keep zero workers and an undersized single slot as explicit
         // configuration errors in reader_memory_per_connection.
@@ -311,8 +313,8 @@ impl Config {
         self
     }
 
-    /// One reader slot is kept for the loop; client reads have `workers`
-    /// slots. All slots share one page-cache target, split again between index,
+    /// [`Self::LOOP_READERS`] slots are kept for the loop; client reads have
+    /// `workers` slots. All slots share one page-cache target, split again between index,
     /// archive and optional embeddings by the store. Integer division leaves unused bytes.
     /// The target first sets aside the handles of chains being read: one
     /// per parse worker and one per client slot.
@@ -327,7 +329,9 @@ impl Config {
         let Ok(workers) = u64::try_from(self.workers) else {
             return Err(overflow());
         };
-        let slots = workers.checked_add(1).ok_or_else(overflow)?;
+        let slots = workers
+            .checked_add(Self::LOOP_READERS)
+            .ok_or_else(overflow)?;
         let chains = workers
             .checked_mul(Self::CHAIN_BYTES_PER_WORKER)
             .ok_or_else(overflow)?;
