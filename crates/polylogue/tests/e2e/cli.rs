@@ -1404,9 +1404,15 @@ fn ordered_read_destinations_receive_their_own_steps() {
 /// Drive the real binary through a PTY, waiting for a seeded candidate before
 /// choosing. A failed annotation still kills and reaps the owned client.
 fn choose(env: &crate::Fixture, args: &[&str], keys: &[u8]) -> Output {
-    choose_output(env, args, keys, false)
+    choose_output(env, args, keys, false, "Alpha picker candidate")
 }
-fn choose_output(env: &crate::Fixture, args: &[&str], keys: &[u8], capture: bool) -> Output {
+fn choose_output(
+    env: &crate::Fixture,
+    args: &[&str],
+    keys: &[u8],
+    capture: bool,
+    candidate: &str,
+) -> Output {
     use rustix::pty::{OpenptFlags, grantpt, ioctl_tiocgptpeer, openpt, unlockpt};
     use std::fs::File;
     use std::sync::mpsc;
@@ -1467,7 +1473,7 @@ fn choose_output(env: &crate::Fixture, args: &[&str], keys: &[u8], capture: bool
     });
     let deadline = Instant::now() + READY_DEADLINE;
     let mut shown = Vec::new();
-    while !String::from_utf8_lossy(&shown).contains("Alpha picker candidate") {
+    while !String::from_utf8_lossy(&shown).contains(candidate) {
         let left = deadline
             .checked_duration_since(Instant::now())
             .expect("picker did not show its accepted candidates");
@@ -1558,7 +1564,13 @@ fn picker_prefix_suffix_retry_cancellation_and_complete_undo_set() {
         );
         assert!(out.status.success(), "{out:?}");
     }
-    let chosen = choose_output(&env, &["sessions | sort by id", "pick"], b"\r", true);
+    let chosen = choose_output(
+        &env,
+        &["sessions | sort by id", "pick"],
+        b"\r",
+        true,
+        "Alpha picker candidate",
+    );
     assert!(chosen.status.success(), "{chosen:?}");
     assert_eq!(chosen.stdout, b"session:claude-code:s1\n");
     assert!(String::from_utf8_lossy(&chosen.stderr).contains("Alpha picker candidate"));
