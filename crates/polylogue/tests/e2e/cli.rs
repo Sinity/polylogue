@@ -661,7 +661,7 @@ fn status_list_read_and_import_through_the_daemon_then_not_running() {
     };
     std::fs::create_dir_all(restored.archive()).unwrap();
     std::fs::rename(archive(&env), archive(&restored)).unwrap();
-    let _daemon = serving(command(&restored), &["--no-sources"]);
+    let _daemon: crate::cli::Daemon = serving(command(&restored), &["--no-sources"]);
     wait_status(&restored, |s| s["store"]["messages"] == 2);
     let verified = cli(&restored, &["status", "--verify", "--deadline", "none"]);
     assert!(verified.status.success(), "{verified:?}");
