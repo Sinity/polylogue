@@ -56,13 +56,20 @@ fn texts(w: &TestArchive) -> Vec<String> {
         .collect()
 }
 
-/// Records every write to the message, block and tool call rows and to the
-/// message statements in `row_write`, from now on.
+/// Records every write to the message, block, tool call, event and relation
+/// rows and to the message statements in `row_write`, from now on.
 fn record_row_writes(w: &TestArchive) {
     assert!(w.writer.flush().unwrap().errors.is_empty());
     let conn = crate::archive::open_write(&w.archive.index_db(), 1).unwrap();
     let mut sql = String::from("CREATE TABLE row_write(what TEXT NOT NULL) STRICT;");
-    for table in ["message", "block", "tool_call", "message_parse"] {
+    for table in [
+        "message",
+        "block",
+        "tool_call",
+        "message_parse",
+        "event",
+        "session_link",
+    ] {
         for (event, row) in [("INSERT", "new"), ("UPDATE", "new"), ("DELETE", "old")] {
             sql.push_str(&format!(
                 "CREATE TRIGGER row_write_{table}_{event} AFTER {event} ON {table} BEGIN
@@ -210,7 +217,8 @@ fn a_replacement_writes_only_what_it_changes() {
 
 /// A field no block or call row holds changes the message's row alone: the
 /// blocks point at the content's new place and stay, with their calls and
-/// search entries, and the rows are those of a first build.
+/// search entries, the event after it and the session's relation are not
+/// written, and the rows are those of a first build.
 #[test]
 fn a_message_changed_outside_its_blocks_keeps_their_rows() {
     let model = |model: &str| {
@@ -218,8 +226,19 @@ fn a_message_changed_outside_its_blocks_keeps_their_rows() {
         for message in &mut messages {
             message.model = Some(model.into());
         }
-        stating("chain", Route::Live, messages)
+        let mut read = stating("chain", Route::Live, messages);
+        let after = Some("claude-code:a");
+        read.parse[0].output.events =
+            vec![crate::fixture::writer::event("claude-code:s", "synthetic", 1_500, after).into()];
+        read.parse[0].output.links = vec![crate::fixture::writer::link(
+            polylogue_model::LinkKind::Resume,
+            "claude-code:before",
+            "claude-code:s",
+        )];
+        read
     };
+    const BESIDE: &str = "SELECT e.id,e.kind,e.at,e.after_message_id,
+            (SELECT count(*) FROM session_link) AS relations FROM event e ORDER BY e.id";
     const ROWS: &str = "SELECT m.id,m.model,b.position,b.kind,hex(t.hash) AS text,c.command,
             c.outcome,c.result_message_id FROM message m JOIN block b ON b.message_pk=m.pk
          LEFT JOIN text t ON t.id=b.text_id LEFT JOIN tool_call c ON c.call_block_pk=b.pk
@@ -238,10 +257,15 @@ fn a_message_changed_outside_its_blocks_keeps_their_rows() {
         "the content did not move: {writes:?}"
     );
     assert!(
-        writes.iter().all(|write| write.starts_with("UPDATE")),
+        writes.iter().all(|write| write.starts_with("UPDATE")
+            && !write.contains(" event ")
+            && !write.contains(" session_link ")),
         "{writes:?}"
     );
     assert_eq!(texts(&w), shown);
+    let beside = rows(&w, BESIDE);
+    assert_eq!(beside.len(), 1);
+    assert_eq!(beside[0]["relations"], 1);
 
     let first = test_archive();
     first
@@ -250,6 +274,7 @@ fn a_message_changed_outside_its_blocks_keeps_their_rows() {
     first.writer.summarize().unwrap();
     let after = rows(&w, ROWS);
     assert_eq!(after, rows(&first, ROWS));
+    assert_eq!(beside, rows(&first, BESIDE));
     assert!(after.iter().all(|row| row["model"] == "after"));
 }
 

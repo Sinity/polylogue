@@ -962,6 +962,84 @@ fn waited_rows_held_for_the_log_do_not_wait_for_a_reader() {
     reader.execute_batch("COMMIT").unwrap();
 }
 
+/// Stores a session while the first search batch is held, and asks to be
+/// told when its search text is settled.
+fn wait_for_held_search(w: &TestArchive) -> Receiver<crate::Result<()>> {
+    w.writer.index_filled();
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    let searched = group(w, &["searched"]);
+    fault::arm("search.before_apply", "", Action::Hold, 0, 1);
+    for answer in w.writer.store_group(searched).unwrap() {
+        answer.unwrap();
+    }
+    assert!(fault::wait_held_within(Duration::from_secs(30)));
+    ask_for_search(w)
+}
+
+fn ask_for_search(w: &TestArchive) -> Receiver<crate::Result<()>> {
+    let (reply, answer) = std::sync::mpsc::sync_channel(1);
+    w.writer
+        .index
+        .queue
+        .send(IndexWriterMessage::FinishSearch(reply))
+        .unwrap();
+    answer
+}
+
+/// A caller that left keeps none of the others waiting: rows and summaries
+/// are answered while search is held, and the search wait that stayed is
+/// answered once search goes on.
+#[test]
+fn a_caller_that_left_delays_no_other_answer() {
+    let w = test_archive();
+    let _release = fault::ReleaseOnDrop;
+    drop(wait_for_held_search(&w));
+    let stayed = ask_for_search(&w);
+    let (reply, summarized) = std::sync::mpsc::sync_channel(1);
+    w.writer
+        .index
+        .queue
+        .send(IndexWriterMessage::Summarize(reply, None))
+        .unwrap();
+    summarized
+        .recv_timeout(Duration::from_secs(30))
+        .expect("summaries waited for search")
+        .unwrap();
+    store_waited(&w, "meanwhile")
+        .recv_timeout(Duration::from_secs(30))
+        .expect("rows waited for search");
+    assert!(fault::held());
+    assert!(stayed.try_recv().is_err(), "answered before search ran");
+
+    fault::release();
+    stayed
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the wait ended with search")
+        .unwrap();
+    fault::clear();
+}
+
+/// A stop ends every wait: with its answer where the work was done, else
+/// with the writer gone.
+#[test]
+fn a_stop_ends_a_wait_for_search() {
+    let mut w = test_archive();
+    let _release = fault::ReleaseOnDrop;
+    let waiting = wait_for_held_search(&w);
+    std::thread::scope(|scope| {
+        let writer = &mut w.writer;
+        let stopping = scope.spawn(move || writer.stop());
+        fault::release();
+        stopping.join().unwrap();
+    });
+    let ended = waiting.recv_timeout(Duration::from_secs(30));
+    assert!(
+        !matches!(ended, Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
+        "the wait outlived its writer"
+    );
+    fault::clear();
+}
+
 /// Whether `session`'s summaries are applied by what the writer does from
 /// here on by itself.
 fn summarized(w: &TestArchive, session: &str) -> bool {
