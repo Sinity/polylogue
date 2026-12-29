@@ -40,7 +40,9 @@ fn a_join_pages_both_occurrences_of_the_same_pair() {
         crate::test_answers::ok(crate::test_answers::listing(answer))
     };
     let first = page(None);
-    assert_eq!(first["rows"], json!([{"id":"claude-code:s2"}]));
+    assert_eq!(first["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(first["rows"][0]["id"], "claude-code:s2");
+    assert_eq!(first["rows"][0]["match.id"], "claude-code:s2");
     let second = page(Some(first["next"].as_str().unwrap()));
     assert_eq!(second["rows"], first["rows"]);
     assert_eq!(second["offset"], 1);
@@ -67,6 +69,36 @@ fn identical_repeated_references_have_no_moves() {
                 .value()
                 .is_some_and(|v| v["reply"]["rows"] == json!([])),
         "{answer:?}"
+    );
+}
+
+#[test]
+fn diff_reports_real_moves_and_the_unpaired_copy_once() {
+    let d = two_sessions();
+    let a = save(&d, "before", json!({"references":[SECOND, FIRST, SECOND]}));
+    let b = save(&d, "after", json!({"references":[FIRST, SECOND]}));
+    let changes = |after: &str, before: &str| {
+        listing_value(
+            &d,
+            &format!("{after} | diff ({before}) | fields change, old_rank, new_rank"),
+        )["rows"]
+            .clone()
+    };
+    assert_eq!(
+        changes(&b, &a),
+        json!([
+            {"change":"moved", "old_rank":2, "new_rank":1},
+            {"change":"moved", "old_rank":1, "new_rank":2},
+            {"change":"left", "old_rank":3, "new_rank":null}
+        ])
+    );
+    assert_eq!(
+        changes(&a, &b),
+        json!([
+            {"change":"moved", "old_rank":2, "new_rank":1},
+            {"change":"moved", "old_rank":1, "new_rank":2},
+            {"change":"joined", "old_rank":null, "new_rank":3}
+        ])
     );
 }
 

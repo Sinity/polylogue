@@ -39,20 +39,35 @@ impl Compiler<'_> {
     }
 }
 
+/// Decode the same declared identity for membership and projection.
+fn saved_key(unit: Unit, alias: &str, index: usize) -> String {
+    let count = units::spec(unit).identity.len();
+    let nullable = u8::from(units::none_identifies(unit, index));
+    format!("pl_saved_identity({alias}.identity_json, {index}, {count}, {nullable})")
+}
+
 impl Compiler<'_> {
     /// `in:result:ID`: the row's identity is one the result kept.
     pub(super) fn kept_rows(&mut self, result: &str, scope: &RowContext) -> String {
         let id = self.text_param(result);
         let terms = units::spec(scope.unit).identity;
-        let row: Vec<String> = terms.iter().map(|term| scope.a.expand(term)).collect();
-        let kept: Vec<String> = (0..terms.len())
-            .map(|index| {
-                format!(
-                    "pl_saved_identity(k.identity_json, {index}, {})",
-                    terms.len()
-                )
-            })
-            .collect();
+        let mut row = Vec::new();
+        let mut kept = Vec::new();
+        for (index, term) in terms.iter().enumerate() {
+            // IN can use the entire tuple as a lookup key, but SQL NULL
+            // never equals NULL there. Blobs are outside the scalar key
+            // domain, so an empty blob represents absence without taking
+            // a value away from a real (even empty) text or numeric key.
+            let key = |sql: String| {
+                if units::none_identifies(scope.unit, index) {
+                    format!("coalesce({sql}, X'')")
+                } else {
+                    sql
+                }
+            };
+            row.push(key(scope.a.expand(term)));
+            kept.push(key(saved_key(scope.unit, "k", index)));
+        }
         format!(
             "({}) IN (SELECT {} FROM authored.saved_result_row k WHERE k.result={id} AND k.part='rows')",
             row.join(", "),
@@ -155,12 +170,7 @@ impl Compiler<'_> {
             let count = units::spec(unit).identity.len();
             for index in 0..count {
                 let slot = format!("_kept_identity{index}");
-                let mut part = format!("pl_saved_identity(j.identity_json, {index}, {count})");
-                if units::none_identifies(unit, index) {
-                    part = format!(
-                        "iif(json_type(j.identity_json, '$[{index}]') = 'null', NULL, {part})"
-                    );
-                }
+                let part = saved_key(unit, "j", index);
                 select.push(format!("{part} AS {slot}"));
                 identity.push(slot);
             }

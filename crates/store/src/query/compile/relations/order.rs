@@ -62,7 +62,7 @@ impl Compiler<'_> {
                 "{}, {}, {}",
                 pair.coarse,
                 pair.distance_key,
-                identity_sql(&inner, "i")
+                qualified_columns(&pair_columns(&inner), "i")
             ),
             MatchChoice::FirstBy { keys } => {
                 if keys.is_empty() {
@@ -93,14 +93,17 @@ impl Compiler<'_> {
                                 "match.coarse" => Ok((pair.coarse.clone(), ColKind::Bool)),
                                 "match.id" => {
                                     inner.field_on(compiler, "id", at, "i").or_else(|_| {
-                                        let columns = identity_columns(&inner);
+                                        let columns = inner.entity_columns().unwrap_or_default();
                                         let identity =
                                             if matches!(inner.row_kind, RowKind::UnitRows { .. })
                                                 && columns.len() == 1
                                             {
                                                 format!("i.{}", column_sql(&columns[0]))
                                             } else {
-                                                format!("json_array({})", identity_sql(&inner, "i"))
+                                                format!(
+                                                    "json_array({})",
+                                                    qualified_columns(columns, "i")
+                                                )
                                             };
                                         Ok((identity, ColKind::Text))
                                     })
@@ -116,7 +119,7 @@ impl Compiler<'_> {
                         if key.descending { " DESC" } else { "" }
                     ));
                 }
-                terms.push(identity_sql(&inner, "i"));
+                terms.push(qualified_columns(&pair_columns(&inner), "i"));
                 terms.join(", ")
             }
         };
@@ -229,12 +232,9 @@ impl Compiler<'_> {
                 },
             )),
         );
-        let mut identity = identity_columns(outer);
-        for key in identity_columns(&inner) {
-            let slot = self.slot();
-            select_list.push(format!("i.{} AS {}", column_sql(&key), column_sql(&slot)));
-            identity.push(slot);
-        }
+        // A pair names two occurrences, even when both refer to the
+        // same two entities as another pair. Distance still sorts first.
+        let mut identity = pair_columns(outer);
         if matches!(on, JoinOn::Order { .. }) {
             for value in [&pair.coarse, &pair.distance_key] {
                 let slot = self.slot();
@@ -242,10 +242,11 @@ impl Compiler<'_> {
                 outer.order.push(OrderKey::ascending(&slot));
             }
         }
-        for key in identity_columns(&inner) {
+        for key in pair_columns(&inner) {
             let slot = self.slot();
             select_list.push(format!("i.{} AS {}", column_sql(&key), column_sql(&slot)));
             outer.order.push(OrderKey::ascending(&slot));
+            identity.push(slot);
         }
         let ctes = if pair.ctes.is_empty() {
             String::new()
@@ -538,20 +539,18 @@ fn order_invalid(message: &str, position: usize) -> QueryError {
         position,
     }
 }
-fn identity_columns(relation: &Relation) -> Vec<String> {
-    match &relation.row_kind {
-        RowKind::UnitRows { columns, .. }
-        | RowKind::Group { columns }
-        | RowKind::Distinct { columns }
-            if !columns.is_empty() =>
-        {
-            columns.clone()
-        }
-        _ => vec!["_pk".into()],
+fn pair_columns(relation: &Relation) -> Vec<String> {
+    let mut columns = relation.identity_columns();
+    if columns.is_empty() {
+        columns.push("_pk".into());
     }
+    columns
 }
-fn identity_sql(relation: &Relation, alias: &str) -> String {
-    identity_columns(relation)
+fn qualified_columns(columns: &[String], alias: &str) -> String {
+    if columns.is_empty() {
+        return format!("{alias}._pk");
+    }
+    columns
         .iter()
         .map(|key| format!("{alias}.{}", column_sql(key)))
         .collect::<Vec<_>>()

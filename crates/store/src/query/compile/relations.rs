@@ -1559,15 +1559,22 @@ impl Relation {
             .map(|name| format!("r.{}", column_sql(&name)))
             .collect()
     }
-    pub(super) fn identity_order(&self) -> Vec<OrderKey> {
-        let mut order: Vec<OrderKey> = match &self.row_kind {
+    fn entity_columns(&self) -> Option<&[String]> {
+        match &self.row_kind {
             RowKind::UnitRows { columns, .. }
             | RowKind::Group { columns }
-            | RowKind::Distinct { columns } => columns
+            | RowKind::Distinct { columns } => Some(columns),
+            RowKind::Summary => None,
+        }
+    }
+
+    pub(super) fn identity_order(&self) -> Vec<OrderKey> {
+        let mut order = match self.entity_columns() {
+            Some(columns) => columns
                 .iter()
                 .map(|name| OrderKey::ascending(name))
                 .collect(),
-            _ => self.order.clone(),
+            None => self.order.clone(),
         };
         if let Some(occurrence) = &self.occurrence
             && !order.iter().any(|key| &key.column == occurrence)
@@ -2035,25 +2042,42 @@ impl Compiler<'_> {
             });
         }
         self.notes.extend(basis_note(relation, &before));
-        let matching: Vec<String> = compared
+        let mut matching: Vec<String> = compared
             .0
             .iter()
             .zip(&compared.1)
             .map(|(left, right)| format!("a.{} IS b.{}", column_sql(left), column_sql(right)))
             .collect();
-        let join = and_all(&matching);
         let ordinal = self.slot();
         let previous = self.slot();
         let change = self.slot();
         let changed_fields = self.slot();
-        let after_rows = format!(
-            "SELECT r.*, row_number() OVER (ORDER BY {}) AS {ordinal} FROM {after_input} r",
-            relation_order(&relation.order),
-        );
-        let before_rows = format!(
-            "SELECT r.*, row_number() OVER (ORDER BY {}) AS {previous} FROM {before_input} r",
-            relation_order(&before.order),
-        );
+        // Compare the nth appearance of a key to its nth appearance in
+        // the other answer. Only the absolute ranks determine movement.
+        let repeated = !summaries && (relation.kept.is_some() || before.kept.is_some());
+        let occurrence = self.slot();
+        if repeated {
+            matching.push(format!("a.{occurrence} = b.{occurrence}"));
+        }
+        let join = and_all(&matching);
+        let ranked = |side: &Relation, input: &str, keys: &[String], rank: &str| {
+            let order = relation_order(&side.order);
+            let within = if repeated {
+                let key = keys
+                    .iter()
+                    .map(|name| column_sql(name))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(", row_number() OVER (PARTITION BY {key} ORDER BY {order}) AS {occurrence}")
+            } else {
+                String::new()
+            };
+            format!(
+                "SELECT r.*, row_number() OVER (ORDER BY {order}) AS {rank}{within} FROM {input} r"
+            )
+        };
+        let after_rows = ranked(relation, &after_input, &compared.0, &ordinal);
+        let before_rows = ranked(&before, &before_input, &compared.1, &previous);
         // The public relation carries rows that entered, left, or changed in
         // a value or in rank.
         relation
@@ -2153,6 +2177,11 @@ impl Compiler<'_> {
         );
         self.set_rows(relation, sql);
         relation.order = vec![OrderKey::ascending(&final_order)];
+        // The two sides can contribute the same saved ordinal to different
+        // changes, so page the comparison by its own occurrence.
+        if repeated {
+            relation.occurrence = Some(final_order);
+        }
         relation.session_rows = SessionRows::Physical;
         relation.ranked = false;
         relation.counts_near = false;
