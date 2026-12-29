@@ -2,9 +2,9 @@
 //! is a `polylogue` executable and the archive it converged from a sample
 //! (`bench cold --keep-archive`); each side's figures are one results file.
 //! Two sides over the same inputs are also compared. Their archives may be
-//! laid out differently; what is compared is what the command line answers: status counts, session listings with their summary columns,
-//! sessions read in full page by page, the stable SQL views, queries and
-//! measurements, and searches with their snippets.
+//! laid out differently. The CLI walks full sessions and stable SQL views.
+//! Both the CLI and MCP answer the timed questions about status, listings,
+//! session pages, measurements and searches with snippets.
 //!
 //! Each timed call is made once right after its daemon starts on an archive
 //! whose files were dropped from the file cache (cold), then
@@ -12,6 +12,8 @@
 //! daemon spent on the call are read from its performance log
 //! (`POLYLOGUE_LOG_PERFORMANCE=1`). The budget of each call's latency class
 //! (docs/operations.md, latency classes) is printed beside the times.
+
+mod mcp;
 
 use super::results::{Figures, Results};
 use super::*;
@@ -21,7 +23,7 @@ use std::time::{Duration, Instant};
 /// Tokens per page while reading a whole session for comparison.
 const WALK_BUDGET: &str = "200000";
 /// Tokens in a timed page: the page a model reads.
-const PAGE_BUDGET: &str = "4000";
+const PAGE_BUDGET: usize = 4000;
 const WARM_RUNS: usize = 5;
 /// How long a daemon may take to answer after it starts.
 const START_SECONDS: u64 = 600;
@@ -56,7 +58,7 @@ struct Served {
     daemon: Option<daemon::Served>,
     _runtime: tempfile::TempDir,
     _copy: tempfile::TempDir,
-    _index: Option<tempfile::TempDir>,
+    index: Option<tempfile::TempDir>,
 }
 
 /// One call's answer and cost.
@@ -65,7 +67,7 @@ struct Call {
     content: Option<Value>,
     metadata: Value,
     seconds: f64,
-    steps: u64,
+    cost: Option<Value>,
     failure: Option<String>,
 }
 
@@ -98,7 +100,7 @@ impl Served {
             daemon: None,
             _runtime: runtime,
             _copy: copy,
-            _index: index,
+            index,
         })
     }
 
@@ -143,6 +145,11 @@ impl Served {
     fn restart_cold(&mut self) -> Result<(), String> {
         self.stop()?;
         let mut pending = vec![self.client.archive.clone()];
+        // With --index-root the copy links to a separate private directory.
+        // Include that directory without following arbitrary symlinks.
+        if let Some(index) = &self.index {
+            pending.push(index.path().to_owned());
+        }
         while let Some(directory) = pending.pop() {
             let entries =
                 fs::read_dir(&directory).map_err(|e| format!("{}: {e}", directory.display()))?;
@@ -174,52 +181,122 @@ impl Served {
     fn call(&self, args: &[String]) -> Call {
         let mut line = args.to_vec();
         line.extend(["--deadline".to_owned(), "none".to_owned()]);
-        self.request(&line)
+        Call::from_reply(&line, self.client.request(&line))
     }
 
-    fn request(&self, args: &[String]) -> Call {
+    /// The cold and warm attempts share the daemon and, for MCP, the
+    /// initialized proxy. Stop before reading the log: the daemon records a
+    /// read *after* sending its reply, possibly after the next call started.
+    fn measure(&mut self, args: &[String], tool: Option<&Value>) -> Result<Vec<Call>, String> {
+        self.restart_cold()?;
         let before = unit::log_length(&self.log);
-        let reply = self.client.request(args);
-        let steps = sqlite_steps(&unit::log_after(&self.log, before));
-        Call::from_reply(args, reply, steps)
+        let mut calls = Vec::new();
+        let mut proxy = if let Some(request) = tool {
+            let started = Instant::now();
+            match mcp::Mcp::start(&self.client) {
+                Ok(proxy) => Some((proxy, request)),
+                Err(error) => {
+                    let failure = Call::failed(started, format!("MCP setup: {error}"));
+                    self.stop()?;
+                    return Ok(vec![failure]);
+                }
+            }
+        } else {
+            None
+        };
+        for _ in 0..=WARM_RUNS {
+            let id = run_id("reader");
+            let call = match &mut proxy {
+                Some((proxy, request)) => {
+                    let started = Instant::now();
+                    match proxy.read(request, &id) {
+                        Ok(answer) => {
+                            Call::answer(args, answer, started.elapsed().as_secs_f64(), None)
+                        }
+                        Err(error) => {
+                            calls.push((id, Call::failed(started, format!("MCP call: {error}"))));
+                            break;
+                        }
+                    }
+                }
+                None => {
+                    let mut line = vec!["--request-id".to_owned(), id.clone()];
+                    line.extend_from_slice(args);
+                    Call::from_reply(args, self.client.request(&line))
+                }
+            };
+            calls.push((id, call));
+        }
+        drop(proxy);
+        self.stop()?;
+        let log = unit::log_after(&self.log, before);
+        Ok(calls
+            .into_iter()
+            .map(|(id, mut call)| {
+                call.cost = performance(&log, &id);
+                call
+            })
+            .collect())
     }
 }
 
 impl Call {
-    fn from_reply(args: &[String], reply: daemon::Reply, steps: u64) -> Self {
-        let answered = reply.answered();
-        let envelope = reply.value.unwrap_or(Value::Null);
+    fn failed(started: Instant, message: String) -> Self {
+        Self::answer(
+            &[],
+            Value::Null,
+            started.elapsed().as_secs_f64(),
+            Some(message),
+        )
+    }
+
+    fn from_reply(args: &[String], reply: daemon::Reply) -> Self {
+        let failure = (!reply.answered()).then(|| {
+            format!(
+                "client exit {:?} without an answer: {}",
+                reply.code, reply.error
+            )
+        });
+        Self::answer(
+            args,
+            reply.value.unwrap_or(Value::Null),
+            reply.seconds,
+            failure,
+        )
+    }
+
+    fn answer(args: &[String], envelope: Value, seconds: f64, failure: Option<String>) -> Self {
         // The status bar prints its own one-field JSON object. Its words
         // include live process state, which differs between two runs.
         if args == ["status", "--line"] {
             return Call {
                 content: None,
                 metadata: Value::Null,
-                seconds: reply.seconds,
-                steps,
-                failure: (!answered || envelope["line"].as_str().is_none_or(str::is_empty)).then(
-                    || {
-                        format!(
-                            "status line missing (exit {:?}): {}",
-                            reply.code, reply.error
-                        )
-                    },
-                ),
+                seconds,
+                cost: None,
+                failure: failure.or_else(|| {
+                    envelope["line"]
+                        .as_str()
+                        .is_none_or(str::is_empty)
+                        .then(|| "status line missing".to_owned())
+                }),
             };
         }
-        let failure = (!answered
-            || envelope.get("value").is_none()
+        let failure = if envelope.get("value").is_none()
             || !matches!(
                 envelope["outcome"].as_str(),
                 Some("ok" | "empty" | "degraded")
-            ))
-        .then(|| match envelope["error"]["message"].as_str() {
-            Some(message) => message.to_owned(),
-            None => format!(
-                "client exit {:?} without an answer: {}",
-                reply.code, reply.error
-            ),
-        });
+            ) {
+            Some(
+                envelope["error"]["message"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .or(failure)
+                    .unwrap_or_else(|| "missing or refused answer".to_owned()),
+            )
+        } else {
+            failure
+        };
         Call {
             content: envelope.get("value").map(|value| {
                 let stable = content(value);
@@ -233,27 +310,47 @@ impl Call {
                 "outcome": envelope["outcome"],
                 "next": envelope["next"].as_array().is_some_and(|items| !items.is_empty()),
             }),
-            seconds: reply.seconds,
-            steps,
+            seconds,
+            cost: None,
             failure,
         }
     }
 }
 
-/// The SQLite steps of the reads a stretch of a daemon's log records
-/// (`read OPERATION (REQUEST) answered in 1.2 ms, 345 SQLite steps`).
-fn sqlite_steps(log: &str) -> u64 {
-    log.lines()
-        .filter(|line| line.contains("read ") && line.contains(" ms, "))
-        .filter_map(|line| {
-            line.split_once(" SQLite steps")?
-                .0
-                .rsplit(' ')
-                .next()?
-                .parse::<u64>()
-                .ok()
-        })
-        .sum()
+/// Correlate by the safe key SlowRead prints for caller-supplied IDs.
+/// The stage clock measures wall time. Time outside the pool wait includes
+/// I/O and other waits and is not a measurement of CPU time.
+fn performance(log: &str, id: &str) -> Option<Value> {
+    let key = format!(" ({}) ", &blake3::hash(id.as_bytes()).to_hex()[..16]);
+    let mut matching = log.lines().filter_map(|line| {
+        let (prefix, rest) = line.split_once(&key)?;
+        (prefix.ends_with("read rows") || prefix.ends_with("read status")).then_some(rest)
+    });
+    let record = matching.next()?;
+    if matching.next().is_some() {
+        return None;
+    }
+    let (outcome, numbers) = record.split_once(" in ")?;
+    let (elapsed, numbers) = numbers.split_once(" ms, ")?;
+    let ms = elapsed.parse::<f64>().ok()?;
+    let (steps, rest) = numbers.split_once(" SQLite steps")?;
+    let mut stages = BTreeMap::new();
+    if let Some(times) = rest.strip_prefix(" | ")
+        && !times.starts_with("statement:")
+    {
+        for entry in times.split(" | ").next()?.split(", ") {
+            let (stage, duration) = entry.strip_suffix(" ms")?.rsplit_once(' ')?;
+            stages.insert(stage, duration.parse::<f64>().ok()?);
+        }
+    }
+    let waiting = stages
+        .get("waiting for a free reader")
+        .copied()
+        .unwrap_or_default();
+    Some(json!({
+        "outcome": outcome, "ms": ms, "sqlite_steps": steps.parse::<u64>().ok()?,
+        "reader_wait_ms": waiting, "other_ms": ms - waiting, "stages_ms": stages,
+    }))
 }
 
 /// Keys whose values differ between any two runs of one call: request and
@@ -381,26 +478,77 @@ fn check_answers(
     failures
 }
 
-/// One call both sides are asked, with its latency class.
+/// Each question supplies both clients' arguments. The only presentation
+/// without an MCP counterpart is the CLI's one-line status bar.
 struct Probe {
     name: String,
-    class: &'static str,
-    /// The command line for every side, or one for each where it carries a
-    /// cursor, which only the side that issued it can read.
-    args: Vec<Vec<String>>,
+    question: Question,
+}
+
+enum Question {
+    Status,
+    Bar,
+    Brief(String),
+    Search(String),
+    Page {
+        reference: String,
+        context: bool,
+        /// Each side must use the cursor issued by that side.
+        cursors: Vec<Option<String>>,
+    },
 }
 
 impl Probe {
-    fn args(&self, side: usize) -> &[String] {
-        self.args.get(side).unwrap_or(&self.args[0])
+    fn new(name: &str, question: Question) -> Self {
+        Self {
+            name: name.to_owned(),
+            question,
+        }
     }
-}
 
-fn same(name: &str, class: &'static str, args: &[&str]) -> Probe {
-    Probe {
-        name: name.to_owned(),
-        class,
-        args: vec![args.iter().map(|arg| (*arg).to_owned()).collect()],
+    fn class(&self) -> &'static str {
+        match self.question {
+            Question::Status => "status",
+            Question::Bar => "status-line",
+            Question::Brief(_) => "brief",
+            Question::Search(_) => "search",
+            Question::Page { .. } => "read",
+        }
+    }
+
+    fn request(&self, side: usize) -> (Vec<String>, Value) {
+        let rows =
+            |arguments: Value| json!({"operation":"rows","arguments":arguments,"format":"json"});
+        match &self.question {
+            Question::Status => (
+                vec!["status".into()],
+                json!({"operation":"status","arguments":{},"format":"json"}),
+            ),
+            Question::Bar => (vec!["status".into(), "--line".into()], Value::Null),
+            Question::Search(text) => (vec![text.clone()], rows(json!({"selection":text}))),
+            Question::Brief(text) => (
+                vec![text.clone(), "brief".into()],
+                rows(json!({"selection":text,"steps":[{"verb":"brief"}]})),
+            ),
+            Question::Page {
+                reference,
+                context,
+                cursors,
+            } => {
+                let mut args = vec![reference.clone(), "read".to_owned()];
+                let mut step = json!({"verb":"read", "budget":PAGE_BUDGET});
+                if *context {
+                    args.extend(["--view".into(), "context".into()]);
+                    step["view"] = json!("context");
+                }
+                args.extend(["--budget".into(), PAGE_BUDGET.to_string()]);
+                if let Some(cursor) = &cursors[side] {
+                    args.extend(["--cursor".into(), cursor.clone()]);
+                    step["cursor"] = json!(cursor);
+                }
+                (args, rows(json!({"selection":reference,"steps":[step]})))
+            }
+        }
     }
 }
 
@@ -417,81 +565,56 @@ fn budget(class: &str) -> Option<f64> {
 
 /// The calls that need nothing found in the archive first.
 fn fixed_probes() -> Vec<Probe> {
+    let search = |name: &str, text: &str| Probe::new(name, Question::Search(text.into()));
     let mut probes = vec![
-        same("status", "status", &["status"]),
-        same("status bar", "status-line", &["status", "--line"]),
-        same("recall brief", "brief", &["deadline", "brief"]),
-        same("word since a date", "search", &["error since:2026-08-01"]),
-        same("word in a repository", "search", &["error repo:polylogue"]),
-        same(
-            "word in user messages",
-            "search",
-            &["messages where error role:user"],
-        ),
-        same("sessions waiting for triage", "search", &["triage"]),
-        same(
+        Probe::new("status", Question::Status),
+        Probe::new("status bar", Question::Bar),
+        Probe::new("recall brief", Question::Brief("deadline".into())),
+        search("word since a date", "error since:2026-08-01"),
+        search("word in a repository", "error repo:polylogue"),
+        search("word in user messages", "messages where error role:user"),
+        search("sessions waiting for triage", "triage"),
+        search(
             "session cost since a date",
-            "search",
-            &["sessions where since:2026-08-01 | agg count(), sum(cost)"],
+            "sessions where since:2026-08-01 | agg count(), sum(cost)",
         ),
-        same(
+        search(
             "the 50 sessions last active",
-            "search",
-            &["sessions | sort by last_active desc | limit 50"],
+            "sessions | sort by last_active desc | limit 50",
         ),
-        same("sessions of one origin", "search", &["origin:codex"]),
-        same("sessions since a date", "search", &["since:2026-08-01"]),
-        same(
+        search("sessions of one origin", "origin:codex"),
+        search("sessions since a date", "since:2026-08-01"),
+        search(
             "messages in a time range, by model",
-            "search",
-            &["messages where role:assistant since:2026-08-01 | group by model | count"],
+            "messages where role:assistant since:2026-08-01 | group by model | count",
         ),
-        same(
-            "sessions by origin",
-            "search",
-            &["sessions | group by origin | count"],
-        ),
-        same(
-            "messages by role",
-            "search",
-            &["messages | group by role | count"],
-        ),
-        same(
+        search("sessions by origin", "sessions | group by origin | count"),
+        search("messages by role", "messages | group by role | count"),
+        search(
             "failed tool calls by tool",
-            "search",
-            &["tool_calls where outcome:error | group by tool | count"],
+            "tool_calls where outcome:error | group by tool | count",
         ),
-        same(
-            "tool calls by tool",
-            "search",
-            &["tool_calls | group by tool | count"],
-        ),
-        same(
+        search("tool calls by tool", "tool_calls | group by tool | count"),
+        search(
             "calls whose command holds a word",
-            "search",
-            &["tool_calls where command:git | limit 20"],
+            "tool_calls where command:git | limit 20",
         ),
-        same(
+        search(
             "calls whose command holds a phrase, counted",
-            "search",
-            &["tool_calls where command:\"git status\" | count"],
+            "tool_calls where command:\"git status\" | count",
         ),
-        same(
+        search(
             "calls whose path holds a word",
-            "search",
-            &["tool_calls where path:src | limit 20"],
+            "tool_calls where path:src | limit 20",
         ),
     ];
     for words in ["error", "rate limit", "\"cargo test\"", "deadline exceeded"] {
-        probes.push(same(&format!("search for {words}"), "search", &[words]));
+        probes.push(search(&format!("search for {words}"), words));
     }
     for measure in ["daily:sessions", "outcomes", "facets"] {
-        probes.push(same(
+        probes.push(search(
             &format!("measure {measure}"),
-            "search",
-            &[&format!(
-                "sessions where since:2026-06-01 | measure {measure}"
-            )],
+            &format!("sessions where since:2026-06-01 | measure {measure}"),
         ));
     }
     probes
@@ -689,29 +812,47 @@ fn walk(served: &Served, reference: &str, view: Option<&str>) -> Result<Walk, St
     }
 }
 
-fn page_probe(name: String, session: &str, cursors: &[&Option<String>]) -> Probe {
-    let page = |cursor: &&Option<String>| {
-        let mut args = vec![
-            format!("session:{session}"),
-            "read".to_owned(),
-            "--budget".to_owned(),
-            PAGE_BUDGET.to_owned(),
-        ];
-        if let Some(cursor) = cursor {
-            args.extend(["--cursor".to_owned(), cursor.clone()]);
-        }
-        args
-    };
+fn page_probe(name: String, session: &str, cursors: Vec<Option<String>>) -> Probe {
     Probe {
         name,
-        class: "read",
-        args: cursors.iter().map(page).collect(),
+        question: Question::Page {
+            reference: format!("session:{session}"),
+            context: false,
+            cursors,
+        },
     }
 }
 
-fn median(mut values: Vec<f64>) -> f64 {
-    values.sort_by(f64::total_cmp);
-    values[values.len() / 2]
+/// Keep the measured attempts even when an answer failed. Only a
+/// complete, matching set qualifies for warm latency and work figures.
+fn record(figures: &mut Figures, name: &str, calls: &[Call], valid: bool) {
+    let (cold, warm) = calls.split_first().expect("at least the cold attempt");
+    figures.time(
+        format!("{name}.cold_ms"),
+        cold.failure.is_none().then_some(cold.seconds * 1000.0),
+    );
+    let steps = |call: &Call| call.cost.as_ref()?["sqlite_steps"].as_f64();
+    figures.work(format!("{name}.cold_sqlite_steps"), steps(cold));
+    let valid = valid && warm.len() == WARM_RUNS;
+    let summary = |measure: &dyn Fn(&Call) -> Option<f64>| {
+        if !valid {
+            return None;
+        }
+        let values = warm.iter().map(measure).collect::<Option<Vec<_>>>()?;
+        results::percentiles(&values)
+    };
+    let elapsed = summary(&|call| Some(call.seconds * 1000.0));
+    figures.time(format!("{name}.warm_ms"), elapsed.map(|v| v.0));
+    figures.time(format!("{name}.warm_p95_ms"), elapsed.map(|v| v.1));
+    figures.work(
+        format!("{name}.warm_sqlite_steps"),
+        summary(&steps).map(|v| v.0),
+    );
+    for field in ["reader_wait_ms", "other_ms"] {
+        let times = summary(&|call| call.cost.as_ref()?[field].as_f64());
+        figures.time(format!("{name}.warm_{field}"), times.map(|v| v.0));
+        figures.time(format!("{name}.warm_p95_{field}"), times.map(|v| v.1));
+    }
 }
 
 pub(super) fn run(
@@ -793,17 +934,13 @@ pub(super) fn run(
     for (n, session) in chosen.iter().enumerate() {
         let n = n + 1;
         let reference = format!("session:{session}");
-        probes.push(same(
+        probes.push(Probe::new(
             &format!("context of session {n}"),
-            "read",
-            &[
-                &reference,
-                "read",
-                "--view",
-                "context",
-                "--budget",
-                PAGE_BUDGET,
-            ],
+            Question::Page {
+                reference: reference.clone(),
+                context: true,
+                cursors: vec![None; served.len()],
+            },
         ));
         let walks = served
             .iter()
@@ -829,22 +966,22 @@ pub(super) fn run(
             );
         }
         let lines = walks[0].lines;
-        let at = |n: usize| -> Vec<_> { walks.iter().map(|walk| &walk.cursors[n]).collect() };
+        let at = |n: usize| walks.iter().map(|walk| walk.cursors[n].clone()).collect();
         let pages = walks.iter().map(|walk| walk.pages.len()).min().unwrap_or(1);
         probes.push(page_probe(
             format!("first page of session {n}, of {lines} lines"),
             session,
-            &at(0),
+            at(0),
         ));
         probes.push(page_probe(
             format!("a page from the middle of session {n}, of {lines} lines"),
             session,
-            &at(pages / 2),
+            at(pages / 2),
         ));
         probes.push(page_probe(
             format!("a page near the end of session {n}, of {lines} lines"),
             session,
-            &at(pages - 1),
+            at(pages - 1),
         ));
     }
     for id in messages {
@@ -923,53 +1060,51 @@ pub(super) fn run(
         }
     }
 
-    // Compare the actual timed replies after the cold and warm requests.
+    // One reference across repeats, builds and clients. Each client gets
+    // its own cold start so neither warms the other's first request.
     let mut timings = Vec::new();
     let mut figures = vec![Figures::default(); sides.len()];
+    let mut samples = vec![Vec::new(); sides.len()];
+    let mut classes = vec![BTreeMap::new(); sides.len()];
     for probe in &probes {
-        let mut cold = Vec::new();
-        let mut warm = Vec::new();
-        let mut p95 = Vec::new();
         let mut expected = None;
-        let mut failures = Vec::new();
-        for (n, side) in served.iter_mut().enumerate() {
-            let (args, label) = (probe.args(n), labels[n]);
-            side.restart_cold()?;
-            let calls: Vec<_> = (0..=WARM_RUNS).map(|_| side.request(args)).collect();
-            let problems = check_answers(&mut expected, label, &calls);
-            let valid = problems.is_empty();
-            failures.extend(problems);
-            let (first, later) = calls.split_first().expect("one cold request");
-            cold.push((first.seconds * 1000.0, first.steps));
-            // With five warm samples the nearest-rank p95 is the slowest.
-            p95.push(valid.then(|| later.iter().map(|c| c.seconds * 1000.0).fold(0.0, f64::max)));
-            warm.push((
-                median(later.iter().map(|call| call.seconds * 1000.0).collect()),
-                later.iter().map(|call| call.steps).min().unwrap_or(0),
-            ));
-        }
-        let difference = (!failures.is_empty()).then(|| failures.join("; "));
-        let equal = difference.is_none();
-        differs(probe.name.clone(), difference);
-        timings.push(json!({
-            "call": probe.name,
-            "class": probe.class,
-            "budget_ms": budget(probe.class),
-            "equal": equal,
-        }));
-        for (n, figures) in figures.iter_mut().enumerate() {
-            figures.time(format!("{}.warm_p95_ms", probe.name), p95[n]);
-            for (when, (ms, steps)) in [("cold", cold[n]), ("warm", warm[n])] {
-                figures.time(format!("{}.{when}_ms", probe.name), Some(ms));
-                figures.work(
-                    format!("{}.{when}_sqlite_steps", probe.name),
-                    Some(steps as f64),
-                );
+        for via in ["cli", "mcp"] {
+            if via == "mcp" && matches!(probe.question, Question::Bar) {
+                continue;
             }
+            let name = format!("{via}.{}", probe.name);
+            let mut failures = Vec::new();
+            for (n, side) in served.iter_mut().enumerate() {
+                let (args, tool) = probe.request(n);
+                let calls = side.measure(&args, (via == "mcp").then_some(&tool))?;
+                let problems = check_answers(&mut expected, labels[n], &calls);
+                record(&mut figures[n], &name, &calls, problems.is_empty());
+                let times = classes[n]
+                    .entry((via, probe.class()))
+                    .or_insert_with(|| Some(Vec::new()));
+                if !problems.is_empty() {
+                    *times = None;
+                } else if let Some(times) = times {
+                    times.extend(calls.iter().skip(1).map(|call| call.seconds * 1000.0));
+                }
+                failures.extend(problems);
+                for (round, call) in calls.iter().enumerate() {
+                    samples[n].push(json!({
+                        "call": name, "class": probe.class(), "client": via, "round": round,
+                        "client_ms": call.seconds * 1000.0, "metadata": call.metadata,
+                        "failure": call.failure, "daemon": call.cost,
+                    }));
+                }
+            }
+            let equal = failures.is_empty();
+            differs(name.clone(), (!equal).then(|| failures.join("; ")));
+            timings.push(json!({
+                "call": name,
+                "class": probe.class(),
+                "budget_ms": budget(probe.class()),
+                "equal": equal,
+            }));
         }
-    }
-    for side in &mut served {
-        side.stop()?;
     }
 
     println!(
@@ -983,14 +1118,16 @@ pub(super) fn run(
             .map_or("-".to_owned(), |ms| format!("{ms:.0} ms"));
         print!("{:<58.58} {budget:>9}", name);
         for figures in &figures {
-            let figure = |what: &str| figures.get(&format!("{name}.{what}")).unwrap_or(0.0);
+            let figure = |what: &str| {
+                figures
+                    .get(&format!("{name}.{what}"))
+                    .map_or_else(|| "-".to_owned(), |value| format!("{value:.1}"))
+            };
             print!(
-                " | {:>7.1} /{:>7.1} /{:>7};{:>8}",
+                " | {:>7} /{:>7} /{:>7};{:>8}",
                 figure("cold_ms"),
                 figure("warm_ms"),
-                figures
-                    .get(&format!("{name}.warm_p95_ms"))
-                    .map_or("-".to_owned(), |ms| format!("{ms:.1}")),
+                figure("warm_p95_ms"),
                 figure("warm_sqlite_steps")
             );
         }
@@ -1003,14 +1140,29 @@ pub(super) fn run(
             every.len()
         );
     }
+    for (figures, by_class) in figures.iter_mut().zip(classes) {
+        for ((via, class), times) in by_class {
+            let stats = times.as_deref().and_then(results::percentiles);
+            figures.time(
+                format!("{via}.class.{class}.warm_p50_ms"),
+                stats.map(|v| v.0),
+            );
+            figures.time(
+                format!("{via}.class.{class}.warm_p95_ms"),
+                stats.map(|v| v.1),
+            );
+        }
+    }
     let run = run_id("readers");
-    for (side, figures) in sides.iter().zip(figures) {
+    for ((side, figures), samples) in sides.iter().zip(figures).zip(samples) {
         let results = Results {
             workload: "readers",
             run: run.clone(),
             binary: results::binary(&side.binary, true)?,
             sample: json!({"sessions_read_whole": chosen, "messages_read_with_trace": messages}),
-            conditions: json!({"index_root": index_root}),
+            conditions: json!({
+                "index_root": index_root, "clients": ["cli", "mcp"], "warm_runs": WARM_RUNS,
+            }),
             outcome: if different == 0 {
                 "completed"
             } else {
@@ -1022,6 +1174,7 @@ pub(super) fn run(
             detail: json!({
                 "archive": side.archive,
                 "calls": timings,
+                "samples": samples,
                 "comparisons": compared,
                 "differences": differences,
                 "stable_view_rows": stable_view_rows,

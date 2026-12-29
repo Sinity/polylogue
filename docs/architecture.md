@@ -551,17 +551,28 @@ rules for what is pending and how sources are read.
   five inputs taken from the list one is its last, so those with no time do
   not wait for all others. `status` says how far back the walk has reached,
   and how long the oldest pending file has waited ([waits](operations.md#stages-and-time-left)).
-- **What a reader opens goes first.** A read that names a session the index
-  does not hold has the stored files named after it parsed before anything
-  else, and waits for them without holding a reader. Equal requests share one
-  entry. When the last has left, the files stay pending like others.
+- **What a reader opens goes first.** For a session, follow the inputs that
+  stated it, inherited prefixes and attachment metadata in the same import.
+  A file name is a hint only when no parse identifies the session yet.
+  After publication check again for newly revealed parents. Equal sets of
+  pending inputs share one wait without holding a reader. When the last
+  reader leaves, unfinished inputs stay due.
+- During catch-up a recent list or a positive date, project or repository
+  filter may promote up to eight inputs before its first page. Recorded
+  directories identify parsed work. For a first parse, the newest 128 files
+  in the period can provide path clues. Planning has 25 ms and the wait
+  at most 50 ms within the read deadline. These hints never select or
+  exclude results. The ordinary query reports remaining gaps.
 - **Live work goes first without starving the rest.** A changed file is
   stored before anything else, and a chain committed while catch-up runs (a
   file being written now, an import) is parsed before the chains the walk
   found. Long parses and long files are handled in parts and step aside
-  between parts, so a file being written now waits for at most the part in
-  hand (with a single worker, for the task in hand). One part in nine goes
-  to the runnable task that has waited longest. Live and listed parses
+  between parts. In every five choices the fifth goes to the oldest
+  eligible listed parse and the second to the oldest eligible other task.
+  Unused turns go by priority. A continuously eligible task with q older
+  tasks in its group runs within 5 × (q + 1) choices. This counts interruptible
+  continuations when workers are full. A part in progress, a reserved worker
+  or a byte limit can delay eligibility. Live and listed parses
   have separate waiting space even when they share workers for long
   documents and exports. Live work does not count against walk read-ahead.
 - **Memory is bounded.** The workers share 512 MiB for the bytes in

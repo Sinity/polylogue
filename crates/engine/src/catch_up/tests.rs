@@ -470,8 +470,8 @@ fn a_wanted_session_goes_first_and_the_end_of_the_list_has_its_share() {
     };
     assert_eq!(files.len(), 1);
     let mut sent = Vec::new();
-    let want = wants.ask(&session, files.clone(), |message| sent.push(message));
-    let again = wants.ask(&session, files, |_| panic!("one request for both"));
+    let want = wants.ask(files.clone(), |message| sent.push(message));
+    let again = wants.ask(files, |_| panic!("one request for both"));
     assert!(Arc::ptr_eq(&want, &again));
     let [
         crate::LoopMsg::Wanted {
@@ -614,4 +614,27 @@ fn an_append_during_decoding_reads_each_record_once() {
         report.bytes_read,
         std::fs::metadata(home.file("growing.jsonl")).unwrap().len()
     );
+}
+
+#[test]
+fn a_known_transcript_brings_forward_an_append_under_an_unrelated_filename() {
+    let home = ClaudeHome::new();
+    let (mut engine, _lock) = crate::import::tests::engine_with_workers(&home, 1 << 20, 2);
+    home.append("opaque.jsonl", &claude_user("first", "actual", "before"));
+    engine.run_until_idle().unwrap();
+    home.append("opaque.jsonl", &claude_user("second", "actual", "after"));
+    engine.capture_line(&home, "unrelated", "another", 100);
+    let id = polylogue_model::SessionId::parse("claude-code:actual").unwrap();
+    let pending = |engine: &Engine| {
+        let reader = engine.catch_up.reads.reader().unwrap();
+        crate::want::missing(&reader, &id).unwrap()
+    };
+    assert_eq!(
+        pending(&engine),
+        [engine.capture.locations[&home.file("opaque.jsonl")]
+            .input_id
+            .clone()]
+    );
+    engine.run_until_idle().unwrap();
+    assert!(pending(&engine).is_empty());
 }

@@ -1,5 +1,5 @@
-//! The ranked lists of a search brief: each read by itself for its best
-//! hits, then ranked together.
+//! The ranked lists of a search brief. A complete list also supplies
+//! its directory and human subsets in the same score and tie order.
 
 use super::Hit;
 use crate::brief::BriefContext;
@@ -33,7 +33,10 @@ pub(in crate::brief) struct List {
     /// What `found_in` calls it.
     pub name: &'static str,
     /// Holds only the hits in the sessions of the caller's directory.
-    pub in_directory: bool,
+    pub directory: Option<String>,
+    /// Index in the whole search of the list with these same words and
+    /// no restriction on the directory or human authorship.
+    base: usize,
     query: String,
 }
 
@@ -44,7 +47,7 @@ impl List {
 
     /// What the brief calls a list it had no time for.
     pub fn what(&self) -> &'static str {
-        match (self.name, self.in_directory) {
+        match (self.name, self.directory.is_some()) {
             (PROSE, true) => "prose of this directory's sessions",
             (OUTPUT, false) => "tool output",
             (OUTPUT, true) => "tool output of this directory's sessions",
@@ -93,43 +96,51 @@ pub(in crate::brief) fn lists(
             .collect::<Vec<_>>()
             .join(" ")
     };
-    let every_word = |name, prefix| {
-        let terms = quoted(prefix, &mut words.iter());
-        let inside = directory.map(|dir| List {
+    let mut lists = Vec::new();
+    let mut group = |name: &'static str,
+                     terms: String,
+                     directory: Option<&str>,
+                     people: Option<&'static str>| {
+        // Keep the search order, including a person's submissions before
+        // the general list for an omitted word. The cursor names a prefix.
+        let first = name == ONE_WORD_SHORT && people.is_some();
+        let base = lists.len() + usize::from(first);
+        let all = List {
             name,
-            in_directory: true,
-            query: format!(
-                "messages where {excluded} cwd:{} {terms}",
-                annotations::quoted(dir)
-            ),
+            base,
+            directory: None,
+            query: format!("messages where {excluded} {terms}"),
+        };
+        let human = people.map(|name| List {
+            name,
+            base,
+            directory: None,
+            query: format!("messages where {excluded} written_by:human {terms}"),
         });
-        [
-            Some(List {
+        if first {
+            lists.extend(human);
+            lists.push(all);
+        } else {
+            lists.push(all);
+            lists.extend(directory.map(|dir| List {
                 name,
-                in_directory: false,
-                query: format!("messages where {excluded} {terms}"),
-            }),
-            inside,
-        ]
-        .into_iter()
-        .flatten()
-    };
-    let mut lists: Vec<List> = every_word(PROSE, "").collect();
-    let mut add = |name, condition: &str, terms: String| {
-        lists.push(List {
-            name,
-            in_directory: false,
-            query: format!("messages where {excluded} {condition}{terms}"),
-        });
-    };
-    if words.len() >= 3 {
-        // What people submitted is searched once more by itself: an agent
-        // restating a person outranks the person's own, shorter message.
-        // A conjunction of two common words filtered by writer reads every
-        // message that holds both, so these lists keep three words or more.
-        if words.len() <= 4 {
-            add(PEOPLE, "written_by:human ", quoted("", &mut words.iter()));
+                base,
+                directory: Some(dir.to_owned()),
+                query: format!(
+                    "messages where {excluded} cwd:{} {terms}",
+                    annotations::quoted(dir)
+                ),
+            }));
+            lists.extend(human);
         }
+    };
+    group(
+        PROSE,
+        quoted("", &mut words.iter()),
+        directory,
+        (3..=4).contains(&words.len()).then_some(PEOPLE),
+    );
+    if words.len() >= 3 {
         let letters = words
             .iter()
             .filter(|w| w.chars().any(char::is_alphabetic))
@@ -148,13 +159,20 @@ pub(in crate::brief) fn lists(
                     .filter(|(at, _)| *at != left_out)
                     .map(|(_, word)| word),
             );
-            if words.len() == 4 {
-                add(PEOPLE_ONE_WORD_SHORT, "written_by:human ", rest.clone());
-            }
-            add(ONE_WORD_SHORT, "", rest);
+            group(
+                ONE_WORD_SHORT,
+                rest,
+                None,
+                (words.len() == 4).then_some(PEOPLE_ONE_WORD_SHORT),
+            );
         }
     }
-    lists.extend(every_word(OUTPUT, "output:"));
+    group(
+        OUTPUT,
+        quoted("output:", &mut words.iter()),
+        directory,
+        None,
+    );
     lists
 }
 
@@ -195,34 +213,88 @@ impl Ranking {
         lists: &'l [List],
         until: Option<Instant>,
     ) -> Result<&'l [List], StoreError> {
-        for (n, list) in lists.iter().enumerate() {
-            #[cfg(test)]
-            let until = STOP_BEFORE
-                .with(|stop| stop.get().filter(|what| *what == list.what()))
-                .map(|_| Instant::now())
-                .or(until);
-            let rows = in_time(until, || {
-                ReadLimit::timed(list.what(), || best(brief, &list.query))
-            })?;
-            let Some((rows, more)) = rows else {
-                return Ok(&lists[n..]);
-            };
-            self.cut |= more;
-            self.add(list.name, rows);
-            self.finished += 1;
+        let start = self.finished;
+        for group in lists.chunk_by(|a, b| a.base == b.base) {
+            // A continuation can stop before the unrestricted list.
+            // In that case run only the query its first page read.
+            let base = group[0].base.checked_sub(start).and_then(|i| lists.get(i));
+            let mut ranked: Option<Page> = None;
+            for list in group {
+                #[cfg(test)]
+                let until = STOP_BEFORE
+                    .with(|stop| stop.get().filter(|what| *what == list.what()))
+                    .map(|_| Instant::now())
+                    .or(until);
+                let done = in_time(until, || {
+                    ReadLimit::timed(list.what(), || {
+                        self.read_list(brief, list, base, &mut ranked)
+                    })
+                })?;
+                if done.is_none() {
+                    return Ok(&lists[self.finished - start..]);
+                }
+                self.finished += 1;
+            }
         }
         Ok(&[])
     }
 
-    fn add(&mut self, name: &'static str, rows: Vec<Row>) {
+    /// BM25 uses whole-index statistics. Restricting the complete order
+    /// leaves scores and ties alone. A prefix could miss every local or
+    /// human hit, so it can never supply another list.
+    fn read_list(
+        &mut self,
+        brief: &BriefContext<'_, '_>,
+        list: &List,
+        base: Option<&List>,
+        ranked: &mut Option<Page>,
+    ) -> Result<(), StoreError> {
+        if let Some(base) = base {
+            if ranked.is_none() {
+                *ranked = Some(best(brief, &base.query)?);
+            }
+            let page = ranked.as_ref().expect("ranked this group");
+            if self.finished == list.base {
+                self.cut |= page.more;
+                self.add(list.name, &page.rows);
+                return Ok(());
+            }
+            if page.complete {
+                match &list.directory {
+                    // `here` names the invocation's worktrees, not a literal path.
+                    Some(dir) if dir.eq_ignore_ascii_case("here") => {}
+                    Some(dir) => {
+                        let sessions: Vec<_> =
+                            page.rows.iter().map(|row| row.session.as_str()).collect();
+                        let inside = brief.reader.sessions_recorded_under(dir, &sessions)?;
+                        self.add(
+                            list.name,
+                            page.rows.iter().filter(|row| inside.contains(&row.session)),
+                        );
+                        return Ok(());
+                    }
+                    None => {
+                        self.add(list.name, page.rows.iter().filter(|row| row.human));
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        let page = best(brief, &list.query)?;
+        self.cut |= page.more;
+        self.add(list.name, &page.rows);
+        Ok(())
+    }
+
+    fn add<'a>(&mut self, name: &'static str, rows: impl IntoIterator<Item = &'a Row>) {
         for (place, row) in (1..).zip(rows) {
             let placed = self
                 .found
                 .entry(row.message.clone())
                 .or_insert_with(|| Placed {
                     hit: Hit {
-                        session: row.session,
-                        message: row.message,
+                        session: row.session.clone(),
+                        message: row.message.clone(),
                         found_in: Vec::new(),
                     },
                     at: row.at,
@@ -276,13 +348,20 @@ pub(in crate::brief) fn in_time<T>(
 }
 
 struct Row {
+    human: bool,
     session: String,
     message: String,
     at: Option<jiff::Timestamp>,
 }
 
+struct Page {
+    rows: Vec<Row>,
+    more: bool,
+    complete: bool,
+}
+
 /// The best hits of one list, and whether it has more.
-fn best(brief: &BriefContext<'_, '_>, query: &str) -> Result<(Vec<Row>, bool), StoreError> {
+fn best(brief: &BriefContext<'_, '_>, query: &str) -> Result<Page, StoreError> {
     let answer = crate::daemon::query::recall_page(
         brief.reader,
         crate::daemon::query::QueryRequest {
@@ -294,19 +373,26 @@ fn best(brief: &BriefContext<'_, '_>, query: &str) -> Result<(Vec<Row>, bool), S
     .value
     .into_rows()
     .map_err(|failure| failed(query, &failure))?;
-    let rows = answer
+    let rows: Vec<_> = answer
         .rows
         .iter()
         .filter_map(|row| {
             let text = |name: &str| row.get(name)?.as_str();
             Some(Row {
+                human: text("written_by") == Some("human"),
                 session: text("session")?.to_owned(),
                 message: text("id")?.to_owned(),
                 at: text("at").and_then(|at| at.parse().ok()),
             })
         })
         .collect();
-    Ok((rows, answer.next.is_some()))
+    Ok(Page {
+        more: answer.next.is_some(),
+        complete: answer.next.is_none()
+            && answer.incomplete.is_empty()
+            && rows.len() == answer.rows.len(),
+        rows,
+    })
 }
 
 /// A search brief query's failure keeps the code it failed with.

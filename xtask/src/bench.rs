@@ -17,7 +17,7 @@
 //! `compare` reports the median per-pair ratio of every figure with an
 //! interval. `profile` runs a workload under a profiler and, under perf,
 //! folds its stacks by kind of thread (`profile.rs`). `readers` compares and
-//! times command-line reads of finished archives, and `reads` times them
+//! times CLI and MCP reads of finished archives, and `reads` times them
 //! through every client. `sql` keeps what each statement cost in a run and
 //! compares two (`sql.rs`).
 mod answers;

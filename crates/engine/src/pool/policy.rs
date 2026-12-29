@@ -15,13 +15,13 @@ use std::collections::VecDeque;
 /// committed now waits behind little. Tasks set aside count among them.
 pub(crate) const WAITING_PER_WORKER: usize = 2;
 
-/// The share of the task that has waited longest: after this many parts
-/// begun in the order of rank, the next task taken is the one that could
-/// run and has waited longest, whatever its rank. So of every nine parts
-/// begun while a task waits, one is the longest-waiting task's: the
-/// newest work keeps eight ninths of the workers' parts, and a task with
-/// `q` tasks waiting longer than it is taken within `9 * (q + 1)` parts.
-pub(crate) const PARTS_BY_RANK: u32 = 8;
+/// Every fifth choice goes to the oldest listed parse. A separate turn
+/// midway through the cycle ages everything else, including discovery.
+/// Either turn is lent to ordinary priority when its queue cannot run.
+/// A continuously eligible task with q older tasks in its queue is taken
+/// within 5 * (q + 1) choices. An uninterruptible continuation offers no
+/// choice and cannot consume either turn.
+const CYCLE: u8 = 5;
 
 /// The tasks begun and not ended, per worker, files written now apart: a
 /// task that is not begun is taken only below this, so the parser states
@@ -194,9 +194,6 @@ pub(crate) enum After {
 struct Entry<T> {
     task: T,
     shape: Shape,
-    /// Since when it waits: the count of arrivals and returns when it
-    /// arrived or was set aside.
-    since: u64,
     /// When it was first taken, if it was.
     begun: Option<u64>,
     /// The bytes it keeps while it waits, counted in [`Figures::aside`].
@@ -244,11 +241,10 @@ pub(crate) struct Policy<T> {
     kept: u64,
     aside: u64,
     returning: usize,
-    /// Counts arrivals and returns: a waiting task's place in time.
+    /// Order of first dispatch, for ties in rank. Waiting order is
+    /// simply queue order: both arrivals and returns go to the back.
     clock: u64,
-    /// Parts begun in the order of rank since the longest-waiting task
-    /// last had its share.
-    by_rank: u32,
+    turn: u8,
     stopped: bool,
 }
 
@@ -283,7 +279,7 @@ impl<T> Policy<T> {
             aside: 0,
             returning: 0,
             clock: 0,
-            by_rank: 0,
+            turn: 0,
             stopped: false,
         }
     }
@@ -321,18 +317,15 @@ impl<T> Policy<T> {
     /// with whether it could be taken now.
     #[cfg(test)]
     pub(crate) fn waiting_ids<I>(&self, id: impl Fn(&T) -> I) -> Vec<(I, bool)> {
-        let mut waiting: Vec<_> = self
-            .tasks
+        let kept_ready = self.kept_ready();
+        self.tasks
             .iter()
             .map(|entry| {
-                let could = self.runs(entry) && self.fits(&entry.shape, entry.shape.bytes);
-                (entry.since, id(&entry.task), could)
+                let could = (!entry.shape.keeps || kept_ready)
+                    && self.runs(entry)
+                    && self.fits(&entry.shape, entry.shape.bytes);
+                (id(&entry.task), could)
             })
-            .collect();
-        waiting.sort_by_key(|(since, ..)| *since);
-        waiting
-            .into_iter()
-            .map(|(_, id, runs)| (id, runs))
             .collect()
     }
 
@@ -370,11 +363,9 @@ impl<T> Policy<T> {
         if self.stopped {
             return Err(task);
         }
-        self.clock += 1;
         self.tasks.push_back(Entry {
             task,
             shape,
-            since: self.clock,
             begun: None,
             aside: 0,
         });
@@ -445,19 +436,16 @@ impl<T> Policy<T> {
                 || self.begun() < self.begun_at_most())
     }
 
-    /// Whether the task that has waited longest has its share now.
-    fn share_due(&self) -> bool {
-        self.by_rank >= PARTS_BY_RANK
-    }
-
-    /// The waiting task that could run and has waited longest.
-    fn longest_waiting(&self) -> Option<usize> {
-        self.tasks
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| self.runs(entry))
-            .min_by_key(|(_, entry)| entry.since)
-            .map(|(at, _)| at)
+    /// Small reparses must not keep starting while the oldest reparse
+    /// needs their bytes. Parts that release their bytes use a separate
+    /// budget and can still take their turns.
+    fn kept_ready(&self) -> bool {
+        self.kept == 0
+            || self
+                .tasks
+                .iter()
+                .find(|entry| entry.shape.keeps && self.runs(entry))
+                .is_none_or(|entry| self.fits(&entry.shape, entry.shape.bytes))
     }
 
     /// The waiting task that goes next in the order of rank: a changed
@@ -483,14 +471,24 @@ impl<T> Policy<T> {
         })
     }
 
-    /// Which waiting task is taken next, and whether as the share of the
-    /// one that has waited longest.
-    fn next(&self) -> Option<(usize, bool)> {
-        if self.share_due() {
-            self.longest_waiting().map(|at| (at, true))
-        } else {
-            self.next_by_rank(|_| true).map(|at| (at, false))
+    /// The oldest eligible task on its turn, otherwise the next by rank.
+    /// A listed export or large document is still history, even though its
+    /// worker reservation differs from an ordinary walked file's.
+    fn next(&self, allow_kept: bool) -> Option<(usize, bool)> {
+        let allowed = |shape: &Shape| allow_kept || !shape.keeps;
+        if (self.turn == CYCLE - 1 || self.turn == 1)
+            && let Some(at) = self.tasks.iter().position(|entry| {
+                let shape = &entry.shape;
+                let listed = matches!(shape.rank, Rank::Parse(Found::Listed(_)));
+                listed == (self.turn == CYCLE - 1)
+                    && allowed(shape)
+                    && self.runs(entry)
+                    && (!shape.keeps || self.fits(shape, shape.bytes))
+            })
+        {
+            return Some((at, true));
         }
+        self.next_by_rank(allowed).map(|at| (at, false))
     }
 
     /// What a worker that asked now would be given. The task that goes
@@ -498,10 +496,15 @@ impl<T> Policy<T> {
     /// room, and so does every task whose bytes count as its bytes do:
     /// none is taken past it, so room comes. A task that keeps what it
     /// made holds nobody else up that way: while it waits for room the
-    /// next of the other tasks by rank is given, if its part fits.
+    /// other tasks keep their turns, if their parts fit.
     fn pick(&self) -> Pick {
-        let Some((at, share)) = self.next() else {
-            return Pick::Nothing;
+        let allow_kept = self.kept_ready();
+        let Some((at, share)) = self.next(allow_kept) else {
+            return if allow_kept {
+                Pick::Nothing
+            } else {
+                Pick::Room
+            };
         };
         let first = self.tasks[at].shape;
         if self.fits(&first, first.bytes) {
@@ -510,21 +513,24 @@ impl<T> Policy<T> {
         if !first.keeps {
             return Pick::Room;
         }
-        match self.next_by_rank(|shape| !shape.keeps) {
-            Some(at) if self.fits(&self.tasks[at].shape, self.tasks[at].shape.bytes) => {
-                Pick::Run(at, false)
+        match self.next(false) {
+            Some((at, share)) if self.fits(&self.tasks[at].shape, self.tasks[at].shape.bytes) => {
+                Pick::Run(at, share)
             }
             _ => Pick::Room,
         }
     }
 
     /// Whether a running task of `rank` makes room after its part: no
-    /// worker is free, and the task taken next has its share or goes
-    /// before it.
+    /// worker is free, and the next task has its share, goes before it,
+    /// or needs the outstanding parts to drain before it fits.
     fn goes_before(&self, rank: Rank) -> bool {
         self.running + self.lent >= self.workers
-            && matches!(self.pick(), Pick::Run(at, share)
-                if share || self.tasks[at].shape.rank < rank)
+            && match self.pick() {
+                Pick::Run(at, share) => share || self.tasks[at].shape.rank < rank,
+                Pick::Room => true,
+                Pick::Nothing => false,
+            }
     }
 
     /// Whether a worker that asked now would be given a task.
@@ -540,14 +546,14 @@ impl<T> Policy<T> {
         if self.returning > 0 {
             return Ask::Wait(Wait::Returning);
         }
-        let (at, share) = match self.pick() {
+        let at = match self.pick() {
             Pick::Nothing => return Ask::Wait(Wait::Nothing),
             Pick::Room => return Ask::Wait(Wait::Room),
-            Pick::Run(at, share) => (at, share),
+            Pick::Run(at, _) => at,
         };
         let entry = self.tasks.remove(at).expect("the task chosen");
         self.aside -= entry.aside;
-        self.by_rank = if share { 0 } else { self.by_rank + 1 };
+        self.turn = (self.turn + 1) % CYCLE;
         match entry.shape.rank {
             Rank::New(_) => self.stored_new_last = true,
             Rank::Parse(_) => self.stored_new_last = false,
@@ -604,7 +610,11 @@ impl<T> Policy<T> {
             After::GoOn => {
                 held.shape.bytes = bytes;
                 self.count(&held.shape, bytes);
-                self.by_rank += 1;
+                // Only a worker that could have made room for a waiting
+                // task spends a turn by continuing.
+                if !held.shape.keeps && self.running + self.lent >= self.workers {
+                    self.turn = (self.turn + 1) % CYCLE;
+                }
             }
             After::SetAside { .. } | After::Stopped => {
                 self.leave(&held.shape);
@@ -649,11 +659,9 @@ impl<T> Policy<T> {
             self.aside -= held.aside;
             return Err(held.task);
         }
-        self.clock += 1;
         self.tasks.push_back(Entry {
             task: held.task,
             shape: held.shape,
-            since: self.clock,
             begun: Some(held.begun),
             aside: held.aside,
         });

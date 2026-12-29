@@ -31,6 +31,7 @@ pub mod authored_read;
 mod object;
 pub use object::{ObjectRead, ObjectRecord};
 pub(crate) mod completeness;
+mod demand;
 mod pending_chains;
 pub use completeness::{
     COUNT_BOUND, FileCount, FileCounts, FileState, ParserContract, UnreadOutputs,
