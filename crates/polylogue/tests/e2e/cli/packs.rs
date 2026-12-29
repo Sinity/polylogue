@@ -378,3 +378,183 @@ fn copies_that_kept_recording_can_exchange_their_later_writes() {
         assert_eq!(recovered["deliveries"], 4);
     }
 }
+
+/// The later pack first, then both, twice, with the archive they came from
+/// gone, a session of this home growing all the time, and the service killed
+/// before and in the middle of what it admits.
+#[test]
+fn packs_restore_into_a_service_that_captures_and_is_killed() {
+    use polylogue_store::verify::{ProblemKind, Verification};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // More than one commit of entries, so that a kill can fall between two.
+    const SESSIONS: usize = 1_100;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let old = crate::Fixture::under(&root.join("old"));
+    let project = root.join("old/home/.claude/projects/-p");
+    std::fs::create_dir_all(&project).unwrap();
+    let session = |n: usize| {
+        let id = format!("old-{n}");
+        std::fs::write(
+            project.join(format!("{id}.jsonl")),
+            line(&id, &id, &format!("restored words {n}")),
+        )
+        .unwrap();
+    };
+    let ran = |env: &crate::Fixture, args: &[&str]| {
+        let out = cli(env, args);
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    };
+    (0..SESSIONS).for_each(session);
+    let daemon = start_daemon(&old);
+    wait_status(&old, |s| s["store"]["messages"] == SESSIONS);
+    let [base, later] = ["base.pack", "later.pack"].map(|name| root.join(name));
+    let [first, second] = [&base, &later].map(|path| path.to_str().unwrap());
+    ran(&old, &["dev", "pack", first]);
+    session(SESSIONS);
+    wait_status(&old, |s| s["store"]["messages"] == SESSIONS + 1);
+    ran(
+        &old,
+        &["claude-code:old-0", "note", "written before the loss"],
+    );
+    ran(&old, &["dev", "pack", second, "--since", first]);
+    drop(daemon);
+    let revisions = |home: &Path| -> std::collections::BTreeSet<(String, i64, i64)> {
+        let paths = polylogue_store::paths::HomePaths::of(home);
+        let db = polylogue_store::archive::open_read(&paths.inputs_db()).unwrap();
+        db.prepare("SELECT input, number, length FROM revision")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let known = revisions(old.archive());
+    std::fs::remove_dir_all(root.join("old")).unwrap();
+
+    let new = crate::Fixture::under(&root.join("new"));
+    let project = root.join("new/home/.claude/projects/-p");
+    std::fs::create_dir_all(&project).unwrap();
+    let mut tail = std::fs::File::create(project.join("tail.jsonl")).unwrap();
+    let paths = polylogue_store::paths::HomePaths::of(new.archive());
+    let stop = AtomicBool::new(false);
+    let verify = || -> Verification {
+        let home = new.archive().to_str().unwrap();
+        let out = cli(&new, &["dev", "verify", home, "--json"]);
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"))
+    };
+    let written = std::thread::scope(|threads| {
+        let writer = threads.spawn(|| {
+            let mut written = 0;
+            while !stop.load(Ordering::Relaxed) {
+                let text = format!("live words {written}");
+                tail.write_all(line(&format!("t{written}"), "tail", &text).as_bytes())
+                    .unwrap();
+                written += 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            written
+        });
+        // Ends the writer also when an assertion below fails.
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let stopping = Stop(&stop);
+        let mut daemon = serving(command(&new), &[]);
+        let early = cli(&new, &["import", second]);
+        assert_eq!(early.status.code(), Some(2), "{early:?}");
+        let said = format!("{early:?}");
+        assert!(said.contains("import that one first"), "{said}");
+
+        for in_the_middle in [false, true] {
+            let mut client = command(&new)
+                .args(["import", first])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            if in_the_middle {
+                let db = polylogue_store::archive::open_read(&paths.inputs_db()).unwrap();
+                let until = Instant::now() + READY_DEADLINE;
+                while db
+                    .query_row("SELECT count(*) FROM pack", [], |row| row.get::<_, i64>(0))
+                    .unwrap()
+                    == 0
+                {
+                    assert!(Instant::now() < until, "no record of the pack was admitted");
+                    std::thread::yield_now();
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            daemon.signal(libc::SIGKILL).unwrap();
+            daemon.wait().unwrap();
+            client.wait().unwrap();
+            // What is there is true, and what is missing is named.
+            let partial = verify();
+            let of_pack = [ProblemKind::Incomplete];
+            assert!(
+                partial.problems.iter().all(|p| of_pack.contains(&p.kind)),
+                "{:?}",
+                partial.problems
+            );
+            assert_eq!(
+                partial.recovery.unwrap().complete,
+                partial.problems.is_empty()
+            );
+            if in_the_middle {
+                assert!(
+                    partial
+                        .problems
+                        .iter()
+                        .any(|p| p.detail == "pack import did not finish"),
+                    "{:?}",
+                    partial.problems
+                );
+            }
+            daemon = serving(command(&new), &[]);
+        }
+        for pack in [first, second, second, first] {
+            ran(&new, &["import", pack]);
+        }
+        drop(stopping);
+        let written: usize = writer.join().unwrap();
+        wait_status(&new, |s| s["store"]["messages"] == SESSIONS + 1 + written);
+        let read = |session: &str| {
+            let out = cli(&new, &["--json", &format!("claude-code:{session}"), "read"]);
+            read_text(&read_page(json(&out)).document.items)
+        };
+        for n in [0, SESSIONS / 2, SESSIONS] {
+            let text = read(&format!("old-{n}"));
+            let words = format!("restored words {n}");
+            assert_eq!(text.matches(&words).count(), 1, "{text}");
+        }
+        let notes = cli(&new, &["annotations", "read"]);
+        let notes = String::from_utf8_lossy(&notes.stdout).into_owned();
+        assert_eq!(notes.matches("written before the loss").count(), 1);
+        drop(daemon);
+        written
+    });
+    assert!(written > 0);
+    let restored = revisions(new.archive());
+    assert!(restored.is_superset(&known));
+    let whole = verify();
+    assert!(whole.problems.is_empty(), "{:?}", whole.problems);
+    let recovered = whole.recovery.unwrap();
+    assert!(recovered.complete);
+    assert_eq!(recovered.packs, 2);
+    // Nothing of the old archive was entered as this home's own.
+    let db = polylogue_store::archive::open_read(&paths.inputs_db()).unwrap();
+    let foreign: i64 = db
+        .query_row(
+            "SELECT count(*) FROM revision WHERE recorder = 1 AND input IN
+                 (SELECT input FROM revision WHERE recorder <> 1)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(foreign, 0);
+}
