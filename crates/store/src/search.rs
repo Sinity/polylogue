@@ -61,6 +61,9 @@ pub struct Snippet {
     /// session matched through one).
     pub session: String,
     pub message: String,
+    /// Which block of the message, as its reference counts them.
+    #[serde(skip)]
+    pub block: u64,
     /// Recorded source kind, independent of whether the result folds sessions.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub via: Option<&'static str>,
@@ -358,6 +361,14 @@ impl Reader<'_> {
         for (_, pending) in sessions {
             for ((block_pk, query), indices) in pending {
                 let block = crate::ordered_blocks::one(self.conn()?, block_pk)?;
+                let ordinal = self
+                    .conn()?
+                    .prepare_cached(
+                        "SELECT coalesce(source_position,CAST(position AS TEXT)) FROM block WHERE pk=?1",
+                    )?
+                    .query_row([block_pk], |row| row.get::<_, String>(0))?
+                    .parse::<u64>()
+                    .map_err(|error| StoreError::stored_data(format!("hit block: {error}")))?;
                 let text = match &block {
                     polylogue_model::Block::Text { text } => text.as_str(),
                     polylogue_model::Block::ToolResult {
@@ -389,6 +400,7 @@ impl Reader<'_> {
                         marks: marks.clone(),
                         session: hit.session.clone(),
                         message: hit.message.clone(),
+                        block: ordinal,
                         via: hit.subagent.then_some("subagent"),
                     });
                 }

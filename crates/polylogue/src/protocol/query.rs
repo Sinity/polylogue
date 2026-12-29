@@ -168,7 +168,7 @@ pub struct Rows {
     pub shape: polylogue_query::Shape,
     pub columns: Vec<polylogue_query::Column>,
     pub rows: Vec<Map<String, Value>>,
-    /// Message that supplied each actual snippet, keyed by zero-based page index.
+    /// Block that supplied each actual snippet, keyed by zero-based page index.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub hits: BTreeMap<String, polylogue_model::Reference>,
     /// Native row identities in the same order, independent of displayed columns

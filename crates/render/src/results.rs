@@ -670,7 +670,8 @@ fn hits(
                 .as_str()
                 .and_then(|source| polylogue_model::Reference::parse(source).ok())
                 .and_then(|source| match source {
-                    polylogue_model::Reference::Message(id) => Some(format!(
+                    polylogue_model::Reference::Message(id)
+                    | polylogue_model::Reference::Block { message: id, .. } => Some(format!(
                         "/m/{}?around=3",
                         web_shell::encode_url_component(&id.to_string())
                     )),
