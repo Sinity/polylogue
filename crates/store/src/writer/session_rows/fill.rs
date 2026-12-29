@@ -54,16 +54,12 @@ pub(in crate::writer) fn resolve_events(
 /// Names each event statement as its session's aliases have it shown, which
 /// an update does for the statements it brings.
 pub(in crate::writer) fn name_events(context: &Context<'_>) -> Result<()> {
-    let mut names = ChangedNames::default();
-    let mut bindings = context
-        .tx
-        .prepare("SELECT alias,session_id FROM session_binding")?;
-    let mut rows = bindings.query([])?;
-    while let Some(row) = rows.next()? {
-        names.whole.insert(row.get(0)?);
-        names.whole.insert(row.get(1)?);
-    }
-    CompositionWork::new(context).affected_event_sessions(&mut names)
+    // With all bindings present, every affected stated name is either
+    // an alias or the session it names. A contested alias names itself.
+    FillStep::new(context).each(
+        "SELECT alias FROM session_binding UNION SELECT session_id FROM session_binding",
+        |work, row| work.name_session_events(&row.get::<_, String>(0)?, None),
+    )
 }
 
 /// Shows the hook statements without an ID as the events that statements

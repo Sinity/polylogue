@@ -6,17 +6,17 @@ use polylogue_sources::chain_names::{ChainNames, NoEarlierRows, SettleError, set
 use polylogue_store::chain_names::{ChainRows, StagedNames};
 
 pub(crate) enum Names {
-    InMemory(ChainNames<Option<ChainRows>>),
-    Staged(StagedNames),
+    InMemory(Box<ChainNames<Option<ChainRows>>>),
+    Staged(Box<StagedNames>),
 }
 
 impl Names {
     pub(crate) fn in_memory(before: Option<ChainRows>) -> Self {
-        Self::InMemory(ChainNames::new(before))
+        Self::InMemory(Box::new(ChainNames::new(before)))
     }
 
     pub(crate) fn staged(directory: &std::path::Path) -> polylogue_store::Result<Self> {
-        Ok(Self::Staged(StagedNames::new(directory)?))
+        Ok(Self::Staged(Box::new(StagedNames::new(directory)?)))
     }
 
     pub(crate) fn held_bytes(&self) -> u64 {
