@@ -2232,8 +2232,8 @@ fn scoped_send_expires_or_is_revoked_while_accepting_the_delivery() {
 /// A send during a recompute of the live tables to a session running by
 /// its hook events, idle in its transcript past the live window, resumes
 /// nothing: its emptied facts say neither that it stopped nor that it has a
-/// hook, so it is `not_sent:session_unsettled`, and `resume` refuses it the
-/// same way (session-control.md, send and resume).
+/// hook, so the message is held and `resume` is refused. Its next hook takes
+/// the message (session-control.md, send and resume).
 #[test]
 fn a_send_during_a_live_recompute_resumes_no_running_session() {
     use polylogue_model::live::LiveState;
@@ -2277,10 +2277,7 @@ fn a_send_during_a_live_recompute_resumes_no_running_session() {
     let pause = recompute_live(&d);
     assert_eq!(state().unwrap().view.state, LiveState::Ended);
     assert_eq!(scoped("session:claude-code:s1"), "session_unsettled");
-    assert_eq!(
-        send_to_s1(&d, "send-during-recompute"),
-        (None, Some(NotSentReason::SessionUnsettled))
-    );
+    assert_eq!(send_to_s1(&d, "send-during-recompute"), (None, None));
     let refused = super::refuse_running_resume(&d.daemon, &s1()).unwrap_err();
     assert!(
         refused.error.message.starts_with("session_unsettled: "),
@@ -2291,14 +2288,23 @@ fn a_send_during_a_live_recompute_resumes_no_running_session() {
     d.wait_for(|status| status["pending_writes"]["delivery_outcomes"] == 0);
     let reader = d.daemon.reads.reader().unwrap();
     let (row, _) = reader.delivery("send-during-recompute-0").unwrap().unwrap();
-    assert_eq!(row.events, ["not_sent"]);
+    assert!(
+        row.events.iter().all(|event| event == "routed"),
+        "{:?}",
+        row.events
+    );
+    drop(reader);
+    until(&d, || state().unwrap().view.state == LiveState::Working);
+    super::finish_ended(&d.daemon, now, false);
+    assert_eq!(claim_ids(&d), ["send-during-recompute-0"]);
 }
 
 /// A session of a harness that records no live events is stopped by its
 /// transcript's growth once its summary is computed: a send resumes it once
 /// the growth is older than the live window. While its summary waits to be
 /// computed again (here after its transcript grew, still past the window),
-/// the same session is not resumed (session-control.md, send).
+/// a message to it is held, and then takes the same route as the first
+/// (session-control.md, send). One to several sessions resumes none.
 #[test]
 fn a_session_without_live_events_is_resumed_only_on_settled_state() {
     use polylogue_model::live::LiveState;
@@ -2343,11 +2349,40 @@ fn a_session_without_live_events_is_resumed_only_on_settled_state() {
             .unwrap()
             .is_some_and(|s| s.summary_pending)
     });
-    assert_eq!(
-        send_to_s1(&d, "send-pending"),
-        (None, Some(NotSentReason::SessionUnsettled))
-    );
+    assert_eq!(send_to_s1(&d, "send-pending"), (None, None));
+    send_text(
+        &d,
+        &invocation(&d),
+        "send-live",
+        "claude-code:s1",
+        "only if it runs",
+        true,
+    )
+    .unwrap();
+    super::finish_ended(&d.daemon, now, false);
+    assert_eq!(outcomes(&d, "send-pending-0"), ["routed"]);
     pause.release();
+    until(&d, || {
+        super::finish_ended(&d.daemon, now, false);
+        ["send-pending-0", "send-live-0"]
+            .iter()
+            .all(|id| outcomes(&d, id).iter().any(|event| event == "not_sent"))
+    });
+    let reason = |id: &str| {
+        let archive = d.daemon.writer();
+        let record = archive.archive().delivery(id).unwrap().unwrap();
+        record.deciding_event().unwrap().facts.reason.clone()
+    };
+    assert_eq!(
+        reason("send-pending-0"),
+        Some(NotSentReason::DirectoryUnknown)
+    );
+    assert_eq!(
+        reason("send-live-0"),
+        Some(NotSentReason::SessionNotLive {
+            state: LiveState::Ended
+        })
+    );
 }
 
 /// A role's instance running by its hook events stays its running instance
@@ -2510,12 +2545,9 @@ fn acts_wait_while_the_index_is_behind_whatever_the_cached_status_says() {
     // The archive does not hold it yet, which is not to say it is missing.
     let missing = send_as(&d, "to-s2", "claude-code:s2", "hello").unwrap();
     let report = &missing["deliveries"][0];
-    assert_eq!(report["reason"]["kind"], "session_unsettled");
+    assert_eq!(report["outcome"], "prepared", "{report}");
     assert!(
-        report["note"]
-            .as_str()
-            .unwrap()
-            .contains("No eligible inbox"),
+        report["note"].as_str().unwrap().starts_with("held: "),
         "{report}"
     );
     assert_eq!(queued(&d.daemon, &s2, None, 0), QueuedRun::Wait);

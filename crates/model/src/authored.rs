@@ -177,6 +177,19 @@ impl DeliveryRecord {
     pub fn outcome(&self) -> Option<DeliveryOutcome> {
         self.deciding_event().map(|event| event.facts.outcome)
     }
+
+    /// Whether this message waits until its session's live state is settled:
+    /// routed last to no channel. It was accepted for `resume` when its
+    /// sender may wake the session, and for no channel otherwise.
+    pub fn held(&self) -> bool {
+        self.deciding_event().is_none()
+            && self
+                .events
+                .iter()
+                .rev()
+                .find(|event| event.facts.outcome == DeliveryOutcome::Routed)
+                .is_some_and(|event| event.facts.channel.is_none())
+    }
 }
 
 // What one request changed of a record: the record as it was made, and the

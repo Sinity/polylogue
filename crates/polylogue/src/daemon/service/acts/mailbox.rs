@@ -3,6 +3,7 @@
 use super::observer::{Scope, observe, register, transcript_offset};
 use super::record::{consume, now, worker};
 use super::running::{index_current, running_apart_from_hosting};
+use super::send::route_held;
 use crate::daemon::handler::Call;
 use crate::daemon::service::{Daemon, Failure};
 use crate::hook::handed_over::TranscriptOffset;
@@ -172,6 +173,15 @@ pub(super) fn finish_pending(
             }
         }
         return Ok(());
+    }
+    for (session, ids) in &sessions {
+        for id in ids {
+            // The others are still settled, and this one is looked at again.
+            if let Err(error) = route_held(d, invocation, session, id) {
+                d.acts
+                    .mailbox_failed("route a held message", &error.message);
+            }
+        }
     }
     let stopped = {
         let reader = d.reads.reader()?;
