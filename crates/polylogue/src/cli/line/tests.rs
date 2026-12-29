@@ -228,7 +228,14 @@ fn formatted(request: &command_surface::RunnableRequest) -> command_surface::Run
     let command = crate::commands::declarations()
         .cli_command(request)
         .unwrap();
-    let (words, bytes) = shell_arguments(&command);
+    round_trip(&command, request)
+}
+
+pub(crate) fn round_trip(
+    command: &str,
+    request: &command_surface::RunnableRequest,
+) -> command_surface::RunnableRequest {
+    let (words, bytes) = shell_arguments(command);
     let mut line = parse(&words, false).unwrap();
     let mut input = std::io::Cursor::new(bytes.as_slice());
     super::super::run_line::read_stdin(&mut line, &mut input).unwrap();

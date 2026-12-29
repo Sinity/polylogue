@@ -780,10 +780,12 @@ fn archive_with_log_limit(bytes: u64, hold: Duration) -> TestArchive {
     TestArchive::start(dir, archive, lock)
 }
 
+/// The size of the index's log. SQLite keeps it beside the file that the
+/// `index.db` link names, not beside the link.
 fn log_size(w: &TestArchive) -> u64 {
-    let mut log = w.archive.paths.index_db().into_os_string();
-    log.push("-wal");
-    std::fs::metadata(log).map_or(0, |m| m.len())
+    let index = w.archive.paths.index_db().canonicalize().unwrap();
+    let log = crate::index::file::with_suffix(&index, "-wal");
+    std::fs::metadata(log).unwrap().len()
 }
 
 fn messages_seen(w: &TestArchive) -> usize {
@@ -805,9 +807,9 @@ fn write_apart(w: &TestArchive, names: std::ops::Range<usize>) {
 
 /// A reader on an earlier state of the index log keeps every copy short of
 /// its end. Once the log passes its limit the writer holds back the work
-/// nobody waits for until the reader ends, so the log stays under its limit
-/// and one batch, and is truncated once the reader has gone
-/// (docs/architecture.md, index commits).
+/// nobody waits for until the reader ends, and writes it once the reader has
+/// gone (docs/architecture.md, index commits). It still follows what the
+/// archive commits meanwhile, a few pages for each input.
 #[test]
 fn a_log_past_its_limit_holds_catch_up_until_the_reader_ends() {
     const LIMIT: u64 = 256 << 10;
@@ -817,17 +819,16 @@ fn a_log_past_its_limit_holds_catch_up_until_the_reader_ends() {
     reader
         .execute_batch("BEGIN; SELECT count(*) FROM message;")
         .unwrap();
-    write_apart(&w, 1..30);
-    let held_at = messages_seen(&w);
-    let largest = log_size(&w);
+    write_apart(&w, 1..10);
+    let (written, log) = (messages_seen(&w), log_size(&w));
+    assert!(written < 10, "catch-up was held back: {written} of 10");
+    assert!(log > LIMIT, "the log is past its limit: {log} bytes");
+    write_apart(&w, 10..30);
+    assert_eq!(messages_seen(&w), written, "no held message was written");
+    let followed = (log_size(&w) - log) / 20;
     assert!(
-        held_at < 30,
-        "catch-up was held back: {held_at} of 30 written"
-    );
-    let batch = largest.saturating_sub(LIMIT);
-    assert!(
-        largest < LIMIT + (128 << 10),
-        "the log stays under its limit and one batch: {largest} bytes ({batch} past it)"
+        followed < 32 << 10,
+        "a held input adds only what following the archive writes: {followed} bytes each"
     );
     reader.execute_batch("COMMIT").unwrap();
     drop(reader);
@@ -852,9 +853,15 @@ fn the_writer_goes_on_after_the_hold() {
     let w = archive_with_log_limit(LIMIT, Duration::from_secs(1));
     write_apart(&w, 0..1);
     let reader = crate::archive::open_read(&w.archive.paths.index_db()).unwrap();
-    reader
-        .execute_batch("BEGIN; SELECT count(*) FROM message;")
-        .unwrap();
+    let count = || {
+        reader
+            .query_row("SELECT count(*) FROM message", [], |row| {
+                row.get::<_, u64>(0)
+            })
+            .unwrap()
+    };
+    reader.execute_batch("BEGIN").unwrap();
+    let pinned = count();
     write_apart(&w, 1..30);
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while messages_seen(&w) < 30 {
@@ -865,7 +872,180 @@ fn the_writer_goes_on_after_the_hold() {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert!(facts().log.largest_log_bytes > LIMIT);
+    assert_eq!(count(), pinned, "the held snapshot did not advance");
     reader.execute_batch("COMMIT").unwrap();
+    assert_eq!(count(), 30, "the next snapshot includes later commits");
+}
+
+const LIMIT: u64 = 256 << 10;
+
+fn store_waited(w: &TestArchive, name: &str) -> Receiver<Vec<crate::Result<Committed>>> {
+    let sender = w.writer.sender();
+    sender
+        .enqueue_group(group(w, &[name]), Waits::Reader)
+        .unwrap()
+}
+
+/// Stops the log's copy before it begins and writes until the log is past
+/// `LIMIT`; how many inputs that took.
+fn grow_past_the_limit(w: &TestArchive) -> usize {
+    fault::arm("index.log_copy", "", Action::Hold, 0, 1);
+    let mut stored = 0;
+    while log_size(w) <= LIMIT {
+        store_waited(w, &format!("small{stored}"))
+            .recv_timeout(Duration::from_secs(60))
+            .unwrap();
+        stored += 1;
+        assert!(stored < 1_000, "the log grows while its copy is held");
+    }
+    fault::wait_held();
+    stored
+}
+
+/// Tells the writer that a copy ended which a commit had overtaken.
+fn report_overtaken_copy(w: &TestArchive) {
+    w.writer
+        .index
+        .queue
+        .send(IndexWriterMessage::LogCopied(log_copy::Copied {
+            busy: false,
+            log: 1,
+            frames: 1,
+        }))
+        .unwrap();
+}
+
+/// Small files captured one after another are each waited for, so their
+/// commits pass a hold on unwaited work. When one overtook the copy of a log
+/// past its limit, the next copy holds them too, but no longer than
+/// `ALL_HELD`: here that copy does not end, and the rows are written all the
+/// same.
+#[test]
+fn a_copy_after_an_overtaken_one_holds_waited_rows_for_a_moment() {
+    let w = archive_with_log_limit(LIMIT, Duration::from_secs(120));
+    let _release = fault::ReleaseOnDrop;
+    let stored = grow_past_the_limit(&w);
+    let overtaken = std::time::Instant::now();
+    report_overtaken_copy(&w);
+    store_waited(&w, "waited")
+        .recv_timeout(Duration::from_secs(60))
+        .unwrap();
+    let waited = overtaken.elapsed();
+    assert!(fault::held(), "the copy is still running");
+    assert!(waited >= log_copy::ALL_HELD, "held only {waited:?}");
+    assert_eq!(messages_seen(&w), stored + 1);
+
+    fault::release();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while log_size(&w) > LIMIT {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the log was truncated once its copy ended"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Rows held for the log go on after their moment also when copies end and
+/// begin meanwhile, here because a reader keeps each of them short.
+#[test]
+fn waited_rows_held_for_the_log_do_not_wait_for_a_reader() {
+    let w = archive_with_log_limit(LIMIT, Duration::from_secs(120));
+    let _release = fault::ReleaseOnDrop;
+    let stored = grow_past_the_limit(&w);
+    let reader = crate::archive::open_read(&w.archive.paths.index_db()).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT count(*) FROM message;")
+        .unwrap();
+    store_waited(&w, "after the reader")
+        .recv_timeout(Duration::from_secs(60))
+        .unwrap();
+    report_overtaken_copy(&w);
+    let waited = store_waited(&w, "waited");
+    fault::release();
+    waited
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the rows were written while the reader stayed");
+    assert_eq!(messages_seen(&w), stored + 2);
+    reader.execute_batch("COMMIT").unwrap();
+}
+
+/// Stores a session while the first search batch is held, and asks to be
+/// told when its search text is settled.
+fn wait_for_held_search(w: &TestArchive) -> Receiver<crate::Result<()>> {
+    w.writer.index_filled();
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    let searched = group(w, &["searched"]);
+    fault::arm("search.before_apply", "", Action::Hold, 0, 1);
+    for answer in w.writer.store_group(searched).unwrap() {
+        answer.unwrap();
+    }
+    assert!(fault::wait_held_within(Duration::from_secs(30)));
+    ask_for_search(w)
+}
+
+fn ask_for_search(w: &TestArchive) -> Receiver<crate::Result<()>> {
+    let (reply, answer) = std::sync::mpsc::sync_channel(1);
+    w.writer
+        .index
+        .queue
+        .send(IndexWriterMessage::FinishSearch(reply))
+        .unwrap();
+    answer
+}
+
+/// A caller that left keeps none of the others waiting: rows and summaries
+/// are answered while search is held, and the search wait that stayed is
+/// answered once search goes on.
+#[test]
+fn a_caller_that_left_delays_no_other_answer() {
+    let w = test_archive();
+    let _release = fault::ReleaseOnDrop;
+    drop(wait_for_held_search(&w));
+    let stayed = ask_for_search(&w);
+    let (reply, summarized) = std::sync::mpsc::sync_channel(1);
+    w.writer
+        .index
+        .queue
+        .send(IndexWriterMessage::Summarize(reply, None))
+        .unwrap();
+    summarized
+        .recv_timeout(Duration::from_secs(30))
+        .expect("summaries waited for search")
+        .unwrap();
+    store_waited(&w, "meanwhile")
+        .recv_timeout(Duration::from_secs(30))
+        .expect("rows waited for search");
+    assert!(fault::held());
+    assert!(stayed.try_recv().is_err(), "answered before search ran");
+
+    fault::release();
+    stayed
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the wait ended with search")
+        .unwrap();
+    fault::clear();
+}
+
+/// A stop ends every wait: with its answer where the work was done, else
+/// with the writer gone.
+#[test]
+fn a_stop_ends_a_wait_for_search() {
+    let mut w = test_archive();
+    let _release = fault::ReleaseOnDrop;
+    let waiting = wait_for_held_search(&w);
+    std::thread::scope(|scope| {
+        let writer = &mut w.writer;
+        let stopping = scope.spawn(move || writer.stop());
+        fault::release();
+        stopping.join().unwrap();
+    });
+    let ended = waiting.recv_timeout(Duration::from_secs(30));
+    assert!(
+        !matches!(ended, Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
+        "the wait outlived its writer"
+    );
+    fault::clear();
 }
 
 /// Whether `session`'s summaries are applied by what the writer does from

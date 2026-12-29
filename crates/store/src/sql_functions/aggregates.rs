@@ -136,7 +136,7 @@ pub(super) fn register(conn: &Connection) -> rusqlite::Result<()> {
         }
         Ok(Some(milliseconds))
     })?;
-    conn.create_scalar_function("pl_saved_identity", 3, FLAGS, |ctx| {
+    conn.create_scalar_function("pl_saved_identity", 4, FLAGS, |ctx| {
         let keys: Option<String> = ctx.get(0)?;
         let keys =
             keys.ok_or_else(|| function_error("the kept row has no captured row identity"))?;
@@ -161,6 +161,7 @@ pub(super) fn register(conn: &Connection) -> rusqlite::Result<()> {
             ));
         }
         match keys.get(index) {
+            Some(serde_json::Value::Null) if ctx.get::<bool>(3)? => Ok(Value::Null),
             Some(serde_json::Value::String(value)) => Ok(Value::Text(value.clone())),
             Some(serde_json::Value::Bool(value)) => Ok(Value::Integer(i64::from(*value))),
             Some(serde_json::Value::Number(value)) => {

@@ -72,6 +72,17 @@ struct InputWork {
     state: InputState,
     /// Why a new plan was requested; the most urgent of the reasons.
     after: Option<Found>,
+    /// Since when what is not handed to a worker waits.
+    since: Option<Instant>,
+    /// The same of the chain a worker or the writer has.
+    parsing: Option<(Instant, Found)>,
+}
+
+impl InputWork {
+    fn requested(&self) -> Option<Found> {
+        self.after
+            .or_else(|| self.plan.front().map(|chain| chain.found))
+    }
 }
 
 #[derive(Default)]
@@ -128,6 +139,8 @@ enum Walk {
     /// The listed inputs whose chains are not read yet, newest activity first.
     Listed {
         left: VecDeque<String>,
+        /// When the list was read.
+        since: Instant,
         stage: polylogue_store::activity::StageHandle,
         /// The oldest activity of the inputs read so far.
         reached: Option<polylogue_model::Timestamp>,
@@ -225,8 +238,7 @@ impl CatchUp {
             let Some(work) = self.inputs.get_mut(&input) else {
                 continue;
             };
-            let asked = work.after.or(work.plan.front().map(|chain| chain.found));
-            if !matches!(asked, Some(Found::Wanted(_))) {
+            if !matches!(work.requested(), Some(Found::Wanted(_))) {
                 continue;
             }
             if let Some(front) = work.plan.front() {
@@ -246,7 +258,12 @@ impl CatchUp {
     /// Judges the chains of `input` at a later step, for the most urgent of
     /// the reasons there are.
     fn read_later(&mut self, input: String, found: Found) {
+        let since = match &self.walk {
+            Walk::Listed { since, .. } if found.listed() => *since,
+            _ => Instant::now(),
+        };
         let work = self.inputs.entry(input).or_default();
+        work.since.get_or_insert(since);
         let mut found = work.after.map_or(found, |after| after.min(found));
         if let Some(front) = work.plan.front() {
             found = found.min(front.found);
@@ -254,6 +271,50 @@ impl CatchUp {
         }
         work.after = Some(found);
         work.plan.clear();
+    }
+
+    /// A partial or rolled-back parse keeps its original wait start,
+    /// even if another change arrived while the worker had it.
+    fn parse_again(&mut self, input: String, found: Found) {
+        let work = self.inputs.get_mut(&input).expect("active input");
+        if let Some((since, _)) = work.parsing.take() {
+            work.since = Some(work.since.map_or(since, |other| other.min(since)));
+        }
+        self.read_later(input, found);
+    }
+
+    /// Count from discovery until publication, including inputs still on
+    /// the list and chains already handed to a worker or the writer.
+    fn waits_longest(&self) -> Option<(Instant, &'static str)> {
+        let listed = match &self.walk {
+            Walk::Listed { left, since, .. } if !left.is_empty() => Some((*since, "backlog")),
+            _ => None,
+        };
+        self.inputs
+            .values()
+            .flat_map(|work| [work.parsing, work.since.zip(work.requested())])
+            .flatten()
+            .min()
+            .map(|(since, found)| {
+                let reason = match found {
+                    Found::Wanted(_) => "reader",
+                    Found::Committed(_) => "new",
+                    Found::Listed(_) => "backlog",
+                };
+                (since, reason)
+            })
+            .into_iter()
+            .chain(listed)
+            .min_by_key(|(since, _)| *since)
+    }
+
+    pub(crate) fn parse_wait(&self, now_ms: i64) -> Option<crate::ParseWait> {
+        let (since, reason) = self.waits_longest()?;
+        let ago = i64::try_from(since.elapsed().as_millis()).ok()?;
+        Some(crate::ParseWait {
+            reason: reason.into(),
+            since: polylogue_model::Timestamp::from_unix_ms(now_ms.saturating_sub(ago))?,
+        })
     }
 
     /// Reads now the chains that wait to be tried again.
@@ -402,6 +463,7 @@ impl CatchUp {
         stage.total(left.len() as u64);
         self.walk = Walk::Listed {
             left: left.into(),
+            since: Instant::now(),
             stage,
             reached: None,
         };
@@ -503,6 +565,7 @@ impl CatchUp {
     fn release(&mut self, input: &str) {
         let work = self.inputs.get_mut(input).expect("active input");
         work.state = InputState::Idle;
+        work.parsing = None;
         if work.after.is_none() {
             if let Some(next) = work.plan.front() {
                 self.ready.insert(place(next));
@@ -599,6 +662,11 @@ impl CatchUp {
             if listed && let Some(left) = &mut self.listed_left {
                 *left = left.saturating_sub(chain.stored - chain.from);
             }
+            work.parsing = work.since.map(|since| (since, chain.found));
+            // Its siblings wait on; without any, only a new request waits.
+            if work.plan.is_empty() {
+                work.since = None;
+            }
             work.state = InputState::Parsing;
             pool.submit(chain.task(self.writer.clone(), self.results.0.clone()));
         }
@@ -665,7 +733,7 @@ impl CatchUp {
                     if failure.code == polylogue_model::Code::Stale =>
                 {
                     if !stopping {
-                        self.read_later(input.clone(), done.chain.found);
+                        self.parse_again(input.clone(), done.chain.found);
                     }
                     self.release(&input);
                 }
@@ -680,7 +748,7 @@ impl CatchUp {
                     self.release(&input);
                 }
                 Some(PublicationOutcome::Unknown) => {
-                    self.read_later(input, done.chain.found);
+                    self.parse_again(input, done.chain.found);
                     return Err(polylogue_store::StoreError::WriterGone.into());
                 }
             }
@@ -695,10 +763,12 @@ impl CatchUp {
             done.chain.sidecar.clone(),
         );
         match done.end {
-            End::Done => self.retries.ended(&failing),
+            End::Done => {
+                self.retries.ended(&failing);
+            }
             End::Stopped | End::Refused | End::Yielded => {
                 if !stopping {
-                    self.read_later(input.to_owned(), done.chain.found);
+                    self.parse_again(input.to_owned(), done.chain.found);
                 }
             }
             End::Content { failure, recorded } => {

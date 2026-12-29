@@ -653,7 +653,7 @@ impl<'a> Compiler<'a> {
         let origins: &[String] = &self.opts.origins;
         let mut params = vec![];
         let mut numbered = |value: String| {
-            params.push(Param::Text(value));
+            params.push(SqlValue::Text(value));
             format!("?{}", params.len())
         };
         let exact = names_session(origins, "s", column, id, false, &mut numbered);
@@ -718,7 +718,7 @@ impl<'a> Compiler<'a> {
             word: url.to_owned(),
             reference: true,
             sql: format!("{} LIMIT 5", of("?1")),
-            params: vec![Param::Text(url.to_owned())],
+            params: vec![SqlValue::Text(url.to_owned())],
         });
         let url = self.text_param(url);
         format!("{column} = ({} LIMIT 1)", of(&url))

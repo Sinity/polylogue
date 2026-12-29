@@ -117,9 +117,8 @@ fn outliers_follow_the_readers_prices() {
         assert_eq!(outliers(&f), Vec::<String>::new());
     }
     {
-        let (archive, _lock, _) =
-            crate::Archive::open_with_prepared_index(home.path(), None, catalog(1, 4), |_| {})
-                .unwrap();
+        let (archive, _lock) =
+            crate::Archive::open_with_catalog(home.path(), catalog(1, 4), |_| {}).unwrap();
         let pool = crate::ReadPool::open(&archive).unwrap();
         let mut options = all_columns_options();
         options.fields = vec!["id".into()];

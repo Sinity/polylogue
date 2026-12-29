@@ -27,7 +27,17 @@ use super::*;
 use std::collections::VecDeque;
 use std::time::Instant;
 
-/// Messages nobody waits for, held while the index log is copied.
+/// What waits while the index log is copied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Hold {
+    Nothing,
+    /// The work nobody waits for.
+    Unwaited,
+    /// Every write.
+    Everything,
+}
+
+/// Messages held while the index log is copied, in the order they came.
 pub(super) type HeldBack = VecDeque<IndexWriterMessage>;
 
 /// What the writer's queue gave.
@@ -99,8 +109,8 @@ impl Waiting {
 
 /// The messages one turn takes.
 pub(super) struct Turn {
-    /// The index log is being copied: work nobody waits for is held back.
-    copying: bool,
+    /// What the copy of the index log holds back.
+    hold: Hold,
     /// A caller already waited for search when the turn began.
     search_waited: bool,
     /// Rows for the open batch, how many they are and their input's bytes.
@@ -118,9 +128,9 @@ pub(super) struct Turn {
 }
 
 impl Turn {
-    pub(super) fn new(copying: bool, search_waited: bool, follow: bool) -> Self {
+    pub(super) fn new(hold: Hold, search_waited: bool, follow: bool) -> Self {
         Self {
-            copying,
+            hold,
             search_waited,
             group: Vec::new(),
             rows: 0,
@@ -138,8 +148,15 @@ impl Turn {
     /// meanwhile would keep the log from starting over, and a request that
     /// follows held rows must not pass them.
     fn waits_for_copy(&self, message: &IndexWriterMessage, held_back: &HeldBack) -> bool {
-        if !self.copying {
-            return false;
+        match self.hold {
+            Hold::Nothing => return false,
+            Hold::Unwaited => {}
+            Hold::Everything => {
+                return !matches!(
+                    message,
+                    IndexWriterMessage::LogCopied(_) | IndexWriterMessage::Stop
+                );
+            }
         }
         match message {
             IndexWriterMessage::ParsesDrained
@@ -175,7 +192,7 @@ impl Turn {
             return;
         }
         while self.rows < most_rows && self.bytes < BYTES_PER_TRANSACTION {
-            let next = (!self.copying)
+            let next = (self.hold == Hold::Nothing)
                 .then(|| held_back.pop_front())
                 .flatten()
                 .or_else(|| rx.try_recv().ok());
@@ -258,7 +275,7 @@ impl Turn {
     /// order.
     pub(super) fn take_settles(&mut self, held_back: &mut HeldBack) -> Vec<Settle> {
         let taken = std::mem::take(&mut self.waiting.settles);
-        if !self.search_waited() {
+        if self.hold == Hold::Everything || !self.search_waited() {
             return taken;
         }
         let mut settles = Vec::new();
@@ -282,8 +299,9 @@ impl IndexWriterThread {
         schedule::State {
             copy_until: self
                 .copying
-                .filter(|_| self.holds_back())
+                .filter(|_| self.holds_back() != Hold::Nothing)
                 .map(|since| since + log_copy::COPY_LIMIT),
+            all_held_until: self.all_held_until,
             held_back: !held_back.is_empty(),
             batch_until: self.batch.as_ref().map(OpenBatch::commits_at),
             behind_since: self.behind_since,
@@ -296,10 +314,14 @@ impl IndexWriterThread {
     pub(super) fn next_message(
         &mut self,
         rx: &Receiver<IndexWriterMessage>,
+        hold: Hold,
         held_back: &mut HeldBack,
         idle_since: &mut Option<Instant>,
     ) -> Next {
         use std::sync::mpsc::RecvTimeoutError;
+        if hold == Hold::Nothing && held_back.is_empty() {
+            self.all_held_until = None;
+        }
         let now = Instant::now();
         let own = match schedule::choose(&self.schedule(held_back, *idle_since), now) {
             Choice::HeldBack => {
@@ -317,6 +339,18 @@ impl IndexWriterThread {
         };
         match own {
             Own::EndCopy => self.copying = None,
+            // Taken with the hold that lets it pass, so in the next round.
+            Own::Release if hold == Hold::Everything => {}
+            Own::Release => {
+                let turn = Turn::new(hold, self.search.has_waits(), false);
+                let passes = held_back
+                    .iter()
+                    .position(|held| !turn.waits_for_copy(held, held_back));
+                match passes.and_then(|at| held_back.remove(at)) {
+                    Some(message) => return Next::Message(message),
+                    None => self.all_held_until = None,
+                }
+            }
             Own::CommitBatch => self.commit_batch(),
             Own::Follow => {
                 self.behind_since = None;

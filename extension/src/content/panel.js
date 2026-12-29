@@ -12,15 +12,17 @@
   // page that names none has no `messageAt`.
   function selectionNote(selection, url, provider) {
     const quote = String(selection?.toString?.() || "");
-    if (!quote.trim() || !provider?.messageAt || selection.rangeCount < 1) return null;
+    if (!quote.trim() || !provider?.messageAt || selection.rangeCount !== 1) return null;
+    const conversation = provider.conversationId(url);
+    if (!conversation) return null;
     const { messageAt } = provider;
     const message = messageAt(selection.anchorNode);
-    if (!message || message.element !== messageAt(selection.focusNode)?.element) return null;
+    if (!message?.id || message.element !== messageAt(selection.focusNode)?.element) return null;
     return {
       quote,
       source: {
         provider: provider.name,
-        conversation_id: provider.conversationId(url),
+        conversation_id: conversation,
         message_id: message.id,
         page_url: url,
         selected_at: new Date().toISOString(),
@@ -148,6 +150,7 @@
     // The newest request for the page's state; an older answer is not shown.
     let asked = 0;
     let capturing = false;
+    let last = null;
 
     // Where the chip sits: a provider names a place clear of its page's own
     // controls (its composer, its account buttons); without one, the corner.
@@ -169,14 +172,14 @@
       }
       poll(true);
       place();
+      last = page?.last;
       const said = root.polylogueWording.conversation(page);
       label.textContent = said.label;
       detail.textContent = said.detail;
       dot.className = `dot ${said.tone}`;
       chipDot.className = `dot ${said.tone}`;
       chip.setAttribute("aria-label", `Open Polylogue: ${said.label}`);
-      // A failed request leaves Capture available, so the operator can retry.
-      captureButton.disabled = page?.capturing || (!page?.conversation && !page?.error);
+      captureButton.disabled = !root.polylogueCaptureState.canCapture(page);
       shell.hidden = false;
     }
 
@@ -203,8 +206,7 @@
     async function capture() {
       if (capturing) return;
       capturing = true;
-      captureButton.disabled = true;
-      label.textContent = "Capturing…";
+      render({ capturing, last });
       try { await ask("polylogue.capture"); } finally { capturing = false; }
     }
 

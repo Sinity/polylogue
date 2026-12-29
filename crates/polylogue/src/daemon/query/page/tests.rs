@@ -103,25 +103,22 @@ fn continuation_authenticates_question_clock_seed_and_read_context() {
     behind_index.index = 2;
     let mut behind_archive = position();
     behind_archive.authored = 1;
-    for (read_position, index_file) in [
-        (behind_index, (1, 2)),
-        (behind_archive, (1, 2)),
-        (position(), (1, 3)),
+    for (read_position, index_file, reason) in [
+        (behind_index, (1, 2), "index position is unavailable"),
+        (behind_archive, (1, 2), "authored position is unavailable"),
+        (position(), (1, 3), "index was replaced"),
     ] {
-        assert_eq!(
-            open(
-                &token,
-                &seal,
-                query_id,
-                &read_position,
-                index_file,
-                &options
-            )
-            .unwrap_err()
-            .code(),
-            "stale_cursor",
-            "{read_position:?} {index_file:?}"
-        );
+        let failure = open(
+            &token,
+            &seal,
+            query_id,
+            &read_position,
+            index_file,
+            &options,
+        )
+        .unwrap_err();
+        assert_eq!(failure.code(), "stale_cursor");
+        assert!(failure.message.contains(reason), "{failure:?}");
     }
     let other = identity("since:3d | sort by id", &options).unwrap();
     assert_eq!(
@@ -206,8 +203,11 @@ fn authenticated_retired_context_and_changed_definitions_refuse_continuation() {
             .code(),
         "invalid_query"
     );
-    for compiler in ["shared-query-v1", "shared-query-v2"] {
+    for compiler in ["shared-query-v1", "shared-query-v2", "shared-query-v6"] {
         let mut retired = continuation.clone();
+        if compiler == "shared-query-v6" {
+            retired.after.values.pop().unwrap();
+        }
         retired
             .context
             .versions

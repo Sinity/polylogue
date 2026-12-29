@@ -69,26 +69,28 @@ fn stale_cursor_failures_suggest_rerun() {
             _ => unreachable!(),
         }
         let response = test_daemon::Call::from_request(&cursor).answer(&daemon.daemon);
+        let diagnostic = crate::print::failure(&response, false);
         let failure = crate::test_answers::refusal(response);
         assert_eq!(
             failure.code.as_deref(),
             Some("stale_cursor"),
             "{case}: {failure:?}"
         );
-        let view_option = if view == View::Transcript {
-            String::new()
-        } else {
-            format!(" --view {view}")
+        // A single runnable line should restart the same read, including
+        // its format and budget, even for a query with spaces.
+        let lines: Vec<_> = diagnostic
+            .lines()
+            .filter_map(|line| line.strip_prefix("polylogue: did you mean: "))
+            .collect();
+        let [command] = lines.as_slice() else {
+            panic!("{diagnostic}")
         };
-        let command = format!(
-            "; run `polylogue {} read{view_option}` again to start over",
-            polylogue_render::shell_quote(target)
-        );
-        assert!(failure.message.ends_with(&command), "{case}: {failure:?}");
         let Some(Suggestion::Request(repeated)) = failure.suggestion() else {
             panic!("{case}: {failure:?}")
         };
         assert_eq!(repeated.operation, cursor.operation, "{case}");
+        assert_ne!(repeated.request_id, cursor.request_id);
+        let shown = crate::cli::line::tests::round_trip(command, repeated);
         let expected = crate::protocol::line::Rows {
             selection: Some(target.into()),
             steps: vec![crate::protocol::verbs::Step::Read(Box::new(
@@ -108,7 +110,7 @@ fn stale_cursor_failures_suggest_rerun() {
             serde_json::from_value(repeated.arguments.clone()).unwrap();
         assert_eq!(actual, expected, "{case}");
         assert_eq!(repeated.cursor, None, "{case}");
-        let restarted = test_daemon::Call::from_request(repeated).answer(&daemon.daemon);
+        let restarted = test_daemon::Call::from_request(&shown).answer(&daemon.daemon);
         assert!(restarted.value().is_some(), "{case}: {restarted:?}");
         if case == "removed row" {
             let restarted = crate::test_answers::read(restarted);

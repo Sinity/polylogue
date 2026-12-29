@@ -38,7 +38,7 @@ pub fn outcomes(reader: &Reader<'_>, selection: &Selection) -> Result<Outcomes> 
                    WHERE {cond})",
             crate::session_sql::call_reason("t", "m")
         ),
-        rusqlite::params_from_iter(params),
+        rusqlite::params_from_iter(params.iter()),
         |r| {
             let n = |i| r.get::<_, Option<i64>>(i).map(|v| v.unwrap_or(0) as u64);
             Ok(Outcomes {
@@ -80,7 +80,7 @@ pub fn pipeline_commands(reader: &Reader<'_>, selection: &Selection) -> Result<P
          WHERE t.action = 'shell' AND {condition}
          ORDER BY t.session_pk"
     ))?;
-    let mut rows = statement.query(rusqlite::params_from_iter(params))?;
+    let mut rows = statement.query(rusqlite::params_from_iter(params.iter()))?;
     let mut report = PipelineCommands::default();
     while let Some(row) = rows.next()? {
         reader.check()?;
@@ -280,7 +280,7 @@ pub fn failing_commands(reader: &Reader<'_>, selection: &Selection) -> Result<Ve
         repo = crate::places::attribution::session("s", "repo"),
     );
     let mut stmt = reader.conn()?.prepare(&sql)?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(params), |r| {
+    let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |r| {
         Ok(FailingCommand {
             repository: r.get(0)?,
             repo: r.get(1)?,
@@ -421,7 +421,7 @@ pub fn reruns(reader: &Reader<'_>, selection: &Selection, query: &str) -> Result
     let mut timeline = None;
     let mut result = Vec::new();
     // The visit pairs every failed call with its rerun; it never stops early.
-    let _flow = conn.each(&pairs, rusqlite::params_from_iter(params), |row| {
+    let _flow = conn.each(&pairs, rusqlite::params_from_iter(params.iter()), |row| {
         let failed = RunRef {
             message: row.first_message,
             position: row.first_position,

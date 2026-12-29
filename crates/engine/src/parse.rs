@@ -12,12 +12,11 @@
 //! is not a failure, and the chain, still pending by its state, is judged
 //! again ([`End::Refused`]).
 
-use crate::chain_names::{self, Names};
+use crate::chain_names::Names;
 use crate::import::exports;
 use crate::pool::{Context, Cut, Found, Hand, Kind, Rank, Reply, Task, Work};
 use crate::{EngineError, has_parse, read};
 use polylogue_model::{ChainFailure, HasCause as _, Json};
-use polylogue_sources::chain_names::SettleError;
 use polylogue_sources::{OriginSpec, Parse};
 use polylogue_store::blobs::StoredChain;
 use polylogue_store::read::PendingChain;
@@ -833,14 +832,16 @@ impl<'p> ChainParse<'p> {
         if self.reached.at > 0 && state.is_none() {
             return Err(Ended(End::Refused));
         }
-        let names = chain_names::open(
-            writer,
-            &chain.input.id,
-            chain.chain,
-            &chain.version,
-            self.reached.at,
-        )?
-        .ok_or(Ended(End::Refused))?;
+        let names = if chain.reparse && chain.stored > context.chunk {
+            Names::staged()?
+        } else if chain.from == 0 {
+            Names::in_memory(None)
+        } else {
+            let prefix = writer
+                .chain_rows(&chain.input.id, chain.chain, &chain.version, chain.from)?
+                .ok_or(Ended(End::Refused))?;
+            Names::in_memory(Some(prefix))
+        };
         let whole = chain.parser().as_ref().is_some_and(Parse::is_document);
         let chunk = if whole { u64::MAX } else { context.chunk };
         let stored = context
@@ -1176,25 +1177,11 @@ fn read_part(
         }
         out.prepare_attachments(context, &mut step.output)?;
         parsed_to = range.from + step.consumed;
-        // Names that belong to the chain are settled from its rows; a
-        // record restating whole conversations starts from none.
-        let settled = if step.repeats_whole_conversations {
-            polylogue_sources::chain_names::settle(
-                &mut step.output,
-                &mut polylogue_sources::chain_names::NoEarlierRows,
-            )
-            .map(|_| ())
-            .map_err(|error| SettleError::Content(error.problem()))
-        } else {
-            names.settle_from(&mut step.output, range.from + step.start)
-        };
-        match settled {
-            Ok(()) => {}
-            Err(SettleError::Content(problem)) => {
-                return Err(EngineError::Chain(ChainFailure::malformed(problem)).into());
-            }
-            Err(SettleError::Lookup(error)) => return Err(error.into()),
-        }
+        names.settle(
+            &mut step.output,
+            range.from + step.start,
+            step.repeats_whole_conversations,
+        )?;
         let mut part = ParsePart::new(
             step.output,
             step.counts,

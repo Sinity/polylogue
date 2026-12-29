@@ -13,7 +13,6 @@ pub(crate) fn write(
     statements: &[NewAnnotation],
     counter: i64,
     hash: &Hash<'_>,
-    mode: SettingMode,
 ) -> Result<UserOutcome> {
     write_preparing(
         conn,
@@ -27,7 +26,6 @@ pub(crate) fn write(
             reading: &|_| Ok(None),
             facts: &mut Vec::new(),
             reused_page: None,
-            mode,
         },
         &mut unavailable_saved,
     )
@@ -40,7 +38,6 @@ pub(crate) fn revise(
     patch: &AnnotationPatch,
     counter: i64,
     hash: &Hash<'_>,
-    mode: SettingMode,
 ) -> Result<UserOutcome> {
     revise_preparing(
         conn,
@@ -57,7 +54,6 @@ pub(crate) fn revise(
             reading: &|_| Ok(None),
             facts: &mut Vec::new(),
             reused_page: None,
-            mode,
         },
         &mut unavailable_saved,
     )
@@ -109,14 +105,9 @@ fn statement(
     }
 }
 fn write_one(conn: &Connection, id: &str, annotation: NewAnnotation, seq: i64) -> UserOutcome {
-    write(
-        conn,
-        &request(id),
-        &[annotation],
-        seq,
-        &|_| Ok(Some(BlobHash([5; 32]))),
-        SettingMode::Standalone,
-    )
+    write(conn, &request(id), &[annotation], seq, &|_| {
+        Ok(Some(BlobHash([5; 32])))
+    })
     .unwrap()
 }
 #[test]
@@ -151,7 +142,6 @@ fn cardinality_and_stale_base_use_graph_after_each_change() {
         &AnnotationPatch::default(),
         3,
         &|_| Ok(None),
-        SettingMode::Standalone,
     );
     assert!(
         matches!(stale,Err(StoreError::Stale {current,..}) if current==vec!["annotation:first@second"])
@@ -184,7 +174,6 @@ fn cardinality_and_stale_base_use_graph_after_each_change() {
         },
         4,
         &|_| Ok(None),
-        SettingMode::Standalone,
     )
     .unwrap();
     assert_eq!(
@@ -208,14 +197,9 @@ fn duplicate_tag_uses_mathematical_value_and_keeps_original_hash() {
         serde_json::from_str(r#"{"value":1e0,"confidence":1}"#).unwrap(),
         Some("session:codex:subject"),
     );
-    let repeated = write(
-        &conn,
-        &request("two"),
-        &[second],
-        2,
-        &|_| Ok(Some(BlobHash([9; 32]))),
-        SettingMode::Standalone,
-    )
+    let repeated = write(&conn, &request("two"), &[second], 2, &|_| {
+        Ok(Some(BlobHash([9; 32])))
+    })
     .unwrap();
     assert!(repeated.repeat);
     assert_eq!(repeated.id, "one");
@@ -242,15 +226,7 @@ fn recorded_apply_keeps_forks_until_the_next_live_write() {
     apply(&conn, &[concurrent], 2).unwrap();
     // A live write into the slot revises every head of both families
     // (docs/annotations.md, several families in one slot).
-    write(
-        &conn,
-        &request("three"),
-        &[title],
-        3,
-        &|_| Ok(None),
-        SettingMode::Standalone,
-    )
-    .unwrap();
+    write(&conn, &request("three"), &[title], 3, &|_| Ok(None)).unwrap();
     let three = get(&conn, "three").unwrap().unwrap().fact;
     assert_eq!(three.root, "one");
     let mut revised: Vec<String> = three
@@ -271,15 +247,7 @@ fn sinex_fact_keeps_its_captured_source_and_hash() {
         json!("waiting"),
         Some("message:codex:future"),
     );
-    write(
-        &conn,
-        &request("waiting"),
-        &[note],
-        1,
-        &|_| Ok(None),
-        SettingMode::Standalone,
-    )
-    .unwrap();
+    write(&conn, &request("waiting"), &[note], 1, &|_| Ok(None)).unwrap();
     let fact = get(&conn, "waiting").unwrap().unwrap().fact;
     assert_eq!(fact.via, Channel::Cli);
     assert_eq!(fact.machine, "accepting-machine");
@@ -325,17 +293,13 @@ fn an_answer_is_checked_against_its_field_before_it_is_stored() {
                 && link.reference == reference("annotation:field@field")),
         "{stored:?}"
     );
-    let refuse = |statement: NewAnnotation| match write(
-        &conn,
-        &request("refused"),
-        &[statement],
-        3,
-        &|_| Ok(None),
-        SettingMode::Standalone,
-    ) {
-        Err(StoreError::Refused(reason)) => reason,
-        other => panic!("{other:?}"),
-    };
+    let refuse =
+        |statement: NewAnnotation| match write(&conn, &request("refused"), &[statement], 3, &|_| {
+            Ok(None)
+        }) {
+            Err(StoreError::Refused(reason)) => reason,
+            other => panic!("{other:?}"),
+        };
     assert!(matches!(
         refuse(answer(json!(4))),
         Reason::AnswerDoesNotFit { .. }
@@ -366,15 +330,7 @@ fn bulk_tag_keeps_existing_target_and_writes_each_untagged_target() {
         role: LinkRole::About,
         reference: reference("session:codex:two"),
     });
-    let outcome = write(
-        &conn,
-        &request("bulk"),
-        &[bulk],
-        2,
-        &|_| Ok(None),
-        SettingMode::Standalone,
-    )
-    .unwrap();
+    let outcome = write(&conn, &request("bulk"), &[bulk], 2, &|_| Ok(None)).unwrap();
     assert!(!outcome.repeat);
     // Writes of one request are numbered from one; the first target was
     // already tagged and wrote nothing.
@@ -546,7 +502,6 @@ fn identity_withdrawal_checks_existence_without_calling_the_text_resolver() {
             &[withdrawal("annotation:missing")],
             2,
             &|_| panic!("identity-only withdrawal requested text"),
-            SettingMode::Standalone
         ),
         Err(StoreError::NotFound(_))
     ));
@@ -561,7 +516,6 @@ fn identity_withdrawal_checks_existence_without_calling_the_text_resolver() {
                 &[withdrawal(target)],
                 2,
                 &|_| panic!("identity-only withdrawal requested text"),
-                SettingMode::Standalone
             ),
             Err(StoreError::NotFound(_))
         ));
@@ -572,7 +526,6 @@ fn identity_withdrawal_checks_existence_without_calling_the_text_resolver() {
         &[withdrawal("annotation:first")],
         2,
         &|_| panic!("identity-only withdrawal requested text"),
-        SettingMode::Standalone,
     )
     .unwrap();
     assert!(
@@ -602,7 +555,6 @@ fn unavailable_text_link_stores_no_unbound_fact() {
                 reason: "source unavailable".into(),
             })
         },
-        SettingMode::Standalone,
     );
     assert!(matches!(
         result,
@@ -689,7 +641,6 @@ fn normal_revision_of_an_undated_record_uses_its_own_request_time_and_slot() {
         &patch,
         2,
         &|_| Ok(None),
-        SettingMode::Standalone,
     )
     .unwrap();
     assert!(!outcome.repeat);
@@ -798,7 +749,6 @@ fn edit_rewrites_text_links_and_clearing_text_keeps_other_roles() {
             },
             counter,
             &|_| Ok(Some(BlobHash([5; 32]))),
-            SettingMode::Standalone,
         )
         .unwrap();
         let stored = get(&conn, id).unwrap().unwrap().fact;
@@ -855,14 +805,7 @@ fn invalid_text_links_refuse_the_whole_write_with_their_typed_reason() {
         ];
         let result = {
             let tx = conn.unchecked_transaction().unwrap();
-            write(
-                &tx,
-                &request(id),
-                &annotations,
-                1,
-                &|_| Ok(None),
-                SettingMode::Standalone,
-            )
+            write(&tx, &request(id), &annotations, 1, &|_| Ok(None))
         };
         match result {
             Err(StoreError::Selection { code, .. }) => assert_eq!(code, expected),
@@ -907,14 +850,7 @@ fn written(
     statements: &[NewAnnotation],
     seq: i64,
 ) -> Result<UserOutcome> {
-    write(
-        conn,
-        &request(id),
-        statements,
-        seq,
-        &|_| Ok(None),
-        SettingMode::Standalone,
-    )
+    write(conn, &request(id), statements, seq, &|_| Ok(None))
 }
 fn page_named(conn: &Connection, name: &str) -> pages::StoredPage {
     let Reference::Page(page) = reference(&format!("page:{name}")) else {
@@ -1262,15 +1198,7 @@ fn repeated_revisions_bind_the_last_text_and_leave_one_current_head() {
             _ => None,
         })
     };
-    write(
-        &tx,
-        &request("chain"),
-        &statements,
-        1,
-        &hash,
-        SettingMode::Standalone,
-    )
-    .unwrap();
+    write(&tx, &request("chain"), &statements, 1, &hash).unwrap();
     tx.commit().unwrap();
     assert_eq!(
         heads(&conn, &reference("annotation:chain.1")).unwrap(),
@@ -1307,7 +1235,6 @@ fn a_stale_row_is_refused_alone_and_the_other_rows_commit() {
             },
             seq,
             &|_| Ok(None),
-            SettingMode::Standalone,
         )
     };
     edit("a-moved", &[base("a")], 3).unwrap();

@@ -3,7 +3,7 @@ use super::compile::{PageColumns, page_of};
 use super::{ColKind, Explanations, Program};
 use crate::ResultExt as _;
 use crate::search::{HitScope, SearchDriver, SnippetIndex, SnippetQuery};
-use crate::selection::{sql_value, values};
+use crate::selection::sql_value;
 use crate::{Reader, SqlValue, StoreError};
 use serde_json::Value;
 
@@ -85,7 +85,7 @@ impl Reader<'_> {
                     E::from(StoreError::from(polylogue_model::Reason::EmbeddingsOff {}))
                 })?;
                 crate::read::limit::ReadLimit::set_stage("similarity");
-                let params = crate::selection::values(&program.params);
+                let params = &program.params;
                 // A selection larger than its best texts are likely to
                 // reach is ranked from those texts; a smaller one has each
                 // of its texts scored.
@@ -97,7 +97,7 @@ impl Reader<'_> {
                                 plan.selected,
                                 best_texts_from()
                             ),
-                            &params,
+                            params,
                         )
                         .map_err(E::from)?
                         .first()
@@ -105,7 +105,7 @@ impl Reader<'_> {
                     None => None,
                 };
                 if let Some(plan) = best_texts {
-                    self.prepare_best_texts(&similarity, &plan.selected_texts, &params)
+                    self.prepare_best_texts(&similarity, &plan.selected_texts, params)
                         .map_err(E::from)?;
                 }
                 self.with_similarity(Some(similarity), run)
@@ -285,7 +285,7 @@ impl Reader<'_> {
                 true,
                 PageColumns::All,
             );
-            let mut params = values(&program.params);
+            let mut params = program.params.clone();
             params.push(SqlValue::Text(
                 Value::Array(changed.into_iter().map(Value::from).collect()).to_string(),
             ));
@@ -450,9 +450,8 @@ impl Reader<'_> {
         }
         crate::read::limit::ReadLimit::set_stage("count");
         crate::fault::check("query.count", &sql)?;
-        let counted = self.with_clock(&program.clock, || {
-            self.query_counts(&sql, &values(&program.params))
-        })?;
+        let counted =
+            self.with_clock(&program.clock, || self.query_counts(&sql, &program.params))?;
         self.keep_count(key, counted)?;
         Ok(counted)
     }
@@ -536,7 +535,7 @@ impl Reader<'_> {
         let plans = program
             .window
             .is_none_or(|window| window.offset == 0 && left.is_some() && !reverse);
-        let mut params = values(&program.params);
+        let mut params = program.params.clone();
         if let Some(after) = after {
             params.extend(after.iter().map(sql_value));
         }
@@ -568,7 +567,7 @@ impl Reader<'_> {
                 {
                     self.search_driver(
                         &scope.units,
-                        &values(&program.params),
+                        &program.params,
                         search.index,
                         &search.expression,
                         scope.recent.is_some() && !reverse && limit > 0,
@@ -686,7 +685,7 @@ impl Reader<'_> {
             None => match row_at {
                 None => self.query_each(&page, &params, |row| flow(visit(row))),
                 Some(row_at) => self.query_each(&page, &params, |order| {
-                    let mut row_params = values(&program.params);
+                    let mut row_params = program.params.clone();
                     row_params.extend(
                         program
                             .order
@@ -725,7 +724,7 @@ impl Reader<'_> {
                 candidates.named,
                 FEW_CANDIDATES + 1
             );
-            let rows = self.query(&probe, &values(&program.params))?;
+            let rows = self.query(&probe, &program.params)?;
             if rows[0]["n"].as_i64().is_some_and(|n| n <= FEW_CANDIDATES) {
                 page = candidates.drive(&page);
             }
@@ -759,7 +758,7 @@ impl Reader<'_> {
             )
         };
         let inputs = |batch: Option<String>, limit: i64| {
-            let mut params = values(&program.params);
+            let mut params = program.params.clone();
             params.extend(batch.map(SqlValue::Text));
             if let Some(after) = after {
                 params.extend(after.iter().map(sql_value));
@@ -834,7 +833,7 @@ impl Reader<'_> {
         );
         let mut prefix = limit.max(1);
         loop {
-            let mut params = values(&program.params);
+            let mut params = program.params.clone();
             params.push(SqlValue::Int(prefix));
             if let Some(after) = after {
                 params.extend(after.iter().map(sql_value));
@@ -854,7 +853,7 @@ impl Reader<'_> {
                     return Ok(rows);
                 }
             } else {
-                let mut inputs = values(&program.params);
+                let mut inputs = program.params.clone();
                 inputs.push(SqlValue::Int(prefix));
                 if self.query(&search.more, &inputs)?.is_empty() {
                     return Ok(rows);
@@ -922,7 +921,7 @@ impl Reader<'_> {
             self.extend_text_ids(&best.texts, &mut ids)?;
             // Ranks are negated similarities, lower first.
             let next_rank = best.next.map(|score| -f64::from(score));
-            let mut params = values(&program.params);
+            let mut params = program.params.clone();
             params.push(ids.json());
             params.push(next_rank.map_or(SqlValue::Null, SqlValue::Real));
             if let Some(after) = after {
@@ -991,7 +990,7 @@ impl Reader<'_> {
             false,
             PageColumns::All,
         );
-        let mut params = values(&program.params);
+        let mut params = program.params.clone();
         if let Some(after) = after {
             params.extend(after.iter().map(sql_value));
         }
@@ -1026,7 +1025,7 @@ impl Reader<'_> {
                 _ => Err(missing("key")),
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let mut params = values(&program.params);
+        let mut params = program.params.clone();
         params.push(SqlValue::Text(Value::Array(pks.clone()).to_string()));
         let mut rows = std::collections::HashMap::with_capacity(pks.len());
         self.query_each(hydrate, &params, |row| {
@@ -1052,6 +1051,7 @@ impl Reader<'_> {
     }
 
     /// Every row of the answer in order, before presentation.
+    #[cfg(any(test, feature = "fixture"))]
     pub fn query_rows(&self, program: &Program) -> Result<Vec<Value>, StoreError> {
         self.validate_selection(program)?;
         let mut rows = Vec::new();
@@ -1078,15 +1078,15 @@ impl Reader<'_> {
         scope.check()?;
         let conn = self.conn()?;
         let asked = crate::annotations::fields::named_in(conn, &paths.join(" "))?;
-        let (projection, params) =
+        let (projection, mut values) =
             super::compile::native_projection(unit, paths, columns, options, asked)
                 .map_err(StoreError::from)?;
-        let mut values = values(&params);
+        let parameter_count = values.len();
         self.with_clock(&options.clock, || {
             for (ordinal, reference) in references.iter().enumerate() {
                 self.check()?;
                 scope.check()?;
-                values.truncate(params.len());
+                values.truncate(parameter_count);
                 let member = super::references::membership(unit, reference, &mut |value| {
                     values.push(SqlValue::Text(value));
                     format!("?{}", values.len())
@@ -1120,7 +1120,7 @@ impl Reader<'_> {
         let sql = program.population_sql();
         let mut keys = Vec::new();
         self.with_clock(&program.clock, || {
-            self.query_each(&sql, &values(&program.params), |row| {
+            self.query_each(&sql, &program.params, |row| {
                 if let Some(key) = row["_pk"].as_i64() {
                     keys.push(key);
                 }
@@ -1261,7 +1261,7 @@ pub fn attach(
         for a in &program.attach {
             let mut children: std::collections::HashMap<i64, Vec<Value>> =
                 std::collections::HashMap::with_capacity(parents.len());
-            let mut params = values(&a.params);
+            let mut params = a.params.clone();
             params.push(SqlValue::Text(Value::from(parents.clone()).to_string()));
             reader.query_each(&a.sql, &params, |mut child| {
                 let parent = child["_parent"].as_i64();
@@ -1411,7 +1411,7 @@ pub fn why(
     reader: &Reader<'_>,
     explanations: &Explanations,
 ) -> Result<Vec<Explanation>, StoreError> {
-    let params = &values(&explanations.params);
+    let params = &explanations.params;
     reader.with_clock(&explanations.clock, || {
         let count = |sql: &str| -> Result<Option<u64>, StoreError> {
             let counted = (|| {
@@ -1473,7 +1473,7 @@ pub fn relaxations(
     reader: &Reader<'_>,
     explanations: &Explanations,
 ) -> Result<Vec<Relaxation>, StoreError> {
-    let params = &values(&explanations.params);
+    let params = &explanations.params;
     reader.with_clock(&explanations.clock, || {
         let mut out = vec![];
         for clause in &explanations.clauses {

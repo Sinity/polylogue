@@ -57,8 +57,8 @@ pub(crate) fn query_outcome(
 
 pub(crate) fn import_answer(
     report: polylogue_engine::ImportReport,
-    dry_run: bool,
 ) -> Answer<polylogue_engine::ImportReport> {
+    let dry_run = report.dry_run;
     let mut missing = Vec::new();
     if !dry_run && (!report.refused.is_empty() || !report.work.errors.is_empty()) {
         missing.extend(report.refused.iter().map(|r| {
@@ -159,7 +159,9 @@ pub(crate) fn import_answer(
     } else {
         Answer::degraded(report, missing)
     };
-    if already_stored && matches!(answer.outcome, Outcome::Ok(_)) {
+    if dry_run {
+        answer = answer.with_note("Dry run. No new bytes or sessions were stored.");
+    } else if already_stored && matches!(answer.outcome, Outcome::Ok(_)) {
         answer = answer.with_note("Everything named was already stored.");
     }
     answer
@@ -426,7 +428,7 @@ pub(crate) fn context(
         prepared,
         coverage,
     };
-    crate::protocol::read(reply, &missing)
+    crate::protocol::read(reply, &missing, &[], false)
 }
 
 /// A claimed delivery waits for its committed receipt. Prepared context

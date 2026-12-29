@@ -1,6 +1,7 @@
 //! The handwritten vectors (`vectors/write.py`), read by this build.
 
 mod files;
+mod growth;
 mod numbers;
 
 use super::*;

@@ -18,11 +18,77 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+// Two answers for the same query in different embedding spaces. Only the
+// current key can answer a lookup in that space, even after a second import.
+const CURRENT: &str = "synthetic/current/2/document/unit";
+const STALE: &str = "synthetic/older/2/document/unit";
+const QUERY: &str = "why is the build slow";
+
+pub(crate) fn seed_vectors(engine: &Engine) {
+    use polylogue_store::vectors::{ProviderCall, Vectors};
+    let vectors = Vectors::writer(&engine.archive, 256).expect("open query vectors");
+    let clock = polylogue_model::WallClock::fixed("2026-10-07T10:00:00Z".parse().unwrap());
+    for (key, values) in [(STALE, [0., 1.]), (CURRENT, [1., 0.])] {
+        let call = ProviderCall {
+            provider: "synthetic".into(),
+            model: "fixture".into(),
+            query: true,
+            inputs: 1,
+            tokens: 7,
+            reported: true,
+            free_allowance: 0,
+            pico_usd_per_token: 20000,
+        };
+        let values = if key == CURRENT && *PLANTED.locked() == Some(Defect::StaleVector) {
+            [0., 1.]
+        } else {
+            values
+        };
+        vectors
+            .put_bought_query_vector(key, QUERY, &values, Some(&call), &clock)
+            .expect("store the answer with its receipt");
+    }
+}
+
+pub(crate) fn check_vectors(engine: &Engine) {
+    let vectors = polylogue_store::vectors::Vectors::snapshot(&engine.archive, 256)
+        .expect("read restored vectors");
+    let lookup = |key: &str, text: &str| vectors.query_vector(&[key.to_owned()], text).unwrap();
+    assert_eq!(
+        lookup(CURRENT, QUERY),
+        Some(vec![1., 0.]),
+        "the current query vector changed"
+    );
+    assert_eq!(lookup(STALE, QUERY), Some(vec![0., 1.]));
+    assert_eq!(lookup(CURRENT, "a different query"), None);
+    let sent = vectors.sent(0).expect("read provider receipts");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        (sent[0].month_calls, sent[0].tokens),
+        (2, 14),
+        "a purchase disappeared or was billed again"
+    );
+}
+
 /// Something a case writes into the archive itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Authored {
     /// A note of the operator's about a reference.
     Note { about: String, text: String },
+    /// A claim with a separate reference to the cited evidence.
+    Claim {
+        about: String,
+        evidence: String,
+        text: String,
+    },
+    /// The translation of a message consisting of one text block.
+    Translation {
+        message: String,
+        original: String,
+        from: String,
+        to: String,
+        text: String,
+    },
     /// A brief sent to a session and delivered: an effect outside the
     /// archive, which must never happen again.
     Brief { session: String, text: String },
@@ -38,21 +104,63 @@ impl Authored {
     /// Writes record `number` of a case, always under the same request IDs.
     pub(crate) fn write(&self, engine: &Engine, number: usize) {
         match self {
-            Authored::Note { about, text } => {
-                let note = NewAnnotation {
-                    kind: AnnotationKind::Note,
+            Authored::Note { about, text } | Authored::Claim { about, text, .. } => {
+                let mut links = vec![NewAnnotationLink {
+                    role: LinkRole::About,
+                    reference: Reference::parse(about).expect("checked by the case"),
+                }];
+                let kind = if let Authored::Claim { evidence, .. } = self {
+                    links.push(NewAnnotationLink {
+                        role: LinkRole::Evidence,
+                        reference: Reference::parse(evidence).expect("checked by the case"),
+                    });
+                    AnnotationKind::Claim
+                } else {
+                    AnnotationKind::Note
+                };
+                let annotation = NewAnnotation {
+                    kind,
                     key: None,
                     value: Some(text.as_str().into()),
                     valid_until: None,
-                    links: vec![NewAnnotationLink {
-                        role: LinkRole::About,
-                        reference: Reference::parse(about).expect("checked by the case"),
+                    links,
+                };
+                request(
+                    engine,
+                    number,
+                    0,
+                    UserWrite::Assert {
+                        annotations: vec![annotation],
+                    },
+                );
+            }
+            Authored::Translation {
+                message,
+                original,
+                from,
+                to,
+                text,
+            } => {
+                use polylogue_model::{
+                    AlternateKind, AlternateRelation, BlobHash, NewAlternate, NewAlternatePart,
+                };
+                let hash = BlobHash::of(original.as_bytes());
+                let alternate = NewAlternate {
+                    base: None,
+                    source: format!("message:{message}"),
+                    source_hash: hash,
+                    kind: AlternateKind::Translation,
+                    from_lang: Some(from.clone()),
+                    to_lang: Some(to.clone()),
+                    method: None,
+                    parts: vec![NewAlternatePart {
+                        of: format!("block:{message}#0"),
+                        of_hash: hash,
+                        relation: AlternateRelation::Translates,
+                        body: text.clone(),
                     }],
                 };
-                let write = UserWrite::Assert {
-                    annotations: vec![note],
-                };
-                request(engine, number, 0, write);
+                request(engine, number, 0, UserWrite::Alternate { alternate });
             }
             Authored::Bodies { text, count } => {
                 if *PLANTED.locked() == Some(Defect::LacksABody) && count.is_none() {
@@ -133,8 +241,67 @@ pub(crate) fn notes(home: &ClaudeHome) -> Vec<String> {
         home,
         "SELECT l.ref AS about, a.value AS text FROM authored.annotation a
          JOIN authored.annotation_link l ON l.annotation = a.id AND l.role = 'about'
-         ORDER BY a.created_at, a.id",
+         WHERE a.kind='note' ORDER BY a.created_at, a.id",
     )
+}
+
+/// The two links must belong to the same restored claim.
+pub(crate) fn claims(home: &ClaudeHome) -> Vec<String> {
+    texts(
+        home,
+        "SELECT l.ref || ' <- ' || e.ref AS about,a.value AS text
+        FROM authored.annotation a
+        JOIN authored.annotation_link l ON l.annotation=a.id AND l.role='about'
+        JOIN authored.annotation_link e ON e.annotation=a.id AND e.role='evidence'
+        WHERE a.kind='claim' ORDER BY a.created_at,a.id",
+    )
+}
+
+/// Resolve the preferred translation against the current source, then
+/// check each aligned block against the reader's actual original text.
+pub(crate) fn translations(home: &ClaudeHome) -> Vec<String> {
+    home.read(|reader| {
+        let mut shown = Vec::new();
+        for row in reader.query(
+            "SELECT id FROM authored.alternate ORDER BY created_at,id",
+            &[],
+        )? {
+            let id = row["id"].as_str().expect("alternate ID");
+            let alt = reader.alternate(id)?.expect("stored alternate");
+            let source = Reference::parse(&alt.source).expect("message reference");
+            let selected = reader.reading_alternate(&source, &[alt.key()], false)?;
+            assert_eq!(
+                selected,
+                Some((alt.clone(), false)),
+                "translation does not match the source"
+            );
+            let block = format!(
+                "block:{}#0",
+                alt.source
+                    .strip_prefix("message:")
+                    .expect("translated message")
+            );
+            for part in reader.alternate_parts_for(id, &block)? {
+                assert_eq!(
+                    part.relation,
+                    polylogue_model::AlternateRelation::Translates
+                );
+                assert_eq!(
+                    reader.reference_hash(&Reference::parse(&part.of).unwrap())?,
+                    Some(part.of_hash),
+                    "translation does not match the block"
+                );
+                shown.push(format!(
+                    "{} {} {}: {}",
+                    alt.key(),
+                    alt.source,
+                    part.of,
+                    part.body
+                ));
+            }
+        }
+        Ok(shown)
+    })
 }
 
 /// The briefs sent as `SESSION: TEXT`, in the order they were sent.
@@ -284,7 +451,11 @@ pub(crate) fn refuse_pack(home: &ClaudeHome, engine: &mut Engine, pack: &Path) {
 fn rows_held(home: &ClaudeHome) -> BTreeMap<String, i64> {
     let paths = polylogue_store::paths::HomePaths::of(&home.root);
     let mut held = BTreeMap::new();
-    for file in [paths.inputs_db(), paths.authored_db(), paths.queries_db()] {
+    let vectors = paths.vectors_db();
+    for file in [paths.inputs_db(), paths.authored_db(), paths.queries_db()]
+        .into_iter()
+        .chain(vectors.exists().then_some(vectors))
+    {
         let conn = rusqlite::Connection::open_with_flags(
             &file,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -382,6 +553,8 @@ fn export_authored(home: &ClaudeHome, path: &Path) {
 /// case fails for that reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Defect {
+    /// A vector from an older embedding space is stored as current.
+    StaleVector,
     /// Of two hook lines that differ only by ID, the second is taken for a
     /// repetition and left out.
     LosesAnEqualEvent,

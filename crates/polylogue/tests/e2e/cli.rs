@@ -636,6 +636,9 @@ fn status_list_read_and_import_through_the_daemon_then_not_running() {
     let out = cli(&env, &["session:claude-code:live", "read"]);
     assert!(String::from_utf8_lossy(&out.stdout).contains("from a live file"));
 
+    let imported = "session:claude-code:exported";
+    let note = cli(&env, &[imported, "note", "Check the imported evidence"]);
+    assert!(note.status.success(), "{note:?}");
     drop(daemon);
     let not_running =
         serde_json::json!({"name":"daemon_not_running","fields":{"socket":env.socket()}});
@@ -649,6 +652,31 @@ fn status_list_read_and_import_through_the_daemon_then_not_running() {
     assert_eq!(out.status.code(), Some(6));
     assert_eq!(json(&out)["error"]["code"], "not_running");
     assert_eq!(json(&out)["error"]["reason"], not_running);
+
+    // Restore only the stopped archive in a fresh deployment. Neither
+    // its original index nor any source is available to this daemon.
+    let restored = crate::Fixture::under(&dir.path().join("restored"));
+    let archive = |fixture: &crate::Fixture| {
+        polylogue_store::paths::HomePaths::of(fixture.archive()).archive_dir()
+    };
+    std::fs::create_dir_all(restored.archive()).unwrap();
+    std::fs::rename(archive(&env), archive(&restored)).unwrap();
+    let _daemon: crate::cli::Daemon = serving(command(&restored), &["--no-sources"]);
+    wait_status(&restored, |s| s["store"]["messages"] == 2);
+    let verified = cli(&restored, &["status", "--verify", "--deadline", "none"]);
+    assert!(verified.status.success(), "{verified:?}");
+    let note = cli(&restored, &[imported, "note", "Read after restore"]);
+    assert!(note.status.success(), "{note:?}");
+    let out = cli(&restored, &[imported, "read"]);
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    for expected in [
+        "from an import",
+        "Check the imported evidence",
+        "Read after restore",
+    ] {
+        assert!(text.contains(expected), "{text}");
+    }
 }
 
 #[test]
@@ -2408,5 +2436,15 @@ fn benchmark_wait_reads_the_running_daemons_detailed_status() {
             .iter()
             .any(|row| row["plan"].as_array().is_some_and(|plan| !plan.is_empty()))
     );
+    let named = |key: &str, start: &str| {
+        let mut rows = profile["statements"].as_array().unwrap().iter();
+        rows.any(|row| {
+            row[key]
+                .as_str()
+                .is_some_and(|text| text.starts_with(start))
+        })
+    };
+    assert!(named("operation", "writing"));
+    assert!(named("call_site", "polylogue_store::"));
     assert!(!profile.to_string().contains("example body"));
 }

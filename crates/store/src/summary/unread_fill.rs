@@ -1,6 +1,6 @@
-//! The first fill of an index nobody reads until it is selected: one built
-//! beside the serving index, or prepared on an archive copy. Its batches
-//! only store what the inputs state. Its end composes every session once
+//! The first fill of an index nobody reads until it is selected, because it
+//! is built beside the serving one. Its batches only store what the inputs
+//! state. Its end composes every session once
 //! from those statements, range by range, and its last
 //! transaction computes the marks transcripts and folds read, builds the
 //! indexes only reads use, which the fill leaves out, queues all prose for
@@ -74,7 +74,6 @@ const DEFERRED_INDEXES: &[&str] = &[
     "tool_call_failure_time",
     "tool_call_repo_command",
     "tool_call_result",
-    "tool_call_script",
     "tool_call_time",
 ];
 
@@ -132,12 +131,14 @@ pub(crate) fn finish(tx: &Connection) -> Result<()> {
         return Ok(());
     }
     let started = std::time::Instant::now();
-    let sessions: Vec<i64> = tx
-        .prepare("SELECT pk FROM session")?
-        .query_map([], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    for &pk in &sessions {
-        super::publish_marks(tx, pk)?;
+    // Publishing marks changes messages and events, never the session keys.
+    let mut sessions = 0u64;
+    {
+        let mut statement = tx.prepare("SELECT pk FROM session ORDER BY pk")?;
+        for pk in statement.query_map([], |row| row.get::<_, i64>(0))? {
+            super::publish_marks(tx, pk?)?;
+            sessions += 1;
+        }
     }
     let counter = crate::archive::bump_counter(tx)?;
     tx.execute("UPDATE session SET commit_number = ?1", [counter])?;
@@ -163,7 +164,7 @@ pub(crate) fn finish(tx: &Connection) -> Result<()> {
     crate::log!(
         info,
         "writer: the ended fill marked {} sessions in {:.3} s",
-        sessions.len(),
+        sessions,
         started.elapsed().as_secs_f64()
     );
     Ok(())

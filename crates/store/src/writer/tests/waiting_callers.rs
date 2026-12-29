@@ -4,7 +4,7 @@
 use super::search_settles::output_batch;
 use super::*;
 use crate::fault::{self, Action};
-use crate::writer::turn::{HeldBack, Turn};
+use crate::writer::turn::{HeldBack, Hold, Turn};
 use std::time::Duration;
 
 const ANSWERED: Duration = Duration::from_secs(20);
@@ -191,7 +191,7 @@ fn a_settle() -> IndexWriterMessage {
 /// it goes ahead, and so do rows a reader waits for.
 #[test]
 fn a_log_copy_holds_a_request_only_behind_held_rows() {
-    let copying = || Turn::new(true, false, false);
+    let copying = || Turn::new(Hold::Unwaited, false, false);
     let mut held_back = HeldBack::new();
     let mut turn = copying();
     take(
@@ -223,18 +223,47 @@ fn a_log_copy_holds_a_request_only_behind_held_rows() {
     assert_eq!((turn.group.len(), held_back.len()), (1, 2));
 }
 
+/// While a copy that was overtaken is made good, rows a reader waits for are
+/// held as well, and keep their place; only the copy's end and a stop pass.
+#[test]
+fn a_copy_that_was_overtaken_holds_every_write() {
+    let mut held_back = HeldBack::new();
+    let mut turn = Turn::new(Hold::Everything, true, false);
+    for message in [
+        some_rows(Waits::Reader),
+        a_settle(),
+        IndexWriterMessage::Follow,
+        IndexWriterMessage::FinishSearch(sync_channel(1).0),
+    ] {
+        take(&mut turn, message, &mut held_back);
+    }
+    assert!(turn.group.is_empty() && !turn.follow && !turn.waiting.needs_commit());
+    assert!(turn.take_settles(&mut held_back).is_empty());
+    assert!(matches!(
+        held_back.make_contiguous(),
+        [
+            IndexWriterMessage::Batch(_),
+            IndexWriterMessage::SearchSettle(..),
+            IndexWriterMessage::Follow,
+            IndexWriterMessage::FinishSearch(_)
+        ]
+    ));
+    take(&mut turn, IndexWriterMessage::Stop, &mut held_back);
+    assert!(turn.stopping);
+}
+
 /// A held settle leaves the queue for the first caller that waits for
 /// search, in its order and without the rows held around it.
 #[test]
 fn a_log_copy_lets_settles_go_to_a_caller_waiting_for_search() {
     let mut held_back = HeldBack::new();
-    let mut turn = Turn::new(true, false, false);
+    let mut turn = Turn::new(Hold::Unwaited, false, false);
     take(&mut turn, a_settle(), &mut held_back);
     take(&mut turn, some_rows(Waits::Nobody), &mut held_back);
     assert_eq!(held_back.len(), 2);
     assert!(turn.take_settles(&mut held_back).is_empty());
 
-    let mut turn = Turn::new(true, true, false);
+    let mut turn = Turn::new(Hold::Unwaited, true, false);
     take(&mut turn, a_settle(), &mut held_back);
     assert_eq!(turn.take_settles(&mut held_back).len(), 2);
     assert!(matches!(

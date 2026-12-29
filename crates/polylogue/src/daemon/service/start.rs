@@ -53,6 +53,7 @@ impl Runtime {
                     "signal worker terminated",
                     None,
                 );
+            polylogue_store::activity::keep_statements();
             let result = crate::notices::run(daemon, stopped);
             if let Err(error) = &result {
                 polylogue_store::log!(error, "signal worker: {error}");
@@ -248,7 +249,6 @@ pub fn start(
         while_used: None,
         captures: config.captures,
         lifetime,
-        prepared_index: None,
     };
     let mut runtime = start_owned(
         deployment,
@@ -273,7 +273,6 @@ pub(crate) fn start_owned(
     programs: Vec<std::path::PathBuf>,
 ) -> std::io::Result<Runtime> {
     let lifetime = run.lifetime;
-    let prepared_index = run.prepared_index.as_deref().map(std::ffi::OsStr::new);
     steps.next("checking archive startup settings");
     // Computing the socket protocol's identity writes its cache for this
     // binary, so a hook of the same build does not spend its short budget on it.
@@ -288,8 +287,8 @@ pub(crate) fn start_owned(
     let settings = config.clone();
     // The open refuses an archive recorded in another mode, so it is left
     // as it was.
-    let (archive, prepared) = lock
-        .open(prepared_index, |what| steps.next(what))
+    let archive = lock
+        .open(|what| steps.next(what))
         .map_err(std::io::Error::other)?;
     // A writer that stops while the daemon runs leaves it unable to capture
     // or write: the daemon stops like any failed worker, and the service
@@ -307,14 +306,7 @@ pub(crate) fn start_owned(
     // The engine starts the archive's writers (one per archive file) and the
     // index writer.
     steps.next("starting the writers");
-    let mut engine = match prepared {
-        Some(prepared) => {
-            steps.next("catching up and selecting the prepared index");
-            Engine::open_prepared_index(config, archive.clone(), prepared)
-        }
-        None => Engine::new(config, archive.clone()),
-    }
-    .map_err(|e| to_io(&e))?;
+    let mut engine = Engine::new(config, archive.clone()).map_err(|e| to_io(&e))?;
     steps.next("opening the readers");
     let per_reader = settings
         .reader_memory_per_connection()
@@ -386,6 +378,7 @@ pub(crate) fn start_owned(
                     "acts worker terminated",
                     None,
                 );
+            polylogue_store::activity::keep_statements();
             acts::run_reports(daemon, act_reports_received)
         })?
     };
@@ -477,17 +470,22 @@ pub(crate) fn start_owned(
             "live event worker terminated",
             None,
         );
+        polylogue_store::activity::keep_statements();
         crate::live_events::run(daemon, paths, clock, stopped)
     })?);
     let daemon = Arc::clone(&runtime.daemon);
     runtime.warm = Some(polylogue_model::spawn_named("polylogue-warm", move || {
+        polylogue_store::activity::keep_statements();
         prepare_reads(&daemon)
     })?);
     if runtime.daemon.config.embeds_in_background {
         let daemon = Arc::clone(&runtime.daemon);
         runtime.embedding = Some(polylogue_model::spawn_named(
             "polylogue-embed",
-            move || crate::daemon::embedding::run(&daemon),
+            move || {
+                polylogue_store::activity::keep_statements();
+                crate::daemon::embedding::run(&daemon)
+            },
         )?);
     }
     Ok(runtime)

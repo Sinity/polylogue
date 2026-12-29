@@ -59,6 +59,81 @@ fn restart_resumes_response_assembly_after_checking_the_stored_prefix() {
     assert_eq!(messages[1].blocks[1].text(), Some("Final fragment."));
 }
 
+#[test]
+fn stopping_a_replacement_keeps_the_old_response_until_retry() {
+    use super::{ChainParse, Cut, End, Hand};
+    use polylogue_store::writer::Again;
+
+    let home = ClaudeHome::new();
+    let first = fragment("first", "First");
+    let last = fragment("final", "Final");
+    let chunk = first.len() as u64;
+    home.append("continuation.jsonl", &first);
+    let session = polylogue_model::SessionId::parse("claude-code:continuation").unwrap();
+    let input;
+    {
+        let (mut engine, _lock) = crate::import::tests::engine_with_workers(&home, chunk, 1);
+        assert!(engine.run_until_idle().unwrap().errors.is_empty());
+        assert_eq!(home.texts("continuation"), ["First"]);
+        home.append("continuation.jsonl", &last);
+        engine.capture_line(&home, "continuation", "tail", 1);
+        input = engine.capture.locations[&home.file("continuation.jsonl")]
+            .input_id
+            .clone();
+        assert_eq!(
+            engine
+                .writer
+                .again(Again::Origin("claude-code".into()))
+                .unwrap(),
+            1
+        );
+        let mut pending = engine.pending(&input).unwrap().unwrap();
+        assert!(pending.reparse);
+        assert!(pending.go_on_from(&engine.reads).unwrap());
+        let mut parse = ChainParse::new(pending, engine.writer.sender(), None);
+        let hand = Hand::new(engine.pool.shared(), 0);
+        let context = engine.worker_context();
+        // Both fragments have reached the replacement, but the tail has not.
+        assert!(parse.part(&context, &hand));
+        assert!(parse.part(&context, &hand));
+        assert_eq!(parse.reached.at, chunk + last.len() as u64);
+        let mut stopped = parse.finish(Some(Cut::Stopped));
+        stopped.answered();
+        assert!(matches!(stopped.end, End::Stopped));
+        assert!(engine.writer.flush_rows().unwrap().errors.is_empty());
+        assert_eq!(home.texts("continuation"), ["First"]);
+        assert!(
+            stopped
+                .chain
+                .checkpoint()
+                .current(&engine.reads.reader().unwrap())
+                .unwrap()
+        );
+    }
+
+    let (mut engine, _lock) = crate::import::tests::engine(&home, chunk);
+    let retry = engine.pending(&input).unwrap().unwrap();
+    assert!(retry.reparse);
+    assert_eq!(retry.from, 0);
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
+    assert!(engine.pending(&input).unwrap().is_none());
+    let messages = engine
+        .reads
+        .reader()
+        .unwrap()
+        .messages(&session, false)
+        .unwrap();
+    assert_eq!(messages.len(), 2);
+    let response = messages
+        .iter()
+        .find(|m| m.id.to_string() == "claude-code:first")
+        .unwrap();
+    assert_eq!(response.blocks.len(), 2);
+    assert_eq!(response.blocks[0].text(), Some("First"));
+    assert_eq!(response.blocks[1].text(), Some("Final"));
+    assert!(messages.iter().any(|m| m.text() == "tail"));
+}
+
 /// docs/archive.md, Parser versions: a chain whose parse cannot go on
 /// (its carried state is gone) is read from its start, which gives the
 /// same parse.
@@ -1457,4 +1532,81 @@ fn status_counts_no_file_without_a_reader_in_the_example_archive() {
     assert!(files.total(FileState::Read) > 0);
     assert_eq!(files.total(FileState::NoReader), 0, "{files:?}");
     assert_eq!(files.total(FileState::UnknownOrigin), 0, "{files:?}");
+}
+
+/// Three parses of one input: the first still contributes a distinct
+/// message and the middle one is covered in full. A kept file has no
+/// parse. Check coverage and counts on the same snapshot, including after
+/// the index has been rebuilt from these originals.
+#[test]
+fn complete_coverage_counts_shown_rows_once_across_rewrites_and_a_kept_file() {
+    use polylogue_store::read::FileState;
+    let home = ClaudeHome::new();
+    let shared = claude_user("same", "history", "shared");
+    let path = home.file("history.jsonl");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let side = home.home.join(".codex/shell_snapshots");
+    std::fs::create_dir_all(&side).unwrap();
+    std::fs::write(side.join("snapshot.sh"), b"kept without a parser\n").unwrap();
+    let check = |engine: &crate::Engine| {
+        polylogue_store::fixture::assert_figures(engine.archive.paths());
+        let reader = engine.reads.reader().unwrap();
+        let status = reader.status().unwrap();
+        let files = reader.file_counts(&crate::parser_contracts()).unwrap();
+        assert_eq!(files.total(FileState::Read), 3, "{files:?}");
+        assert_eq!(files.total(FileState::Side), 1, "{files:?}");
+        assert!(
+            reader
+                .status_missing(&files, Some(status.summaries_pending))
+                .unwrap()
+                .is_empty()
+        );
+        let shown = reader
+            .messages(
+                &polylogue_model::SessionId::parse("claude-code:history").unwrap(),
+                false,
+            )
+            .unwrap();
+        let mut texts: Vec<_> = shown
+            .iter()
+            .map(|message| message.blocks[0].text().unwrap())
+            .collect();
+        texts.sort();
+        assert_eq!(texts, ["latest", "older only", "shared"]);
+        let totals = status.totals.unwrap();
+        assert_eq!(
+            (status.sessions, totals.messages, totals.tool_calls),
+            (1, shown.len() as u64, 0)
+        );
+        let summaries = reader
+            .query(
+                "SELECT message_count,human_prompt_count,tool_call_count,error_count FROM session",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            summaries,
+            [
+                serde_json::json!({"message_count":3,"human_prompt_count":3,"tool_call_count":0,"error_count":0})
+            ]
+        );
+    };
+    {
+        let (mut engine, _lock) = crate::import::tests::engine(&home, 1024);
+        for bytes in [
+            claude_user("older", "history", "older only") + &shared,
+            shared.clone(),
+            claude_user("latest", "history", "latest") + &shared,
+        ] {
+            std::fs::write(&path, bytes).unwrap();
+            let pass = engine.run_until_idle().unwrap();
+            assert!(pass.errors.is_empty(), "{pass:?}");
+        }
+        check(&engine);
+    }
+    polylogue_testkit::delete_index(&home.root);
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 1024);
+    let pass = engine.run_until_idle().unwrap();
+    assert!(pass.errors.is_empty(), "{pass:?}");
+    check(&engine);
 }

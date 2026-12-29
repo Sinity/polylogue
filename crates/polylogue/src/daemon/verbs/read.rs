@@ -6,6 +6,7 @@ use super::{LineSubject, RowRule, Selection, StepDone, Verb};
 use crate::daemon::Failure;
 use crate::daemon::handler::Call;
 use crate::daemon::service::Daemon;
+use crate::protocol::ProductCode as _;
 use crate::protocol::line::{Rows, Step, StepAnswer};
 use crate::protocol::steps::ReadStep;
 use command_surface::{Answer, Deadline, RunnableRequest};
@@ -265,12 +266,8 @@ pub(crate) fn page(
     } else if history.is_some() && matches!(request.references.as_deref(), Some([_, _, ..])) {
         request.fixed_run = Some(polylogue_reading::operation::new_run_id());
     }
-    polylogue_reading::resolve_start(&reader, &context, &mut request)
-        .map_err(|error| failure(error, &request, context.invocation().accepted_request()))?;
-    let request = polylogue_reading::with_alternates(&reader, call.daemon, request.clone())
-        .map_err(|error| failure(error, &request, context.invocation().accepted_request()))?;
-    let (page, marks) = polylogue_reading::page(&reader, call.daemon, &request, &context, history)
-        .map_err(|error| failure(error, &request, context.invocation().accepted_request()))?;
+    let result = polylogue_reading::page(&reader, call.daemon, &mut request, &context, history);
+    let (page, marks) = restarting(result.map_err(Failure::from), &mut request, &context)?;
     use polylogue_model::authorship::Channel;
     if !historical_transcript
         && !marks.is_empty()
@@ -291,28 +288,8 @@ pub(crate) fn page(
     let empty = page.document.footer.shown == 0
         && page.document.footer.coverage.is_empty()
         && matches!(&page.document.header.kind, HeaderKind::Query { .. });
-    let mut answer = crate::protocol::read(page, &pending);
-    if !missing.is_empty() {
-        answer.outcome = match answer.outcome {
-            command_surface::Outcome::Ok(value) | command_surface::Outcome::Empty(value) => {
-                command_surface::Outcome::Degraded { value, missing }
-            }
-            command_surface::Outcome::Degraded {
-                value,
-                missing: mut notes,
-            } => {
-                notes.extend(missing);
-                command_surface::Outcome::Degraded {
-                    value,
-                    missing: notes,
-                }
-            }
-            error => error,
-        };
-    } else if empty {
-        if let command_surface::Outcome::Ok(value) = answer.outcome {
-            answer.outcome = command_surface::Outcome::Empty(value);
-        }
+    let mut answer = crate::protocol::read(page, &pending, &missing, empty);
+    if empty && missing.is_empty() {
         answer.envelope.notes.push("no rows matched".into());
     }
     Ok(answer)
@@ -392,22 +369,11 @@ pub(crate) fn stream(
 ) -> Result<Answer<ReadFooter>, Failure> {
     let reader = call.reader()?;
     polylogue_store::read::limit::ReadLimit::set_stage("read resolve");
-    polylogue_reading::resolve_start(&reader, context, &mut request)
-        .map_err(|error| failure(error, &request, context.invocation().accepted_request()))?;
-    let request = polylogue_reading::with_alternates(&reader, call.daemon, request.clone())
-        .map_err(|error| failure(error, &request, context.invocation().accepted_request()))?;
     let missing = call.daemon.missing(&reader)?;
-    let footer = polylogue_reading::stream(&reader, call.daemon, &request, context, output)
-        .map_err(|error| failure(error, &request, context.invocation().accepted_request()))?;
+    let result = polylogue_reading::stream(&reader, call.daemon, &mut request, context, output);
+    let footer = restarting(result.map_err(Failure::from), &mut request, context)?;
     let empty = footer.counts.is_empty() && footer.coverage.is_empty();
-    let mut answer = crate::protocol::read(footer, &missing);
-    if empty {
-        answer.outcome = match answer.outcome {
-            command_surface::Outcome::Ok(footer) => command_surface::Outcome::Empty(footer),
-            outcome => outcome,
-        };
-    }
-    Ok(answer)
+    Ok(crate::protocol::read(footer, &missing, &[], empty))
 }
 
 fn reference_names(request: &ReadRequest) -> Vec<String> {
@@ -420,103 +386,45 @@ fn reference_names(request: &ReadRequest) -> Vec<String> {
         .collect()
 }
 
-/// A stale cursor names the reading to start again, from its beginning,
-/// as a sentence and as a ready call.
-fn failure(error: Error, request: &ReadRequest, accepted: Option<&RunnableRequest>) -> Failure {
-    let stale = error.code() == polylogue_model::Code::StaleCursor;
-    let mut failure = Failure::from(error);
-    if !stale {
-        return failure;
-    }
-    failure.error.hint = None;
-    if let Some(changed) = failure
-        .error
-        .message
-        .strip_suffix("; run the query again without its cursor")
-    {
-        failure.error.message = changed.to_owned();
-    }
-    let mut target = request.target.clone();
-    if let polylogue_reading::ReadStart::Bound(bound) = &request.start
-        && bound.from_seen
-    {
-        target = if bound.logical {
-            format!("root:{}", bound.session)
-        } else {
-            Reference::Session(bound.session.clone()).to_string()
-        };
-    }
-    // A single resolved reference is still a direct selector.
-    let fixed = matches!(request.references.as_deref(), Some([_, _, ..]));
-    let references = if fixed && request.fixed_run.is_none() {
-        reference_names(request)
-    } else {
-        Vec::new()
-    };
-    // A restart begins at the original selection even if the cursor was
-    // issued from a seen mark.
-    let mut again = step_from(request, None);
-    if again.options.from.as_deref() == Some("seen") {
-        again.options.from = None;
-    }
-    let view = match again.options.view {
-        polylogue_model::read::View::Transcript => String::new(),
-        view => format!(" --view {view}"),
-    };
-    let subject = if fixed {
-        "-".into()
-    } else {
-        polylogue_render::shell_quote(&target)
-    };
-    let mut command = match &again.fixed_run {
-        Some(run) => format!("polylogue read --fixed-run {run}{view}"),
-        None => format!("polylogue {subject} read{view}"),
-    };
-    for (flag, value) in [
-        ("--from", again.options.from_position()),
-        ("--until", again.options.until.as_deref()),
-    ] {
-        if let Some(value) = value {
-            command.push_str(&format!(" {flag} {}", polylogue_render::shell_quote(value)));
+/// A stale page restarts this reading alone. Earlier steps in the line
+/// may have written something. Each client renders the same ready call.
+pub(super) fn restarting<T>(
+    result: Result<T, Failure>,
+    request: &mut ReadRequest,
+    context: &Context,
+) -> Result<T, Failure> {
+    result.map_err(|mut failure| {
+        if failure.is(polylogue_model::Code::StaleCursor) {
+            // A single resolved reference is still a direct selector.
+            if !matches!(request.references.as_deref(), Some([_, _, ..])) {
+                request.references = None;
+                if let polylogue_reading::ReadStart::Bound(bound) = &request.start
+                    && bound.from_seen
+                {
+                    request.target = if bound.logical {
+                        format!("root:{}", bound.session)
+                    } else {
+                        Reference::Session(bound.session.clone()).to_string()
+                    };
+                }
+            }
+            if request.options.from.as_deref() == Some("seen") {
+                request.options.from = None;
+            }
+            failure.error = match ready_read(request, None, context, context.deadline()) {
+                Ok(ReadyCall { mut request }) => {
+                    request.request_id = polylogue_store::user_writes::new_request_id();
+                    failure
+                        .error
+                        .with_suggestion(command_surface::Suggestion::Request(request))
+                }
+                Err(error) => failure
+                    .error
+                    .with_hint(format!("could not prepare a fresh read: {error}")),
+            };
         }
-    }
-    let input = if fixed && request.fixed_run.is_none() {
-        " with the original references on standard input"
-    } else {
-        ""
-    };
-    failure
-        .error
-        .message
-        .push_str(&format!("; run `{command}` again{input} to start over"));
-    let rows = Rows {
-        all: accepted.is_some_and(|accepted| accepted.arguments["all"] == true),
-        selection: (!fixed).then_some(target),
-        references,
-        steps: vec![Step::Read(Box::new(again))],
-        ..Rows::default()
-    };
-    match serde_json::to_value(rows) {
-        Ok(arguments) => {
-            failure.error = failure
-                .error
-                .with_suggestion(command_surface::Suggestion::Request({
-                    let mut again = accepted.cloned().unwrap_or_else(|| {
-                        RunnableRequest::new("rows", serde_json::Value::Null, String::new())
-                    });
-                    again.operation = "rows".into();
-                    again.arguments = arguments;
-                    again.request_id = polylogue_store::user_writes::new_request_id();
-                    again.cursor = None;
-                    again
-                }));
-        }
-        Err(error) => failure
-            .error
-            .message
-            .push_str(&format!("; fresh request options: {error}")),
-    }
-    failure
+        failure
+    })
 }
 
 /// Turn a read position into the declared request a caller can execute.
@@ -527,13 +435,8 @@ pub(crate) fn ready_read(
     deadline: Deadline,
 ) -> Result<ReadyCall, Error> {
     let accepted = operation.invocation().accepted_request();
-    let original: Option<Rows> = accepted
-        .filter(|accepted| accepted.operation == "rows")
-        .map(|accepted| serde::Deserialize::deserialize(&accepted.arguments))
-        .transpose()
-        .map_err(|error: serde_json::Error| Error::Internal(error.to_string()))?;
     let rows = Rows {
-        all: original.is_some_and(|rows| rows.all),
+        all: accepted.is_some_and(|r| r.operation == "rows" && r.arguments["all"] == true),
         selection: request.references.is_none().then(|| request.target.clone()),
         references: if request.fixed_run.is_some() {
             Vec::new()

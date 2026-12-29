@@ -1823,7 +1823,7 @@ fn a_failed_resume_is_recorded_when_the_sender_has_disconnected() {
 }
 
 #[test]
-fn preparing_an_index_leaves_the_queued_resume_for_the_serving_daemon() {
+fn a_catch_up_without_requests_leaves_the_queued_resume_to_the_serving_daemon() {
     use crate::daemon::server::{DaemonRun, serve};
     let mut d = test_daemon::start_with_clock("pending", at("2026-03-01T10:05:00Z"));
     queued_for_resume(&d, "queued");
@@ -1842,7 +1842,6 @@ fn preparing_an_index_leaves_the_queued_resume_for_the_serving_daemon() {
             &startup,
             DaemonRun {
                 while_used: None,
-                prepared_index: None,
                 captures: false,
                 lifetime: polylogue_engine::Lifetime::UntilIdle,
             },

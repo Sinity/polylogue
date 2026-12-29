@@ -66,6 +66,7 @@ mod alternate;
 mod session;
 pub mod session_order;
 pub mod settings;
+pub mod sql_text;
 pub mod statement;
 mod usage;
 pub mod user;

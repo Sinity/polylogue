@@ -459,7 +459,7 @@ pub(crate) fn answer(
     let started = std::time::Instant::now();
     let timing = std::cell::OnceCell::new();
     let send_until = std::cell::Cell::new(None);
-    let flight = super::execution::flight::Request::start();
+    let mut flight = super::execution::flight::Request::start(caller.channel());
     let request = &scoped(request, caller);
     let mut operation_name = "refused";
     let permit = match daemon.requests.enter() {
@@ -493,7 +493,7 @@ pub(crate) fn answer(
                 timing: &timing,
                 send_until: &send_until,
             };
-            operation.respond(&accepted, &events)
+            flight.run(operation_name, || operation.respond(&accepted, &events))
         }
         Err(failure) => failure.answer(),
     };
@@ -761,9 +761,12 @@ fn respond<O: Operation>(
     if let Outcome::Error(failure) | Outcome::ErrorAfter { error: failure, .. } =
         &mut answer.outcome
     {
-        // A cursor that no longer names its place suggests the same request
-        // from the start, unless the operation named a better one.
-        if failure.is(polylogue_model::Code::StaleCursor) && failure.suggestion().is_none() {
+        // Only an envelope cursor can restart this way. Replaying a whole
+        // line with a stale read step could also repeat earlier writes.
+        if request.cursor.is_some()
+            && failure.is(polylogue_model::Code::StaleCursor)
+            && failure.suggestion().is_none()
+        {
             let mut start_over = request.clone();
             start_over.request_id = polylogue_store::user_writes::new_request_id();
             start_over.cursor = None;

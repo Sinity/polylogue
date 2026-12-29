@@ -328,38 +328,38 @@ impl Compiler<'_> {
         }
         if expected == Some(ColKind::Money) {
             let number = polylogue_query::money::money_nusd(text).ok_or_else(not_a_scalar)?;
-            return Ok((self.bind(Param::Int(number)), ColKind::Money));
+            return Ok((self.bind(SqlValue::Int(number)), ColKind::Money));
         }
         if expected == Some(ColKind::Time) {
             let value = self.time(text, Span { start: at, end: at })?.start_ms();
-            return Ok((self.bind(Param::Int(value)), ColKind::Time));
+            return Ok((self.bind(SqlValue::Int(value)), ColKind::Time));
         }
         if matches!(expected, Some(ColKind::Duration | ColKind::DurationSeconds)) {
             let number = time::duration_ms(text).ok_or_else(not_a_scalar)?;
-            return Ok((self.bind(Param::Int(number)), expected.unwrap()));
+            return Ok((self.bind(SqlValue::Int(number)), expected.unwrap()));
         }
         if expected == Some(ColKind::Bool) && matches!(text.as_str(), "true" | "false") {
             return Ok((
-                self.bind(Param::Int(i64::from(text == "true"))),
+                self.bind(SqlValue::Int(i64::from(text == "true"))),
                 ColKind::Bool,
             ));
         }
         if !quoted || expected == Some(ColKind::Number) {
             if let Ok(number) = text.parse::<i64>() {
-                return Ok((self.bind(Param::Int(number)), ColKind::Number));
+                return Ok((self.bind(SqlValue::Int(number)), ColKind::Number));
             }
             if let Ok(number) = text.parse::<f64>()
                 && number.is_finite()
             {
-                return Ok((self.bind(Param::Real(number)), ColKind::Number));
+                return Ok((self.bind(SqlValue::Real(number)), ColKind::Number));
             }
             if let Some(number) = time::duration_ms(text) {
-                return Ok((self.bind(Param::Int(number)), ColKind::Duration));
+                return Ok((self.bind(SqlValue::Int(number)), ColKind::Duration));
             }
             if looks_like_money(text)
                 && let Some(number) = polylogue_query::money::money_nusd(text)
             {
-                return Ok((self.bind(Param::Int(number)), ColKind::Money));
+                return Ok((self.bind(SqlValue::Int(number)), ColKind::Money));
             }
         }
         if expected == Some(ColKind::Number) {

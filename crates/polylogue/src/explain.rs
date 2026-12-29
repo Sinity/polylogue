@@ -34,6 +34,12 @@ fn render_manual() -> String {
             if verb.offered_to_agents() && verb.access() == tool.surface() {
                 writeln!(text, "- step `{}`: {}", verb.signature(), verb.sentence())
                     .expect("writing to a String cannot fail");
+                details(
+                    &mut text,
+                    verb.arguments(),
+                    crate::protocol::verbs::examples(verb.verb()),
+                    false,
+                );
             }
         }
         for command in crate::mcp::operations(tool) {
@@ -73,20 +79,20 @@ fn render_manual() -> String {
     {
         // The tool index already carries the operation's full description.
         // Repeating it here takes room from session entries in every brief.
-        let mut section = String::new();
+        text.push('\n');
         command_details(
-            &mut section,
+            &mut text,
             &command_row(command),
             !summarized.contains(command.name),
         );
-        text.push('\n');
-        text.push_str(&polylogue_render::terminal::escape(&section));
     }
     for verb in verbs.verbs() {
-        text.push('\n');
-        text.push_str(&print(&verb_help(verb), command_surface::TextStyle::Plain));
+        if !verb.offered_to_agents() {
+            text.push('\n');
+            text.push_str(&print(&verb_help(verb), command_surface::TextStyle::Plain));
+        }
     }
-    text
+    polylogue_render::terminal::escape(&text)
 }
 
 const SYNTAX: &str = "FIELD:VALUE matches by the field's kind; * includes every value, including unknown; unknown matches missing values. Comparisons use = != < <= > >=. Adjacent conditions and uppercase AND mean both, OR means either, NOT or - negates; parentheses group conditions. exists UNIT(CONDITION) tests related rows; count(UNIT where CONDITION) compares their count. seq(CONDITION -> CONDITION) follows tool calls. FIELD in (QUERY) matches a grouped query's values. Pipe transforms sort by, group by, agg, count, limit, offset, distinct and matches shape rows; a unit transform selects related rows; union, intersect, except and fuse combine queries; measure ends a sessions query.";
@@ -423,7 +429,7 @@ fn summary() -> String {
 fn details(
     text: &mut String,
     arguments: &[command_surface::ArgumentSpec],
-    examples: &[String],
+    examples: &[impl AsRef<str>],
     command: bool,
 ) {
     for argument in arguments {
@@ -445,7 +451,7 @@ fn details(
     if !examples.is_empty() {
         text.push_str("Examples:\n");
         for example in examples {
-            text.push_str(&format!("  {example}\n"));
+            writeln!(text, "  {}", example.as_ref()).expect("writing to a String");
         }
     }
 }

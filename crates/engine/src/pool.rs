@@ -69,56 +69,7 @@ pub(crate) fn hold(hand: &Hand<'_>, bytes: u64) -> InFlight {
     InFlight::new(move || drop(counted))
 }
 
-/// One unit of work for the workers.
-pub(crate) struct Task {
-    pub kind: Kind,
-    pub rank: Rank,
-    /// Its parts cannot be interrupted: it is one long part, or begins
-    /// with one.
-    pub long: bool,
-    /// It keeps what its parts made until its end (a re-parse's staged
-    /// parts, an export's scan): it is not set aside once begun, and the
-    /// bytes it states are the whole task's, counted until it is answered.
-    pub keeps: bool,
-    /// What `status` shows the worker doing, and on what.
-    pub doing: (&'static str, String),
-    pub work: Box<dyn Work<Context>>,
-    /// Tells the task's owner, with the panic's message, that the task
-    /// ended without its result because ending it panicked.
-    pub lost: Box<dyn FnOnce(String) + Send>,
-}
-
-/// A task's work, with what `status` shows of it while a part runs.
-struct Named {
-    doing: (&'static str, String),
-    work: Box<dyn Work<Context>>,
-}
-
-impl Work<Context> for Named {
-    fn bytes(&self) -> u64 {
-        self.work.bytes()
-    }
-
-    fn part(&mut self, context: &Context, hand: &Hand<'_>) -> bool {
-        let _doing: polylogue_store::activity::ActivityGuard =
-            polylogue_store::activity::doing_on(self.doing.0, self.doing.1.clone());
-        self.work.part(context, hand)
-    }
-
-    fn kept_aside(&self) -> u64 {
-        self.work.kept_aside()
-    }
-
-    fn set_aside(&mut self, keep: bool) {
-        // A test records that a task made room.
-        polylogue_store::fault::check("pool.give_way", "").expect("give-way observation");
-        self.work.set_aside(keep);
-    }
-
-    fn end(self: Box<Self>, cut: Option<Cut>) -> Reply {
-        self.work.end(cut)
-    }
-}
+pub(crate) type Task = shell::Task<Context>;
 
 pub(crate) struct Pool {
     shared: Arc<Shared>,
@@ -238,27 +189,7 @@ impl Pool {
     /// answered exactly once. When a stop came in between, it is ended as
     /// stopped at once.
     pub(crate) fn submit(&self, task: Task) {
-        let Task {
-            kind,
-            rank,
-            long,
-            keeps,
-            doing,
-            work,
-            lost,
-        } = task;
-        let lost = move |panic: String| {
-            polylogue_store::log!(warning, "a task ended in a panic: {panic}");
-            lost(panic);
-        };
-        self.shared.submit(shell::Task {
-            kind,
-            rank,
-            long,
-            keeps,
-            work: Box::new(Named { doing, work }),
-            lost: Box::new(lost),
-        });
+        self.shared.submit(task);
     }
 
     #[cfg(all(test, feature = "faults"))]

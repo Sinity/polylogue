@@ -6,7 +6,7 @@
 //! labelled so. A figure no source gives is `None`.
 
 use super::{Selection, UsageMeasure, usage};
-use crate::{Reader, Result};
+use crate::{Reader, Result, SqlValue};
 use polylogue_model::{QuotaLimit, QuotaSample, Timestamp};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
@@ -239,7 +239,7 @@ pub(super) fn visit_samples(
                AND json_extract(m.attrs_json, '$.production.quota') IS NOT NULL
              ORDER BY m.at"
         ))?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(params), |r| {
+        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |r| {
             <(String, i64, String)>::try_from(r)
         })?;
         for row in rows {
@@ -786,8 +786,8 @@ pub fn current_cached(
          WHERE last_active_at >= ?1 AND origin IN ({placeholders})
          ORDER BY last_active_at DESC"
         ))?;
-        let mut params: Vec<rusqlite::types::Value> = vec![since.into()];
-        params.extend(tools.iter().map(|tool| (*tool).to_owned().into()));
+        let params = std::iter::once(SqlValue::Int(since))
+            .chain(tools.iter().map(|tool| SqlValue::Text((*tool).to_owned())));
         let recent = sessions.query_map(rusqlite::params_from_iter(params), |row| {
             <(i64, String, i64, i64)>::try_from(row)
         })?;

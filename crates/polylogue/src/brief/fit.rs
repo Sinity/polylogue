@@ -253,7 +253,9 @@ impl Section<'_> {
             let Some(shown) = slot.as_mut().filter(|shown| !shown.whole && !shown.failed) else {
                 continue;
             };
-            match ReadLimit::during_stage(what, || entry.form(level)).map(escaped) {
+            match ReadLimit::timed(what, || ReadLimit::during_stage(what, || entry.form(level)))
+                .map(escaped)
+            {
                 Ok(Some(form)) => {
                     let Some(rest) = (*left + shown.text.len()).checked_sub(form.text.len()) else {
                         break;

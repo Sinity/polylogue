@@ -1,7 +1,7 @@
 //! A whole export, stored, then split into records and ordered before its items are written.
 use super::*;
+use crate::chain_names::settle_step;
 use polylogue_model::{Output, RecordCounts};
-use polylogue_sources::chain_names::{ChainNames, NoEarlierRows, settle};
 use polylogue_sources::export::{self, ExportParser, ExportState};
 use polylogue_store::{ParsePart, export_items::ExportItems};
 
@@ -194,9 +194,6 @@ pub(crate) struct ExportScan {
     repeats_whole_conversations: bool,
     /// The number of the next delivery.
     number: u64,
-    // An export is read whole in one run, so the rows its earlier items
-    // settled are all the chain's earlier rows.
-    names: ChainNames<NoEarlierRows>,
     began: bool,
     completed: bool,
     read: u64,
@@ -272,7 +269,6 @@ impl ExportScan {
             order_from: 0,
             repeats_whole_conversations: false,
             number: 0,
-            names: ChainNames::new(NoEarlierRows),
             began: false,
             completed: false,
             read: reader.count,
@@ -315,9 +311,7 @@ impl ExportScan {
                 .map_err(polylogue_model::ChainFailure::malformed)?
             {
                 self.repeats_whole_conversations = step.repeats_whole_conversations;
-                self.names
-                    .settle(&mut step.output)
-                    .map_err(|error| polylogue_model::ChainFailure::malformed(error.problem()))?;
+                self.settle(&mut step.output)?;
                 return Ok(Some(self.step(step.output, step.counts, 0)));
             }
         }
@@ -343,12 +337,7 @@ impl ExportScan {
         // One element the parser cannot read is that element's outcome; the
         // export's other elements still parse. Its bytes stay stored.
         let mut step = parsed.unwrap_or_else(|error| export::unreadable_item(error, range.clone()));
-        if self.repeats_whole_conversations {
-            settle(&mut step.output, &mut NoEarlierRows).map(|_| ())
-        } else {
-            self.names.settle(&mut step.output)
-        }
-        .map_err(|error| polylogue_model::ChainFailure::malformed(error.problem()))?;
+        self.settle(&mut step.output)?;
         // A delivery's part names no bytes, so its fields name their item's.
         for field in &mut step.counts.unexpected_fields {
             field.last_end.get_or_insert(range.end);
@@ -359,6 +348,12 @@ impl ExportScan {
             step.counts,
             range.end.saturating_sub(range.start),
         )))
+    }
+
+    fn settle(&mut self, out: &mut Output) -> Result<(), EngineError> {
+        settle_step(out, self.repeats_whole_conversations, |out| {
+            self.scratch.settle_names(out)
+        })
     }
 
     /// The next delivery, of `bytes` of the export.

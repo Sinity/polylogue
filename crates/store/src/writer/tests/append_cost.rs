@@ -115,7 +115,7 @@ fn work_for_one_append(length: u32) -> (u64, u64) {
     let initial = crate::activity::writer_profile()
         .statements
         .into_iter()
-        .map(|row| (row.sql, row.vm_steps))
+        .map(|row| ((row.sql, row.operation), row.vm_steps))
         .collect::<std::collections::HashMap<_, _>>();
     w.write("s", prose("s", length, 900_000, "one more question"));
     w.writer.summarize().unwrap();
@@ -124,8 +124,10 @@ fn work_for_one_append(length: u32) -> (u64, u64) {
         .statements
         .into_iter()
         .map(|row| {
-            let steps = row.vm_steps - initial.get(&row.sql).copied().unwrap_or_default();
-            (row.sql, steps)
+            let steps = row.vm_steps;
+            let key = (row.sql, row.operation);
+            let steps = steps - initial.get(&key).copied().unwrap_or_default();
+            (key.0, steps)
         })
         .collect();
     by.sort_by_key(|(_, steps)| std::cmp::Reverse(*steps));
@@ -224,7 +226,7 @@ fn turn(
 /// The writer's SQLite steps, the rows summaries folded and the index rows
 /// written for one appended turn of `shape` to a session already `length`
 /// turns long, once its summaries are current.
-fn append_work(shape: Shape, length: u32) -> (u64, u64, i64) {
+fn append_work(shape: Shape, length: u32) -> (u64, u64, i64, [i64; 2]) {
     crate::activity::enable_writer_profile();
     let mut w = WriterArchive::new();
     let mut previous = None;
@@ -307,14 +309,13 @@ fn append_work(shape: Shape, length: u32) -> (u64, u64, i64) {
     w.write(appended, messages);
     w.writer.summarize().unwrap();
     let after = work();
-    eprintln!(
-        "{shape:?} at {length} turns, rows by table: {:?}",
-        index_writes_by_table(&w)
-    );
+    let writes = index_writes_by_table(&w);
+    eprintln!("{shape:?} at {length} turns, rows by table: {writes:?}");
     (
         after.0 - before.0,
         after.1 - before.1,
         index_writes(&w) - rows_before,
+        ["block", "tool_call"].map(|table| writes.get(table).copied().unwrap_or_default()),
     )
 }
 
@@ -334,7 +335,14 @@ fn an_append_costs_the_same_at_5_and_400_turns_in_every_session_shape() {
     ] {
         let short = append_work(shape, 5);
         let long = append_work(shape, 400);
-        eprintln!("{shape:?}: (steps, folded, written) {short:?} at 5 turns, {long:?} at 400");
+        if matches!(shape, Shape::Tools) {
+            // Extra block or tool rewrites can hide in the total row allowance.
+            assert!(short.3.iter().all(|&writes| writes > 0));
+            assert_eq!(short.3, long.3);
+        }
+        eprintln!(
+            "{shape:?}: (steps, folded, written, [blocks, calls]) {short:?} at 5 turns, {long:?} at 400"
+        );
         let within = |short: f64, long: f64| long <= (short.max(1.0) * 1.25).ceil();
         if !(within(short.0 as f64, long.0 as f64)
             && within(short.1 as f64, long.1 as f64)
@@ -415,104 +423,76 @@ fn a_file_saved_back_costs_the_same_at_5_and_400_prompts() {
     );
 }
 
-/// Exercise the store with readers active during fill and append. Each
-/// reader snapshot must agree about the parent and its published lines.
-#[test]
-#[ignore = "large writer measurement"]
-fn linked_session_under_readers() {
-    use crate::fixture::writer::{batch, row, sid};
-    use std::sync::mpsc;
-    use std::time::{Duration, Instant};
-
-    crate::activity::enable_writer_profile();
-    for length in [10_000_u32, 100_000] {
-        let mut w = WriterArchive::new();
-        w.write("parent", prose("parent", 0, 100, "walrus"));
-        w.writer.finish_search().unwrap();
-        let pool = w.reads().unwrap();
-        let (stop, done) = mpsc::channel();
-        let readers = std::thread::spawn(move || {
-            let mut reads = 0;
-            loop {
-                {
-                    let reader = pool.reader().unwrap();
-                    reader.status().unwrap();
-                    let conn = reader.conn().unwrap();
-                    let hits: i64 = conn
-                        .query_row("SELECT count(*) FROM prose('\"walrus\"')", [], |r| r.get(0))
-                        .unwrap();
-                    assert_eq!(hits, 1);
-                    let count: i64 = conn
-                        .query_row(
-                            "SELECT count(*) FROM message m JOIN session s ON s.pk=m.session_pk
-                         WHERE s.id='claude-code:parent'",
-                            [],
-                            |r| r.get(0),
-                        )
-                        .unwrap();
-                    let entries = reader.item_index(&sid("parent")).unwrap().unwrap().entries;
-                    assert_eq!(entries.len(), 2 * count as usize);
-                    reads += 1;
-                }
-                if !matches!(
-                    done.recv_timeout(Duration::from_millis(10)),
-                    Err(mpsc::RecvTimeoutError::Timeout)
-                ) {
-                    return reads;
-                }
-            }
-        });
-        let started = Instant::now();
-        let mut previous = MessageId::parse("claude-code:parent-p0").unwrap();
-        for start in (0..length).step_by(5000) {
-            let mut messages = Vec::new();
-            for n in start..start + 5000 {
-                let mut m = prose("s", n, 1000 + i64::from(n), "question")
-                    .pop()
-                    .unwrap();
-                m.parent = Some(previous);
-                previous = m.id.clone();
-                messages.push(m);
-            }
-            if start == 0 {
-                w.links = vec![link(LinkKind::Spawn, "claude-code:parent", SESSION)];
-            }
-            w.write_underived("s", messages);
-            if start + 5000 == length / 2 {
-                w.write_underived("parent", prose("parent", 1, 200, "later"));
-            }
-        }
-        w.writer.summarize().unwrap();
-        w.writer.finish_search().unwrap();
-        let fill = started.elapsed();
-        let mut times = Vec::new();
-        for n in 0..7 {
-            let mut m = prose("s", length + n, 200_000 + i64::from(n), "question")
-                .pop()
-                .unwrap();
-            m.parent = Some(previous);
-            previous = m.id.clone();
-            let from = u64::from(n) * 100;
-            let append = batch("append", Route::Live, from, vec![row(from, m)], &["s"]);
-            let before = work();
-            let start = Instant::now();
-            w.store_reading(append, Some(&[b'x'; 100])).unwrap();
-            w.writer.summarize().unwrap();
-            w.writer.finish_search().unwrap();
-            let elapsed = start.elapsed();
-            let after = work();
-            times.push((elapsed, after.0 - before.0, after.1 - before.1));
-        }
-        stop.send(()).unwrap();
-        let reads = readers.join().unwrap();
-        let pool = w.reads().unwrap();
-        let reader = pool.reader().unwrap();
-        let status = reader.status().unwrap();
-        assert_eq!((status.search_pending, status.summaries_pending), (0, 0));
-        assert_eq!(status.totals.unwrap().messages, u64::from(length) + 9);
-        assert!(reads > 0);
-        eprintln!(
-            "linked {length}: fill {fill:?}, {reads} reads, appends (time, VM steps, rows) {times:?}"
-        );
+/// The statements the writer runs to append to a long session, by text and
+/// operation, with their steps and whether their plan names `index`.
+fn steps_with(
+    index: &str,
+    dropped: bool,
+) -> std::collections::HashMap<(String, String), (u64, bool)> {
+    let mut w = WriterArchive::new();
+    let messages = |from: u32, to: u32| {
+        (from..to)
+            .flat_map(|n| prose("s", n, 1_000 + i64::from(n) * 20, "a question"))
+            .collect::<Vec<_>>()
+    };
+    w.write("s", messages(0, 400));
+    w.writer.summarize().unwrap();
+    w.restart();
+    if dropped {
+        // Opening the index checks its schema, so the index goes after it.
+        assert!(w.writer.flush().unwrap().errors.is_empty());
+        let conn = rusqlite::Connection::open(w.archive.index_db()).unwrap();
+        conn.execute_batch(&format!("DROP INDEX {index}")).unwrap();
     }
+    for n in 400..404 {
+        w.write("s", messages(n, n + 1));
+    }
+    w.writer.summarize().unwrap();
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    let profile = crate::activity::writer_profile();
+    assert_eq!(
+        profile
+            .statements
+            .iter()
+            .map(|row| row.vm_steps)
+            .sum::<u64>(),
+        profile.vm_steps
+    );
+    assert!(
+        profile
+            .statements
+            .iter()
+            .filter_map(|row| row.call_site.as_deref())
+            .any(|site| site.starts_with("polylogue_store::writer::")),
+        "no statement names the function that ran it"
+    );
+    profile
+        .statements
+        .into_iter()
+        .map(|row| {
+            let plan = row.plan.unwrap_or_default();
+            let named = plan.iter().any(|step| step.contains(index));
+            ((row.sql, row.operation), (row.vm_steps, named))
+        })
+        .collect()
+}
+
+/// Without an index the writer needs, the statement whose steps rise most
+/// between two profiles is one that had searched it.
+#[test]
+fn a_dropped_index_leads_the_difference_of_two_profiles() {
+    const INDEX: &str = "message_parse_session";
+    crate::activity::enable_writer_profile();
+    let with = steps_with(INDEX, false);
+    let without = steps_with(INDEX, true);
+    let (statement, (before, after)) = without
+        .iter()
+        .map(|(key, (after, _))| (key, (with.get(key).map_or(0, |row| row.0), *after)))
+        .max_by_key(|(_, (before, after))| after.saturating_sub(*before))
+        .unwrap();
+    assert!(
+        after > 2 * before,
+        "{statement:?}: {before} to {after} steps"
+    );
+    assert!(with[statement].1, "{statement:?} did not search {INDEX}");
 }

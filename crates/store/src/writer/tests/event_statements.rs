@@ -121,6 +121,44 @@ fn an_event_selects_one_of_two_retained_statements_in_either_arrival_order() {
     );
 }
 
+#[test]
+fn an_event_can_change_winner_while_an_unselected_source_keeps_its_session() {
+    // All suppliers give the same data and route, so the first input ID
+    // wins. Only the event statements name these sessions.
+    let supplier = |name: &str| {
+        let mut read = batch(name, Route::Live, 0, vec![], &[]);
+        let mut event = stated("shared", 1_000, (0, 10));
+        event.session = Some(sid(name));
+        read.parse[0].output.push_event(event);
+        read.parse[0].output.events[0].id = Some("7".repeat(64));
+        read
+    };
+    let w = test_archive();
+    let sessions = "SELECT s.id, count(e.pk) AS n FROM session s LEFT JOIN event e
+                    ON e.session_pk=s.pk WHERE s.has_transcript=0 GROUP BY s.id ORDER BY s.id";
+    for name in ["b", "c", "a"] {
+        w.store_reading(supplier(name), Some(&SOURCE_RECORD))
+            .unwrap();
+        assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    }
+    assert_eq!(
+        rows(&w, sessions),
+        [
+            json!({"id":"claude-code:a","n":1}),
+            json!({"id":"claude-code:b","n":0}),
+            json!({"id":"claude-code:c","n":0}),
+        ]
+    );
+    replace(&w, batch("a", Route::Live, 0, vec![], &[]));
+    assert_eq!(
+        rows(&w, sessions),
+        [
+            json!({"id":"claude-code:b","n":1}),
+            json!({"id":"claude-code:c","n":0}),
+        ]
+    );
+}
+
 /// Records every write to projections and statements in `event_write`.
 fn record_event_writes(w: &TestArchive) {
     assert!(w.writer.flush().unwrap().errors.is_empty());
@@ -391,7 +429,7 @@ fn the_latest_revision_can_elect_an_older_chain_of_the_same_event() {
 }
 
 #[test]
-fn a_renamed_winner_moves_across_pages_and_withdrawal_restores_the_other_source() {
+fn adding_a_supplier_and_renaming_a_winner_in_one_batch_reselects_across_pages() {
     crate::writer::session_rows::set_events_per_page(1);
     let w = test_archive();
     let mut copied = stated("shared", 1_000, (10, 20));
@@ -410,13 +448,27 @@ fn a_renamed_winner_moves_across_pages_and_withdrawal_restores_the_other_source(
     .unwrap();
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
     assert_eq!(rows(&w, SHOWN).len(), 2);
-    let mut names = stating("names", Route::Live, vec![]);
+    // The same parse adds a third supplier for the native ID and renames
+    // the live copy to that ID. Comparing only the newcomer with the old
+    // native winner would miss the live statement.
+    let mut names = stating(
+        "third",
+        Route::Capture,
+        vec![stated("shared", 1_000, (0, 10))],
+    );
     names.parse[0].output.sessions[0].aliases.push(sid("copy"));
     w.store_reading(names, Some(&SOURCE_RECORD)).unwrap();
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
     assert_eq!(
         rows(&w, SHOWN),
         [json!({"kind":"shared","input":"copy","session":"claude-code:s"})]
+    );
+    assert_eq!(
+        rows(&w, UNSELECTED),
+        [
+            json!({"kind":"shared","input":"native"}),
+            json!({"kind":"shared","input":"third"}),
+        ]
     );
     // Another session explicitly uses the original name of the copy.
     // Composing just that session must not take the statement chosen from the copy.
@@ -446,7 +498,7 @@ fn a_renamed_winner_moves_across_pages_and_withdrawal_restores_the_other_source(
             json!({"kind":"separate","input":"other","session":"claude-code:other"}),
         ]
     );
-    assert_eq!(rows(&w, STATEMENTS).len(), 2);
+    assert_eq!(rows(&w, STATEMENTS).len(), 3);
 }
 
 const SHOWN_EVENT: &str = "SELECT e.id, e.kind, i.id AS input, s.id AS session FROM event e

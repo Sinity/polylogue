@@ -1,6 +1,6 @@
 //! `read` on a `study:` selection: the study's outline, generated from the
 //! records that belong to it and read like a page.
-use super::presentation::{Listing, render, restarting};
+use super::presentation::{Listing, render};
 use super::{Selection, StepDone};
 use crate::daemon::Failure;
 use crate::daemon::handler::Call;
@@ -166,10 +166,6 @@ pub(crate) fn read(
     check(&step, asked)?;
     let mut request = super::read::request_for(step, Reference::Study(asked.clone()).to_string())?;
     let context = call.context()?;
-    let deadline = context
-        .invocation()
-        .accepted_request()
-        .map_or(Default::default(), |request| request.deadline);
     let reader = call.reader()?;
     let outline = Outline::load(&reader, asked, &request.options, &context)?;
     request.target = outline.study.reference();
@@ -181,15 +177,10 @@ pub(crate) fn read(
         address: outline.address.to_string(),
         version: Some(outline.version()?),
     };
-    let page = render(
-        &request,
-        &reader,
-        &context,
-        deadline,
-        listing,
-        |index, _| outline.item(&reader, index),
-    );
-    restarting(page, &request, &context, deadline)
+    let page = render(&request, &reader, &context, listing, |index, _| {
+        outline.item(&reader, index)
+    });
+    super::read::restarting(page, &mut request, &context)
 }
 
 /// The whole outline as a stream, as a file takes it.
@@ -222,7 +213,7 @@ pub(crate) fn stream(
         items,
         output,
     )?;
-    Ok(crate::protocol::read(footer, &missing))
+    Ok(crate::protocol::read(footer, &missing, &[], false))
 }
 
 fn plain_view() -> polylogue_model::read::View {

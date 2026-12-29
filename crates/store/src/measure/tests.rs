@@ -152,9 +152,8 @@ fn catalog_changes_reported_cost_without_an_index_write_and_unpriced_stays_unkno
     };
     let before = index_file();
     {
-        let (reopened, _lock, _) =
-            crate::Archive::open_with_prepared_index(&left_root, None, Arc::clone(&second), |_| {})
-                .unwrap();
+        let (reopened, _lock) =
+            crate::Archive::open_with_catalog(&left_root, Arc::clone(&second), |_| {}).unwrap();
         assert_eq!(reopened.price_hash(), second.hash());
         let readers = crate::ReadPool::open(&reopened).unwrap();
         let reader = readers.reader().unwrap();
@@ -1308,7 +1307,7 @@ fn measured_order_seeks_the_requested_ordinal_and_releases_failed_scopes() {
                     let (page, params) = scope.session_page()?;
                     let mut statement = reader.conn()?.prepare(&format!("SELECT s.id {page}"))?;
                     let rows = statement
-                        .query_map(rusqlite::params_from_iter(params), |r| {
+                        .query_map(rusqlite::params_from_iter(params.iter()), |r| {
                             r.get::<_, String>(0)
                         })?
                         .collect::<rusqlite::Result<Vec<_>>>()?;

@@ -60,7 +60,7 @@ pub struct AppendsArgs {
     /// Replay this many times faster than recorded.
     #[arg(long, default_value_t = 1.0)]
     pub speed: f64,
-    #[arg(long, default_value_t = 250)]
+    #[arg(long, default_value_t = 25)]
     pub poll_milliseconds: u64,
     #[arg(long)]
     pub out: Option<PathBuf>,
@@ -283,6 +283,41 @@ pub fn apply(source: &Path, target: &Path, event: &Event) -> Result<u64, String>
 fn inputs(status: &Value) -> Option<u64> {
     let position = &status["index"]["installed"]["position"];
     position.as_u64().or_else(|| position["inputs"].as_u64())
+}
+
+/// The index of a run's archive, read beside the daemon, with its inputs.db.
+fn open_index(archive: &Path) -> Result<rusqlite::Connection, String> {
+    let index = super::archive_sample::read_only(&archive.join("index/index.db"))?;
+    let inputs = archive.join("archive/inputs.db");
+    index
+        .execute(
+            "ATTACH ?1 AS inputs",
+            [inputs.to_str().ok_or("the archive's path is not UTF-8")?],
+        )
+        .map_err(|e| format!("{}: {e}", inputs.display()))?;
+    Ok(index)
+}
+
+/// The last inputs.db commit through which the index has read every byte.
+/// The index itself says so, not `status`: the daemon reads its status anew
+/// at most about once a second, and a status taken while a later append is
+/// being read is not caught up, so its replies date an append by when they
+/// were made. A file whose reading failed or that no parser reads holds
+/// nothing back.
+pub(super) fn read_through(index: &rusqlite::Connection) -> rusqlite::Result<u64> {
+    index
+        .prepare_cached(
+            "SELECT min(
+               (SELECT CAST(value AS INTEGER) FROM main.meta WHERE key = 'inputs_commit'),
+               coalesce(
+                 (SELECT min(e.commit_number) - 1
+                  FROM main.stored_chain c INDEXED BY stored_chain_unread
+                  JOIN inputs.extent e ON e.input = c.input AND e.chain = c.chain
+                  WHERE c.seen_to < c.stored AND e.chain_offset + e.length > c.seen_to
+                    AND c.reads = 1 AND c.refused = 0 AND c.failure = ''),
+                 9223372036854775807))",
+        )?
+        .query_row([], |row| row.get(0))
 }
 
 /// The file identity recorded in inputs.db. A rename can replace a file
@@ -544,23 +579,24 @@ pub fn run(
     let (stop, stopped) = mpsc::channel::<()>();
     let interval = Duration::from_millis(args.poll_milliseconds);
     let poller = {
-        let client = run.client.clone();
+        let index = open_index(&run.archive)?;
         thread::spawn(move || {
+            let mut failure = None;
             loop {
-                if let Some(status) = client.status()
-                    && cold::caught_up(&status)
-                    && let Some(position) = inputs(&status)
-                    && position > sent
-                {
-                    let poll = (
-                        position,
-                        started.elapsed().as_secs_f64(),
-                        status["store"]["messages"].as_f64(),
-                    );
-                    if send.send(poll).is_err() {
-                        break;
+                match read_through(&index) {
+                    Ok(position) if position > sent => {
+                        if send
+                            .send((position, started.elapsed().as_secs_f64()))
+                            .is_err()
+                        {
+                            break;
+                        }
+                        sent = position;
                     }
-                    sent = position;
+                    Ok(_) => {}
+                    // A busy moment passes; a lasting failure is reported
+                    // with the appends it left untimed.
+                    Err(error) => failure = Some(error.to_string()),
                 }
                 if !matches!(
                     stopped.recv_timeout(interval),
@@ -569,6 +605,7 @@ pub fn run(
                     break;
                 }
             }
+            failure
         })
     };
     let (finish_reads, until) = mpsc::channel();
@@ -594,18 +631,14 @@ pub fn run(
     let replay_seconds = replay_started.elapsed().as_secs_f64();
     let waited = Instant::now();
     // Consume the polls after replay to keep database reads off the write schedule.
-    let mut final_messages = None;
     while delivery.remaining() > 0 {
         let Some(left) = Duration::from_secs(120).checked_sub(waited.elapsed()) else {
             break;
         };
         match polls.recv_timeout(left.min(Duration::from_secs(1))) {
-            Ok((position, seconds, messages)) => {
-                delivery
-                    .observe(&db, position, seconds)
-                    .map_err(|e| e.to_string())?;
-                final_messages = messages;
-            }
+            Ok((position, seconds)) => delivery
+                .observe(&db, position, seconds)
+                .map_err(|e| e.to_string())?,
             Err(mpsc::RecvTimeoutError::Timeout) if unit.running() => continue,
             Err(_) => break,
         }
@@ -627,15 +660,31 @@ pub fn run(
     let flush_seconds = flush_started.elapsed().as_secs_f64();
     let during = unit.accounting().since(before);
     let polling = poller.join();
-    let after_append = run.client.status().unwrap_or_default();
+    // A waiting request is answered from a status that shows the last
+    // commit; one that does not wait can be answered from an earlier one.
+    let after_append = if delivery.remaining() == 0 && !exited {
+        run.client.wait_status(Duration::from_secs(10), None).ok()
+    } else {
+        run.client.status()
+    }
+    .unwrap_or_default();
     let index_extents = extents(&run.archive.join("index/index.db"));
     unit.finish(pid, Duration::from_secs(600));
-    if polling.is_err() {
-        return Err("append status poller panicked".into());
+    let failure =
+        polling.map_err(|panic| format!("the thread reading the index panicked: {panic:?}"))?;
+    if delivery.remaining() > 0
+        && !exited
+        && let Some(failure) = failure
+    {
+        return Err(format!("reading the run's index: {failure}"));
     }
     let seen = &delivery.delays;
     let mut figures = Figures::default();
-    let per_appended = |bytes: Option<u64>| bytes.map(|b| b as f64 / appended.max(1) as f64);
+    let per_appended = |bytes: Option<u64>| {
+        bytes
+            .filter(|_| appended > 0)
+            .map(|b| b as f64 / appended as f64)
+    };
     figures.work(
         "written_bytes_before_flush",
         unflushed.written_bytes.map(|b| b as f64),
@@ -645,9 +694,7 @@ pub fn run(
         per_appended(unflushed.written_bytes),
     );
     figures.time("flush_seconds", Some(flush_seconds));
-    figures.work("cpu_seconds", during.cpu_seconds);
-    figures.work("read_bytes", during.read_bytes.map(|b| b as f64));
-    figures.work("written_bytes", during.written_bytes.map(|b| b as f64));
+    figures.phase("", during);
     figures.work("read_per_appended_byte", per_appended(during.read_bytes));
     figures.work(
         "written_per_appended_byte",
@@ -662,7 +709,7 @@ pub fn run(
     figures.work(
         "messages_per_second",
         messages_before
-            .zip(final_messages)
+            .zip(messages_after)
             .zip(first_write.zip(delivery.complete_at))
             .filter(|&(_, (start, end))| !exited && end > start)
             .map(|((before, after), (start, end))| (after - before) / (end - start)),
@@ -707,7 +754,7 @@ pub fn run(
         sample: sample.to_json(),
         conditions: run.conditions(json!({
             "trace_blake3": devkit::bench::hash_file(&args.trace).map_err(|e| e.to_string())?,
-            "speed": args.speed, "poll_milliseconds": args.poll_milliseconds,
+            "speed": args.speed, "poll_milliseconds": args.poll_milliseconds, "indexed_by": "index",
             "index_root": args.index_root, "reads_per_minute": args.reads_per_minute,
             "base": args.base, "archive_cloned": base.is_some(),
             "index_extents_at_end": index_extents,

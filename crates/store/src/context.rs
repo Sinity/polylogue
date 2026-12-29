@@ -516,6 +516,7 @@ impl Reader<'_> {
     }
 
     /// Deliveries prepared for a session, newest first.
+    #[cfg(any(test, feature = "fixture"))]
     pub fn deliveries_to(&self, session: &str) -> Result<Vec<DeliveryRow>> {
         self.deliveries("WHERE d.recipient_id = ?1", session)
     }

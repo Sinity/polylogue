@@ -118,7 +118,7 @@ pub(crate) fn named_definitions(
     // columns, so text that does not parse alone is read again with the saved
     // results it spells out. Text that still does not parse names nothing
     // more; preparing it reports why.
-    let parsed = match polylogue_query::parse::with_catalog(text, &bindings.catalog()) {
+    let mut parsed = match polylogue_query::parse::with_catalog(text, &bindings.catalog()) {
         Ok(parsed) => parsed,
         Err(_) => {
             (bindings.saved_results, bindings.saved_result_names) = named_saved_result_bindings(
@@ -130,13 +130,12 @@ pub(crate) fn named_definitions(
             polylogue_query::parse::with_catalog(text, &bindings.catalog())?
         }
     };
-    let names: BTreeSet<String> = polylogue_query::plan::referenced_saved_names(&parsed)
-        .into_iter()
-        .collect();
+    let dependencies = polylogue_query::plan::saved_dependencies(&mut parsed);
+    let names = &dependencies.names;
     let mut definitions =
         crate::annotations::saved_query_snapshot(authored, names.iter().map(String::as_str))?
             .definitions;
-    for name in &names {
+    for name in names {
         if let Some((saved_name, revision)) = name.rsplit_once('@') {
             let revision = revision
                 .parse::<u32>()
@@ -162,7 +161,7 @@ pub(crate) fn named_definitions(
     }
     if names.iter().any(|name| !bindings.saved.contains_key(name)) {
         let shipped = super::shipped_bindings(origins)?;
-        for name in &names {
+        for name in names {
             if !bindings.saved.contains_key(name)
                 && let Some(definitions) = shipped.get(name)
             {
@@ -180,7 +179,7 @@ pub(crate) fn named_definitions(
     // saved query it starts. A saved name is never shaped like a question
     // hash, so a prefix cannot shadow one.
     let mut by_prefix = Vec::new();
-    for name in &names {
+    for name in names {
         let prefix = name.len() < 64 && polylogue_model::is_query_hash(name);
         if !prefix || bindings.saved.contains_key(name) {
             continue;
@@ -195,8 +194,10 @@ pub(crate) fn named_definitions(
         })?;
         by_prefix.push((name, id));
     }
-    let named = polylogue_query::plan::referenced_query_ids(&parsed);
-    for id in named.into_iter().chain(by_prefix.iter().map(|(_, id)| *id)) {
+    for id in dependencies
+        .query_ids()
+        .chain(by_prefix.iter().map(|(_, id)| *id))
+    {
         if bindings.saved.contains_key(&id.to_string()) {
             continue;
         }
@@ -230,9 +231,7 @@ pub(crate) fn named_definitions(
         let definitions = bindings.saved[&id.to_string()].clone();
         bindings.saved.insert(name.clone(), definitions);
     }
-    let mut results: BTreeSet<String> = polylogue_query::plan::referenced_saved_results(&parsed)
-        .into_iter()
-        .collect();
+    let mut results = dependencies.results;
     results.extend(results_of(&stored));
     (bindings.saved_results, bindings.saved_result_names) =
         named_saved_result_bindings(authored, results.iter().map(String::as_str))?;

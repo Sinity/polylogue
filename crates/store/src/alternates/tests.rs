@@ -35,6 +35,10 @@ fn write_request(conn: &mut Connection, r: &UserRequest, counter: i64) {
     crate::user_writes::tests::apply(&tx, r, counter).unwrap();
     tx.commit().unwrap();
 }
+fn effect_of(conn: &Connection, r: &UserRequest) -> AlternateEffect {
+    let stored = crate::authored_records::stored_request(conn, &r.id).unwrap();
+    stored.unwrap().effect.alternates
+}
 fn archive() -> Connection {
     crate::authored_records::test_db::archive()
 }
@@ -76,10 +80,10 @@ fn alternate_application_keeps_forks_and_restores_base() {
     let mut from = archive();
     let first = request("first", None, "Pierwszy");
     write_request(&mut from, &first, 1);
-    let first_effect = capture(&from, &first, 1).unwrap();
+    let first_effect = effect_of(&from, &first);
     let correction = request("correction", Some("first"), "Poprawiony");
     write_request(&mut from, &correction, 2);
-    let mut effect = capture(&from, &correction, 2).unwrap();
+    let mut effect = effect_of(&from, &correction);
     let mut fork = effect.alternates[0].clone();
     fork.id = "fork".into();
     effect.alternates.push(fork);
@@ -212,7 +216,7 @@ fn alternate_text_is_derived_and_tracks_source_lifecycle() {
     let mut standalone = archive();
     let request = request("first", None, "Tłumaczenie uniquely searchable");
     write_request(&mut standalone, &request, 1);
-    let effect = capture(&standalone, &request, 1).unwrap();
+    let effect = effect_of(&standalone, &request);
     let index = archive();
     crate::schema::create_index(&index).unwrap();
     apply_revisions(&index, &[], &effect, 7).unwrap();
@@ -256,7 +260,7 @@ fn alternate_restoration_is_idempotent_and_refuses_changed_facts() {
     let mut request = request("first", None, "Original");
     request.at = Timestamp::parse_rfc3339("2026-01-02T03:04:05.123456789Z").unwrap();
     write_request(&mut original, &request, 1);
-    let effect = capture(&original, &request, 1).unwrap();
+    let effect = effect_of(&original, &request);
     // Stored at millisecond precision.
     assert_eq!(
         effect.alternates[0].created_at,
@@ -301,7 +305,7 @@ fn an_applied_alternate_keeps_authorship() {
     let mut origin = archive();
     let request = request("first", None, "Original");
     write_request(&mut origin, &request, 1);
-    let effect = capture(&origin, &request, 1).unwrap();
+    let effect = effect_of(&origin, &request);
     let target = archive();
     apply_revisions(&target, &[], &effect, 2).unwrap();
     let original = rows::get(&target, "first").unwrap().unwrap();

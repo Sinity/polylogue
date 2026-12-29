@@ -17,6 +17,10 @@
 //! counters for that execution. The hook finds the record through a
 //! thread-local; each connection runs on one thread at a time.
 //!
+//! A background thread that follows commits also keeps what each of its
+//! statements cost in total ([`keep_statements`]): work it repeats after
+//! every commit is never slow enough to be logged.
+//!
 //! It lives in the store beside the log, for the same reason: the store is
 //! the lowest crate whose threads run in the daemon.
 use polylogue_model::LockExt as _;
@@ -168,6 +172,8 @@ struct State {
     /// virtual machine steps: the index writer's record of its transactions
     /// reads them before and after each one ([`writer_statements`]).
     writer_statements: statements::WriterStatements,
+    /// What the statements of a thread that keeps them cost.
+    kept: Option<kept::Kept>,
     doing: Vec<ActivityEntry>,
     next_entry: u64,
     last_progress: Instant,
@@ -189,6 +195,8 @@ struct RunningStatement {
     sql: Arc<str>,
     since: Instant,
     counters_at_start: StatementCounters,
+    /// Kept while the writer is profiled.
+    profiled: Option<statements::Profiled>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,6 +259,7 @@ fn register() -> Arc<Record> {
         state: Mutex::new(State {
             worker: None,
             writer_statements: statements::WriterStatements::default(),
+            kept: None,
             doing: Vec::new(),
             next_entry: 0,
             last_progress: Instant::now(),
@@ -448,12 +457,11 @@ pub(crate) fn trace_statements(conn: &rusqlite::Connection, connection: Connecti
             (*state).connection = connection;
             (*state).texts.clear();
         }
-        ffi::sqlite3_trace_v2(
-            db,
-            (ffi::SQLITE_TRACE_STMT | ffi::SQLITE_TRACE_PROFILE) as std::ffi::c_uint,
-            Some(traced),
-            state.cast(),
-        );
+        let mut events = ffi::SQLITE_TRACE_STMT | ffi::SQLITE_TRACE_PROFILE;
+        if matches!(connection, Connection::Writer) && statements::profiling() {
+            events |= ffi::SQLITE_TRACE_ROW;
+        }
+        ffi::sqlite3_trace_v2(db, events as std::ffi::c_uint, Some(traced), state.cast());
     }
 }
 
@@ -537,6 +545,7 @@ unsafe extern "C" fn traced(
         let stmt = stmt.cast::<ffi::sqlite3_stmt>();
         match event {
             ffi::SQLITE_TRACE_STMT => statement_started(state, stmt),
+            ffi::SQLITE_TRACE_ROW => statement_gave_row(stmt),
             ffi::SQLITE_TRACE_PROFILE => {
                 // SAFETY: PROFILE's detail points at the run's nanoseconds.
                 let nanos = unsafe { *detail.cast::<i64>() };
@@ -559,6 +568,7 @@ fn statement_started(state: &mut ConnectionTrace, stmt: *mut ffi::sqlite3_stmt) 
     };
     let key = stmt as usize;
     let connection = Connection::NAMES[state.connection as usize];
+    let writer = matches!(state.connection, Connection::Writer);
     // A statement during TLS destruction has no thread record to join.
     RECORD
         .try_with(|record| {
@@ -567,6 +577,9 @@ fn statement_started(state: &mut ConnectionTrace, stmt: *mut ffi::sqlite3_stmt) 
             if state.statements.iter().any(|running| running.key == key) {
                 return;
             }
+            let profiled = writer
+                .then(|| statements::started(&state, &sql, stmt))
+                .flatten();
             state.statements.push(RunningStatement {
                 key,
                 connection,
@@ -575,7 +588,22 @@ fn statement_started(state: &mut ConnectionTrace, stmt: *mut ffi::sqlite3_stmt) 
                 // SQLite calls STMT from OP_Init before adding this run's
                 // VM steps. Cached handles keep the preceding runs' totals.
                 counters_at_start: StatementCounters::read(stmt),
+                profiled,
             });
+        })
+        .ok();
+}
+
+/// A profiled statement returned a row.
+fn statement_gave_row(stmt: *mut ffi::sqlite3_stmt) {
+    let key = stmt as usize;
+    RECORD
+        .try_with(|record| {
+            let mut state = record.state.locked();
+            let running = state.statements.iter_mut().find(|r| r.key == key);
+            if let Some(profiled) = running.and_then(|running| running.profiled.as_mut()) {
+                profiled.rows += 1;
+            }
         })
         .ok();
 }
@@ -597,13 +625,15 @@ fn statement_ended(
                 .statements
                 .iter()
                 .position(|running| running.key == key)?;
-            let running = state.statements.swap_remove(at);
+            let mut running = state.statements.swap_remove(at);
             if writer {
                 // PROFILE sees the run's final VM steps.
                 let work = StatementCounters::read(stmt).since(running.counters_at_start);
-                state
-                    .writer_statements
-                    .record(&running.sql, work, running.since);
+                state.writer_statements.record(&mut running, work, stmt);
+            }
+            if let Some(kept) = &mut state.kept {
+                let work = StatementCounters::read(stmt).since(running.counters_at_start);
+                kept.add(&running.sql, work, measured);
             }
             Some((running.sql, running.counters_at_start))
         })
@@ -652,6 +682,9 @@ fn report_slow_statement(
 }
 
 pub mod follow;
+mod kept;
+pub(crate) use kept::keeps_statements;
+pub use kept::{KeptStatement, KeptStatements, keep_statements, kept_statements};
 pub(crate) mod statements;
 pub use statements::{
     WriteStarts, WriterProfile, WriterStatement, enable_writer_profile, writer_profile,

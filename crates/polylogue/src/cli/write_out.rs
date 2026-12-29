@@ -457,9 +457,12 @@ fn write_read_stream(
                     } else {
                         None
                     };
-                    // The snapshot and options describe the transfer, not the document.
-                    header.snapshot = None;
-                    header.options = None;
+                    // A fixed selection tells HTML which sessions will have
+                    // local headings. Structured documents omit transfer metadata.
+                    if format != Format::Html {
+                        header.snapshot = None;
+                        header.options = None;
+                    }
                     let encoder = output
                         .map(|output| {
                             polylogue_render::Encoder::new(
@@ -664,19 +667,19 @@ fn write_read_stream(
             // offered again without a deadline; references and commands are.
             let failure =
                 crate::protocol::store_failure(&polylogue_store::StoreError::ReadDeadlineExceeded);
-            let answer = if delivery.may_rank {
-                command_surface::Answer::error(
-                    failure.with_hint(crate::daemon::execution::RANKED_HINT),
-                )
-            } else {
+            let one_session = delivery
+                .rows
+                .selection
+                .as_deref()
+                .is_some_and(crate::daemon::execution::names_session)
+                || matches!(delivery.rows.references.as_slice(), [name] if crate::daemon::execution::names_session(name));
+            let hint = crate::daemon::execution::timeout_hint(!delivery.may_rank, one_session);
+            let mut answer = command_surface::Answer::error(failure.with_hint(hint));
+            if !delivery.may_rank {
                 let mut lifted = delivery.request.clone();
                 lifted.deadline = command_surface::Deadline::None;
-                command_surface::Answer::error(
-                    failure.with_hint("rerun without a deadline (`deadline: null`; `--deadline none` on the command line), or narrow to one session"),
-                )
-                .with_next("complete without a deadline", lifted)
-            };
-            let mut answer = answer;
+                answer = answer.with_next("complete without a deadline", lifted);
+            }
             if let Some(Sink::Directory(bundle)) = sink.as_mut() {
                 answer
                     .envelope

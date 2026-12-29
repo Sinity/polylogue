@@ -770,11 +770,13 @@ pub fn import(answer: &protocol::import::Answer, style: TextStyle) -> String {
             if report.imported.is_empty() && report.already_stored.is_empty() {
                 return json(report, style);
             }
+            let (new, known) = if report.dry_run {
+                ("would store", "would reuse bytes")
+            } else {
+                ("stored", "already stored")
+            };
             let mut out = String::new();
-            for (paths, label) in [
-                (&report.imported, "stored"),
-                (&report.already_stored, "already stored"),
-            ] {
+            for (paths, label) in [(&report.imported, new), (&report.already_stored, known)] {
                 for path in paths {
                     writeln!(out, "{label}: {}", path.display()).expect("writing to a String");
                 }

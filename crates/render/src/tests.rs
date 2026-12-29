@@ -572,7 +572,8 @@ fn archived_html_and_dangerous_urls_stay_inert() {
     let item = text(
         "[bad](javascript:alert%281%29) [encoded](java&#x73;cript:foo) ![pic](https://example.test/a.png) <img src=x onerror=alert(1)>\n<script>bad()</script>",
     );
-    let output = html::item(&item, &jiff::tz::TimeZone::UTC, Some(read_commands()))
+    let output = html::Export::default()
+        .item(&item, &jiff::tz::TimeZone::UTC, Some(read_commands()))
         .unwrap()
         .into_string();
     assert_eq!(
@@ -685,7 +686,8 @@ fn html_message_headers_show_the_context_meter_only_when_given() {
                 }),
             },
         };
-        html::item(&item, &jiff::tz::TimeZone::UTC, None)
+        html::Export::default()
+            .item(&item, &jiff::tz::TimeZone::UTC, None)
             .unwrap()
             .into_string()
     };
@@ -1201,24 +1203,25 @@ fn inline_images_need_hash_safe_raster_type_and_size() {
         ..Default::default()
     };
     let render = |attachment: polylogue_model::Attachment, bytes: &[u8]| {
-        html::item(
-            &ReadItem {
-                source: Source::record("block:test#0"),
-                kind: ItemKind::Attachment {
-                    attachment: Box::new(attachment),
-                    supplied_by: ValueState::default(),
-                    availability: ValueState::known("present".into()),
-                    link: Some("blobs/hash".into()),
-                    inline_bytes: Some(bytes.to_vec()),
-                    verified_hash: None,
-                    open: None,
+        html::Export::default()
+            .item(
+                &ReadItem {
+                    source: Source::record("block:test#0"),
+                    kind: ItemKind::Attachment {
+                        attachment: Box::new(attachment),
+                        supplied_by: ValueState::default(),
+                        availability: ValueState::known("present".into()),
+                        link: Some("blobs/hash".into()),
+                        inline_bytes: Some(bytes.to_vec()),
+                        verified_hash: None,
+                        open: None,
+                    },
                 },
-            },
-            &jiff::tz::TimeZone::UTC,
-            Some(read_commands()),
-        )
-        .unwrap()
-        .into_string()
+                &jiff::tz::TimeZone::UTC,
+                Some(read_commands()),
+            )
+            .unwrap()
+            .into_string()
     };
     let png_line =
         "<p class=\"attachment\">▣ <a href=\"blobs/hash\">sample</a> (image/png, size unknown)</p>";
@@ -2423,7 +2426,8 @@ fn bound_rasters_inline_without_overriding_stored_hashes() {
         },
     };
     assert_eq!(
-        html::item(&item, &jiff::tz::TimeZone::UTC, Some(read_commands()))
+        html::Export::default()
+            .item(&item, &jiff::tz::TimeZone::UTC, Some(read_commands()))
             .unwrap()
             .into_string(),
         "<section class=\"read-item\" data-row=\"\" tabindex=\"-1\" data-reference=\"block:test:session:message#0\" data-block=\"0\"><img src=\"data:image/png;base64,iVBORw==\" alt=\"attachment\"><p class=\"attachment\">▣ attachment (image/png, size unknown)</p></section>"
@@ -2433,7 +2437,8 @@ fn bound_rasters_inline_without_overriding_stored_hashes() {
         attachment.media_type = Some("image/svg+xml".into());
     }
     assert_eq!(
-        html::item(&svg, &jiff::tz::TimeZone::UTC, Some(read_commands()))
+        html::Export::default()
+            .item(&svg, &jiff::tz::TimeZone::UTC, Some(read_commands()))
             .unwrap()
             .into_string(),
         "<section class=\"read-item\" data-row=\"\" tabindex=\"-1\" data-reference=\"block:test:session:message#0\" data-block=\"0\"><p class=\"attachment\">▣ attachment (image/svg+xml, size unknown)</p></section>"
@@ -2443,7 +2448,8 @@ fn bound_rasters_inline_without_overriding_stored_hashes() {
         if let ItemKind::Attachment { verified_hash, .. } = &mut unproven.kind {
             *verified_hash = wrong;
         }
-        let shown = html::item(&unproven, &jiff::tz::TimeZone::UTC, Some(read_commands()))
+        let shown = html::Export::default()
+            .item(&unproven, &jiff::tz::TimeZone::UTC, Some(read_commands()))
             .unwrap()
             .into_string();
         assert!(!shown.contains("<img"), "{shown}");
@@ -3134,27 +3140,28 @@ fn typed_lineage_issues_fragment_losslessly_and_escape_prose_markup() {
 #[test]
 fn html_relationship_links_encode_only_recorded_session_references() {
     let render = |from: &str, to: &str| {
-        crate::html::item(
-            &ReadItem {
-                source: Source::record("link:synthetic"),
-                kind: ItemKind::Card {
-                    card: Box::new(Card::LinkEdge {
-                        from: from.into(),
-                        to: to.into(),
-                        relation: "continuation".into(),
-                        branch_point: Some("message:claude-code:<branch>".into()),
-                        spawning_call: Some("call <marker>".into()),
-                        copies_prefix: true,
-                        reason: Some("fork <marker>".into()),
-                        cross_link: false,
-                    }),
+        crate::html::Export::default()
+            .item(
+                &ReadItem {
+                    source: Source::record("link:synthetic"),
+                    kind: ItemKind::Card {
+                        card: Box::new(Card::LinkEdge {
+                            from: from.into(),
+                            to: to.into(),
+                            relation: "continuation".into(),
+                            branch_point: Some("message:claude-code:<branch>".into()),
+                            spawning_call: Some("call <marker>".into()),
+                            copies_prefix: true,
+                            reason: Some("fork <marker>".into()),
+                            cross_link: false,
+                        }),
+                    },
                 },
-            },
-            &jiff::tz::TimeZone::UTC,
-            Some(read_commands()),
-        )
-        .unwrap()
-        .into_string()
+                &jiff::tz::TimeZone::UTC,
+                Some(read_commands()),
+            )
+            .unwrap()
+            .into_string()
     };
     let html = render(
         "session:claude-code:parent",

@@ -64,10 +64,9 @@ fn older_session(d: &test_daemon::TestDaemon, name: &str, text: &str, unix_secon
 
 /// A daemon over an index of another format starts an empty one and fills
 /// it newest first. While it fills, status leads with the rebuild, a reply
-/// carries one sentence for the stored files not parsed yet with how far
-/// back the walk has reached, and an empty answer over the part not parsed
-/// yet says that it covers only what is indexed. Once the fill ends, the
-/// record of why the index started empty is gone and none of this is said
+/// reports progress through the files without promising coverage of any
+/// period, and an empty answer covers only what is indexed. Once the fill
+/// ends, the record of why the index started empty is gone
 /// (docs/operations.md, What it shows; docs/query.md, Replies).
 #[test]
 fn a_daemon_over_an_index_from_another_format_says_it_rebuilds_until_it_has() {
@@ -119,7 +118,7 @@ fn a_daemon_over_an_index_from_another_format_says_it_rebuilds_until_it_has() {
     assert_eq!(filling["headline"]["state"], "working", "{filling}");
 
     // The walk read all three files in its first page, the oldest last.
-    let sentence = "the index is being filled from the stored files, newest first: sessions last active before 1 Mar 2026 12:00 UTC are not all in it yet (2 files left to parse)";
+    let sentence = "the index is filling newest first and has reached files dated 1 Mar 2026 12:00 UTC, but results for any period may be incomplete (2 files left to parse)";
     let query = |selection: &str| {
         test_daemon::Call::new("rows", serde_json::json!({"selection": selection}))
             .answer(&d.daemon)

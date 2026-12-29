@@ -62,7 +62,7 @@ impl Compiler<'_> {
                 "{}, {}, {}",
                 pair.coarse,
                 pair.distance_key,
-                identity_sql(&inner, "i")
+                qualified_order(&inner.identity.order(), "i")
             ),
             MatchChoice::FirstBy { keys } => {
                 if keys.is_empty() {
@@ -93,15 +93,19 @@ impl Compiler<'_> {
                                 "match.coarse" => Ok((pair.coarse.clone(), ColKind::Bool)),
                                 "match.id" => {
                                     inner.field_on(compiler, "id", at, "i").or_else(|_| {
-                                        let columns = identity_columns(&inner);
-                                        let identity =
-                                            if matches!(inner.row_kind, RowKind::UnitRows { .. })
-                                                && columns.len() == 1
-                                            {
-                                                format!("i.{}", column_sql(&columns[0]))
-                                            } else {
-                                                format!("json_array({})", identity_sql(&inner, "i"))
-                                            };
+                                        let columns = inner.identity.entity();
+                                        let identity = if matches!(
+                                            inner.identity.kind,
+                                            RowKind::UnitRows { .. }
+                                        ) && columns.len() == 1
+                                        {
+                                            format!("i.{}", column_sql(&columns[0]))
+                                        } else {
+                                            format!(
+                                                "json_array({})",
+                                                qualified_columns(columns, "i")
+                                            )
+                                        };
                                         Ok((identity, ColKind::Text))
                                     })
                                 }
@@ -116,7 +120,7 @@ impl Compiler<'_> {
                         if key.descending { " DESC" } else { "" }
                     ));
                 }
-                terms.push(identity_sql(&inner, "i"));
+                terms.push(qualified_order(&inner.identity.order(), "i"));
                 terms.join(", ")
             }
         };
@@ -229,12 +233,6 @@ impl Compiler<'_> {
                 },
             )),
         );
-        let mut identity = identity_columns(outer);
-        for key in identity_columns(&inner) {
-            let slot = self.slot();
-            select_list.push(format!("i.{} AS {}", column_sql(&key), column_sql(&slot)));
-            identity.push(slot);
-        }
         if matches!(on, JoinOn::Order { .. }) {
             for value in [&pair.coarse, &pair.distance_key] {
                 let slot = self.slot();
@@ -242,11 +240,12 @@ impl Compiler<'_> {
                 outer.order.push(OrderKey::ascending(&slot));
             }
         }
-        for key in identity_columns(&inner) {
+        outer.identity.join(&inner.identity, |key| {
             let slot = self.slot();
-            select_list.push(format!("i.{} AS {}", column_sql(&key), column_sql(&slot)));
+            select_list.push(format!("i.{} AS {}", column_sql(key), column_sql(&slot)));
             outer.order.push(OrderKey::ascending(&slot));
-        }
+            slot
+        });
         let ctes = if pair.ctes.is_empty() {
             String::new()
         } else {
@@ -262,7 +261,12 @@ impl Compiler<'_> {
         );
         self.set_rows(outer, sql);
         projected.install(outer);
-        outer.row_kind = RowKind::Distinct { columns: identity };
+        // A single aggregate can now pair with several rows. Saving the
+        // pairs as a summary would discard their distinct addresses.
+        if outer.shape == Shape::Summary && !matches!(outer.identity.kind, RowKind::Summary) {
+            outer.shape = Shape::Rows;
+        }
+        outer.kept = None;
         outer.count = None;
         outer.members = None;
         Ok(())
@@ -365,7 +369,7 @@ impl Compiler<'_> {
                 OrderRelation::After => format!("{distance} < 0"),
                 _ => "1".into(),
             };
-            let limit = self.bind(Param::Text(count.to_string()));
+            let limit = self.bind(SqlValue::Text(count.to_string()));
             return Ok(PairOrder {
                 ctes,
                 predicate: format!(
@@ -398,7 +402,7 @@ impl Compiler<'_> {
                             .and_then(|v| v.as_nanos().try_into().ok())
                     })
                     .ok_or_else(|| order_invalid("order window requires a fixed duration", at))?;
-                self.bind(Param::Text(nanos.to_string()))
+                self.bind(SqlValue::Text(nanos.to_string()))
             }
             _ => "NULL".into(),
         };
@@ -538,20 +542,11 @@ fn order_invalid(message: &str, position: usize) -> QueryError {
         position,
     }
 }
-fn identity_columns(relation: &Relation) -> Vec<String> {
-    match &relation.row_kind {
-        RowKind::UnitRows { columns, .. }
-        | RowKind::Group { columns }
-        | RowKind::Distinct { columns }
-            if !columns.is_empty() =>
-        {
-            columns.clone()
-        }
-        _ => vec!["_pk".into()],
+fn qualified_columns(columns: &[String], alias: &str) -> String {
+    if columns.is_empty() {
+        return format!("{alias}._pk");
     }
-}
-fn identity_sql(relation: &Relation, alias: &str) -> String {
-    identity_columns(relation)
+    columns
         .iter()
         .map(|key| format!("{alias}.{}", column_sql(key)))
         .collect::<Vec<_>>()

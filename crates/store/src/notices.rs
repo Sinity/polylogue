@@ -6,13 +6,13 @@ use crate::OptionExt as _;
 use crate::{Result, StoreError};
 use polylogue_model::{
     DeliverySender,
-    authored::{AuthoredEffect, DeliveryRecord, RunsHere},
+    authored::{AuthoredEffect, DeliveryChange, DeliveryRecord, RunsHere},
     notice::{Checkpoint, Commit, EventRecord, Metadata},
-    user::{UserOutcome, UserRequest},
+    user::UserRequest,
 };
 use rusqlite::{Connection, params};
 use shared_signals::notifications::Outlets;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) fn checkpoint(conn: &Connection, evaluator: &str) -> Result<Option<Checkpoint>> {
     let body: Option<Vec<u8>> = conn.scalar_optional(
@@ -50,12 +50,13 @@ fn check_pending_identity(value: &Metadata) -> Result<()> {
     }
     Ok(())
 }
-pub(crate) fn write(
+/// What a signal commit changes: its checkpoint, the deliveries it makes and
+/// the events it records, with each delivery one of them is about.
+pub(crate) fn resolve(
     conn: &Connection,
     request: &UserRequest,
     commit: &Commit,
-    counter: i64,
-) -> Result<UserOutcome> {
+) -> Result<AuthoredEffect> {
     if commit.checkpoint.owner != request.machine {
         return Err(StoreError::internal(
             "signal checkpoint evaluator differs from the accepting machine",
@@ -70,6 +71,7 @@ pub(crate) fn write(
         ));
     }
     let mut ids = BTreeSet::new();
+    let mut deliveries = BTreeMap::new();
     for pending in &commit.pending_delivery {
         check_pending_identity(&pending.metadata)?;
         if pending.record.sender != DeliverySender::Signal {
@@ -85,30 +87,28 @@ pub(crate) fn write(
         }
         let at = polylogue_model::Timestamp::from_unix_ms(pending.metadata.delivery.at)
             .or_stored("signal time is out of range")?;
-        crate::authored_records::insert_delivery(
-            conn,
-            &DeliveryRecord {
-                id,
-                signal: Some(pending.metadata.clone()),
-                prepared: pending.record.clone(),
-                at,
-                events: Vec::new(),
-            },
-            counter,
-            false,
-        )?;
+        let record = DeliveryRecord {
+            id: id.clone(),
+            signal: Some(pending.metadata.clone()),
+            prepared: pending.record.clone(),
+            at,
+            events: Vec::new(),
+        };
+        if !crate::authored_records::delivery_stored(conn, &record)? {
+            deliveries.insert(id, record);
+        }
     }
+    let mut events = Vec::with_capacity(commit.events.len());
     for (request_position, event) in commit.events.iter().enumerate() {
         let id = event.delivery_id();
-        let Some(base) = metadata(conn, id)? else {
-            let stored: Option<i64> =
-                conn.scalar_optional("SELECT 1 FROM authored.delivery WHERE id=?1", [id])?;
-            return Err(if stored.is_some() {
-                StoreError::internal(format!("delivery {id} is not a signal delivery"))
-            } else {
-                StoreError::NotFound(format!("signal delivery {id}"))
-            });
-        };
+        if !deliveries.contains_key(id) {
+            let stored = crate::authored_records::prepared_delivery(conn, id)?
+                .ok_or_else(|| StoreError::NotFound(format!("signal delivery {id}")))?;
+            deliveries.insert(id.to_owned(), stored);
+        }
+        let base = deliveries[id].signal.as_ref().ok_or_else(|| {
+            StoreError::internal(format!("delivery {id} is not a signal delivery"))
+        })?;
         if let polylogue_model::notice::Event::HostDecision { delivery } = event
             && (delivery.fired.trigger != base.delivery.fired.trigger
                 || delivery.id() != base.delivery.id())
@@ -117,27 +117,32 @@ pub(crate) fn write(
                 "host signal decision changed occurrence identity",
             ));
         }
-        insert_event(
-            conn,
-            &EventRecord {
-                request: request.id.clone(),
-                request_position: crate::to_u64(
-                    request_position,
-                    "signal event request position overflow",
-                )?,
-                at: request.at,
-                event: event.clone(),
-            },
-            counter,
-        )?;
+        events.push(EventRecord {
+            request: request.id.clone(),
+            request_position: crate::to_u64(
+                request_position,
+                "signal event request position overflow",
+            )?,
+            at: request.at,
+            event: event.clone(),
+        });
     }
-    store_checkpoint(conn, &commit.checkpoint, counter)?;
-    Ok(UserOutcome {
-        id: request.id.clone(),
-        repeat: false,
+    // Recorded effects order the events by delivery, then as committed.
+    events.sort_by(|a, b| a.event.delivery_id().cmp(b.event.delivery_id()));
+    Ok(AuthoredEffect {
+        notice_checkpoints: vec![commit.checkpoint.clone()],
+        notice_events: events,
+        deliveries: deliveries
+            .into_values()
+            .map(|delivery| DeliveryChange {
+                delivery,
+                added_events: Vec::new(),
+            })
+            .collect(),
+        ..AuthoredEffect::default()
     })
 }
-fn store_checkpoint(conn: &Connection, value: &Checkpoint, counter: i64) -> Result<()> {
+pub(crate) fn store_checkpoint(conn: &Connection, value: &Checkpoint, counter: i64) -> Result<()> {
     conn.execute("INSERT INTO authored.notice_state(evaluator,body,commit_number) VALUES(?1,?2,?3) ON CONFLICT(evaluator) DO UPDATE SET body=excluded.body,commit_number=excluded.commit_number",params![value.owner,crate::authored_records::pack(value)?,counter])?;
     Ok(())
 }
@@ -147,7 +152,7 @@ fn request_position(value: &EventRecord) -> Result<i64> {
         "signal event request position exceeds SQLite range",
     )
 }
-fn insert_event(conn: &Connection, value: &EventRecord, counter: i64) -> Result<()> {
+pub(crate) fn insert_event(conn: &Connection, value: &EventRecord, counter: i64) -> Result<()> {
     if value.request.is_empty() {
         return Err(StoreError::internal("signal event identity is empty"));
     }
@@ -165,37 +170,6 @@ fn insert_event(conn: &Connection, value: &EventRecord, counter: i64) -> Result<
         };
     }
     conn.execute("INSERT INTO authored.notice_event(request,request_position,delivery,at,body,commit_number) VALUES(?1,?2,?3,?4,?5,?6)",params![value.request,request_position(value)?,id,value.at.unix_ms(),crate::authored_records::pack(value)?,counter])?;
-    Ok(())
-}
-pub(crate) fn capture(
-    conn: &Connection,
-    request: &UserRequest,
-    counter: i64,
-    effect: &mut AuthoredEffect,
-) -> Result<Vec<String>> {
-    if let polylogue_model::user::UserWrite::NoticeCommit(commit) = &request.write {
-        effect.notice_checkpoints.push(
-            checkpoint(conn, &commit.checkpoint.owner)?
-                .ok_or_else(|| StoreError::internal("signal checkpoint missing after commit"))?,
-        );
-    }
-    let mut query = conn.prepare(
-        "SELECT delivery,body FROM authored.notice_event WHERE commit_number=?1 ORDER BY delivery,at,request,request_position",
-    )?;
-    let mut rows = query.query([counter])?;
-    let mut ids = Vec::new();
-    while let Some(row) = rows.next()? {
-        ids.push(row.get(0)?);
-        effect
-            .notice_events
-            .push(crate::encoding::unpack_json(&row.get::<_, Vec<u8>>(1)?)?);
-    }
-    Ok(ids)
-}
-pub(crate) fn restore(conn: &Connection, effect: &AuthoredEffect, counter: i64) -> Result<()> {
-    for event in &effect.notice_events {
-        insert_event(conn, event, counter)?;
-    }
     Ok(())
 }
 /// Validate imported recorded histories before any row is applied.

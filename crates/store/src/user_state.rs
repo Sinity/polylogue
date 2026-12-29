@@ -1,5 +1,5 @@
-//! Lookup of an original authored request. Recorded records stream through
-//! [`crate::Reader::visit_authored`] for export and copy.
+//! Lookup of an original authored request. Export reads the recorded
+//! effects through [`crate::authored_records::visit`].
 use crate::ConnExt as _;
 use crate::archive::writer::{Committed, Position};
 use crate::user_writes::WriteResult;

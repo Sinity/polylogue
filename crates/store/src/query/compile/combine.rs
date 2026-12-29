@@ -100,7 +100,7 @@ impl<'a> Compiler<'a> {
                 position: at,
             });
         }
-        if !matches!(program.row_kind, RowKind::UnitRows { .. })
+        if !matches!(program.identity.kind, RowKind::UnitRows { .. })
             || !program
                 .sources
                 .iter()
@@ -152,7 +152,7 @@ impl<'a> Compiler<'a> {
         if pending.is_empty() {
             return Ok(());
         }
-        if !matches!(relation.row_kind, RowKind::UnitRows { .. })
+        if !matches!(relation.identity.kind, RowKind::UnitRows { .. })
             || !relation
                 .sources
                 .iter()
@@ -281,7 +281,7 @@ impl<'a> Compiler<'a> {
             .map(|slot| format!("d.{0} AS {0}", column_sql(slot)))
             .collect::<Vec<_>>();
         let mut join_rank = String::new();
-        let mut order = relation.identity_order();
+        let mut order = relation.identity.order();
         if ranked {
             let rows = self.slot();
             self.ctes.push(format!(
@@ -425,7 +425,7 @@ fn aligned_columns(
         RowKind::UnitRows {
             columns: source, ..
         },
-    ) = (&relation.row_kind, &input.row_kind)
+    ) = (&relation.identity.kind, &input.identity.kind)
     {
         if output.len() != source.len() {
             return Err(not_built("combining different row identities"));

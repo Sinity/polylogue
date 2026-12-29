@@ -73,6 +73,13 @@ describe("what the page's conversation is called", () => {
       .toBe("Last capture just now: No answer. (3 attempts in a row)");
   });
 
+  it.each(["spooled", "archived"])("keeps both failure reasons for a %s conversation", (state) => {
+    const shown = words.conversation({ ...page, state, messages: 2, rejected: "unknown format",
+      last: { ...failure, attempts: 3 } });
+    expect(shown.detail).toContain("unknown format");
+    expect(shown.detail).toContain("No answer. (3 attempts in a row)");
+  });
+
   it("says that the provider does not keep a temporary chat", () => {
     expect(words.conversation({ ...page, state: "missing", temporary: true }).detail).toBe("ChatGPT does not keep a temporary chat.");
   });

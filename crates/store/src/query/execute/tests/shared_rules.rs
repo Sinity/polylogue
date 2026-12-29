@@ -839,3 +839,69 @@ fn a_path_is_found_by_the_rule_of_its_unit() {
         assert_eq!(paths(&format!("{unit} where NOT path:synthetic")).len(), 0);
     }
 }
+
+/// Every call here is a shell action. Selecting that action explicitly
+/// requires the ordinary call rows, independently of any summary.
+#[test]
+fn grouped_calls_match_the_rows_through_visibility_replacement_and_pending_work() {
+    use crate::fixture::writer::{bash, message, shell_block};
+    use polylogue_model::{Reference, user::UserWrite};
+    fn compare(f: &WriterArchive, total: u64) {
+        let pool = f.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let groups = |filter: &str, transform: &str| {
+            let mut rows = group_rows(&reader, &format!("tool_calls {filter} | {transform}"));
+            rows.sort_by_key(ToString::to_string);
+            rows
+        };
+        assert_eq!(groups("", "count")[0]["count"], total);
+        for transform in [
+            "group by tool, outcome",
+            "group by origin, tool | count",
+            "count",
+        ] {
+            for (fast, ordinary) in [
+                ("", "where action:shell"),
+                ("where outcome:error", "where action:shell outcome:error"),
+                (
+                    "where origin:claude-code",
+                    "where action:shell origin:claude-code",
+                ),
+            ] {
+                assert_eq!(
+                    groups(fast, transform),
+                    groups(ordinary, transform),
+                    "{fast} | {transform}"
+                );
+            }
+        }
+    }
+
+    let mut f = WriterArchive::new();
+    f.write_snapshot("a", bash("a", 1, 1000, "exit 1", false, "error"));
+    f.write("b", bash("b", 1, 2000, "true", true, "ok"));
+    compare(&f, 2);
+    let hidden = f.note("hidden", None, None, "session:claude-code:b");
+    compare(&f, 1);
+    f.user(UserWrite::WithdrawAnnotations {
+        targets: vec![Reference::parse(&format!("annotation:{hidden}@{hidden}")).unwrap()],
+        reason: None,
+    })
+    .unwrap();
+    compare(&f, 2);
+    f.write_snapshot("a", bash("a", 1, 1000, "true", true, "ok"));
+    compare(&f, 2);
+    f.write_underived(
+        "b",
+        vec![message(
+            "open",
+            "b",
+            Role::Assistant,
+            4000,
+            vec![shell_block("last", "sleep")],
+        )],
+    );
+    compare(&f, 3);
+    f.writer.summarize().unwrap();
+    compare(&f, 3);
+}

@@ -481,12 +481,30 @@ fn a_part_handed_to_a_writer_is_counted_once() {
         assert!(handed.send(crate::pool::hold(hand, 10)).is_ok());
         going.recv().expect("test releases the held part");
     });
-    t.queue(t.task(1, Kind::Other, parse_rank(false, 1), 10, vec![step]));
+    let mut task = t.task(1, Kind::Other, parse_rank(false, 1), 10, vec![step]);
+    task.doing = ("handing a part to the writer", "held part".into());
+    let active = || {
+        polylogue_store::activity::threads(Duration::MAX)
+            .iter()
+            .any(|thread| {
+                thread.doing.iter().any(|entry| {
+                    entry.what == "handing a part to the writer"
+                        && entry.subject.as_deref() == Some("held part")
+                })
+            })
+    };
+    t.queue(task);
     let part = parts.recv_timeout(Duration::from_secs(60)).unwrap();
+    let running = active();
     assert_eq!(t.pool.figures().0, 10, "the part runs after its hand-over");
     go.send(()).unwrap();
     let ended = t.ends.lock().unwrap().recv_timeout(Duration::from_secs(60));
     assert_eq!(ended.unwrap(), (1, None));
+    assert!(running);
+    assert!(
+        !active(),
+        "the worker finished even though the writer still holds the bytes"
+    );
     assert_eq!(t.pool.figures().0, 10, "the writer holds the part");
     drop(part);
     assert_eq!(t.pool.figures().0, 0);

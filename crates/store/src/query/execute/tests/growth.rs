@@ -93,6 +93,61 @@ fn two_pages_of_the_newest_sessions() {
     );
 }
 
+/// Every session mentions "synthetic", but only the newest has activity
+/// since midnight. Separate choosing the recent key from fetching its
+/// columns for the word search, where ranking all hits would hide a rescan.
+#[test]
+fn recent_selection_and_one_search_hit_stay_bounded_as_older_hits_grow() {
+    let mut options = options();
+    options.fields = vec!["id".into()];
+    let recent = compiled("since:2026-01-01T00:00:00Z", &options);
+    let search = compiled("synthetic", &options);
+    let hydrate = search.statements.hydrate(search.params.len()).unwrap();
+    let [small, large] = [32, 256].map(|size| {
+        let mut fixture = WriterArchive::new();
+        // The last session starts at midnight, the others a minute apart.
+        fixture.write_many(many_sessions(
+            "/synthetic",
+            size,
+            2,
+            size,
+            1_767_225_630_000,
+        ));
+        fixture.writer.summarize().unwrap();
+        let pool = fixture.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let conn = reader.conn().unwrap();
+        let newest = format!("test:many-{}", size - 1);
+        let (rows, selection) =
+            crate::fixture::steps(conn, |_| reader.query_rows(&recent).unwrap());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], newest);
+
+        let mut params = search.params.clone();
+        params.push(SqlValue::Text(
+            serde_json::json!([rows[0]["_pk"]]).to_string(),
+        ));
+        let (hit, hydration) =
+            crate::fixture::steps(conn, |_| reader.query(&hydrate, &params).unwrap());
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0]["id"], newest);
+        let (all, full) = crate::fixture::steps(conn, |_| reader.query_rows(&search).unwrap());
+        assert_eq!(all.len(), size);
+        [selection, hydration, full]
+    });
+    // Allow 20% variation for each lookup against eight times as many hits.
+    for (i, phase) in ["since", "hydrate"].iter().enumerate() {
+        assert!(
+            small[i] > 0 && large[i] <= small[i] + small[i] / 5,
+            "{phase}: {small:?} -> {large:?}"
+        );
+    }
+    assert!(
+        large[2] > 4 * small[2],
+        "full search: {small:?} -> {large:?}"
+    );
+}
+
 /// Sessions of the archive that a query with many conditions reads.
 const FEW: u64 = 10;
 
@@ -329,4 +384,60 @@ fn the_files_of_one_session_or_directory() {
             ],
         );
     }
+}
+
+#[test]
+fn repeating_a_prepared_page() {
+    let run = |repeats: u64, work: &mut Work, passes: u64, stale: bool| {
+        let mut fixture = WriterArchive::new();
+        fixture.write_many(many_sessions("/synthetic", 20, 2, 0, LAST));
+        fixture.writer.summarize().unwrap();
+        let pool = fixture.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let mut opts = options();
+        opts.fields = vec!["id".into()];
+        opts.page_size = Some(PAGE);
+        let program = crate::query::compile("sessions", &opts).unwrap();
+        let first = page(&reader, &program, None);
+        let after: Vec<_> = program
+            .order
+            .iter()
+            .map(|key| first.last().unwrap()[&key.column].clone())
+            .collect();
+        let expected: Vec<_> = (0..PAGE).rev().map(|n| format!("test:many-{n}")).collect();
+        let read = || page(&reader, &program, (!stale).then_some(after.as_slice()));
+        for _ in 0..repeats {
+            let (rows, steps) = work.measure(|| {
+                crate::fixture::steps(reader.conn().unwrap(), |_| {
+                    for _ in 1..passes {
+                        read();
+                    }
+                    read()
+                })
+            });
+            work.count(STEPS, steps);
+            let found: Vec<_> = rows.iter().map(|row| row["id"].as_str().unwrap()).collect();
+            work.answer(&found, &expected);
+        }
+    };
+    Family {
+        name: "query.repeat",
+        size: "requests on one connection",
+        costs: &[(STEPS, Growth::Linear)],
+    }
+    .check(
+        |n, w| run(n, w, 1, false),
+        &[
+            Control {
+                name: "executes twice per request",
+                fails: Fails::CostsMore(STEPS),
+                run: &|n, w| run(n, w, 2, false),
+            },
+            Control {
+                name: "forgets the cursor",
+                fails: Fails::Answers,
+                run: &|n, w| run(n, w, 1, true),
+            },
+        ],
+    );
 }

@@ -219,7 +219,7 @@ fn object_stream_stops_on_scope_reset_and_cancellation_before_record_body() {
             polylogue_reading::stream(
                 &reader,
                 d.daemon.as_ref(),
-                &crate::daemon::verbs::read::request_for(
+                &mut crate::daemon::verbs::read::request_for(
                     crate::protocol::steps::ReadStep {
                         delivery: ReadDelivery::Stream,
                         format: Some("jsonl".into()),

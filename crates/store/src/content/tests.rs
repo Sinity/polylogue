@@ -33,10 +33,22 @@ fn pieces_lie_one_after_another_in_groups_and_a_long_piece_is_alone() {
     assert_eq!(empty.group, 2);
     let mut pieces: Vec<&[u8]> = short.iter().map(Vec::as_slice).collect();
     pieces.insert(20, &long);
+    let mut reader = groups.reader();
     for (piece, placed) in pieces.iter().zip(&placed) {
         assert_eq!(groups.read(*placed).unwrap(), *piece);
+        assert_eq!(reader.bytes(*placed).unwrap(), *piece);
     }
     assert_eq!(groups.read(empty).unwrap(), b"");
+    assert_eq!(reader.bytes(empty).unwrap(), b"");
+    assert_eq!(reader.bytes(placed[0]).unwrap(), short[0]);
+    assert!(
+        reader
+            .bytes(PieceLocation {
+                start: u64::MAX,
+                ..placed[0]
+            })
+            .is_err()
+    );
 }
 
 #[test]

@@ -1,14 +1,14 @@
-//! Prepared startup and online replacement settle the same private index.
-//! Only the latter has a serving generation to retire. Capturing originals
-//! belongs to the archive throughout.
+//! An index built beside the serving one, which it replaces once it has
+//! taken in the whole archive. Capturing originals belongs to the archive
+//! throughout.
 //!
 //! The loop builds a replacement by itself where most of the archive has no
 //! parse in the serving index, as after a change of its tables. The
 //! replacement is filled with everything from the originals, without
 //! composing and indexing row by row. Meanwhile the serving index takes in
 //! what readers wait for, new commits, and the newest of the backlog up to
-//! [`SERVING_SHARE`] of its bytes, which is the work done twice. A stop leaves the replacement's directory, and the
-//! next start goes on with it.
+//! [`SERVING_SHARE`] of its bytes, which is the work done twice. A stop
+//! leaves the replacement's directory, and the next start goes on with it.
 
 use crate::catch_up::CatchUp;
 use crate::run::Phases;
@@ -67,23 +67,16 @@ pub(super) struct NewIndex {
 }
 
 enum State {
-    /// The engine itself owns the candidate. No other index is serving.
-    Prepared,
-    Starting(Pending<Writer>, ServingWriter),
+    Starting(Pending<Writer>),
     Online(Box<Online>),
 }
 
 struct Online {
     writer: Writer,
     catch_up: CatchUp,
-    serving: ServingWriter,
 }
 
 impl NewIndex {
-    pub(super) fn prepared(&self) -> bool {
-        matches!(self.state, State::Prepared)
-    }
-
     pub(super) fn failing(&self) -> impl Iterator<Item = polylogue_model::Failure> + '_ {
         let State::Online(index) = &self.state else {
             return None.into_iter().flatten();
@@ -120,7 +113,7 @@ impl NewIndex {
         if let Some(parent) = &self.parent {
             parent.check()?;
         }
-        if let State::Starting(starting, serving) = &self.state {
+        if let State::Starting(starting) = &self.state {
             let Some(writer) = take(starting)? else {
                 return Ok(None);
             };
@@ -132,19 +125,14 @@ impl NewIndex {
                 engine.catch_up.wake.clone(),
             )?;
             engine.pool.lend_to(&catch_up.writer);
-            self.state = State::Online(Box::new(Online {
-                writer,
-                catch_up,
-                serving: Arc::clone(serving),
-            }));
+            self.state = State::Online(Box::new(Online { writer, catch_up }));
         }
 
+        let State::Online(index) = &mut self.state else {
+            unreachable!("the replacement's writer was taken above")
+        };
         let Some(pending) = &self.settling else {
-            let catch_up = match &mut self.state {
-                State::Prepared => &mut engine.catch_up,
-                State::Online(index) => &mut index.catch_up,
-                State::Starting(..) => unreachable!(),
-            };
+            let catch_up = &mut index.catch_up;
             catch_up.step(
                 &engine.pool,
                 false,
@@ -175,36 +163,30 @@ impl NewIndex {
             return Ok(None);
         };
         let through = ready.position();
-        let selected = match &mut self.state {
-            State::Prepared => engine.writer.publish_prepared(ready)?,
-            State::Online(index) => engine.writer.publish_replacement(
-                &mut index.writer,
-                ready,
-                self.parent.as_deref(),
-                |writer| {
-                    *index
-                        .serving
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = writer;
-                },
-            )?,
-            State::Starting(..) => unreachable!(),
-        };
+        let selected = engine.writer.publish_replacement(
+            &mut index.writer,
+            ready,
+            self.parent.as_deref(),
+            |writer| {
+                *engine
+                    .serving
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = writer;
+            },
+        )?;
         let Selection::Selected(sync) = selected else {
             return Ok(None);
         };
         // The rename is irreversible even when its directory sync failed.
         // Switch every reader and the retry state before answering.
         engine.collect_indexes = sync.is_ok();
-        if let State::Online(index) = &mut self.state {
-            std::mem::swap(&mut engine.catch_up, &mut index.catch_up);
-            engine.catch_up.serve(engine.writer.sender());
-            engine.reads = Arc::clone(&engine.catch_up.reads);
-            engine
-                .capture
-                .serve(engine.writer.sender(), Arc::clone(&engine.reads));
-            engine.recompute_stage = None;
-        }
+        std::mem::swap(&mut engine.catch_up, &mut index.catch_up);
+        engine.catch_up.serve(engine.writer.sender());
+        engine.reads = Arc::clone(&engine.catch_up.reads);
+        engine
+            .capture
+            .serve(engine.writer.sender(), Arc::clone(&engine.reads));
+        engine.recompute_stage = None;
         engine.recomputing = false;
         sync?;
         Ok(Some(through))
@@ -218,33 +200,6 @@ impl Drop for NewIndex {
 }
 
 impl Engine {
-    /// The daemon accepts requests only after this generation serves.
-    pub fn open_prepared_index(
-        config: super::Config,
-        archive: polylogue_store::Archive,
-        prepared: polylogue_store::archive::index_build::PreparedReplacement,
-    ) -> Result<Self, EngineError> {
-        let writer = Writer::start_prepared(&archive, prepared)?;
-        let mut engine = Self::with_writer(config, archive, writer)?;
-        let stop = engine.archive.stop().clone();
-        polylogue_store::cancellation::under(&stop, || {
-            polylogue_store::fault::check(
-                "index.new.before_reading",
-                &engine.archive.root.to_string_lossy(),
-            )?;
-            engine.new_index = Some(NewIndex {
-                parent: None,
-                reply: None,
-                stage: activity::StageHandle::start("rebuilding the index"),
-                state: State::Prepared,
-                settling: None,
-            });
-            let mut report = Report::default();
-            engine.drive_catch_up(&mut report, None, |engine| Ok(engine.new_index.is_none()))
-        })?;
-        Ok(engine)
-    }
-
     /// The handle of the index that serves, which a replacement takes over.
     pub fn serving_writer(&self) -> ServingWriter {
         Arc::clone(&self.serving)
@@ -316,7 +271,6 @@ impl Engine {
     }
 
     fn start_new_index(&mut self, parent: Parent, reply: Option<Reply>) {
-        let serving = self.serving_writer();
         let sender = self.writer.sender();
         let root = self.archive.root.clone();
         // Unknown totals give the serving index no share; the list waits.
@@ -339,7 +293,7 @@ impl Engine {
                     parent,
                     reply,
                     stage: activity::StageHandle::start("rebuilding the index"),
-                    state: State::Starting(starting, serving),
+                    state: State::Starting(starting),
                     settling: None,
                 });
             }
@@ -355,9 +309,9 @@ impl Engine {
         }
     }
 
-    pub(super) fn step_new_index(&mut self) -> Result<(), EngineError> {
+    pub(super) fn step_new_index(&mut self) {
         let Some(mut index) = self.new_index.take() else {
-            return Ok(());
+            return;
         };
         match index.step(self) {
             Ok(None) => self.new_index = Some(index),
@@ -378,13 +332,9 @@ impl Engine {
                         );
                     }
                 }
-                if index.prepared() {
-                    return Err(error);
-                }
                 index.answer(Err(error));
             }
         }
-        Ok(())
     }
 }
 

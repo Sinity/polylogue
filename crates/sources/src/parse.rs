@@ -80,6 +80,22 @@ impl ParseStep {
         let counts = records.finish().map_err(|error| error.to_string())?;
         Ok(Some(Self::whole(output, counts, length)))
     }
+
+    /// As [`Self::begin`], from what `state` puts in a sink whose rows cite
+    /// the whole input. `records` holds what the scan counted already.
+    pub(crate) fn begin_with(
+        mut records: Records,
+        length: u64,
+        state: impl FnOnce(&mut crate::document::Sink<'_>),
+    ) -> Result<Option<Self>, String> {
+        let mut output = Output::default();
+        state(&mut crate::document::Sink::new(
+            &mut output,
+            &mut records,
+            0..length,
+        ));
+        Self::begin(output, records, length)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

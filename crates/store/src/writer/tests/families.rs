@@ -108,7 +108,7 @@ fn assert_as_built_once(
     expected: &[(&str, i64)],
 ) {
     settle(w);
-    let fresh = TestArchive::preparing();
+    let fresh = TestArchive::unread();
     for reading in readings {
         store(&fresh, reading.batch());
     }

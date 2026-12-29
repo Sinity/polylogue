@@ -173,7 +173,7 @@ fn an_import_with_restored_user_state_is_ok_without_notes() {
         },
         ..Default::default()
     };
-    let answer = import_answer(report.clone(), false);
+    let answer = import_answer(report);
     assert_eq!(answer.exit_code(), 0);
     assert!(
         crate::protocol::notes(&answer)
@@ -201,7 +201,7 @@ fn answer_reports_pending_search_text_and_unread_files_with_counts_and_origins()
             "40 texts are not in the search index yet, so a search can miss matches in them; search fills newest first",
         ]
     );
-    let answer = crate::protocol::read(value.clone(), &missing);
+    let answer = crate::protocol::read(value.clone(), &missing, &[], false);
     let (same_value, same_notes) = test_answers::degraded(answer);
     assert_eq!(
         serde_json::to_value(same_value).unwrap(),

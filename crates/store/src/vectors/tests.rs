@@ -1683,7 +1683,7 @@ fn counting_a_ranked_selection_scores_nothing() {
         .with_similarity(Some(Arc::clone(&similarity)), || {
             reader.query_counts(
                 &program.statements.count(program.counts_near),
-                &crate::selection::values(&program.params),
+                &program.params,
             )
         })
         .unwrap();
@@ -2024,7 +2024,7 @@ fn stored_seeds_rank_each_grain_without_a_provider() {
             .with_similarity(program.similarity.clone(), || {
                 reader.query_counts(
                     &program.statements.count(program.counts_near),
-                    &crate::selection::values(&program.params),
+                    &program.params,
                 )
             })
             .unwrap();

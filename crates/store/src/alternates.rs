@@ -1,5 +1,5 @@
-//! Alternate rows, current revisions and typed reads. Restored records are
-//! applied through the same row codec as new writes.
+//! Alternate rows, current revisions and typed reads. New and restored records
+//! are stored through one row codec.
 mod rows;
 mod search;
 mod sql;
@@ -11,7 +11,7 @@ mod tests;
 use crate::ResultExt as _;
 use crate::annotations::{Entity, current_revisions};
 use crate::{Reader, Result, StoreError};
-use polylogue_model::user::{UserOutcome, UserRequest};
+use polylogue_model::user::UserRequest;
 use polylogue_model::{
     Alternate, AlternateEffect, AlternateKind, AlternatePart, AlternateRelation, Author, BlobHash,
     NewAlternate, Timestamp,
@@ -36,12 +36,13 @@ pub(crate) fn reference_string(root: &str, id: &str) -> String {
 }
 pub(crate) use rows::{get as get_record, parts_while};
 
-pub(crate) fn write(
+/// The revision a request adds: its ID, and the rows to store.
+pub(crate) fn resolve(
     conn: &Connection,
     r: &UserRequest,
     new: &NewAlternate,
     counter: i64,
-) -> Result<UserOutcome> {
+) -> Result<(String, AlternateEffect)> {
     let source = polylogue_model::Reference::parse(&new.source).map_err(|error| {
         polylogue_model::Reason::BadReference {
             text: new.source.clone(),
@@ -118,39 +119,27 @@ pub(crate) fn write(
         created_at: rows::millis(r.at)?,
         commit_number: counter.try_into().or_stored("negative alternate counter")?,
     };
-    let inserted = rows::insert(conn, &v, counter)?;
-    for (n, p) in new.parts.iter().enumerate() {
-        rows::insert_part(
-            conn,
-            &AlternatePart {
-                alternate: v.id.clone(),
-                n: n as u64,
-                of: p.of.clone(),
-                of_hash: p.of_hash,
-                relation: p.relation,
-                body: p.body.clone(),
-            },
-        )?;
-    }
-    if inserted {
-        current_revisions::recompute(conn, BTreeSet::from([Entity::Alternate.key(&v.root)]))?;
-    }
-    Ok(UserOutcome { id, repeat: false })
+    let alternate_parts = new
+        .parts
+        .iter()
+        .enumerate()
+        .map(|(n, p)| AlternatePart {
+            alternate: id.clone(),
+            n: n as u64,
+            of: p.of.clone(),
+            of_hash: p.of_hash,
+            relation: p.relation,
+            body: p.body.clone(),
+        })
+        .collect();
+    let effect = AlternateEffect {
+        alternates: vec![v],
+        alternate_parts,
+    };
+    Ok((id, effect))
 }
 
-pub fn capture(conn: &Connection, _request: &UserRequest, counter: i64) -> Result<AlternateEffect> {
-    let mut effect = AlternateEffect::default();
-    rows::visit(conn, "WHERE commit_number=?1", Some(counter), |v| {
-        rows::parts(conn, &v.id, |p| {
-            effect.alternate_parts.push(p);
-            Ok(())
-        })?;
-        effect.alternates.push(v);
-        Ok(())
-    })?;
-    Ok(effect)
-}
-/// Stores recorded alternates as they are; no stale-base check runs again.
+/// Stores resolved alternates as they are; no stale-base check runs again.
 pub(crate) fn insert_facts(
     conn: &Connection,
     effect: &AlternateEffect,

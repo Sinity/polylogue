@@ -73,28 +73,6 @@ impl CompositionWork<'_, '_> {
         Ok(())
     }
 
-    /// Composes every relation a statement names.
-    pub(super) fn compose_every_link(&mut self) -> Result<()> {
-        let stated = self
-            .tx()
-            .prepare("SELECT DISTINCT parent_id,child_id,kind,reason FROM link_parse")?
-            .query_map([], |row| <RelationKey>::try_from(row))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut relations = BTreeSet::<RelationKey>::new();
-        for (parent, child, kind, reason) in stated {
-            relations.insert((
-                self.reducer.ids.session(&parent)?,
-                self.reducer.ids.session(&child)?,
-                kind,
-                reason,
-            ));
-        }
-        for relation in relations {
-            self.compose_relation(relation)?;
-        }
-        Ok(())
-    }
-
     /// A stated link's coordinates as shown: its ends and branch point named
     /// as their sessions and messages are shown.
     fn shown_link(&mut self, mut link: Link) -> Result<Link> {
@@ -117,7 +95,7 @@ impl CompositionWork<'_, '_> {
     /// Writes the relations between `parent` and `child` of one kind and
     /// reason from every statement of them, so a reader reads the relations
     /// as rows.
-    fn compose_relation(&mut self, key: RelationKey) -> Result<()> {
+    pub(super) fn compose_relation(&mut self, key: RelationKey) -> Result<()> {
         let resolved = self.relation_rows(&key)?;
         let (parent, child, kind, reason) = key;
         let stored: Vec<crate::lineage::Relation> = self

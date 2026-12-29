@@ -12,7 +12,7 @@ The local merge check builds in a fresh target inside the job's scratch director
 
 ## While writing
 
-Type-check a package and its tests with `cargo xtask compile -p PACKAGE --tests` (`compile` on a job runner). Run the tests you write or change with `cargo xtask test -p PACKAGE --lib -E 'test(NAME)'` (`focused`). Use `focused -- --workspace` for the whole suite. Use `--test NAME` for an integration target or `-p polylogue --lib` for the application's unit tests. The default targets are those marked for testing, including opted-in examples. Each package declares the features its tests need in its dev dependencies. Declare shared dependency features in `[workspace.dependencies]` and run `cargo xtask gen` after changing dependencies or features.
+Type-check a package and its tests with `cargo xtask compile -p PACKAGE --tests` (`compile` on a job runner). Run the tests you write or change with `cargo xtask test -p PACKAGE --lib -E 'test(NAME)'` (`focused`). Use `focused -- --workspace` for the whole suite. Use `--test NAME` for an integration target or `-p polylogue --lib` for the application's unit tests. The default targets are those marked for testing, including opted-in examples. Each package declares the features its tests need in its dev dependencies. Enable devkit’s CLI, benchmark and server features only in xtask so sandbox consumers need only the daemon helpers. Declare shared dependency features in `[workspace.dependencies]` and run `cargo xtask gen` after changing dependencies or features.
 
 On this host, start cold tests with `focused` and cold type checks with `compile`. They share warm verification checkouts. For a custom compiler invocation use `exec --snapshot`. Use live `exec` only for an already warm local target or a required ignored override. For example, in a dedicated worktree with a warm incremental target run
 
@@ -26,7 +26,7 @@ The benchmark driver uses testkit’s daemon client and activity encoder. Keep t
 
 For store unit tests use `cargo xtask test -p polylogue-store --lib`. These use the child-process helpers in `polylogue-sandbox` without building the engine or a second copy of the store. Run the public query compiler cases with `cargo xtask test -p polylogue-store-contract --test contract`. The query integration cases use archives built through the engine and share its test binary. Run them with `cargo xtask test -p polylogue-engine --test engine -E 'test(/^store::/)'`.
 
-A changed file outside a package selects the tests whose sources name it, such as `include_str!("../../../README.md")` or `../../docs` joined to the manifest directory. A changed data file there also selects every other test, unless a package declares under `package.metadata.devkit.read-by-tests` in its manifest which tests read it. The check verifies declared reader names against the reported tests in each selected package, including filtered and ignored cases.
+A changed file outside a package selects the tests whose sources name it, such as `include_str!("../../../README.md")` or `../../docs` joined to the manifest directory. A changed data file there also selects every other test, unless a package declares under `package.metadata.devkit.read-by-tests` in its manifest which tests read it. The check verifies declared reader names against the reported tests in each selected package, including filtered and ignored cases. It uses the original inventory even after a test failure. A failed reader check rules out a host retry.
 
 For related edits, combine cases in a warm checkout, for example `cargo xtask test -p polylogue-store --lib -E 'test(first_case) | test(second_case)'`. For quick feedback, a recent pass on a nearby revision can justify skipping a rerun after an unrelated edit. The [landing queue](#landing) checks the combined tree.
 
@@ -46,6 +46,9 @@ operation names alongside the declarations.
 
 `cargo xtask check` runs formatting, generated file checks, quick Nix checks,
 schema history, extension installation and checks, Clippy and the Rust suite.
+A failed validation, including a denied lint, leaves the check failed while
+independent steps and tests continue. A compilation error stops the build.
+Standalone `lint` still stops at the first failure.
 The schema check compares an ordinary commit to its first parent and checks
 each transition in a staged batch. Run it in a checkout with Git history.
 Use `--changed` or `--base REF` to narrow the Rust tests while developing.
@@ -73,9 +76,16 @@ workspace-hack, schema history and any package checks. It skips
 quick Nix and extension checks only for nonempty diffs confined to Rust
 files under `crates/` and `xtask/` and
 Markdown under `docs/`. It builds the affected test targets and runs the affected safety
-cases selected by `MERGE_TESTS` in `xtask/src/main.rs`. These cover archive
+cases selected by `merge_tests` in `xtask/src/main.rs`. These cover archive
 integrity, faults, schema changes, activation and recovery. Keep new safety
-suites in that selection. When only Markdown under `docs/` changes and the
+suites in that selection. Changes to the settings catalog or its cases in
+`crates/polylogue/src/tests.rs` check that each key affects its consumer.
+Changes to the agent manual or the command and protocol declarations that
+supply it check how many whole session titles fit beside the manual in the
+startup brief. The same check runs for changes to `brief.rs`,
+`brief/directory.rs`, `brief/fit.rs` or `brief/tests.rs` in that crate.
+
+When only Markdown under `docs/` changes and the
 only affected tests read CLI and MCP examples at runtime, the merge check
 skips their build. The safety filter would exclude both after compilation.
 Other readers and mixed changes retain normal selection. Scheduled master CI runs
@@ -132,8 +142,8 @@ path from a second terminal to read the conversation, or open the printed web
 address. Reuse `"$dev_root"` to keep the archive and inputs across restarts. The printed `archive:` line is the archive the started daemon reports serving. The root's `config/polylogue/polylogue.toml` is written only when missing; if one already there sends the daemon to another archive, a `note:` line under it says which file, why, and the `archive = ` line that serves the root's own.
 Omit `--root` for a temporary archive removed on shutdown. The sandbox passes
 through `PATH`, clears the rest of the inherited environment, and sets
-`HOME`, the XDG directories and `TMPDIR` under the root. It chooses a free
-web port. Use a fresh root and the printed CLI to keep source discovery and
+`HOME`, the XDG directories and `TMPDIR` under the root. The daemon binds an ephemeral
+loopback port and reports its URL in the banner and `runtime.json`. Use a fresh root and the printed CLI to keep source discovery and
 client requests within the temporary deployment. The
 `cargo_xtask_run_serves_its_scratch_archive_and_stops_with_its_daemon`
 scenario exercises this launcher with `--binary` and a parent environment
@@ -218,7 +228,15 @@ samply load "$run_directory/profile.json.gz-0"
 
 Under perf, the run then folds each `perf.data-N` through `perf script` into `perf.folded-N` beside it: one line per distinct stack, outermost frame first, led by the kind of daemon thread that ran it (`parse` for `polylogue-parse-3`, `main` for the main thread), then its sample count, the input flame-graph tools take. `perf-hot.json` gives each kind of thread its share of the samples and its twenty hottest frames, by own samples and by samples anywhere on the stack. The daemon names its threads for the stage they run, so this is where each phase spends its CPU; the command prints it after the run's figures. When the tool is not on `PATH`, or `kernel.perf_event_paranoid` is above what it needs, the command refuses with that reason before anything runs and writes nothing.
 
-Profiling uses the host programs `perf`, `samply` and `sqlite3_analyzer` on `PATH` (table and index sizes of a kept archive's databases). At `perf_event_paranoid` 2, `--tool perf` records user-space cycles and user call chains for the daemon it launches. Samply needs 1 or lower. Kernel stacks and time spent off the CPU need a lower setting or `sudo` for that run. In hosted runs use the matching unstripped binary or matching build-ID debug output. Compare CPU stacks with the daemon's own phase times and the unit's I/O accounting, so time spent waiting for storage is visible.
+Profiling uses the host programs `perf`, `samply` and `sqlite3_analyzer` on `PATH` (table and index sizes of a kept archive's databases). At `perf_event_paranoid` 2, `--tool perf` records user-space cycles and user call chains for the daemon it launches. Samply needs 1 or lower. Recording where threads wait (`--blocked`) needs 1 or lower too. In hosted runs use the matching unstripped binary or matching build-ID debug output. Compare CPU stacks with the daemon's own phase times and the unit's I/O accounting, so time spent waiting for storage is visible.
+
+**Blocked time.** `bench profile --tool perf --blocked WORKLOAD` also records each time a thread leaves a CPU, with its stack, and when it runs again. `perf.blocked-N` holds the microseconds each stack waited, and `perf-blocked.json` gives each kind of thread its CPU samples beside its blocked seconds, what they waited for (sleep, lock or queue, storage, poll, pipe or socket, told from the kernel's frames) and the functions that waited longest. A thread taken off while it could go on is counted as preempted, not blocked. The time after a wake-up until the thread runs belongs to the wait. A worker without work waits for its queue, so read a long wait together with its function. `lost_records` above 0 means that some waits are missing.
+
+**Heap.** `bench profile --tool heaptrack WORKLOAD` writes the allocations (`heap.allocations-N`, calls) and the bytes held at the peak and left at the end (`heap.peak-N`, `heap.leaked-N`) by stack. The program's own allocator, mimalloc, is invisible to heaptrack, so the command refuses a normal build. Add `--no-default-features` to the build command above. Such a build allocates through the system: compare it with another one of its kind, not with the shipped program.
+
+Before `--blocked` or heaptrack records the workload, it records a small planted program, and refuses to go on unless the program's sleep shows as blocked and not as CPU, its loop as CPU, and the memory it holds as held.
+
+`cargo xtask bench profile-diff RUN_DIR_A RUN_DIR_B` compares the folded stacks of two profiled runs of the same work: CPU samples, blocked time, allocations and heap by function and kind of thread, the largest difference first. Function names are compared without the hash a build adds. A run whose stacks name no function of the product is refused.
 
 Normal journal priorities are error, warning and information. Set `POLYLOGUE_LOG_PERFORMANCE=1` on the process to add a debug-priority record each time the loop goes idle after working, was slow or failed. The record gives the outcome, phase times, work counts and archive writes. It stays out of the recent events returned by `status` and includes no file names or conversation text. With it on, the daemon also records every finite read it answers, not only the slow ones ([operations](operations.md#latency-classes-and-deadlines)): the operation, the time and the SQLite steps, which `cargo xtask bench readers` reads to give each reader call its cost, and its six costliest statements: steps, steps in full table scans, sorts, runs and time, with the statement's text (never its bound values) cut to 240 characters.
 

@@ -28,9 +28,9 @@ impl Archive {
              FROM observation o JOIN input i ON i.id=o.input
              JOIN revision r ON r.input=o.input AND r.number=o.revision
              JOIN extent e ON e.input=r.input AND e.chain=r.chain
-                          AND e.chain_offset=coalesce((SELECT max(prev.length) FROM revision prev
+                          AND e.chain_offset=coalesce((SELECT prev.length FROM revision prev
                               WHERE prev.input=r.input AND prev.chain=r.chain
-                                AND prev.number<r.number),0)
+                                AND prev.number<r.number ORDER BY prev.number DESC LIMIT 1),0)
              WHERE o.machine=?1 AND o.path_bytes=?2 AND o.input=?3 AND i.origin=?4
                AND e.length=r.length-e.chain_offset AND e.blob_offset=0",
             )?

@@ -196,7 +196,7 @@ pub fn daily(
     let mut stmt = reader.conn()?.prepare(&format!(
         "SELECT m.at, {expr}, m.session_pk, ({missing}) FROM {from} WHERE m.at IS NOT NULL AND {known_rows} AND {cond}"
     ))?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(params), |r| {
+    let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |r| {
         <(i64, i64, i64, bool)>::try_from(r)
     })?;
     for row in rows {
@@ -337,7 +337,9 @@ pub fn rhythm(reader: &Reader<'_>, selection: &Selection, day: &DaySetting) -> R
            AND m.prompt_kind = 'prose' AND {} AND {cond}",
         session_sql::own_messages("m", None)
     ))?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(params), |r| r.get::<_, i64>(0))?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |r| {
+        r.get::<_, i64>(0)
+    })?;
     let zone = day.zone();
     let mut grid = [[0u64; 24]; 7];
     let mut prompts = 0;

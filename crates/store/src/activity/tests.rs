@@ -408,3 +408,83 @@ fn writer_profile_plans_unbound_statements_without_executing_writes() {
     assert_eq!(kept, "kept");
     assert!(statements::explain(&conn, "SELECT * FROM absent").is_err());
 }
+
+/// Each statement is counted under what the writer was doing, with the rows
+/// it gave and changed, and all of them make up the thread's own total.
+#[test]
+fn a_profile_counts_a_statement_under_each_operation_that_ran_it() {
+    enable_writer_profile();
+    const READ: &str = "SELECT k FROM sample WHERE v=?1";
+    let total = std::thread::Builder::new()
+        .name(crate::writer::WRITER_THREAD.into())
+        .spawn(|| {
+            let conn = rusqlite::Connection::open_in_memory().unwrap();
+            trace_statements(&conn, Connection::Writer);
+            let read = |value: &str| {
+                let mut statement = conn.prepare_cached(READ).unwrap();
+                let rows = statement.query_map([value], |row| row.get::<_, i64>(0));
+                rows.unwrap().count()
+            };
+            {
+                let _outer: crate::activity::ActivityGuard =
+                    doing_on("filling", "a private subject");
+                let _inner: crate::activity::ActivityGuard = doing("rows");
+                conn.execute_batch(
+                    "CREATE TABLE sample(k INTEGER PRIMARY KEY, v TEXT);
+                     INSERT INTO sample(v) VALUES ('a'),('a'),('b');",
+                )
+                .unwrap();
+                assert_eq!((read("a"), read("b")), (2, 1));
+            }
+            let _reading: crate::activity::ActivityGuard = doing("reading");
+            assert_eq!(read("a"), 2);
+            conn.execute("DELETE FROM sample WHERE v='a'", []).unwrap();
+            statements::explain_pending(&conn);
+            writer_statements()
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    let profile = writer_profile();
+    let found = |sql: &str, operation: &str| {
+        let mut rows = profile
+            .statements
+            .iter()
+            .filter(|row| row.sql.contains(sql) && row.operation == operation);
+        let row = rows
+            .next()
+            .unwrap_or_else(|| panic!("{sql} in {operation}"));
+        assert!(rows.next().is_none(), "{sql} in {operation} stands twice");
+        row
+    };
+    let counts = |row: &WriterStatement| (row.executions, row.rows_returned, row.rows_changed);
+    assert_eq!(counts(found(READ, "filling / rows")), (2, 3, 0));
+    assert_eq!(counts(found(READ, "reading")), (1, 2, 0));
+    assert_eq!(counts(found("INSERT", "filling / rows")), (1, 0, 3));
+    assert_eq!(counts(found("DELETE", "reading")), (1, 0, 2));
+    for row in &profile.statements {
+        let site = row.call_site.as_deref().unwrap_or_default();
+        assert!(!site.contains("/home") && !site.contains(".rs"), "{site}");
+        assert!(row.plan.is_some() || row.plan_error.is_some(), "{row:?}");
+    }
+    let steps: u64 = profile.statements.iter().map(|row| row.vm_steps).sum();
+    assert_eq!((steps, profile.vm_steps), (total.vm_steps, total.vm_steps));
+    let written = serde_json::to_string(&profile).unwrap();
+    assert!(!written.contains("a private subject"));
+}
+
+#[test]
+fn a_call_site_is_the_innermost_product_function_without_its_place() {
+    let printed = "   0: polylogue_store::activity::statements::started
+             at /build/source/crates/store/src/activity/statements.rs:190:13
+   1: rusqlite::statement::Statement::step
+   2: <polylogue_store::unit::Unit as core::ops::Deref>::deref::h0123456789abcdef
+             at /build/source/crates/store/src/unit.rs:10:5
+   3: polylogue_store::writer::run
+";
+    assert_eq!(
+        statements::call_site(printed).as_deref(),
+        Some("<polylogue_store::unit::Unit as core::ops::Deref>::deref")
+    );
+    assert_eq!(statements::call_site("   0: <unknown>\n   1: main\n"), None);
+}

@@ -85,6 +85,45 @@ fn tides() -> TestDaemon {
 }
 
 #[test]
+fn a_changed_study_restarts_at_the_first_page_of_its_new_outline() {
+    use crate::test_answers::{read, refusal};
+    let d = tides();
+    let study = "study:morrow/tides";
+    let claim = |id, text: &str| note(&d, id, study, json!({"text":text,"as":"claim"}));
+    claim("moon", "The moon moves it");
+    let first = |id: &str| {
+        read(
+            Call::new(
+                "rows",
+                json!({
+                    "selection":study, "steps":[{"verb":"read","budget":1}]
+                }),
+            )
+            .id(id)
+            .answer(&d.daemon),
+        )
+    };
+    let next = first("before").document.footer.next.unwrap().request;
+    claim("wind", "Wind also matters");
+    let error = refusal(Call::from_request(&next).answer(&d.daemon));
+    assert_eq!(error.code.as_deref(), Some("stale_cursor"));
+    let Some(command_surface::Suggestion::Request(restart)) = error.suggestion() else {
+        panic!("{error:?}")
+    };
+    assert_ne!(restart.request_id, next.request_id);
+    assert_eq!(restart.arguments["selection"], study);
+    assert!(restart.arguments["steps"][0]["cursor"].is_null());
+    assert_eq!(restart.arguments["steps"][0]["budget"], 1);
+    let restarted = read(Call::from_request(restart).answer(&d.daemon));
+    let current = first("after");
+    assert_eq!(
+        restarted.document.header.figures,
+        current.document.header.figures
+    );
+    assert_eq!(restarted.document.items, current.document.items);
+}
+
+#[test]
 fn a_note_on_a_study_or_on_a_record_in_it_belongs_to_the_study() {
     let d = tides();
     let claim = note(

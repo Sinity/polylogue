@@ -1,5 +1,5 @@
 //! Query-language behavior over the archive built through the real loop.
-use polylogue_store::query::{Options, Param, QueryError, compile};
+use polylogue_store::query::{Options, QueryError, compile};
 use polylogue_store::{Reader, SqlValue};
 use polylogue_testkit::short;
 use serde_json::{Value, json};
@@ -28,16 +28,6 @@ fn options() -> Options {
         fields: vec![],
         conversation_session: None,
     }
-}
-fn values(params: &[Param]) -> Vec<SqlValue> {
-    params
-        .iter()
-        .map(|p| match p {
-            Param::Int(n) => SqlValue::Int(*n),
-            Param::Real(n) => SqlValue::Real(*n),
-            Param::Text(s) => SqlValue::Text(s.clone()),
-        })
-        .collect()
 }
 fn run(reader: &Reader<'_>, text: &str) -> Result<Value, QueryError> {
     let program = compile(text, &options())?;
@@ -393,7 +383,7 @@ fn every_sort_key_holding_bytes_is_declared_as_bytes(pool: &polylogue_store::Rea
                 checked += 1;
                 continue;
             }
-            let mut params = values(&program.params);
+            let mut params = program.params.clone();
             // The page's row limit.
             params.push(SqlValue::Int(i64::MAX));
             let rows = reader
