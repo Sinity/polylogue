@@ -99,6 +99,15 @@ fn a_failed_parse_leaves_reads_ok_and_status_names_it_with_its_origin() {
             && problem.contains("generated-broken.jsonl: panicked: injected panic at parse"),
         "{problem}"
     );
+    assert!(
+        value["origins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["origin"] == "claude-code"
+                && row["state"] == "stalled"
+                && row["reason"] == "parse_failed")
+    );
     // Counted as a failed file with its stored bytes, never as pending work.
     let counts = value["files"]["counts"].as_array().unwrap();
     assert!(

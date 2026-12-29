@@ -798,7 +798,11 @@ fn fill_from_snapshot(
         Ok(origins) => {
             for origin in origins
                 .iter()
-                .filter(|o| matches!(o.state.as_str(), "degraded" | "stalled"))
+                // file_problems already names the failed files and the cause.
+                .filter(|o| {
+                    matches!(o.state.as_str(), "degraded" | "stalled")
+                        && o.reason.as_deref() != Some("parse_failed")
+                })
             {
                 problems.push(format!(
                     "{} {} ({})",

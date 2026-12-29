@@ -283,7 +283,7 @@ The JSON reply carries the same: `caught_up` (true once actionable work for ever
 
 The source section and `polylogue sources` use the same coverage rows. `newest` is the latest admitted observation in the index, rounded down to the minute. It survives restarts. `newest_active` is transcript activity and can be much older. A read can cover only a prefix. `files` counts stored chains and `bytes` their lengths. While `files.counting` is true these totals can still grow as the index takes in earlier commits. Each root names its machine and last walk time. Unrecognized counts describe the shared root, with the patterns that matched no reader. Do not sum them across origins that share a directory.
 
-A capture within the last hour gives `capturing`, otherwise `quiet`. Missing or unreadable roots give `unavailable`. Watch failures include the retry time. A failed parse, incomplete walk or failed watch gives `stalled`. A parsed transcript input in the newest minute with no messages gives `degraded` with `no_messages`. These states describe the evidence here. Even an empty queue cannot establish complete provider history.
+A capture within the last hour gives `capturing`, otherwise `quiet`. Missing or unreadable roots give `unavailable`. Watch failures include the retry time. A failed parse, incomplete walk or failed watch gives `stalled`. A parsed transcript input in the newest minute with no messages gives `degraded` with `no_messages`. An input that only supplies metadata for another origin’s sessions does not count as a transcript. A source with `parse_failed` has the details in the file problems. These states describe the evidence here. Even an empty queue cannot establish complete provider history.
 
 ### Stages and time left
 

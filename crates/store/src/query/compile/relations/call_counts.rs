@@ -103,8 +103,10 @@ impl Compiler<'_> {
                 })
             )
         });
-        // The ordinary time index leads when no tool keys can rule out a session.
-        if (!window.is_empty() && tools.is_empty())
+        // A failure narrowed to a tool can seek the sparse failure index.
+        // Without tool keys, let the ordinary time index lead a window.
+        if (!errors.is_empty() && !tools.is_empty())
+            || (!window.is_empty() && tools.is_empty())
             || !sessions.iter().all(|filter| on_session(filter))
         {
             return None;

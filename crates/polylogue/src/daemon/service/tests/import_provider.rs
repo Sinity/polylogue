@@ -17,16 +17,20 @@ fn import_provider_distinguishes_no_poll_from_an_idle_extension() {
     let d = test_daemon::start("import provider");
     let start = import(&d, json!({"paths":["chatgpt"]}));
     assert!(crate::protocol::notes(&start).any(|line| line.contains("No browser extension")));
+    let problems = json!([
+        {"at":"2026-03-01T10:00:00Z","text":"File delivery interrupted"},
+        {"at":"2026-03-01T10:01:00Z","text":"Capture paused"}
+    ]);
     let poll = Call::new(
         "internal import claim",
-        json!({"by":"browser-a","revision":"build-a","problems":2}),
+        json!({"by":"browser-a","revision":"build-a","problems":problems}),
     );
     crate::test_answers::ok(poll.answer(&d.daemon));
     claim(&d, "browser-b");
     let answer = Call::new("status", json!({})).answer(&d.daemon);
     let status = &answer.value().unwrap()["extensions"];
     assert_eq!(status["browser-a"]["revision"], "build-a");
-    assert_eq!(status["browser-a"]["problems"], 2);
+    assert_eq!(status["browser-a"]["problems"], problems);
     assert!(status["browser-b"]["at_ms"].is_number());
     let again = import(&d, json!({"paths":["chatgpt"]}));
     assert!(!crate::protocol::notes(&again).any(|line| line.contains("No browser extension")));

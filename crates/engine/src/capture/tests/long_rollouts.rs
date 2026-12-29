@@ -184,6 +184,21 @@ fn continuous_appends_compare_the_end_until_the_first_ones_time_comes() {
 }
 
 #[test]
+fn a_partial_record_longer_than_the_tail_starts_before_the_comparison() {
+    let mut long = Long::stored();
+    let record = answer("partial", &"x".repeat(8192));
+    let (beginning, remainder) = record.split_at(record.len() - 10);
+    long.append(beginning);
+    long.pass();
+    long.append(remainder);
+    let work = long.pass();
+    assert_eq!(work.file_capture.provider_prefix_bytes, END);
+    assert!(work.prefix_bytes_by_origin["codex"] > END);
+    assert_eq!(long.chains(), 1);
+    assert!(long.holds_the_file());
+}
+
+#[test]
 fn a_long_rollout_at_rest_is_compared_whole_without_an_event() {
     let mut long = Long::stored();
     long.append(&answer("a0", "one"));

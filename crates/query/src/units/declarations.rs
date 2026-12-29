@@ -779,7 +779,7 @@ macro_rules! polylogue_unit_declarations {
                 relations: [],
                 store: {
                     from: Expr::Fn(sources_from),
-                    key: "{r}.name",
+                    key: "{r}.pk",
                     time: "{r}.newest",
                     newest_first: false,
                     session_order: false,
