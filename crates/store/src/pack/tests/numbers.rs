@@ -7,7 +7,7 @@ use polylogue_model::BlobHash;
 const STILL: i64 = 1_790_000_000_000;
 
 /// An archive that records under `id`.
-fn recording_as(id: &str) -> WriterArchive {
+pub(super) fn recording_as(id: &str) -> WriterArchive {
     let w = WriterArchive::new();
     let db = Connection::open(w.archive.paths().inputs_db()).unwrap();
     db.execute("UPDATE recorder SET id = ?1 WHERE pk = 1", [id])
