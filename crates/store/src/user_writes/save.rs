@@ -79,14 +79,13 @@ pub(super) fn withdrawal_targets(
     Ok(all)
 }
 
-pub(super) fn apply(
+pub(super) fn resolve(
     conn: &Connection,
     save: &polylogue_model::user::Save,
     context: WriteContext<'_>,
     resolve: &mut SavedResolver<'_>,
 ) -> Result<(SaveReport, polylogue_model::authored::SavedResult)> {
     let request = context.request;
-    let counter = context.counter;
     if save.name.is_none() && save.watch.is_some() {
         return Err(Reason::WatchNeedsName {}.into());
     }
@@ -255,13 +254,14 @@ pub(super) fn apply(
         id: request.id.clone(),
         name: save.name.clone(),
         query: save.query.clone(),
-        ran_at: polylogue_model::Timestamp::from_unix_ms(request.at.unix_ms())
-            .expect("a stored millisecond timestamp remains representable"),
+        ran_at: stored_time(request.at),
         read_position: save.read_position.clone(),
         rows_json: save.rows_json.clone(),
         origin: save.origin.clone(),
     };
-    let rows = crate::authored_records::insert_saved_result(conn, &kept, counter)?;
+    let rows = crate::selection::decode_saved_result_body(&kept.id, &kept.rows_json)?
+        .rows
+        .len() as u64;
     Ok((
         SaveReport {
             request: request.id.clone(),

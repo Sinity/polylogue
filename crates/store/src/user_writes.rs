@@ -1,7 +1,9 @@
-//! The authored writer applies each new request in one transaction. An
-//! assertion can refer to earlier assertions in the same request. Immutable
-//! questions needed by these facts go to the independent query writer before
-//! the authored transaction commits.
+//! The authored writer applies each new request in one transaction: it
+//! resolves what the request changes, then stores that change with the request
+//! ([`crate::authored_records::commit`]). An assertion can refer to earlier
+//! assertions in the same request, so annotations alone are stored as each is
+//! resolved. Immutable questions needed by these facts go to the independent
+//! query writer before the authored transaction commits.
 //!
 //! Every write carries a client request ID. The same ID with the same
 //! intent writes nothing and returns what the first write created; the
@@ -415,16 +417,20 @@ impl MailRequest {
     }
 }
 
+/// A request's time as the rows it makes store it, in Unix milliseconds. The
+/// request itself keeps its full timestamp and retry identity.
+pub(crate) fn stored_time(at: polylogue_model::Timestamp) -> polylogue_model::Timestamp {
+    polylogue_model::Timestamp::from_unix_ms(at.unix_ms())
+        .expect("a stored millisecond timestamp remains representable")
+}
+
 /// The deliveries a request carries whole, with the events it records on
 /// them. They need no target selection and no readback to fix their effect.
 pub(crate) fn literal_deliveries(
     r: &UserRequest,
 ) -> Vec<polylogue_model::authored::DeliveryChange> {
     use polylogue_model::authored::{DeliveryChange, DeliveryEvent, DeliveryFacts, DeliveryRecord};
-    // Delivery rows and their results store Unix milliseconds;
-    // the original request keeps its full timestamp and retry identity.
-    let at = polylogue_model::Timestamp::from_unix_ms(r.at.unix_ms())
-        .expect("a stored millisecond timestamp remains representable");
+    let at = stored_time(r.at);
     let change =
         |id: String, delivery: &polylogue_model::user::Delivery, added_events| DeliveryChange {
             delivery: DeliveryRecord {
@@ -471,31 +477,21 @@ pub(crate) fn apply_resolving(
     seq: i64,
     preparation: Preparation<'_>,
 ) -> Result<WriteResult> {
-    let advancing_seen = if let UserWrite::MarkSeen { marks } = &r.write {
-        let marks = crate::annotations::seen::advancing(
-            tx,
-            original,
-            &r.authorship.author.to_string(),
-            marks,
-        )?;
-        if marks.is_empty() {
-            return Ok(WriteResult {
-                outcome: UserOutcome {
-                    id: r.id.clone(),
-                    repeat: true,
-                },
-                save: None,
-                written: Vec::new(),
-                already: Vec::new(),
-                unrevised: None,
-            });
-        }
-        Some(marks)
-    } else {
-        None
-    };
+    let prepared = resolve(tx, original, r, seq, preparation)?;
+    crate::authored_records::commit(tx, &prepared, seq)?;
+    WriteResult::recorded(&prepared, prepared.outcome.clone())
+}
+
+/// What the request changes, decided against the records `tx` holds. Nothing
+/// but its annotations is stored yet.
+fn resolve(
+    tx: &rusqlite::Connection,
+    original: &rusqlite::Connection,
+    r: &UserRequest,
+    seq: i64,
+    preparation: Preparation<'_>,
+) -> Result<PreparedRequest> {
     let at = r.at.unix_ms();
-    let mode = polylogue_model::settings::SettingMode::Standalone;
     let hash = |reference: &polylogue_model::Reference| {
         if !reference.holds_text() {
             return Ok(None);
@@ -515,12 +511,6 @@ pub(crate) fn apply_resolving(
     let reading = |reference: &polylogue_model::Reference| {
         crate::reference::reading_version(original, reference)
     };
-    let reused_page = preparation.reused_page;
-    let mut effect = AuthoredEffect {
-        deliveries: literal_deliveries(r),
-        ..AuthoredEffect::default()
-    };
-    crate::authored_records::insert_new_deliveries(tx, &effect.deliveries, seq)?;
     let mut saved = preparation.saved;
     let mut resolve_saved = |input: crate::annotations::SavedInput<'_>| {
         saved
@@ -531,6 +521,17 @@ pub(crate) fn apply_resolving(
             })?
             .resolve(input)
     };
+    let mut accepted = r.clone();
+    let mut effect = AuthoredEffect {
+        deliveries: literal_deliveries(r),
+        ..AuthoredEffect::default()
+    };
+    for change in &effect.deliveries {
+        // This request makes the IDs, so a stored one is another request's.
+        if crate::authored_records::delivery_stored(tx, &change.delivery)? {
+            return Err(StoreError::Conflict(change.delivery.id.clone()));
+        }
+    }
     let context = crate::annotations::WriteContext {
         request: r,
         counter: seq,
@@ -540,25 +541,30 @@ pub(crate) fn apply_resolving(
         },
         quote: &quote,
         reading: &reading,
-        mode,
         facts: &mut effect.annotations,
-        reused_page,
+        reused_page: preparation.reused_page,
     };
-    let mut save_outcomes = None;
+    let own = || UserOutcome {
+        id: r.id.clone(),
+        repeat: false,
+    };
+    let of = |id: &str| UserOutcome {
+        id: id.to_owned(),
+        repeat: false,
+    };
     let outcome = match &r.write {
-        UserWrite::MarkSeen { .. } => {
-            let statements = advancing_seen
-                .as_ref()
-                .expect("seen marks prepared")
-                .iter()
+        UserWrite::MarkSeen { marks } => {
+            let author = r.authorship.author.to_string();
+            let statements = crate::annotations::seen::advancing(tx, original, &author, marks)?
+                .into_iter()
                 .map(|mark| {
                     Ok(polylogue_model::annotation::NewAnnotation {
                         kind: polylogue_model::annotation::AnnotationKind::Seen,
-                        key: Some(mark.target.clone()),
+                        key: Some(mark.target),
                         value: Some(serde_json::to_value(
                             polylogue_model::annotation::values::Seen {
                                 position: polylogue_model::annotation::values::SeenPosition {
-                                    item: mark.item.clone(),
+                                    item: mark.item,
                                     at: mark.at.to_string(),
                                 },
                             },
@@ -568,24 +574,27 @@ pub(crate) fn apply_resolving(
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            crate::annotations::write_preparing(tx, &statements, context, &mut resolve_saved)
+            if statements.is_empty() {
+                // The writer rolls this back.
+                UserOutcome {
+                    repeat: true,
+                    ..own()
+                }
+            } else {
+                crate::annotations::write_preparing(tx, &statements, context, &mut resolve_saved)?
+            }
         }
-
         UserWrite::Save(selected) => {
-            let (report, kept) = save::apply(tx, selected, context, &mut resolve_saved)?;
-            save_outcomes = Some(report);
+            let (report, kept) = save::resolve(tx, selected, context, &mut resolve_saved)?;
+            if let UserWrite::Save(save) = &mut accepted.write {
+                save.outcomes = Some(report);
+            }
             effect.saved_rows.push(kept);
-            Ok(UserOutcome {
-                id: r.id.clone(),
-                repeat: false,
-            })
+            own()
         }
-        UserWrite::ResolveLine { .. } => Ok(UserOutcome {
-            id: r.id.clone(),
-            repeat: false,
-        }),
+        UserWrite::ResolveLine { .. } | UserWrite::Deliver(_) | UserWrite::Delivered(_) => own(),
         UserWrite::Assert { annotations } => {
-            crate::annotations::write_preparing(tx, annotations, context, &mut resolve_saved)
+            crate::annotations::write_preparing(tx, annotations, context, &mut resolve_saved)?
         }
         UserWrite::AssertQuery {
             annotation,
@@ -626,10 +635,7 @@ pub(crate) fn apply_resolving(
                 statements.push(statement);
             }
             if statements.is_empty() {
-                Ok(UserOutcome {
-                    id: r.id.clone(),
-                    repeat: false,
-                })
+                own()
             } else {
                 let mut outcome = crate::annotations::write_preparing(
                     tx,
@@ -641,7 +647,7 @@ pub(crate) fn apply_resolving(
                     // Every tag can already exist while this request is new.
                     outcome.repeat = false;
                 }
-                Ok(outcome)
+                outcome
             }
         }
         UserWrite::ReviseAnnotations {
@@ -657,7 +663,7 @@ pub(crate) fn apply_resolving(
             additions,
             context,
             &mut resolve_saved,
-        ),
+        )?,
         UserWrite::WithdrawAnnotations { targets, reason } => {
             use polylogue_model::annotation::{
                 AnnotationKind, LinkRole, NewAnnotation, NewAnnotationLink,
@@ -678,23 +684,26 @@ pub(crate) fn apply_resolving(
                     })
                     .collect(),
             };
-            crate::annotations::write_preparing(tx, &[statement], context, &mut resolve_saved)
+            crate::annotations::write_preparing(tx, &[statement], context, &mut resolve_saved)?
         }
-        UserWrite::NoticeCommit(commit) => crate::notices::write(tx, r, commit, seq),
-        UserWrite::Alternate { alternate } => crate::alternates::write(tx, r, alternate, seq),
+        UserWrite::NoticeCommit(commit) => {
+            effect = crate::notices::resolve(tx, r, commit)?;
+            own()
+        }
+        UserWrite::Alternate { alternate } => {
+            let (id, alternates) = crate::alternates::resolve(tx, r, alternate, seq)?;
+            effect.alternates = alternates;
+            of(&id)
+        }
         UserWrite::Send { deliveries, .. } if deliveries.is_empty() => {
-            Err(StoreError::Invalid("a message needs a recipient".into()))
+            return Err(StoreError::Invalid("a message needs a recipient".into()));
         }
         UserWrite::Send { message, .. } => crate::annotations::write_preparing(
             tx,
             std::slice::from_ref(&**message),
             context,
             &mut resolve_saved,
-        ),
-        UserWrite::Deliver(_) | UserWrite::Delivered(_) => Ok(UserOutcome {
-            id: r.id.clone(),
-            repeat: false,
-        }),
+        )?,
         UserWrite::DeliveryEvent {
             delivery,
             outcome,
@@ -702,43 +711,36 @@ pub(crate) fn apply_resolving(
             reason,
             detail,
         } => {
-            let known: bool = tx
-                .prepare_cached("SELECT 1 FROM authored.delivery WHERE id = ?1")?
-                .exists([delivery])?;
-            if !known {
-                return Err(StoreError::NotFound(format!("delivery {delivery}")));
-            }
-            crate::authored_records::insert_delivery_event(
-                tx,
-                delivery,
-                &polylogue_model::authored::DeliveryEvent {
-                    request: r.id.clone(),
-                    at: r.at,
-                    facts: polylogue_model::authored::DeliveryFacts {
-                        outcome: *outcome,
-                        channel: *channel,
-                        reason: reason.clone(),
-                        detail: detail.clone(),
-                        chat: None,
-                    },
-                },
-                seq,
-            )?;
-            Ok(UserOutcome {
-                id: delivery.clone(),
-                repeat: false,
-            })
+            let known = crate::authored_records::prepared_delivery(tx, delivery)?
+                .ok_or_else(|| StoreError::NotFound(format!("delivery {delivery}")))?;
+            effect
+                .deliveries
+                .push(polylogue_model::authored::DeliveryChange {
+                    delivery: known,
+                    added_events: vec![polylogue_model::authored::DeliveryEvent {
+                        request: r.id.clone(),
+                        at: stored_time(r.at),
+                        facts: polylogue_model::authored::DeliveryFacts {
+                            outcome: *outcome,
+                            channel: *channel,
+                            reason: reason.clone(),
+                            detail: detail.clone(),
+                            chat: None,
+                        },
+                    }],
+                });
+            of(delivery)
         }
-        UserWrite::ChatClaim { by } => Ok(UserOutcome {
-            id: crate::chat_turns::claim(tx, by, seq, r)?,
-            repeat: false,
-        }),
+        UserWrite::ChatClaim { by } => {
+            let change = crate::chat_turns::claim(tx, by, r)?;
+            let outcome = of(&change.delivery.id);
+            effect.deliveries.push(change);
+            outcome
+        }
         UserWrite::ChatUpdate { delivery, .. } => {
-            crate::chat_turns::report(tx, r, seq, preparation.submission)?;
-            Ok(UserOutcome {
-                id: delivery.clone(),
-                repeat: false,
-            })
+            let change = crate::chat_turns::report(tx, r, preparation.submission)?;
+            effect.deliveries.push(change);
+            of(delivery)
         }
         UserWrite::ChatDecide {
             delivery,
@@ -746,11 +748,10 @@ pub(crate) fn apply_resolving(
             by,
             detail,
         } => {
-            crate::chat_turns::decide(tx, delivery, *approve, by, detail.as_deref(), seq, r)?;
-            Ok(UserOutcome {
-                id: delivery.clone(),
-                repeat: false,
-            })
+            let change =
+                crate::chat_turns::decide(tx, delivery, *approve, by, detail.as_deref(), r)?;
+            effect.deliveries.push(change);
+            of(delivery)
         }
         UserWrite::ChatDecideConversation {
             session,
@@ -758,45 +759,46 @@ pub(crate) fn apply_resolving(
             by,
             detail,
         } => {
-            let held = crate::chat_turns::held_turn(tx, session, at)?;
-            crate::chat_turns::decide(tx, &held.id, *approve, by, detail.as_deref(), seq, r)?;
-            Ok(UserOutcome {
-                id: held.id,
-                repeat: false,
-            })
+            let held = crate::chat_turns::held_turn(tx, session, at)?.id;
+            let change = crate::chat_turns::decide(tx, &held, *approve, by, detail.as_deref(), r)?;
+            effect.deliveries.push(change);
+            of(&held)
         }
         UserWrite::ImportJobStart(new) => {
-            let id = crate::import_jobs::start(tx, new, at, seq, &r.id)?;
-            Ok(UserOutcome {
+            let (id, change) = crate::import_jobs::start(tx, new, at, &r.id)?;
+            effect.import_jobs.extend(change);
+            UserOutcome {
                 repeat: id != new.id,
                 id,
-            })
+            }
         }
-        UserWrite::ImportJobClaim { by, deferred } => Ok(UserOutcome {
-            id: crate::import_jobs::claim(tx, by, deferred, at, seq, &r.id)?,
-            repeat: false,
-        }),
+        UserWrite::ImportJobClaim { by, deferred } => {
+            let change = crate::import_jobs::claim(tx, by, deferred, at, &r.id)?;
+            let outcome = of(&change.job.id);
+            effect.import_jobs.push(change);
+            outcome
+        }
         UserWrite::ImportJobReport { job, by, report } => {
-            crate::import_jobs::report(tx, job, by, report, at, seq, &r.id)?;
-            Ok(UserOutcome {
-                id: job.clone(),
-                repeat: false,
-            })
+            let change = crate::import_jobs::report(tx, job, by, report, at, &r.id)?;
+            effect.import_jobs.push(change);
+            of(job)
         }
         UserWrite::ImportJobCancel { job } => {
-            crate::import_jobs::cancel(tx, job, at, seq, &r.id)?;
-            Ok(UserOutcome {
-                id: job.clone(),
-                repeat: false,
-            })
+            let change = crate::import_jobs::cancel(tx, job, at, &r.id)?;
+            effect.import_jobs.push(change);
+            of(job)
         }
         UserWrite::SetSetting {
             key,
             value,
             machine,
         } => {
-            let value = polylogue_model::settings::parse(key, value, mode)
-                .map_err(polylogue_model::Reason::from)?;
+            let value = polylogue_model::settings::parse(
+                key,
+                value,
+                polylogue_model::settings::SettingMode::Standalone,
+            )
+            .map_err(polylogue_model::Reason::from)?;
             let statement = polylogue_model::annotation::NewAnnotation {
                 kind: polylogue_model::annotation::AnnotationKind::Setting,
                 key: Some(key.clone()),
@@ -809,39 +811,17 @@ pub(crate) fn apply_resolving(
                 valid_until: None,
                 links: Vec::new(),
             };
-            crate::annotations::write_preparing(tx, &[statement], context, &mut resolve_saved)
+            crate::annotations::write_preparing(tx, &[statement], context, &mut resolve_saved)?
         }
-    }?;
+    };
     // Portable results have always ordered the facts by ID. Per-part
     // outcomes above use placement order, including skipped positions.
     effect.annotations.sort_unstable_by(|a, b| a.id.cmp(&b.id));
-    if !matches!(
-        r.write,
-        UserWrite::ResolveLine { .. }
-            | UserWrite::Assert { .. }
-            | UserWrite::AssertQuery { .. }
-            | UserWrite::Save(_)
-            | UserWrite::ReviseAnnotations { .. }
-            | UserWrite::WithdrawAnnotations { .. }
-            | UserWrite::SetSetting { .. }
-            | UserWrite::MarkSeen { .. }
-            | UserWrite::Send { .. }
-            | UserWrite::Deliver(_)
-            | UserWrite::Delivered(_)
-    ) {
-        effect = crate::authored_records::capture(tx, r, seq)?;
-    }
-    let mut accepted = r.clone();
-    if let UserWrite::Save(save) = &mut accepted.write {
-        save.outcomes = save_outcomes;
-    }
-    let prepared = PreparedRequest {
+    Ok(PreparedRequest {
         request: accepted,
         outcome,
         effect,
-    };
-    crate::authored_records::insert_request(tx, &prepared, seq)?;
-    WriteResult::recorded(&prepared, prepared.outcome.clone())
+    })
 }
 
 #[cfg(test)]

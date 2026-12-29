@@ -8,7 +8,6 @@ use authored::{Arrival, OnStale, Placed, Plan, Refusal, Refused, Write};
 use polylogue_model::Reason;
 use polylogue_model::{
     annotation::{AnnotationPatch, Change, NewAnnotation, NewAnnotationLink, values},
-    settings::SettingMode,
     user::{UserOutcome, UserRequest},
 };
 use std::collections::HashMap;
@@ -26,7 +25,6 @@ pub(crate) struct WriteContext<'a> {
     pub quote: &'a QuoteOf<'a>,
     /// The parser version of a cited message's text now.
     pub reading: &'a ReadingOf<'a>,
-    pub mode: SettingMode,
     pub facts: &'a mut Vec<AnnotationFact>,
     pub reused_page: Option<&'a str>,
 }
@@ -106,7 +104,6 @@ fn validate_value(
     request: &UserRequest,
     statement: &mut NewAnnotation,
     live_value: bool,
-    mode: SettingMode,
     saved: &mut SavedResolver<'_>,
     fields: &mut fields::Fields,
 ) -> Result<values::Value> {
@@ -118,7 +115,7 @@ fn validate_value(
             .resolve(
                 statement.key.as_deref().expect("setting key checked"),
                 &request.machine,
-                mode,
+                polylogue_model::settings::SettingMode::Standalone,
             )
             .map_err(Reason::from)?;
         statement.value = Some(serde_json::to_value(setting)?);
@@ -357,7 +354,6 @@ fn accept(
         pin,
         quote,
         reading,
-        mode,
         facts,
         reused_page,
     } = context;
@@ -411,7 +407,6 @@ fn accept(
             request,
             &mut statement,
             live_value,
-            mode,
             saved,
             &mut answered,
         )?;

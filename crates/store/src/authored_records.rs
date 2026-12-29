@@ -10,14 +10,15 @@ pub(crate) mod test_db;
 mod tests;
 #[cfg(test)]
 pub(crate) use records::declared_rows;
+#[cfg(test)]
+pub(crate) use records::insert_saved_result;
 pub(crate) use records::{
-    capture, delivery_events, insert_delivery, insert_delivery_event, insert_saved_result,
+    delivery_events, delivery_from, delivery_stored, known_delivery, prepared_delivery,
 };
-pub(crate) use records::{delivery_from, known_delivery};
 
 use crate::OptionExt as _;
 use crate::{Result, StoreError};
-use polylogue_model::authored::{AuthoredEffect, DeliveryChange, PreparedRequest};
+use polylogue_model::authored::{AuthoredEffect, PreparedRequest, RunsHere};
 use polylogue_model::user::{UserOutcome, UserRequest, UserWrite};
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -282,26 +283,10 @@ pub fn validate(prepared: &PreparedRequest) -> Result<()> {
     Ok(())
 }
 
-/// Inserts deliveries whose IDs this request makes: a known one is a conflict.
-pub(crate) fn insert_new_deliveries(
-    conn: &Connection,
-    changes: &[DeliveryChange],
-    counter: i64,
-) -> Result<()> {
-    for change in changes {
-        let id = &change.delivery.id;
-        if conn
-            .prepare_cached("SELECT 1 FROM authored.delivery WHERE id=?1")?
-            .exists([id])?
-        {
-            return Err(StoreError::Conflict(id.clone()));
-        }
-        insert_delivery(conn, &change.delivery, counter, false)?;
-        for event in &change.added_events {
-            insert_delivery_event(conn, id, event, counter)?;
-        }
-    }
-    Ok(())
+/// Stores a request resolved here with what it changed.
+pub(crate) fn commit(tx: &Connection, prepared: &PreparedRequest, counter: i64) -> Result<()> {
+    records::insert(tx, &prepared.effect, counter, RunsHere::Live)?;
+    insert_request(tx, prepared, counter)
 }
 
 /// Restores a request a bundle carried. Its records keep their author and
@@ -326,7 +311,7 @@ pub(crate) fn restore(
         return Ok(outcome);
     }
     validate(prepared)?;
-    records::restore(tx, &prepared.effect, counter)?;
+    records::insert(tx, &prepared.effect, counter, RunsHere::Historical)?;
     if let Some(receipts) = &prepared.effect.line_receipts {
         let mut native = prepared.clone();
         native.effect.line_receipts = None;
@@ -346,11 +331,7 @@ pub(crate) fn already_restored(conn: &Connection, prepared: &PreparedRequest) ->
     })
 }
 
-pub(crate) fn insert_request(
-    conn: &Connection,
-    prepared: &PreparedRequest,
-    counter: i64,
-) -> Result<()> {
+fn insert_request(conn: &Connection, prepared: &PreparedRequest, counter: i64) -> Result<()> {
     conn.execute("INSERT INTO authored.request(id,content_hash,created_at,request,outcome,effect,commit_number) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![prepared.request.id,&request_hash(&prepared.request)?[..],prepared.request.at.unix_ms(),pack(&prepared.request)?,pack(&prepared.outcome)?,pack(&prepared.effect)?,counter])?;
     Ok(())
 }

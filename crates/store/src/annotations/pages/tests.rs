@@ -333,3 +333,70 @@ fn a_bound_append_follows_its_root_through_name_reuse_and_refuses_withdrawal() {
     ));
     assert!(slots(&conn, "other").unwrap().is_empty());
 }
+
+/// Two edits of one page revision: the first commits, the second is told
+/// which revision is current. A retry adds nothing, and an archive restored
+/// from the accepted requests holds the same page and history.
+#[test]
+fn of_two_edits_to_one_page_revision_the_first_is_kept_and_restored() {
+    use crate::authored_records::{restore, stored_request};
+    use crate::fixture::authored::operator_request;
+    use crate::user_writes::tests::apply;
+    use polylogue_model::annotation::{AnnotationPatch, Change};
+    use polylogue_model::user::UserWrite;
+    let accept = |conn: &Connection, id: &str, write: UserWrite, seq| {
+        let tx = conn.unchecked_transaction().unwrap();
+        let outcome = apply(&tx, &operator_request(id.into(), write), seq)?;
+        tx.commit().unwrap();
+        Ok::<_, StoreError>(outcome)
+    };
+    let rename = |base: &str, name: &str| UserWrite::ReviseAnnotations {
+        bases: vec![RevisionReference::exact("page".into(), base.into())],
+        patch: AnnotationPatch {
+            key: Change::Set(name.into()),
+            ..AnnotationPatch::default()
+        },
+        patches: Vec::new(),
+        additions: Vec::new(),
+    };
+    let conn = archive(&[]);
+    let made = UserWrite::Assert {
+        annotations: vec![polylogue_model::page::default_page("draft")],
+    };
+    accept(&conn, "page", made, 1).unwrap();
+    accept(&conn, "left", rename("page", "left"), 2).unwrap();
+    let late = accept(&conn, "right", rename("page", "right"), 3);
+    assert!(
+        matches!(&late, Err(StoreError::Stale { current, .. })
+            if *current == ["annotation:page@left"]),
+        "{late:?}"
+    );
+    assert!(stored_request(&conn, "right").unwrap().is_none());
+    assert!(matches!(
+        accept(&conn, "absent", rename("never", "x"), 3),
+        Err(StoreError::NotFound(_))
+    ));
+    let again = accept(&conn, "left", rename("page", "left"), 4).unwrap();
+    assert!(again.repeat);
+    assert_eq!(again.id, "left");
+
+    let copy = archive(&[]);
+    for (id, seq) in [("left", 1), ("page", 2)] {
+        let tx = copy.unchecked_transaction().unwrap();
+        restore(&tx, &stored_request(&conn, id).unwrap().unwrap(), seq).unwrap();
+        tx.commit().unwrap();
+    }
+    let page = |conn: &Connection| {
+        let reference = RevisionReference {
+            root: "draft".into(),
+            revision: None,
+        };
+        let page = lookup(conn, &reference).unwrap().unwrap();
+        let first = get(conn, "page").unwrap().unwrap().fact;
+        (page.root, page.current.unwrap().fact, first)
+    };
+    let (root, current, _) = page(&conn);
+    assert_eq!(root, "page");
+    assert_eq!(current.key.as_deref(), Some("left"));
+    assert_eq!(page(&copy), page(&conn));
+}
