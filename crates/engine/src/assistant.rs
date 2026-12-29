@@ -80,9 +80,9 @@ impl Engine {
         };
         if let Some(stored) =
             self.archive
-                .assistant_event(&self.config.machine, &input, &event_id)?
+                .assistant_event(&self.config.machine, &input, &event_id, &self.blobs)?
         {
-            if stored.hash != hash {
+            if stored.bytes != bytes {
                 return Err(StoreError::Conflict(
                     "assistant attempt sequence already has different bytes".into(),
                 ));
@@ -125,7 +125,9 @@ impl Engine {
         let end = start
             .checked_add(bytes.len() as u64)
             .ok_or_else(|| StoreError::Invalid("assistant stream offset overflow".into()))?;
-        let body = self.archive.prepare_bytes(bytes.as_slice())?.into();
+        let body = self
+            .archive
+            .prepare_append(bytes.as_slice(), Some(end - start))?;
         let step = Store::new(
             polylogue_store::InputKey {
                 id: input.clone(),
@@ -166,11 +168,15 @@ impl Engine {
     ) -> polylogue_store::Result<EventKind> {
         let previous = self
             .archive
-            .assistant_event(&self.config.machine, input, event)?
+            .assistant_event(&self.config.machine, input, event, &self.blobs)?
             .ok_or_else(|| {
                 polylogue_store::StoreError::Conflict("assistant predecessor was not stored".into())
             })?;
-        let bytes = self.archive.assistant_frame_bytes(&previous, &self.blobs)?;
-        Ok(serde_json::from_slice::<Original>(&bytes)?.frame.event)
+        Ok(serde_json::from_slice::<Original>(&previous.bytes)?
+            .frame
+            .event)
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -431,13 +431,7 @@ impl FileWork {
             }
             let length = source.length - next.from;
             let bytes = source.bytes(next.from);
-            match self.file.named {
-                Named::Provider(_) => context.archive.prepare_append(bytes, Some(length)),
-                Named::Location { .. } => context
-                    .archive
-                    .prepare_expected(bytes, length)
-                    .map(PreparedBody::from),
-            }
+            context.archive.prepare_append(bytes, Some(length))
         })?;
         source.check()?;
         let length = next.from + body.len();
