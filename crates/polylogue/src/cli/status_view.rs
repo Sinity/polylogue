@@ -285,11 +285,9 @@ fn now(status: &Answer, view: &View<'_>) -> Vec<String> {
         if let Some(reached) = stage.reached {
             let date = view.date(reached.unix_ms());
             lines.push(view.dim(&match stage.name.as_str() {
-                stages::PARSING => format!("latest batch reached files observed on {date}"),
-                stages::SEARCH => format!(
-                    "searchable back to {date}; a search says when it may miss older matches"
-                ),
-                _ => format!("done back to {date}"),
+                stages::PARSING => format!("latest batch reached files dated {date}"),
+                stages::SEARCH => format!("latest batch reached texts dated {date}"),
+                _ => format!("latest batch reached {date}"),
             }));
         }
         if let Some(seconds) = stage.seconds_without_progress(view.now_ms)
