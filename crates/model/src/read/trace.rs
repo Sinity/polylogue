@@ -7,7 +7,6 @@ use serde::{Deserialize, Serialize};
 pub struct TraceCard {
     pub item: Reference,
     pub chain: Vec<TraceStep>,
-    pub missing: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -64,9 +63,21 @@ pub enum TraceStep {
         line_hash: BlobHash,
         patch_hash: BlobHash,
     },
+    /// The range is in the transcript. A projected range may address a
+    /// placeholder, not the bytes whose hash is shown.
+    Paste {
+        boundary: PasteBoundary,
+        span: Option<Reference>,
+        history: Option<TraceRange>,
+        hook: Option<String>,
+        cache: Option<TraceRange>,
+        cache_key: Option<String>,
+        body_hash: Option<BlobHash>,
+    },
     /// A verbatim occurrence in another indexed prose block.
     Occurrence {
         span: Reference,
+        body_hash: BlobHash,
         at_ms: Option<i64>,
     },
     /// The file revision named by a recorded read and the requested one-based line.
@@ -155,4 +166,22 @@ pub enum GitObservation {
         mode: String,
         blob: String,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TraceRange {
+    pub input: String,
+    pub chain: i64,
+    pub start: u64,
+    pub end: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PasteBoundary {
+    Exact,
+    Projected,
+    WholeMessageFallback,
+    HashOnly,
 }

@@ -858,7 +858,27 @@ pub(crate) fn trace_lines(card: &polylogue_model::read::TraceCard) -> Vec<String
                 text
             }
             TraceStep::MatchingWrite {call,result,session,written_by,path,line,line_hash,patch_hash} => format!("Matching write {call} in {session} ({written_by}), result {result}, {path} line {line}, line hash {line_hash}, patch hash {patch_hash} (origin unknown)"),
-            TraceStep::Occurrence {span,at_ms} => format!("Same text at {span}, recorded time {} (copy direction unknown)",at_ms.map_or_else(||"unknown".into(),|t|format!("{t} ms"))),
+            TraceStep::Paste {boundary,span,history,hook,cache,cache_key,body_hash} => {
+                use polylogue_model::read::PasteBoundary;
+                let label = match boundary {
+                    PasteBoundary::Exact => "exact",
+                    PasteBoundary::Projected => "projected",
+                    PasteBoundary::WholeMessageFallback => "whole message, boundaries unknown",
+                    PasteBoundary::HashOnly => "hash only, body unavailable",
+                };
+                let mut line = format!("Paste ({label})");
+                if let Some(span) = span { line.push_str(&format!(" at {span}")); }
+                if let Some(hash) = body_hash { line.push_str(&format!(", body b3:{hash}")); }
+                for (name, source) in [("history", history), ("cache", cache)] {
+                    if let Some(range) = source {
+                        line.push_str(&format!(", {name} {}, chain {}, bytes {}..{}",range.input,range.chain,range.start,range.end));
+                    }
+                }
+                if let Some(key) = cache_key { line.push_str(&format!(", cache key {key}")); }
+                if let Some(hook) = hook { line.push_str(&format!(", submitted at {hook}")); }
+                line
+            }
+            TraceStep::Occurrence {span,body_hash,at_ms} => format!("Same text (b3:{body_hash}) at {span}, recorded time {} (copy direction unknown)",at_ms.map_or_else(||"unknown".into(),|t|format!("{t} ms"))),
             TraceStep::FileRead {path,commit,line} => format!("Read {path} line {line} at commit {commit}"),
             TraceStep::Record{reference}=>format!("Record: {reference}"),
             TraceStep::InputRecord {
@@ -886,9 +906,6 @@ pub(crate) fn trace_lines(card: &polylogue_model::read::TraceCard) -> Vec<String
             TraceStep::ReaderVersion{parse_version,status,parsed_upto}=>format!("Reader checkpoint: {parse_version}, {status}, parsed through byte {parsed_upto}"),
             TraceStep::Unavailable{reason}=>format!("Unavailable: {reason}"),
         });
-    }
-    for missing in &card.missing {
-        lines.push(format!("{missing}: not built yet"));
     }
     lines
 }

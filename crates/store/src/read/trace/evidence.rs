@@ -1,6 +1,6 @@
 //! Call and result are distinct observations. Neither binds the source
 //! session to a Git identity or proves which edits reached the index.
-mod git;
+pub(super) mod git;
 use super::*;
 use crate::places::attribution::Checkouts;
 use crate::row::Columns as _;
@@ -191,7 +191,7 @@ impl Reader<'_> {
     }
 }
 
-fn ordinal(value: String) -> Result<u64> {
+pub(super) fn ordinal(value: String) -> Result<u64> {
     value
         .parse()
         .map_err(|error| StoreError::stored_data(format!("tool block: {error}")))

@@ -187,10 +187,6 @@ fn trace_preserves_missing_range_and_checks_block_span_and_call_identity() {
             .any(|step| matches!(step, TraceStep::ReaderVersion { .. }))
     );
     assert!(card.chain.iter().any(|step| matches!(step,TraceStep::Unavailable{reason} if reason=="reader version is unavailable for input-trace chain 1")));
-    assert_eq!(
-        card.missing,
-        ["quote origins", "paste origins", "file-line lineage"]
-    );
 }
 
 /// Two tool calls that share a session and call ID are refused as ambiguous,
@@ -469,7 +465,7 @@ fn trace_quote_of_earlier_message_checks_original_bytes() {
         .chain
         .iter()
         .filter_map(|step| match step {
-            TraceStep::Occurrence { span, at_ms } => Some((span.to_string(), *at_ms)),
+            TraceStep::Occurrence { span, at_ms, .. } => Some((span.to_string(), *at_ms)),
             _ => None,
         })
         .collect();
@@ -779,4 +775,187 @@ fn trace_git_selection_index_transformation_and_remote_are_independent() {
     );
     assert!(trace(16, &create, "deadbee", true).is_none());
     assert!(trace(17, &create.replace(&a, "HEAD"), &b, true).is_none());
+}
+
+#[test]
+fn quote_inside_words_finds_repeated_original_byte_ranges() {
+    let mut archive = WriterArchive::new();
+    archive.write("earlier", prose("earlier", 1, 100, "ab cd ef ab cd ef"));
+    archive.write("later", prose("later", 1, 200, "b cd e"));
+    let pool = archive.reads().unwrap();
+    let trace = pool
+        .reader()
+        .unwrap()
+        .record_chain(&Reference::parse("span:message:claude-code:later-p1#b=0-6").unwrap())
+        .unwrap()
+        .unwrap();
+    let ranges: Vec<_> = trace
+        .chain
+        .iter()
+        .filter_map(|step| match step {
+            TraceStep::Occurrence {
+                span: Reference::Span { start, end, .. },
+                ..
+            } => Some((*start, *end)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ranges, [(1, 7), (10, 16)]);
+}
+
+#[test]
+fn file_trace_refuses_conflicting_observations_of_one_revision() {
+    let mut archive = WriterArchive::new();
+    let command = "git show 0123456789abcdef0123456789abcdef01234567:src/lib.rs";
+    for (n, content) in [(1, "one\n"), (2, "other\n")] {
+        archive.write("trace", bash("trace", n, n as i64, command, true, content));
+    }
+    let pool = archive.reads().unwrap();
+    assert!(
+        matches!(pool.reader().unwrap().file_line_trace("src/lib.rs",None,1),
+        Err(StoreError::ReferenceUnavailable{reason,..}) if reason.contains("disagree"))
+    );
+}
+
+#[test]
+fn paste_boundaries_follow_stored_history_and_unique_project_prompts() {
+    use crate::fixture::writer::{sid, step};
+    use polylogue_model::{BlobHash, SessionKind, read::PasteBoundary::*};
+    use serde_json::json;
+    let mut archive = WriterArchive::new();
+    let store = |input, format, path, bytes: &[u8]| {
+        let mut batch = step(input, format, path, Default::default(), 0, 1);
+        batch.length = bytes.len() as u64;
+        batch.parse[0].parsed_upto = batch.length;
+        archive.store_reading(batch, Some(bytes)).unwrap();
+    };
+    let history=[
+        json!({"display":"use blue fern","project":"/p","pastedContents":{"1":{"type":"text","content":"blue fern"}}}),
+        json!({"display":"see [Pasted text #2]","sessionId":"trace","pastedContents":{"2":{"type":"text","contentHash":"fern"}}}),
+        json!({"display":"use [Pasted text #3]","sessionId":"trace","pastedContents":{"3":{"type":"text","contentHash":"absent"}}}),
+        json!({"display":"fern fern","sessionId":"trace","pastedContents":{"4":{"type":"text","content":"fern"}}}),
+    ].map(|v|format!("{v}\n")).concat();
+    store(
+        "history",
+        "claude-code-history",
+        "/home/test/.claude/history.jsonl",
+        history.as_bytes(),
+    );
+    store(
+        "cache",
+        "claude-code-side",
+        "/home/test/.claude/paste-cache/fern.txt",
+        b"blue fern",
+    );
+    let session = |id, path: &str| {
+        let mut s = Session::new(sid(id), SessionKind::Main);
+        s.offer_cwd(path);
+        s
+    };
+    archive.write_session(
+        session("other", "/q"),
+        prose("other", 1, 20, "use blue fern"),
+    );
+    let texts = [
+        "use blue fern",
+        "see [Pasted text #2]",
+        "use [Pasted text #3]",
+        "fern fern",
+    ];
+    archive.write_session(
+        session("trace", "/p"),
+        texts
+            .iter()
+            .enumerate()
+            .flat_map(|(i, text)| prose("trace", i as u32 + 1, 100 + i as i64, text))
+            .collect(),
+    );
+    let pool = archive.reads().unwrap();
+    let trace = |n: u32| {
+        pool.reader()
+            .unwrap()
+            .record_chain(&Reference::parse(&format!("message:claude-code:trace-p{n}")).unwrap())
+            .unwrap()
+            .unwrap()
+    };
+    for (n, expected, range) in [
+        (1, Exact, Some((4, 13))),
+        (2, Projected, Some((4, 20))),
+        (3, HashOnly, None),
+        (4, WholeMessageFallback, Some((0, 9))),
+    ] {
+        let card = trace(n);
+        let matches: Vec<_> = card
+            .chain
+            .iter()
+            .filter_map(|step| match step {
+                TraceStep::Paste {
+                    boundary,
+                    span,
+                    history: Some(source),
+                    cache,
+                    body_hash,
+                    ..
+                } => {
+                    let bounds = span.as_ref().map(|s| match s {
+                        Reference::Span { start, end, .. } => (*start, *end),
+                        _ => panic!(),
+                    });
+                    assert_eq!(source.input, "history");
+                    assert_eq!(cache.is_some(), n == 2);
+                    if n == 2 {
+                        assert_eq!(*body_hash, Some(BlobHash::of(b"blue fern")))
+                    }
+                    if n == 3 {
+                        assert!(body_hash.is_none())
+                    }
+                    Some((*boundary, bounds))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(matches, [(expected, range)]);
+    }
+    archive.write_session(session("tie", "/p"), prose("tie", 1, 300, "use blue fern"));
+    let tied = trace(1);
+    assert!(
+        !tied
+            .chain
+            .iter()
+            .any(|s| matches!(s, TraceStep::Paste { .. }))
+    );
+    assert!(
+        tied.chain.iter().any(
+            |s| matches!(s,TraceStep::Unavailable{reason} if reason.contains("Several prompts"))
+        )
+    );
+}
+
+#[test]
+fn a_prompt_id_projects_the_submission_to_its_only_placeholder() {
+    use crate::fixture::writer::sid;
+    use polylogue_model::{BlobHash, Event, read::PasteBoundary};
+    let mut archive = WriterArchive::new();
+    let mut messages = prose("trace", 1, 100, "see [Pasted text #2] here");
+    messages[0]
+        .attrs
+        .insert("prompt_id".into(), "submission".into());
+    archive.events.push(Event::new(
+        Some(sid("trace")),
+        "hook_user_prompt_submit",
+        None,
+        serde_json::json!({"promptId":"submission","prompt":"see blue fern here"}),
+    ));
+    archive.write("trace", messages);
+    let pool = archive.reads().unwrap();
+    let trace = pool
+        .reader()
+        .unwrap()
+        .record_chain(&Reference::parse("message:claude-code:trace-p1").unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(trace.chain.iter().any(|s| matches!(s,TraceStep::Paste{
+        boundary:PasteBoundary::Projected,hook:Some(_),history:None,body_hash:Some(hash),
+        span:Some(Reference::Span{start:4,end:20,..}),..
+    } if *hash==BlobHash::of(b"blue fern"))));
 }

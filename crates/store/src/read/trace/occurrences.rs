@@ -43,7 +43,27 @@ impl Reader<'_> {
         })?;
         let range = bounds.finish().map_err(invalid)?;
         let needle = &prefix[range.start as usize..range.end as usize];
-        let Some(expression) = polylogue_model::text::fts_phrase(needle) else {
+        self.same_text(needle, message, card)
+    }
+
+    pub(super) fn same_text(
+        &self,
+        needle: &str,
+        message: &MessageId,
+        card: &mut TraceCard,
+    ) -> Result<()> {
+        // The ends of a selection can be inside words. Use complete
+        // interior words as anchors, then compare the entire original.
+        let tokens = polylogue_model::text::tokens(needle);
+        let anchor = if tokens.len() > 2 {
+            &needle[tokens[1].0..tokens[tokens.len() - 2].1]
+        } else {
+            needle
+        };
+        let Some(expression) = polylogue_model::text::fts_phrase(anchor) else {
+            card.chain.push(TraceStep::Unavailable {
+                reason: "No searchable words in this text".into(),
+            });
             return Ok(());
         };
         if self.search_position()?.is_none() {
@@ -52,6 +72,7 @@ impl Reader<'_> {
             });
             return Ok(());
         }
+        let body_hash = polylogue_model::BlobHash::of(needle.as_bytes());
         let hits = crate::search::prose_hits(
             crate::search::prose::Kind::Text,
             "?1",
@@ -81,14 +102,16 @@ impl Reader<'_> {
                 body.push_str(text);
                 Ok(ControlFlow::Continue(()))
             })?;
-            if let Some(offset) = body.find(needle) {
+            for (offset, _) in body.match_indices(needle) {
+                self.check()?;
                 card.chain.push(TraceStep::Occurrence {
                     span: Reference::Span {
-                        container: Box::new(block),
+                        container: Box::new(block.clone()),
                         unit: SpanUnit::Bytes,
                         start: offset as u64,
                         end: (offset + needle.len()) as u64,
                     },
+                    body_hash,
                     at_ms: row.get(2)?,
                 });
             }

@@ -29,6 +29,25 @@ fn oid(id: &str) -> bool {
         && id.bytes().any(|b| b != b'0')
 }
 
+/// A pipeline, substitution or redirect can change the lines returned.
+pub(in crate::read::trace) fn file_revision<'a>(command: &'a str, path: &str) -> Option<&'a str> {
+    let spec = command.strip_prefix("git show ")?;
+    let (hash, _) = spec.trim_start_matches(['\'', '"']).split_once(':')?;
+    if !oid(hash) {
+        return None;
+    }
+    let object = format!("{hash}:{path}");
+    let literal = (path
+        .chars()
+        .all(|c| c.is_alphanumeric() || "/_.-".contains(c))
+        && spec == object)
+        || (!path.contains('\'')
+            && (spec == format!("'{object}'") || spec == format!("{hash}:'{path}'")))
+        || (!path.contains(['"', '$', '`', '\\'])
+            && (spec == format!("\"{object}\"") || spec == format!("{hash}:\"{path}\"")));
+    literal.then_some(hash)
+}
+
 fn literal(word: &str) -> bool {
     !word.is_empty()
         && !word.starts_with('-')
