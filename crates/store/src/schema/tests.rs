@@ -269,6 +269,7 @@ fn a_group_gains_a_later_file_and_keeps_its_rows() {
         let version = versions.get_mut(group.name).unwrap();
         version.steps = match group.name {
             "parse" => 5,
+            "capture_facts" => 2,
             "places" => 1,
             "live" => 2,
             _ => version.steps,
