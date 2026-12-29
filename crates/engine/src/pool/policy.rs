@@ -372,6 +372,14 @@ impl<T> Policy<T> {
         Ok(())
     }
 
+    /// A reader asked for work that waits here: from now on the tasks `of`
+    /// accepts have `rank`, if it goes before their own.
+    pub(crate) fn raise(&mut self, rank: Rank, of: impl Fn(&T) -> bool) {
+        for entry in self.tasks.iter_mut().filter(|entry| of(&entry.task)) {
+            entry.shape.rank = entry.shape.rank.min(rank);
+        }
+    }
+
     /// Whether `bytes` of a task of this shape fit beside what is counted
     /// of their kind: the bytes of parts, running or with a writer, or
     /// the bytes of the tasks that keep what they made. Each sum stays

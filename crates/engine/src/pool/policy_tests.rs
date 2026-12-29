@@ -668,6 +668,28 @@ fn continuous_foreground_bounds_history_and_every_other_wait() {
     }
 }
 
+/// The newest listed files are in the pool first, and a person opens those.
+#[test]
+fn history_a_reader_asks_for_goes_before_what_was_there() {
+    let mut policy = Policy::new(1, LIMIT);
+    for id in 0..3 {
+        policy.arrive(id, Spec::Live.shape(id)).unwrap();
+    }
+    policy.arrive(3, Spec::Walked.shape(3)).unwrap();
+    policy.raise(Rank::Parse(Found::Wanted(1)), |task| *task == 3);
+    let Ask::Run(held) = policy.ask() else {
+        panic!("a free worker could take any task");
+    };
+    assert_eq!(held.task, 3);
+    policy.ended(held);
+    // A rank that goes after its own changes nothing.
+    policy.raise(Spec::Walked.shape(9).rank, |_| true);
+    assert_eq!(
+        policy.waiting_ids(|id| *id),
+        [(0, true), (1, true), (2, true)]
+    );
+}
+
 #[test]
 fn a_foreground_chain_yields_to_history_within_five_parts() {
     let mut policy = Policy::new(1, LIMIT);

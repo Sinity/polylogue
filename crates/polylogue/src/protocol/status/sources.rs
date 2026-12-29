@@ -118,8 +118,6 @@ pub struct Root {
     /// Matched by a location but not claimed by its origin; not stored.
     pub declined: u64,
     pub unrecognized: u64,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub unrecognized_paths: Vec<String>,
     pub unreadable: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub entries: Vec<PatternFileCount>,
@@ -162,11 +160,6 @@ impl Root {
             ignored,
             declined,
             unrecognized,
-            unrecognized_paths: if details {
-                root.unrecognized_paths.clone()
-            } else {
-                Vec::new()
-            },
             unreadable: root.unavailable_paths.len(),
             entries: if details {
                 root.entries.clone()

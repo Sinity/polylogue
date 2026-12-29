@@ -1,14 +1,13 @@
-//! A first page of work to bring forward for a listing. Neither a file's
-//! activity nor its path proves that any row matches. Only the original
-//! query, run after publication, decides what to return.
+//! A first page of work to bring forward for a listing of a place or of a
+//! past period; catch-up already takes the newest work first. Neither proves
+//! that a row matches: the original query, run after publication, decides.
 use super::*;
 use crate::places::attribution;
 use crate::query::time::ceil_ms;
 use crate::stored_chains::{ALIKE, lagging};
-use polylogue_query::ast::{TransformKind, Unit};
+use polylogue_query::ast::Unit;
 use polylogue_query::bound::QueryBinding;
 use polylogue_query::filter::{Filter, SpecialCondition, Test, TimeTest};
-use polylogue_query::selection::Order;
 
 /// One request can jump the queue for at most this many inputs.
 const PAGE: usize = 8;
@@ -66,29 +65,14 @@ impl Demand {
                 _ => {}
             }
         }
-        let recent = selection.unit == Unit::Sessions
-            && selection.filter.is_none()
-            && selection.semantic.is_none()
-            && query.source_condition.is_none()
-            && match query.query().transforms.first().map(|stage| &stage.kind) {
-                None | Some(TransformKind::Limit { .. }) => selection.order == Order::Default,
-                Some(TransformKind::Sort { keys }) => keys
-                    .first()
-                    .is_some_and(|key| key.descending && key.expression.column() == "last_active"),
-                _ => false,
-            };
-        (demand.since < demand.until
-            && (recent
-                || demand.since != i64::MIN
-                || demand.until != i64::MAX
-                || demand.place.is_some()))
-        .then_some(demand)
+        (demand.since < demand.until && (demand.until != i64::MAX || demand.place.is_some()))
+            .then_some(demand)
     }
 }
 
 impl Reader<'_> {
-    /// Pending inputs for a positive place, period, or recent-session
-    /// request. Use the same chain states as catch-up and status.
+    /// Pending inputs for a positive place or period. Use the same chain
+    /// states as catch-up and status.
     pub fn pending_for_query(
         &self,
         contracts: &[ParserContract],
@@ -101,60 +85,51 @@ impl Reader<'_> {
         let Some(lagging) = lagging(conn, contracts)? else {
             return Ok(Vec::new());
         };
-        let mut files = Vec::new();
-        if let Some((name, value)) = &demand.place {
-            // Use the ordinary directory and checkout attribution, including
-            // the sessions whose archived input has an opaque identity.
-            let population = if *name == "repo" {
-                "recorded"
-            } else {
-                "worked"
-            };
-            let sessions = attribution::sessions_named(name, population, "?2");
-            files = conn.values(
+        let Some((name, value)) = &demand.place else {
+            return conn.values(
                 &format!(
-                    "SELECT k.id FROM session s
+                    "SELECT w.input FROM catch_up_order w
+                     WHERE w.observed_at >= ?2 AND w.observed_at < ?3
+                       AND EXISTS (SELECT 1 FROM stored_chain c WHERE c.input = w.input AND {ALIKE})
+                     ORDER BY w.observed_at DESC, w.input LIMIT ?4"
+                ),
+                params![lagging, demand.since, demand.until, PAGE],
+            );
+        };
+        // The ordinary directory and checkout attribution, over what is
+        // known of a session. One without messages was named by a catalog:
+        // its own input has the session's ID in its name.
+        let population = if *name == "repo" {
+            "recorded"
+        } else {
+            "worked"
+        };
+        let sessions = attribution::sessions_named(name, population, "?2");
+        conn.values(
+            &format!(
+                "WITH placed AS MATERIALIZED (
+                     SELECT s.id, s.origin, s.native_id,
+                         coalesce(s.last_active_at, s.started_at) AS at,
+                         EXISTS (SELECT 1 FROM message_parse m WHERE m.session_id = s.id) AS read
+                     FROM session s WHERE s.pk IN ({sessions})
+                       AND (s.last_active_at IS NULL OR s.last_active_at >= ?3)
+                       AND (s.started_at IS NULL OR s.started_at < ?4)),
+                 unread AS MATERIALIZED (
+                     SELECT * FROM placed WHERE NOT read ORDER BY at DESC, id LIMIT ?5)
+                 SELECT input FROM (
+                     SELECT c.input, s.at FROM placed s
                      CROSS JOIN session_parse p ON p.session_id = s.id
                      CROSS JOIN input_key k ON k.pk = p.input_pk
                      CROSS JOIN stored_chain c ON c.input = k.id
-                     WHERE s.pk IN ({sessions}) AND {ALIKE}
-                       AND (s.last_active_at IS NULL OR s.last_active_at >= ?3)
-                       AND (s.started_at IS NULL OR s.started_at < ?4)
-                     GROUP BY k.id ORDER BY max(s.last_active_at) DESC, k.id LIMIT ?5"
-                ),
-                params![lagging, value, demand.since, demand.until, PAGE],
-            )?;
-        }
-        if files.is_empty() {
-            // Activity is available even before the first parse. Inspect
-            // only the head of the requested range for path clues; a miss
-            // must not walk every observation of the archive.
-            files = conn.values(
-                &format!(
-                    "WITH head AS MATERIALIZED (
-                        SELECT input, observed_at FROM catch_up_order
-                        WHERE observed_at >= ?3 AND observed_at < ?4
-                        ORDER BY observed_at DESC, input LIMIT 128)
-                    SELECT h.input FROM head h
-                    WHERE EXISTS (SELECT 1 FROM stored_chain c WHERE c.input = h.input
-                        AND {ALIKE} AND (?2 IS NULL OR NOT c.parsed))
-                      AND (?2 IS NULL OR instr(lower(CAST((
-                          SELECT path_bytes FROM inputs.observation o
-                          WHERE o.input = h.input AND path_bytes IS NOT NULL
-                          ORDER BY o.number DESC LIMIT 1) AS TEXT)), lower(?2)) > 0)
-                    ORDER BY h.observed_at DESC, h.input LIMIT ?5"
-                ),
-                params![
-                    lagging,
-                    demand.place.as_ref().map(|(_, value)| value),
-                    demand.since,
-                    demand.until,
-                    PAGE
-                ],
-            )?;
-        }
-        self.check()?;
-        Ok(files)
+                     WHERE s.read AND {ALIKE}
+                     UNION ALL
+                     SELECT c.input, s.at FROM stored_chain c CROSS JOIN unread s
+                     ON s.origin = c.format AND instr(c.input, s.native_id) > 0
+                     WHERE {ALIKE})
+                 GROUP BY input ORDER BY max(at) DESC, input LIMIT ?5"
+            ),
+            params![lagging, value, demand.since, demand.until, PAGE],
+        )
     }
 }
 

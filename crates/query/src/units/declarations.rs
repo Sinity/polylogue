@@ -766,7 +766,8 @@ macro_rules! polylogue_unit_declarations {
                 columns: [
                     ("name", Text, T("{r}.name")),
                     ("state", Text, Expr::Clock(source_state)),
-                    ("reason", Text, T("{r}.reason")),
+                    ("reason", Text, Expr::Clock(source_reason)),
+                    ("failed", Number, T("{r}.failed")),
                     ("files", Number, T("{r}.files")),
                     ("bytes", Number, T("{r}.bytes")),
                     ("newest", Time, T("{r}.newest")),

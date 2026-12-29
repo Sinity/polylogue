@@ -402,6 +402,14 @@ impl<C: Send + Sync + 'static> Shell<C> {
         }
     }
 
+    /// Gives the waiting tasks that work on `subject` this `rank`, if it
+    /// goes before theirs.
+    pub(crate) fn raise(&self, subject: &str, rank: Rank) {
+        self.state()
+            .policy
+            .raise(rank, |task| task.doing.1 == subject);
+    }
+
     /// The stop request was made: no task is let in or taken from here,
     /// and running ones end after their part. [`Self::end_tasks`] or
     /// [`Self::close`] ends the ones that wait.

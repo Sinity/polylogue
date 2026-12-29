@@ -8,19 +8,13 @@ use polylogue_model::chain::{ChainState, Outcomes, ParserState};
 /// the chain's first byte, replacing it) and reads through `length` stored
 /// bytes when it reaches their end.
 pub(super) fn next(previous: &ChainState, step: &PreparedPart, length: u64) -> Result<ChainState> {
-    let mut counts = if step.reset {
+    let counts = if step.reset {
         Outcomes::default()
     } else {
         previous.counts()
     }
     .plus(&step.counts)
     .ok_or_else(|| StoreError::internal("record accounting exceeds SQLite's integer range"))?;
-    // The parser used the record. The index could not store it. Change the
-    // aggregate once per cited record, without guessing its parser kind.
-    for &refused in step.rows.refused.values() {
-        counts.used -= refused;
-        counts.unreadable += refused;
-    }
     // A failure stands at the stored length it was met at.
     let seen_to = if step.at_end || step.failure.is_some() {
         length

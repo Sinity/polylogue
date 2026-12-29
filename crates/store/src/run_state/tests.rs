@@ -15,7 +15,7 @@ fn completed_walks_replace_all_roots_regardless_of_source_time() {
         path_bytes: path.to_vec(),
         status,
         entries: Vec::new(),
-        unrecognized_paths: Vec::new(),
+        unstored: 0,
         unavailable_paths: Vec::new(),
     };
     let mut fact = FileWalk {
@@ -65,7 +65,7 @@ fn a_damaged_run_state_reads_as_empty_and_the_next_write_replaces_it() {
             path_bytes: b"/tool".to_vec(),
             status: Accessibility::Accessible,
             entries: Vec::new(),
-            unrecognized_paths: Vec::new(),
+            unstored: 0,
             unavailable_paths: Vec::new(),
         }],
     };
@@ -102,7 +102,7 @@ fn a_kept_fill_and_the_walks_do_not_replace_each_other() {
             path_bytes: b"/tool".to_vec(),
             status: Accessibility::Accessible,
             entries: Vec::new(),
-            unrecognized_paths: Vec::new(),
+            unstored: 0,
             unavailable_paths: Vec::new(),
         }],
     };

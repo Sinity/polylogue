@@ -923,12 +923,13 @@ fn status_summarizes_twenty_roots_and_details_are_explicit() {
                             pattern: format!("pattern-{p}/**"),
                             origin: (p == 0).then(|| "synthetic-origin".to_owned()),
                             reason: None,
+                            example: (p == 99).then(|| "novel.xyz".to_owned()),
                             files: 1,
                             bytes: 10,
                             newest_mtime_ms: None,
                         })
                         .collect(),
-                    unrecognized_paths: vec!["novel.xyz".to_owned()],
+                    unstored: 0,
                     unavailable_paths: Vec::new(),
                 })
                 .collect(),
@@ -994,7 +995,7 @@ fn status_summarizes_twenty_roots_and_details_are_explicit() {
     assert_eq!(compact["roots"][19]["path"], "/home/op/root-19");
     assert_eq!(compact["roots"][0]["collected"], 99);
     assert_eq!(compact["roots"][0]["unrecognized"], 1);
-    assert!(compact["roots"][0].get("unrecognized_paths").is_none());
+    assert!(compact["roots"][0].get("entries").is_none());
     assert_eq!(
         compact["roots"][0]["origins"],
         serde_json::json!(["synthetic-origin"])
@@ -1006,10 +1007,7 @@ fn status_summarizes_twenty_roots_and_details_are_explicit() {
         512
     );
     let detailed = &value["sources"]["walks"]["machines"][0];
-    assert_eq!(
-        detailed["roots"][0]["unrecognized_paths"],
-        serde_json::json!(["novel.xyz"])
-    );
+    assert_eq!(detailed["roots"][0]["entries"][99]["example"], "novel.xyz");
     assert_eq!(
         detailed["roots"][19]["entries"][99]["pattern"],
         "pattern-99/**"
@@ -1072,7 +1070,7 @@ fn status_names_update_errors_and_failed_snapshot_parts() {
                 path_bytes: b"/home/op/root".to_vec(),
                 status: polylogue_model::capture::Accessibility::Unavailable,
                 entries: Vec::new(),
-                unrecognized_paths: Vec::new(),
+                unstored: 0,
                 unavailable_paths: Vec::new(),
             }],
         })

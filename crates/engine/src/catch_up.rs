@@ -89,7 +89,8 @@ impl InputWork {
 enum InputState {
     #[default]
     Idle,
-    Parsing,
+    /// The pool has it, under this subject.
+    Parsing(String),
     /// The final commit may arrive before or after the worker's reply.
     /// Wait for the writer’s reply and any outer publication outcome.
     Publishing(Box<Parsed>),
@@ -429,7 +430,7 @@ impl CatchUp {
     fn finish_batch(&self, hold_walk: bool) {
         let ended = |work: &InputWork| match work.state {
             InputState::Publishing(_) => true,
-            InputState::Parsing => false,
+            InputState::Parsing(_) => false,
             InputState::Idle => {
                 hold_walk && work.plan.front().is_some_and(|chain| chain.found.listed())
             }
@@ -619,6 +620,14 @@ impl CatchUp {
     }
 
     fn dispatch(&mut self, pool: &Pool) -> Result<(), EngineError> {
+        // What a reader asked for may already wait in the pool as history.
+        for work in self.inputs.values() {
+            if let (InputState::Parsing(subject), Some(found @ Found::Wanted(_))) =
+                (&work.state, work.after)
+            {
+                pool.raise(subject, Rank::Parse(found));
+            }
+        }
         let mut cursor = None;
         loop {
             use std::ops::Bound::{Excluded, Unbounded};
@@ -667,7 +676,7 @@ impl CatchUp {
             if work.plan.is_empty() {
                 work.since = None;
             }
-            work.state = InputState::Parsing;
+            work.state = InputState::Parsing(chain.subject().into_owned());
             pool.submit(chain.task(self.writer.clone(), self.results.0.clone()));
         }
         Ok(())

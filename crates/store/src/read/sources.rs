@@ -17,6 +17,8 @@ pub struct OriginSessions {
     pub reason: Option<String>,
     pub files: u64,
     pub bytes: u64,
+    /// Files whose last parse failed or that could not be stored.
+    pub failed: u64,
     pub unrecognized: u64,
     pub newest: Option<Timestamp>,
     pub newest_active: Option<Timestamp>,
@@ -44,7 +46,8 @@ fn roots(walks: &[FileWalk]) -> String {
                 rows.push(serde_json::json!({
                     "name": name, "machine": walk.machine,
                     "path": String::from_utf8_lossy(&root.path_bytes),
-                    "at": walk.observed_at, "status": root.status,
+                    "at": walk.observed_at, "at_ms": walk.observed_at.unix_ms(),
+                    "status": root.status, "unstored": root.unstored,
                     "watch": root.watch_errors,
                     "unrecognized": unmatched.iter().map(|e| e.files).sum::<u64>(),
                     "patterns": unmatched,
@@ -74,15 +77,20 @@ pub(crate) fn rows(walks: &str) -> String {
     include_str!("sources.sql").replace("{walks}", walks)
 }
 
+/// Roots are walked every five minutes. Three walks missed say that nothing
+/// looks any more, whatever the last one found.
+pub(crate) fn reason(now: &str) -> String {
+    format!("iif({{r}}.walked < {now} - 900000, 'not_walked', {{r}}.reason)")
+}
+
 pub(crate) fn state(now: &str) -> String {
     format!(
-        "CASE {{r}}.reason
-        WHEN 'not_present' THEN 'unavailable'
-        WHEN 'permission_denied' THEN 'unavailable'
-        WHEN 'no_messages' THEN 'degraded'
-        ELSE CASE WHEN {{r}}.reason IS NOT NULL THEN 'stalled'
+        "CASE {} WHEN 'not_walked' THEN 'stalled'
+        WHEN 'not_present' THEN 'unavailable' WHEN 'unreadable' THEN 'unavailable'
+        ELSE CASE WHEN {{r}}.reason IS NOT NULL THEN 'degraded'
                   WHEN {{r}}.newest > {now} - 3600000 THEN 'capturing'
-                  ELSE 'quiet' END END"
+                  ELSE 'quiet' END END",
+        reason(now)
     )
 }
 
@@ -90,9 +98,10 @@ impl Reader<'_> {
     /// Physical coverage, including archived transcripts hidden from listings.
     pub fn sources(&self, walks: &[FileWalk], now: i64) -> Result<Vec<OriginSessions>> {
         let sql = format!(
-            "SELECT name, sessions, {}, reason, files, bytes, unrecognized,
-                           newest, newest_active FROM ({}) r ORDER BY name",
+            "SELECT name, sessions, {}, {}, files, bytes, unrecognized,
+                           newest, newest_active, failed FROM ({}) r ORDER BY name",
             state("?2").replace("{r}", "r"),
+            reason("?2").replace("{r}", "r"),
             rows("?1")
         );
         let conn = self.conn()?;
@@ -113,6 +122,7 @@ impl Reader<'_> {
                     newest_active: r
                         .get::<_, Option<i64>>(8)?
                         .and_then(Timestamp::from_unix_ms),
+                    failed: r.get(9)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;

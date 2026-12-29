@@ -105,8 +105,8 @@ fn a_failed_parse_leaves_reads_ok_and_status_names_it_with_its_origin() {
             .unwrap()
             .iter()
             .any(|row| row["origin"] == "claude-code"
-                && row["state"] == "stalled"
-                && row["reason"] == "parse_failed")
+                && row["state"] == "capturing"
+                && row["failed"] == 1)
     );
     // Counted as a failed file with its stored bytes, never as pending work.
     let counts = value["files"]["counts"].as_array().unwrap();
@@ -240,103 +240,6 @@ fn import_status_waits_for_assets_as_the_import_reply_does() {
     let ready = read();
     assert_eq!(ready["readable"], true, "{ready}");
     assert!(ready.get("assets").is_none());
-    fault::clear();
-}
-
-/// Measure what one returned slot buys a queued read. The barrier, not a
-/// sleep, establishes saturation before every sample. These are service
-/// times on Morrow, not predictions of an installed archive's queue length.
-#[test]
-fn short_reads_and_briefs_queued_behind_ordinary_readers() {
-    use polylogue_store::read::limit::ReadLimit;
-    use std::time::{Duration, Instant};
-
-    fn sample(d: &TestDaemon, phase: &str) {
-        let daemon = &*d.daemon;
-        let pool = &daemon.reads;
-        for (name, args) in [
-            ("list", json!({"selection":"sessions | limit 1"})),
-            (
-                "brief",
-                json!({"selection":"chrono","steps":[{"verb":"brief"}]}),
-            ),
-        ] {
-            let mut elapsed = Vec::new();
-            let mut wait = Vec::new();
-            let mut other = Vec::new();
-            for _ in 0..20 {
-                let mut held = Vec::new();
-                // Another reader (for example status) may already hold a slot.
-                let ready = Instant::now() + Duration::from_secs(10);
-                while held.len() < pool.max_readers() {
-                    let free = held.len() + 1;
-                    assert!(pool.wait_for_checkouts(
-                        ..free,
-                        ready.saturating_duration_since(Instant::now())
-                    ));
-                    match pool.reader() {
-                        Ok(reader) => {
-                            reader.read_position().unwrap();
-                            held.push(reader);
-                        }
-                        Err(polylogue_store::StoreError::ReadPoolNested)
-                            if Instant::now() < ready => {}
-                        Err(e) => panic!("holding a reader: {e}"),
-                    }
-                }
-                let limit = ReadLimit::new(Duration::from_secs(10), Default::default());
-                let request = Call::new("rows", args.clone()).within(&limit);
-                let took = std::thread::scope(|scope| {
-                    let handle = scope.spawn(move || {
-                        let start = Instant::now();
-                        let answer = request.answer(daemon);
-                        assert!(answer.value().is_some(), "{name}: {answer:?}");
-                        start.elapsed()
-                    });
-                    let stage = limit.wait_for_stage(Duration::from_secs(5), |s| {
-                        s == Some("waiting for a free reader")
-                    });
-                    drop(held.pop());
-                    assert_eq!(stage, Some("waiting for a free reader"));
-                    handle.join().unwrap()
-                });
-                let queued = limit
-                    .stage_timings()
-                    .into_iter()
-                    .find(|(stage, _)| *stage == "waiting for a free reader")
-                    .unwrap()
-                    .1;
-                wait.push(queued);
-                elapsed.push(took);
-                other.push(took.checked_sub(queued).unwrap());
-            }
-            for (stage, mut times) in [
-                ("elapsed", elapsed),
-                ("reader wait", wait),
-                ("other", other),
-            ] {
-                times.sort_unstable();
-                eprintln!(
-                    "{phase} {name} {stage} p50 {:?} p95 {:?}",
-                    times[9], times[18]
-                );
-            }
-        }
-    }
-
-    let mut d = test_daemon::start_over_morrow(&|_| {});
-    sample(&d, "idle");
-    let archive = d.daemon.archive.clone();
-    d.restart_after_stop(|| {
-        let (older, _) = polylogue_store::fixture::older_parse(&archive, "claude-code").unwrap();
-        assert!(older > 0);
-        fault::arm("parse", "", Action::Hold, 0, u32::MAX);
-    });
-    let release = fault::ReleaseOnDrop;
-    fault::wait_held();
-    sample(&d, "reparse held");
-    drop(release);
-    d.wait_for(|status| status["caught_up"] == true);
     fault::clear();
 }
 

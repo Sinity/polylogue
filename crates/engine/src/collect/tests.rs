@@ -293,8 +293,10 @@ fn classes_partition_files_and_rename_moves_class() {
             .iter()
             .find(|r| r.path_bytes == root.as_os_str().as_encoded_bytes())
             .unwrap()
-            .unrecognized_paths
-            .clone()
+            .entries
+            .iter()
+            .filter_map(|entry| entry.example.clone())
+            .collect::<Vec<_>>()
     };
     assert_eq!(names(&first), ["novel.xyz"]);
     let totals = |scan: &Scan, class| {

@@ -87,19 +87,21 @@ impl Reader<'_> {
         Ok(inputs)
     }
 
-    /// Follow the recorded inputs and inherited prefixes of the requested
-    /// transcript, never descendants. An export's attachment metadata can
-    /// arrive separately from its transcript, even after that input parsed.
-    /// Only a still unidentified session needs a path hint.
+    /// The pending inputs of a session and of the sessions it inherits
+    /// from, each with whether the reading lacks bytes no parser has read. Only
+    /// an input that holds messages of a session identifies it: a catalog
+    /// (the Codex thread database) names sessions whose files are still
+    /// unread, and until one is read its name is the only hint. Attachment
+    /// metadata of the same import can still be due after the transcript.
     pub fn pending_for_session(
         &self,
         contracts: &[ParserContract],
         session: &SessionId,
-    ) -> Result<Vec<String>> {
+    ) -> Result<BTreeMap<String, bool>> {
         let conn = self.conn()?;
         let mut todo = vec![session.clone()];
         let mut visited = HashSet::new();
-        let mut files = Vec::new();
+        let mut files = BTreeMap::new();
         let lagging = crate::stored_chains::lagging(conn, contracts)?;
         while let Some(id) = todo.pop() {
             if !visited.insert(id.clone()) {
@@ -108,43 +110,50 @@ impl Reader<'_> {
             self.check()?;
             let key = id.to_string();
             let known: Vec<String> = conn.values(
-                "SELECT DISTINCT k.id FROM session_parse s
-                 JOIN input_key k ON k.pk = s.input_pk WHERE s.session_id = ?1",
+                "SELECT DISTINCT k.id FROM session_parse s JOIN input_key k ON k.pk = s.input_pk
+                 WHERE s.session_id = ?1 AND EXISTS (SELECT 1 FROM message_parse m
+                     WHERE m.session_id = s.session_id AND m.input_pk = s.input_pk)",
                 [&key],
             )?;
-            if known.is_empty() {
-                if let Some(lagging) = &lagging {
-                    files.extend(crate::stored_chains::unparsed_naming(
+            if let Some(lagging) = &lagging {
+                let inputs = if known.is_empty() {
+                    crate::stored_chains::unparsed_naming(
                         conn,
                         lagging,
                         id.origin().as_str(),
                         id.native().as_str(),
-                    )?);
+                    )?
+                } else {
+                    known.clone()
+                };
+                let mut pending = conn.prepare_cached(&format!(
+                    "SELECT c.input, max(c.grew OR NOT c.parsed) FROM json_each(?2) i
+                     CROSS JOIN stored_chain c ON c.input = i.value
+                     WHERE {} GROUP BY c.input",
+                    crate::stored_chains::ALIKE
+                ))?;
+                let rows = pending
+                    .query_map(params![lagging, serde_json::to_string(&inputs)?], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })?;
+                for row in rows {
+                    let (input, unread) = row?;
+                    // New lines of a parent follow what is inherited.
+                    files.insert(input, unread && (id == *session || known.is_empty()));
                 }
-            } else {
-                let inputs = serde_json::to_string(&known)?;
-                if let Some(lagging) = &lagging {
-                    let pending: Vec<String> = conn.values(
-                        &format!(
-                            "SELECT DISTINCT c.input FROM json_each(?2) i
-                             CROSS JOIN stored_chain c ON c.input = i.value WHERE {}",
-                            crate::stored_chains::ALIKE
-                        ),
-                        params![lagging, inputs],
-                    )?;
-                    files.extend(pending);
-                }
-                let assets: Vec<String> = conn.values(
-                    &format!(
-                        "SELECT DISTINCT m.input FROM import_member m
+            }
+            let assets: Vec<String> = conn.values(
+                &format!(
+                    "SELECT DISTINCT m.input FROM import_member m
                      WHERE m.import_id IN (
                         SELECT source.import_id FROM json_each(?1) i
                         CROSS JOIN import_member source ON source.input = i.value)
                        AND {DUE_SIDECAR}"
-                    ),
-                    params![inputs, crate::assets::RULES],
-                )?;
-                files.extend(assets);
+                ),
+                params![serde_json::to_string(&known)?, crate::assets::RULES],
+            )?;
+            for asset in assets {
+                files.entry(asset).or_insert(false);
             }
             for (parent, _, _) in crate::lineage::inherited_prefixes(conn, &key)? {
                 if let Ok(parent) = SessionId::parse(&parent) {
@@ -152,8 +161,6 @@ impl Reader<'_> {
                 }
             }
         }
-        files.sort_unstable();
-        files.dedup();
         Ok(files)
     }
 

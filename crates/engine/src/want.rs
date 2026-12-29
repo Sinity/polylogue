@@ -7,7 +7,7 @@
 use crate::LoopMsg;
 use polylogue_model::SessionId;
 use polylogue_store::Reader;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Instant;
 
@@ -49,9 +49,13 @@ impl Want {
     }
 }
 
-/// Re-evaluate the dependencies after publication. A just-read child may
-/// identify a parent that was not known at the previous snapshot.
-pub fn missing(reader: &Reader<'_>, session: &SessionId) -> polylogue_store::Result<Vec<String>> {
+/// The pending inputs of `session` and its parents, each with whether it
+/// holds bytes never read. A just-read child may identify a parent that was
+/// not known at the previous snapshot, so ask again after a publication.
+pub fn missing(
+    reader: &Reader<'_>,
+    session: &SessionId,
+) -> polylogue_store::Result<BTreeMap<String, bool>> {
     reader.pending_for_session(&crate::parser_contracts(), session)
 }
 
@@ -61,11 +65,11 @@ pub fn pending_ranges<'a>(
     reader: &Reader<'_>,
     sessions: impl Iterator<Item = &'a SessionId>,
 ) -> polylogue_store::Result<Vec<polylogue_store::PendingChain>> {
-    let mut files = std::collections::BTreeSet::new();
+    let mut files = BTreeMap::new();
     for session in sessions {
         files.extend(missing(reader, session)?);
     }
-    let inputs: Vec<_> = files.iter().map(String::as_str).collect();
+    let inputs: Vec<_> = files.keys().map(String::as_str).collect();
     reader.pending_chains_for(&inputs, crate::parser_versions())
 }
 

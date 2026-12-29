@@ -126,7 +126,7 @@ fn selecting_a_fresh_index_keeps_the_walks_of_run_state() {
             path_bytes: b"/work/morrow".to_vec(),
             status: Accessibility::Accessible,
             entries: Vec::new(),
-            unrecognized_paths: Vec::new(),
+            unstored: 0,
             unavailable_paths: Vec::new(),
         }],
     };

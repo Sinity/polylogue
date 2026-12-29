@@ -1,6 +1,7 @@
 use super::*;
 use crate::Engine;
 use polylogue_testkit::{ClaudeHome, claude_user};
+use std::collections::BTreeMap;
 use std::time::{Duration, UNIX_EPOCH};
 
 impl Engine {
@@ -468,6 +469,7 @@ fn a_wanted_session_goes_first_and_the_end_of_the_list_has_its_share() {
         let reader = catch.reads.reader().unwrap();
         crate::want::missing(&reader, &session).unwrap()
     };
+    let files: Vec<String> = files.into_keys().collect();
     assert_eq!(files.len(), 1);
     let mut sent = Vec::new();
     let want = wants.ask(files.clone(), |message| sent.push(message));
@@ -634,9 +636,12 @@ fn a_known_transcript_brings_forward_an_append_under_an_unrelated_filename() {
     };
     assert_eq!(
         pending(&engine),
-        [engine.capture.locations[&home.file("opaque.jsonl")]
-            .input_id
-            .clone()]
+        BTreeMap::from([(
+            engine.capture.locations[&home.file("opaque.jsonl")]
+                .input_id
+                .clone(),
+            true
+        )])
     );
     engine.run_until_idle().unwrap();
     assert!(pending(&engine).is_empty());

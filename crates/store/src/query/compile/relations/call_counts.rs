@@ -171,9 +171,30 @@ impl Compiler<'_> {
         };
         let tool = lower(self, &counting.tools)?;
         let time = lower(self, &counting.window)?;
-        // A whole-session count proves absence even for a shorter period.
-        // On a hit, check the actual call and its result message: the start
-        // alone cannot tell whether a call overlaps the requested window.
+        // A session's count proves that it never used the tool, and its last
+        // message that it ended before the period. In the others, check the
+        // call and its result message: the start alone cannot tell whether a
+        // call overlaps the window. `until` seeks each session's calls by it.
+        let since = counting
+            .window
+            .iter()
+            .filter_map(|filter| match filter {
+                Filter::Field(FieldTest {
+                    field: FieldId::ToolCallsSince,
+                    test: Test::Time(TimeTest::Within(at)),
+                    ..
+                }) => Some(crate::query::time::ceil_ms(self.resolved(at).start())),
+                _ => None,
+            })
+            .max();
+        let ended = since.map_or("0".to_owned(), |since| {
+            format!(
+                "({} AND coalesce(CASE WHEN {s}.last_active_until IS NOT NULL
+                     THEN {s}.last_active_until <= {since}
+                     WHEN {s}.last_active_precision = 'instant' THEN {s}.last_active_at < {since} END, 0))",
+                crate::session_sql::current(s, "inputs")
+            )
+        });
         let (totals, individual) = if counting.window.is_empty() {
             ("SELECT * FROM matching UNION ALL", "NOT s.ready")
         } else {
@@ -190,14 +211,15 @@ impl Compiler<'_> {
         let sql = format!(
             "WITH shown AS MATERIALIZED (
                 SELECT {s}.pk AS _session, {s}.tool_counts AS counts, {s}.live_facts,
-                       ({current} AND json_extract({s}.live_facts,'$.open_call.call_id') IS NULL) AS ready
+                       ({current} AND json_extract({s}.live_facts,'$.open_call.call_id') IS NULL) AS ready,
+                       {ended} AS ended
                 FROM session {s} WHERE {where_shown}
              ), matching AS (
                 SELECT * FROM (
                 SELECT s._session, json_extract(entry.value,'$[0]') AS tool,
                        nullif(json_extract(entry.value,'$[1]'),'unknown') AS outcome,
                        json_extract(entry.value,'$[2]') AS _count
-                FROM shown s CROSS JOIN json_each(s.counts) entry WHERE s.ready
+                FROM shown s CROSS JOIN json_each(s.counts) entry WHERE s.ready AND NOT s.ended
                 ) t WHERE {tool}
              ), calls AS (
                 {totals}

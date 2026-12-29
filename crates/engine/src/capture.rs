@@ -896,6 +896,12 @@ impl Capture {
         if let Some(watcher) = &self.watcher {
             watcher.coverage(&mut scan.roots);
         }
+        for root in &mut scan.roots {
+            let area = PathBuf::from(std::ffi::OsString::from_vec(root.path_bytes.clone()));
+            let below =
+                |about: &&About| matches!(about, About::File(path) if path.starts_with(&area));
+            root.unstored = self.retries.keys().filter(below).count() as u64;
+        }
         self.last_walk = Some(Instant::now());
         self.absent = scan
             .roots

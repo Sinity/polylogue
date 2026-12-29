@@ -1231,9 +1231,6 @@ fn sources(status: &Answer, view: &View<'_>) -> Vec<String> {
                     .collect();
                 lines.push(view.dim(&format!("  ignored: {}", each.join(", "))));
             }
-            for path in &root.unrecognized_paths {
-                lines.push(view.dim(&format!("  unrecognized file  {}", clean(path))));
-            }
             // Each declined location and unrecognized pattern, largest
             // first, so a changed layout or file name is visible.
             for (class, label) in [
@@ -1251,7 +1248,15 @@ fn sources(status: &Answer, view: &View<'_>) -> Vec<String> {
                             clean(&entry.pattern),
                             clean(reason)
                         ),
-                        _ => format!("{} {}", count_words(entry.files), clean(&entry.pattern)),
+                        _ => {
+                            let example = entry.example.as_deref().filter(|e| *e != entry.pattern);
+                            format!(
+                                "{} {}{}",
+                                count_words(entry.files),
+                                clean(&entry.pattern),
+                                example.map_or(String::new(), |e| format!(" ({})", clean(e)))
+                            )
+                        }
                     })
                     .collect();
                 if !each.is_empty() {

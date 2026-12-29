@@ -24,9 +24,9 @@ pub struct RootFileCounts {
     pub watch_errors: Vec<String>,
     pub status: Accessibility,
     pub entries: Vec<PatternFileCount>,
-    /// Relative names, without file content. Absent on older walks.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub unrecognized_paths: Vec<String>,
+    /// Files found here that could not be stored when the walk ended.
+    #[serde(default)]
+    pub unstored: u64,
     pub unavailable_paths: Vec<Vec<u8>>,
 }
 
@@ -62,6 +62,9 @@ pub struct PatternFileCount {
     pub origin: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// One unrecognized file's name below the root, to tell what these are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub example: Option<String>,
     pub files: u64,
     pub bytes: u64,
     pub newest_mtime_ms: Option<u64>,

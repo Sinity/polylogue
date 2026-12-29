@@ -34,7 +34,7 @@ a null `path` and a `path_hex` containing the original bytes in hexadecimal.
 | `collected` | matched by a location and claimed by its origin | stored as bytes (or row dumps), and parsed when the origin has a parser |
 | `ignored` | matched by an ignored entry | not stored; counted with its reason |
 | `declined` | matched by a location, but its origin does not claim it: its first bytes are not the origin's, or could not be read | not stored; counted per location with the reason, and a read failure is reported with its path; the next walk or watcher event classifies it again, so a repaired file becomes `collected` |
-| `unrecognized` | matched by neither | not stored, not parsed; counted per root, top directory and extension (`plugins/**/*.js`, `*.txt`; a top directory with a digit in its name counts as `*`), and shown in status. The last walk retains the relative names for `status --details`. Older walks have counts only |
+| `unrecognized` | matched by neither | not stored, not parsed; counted per root, top directory and extension (`plugins/**/*.js`, `*.txt`; a top directory with a digit in its name counts as `*`), and shown in status. `status --details` adds one file name to each pattern |
 
 - **A new file goes ahead of a walk.** The walk of every source, which finds what the watcher missed, lists the files on a thread of its own. Comparing them with the archive, and looking whether known files that were not listed are gone, is done in slices of about 50 ms on the thread that takes new files. What the watcher names meanwhile is taken between two slices.
 - **One decision per file.** A full walk and a look at one changed path place a file by the same rule, so a file is found or left out alike however it is noticed. Whether its origin then takes it is decided by the rule capture uses to track it (`OriginSpec::claims`): a row dump or a file its provider names by a recorded ID (a Codex rollout) is claimed by its location, any other file by its origin's recognizer on its first bytes. A tool file at a location of the tool's home that the tool's parser does not claim is kept as the tool's context instead (a side file).
@@ -446,12 +446,6 @@ OpenTelemetry assigns a span to its explicit conversation, then checks the recor
 Gemini activity times keep their original text and zone. Explicit offsets are resolved without the host's time zone. Ambiguous zone abbreviations stay unknown. A Takeout reply includes the complete body cell, including nested markup. The sibling caption or the conversation anchor directly after the body supplies the conversation ID. If the links disagree, the entry keeps its own session.
 
 AI Studio chunk times belong to the chunks. The Drive listing's file time is file metadata, separate from message times. Chunk parts keep their recorded order, including text, thoughts, code calls, results, and attachments. Chunk-level effects have no position in that array and appear after its leading prose. Adjacent text parts of the same kind join when their thought signatures are compatible. A part with a signature and no text keeps the signature in place as reasoning whose text was not given.
-
-In a live message record with a distinct byte range, a text value or
-response key larger than SQLite can store makes that record unreadable.
-Its reason includes both sizes. Adjacent records are still indexed and the
-archive retains all original bytes. This rule does not split a document
-whose records cite the same range.
 
 ## Capture status
 

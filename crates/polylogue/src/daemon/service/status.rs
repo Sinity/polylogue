@@ -796,13 +796,10 @@ fn fill_from_snapshot(
     }
     match &snapshot.origins {
         Ok(origins) => {
+            // A daemon that captures nothing expects no walk.
             for origin in origins
                 .iter()
-                // file_problems already names the failed files and the cause.
-                .filter(|o| {
-                    matches!(o.state.as_str(), "degraded" | "stalled")
-                        && o.reason.as_deref() != Some("parse_failed")
-                })
+                .filter(|o| o.state == "degraded" || o.state == "stalled" && d.captures_sources)
             {
                 problems.push(format!(
                     "{} {} ({})",

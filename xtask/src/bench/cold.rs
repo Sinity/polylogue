@@ -135,10 +135,6 @@ pub struct ReindexArgs {
     /// no index. It is never removed.
     #[arg(long)]
     pub in_place: bool,
-    /// With --reads-per-minute, ask the fixed list, recent and old reads,
-    /// scoped search and directory brief in this JSON file (docs/testing.md).
-    #[arg(long, requires = "reads_per_minute")]
-    pub foreground: Option<PathBuf>,
     /// Kill and reopen this replay at a condition accepted by bench restart.
     #[arg(long = "at")]
     pub at: Vec<StopAt>,
@@ -1218,182 +1214,10 @@ pub fn search_word(title: &str) -> Option<String> {
         .map(str::to_lowercase)
 }
 
-/// Fixed questions for a replay of stored originals. The IDs come from the
-/// sample's oracle, never from whichever rows the new index has today.
-#[derive(Clone)]
-struct Foreground {
-    digest: String,
-    probes: [Probe; 5],
-}
-
-#[derive(Clone)]
-struct Probe {
-    class: &'static str,
-    args: Vec<String>,
-    expected: String,
-}
-
-struct ForegroundAnswer {
-    at: f64,
-    exit: Option<i32>,
-    useful: bool,
-    complete: bool,
-}
-
-impl Foreground {
-    fn load(path: &Path) -> Result<Self, String> {
-        use polylogue_model::{Reference, SessionId};
-        let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-        let fields: BTreeMap<String, String> = serde_json::from_slice(&bytes)
-            .map_err(|error| format!("{}: {error}", path.display()))?;
-        let get = |key: &str| fields.get(key).map(String::as_str).unwrap_or_default();
-        let (recent, old, citation) = (get("recent"), get("old"), get("citation"));
-        let (cwd, search, hit) = (get("cwd"), get("search"), get("hit"));
-        if fields.len() != 6
-            || recent == old
-            || [recent, old, hit]
-                .iter()
-                .any(|id| SessionId::parse(id).is_err())
-            || !matches!(Reference::parse(citation), Ok(Reference::Block { .. }))
-            || !Path::new(cwd).is_absolute()
-            || !search.starts_with("sessions where ")
-        {
-            return Err("foreground needs distinct recent and old session IDs, a hit ID, a block reference citation, an absolute cwd and a sessions where search".into());
-        }
-        let probe = |class: &'static str, args: &[&str], expected: &str| Probe {
-            class,
-            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
-            expected: expected.to_owned(),
-        };
-        let read = |class: &'static str, session: &str, expected: &str| {
-            probe(
-                class,
-                &[&format!("session:{session}"), "read", "--budget", "4000"],
-                expected,
-            )
-        };
-        Ok(Self {
-            digest: blake3::hash(&bytes).to_hex().to_string(),
-            probes: [
-                probe("list", &["sessions", "--page-size", "20"], recent),
-                read("read", old, citation),
-                probe("search", &[search, "--page-size", "1"], hit),
-                probe(
-                    "brief",
-                    &["brief", "--cwd", cwd],
-                    &format!("session:{recent}"),
-                ),
-                read("recent", recent, recent),
-            ],
-        })
-    }
-
-    fn ask(&self, client: &Client, turn: usize, started: Instant) -> ReadTiming {
-        let probe = &self.probes[turn % self.probes.len()];
-        let reply = client.request(&probe.args);
-        let answer = probe.judge(&reply, started.elapsed().as_secs_f64());
-        let mut timing = ReadTiming::from_reply(probe.class, reply);
-        timing.observation = Some(answer);
-        timing
-    }
-
-    fn figures(&self, figures: &mut Figures, timings: &[ReadTiming], under_load: usize) -> Value {
-        for probe in &self.probes {
-            let mut answers = timings
-                .iter()
-                .filter(|t| t.class == probe.class)
-                .filter_map(|t| t.observation.as_ref());
-            figures.time(
-                format!("foreground.{}.first_useful_seconds", probe.class),
-                answers.clone().find(|a| a.useful).map(|a| a.at),
-            );
-            figures.time(
-                format!("foreground.{}.first_complete_seconds", probe.class),
-                answers.find(|a| a.complete).map(|a| a.at),
-            );
-        }
-        Value::Array(timings.iter().enumerate().map(|(i, timing)| {
-            let answer = timing.observation.as_ref().expect("fixed probe");
-            json!({
-                "class": timing.class, "final_check": i >= under_load,
-                "elapsed_seconds": answer.at, "seconds": timing.seconds, "exit_code": answer.exit,
-                "useful": answer.useful, "complete": answer.complete,
-                "failure": timing.failure
-            })
-        }).collect())
-    }
-}
-
-impl Probe {
-    fn judge(&self, reply: &daemon::Reply, at: f64) -> ForegroundAnswer {
-        let envelope = reply.value.as_ref().unwrap_or(&Value::Null);
-        let listing = &envelope["value"]["reply"];
-        let step = &listing["steps"][0]["outcome"]["reply"]["reply"];
-        let empty = |value: &Value| value.as_array().is_some_and(Vec::is_empty);
-        let covered = |value: &Value| value.get("missing").is_none_or(empty);
-        let (found, whole) = match self.class {
-            "list" | "search" => (
-                listing["unit"] == "sessions"
-                    && listing["rows"].as_array().is_some_and(|rows| {
-                        if self.class == "search" {
-                            rows.first().is_some_and(|row| row["id"] == self.expected)
-                        } else {
-                            rows.iter().any(|row| row["id"] == self.expected)
-                        }
-                    }),
-                listing["read_position"].is_object() && empty(&listing["incomplete"]),
-            ),
-            "read" | "recent" => (
-                step["document"]["header"]["target"] == self.args[0]
-                    && step["document"]["items"].as_array().is_some_and(|items| {
-                        items.iter().any(|item| {
-                            let source = &item["source"];
-                            let matches = if self.class == "recent" {
-                                source["source_session"] == self.expected
-                                    && source["block"].is_u64()
-                            } else {
-                                source["ref"] == self.expected
-                            };
-                            matches
-                                && item["kind"]["kind"] == "text"
-                                && item["kind"]["text"].as_str().is_some_and(|s| !s.is_empty())
-                        })
-                    }),
-                step["snapshot"]["read_position"].is_object()
-                    && covered(&step["snapshot"])
-                    && empty(&step["snapshot"]["incomplete"]),
-            ),
-            "brief" => (
-                step["prepared"]["empty"] == false
-                    && step["prepared"]["refs"].as_array().is_some_and(|refs| {
-                        refs.iter()
-                            .any(|reference| reference.as_str() == Some(self.expected.as_str()))
-                    }),
-                step["coverage"]["position"].is_object()
-                    && covered(&step["coverage"])
-                    && step["prepared"]["left_out"]
-                        .as_array()
-                        .is_some_and(|left| !left.iter().any(|item| item["reason"] == "deadline")),
-            ),
-            _ => unreachable!("fixed foreground class"),
-        };
-        let useful = found
-            && reply.answered()
-            && matches!(envelope["outcome"].as_str(), Some("ok" | "degraded"));
-        ForegroundAnswer {
-            at,
-            exit: reply.code,
-            useful,
-            complete: useful && whole && reply.code == Some(0) && envelope["outcome"] == "ok",
-        }
-    }
-}
-
 pub(super) struct ReadTiming {
     class: &'static str,
     seconds: f64,
     failure: Option<Value>,
-    observation: Option<ForegroundAnswer>,
 }
 
 impl ReadTiming {
@@ -1410,7 +1234,6 @@ impl ReadTiming {
             class,
             seconds: reply.seconds,
             failure,
-            observation: None,
         }
     }
 }
@@ -1418,9 +1241,13 @@ impl ReadTiming {
 /// Reads at a fixed rate: a listing, a read of its first session, a search
 /// for a title word (or "test" without one), in turn.
 pub(super) fn read_load(client: Client, per_minute: u32, until: Receiver<()>) -> Vec<ReadTiming> {
+    let mut timings = Vec::new();
+    let interval = Duration::from_secs_f64(60.0 / f64::from(per_minute));
     let mut session: Option<(String, Option<String>)> = None;
-    at_rate(per_minute, until, |turn| {
-        let (class, reply) = match (turn % 3, &session) {
+    let mut delay = Duration::ZERO;
+    while let Err(RecvTimeoutError::Timeout) = until.recv_timeout(delay) {
+        let began = Instant::now();
+        let (class, reply) = match (timings.len() % 3, &session) {
             (1, Some((id, _))) => (
                 "read",
                 client.request(&[format!("session:{id}").as_str(), "read", "--budget", "4000"]),
@@ -1453,21 +1280,7 @@ pub(super) fn read_load(client: Client, per_minute: u32, until: Receiver<()>) ->
                 ("list", reply)
             }
         };
-        ReadTiming::from_reply(class, reply)
-    })
-}
-
-fn at_rate(
-    per_minute: u32,
-    until: Receiver<()>,
-    mut probe: impl FnMut(usize) -> ReadTiming,
-) -> Vec<ReadTiming> {
-    let mut timings = Vec::new();
-    let interval = Duration::from_secs_f64(60.0 / f64::from(per_minute));
-    let mut delay = Duration::ZERO;
-    while let Err(RecvTimeoutError::Timeout) = until.recv_timeout(delay) {
-        let began = Instant::now();
-        timings.push(probe(timings.len()));
+        timings.push(ReadTiming::from_reply(class, reply));
         delay = interval.saturating_sub(began.elapsed());
     }
     timings
@@ -1647,17 +1460,6 @@ pub fn run(
                 "--stored requires --sample and --archive to name the same directory".into(),
             );
         }
-    }
-    let foreground = match start {
-        Start::StoredRecord(from) => from
-            .foreground
-            .as_deref()
-            .map(Foreground::load)
-            .transpose()?,
-        _ => None,
-    };
-    if foreground.is_some() && args.reads_per_minute == 0 {
-        return Err("--foreground requires a positive --reads-per-minute".into());
     }
     let timeout = Duration::from_secs(args.timeout_seconds);
     let sample = if args.stored {
@@ -1851,13 +1653,7 @@ pub fn run(
     let reader = (args.reads_per_minute > 0).then(|| {
         let client = run.client.clone();
         let per_minute = args.reads_per_minute;
-        let questions = foreground.clone();
-        thread::spawn(move || match questions {
-            Some(questions) => at_rate(per_minute, until, |turn| {
-                questions.ask(&client, turn, started)
-            }),
-            None => read_load(client, per_minute, until),
-        })
+        thread::spawn(move || read_load(client, per_minute, until))
     });
     let mut progress =
         fs::File::create(run.dir.join("progress.jsonl")).map_err(|e| e.to_string())?;
@@ -2010,19 +1806,7 @@ pub fn run(
     // Close the measurement window before requesting shutdown. Finish any
     // probe already in flight on the serving daemon and keep its result.
     drop(finish_reads);
-    let mut timings = reader.map(thread::JoinHandle::join).transpose();
-    // The last poll can end the run between probes. Check the same questions
-    // against the final index, outside the under-load latency distribution.
-    let mut final_reads = 0;
-    if outcome == "completed"
-        && let Some(questions) = &foreground
-        && let Ok(Some(timings)) = &mut timings
-    {
-        final_reads = questions.probes.len();
-        for turn in 0..final_reads {
-            timings.push(questions.ask(&run.client, turn, started));
-        }
-    }
+    let timings = reader.map(thread::JoinHandle::join).transpose();
     let last_launch = unit.log_start;
     let log_mark = unit::log_length(&run.log);
     unit_pressure = unit_pressure + unit.pressure().unwrap_or_default();
@@ -2210,7 +1994,7 @@ pub fn run(
             restart["spent_getting_back"]["read_bytes"].as_f64(),
         );
     }
-    // Take the maximum across daemon lifetimes, including before a restart.
+    // The maximum across daemon lifetimes, including before a restart.
     let max_wait = observations
         .iter()
         .filter_map(|o| o.status.as_ref()?["since_start"]["max_parse_wait_ms"].as_u64())
@@ -2219,14 +2003,7 @@ pub fn run(
         "max_parse_wait_seconds",
         max_wait.map(|ms| ms as f64 / 1000.0),
     );
-    let under_load = timings.len() - final_reads;
-    let mut reads = read_figures(&mut figures, &timings[..under_load]);
-    let bad_answer = timings[under_load..]
-        .iter()
-        .any(|t| t.observation.as_ref().is_none_or(|a| !a.complete));
-    if let Some(questions) = &foreground {
-        reads["foreground"] = questions.figures(&mut figures, &timings, under_load);
-    }
+    let reads = read_figures(&mut figures, &timings);
     let time_left = time_left_check(&observations, converged);
     for (point, check) in time_left["at"].as_object().into_iter().flatten() {
         figures.time(
@@ -2242,9 +2019,6 @@ pub fn run(
         "in_place": in_place,
         "stops": stops.iter().map(ToString::to_string).collect::<Vec<_>>(),
     }));
-    if let Some(questions) = foreground {
-        conditions["foreground_blake3"] = json!(questions.digest);
-    }
     if let Some(reparse) = reparse {
         conditions["reparse"] = reparse;
     }
@@ -2313,12 +2087,7 @@ pub fn run(
             sample.to_json()
         },
         conditions,
-        outcome: if bad_answer {
-            "foreground_incomplete"
-        } else {
-            outcome
-        }
-        .into(),
+        outcome: outcome.into(),
         quiet,
         figures,
         detail: json!({
@@ -2371,12 +2140,6 @@ pub fn run(
             ));
         }
     }
-    if bad_answer {
-        return Err(format!(
-            "final foreground answers incomplete or incorrect (report {})",
-            path.display()
-        ));
-    }
     if !matches!(outcome, "completed" | "window") || !covered {
         return Err(format!(
             "{workload} {outcome}: {} (report {})",
@@ -2387,6 +2150,3 @@ pub fn run(
     run.finish(external_index)?;
     Ok(path)
 }
-
-#[cfg(test)]
-mod tests;

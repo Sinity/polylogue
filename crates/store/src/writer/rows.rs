@@ -176,7 +176,6 @@ pub(crate) fn write_append(
         ("fault:attachment: ", &p.rows.attachment_faults),
         ("skipped:", &a.skipped),
         ("unreadable:", &a.unreadable),
-        ("unreadable:", &p.rows.refused),
         ("field:", &a.unread_fields),
     ];
     for (prefix, map) in groups {
