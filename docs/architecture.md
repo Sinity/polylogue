@@ -698,7 +698,9 @@ inside one transaction.
   copied into the index file and emptied while the writer holds back work
   nobody waits for. The writer tries to truncate a fully copied log without
   waiting for readers on its last frame. At the log limit the copy thread
-  spaces retries at least 50 ms apart so live writes can continue. When a
+  spaces retries at least 50 ms apart so live writes can continue. Every copy ends with a
+  sync of the index file, while writes go on, so the copy that holds them has
+  only its own pages to write out. When a
   commit overtook the copy, the next one, which has only that commit's pages
   left, holds back every write for half a second: captures that follow each
   other without a pause would otherwise overtake every copy. If that copy
