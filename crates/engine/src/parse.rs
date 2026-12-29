@@ -961,13 +961,15 @@ impl Records {
             }
             Write::Reparse { .. } => InFlight::default(),
         };
-        let (rows, more) = self.next_rows(chain, &context.blobs, reached, |rows, output| {
-            context.archive.stop().check()?;
-            rows.prepare_attachments(context, output)
-        })?;
+        let (rows, parsed_to, more) =
+            self.next_rows(chain, &context.blobs, reached, |rows, output| {
+                context.archive.stop().check()?;
+                rows.prepare_attachments(context, output)
+            })?;
         if !rows.parts.is_empty() {
             write.hand(chain, rows, held)?;
         }
+        reached.at = parsed_to;
         Ok(more)
     }
 
@@ -977,7 +979,7 @@ impl Records {
         blobs: &Arc<polylogue_store::blobs::Blobs>,
         reached: &mut Reached,
         prepare: impl FnMut(&mut Rows, &mut polylogue_model::Output) -> Result<(), EngineError>,
-    ) -> Result<(Rows, bool), EngineError> {
+    ) -> Result<(Rows, u64, bool), EngineError> {
         let from = reached.at;
         let end = chain.stored.min(from.saturating_add(self.span));
         let started = std::time::Instant::now();
@@ -1012,13 +1014,12 @@ impl Records {
         )?;
         source.consume(parsed_to);
         if parsed_to > from {
-            reached.at = parsed_to;
             self.span = self.chunk;
         } else if !range.at_end {
             // The first record did not fit. Retain its bytes and extend the range.
             self.span = (end - from).saturating_mul(2);
         }
-        Ok((rows, !range.at_end))
+        Ok((rows, parsed_to, !range.at_end))
     }
 }
 

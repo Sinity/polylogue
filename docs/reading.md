@@ -130,7 +130,7 @@ On Morrow, read the session through the latest capture available now:
 polylogue session:claude-code:7f3a2c10-0002-4000-8000-000000000002 read --at now
 ```
 
-Replace `now` with a time such as `2026-03-01T10:00:00Z` or a local read position. A physical session transcript selects each contributing input by capture time or by the position's inputs commit. The reading names the chosen chain, captured length and time, and the next revision if one exists. A later append to the same chain cannot enlarge that prefix. An input first captured later says “no revision at or before”. A capture of unknown time cannot establish a time cutoff. Use a position for an exact local boundary.
+Replace `now` with a time such as `2026-03-01T10:00:00Z` or a local read position. A physical session transcript selects each contributing input by capture time or by the position's inputs commit. The reading names the chosen chain, captured length and time, and the next revision if one exists. An append captured after the cutoff cannot enlarge that prefix. If new evidence changes the selected revisions between pages, start the reading again. An input first captured later says “no revision at or before”. A capture of unknown time cannot establish a time cutoff. Use a position for an exact local boundary.
 
 Polylogue uses today's parser and the ordinary transcript composition rules on the selected bytes. It preserves earlier statements that the archive would have retained at that point. This is a history of captures. It cannot establish what a model saw or when the provider first stored a message. The inputs are those known to the index for this session and its recorded relationships. Sources the index has never associated with the session cannot be discovered by this read. Other views, logical selections and individual message reads keep their usual selection and use `--at` for annotation history. Inspection adds no read run or seen mark and saves no historical index.
 
@@ -274,7 +274,7 @@ The blind reading labels the rows `A`, `B` (`1…k` beyond two) in an order draw
 
 The `trace` view says where an item came from. It takes a message, span, block or tool call, or a file line (`file:PATH#Ln`), and shows:
 
-- for a file line, a recorded read at a specific commit and any matching writes. The source reference includes the resolved commit and line number. Matching text alone cannot establish the last writer.
+- for a file line, a recorded read at a specific commit and any matching writes, or the last recorded write at that position when no revision is known. The source reference opens the resolved commit and line or the writing call.
 - for any item, the chain from the record to the input record it was parsed from, the stored bytes and the available reader checkpoint.
 
 ```console
@@ -298,7 +298,7 @@ These forms use plain operands without shell expansion or quoting. Compare the a
 
 Directory entries keep the call’s working or write locations, read or search locations and argument mentions separate from the starting cwd. Each can have its own repository key, observed directory and main checkout. Nearest observations outside a recorded interval are labelled. None of these identifies an inferred topic, a person, or the initiator behind a queue.
 
-A file trace compares the selected line with successful Write bodies and added lines in structured Edit and MultiEdit result hunks at the same one-based position. It reports every matching call and result for that path or absolute path suffix, with hashes of the line excluding LF and the write body or serialized hunk. Even identical patches in two sessions can come from independent work. A shared path, overwrite, split staging, cherry-pick or queue resolution can break the connection to the surviving bytes. The last writer and the origin of staged content remain unknown.
+A file trace compares the selected line with successful Write bodies and added lines in structured Edit and MultiEdit result hunks at the same one-based position. It reports every matching call and result for that path or absolute path suffix, with hashes of the line excluding LF and the write body or serialized hunk. Even identical patches in two sessions can come from independent work. A shared path, overwrite, split staging, cherry-pick or queue resolution can break the connection to the surviving bytes. Without a recorded read or an explicit commit, the trace opens the last recorded call that wrote that line number in transcript order. If several sessions or paths match, it returns the candidate calls. Only whole writes and structured additions supply positions. A later unlocated edit, deletion or line shift can change what survived.
 
 For recorded prompt and paste evidence, see [Paste evidence](references.md#paste-evidence). For a selected message or block span, trace looks for the same text in other visible indexed prose blocks and checks exact bytes after phrase search. It gives non-overlapping matching byte ranges in each block in recorded time order, unknown times last. A quote can start or end inside a word when a complete interior word supplies the search term. Token boundaries, incomplete search coverage and cross-block quotes limit recall. The earliest observed occurrence alone cannot identify a paste source.
 

@@ -48,7 +48,7 @@ pub fn replay_transcript<'a>(
             let mut reached = Reached::default();
             loop {
                 source.check()?;
-                let (rows, more) =
+                let (rows, parsed_to, more) =
                     records.next_rows(&chain, &blobs, &mut reached, |_, output| {
                         source.check()?;
                         check_attachments(output)
@@ -56,6 +56,7 @@ pub fn replay_transcript<'a>(
                 for part in rows.parts {
                     append(part)?;
                 }
+                reached.at = parsed_to;
                 if !more {
                     break;
                 }

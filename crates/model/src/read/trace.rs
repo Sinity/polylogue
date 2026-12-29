@@ -51,8 +51,8 @@ pub enum TraceStep {
         main: Option<String>,
         covered_by_records: bool,
     },
-    /// Equal bytes at the same line in a reported write. Repeated and
-    /// overwritten writes can match. No causal edge follows from equality.
+    /// A reported write at this line. When a revision was read, its bytes
+    /// also match. Equality cannot establish which write reached a commit.
     MatchingWrite {
         call: Reference,
         result: Reference,

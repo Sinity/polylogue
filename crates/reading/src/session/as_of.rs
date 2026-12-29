@@ -15,18 +15,36 @@ fn describe(revision: CapturedRevision) -> String {
     )
 }
 
-pub(super) fn open<'a>(
-    reader: &'a Reader<'_>,
+/// Coverage and the advertised position belong to the pinned archive.
+/// Only transcript composition and layout run on the selected prefixes.
+pub(super) struct Boundary<'a, 'pool> {
+    pub source: &'a Reader<'pool>,
+    past: Option<Reader<'a>>,
+    pub version: Option<polylogue_model::BlobHash>,
+}
+
+impl Boundary<'_, '_> {
+    pub fn reader(&self) -> &Reader<'_> {
+        self.past.as_ref().unwrap_or(self.source)
+    }
+}
+
+pub(super) fn open<'a, 'pool>(
+    reader: &'a Reader<'pool>,
     services: &impl ReadServices,
     request: &ReadRequest,
     scope: &Scope,
-) -> Result<(Option<Reader<'a>>, Vec<String>), Error> {
-    let Some(at) = &request.options.at else {
-        return Ok((None, Vec::new()));
+) -> Result<(Boundary<'a, 'pool>, Vec<String>), Error> {
+    let mut boundary = Boundary {
+        source: reader,
+        past: None,
+        version: None,
     };
-    if request.options.view != View::Transcript || scope.logical || scope.range.is_some() {
-        return Ok((None, Vec::new()));
-    }
+    let Some(at) = request.options.at.as_ref().filter(|_| {
+        request.options.view == View::Transcript && !scope.logical && scope.range.is_none()
+    }) else {
+        return Ok((boundary, Vec::new()));
+    };
     let captures = reader.transcript_captures(&scope.session, at)?;
     if captures.is_empty() {
         return Err(Error::not_found(format!(
@@ -56,6 +74,25 @@ pub(super) fn open<'a>(
     if captures.iter().all(|capture| capture.prefixes.is_empty()) {
         return Err(Error::not_found(notices.join("\n")));
     }
+    // A replay starts with fresh rewrite counters. Bind the actual selected
+    // revisions, so a late capture within the cutoff invalidates the cursor
+    // but a later successor outside it does not.
+    let selected: Vec<_> = captures
+        .iter()
+        .map(|capture| {
+            (
+                &capture.input,
+                capture
+                    .prefixes
+                    .iter()
+                    .map(|(r, _)| r.point.number)
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    let version = polylogue_model::BlobHash::of(
+        &serde_json::to_vec(&selected).expect("revision numbers encode"),
+    );
     let past = services.replay_transcript(reader, captures)?;
     if past.session(&scope.session)?.is_none() {
         return Err(Error::not_found(format!(
@@ -64,5 +101,7 @@ pub(super) fn open<'a>(
             notices.join("\n")
         )));
     }
-    Ok((Some(past), notices))
+    boundary.past = Some(past);
+    boundary.version = Some(version);
+    Ok((boundary, notices))
 }

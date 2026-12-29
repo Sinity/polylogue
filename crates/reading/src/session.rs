@@ -897,8 +897,8 @@ pub(super) fn page(
             .check(&request.target, &digest)
             .map_err(super::cursor_failure)?;
     }
-    let (past, captures) = as_of::open(reader, services, request, &scope)?;
-    let reader = past.as_ref().unwrap_or(reader);
+    let (boundary, notices) = as_of::open(reader, services, request, &scope)?;
+    let reader = boundary.reader();
     let mut reading = SessionReading::open(
         reader,
         request,
@@ -910,10 +910,10 @@ pub(super) fn page(
     )?;
     // The options as executed, with a relative `at` resolved, so a page's
     // own links stay within this reading; the page budget counts them.
-    let mut header = reading.header(reader, operation, captures)?;
+    let mut header = reading.header(reader, operation, notices)?;
     header.options = Some(Box::new(request.options.clone()));
     let (page, marks) = cut::page(
-        reader,
+        &boundary,
         services,
         request,
         operation,
@@ -935,8 +935,8 @@ pub(super) fn stream(
     scope: Scope,
     output: &mut dyn std::io::Write,
 ) -> Result<ReadFooter, Error> {
-    let (past, captures) = as_of::open(reader, services, request, &scope)?;
-    let reader = past.as_ref().unwrap_or(reader);
+    let (boundary, notices) = as_of::open(reader, services, request, &scope)?;
+    let reader = boundary.reader();
     let mut reading = SessionReading::open(
         reader,
         request,
@@ -947,9 +947,9 @@ pub(super) fn stream(
         None,
     )?;
     let check = || still_wanted(reader);
-    let mut header = reading.header(reader, operation, captures)?;
+    let mut header = reading.header(reader, operation, notices)?;
     header.snapshot = Some(Box::new(super::addressed_snapshot(
-        reader,
+        boundary.source,
         services,
         request,
         operation,

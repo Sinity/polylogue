@@ -146,7 +146,33 @@ impl Reader<'_> {
             });
         }
         let Some((commit, (content, source))) = reads.pop_first() else {
-            return Ok(None);
+            if commit.is_some() {
+                return Ok(None);
+            }
+            let writes = self.line_writes(path, line, None)?;
+            if writes.is_empty() {
+                return Ok(None);
+            }
+            let [TraceStep::MatchingWrite { call, .. }] = writes.as_slice() else {
+                return Err(StoreError::Ambiguous {
+                    reference: format!("file:{path}#L{line}"),
+                    candidates: writes
+                        .iter()
+                        .filter_map(|step| match step {
+                            TraceStep::MatchingWrite { call, .. } => Some(call.to_string()),
+                            _ => None,
+                        })
+                        .collect(),
+                });
+            };
+            let Some(mut card) = self.record_chain(call)? else {
+                return Ok(None);
+            };
+            card.chain.extend(writes);
+            card.chain.push(TraceStep::Unavailable {
+                reason: "Last recorded write at this line in transcript order. No recorded revision establishes that it survived".into(),
+            });
+            return Ok(Some(card));
         };
         let Some(mut card) = self.record_chain(&source)? else {
             return Ok(None);
@@ -155,7 +181,8 @@ impl Reader<'_> {
             path: path.into(),
             commit: commit.clone(),
         };
-        self.matching_writes(path, line, &content, &mut card)?;
+        card.chain
+            .extend(self.line_writes(path, line, Some(&content))?);
         card.chain.push(TraceStep::Unavailable {reason: "A matching write cannot establish which bytes were staged or who originated this line".into()});
         card.chain.insert(
             0,

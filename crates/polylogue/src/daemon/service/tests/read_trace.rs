@@ -296,6 +296,36 @@ fn trace_pages_keep_every_source_after_restart() {
 }
 
 #[test]
+fn trace_file_line_names_writing_call() {
+    let d = test_daemon::start_over_morrow(&|_| {});
+    let page = crate::test_answers::read(read("file:Cargo.toml#L1").answer(&d.daemon));
+    let trace = card(&page);
+    let writer = crate::test_answers::read(
+        read("tool:claude-code:7f3a2c10-0001-4000-8000-000000000001#toolu_0102").answer(&d.daemon),
+    );
+    assert!(
+        card(&writer)
+            .chain
+            .iter()
+            .any(|step| matches!(step, TraceStep::Invocation { call, .. } if call == &trace.item))
+    );
+    assert!(
+        trace
+            .chain
+            .iter()
+            .any(|step| matches!(step, TraceStep::MatchingWrite {
+        call, line: 1, line_hash, ..
+    } if call == &trace.item && *line_hash == BlobHash::of(b"[package]")))
+    );
+    assert!(
+        !trace
+            .chain
+            .iter()
+            .any(|step| matches!(step, TraceStep::FileRead { .. }))
+    );
+}
+
+#[test]
 fn derived_trace_sets_rebuild_identically() {
     let commit = "0123456789abcdef0123456789abcdef01234567";
     let seed = |home: &std::path::Path| {

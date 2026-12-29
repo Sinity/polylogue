@@ -1388,6 +1388,14 @@ fn as_it_stood_reads_newest_chain_at_or_before_point() {
     let path = d.home.join(".claude/projects/-p/s1.jsonl");
     let first = d.daemon.reads.reader().unwrap().read_position().unwrap();
 
+    let resume = |at: &str| {
+        let page = crate::test_answers::read(
+            historical_call(target, &at, 1, View::Transcript).answer(&d.daemon),
+        );
+        Call::from_request(&page.document.footer.next.unwrap().request)
+    };
+    let frozen = resume(&first.to_string());
+    let future = resume("2026-03-04T10:00:00Z");
     advance(time("2026-03-03T10:00:00Z"));
     let append = path.clone();
     d.restart_after_stop(move || {
@@ -1402,6 +1410,9 @@ fn as_it_stood_reads_newest_chain_at_or_before_point() {
     d.pause_notices();
     let after_append = d.daemon.reads.reader().unwrap().read_position().unwrap();
     assert!(after_append.inputs > first.inputs);
+    crate::test_answers::read(frozen.answer(&d.daemon));
+    let stale = crate::test_answers::refusal(future.answer(&d.daemon));
+    assert_eq!(stale.code.as_deref(), Some("stale_cursor"));
 
     advance(time("2026-04-01T10:00:00Z"));
     d.restart_after_stop(move || {

@@ -251,10 +251,13 @@ impl Reader<'_> {
             return Ok(None);
         }
         let mut query = self.conn()?.prepare_cached(
-            "SELECT DISTINCT c.input,c.chain,c.length FROM inputs.observation h
-             JOIN inputs.observation c ON c.machine=h.machine AND c.path_bytes=cast(substr(h.path_bytes,1,length(h.path_bytes)-13)||?3 AS BLOB)
-             WHERE h.input=?1 AND h.chain=?2 AND substr(h.path_bytes,-14)=cast('/history.jsonl' AS BLOB)
-             AND c.chain IS NOT NULL AND c.length>0 ORDER BY c.input,c.chain,c.length")?;
+            "SELECT DISTINCT c.input,coalesce(c.chain,cr.chain),c.length FROM inputs.observation h
+             LEFT JOIN inputs.revision hr ON hr.input=h.input AND hr.number=h.revision
+             JOIN inputs.observation c ON c.machine=h.machine AND c.path_bytes=cast(substr(h.path_bytes,1,length(h.path_bytes)-length('history.jsonl'))||?3 AS BLOB)
+             LEFT JOIN inputs.revision cr ON cr.input=c.input AND cr.number=c.revision
+             WHERE h.input=?1 AND coalesce(h.chain,hr.chain)=?2
+             AND substr(h.path_bytes,-length('/history.jsonl'))=cast('/history.jsonl' AS BLOB)
+             AND coalesce(c.chain,cr.chain) IS NOT NULL AND c.length>0 ORDER BY 1,2,3")?;
         let mut rows = query.query(params![input, chain, format!("paste-cache/{key}.txt")])?;
         let Some(row) = rows.next()? else {
             return Ok(None);

@@ -210,7 +210,11 @@ fn demo_steps_run_through_rows() {
     assert_eq!(status["store"]["sessions_physical"], 8);
     assert_eq!(status["store"]["stored_bytes"], before.stored_bytes);
     assert_eq!(status["store"]["disk_bytes"], before.disk_bytes);
-    let example = include_str!("../../../../docs/reading.md")
+    let reading = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reading.md"),
+    )
+    .unwrap();
+    let example = reading
         .split_once("## As it stood")
         .unwrap()
         .1
