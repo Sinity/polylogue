@@ -19,6 +19,8 @@ A case is always delivered with each file whole, in pieces with the last file
 first and a restart (unless `pieces = false`), in each of its own `way`s, and
 at last from the stored bytes with the files gone. Every way must show the
 facts, and a second pass over unchanged files must read and store nothing.
+In the piecewise run, documents and browser attachment outcomes arrive whole,
+as their producers publish them. Capture logs still arrive in pieces.
 
 ## Format
 

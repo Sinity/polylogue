@@ -46,7 +46,7 @@ asset = "restore-while-live/capture.json"
 [[file]]
 name = "image"
 # The browser locates files by the hashes of the stream path and the receipt digest with its slot.
-at = ".local/state/polylogue/browser-capture/chatgpt/b29aed8be79394ef8a1da550a4cc0648c0ea7cfaf85a6513429c0e86549a34c6-0006721eee179a708feb7c6feb3cec4f6d9807200a2edea0cc2f35cd6719746c-held.pfile"
+at = ".local/state/polylogue/browser-capture/chatgpt/b29aed8be79394ef8a1da550a4cc0648c0ea7cfaf85a6513429c0e86549a34c6-0006721eee179a708feb7c6feb3cec4f6d9807200a2edea0cc2f35cd6719746c-body.pfile"
 asset = "restore-while-live/image.pfile"
 
 [[file]]

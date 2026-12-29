@@ -477,12 +477,16 @@ pub fn is_export(file: &File) -> bool {
     file.path.starts_with(EXPORTS)
 }
 
-/// Whether `file` is a document: a file parsed whole, and so written
-/// whole. A browser capture is one JSON object, or a log of them that grows.
+/// Documents and browser fetch outcomes are published whole. A browser
+/// capture log, unlike an individual JSON document, grows by appends.
 pub fn is_document(file: &File) -> bool {
     let capture = Path::new(".local/state/polylogue/browser-capture");
     file.path.starts_with(".gemini")
-        || file.path.starts_with(capture) && file.bytes.first() == Some(&b'{')
+        || file.path.starts_with(capture)
+            && (file.bytes.first() == Some(&b'{')
+                || file
+                    .bytes
+                    .starts_with(polylogue_model::capture_log::FILE_MAGIC))
 }
 
 /// A Gemini CLI chat of one prompt, which is a document.
