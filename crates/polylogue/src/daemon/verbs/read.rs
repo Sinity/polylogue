@@ -393,7 +393,7 @@ pub(super) fn restarting<T>(
     request: &mut ReadRequest,
     context: &Context,
 ) -> Result<T, Failure> {
-    result.or_else(|mut failure| {
+    result.map_err(|mut failure| {
         if failure.is(polylogue_model::Code::StaleCursor) {
             // A single resolved reference is still a direct selector.
             if !matches!(request.references.as_deref(), Some([_, _, ..])) {
@@ -423,7 +423,7 @@ pub(super) fn restarting<T>(
                     .with_hint(format!("could not prepare a fresh read: {error}")),
             };
         }
-        Err(failure)
+        failure
     })
 }
 
