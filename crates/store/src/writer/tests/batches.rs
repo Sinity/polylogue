@@ -853,9 +853,15 @@ fn the_writer_goes_on_after_the_hold() {
     let w = archive_with_log_limit(LIMIT, Duration::from_secs(1));
     write_apart(&w, 0..1);
     let reader = crate::archive::open_read(&w.archive.paths.index_db()).unwrap();
-    reader
-        .execute_batch("BEGIN; SELECT count(*) FROM message;")
-        .unwrap();
+    let count = || {
+        reader
+            .query_row("SELECT count(*) FROM message", [], |row| {
+                row.get::<_, u64>(0)
+            })
+            .unwrap()
+    };
+    reader.execute_batch("BEGIN").unwrap();
+    let pinned = count();
     write_apart(&w, 1..30);
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while messages_seen(&w) < 30 {
@@ -866,7 +872,9 @@ fn the_writer_goes_on_after_the_hold() {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert!(facts().log.largest_log_bytes > LIMIT);
+    assert_eq!(count(), pinned, "the held snapshot did not advance");
     reader.execute_batch("COMMIT").unwrap();
+    assert_eq!(count(), 30, "the next snapshot includes later commits");
 }
 
 const LIMIT: u64 = 256 << 10;

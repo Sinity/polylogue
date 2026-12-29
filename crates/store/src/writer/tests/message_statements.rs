@@ -69,11 +69,17 @@ fn record_row_writes(w: &TestArchive) {
         "message_parse",
         "event",
         "session_link",
+        "message_marker",
+        "message_route",
     ] {
+        let key = match table {
+            "message_marker" | "message_route" => "message_pk",
+            _ => "rowid",
+        };
         for (event, row) in [("INSERT", "new"), ("UPDATE", "new"), ("DELETE", "old")] {
             sql.push_str(&format!(
                 "CREATE TRIGGER row_write_{table}_{event} AFTER {event} ON {table} BEGIN
-                   INSERT INTO row_write VALUES ('{event} {table} ' || {row}.rowid); END;"
+                   INSERT INTO row_write VALUES ('{event} {table} ' || {row}.{key}); END;"
             ));
         }
     }
@@ -223,6 +229,7 @@ fn a_replacement_writes_only_what_it_changes() {
 fn a_message_changed_outside_its_blocks_keeps_their_rows() {
     let model = |model: &str| {
         let mut messages = with_call();
+        messages[0] = said("a", "::note: keep this marker", 1_000);
         for message in &mut messages {
             message.model = Some(model.into());
         }
@@ -248,6 +255,9 @@ fn a_message_changed_outside_its_blocks_keeps_their_rows() {
         .unwrap();
     w.writer.summarize().unwrap();
     let shown = texts(&w);
+    const MARKERS: &str =
+        "SELECT block,offset,id,problem FROM message_marker ORDER BY block,offset";
+    assert_eq!(rows(&w, MARKERS).len(), 1);
     record_row_writes(&w);
     replace(&w, model("after"));
     w.writer.summarize().unwrap();
@@ -259,7 +269,9 @@ fn a_message_changed_outside_its_blocks_keeps_their_rows() {
     assert!(
         writes.iter().all(|write| write.starts_with("UPDATE")
             && !write.contains(" event ")
-            && !write.contains(" session_link ")),
+            && !write.contains(" session_link ")
+            && !write.contains(" message_marker ")
+            && !write.contains(" message_route ")),
         "{writes:?}"
     );
     assert_eq!(texts(&w), shown);
@@ -275,7 +287,39 @@ fn a_message_changed_outside_its_blocks_keeps_their_rows() {
     let after = rows(&w, ROWS);
     assert_eq!(after, rows(&first, ROWS));
     assert_eq!(beside, rows(&first, BESIDE));
+    assert_eq!(rows(&w, MARKERS), rows(&first, MARKERS));
     assert!(after.iter().all(|row| row["model"] == "after"));
+}
+
+#[test]
+fn correcting_the_call_time_keeps_the_block_and_pairing() {
+    let reading = |ms| {
+        let mut messages = with_call();
+        messages[1].at = Timestamp::from_unix_ms(ms);
+        stating("chain", Route::Live, messages)
+    };
+    let w = test_archive();
+    w.store_reading(reading(2_000), Some(&SOURCE_RECORD))
+        .unwrap();
+    w.writer.summarize().unwrap();
+    record_row_writes(&w);
+    replace(&w, reading(2_100));
+    w.writer.summarize().unwrap();
+    let writes = row_writes(&w);
+    assert!(
+        writes.iter().all(|write| write.starts_with("UPDATE")),
+        "{writes:?}"
+    );
+    const CALL: &str = "SELECT at,result_at,outcome,result_message_id FROM tool_call";
+    let call = rows(&w, CALL);
+    assert_eq!(call[0]["at"], 2_100);
+    assert_eq!(call[0]["result_at"], 3_000);
+    let fresh = test_archive();
+    fresh
+        .store_reading(reading(2_100), Some(&SOURCE_RECORD))
+        .unwrap();
+    fresh.writer.summarize().unwrap();
+    assert_eq!(call, rows(&fresh, CALL));
 }
 
 /// A capture log restating whole conversations, in two records: the first

@@ -1502,21 +1502,6 @@ static MESSAGE_COLUMNS: std::sync::LazyLock<Vec<&'static str>> = std::sync::Lazy
     columns.extend(["session_order", "in_progress", "statement_pk"]);
     columns
 });
-/// The message columns its block, call and marker rows are written from,
-/// beside the blocks themselves. A message that changes in others keeps
-/// those rows. The pairing of its calls reads the message's attributes, and
-/// is always composed again.
-const HELD_BY_BLOCKS: &[&str] = &[
-    "session_pk",
-    "original_blocks",
-    "role",
-    "written_by",
-    "prompt_kind",
-    "at",
-    "at_until",
-    "at_precision",
-    "at_time",
-];
 
 /// The columns of a message row its value decides ([`VALUE_COLUMNS`]).
 /// `time` is its time with its accuracy and `words` the words of its text

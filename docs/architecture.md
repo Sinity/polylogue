@@ -675,7 +675,7 @@ inside one transaction.
   (alternate text and its search entries, import membership, the inputs'
   activity order) is applied by the index writer from the commits after the
   positions it keeps.
-- **The log stays bounded.** After a large commit the write-ahead log is
+- **The log limit slows background writes.** After a large commit the write-ahead log is
   copied into the index file and emptied while the writer holds back work
   nobody waits for. The writer tries to truncate a fully copied log without
   waiting for readers on its last frame. At the log limit the copy thread
@@ -683,9 +683,12 @@ inside one transaction.
   commit overtook the copy, the next one, which has only that commit's pages
   left, holds back every write for at most half a second: captures that
   follow each other without a pause would otherwise overtake every copy.
-  A reader that lasts very long (a query with no deadline)
-  can keep the log growing until it ends; Polylogue does not end such a
-  reader. The thresholds are in `crates/store/src/writer/log_copy.rs`.
+  The limit is a threshold, not a disk quota. After a minute the writer
+  resumes background work too. A read with no deadline can pin its snapshot
+  indefinitely, so the log can grow by every subsequent commit until that
+  read ends. Ending it or silently advancing it would either interrupt the
+  query or combine answers from different commits. A new read sees the
+  later commits. The thresholds are in `crates/store/src/writer/log_copy.rs`.
   During a fill nobody reads, batches go on beside the copy, up to a larger
   log limit, since a long log slows only readers.
 - **The parser for stored bytes** is selected from the archive's format and
