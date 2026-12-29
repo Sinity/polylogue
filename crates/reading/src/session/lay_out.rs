@@ -689,10 +689,17 @@ pub(super) fn lay_out(
             ),
         };
         if transcript && let Record::Event(row) = &record {
-            let retrieved = &composed.indexes[entry.part].retrieved;
-            match layout_facts::retrieval_notes(&row.event, retrieved) {
+            let index = &composed.indexes[entry.part];
+            match layout_facts::retrieval_notes(&row.event, &index.retrieved) {
                 Some(notes) => facts.notes = notes,
                 None => return Ok(laid),
+            }
+            if let EntryKey::Event { event } = &key {
+                if index.gaps.begins_at.as_ref() == Some(event) {
+                    facts.notes.push(layout_facts::BEGINS_HERE.into());
+                } else if index.gaps.after_missing.contains(event) {
+                    facts.notes.push(layout_facts::AFTER_MISSING.into());
+                }
             }
         }
         let mut items: std::collections::HashMap<EntryKey, Vec<ReadItem>> = Default::default();
@@ -712,10 +719,14 @@ pub(super) fn lay_out(
             } else if let Some(active) = entry.entry.active_path {
                 facts.branch = Some(active).into();
             }
-            if let EntryKey::Message { message, .. } = &key
-                && composed.indexes[entry.part].holding.contains(message)
-            {
-                facts.notes.push(layout_facts::HOLDS_SUBMISSION.into());
+            if let EntryKey::Message { message, .. } = &key {
+                let index = &composed.indexes[entry.part];
+                if index.gaps.after_missing.contains(&message.to_string()) {
+                    facts.notes.push(layout_facts::AFTER_MISSING.into());
+                }
+                if index.holding.contains(message) {
+                    facts.notes.push(layout_facts::HOLDS_SUBMISSION.into());
+                }
             }
             layout_facts::present(reader, &record, &mut facts, options, alternates)?;
             let membership = match &key {

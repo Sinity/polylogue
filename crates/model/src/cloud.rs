@@ -93,6 +93,12 @@ impl Provider {
 /// and the attribute of the messages those records are.
 pub const COPIED_OUT: &str = "remoteSourced";
 
+/// The name under which a transcript states what the client copied out of a
+/// cloud session into the local session `local`. The cloud session claims it.
+pub fn copied_part(local: &str) -> String {
+    format!("{local}~cloud")
+}
+
 /// The Claude session whose page `url` is the address of.
 pub fn session_of_page(url: &str) -> Option<SessionId> {
     Provider::Claude.session(page_id(&session_url(url)?))

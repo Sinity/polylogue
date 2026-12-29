@@ -7,7 +7,7 @@ use crate::Error;
 use polylogue_model::Reason;
 use polylogue_model::{MessageId, SessionId, read::*};
 use polylogue_store::Reader;
-use polylogue_store::cloud::RetrievedRecord;
+use polylogue_store::cloud::{Gaps, RetrievedRecord};
 use polylogue_store::items::{ItemLookup, ItemVersions};
 use polylogue_store::requests::RequestAttribution;
 use std::collections::{HashMap, HashSet};
@@ -24,6 +24,7 @@ pub(super) struct SessionIndex {
     pub retrieved: Vec<RetrievedRecord>,
     /// The prompts of it that hold, within them, a message sent to it.
     pub holding: HashSet<MessageId>,
+    pub gaps: Gaps,
 }
 
 /// A session's index, or `None` when the session is not stored.
@@ -46,6 +47,7 @@ pub(super) fn session_index(
             true => reader.prompts_with_submissions(session)?,
             false => HashSet::new(),
         },
+        gaps: reader.cloud_gaps(session)?,
     })))
 }
 
@@ -278,6 +280,7 @@ pub(super) fn prefix(
 ) -> Result<(), Error> {
     let (parts, parents, unstored) = reader.parent_parts(session)?;
     composed.issues.extend(parents.issues);
+    composed.issues.extend(reader.contested_parts(session)?);
     composed.unstored_copy = unstored;
     for part in parts {
         if let Some(index) = session_index(reader, &part.session)? {
@@ -333,6 +336,9 @@ pub(super) fn compose(
         // A message range excludes inherited bodies, not evidence of gaps.
         let (parents, unstored) = reader.parent_status(&scope.session)?;
         composed.issues = parents.issues;
+        composed
+            .issues
+            .extend(reader.contested_parts(&scope.session)?);
         composed.unstored_copy = unstored;
     }
     composed.gap = None;

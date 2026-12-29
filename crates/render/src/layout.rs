@@ -1169,10 +1169,7 @@ pub(crate) fn event_indicator(
                 text.push_str(" · the connection was lost");
             }
             text.push_str(&format!(" · {}", record.completeness.describe()));
-            for note in notes {
-                text.push_str(&format!(" · {note}"));
-            }
-            Some((IndicatorKind::Harness, text))
+            Some((IndicatorKind::Harness, noted(text, notes)))
         }
         "compaction" => {
             let boundary: polylogue_model::CompactionBoundary =
@@ -1199,7 +1196,7 @@ pub(crate) fn event_indicator(
                 Some([_]) => " · 1 message removed".to_owned(),
                 Some(removed) => format!(" · {} messages removed", removed.len()),
             });
-            Some((IndicatorKind::Compacted, text))
+            Some((IndicatorKind::Compacted, noted(text, notes)))
         }
         "microcompaction" => {
             let boundary: polylogue_model::MicrocompactionBoundary =
@@ -1223,6 +1220,13 @@ pub(crate) fn event_indicator(
         }
         _ => None,
     }
+}
+
+fn noted(mut text: String, notes: &[String]) -> String {
+    for note in notes {
+        text.push_str(&format!(" · {note}"));
+    }
+    text
 }
 
 /// How long a turn took, and the first line of what else is said of its end.

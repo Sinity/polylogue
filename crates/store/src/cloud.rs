@@ -5,6 +5,7 @@
 //! states one event of the session: what the description says, and what the
 //! file turned out to be. The statements of its items are its own input's.
 
+use crate::chain_names::known_record_sql;
 use crate::content::{ContentRange, Reader as Content};
 use crate::summary::assembly::submissions::HELD_WITHIN;
 use crate::{ConnExt as _, Reader, Result, StoreError};
@@ -14,7 +15,7 @@ use polylogue_model::cloud::{
 };
 use polylogue_model::{Json, MessageId, SessionId};
 use polylogue_sources::{claude_code, cloud_snapshot::ORIGIN};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension as _, params};
 use std::collections::{BTreeMap, HashSet};
 
 /// One parse of a record's file: its input and chain.
@@ -99,6 +100,17 @@ fn retrieval(records: &[RetrievedRecord], copies: u64) -> Retrieval {
     }
 }
 
+/// Where the records of a cloud session show by themselves that something is
+/// missing between them. That they show nothing proves nothing.
+#[derive(Debug, Default)]
+pub struct Gaps {
+    /// The compaction before which nothing is here, by its event.
+    pub begins_at: Option<String>,
+    /// The IDs of the compactions and messages that follow a record no file
+    /// has.
+    pub after_missing: HashSet<String>,
+}
+
 /// Where a call stands that was decoded from an entry of a history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodedCall {
@@ -129,6 +141,57 @@ impl Reader<'_> {
         let known = retrieval(&retrieved(conn, pk.0)?, copies(conn, session, pk.0)?);
         let any = known.records + known.copies + known.submissions > 0;
         Ok(any.then_some(known))
+    }
+
+    /// Where a Claude session's copies lack something. No other session's
+    /// records name the ones before them.
+    pub fn cloud_gaps(&self, session: &SessionId) -> Result<Gaps> {
+        let conn = self.conn()?;
+        let pk = match Provider::of(session) {
+            Some((Provider::Claude, _)) => self.session_pk(session)?,
+            _ => None,
+        };
+        let Some(pk) = pk else {
+            return Ok(Gaps::default());
+        };
+        // A summary is no message from before its compaction, and nothing
+        // shows that the session got what was sent to it.
+        let begins_at = conn
+            .prepare_cached(
+                "SELECT e.id FROM event e
+                 WHERE e.session_pk = ?1 AND e.kind = 'compaction' AND NOT EXISTS (
+                   SELECT 1 FROM message m
+                   WHERE m.session_pk = ?1 AND m.session_order < e.session_order
+                     AND coalesce(m.prompt_kind, '') <> 'compaction_summary'
+                     AND json_extract(m.attrs_json, '$.attrs.submission') IS NULL)
+                 ORDER BY e.session_order, e.id LIMIT 1",
+            )?
+            .query_row([pk.0], |row| row.get(0))
+            .optional()?;
+        // A summary follows what its compaction does, and a reader looks for
+        // the gap at the compaction.
+        let after_missing = conn
+            .prepare_cached(&format!(
+                "SELECT coalesce((
+                   SELECT e.id FROM event e
+                   WHERE m.prompt_kind = 'compaction_summary' AND e.session_pk = ?1
+                     AND e.kind = 'compaction' AND e.session_order < m.session_order
+                     AND NOT EXISTS (
+                       SELECT 1 FROM message b WHERE b.session_pk = ?1
+                         AND b.session_order > e.session_order
+                         AND b.session_order < m.session_order)
+                   ORDER BY e.session_order DESC LIMIT 1), m.id)
+                 FROM message m
+                 WHERE m.session_pk = ?1 AND m.duplicate_of IS NULL
+                   AND m.parent_id IS NOT NULL AND NOT {}",
+                known_record_sql("m.parent_id"),
+            ))?
+            .query_map([pk.0], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(Gaps {
+            begins_at,
+            after_missing,
+        })
     }
 
     /// The prompts of the session that hold a message sent to it within a
@@ -221,6 +284,7 @@ pub(crate) fn retrieved(conn: &Connection, session_pk: i64) -> Result<Vec<Retrie
          CROSS JOIN event_parse e INDEXED BY event_parse_source
            ON e.input_pk = p.input_pk AND e.chain = p.chain AND e.source_start = 0
          WHERE n.session_pk = ?1 AND i.origin = ?2 AND e.kind IN (?3, ?4)
+           AND e.session_id = n.stated_id
          ORDER BY e.input_pk, e.chain",
     )?;
     let mut rows = statement.query(params![

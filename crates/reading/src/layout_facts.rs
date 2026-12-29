@@ -360,11 +360,13 @@ fn pair_parts(
         (false, _) => reader.message_tool_pair_header(&at.message, at.block),
     }?;
     let mut pair = pair.ok_or_else(|| session_changed(&segment.item.source))?;
-    if layout.options.view == View::Context
-        && let Some(result) = &pair.result
-        && !(layout.selected)(&result.source)?
-    {
-        pair.result = None;
+    if layout.options.view == View::Context {
+        if let Some(result) = &pair.result
+            && !(layout.selected)(&result.source)?
+        {
+            pair.result = None;
+        }
+        pair.as_answered();
     }
     pair.call.source.inherited = layout.facts.inherited;
     if let Some(result) = &mut pair.result {
@@ -528,6 +530,13 @@ fn attachment_item(
         Ok(item)
     }
 }
+
+/// What the compaction says that every copy of a cloud session begins with.
+pub(super) const BEGINS_HERE: &str = "nothing from before it is here";
+
+/// What a message or a compaction of a cloud session says when no copy has
+/// the record that it says it follows.
+pub(super) const AFTER_MISSING: &str = "the record before it is not here";
 
 /// What a prompt says that holds more than a message sent to the session.
 pub(super) const HOLDS_SUBMISSION: &str =

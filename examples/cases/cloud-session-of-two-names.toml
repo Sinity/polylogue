@@ -1,0 +1,32 @@
+about = "A copy that its description and its own records name different cloud sessions for is neither's, and stays apart"
+
+[[file]]
+name = "copy"
+at = ".local/state/polylogue/cloud/snapshots/claude/session_01SyntheticTeleport011/20260304T090000Z-000000000001.jsonl"
+json_lines = [
+  { type = "user", uuid = "k1", sessionId = "77aa0000-0000-4000-8000-000000000012", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:01.000Z", remoteSourced = true, message = { role = "user", content = "Name the config file." } },
+  { type = "attachment", uuid = "k0", parentUuid = "k1", sessionId = "77aa0000-0000-4000-8000-000000000012", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:01.100Z", remoteSourced = true, attachment = { type = "remote_session_change", url = "https://claude.ai/code/session_01SyntheticTeleport012" } },
+  { type = "assistant", uuid = "k2", parentUuid = "k0", sessionId = "77aa0000-0000-4000-8000-000000000012", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:05.000Z", remoteSourced = true, message = { id = "msg_k1", role = "assistant", model = "claude-opus-4-1", content = [{ type = "text", text = "It is demo.toml." }], usage = { input_tokens = 10, output_tokens = 1 } } },
+]
+
+[[file]]
+name = "copy, described"
+describes = { record = "copy", retrieved_at = "2026-03-04T09:00:00Z" }
+
+[facts]
+sessions = ["claude-code:77aa0000-0000-4000-8000-000000000012~cloud", "claude-code:session_01SyntheticTeleport011", "claude-code:session_01SyntheticTeleport012"]
+
+[[facts.session]]
+id = "claude-code:77aa0000-0000-4000-8000-000000000012~cloud"
+texts = ["Name the config file.", "It is demo.toml."]
+responses = 1
+
+[[facts.session]]
+id = "claude-code:session_01SyntheticTeleport011"
+texts = []
+responses = 0
+
+[[facts.session]]
+id = "claude-code:session_01SyntheticTeleport012"
+texts = []
+responses = 0

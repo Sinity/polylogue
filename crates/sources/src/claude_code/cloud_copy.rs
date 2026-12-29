@@ -18,6 +18,7 @@
 //! have a page too, and any text can name one.
 
 use super::*;
+pub(super) use polylogue_model::cloud::copied_part as part_of;
 
 /// The field that marks a copied record, which is also the evidence of the
 /// link to the session that goes on from it.
@@ -52,11 +53,6 @@ pub(crate) fn is_prompt(v: &Json) -> bool {
 /// session repeats such records too, and says where it has them from.
 pub(super) fn is_copy(v: &Json) -> bool {
     is_marked(v) && v.get("forkedFrom").is_none()
-}
-
-/// The name under which a file states what the local session `local` copied.
-pub(super) fn part_of(local: &str) -> String {
-    format!("{local}~cloud")
 }
 
 /// The cloud session a marked record says it is from.
