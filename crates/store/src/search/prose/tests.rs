@@ -5,6 +5,7 @@ use crate::fault;
 use crate::fixture::writer::{WriterArchive, message_in};
 use crate::search::{SnippetIndex, matching_rows};
 use polylogue_model::{Block, Message, Role, Session, SessionId, SessionKind};
+use polylogue_query::search::SnippetTerms;
 use proptest::prelude::*;
 use rusqlite::Connection;
 
@@ -62,8 +63,94 @@ fn found(conn: &Connection, expression: &str, narrowed: &str) -> Vec<(i64, f64)>
     .unwrap()
 }
 
-/// FTS5's own matches and ranking over the same texts.
-fn fts5(texts: &[(i64, String)], expression: &str) -> Vec<(i64, f64)> {
+/// SQLite 3.53.2 finds the second row but reports only the two delta
+/// instances to bm25(), losing étude inside the nested OR.
+#[test]
+fn a_matching_alternative_inside_a_conjunction_contributes_to_rank() {
+    let (conn, mut writer) = searched();
+    let texts = [
+        (0, "Łódź ΟΔΟΣ delta naïve".to_owned()),
+        (1, "e\u{301}tude delta ΟΔΟΣ delta".to_owned()),
+    ];
+    for (n, text) in &texts {
+        writer
+            .replace(Owner::Block(*n), &[entry(*n, text)])
+            .unwrap();
+        writer.commit(2, None).unwrap();
+    }
+    let either =
+        SnippetTerms::Any(vec![word("e\u{301}tude".into()), word("Lódź naïve".into())].into());
+    let both = SnippetTerms::All(vec![word("delta".into()), either].into());
+    let terms = SnippetTerms::Any(vec![word("amber".into()), both].into());
+    let expression = terms.fts(SnippetIndex::Prose).unwrap();
+    // Both rows have four words and both IDFs floor to 1e-6.
+    // Delta contributes 2 * 2.2 / 3.2 = 1.375, étude contributes 1.
+    assert_eq!(found(&conn, &expression, ""), [(1, -2.375e-6)]);
+    assert_eq!(expected(&texts, &terms, &expression), [(1, -2.375e-6)]);
+}
+
+fn keys(text: &str) -> Vec<String> {
+    polylogue_model::text::tokens(text)
+        .into_iter()
+        .map(|(start, end)| polylogue_model::text::key(&text[start..end]))
+        .collect()
+}
+
+/// Score the generated tree directly, counting overlapping windows in
+/// the original texts. Add in phrase order, even across nested groups.
+fn score(term: &SnippetTerms, docs: &[Vec<String>], row: usize, total: &mut f64) -> bool {
+    match term {
+        SnippetTerms::All(parts) => {
+            let before = *total;
+            if parts.iter().all(|part| score(part, docs, row, total)) {
+                true
+            } else {
+                // A failed conjunction contributes nothing to an enclosing OR.
+                *total = before;
+                false
+            }
+        }
+        SnippetTerms::Any(parts) => {
+            let mut matched = false;
+            for part in parts.iter() {
+                matched |= score(part, docs, row, total);
+            }
+            matched
+        }
+        SnippetTerms::Word { text, .. } => {
+            let phrase = keys(text);
+            let (last, first) = phrase.split_last().unwrap();
+            let frequency = |doc: &[String]| {
+                doc.windows(phrase.len())
+                    .filter(|window| {
+                        let (word, preceding) = window.split_last().unwrap();
+                        preceding == first
+                            && if text.ends_with('*') {
+                                word.starts_with(last.as_str())
+                            } else {
+                                word == last
+                            }
+                    })
+                    .count()
+            };
+            let f = frequency(&docs[row]) as f64;
+            if f == 0.0 {
+                return false;
+            }
+            let n = docs.len() as f64;
+            let hits = docs.iter().filter(|doc| frequency(doc) > 0).count() as f64;
+            let idf = ((n - hits + 0.5) / (hits + 0.5)).ln();
+            let weight = if idf <= 0.0 { 1e-6 } else { idf };
+            let average = docs.iter().map(Vec::len).sum::<usize>() as f64 / n;
+            let norm = 1.2 * (0.25 + 0.75 * docs[row].len() as f64 / average);
+            *total += weight * (f * 2.2 / (f + norm));
+            true
+        }
+    }
+}
+
+/// FTS5 decides membership only. The row ids index the final texts.
+fn expected(texts: &[(i64, String)], terms: &SnippetTerms, expression: &str) -> Vec<(i64, f64)> {
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(
         "CREATE VIRTUAL TABLE t USING fts5(body, tokenize='unicode61 remove_diacritics 2')",
@@ -76,12 +163,21 @@ fn fts5(texts: &[(i64, String)], expression: &str) -> Vec<(i64, f64)> {
         )
         .unwrap();
     }
-    conn.prepare("SELECT rowid, bm25(t) FROM t WHERE t MATCH ?1 ORDER BY bm25(t), rowid")
+    let docs: Vec<_> = texts.iter().map(|(_, text)| keys(text)).collect();
+    let mut hits: Vec<_> = conn
+        .prepare("SELECT rowid FROM t WHERE t MATCH ?1")
         .unwrap()
-        .query_map([expression], |row| Ok((row.get(0)?, row.get(1)?)))
+        .query_map([expression], |row| row.get::<_, i64>(0))
         .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap()
+        .map(|id| {
+            let id = id.unwrap();
+            let mut total = 0.0;
+            assert!(score(terms, &docs, id as usize, &mut total), "{expression}");
+            (id, -total)
+        })
+        .collect();
+    hits.sort_by(|(a, x), (b, y)| x.total_cmp(y).then(a.cmp(b)));
+    hits
 }
 
 fn text() -> impl Strategy<Value = String> {
@@ -92,8 +188,15 @@ fn text() -> impl Strategy<Value = String> {
         .prop_map(|(words, between)| words.join(between))
 }
 
+fn word(text: String) -> SnippetTerms {
+    SnippetTerms::Word {
+        text,
+        index: SnippetIndex::Prose,
+    }
+}
+
 /// An expression as the query compiler writes one.
-fn expression() -> impl Strategy<Value = String> {
+fn expression() -> impl Strategy<Value = SnippetTerms> {
     let term = (
         prop::collection::vec(prop::sample::select(WORDS), 1..4),
         prop::option::of(1usize..4),
@@ -107,14 +210,20 @@ fn expression() -> impl Strategy<Value = String> {
                 text.push_str(&kept);
                 text.push('*');
             }
-            polylogue_model::text::fts_phrase(&text).expect("a word")
+            word(text)
         });
     term.prop_recursive(3, 8, 3, |inner| {
         (
             prop::collection::vec(inner, 2..4),
-            prop::sample::select(&[" AND ", " OR "][..]),
+            prop::sample::select(&[true, false][..]),
         )
-            .prop_map(|(parts, join)| format!("({})", parts.join(join)))
+            .prop_map(|(parts, all)| {
+                if all {
+                    SnippetTerms::All(parts.into())
+                } else {
+                    SnippetTerms::Any(parts.into())
+                }
+            })
     })
 }
 
@@ -122,9 +231,9 @@ proptest! {
     #![proptest_config(ProptestConfig { cases: 96, ..ProptestConfig::default() })]
 
     /// Whatever was written before, in however many commits, a search
-    /// finds and ranks the texts present as FTS5 does over them alone.
+    /// finds the FTS5 matches and ranks them by BM25 over the final texts.
     #[test]
-    fn matches_and_ranks_equal_fts5_over_the_texts_present(
+    fn fts5_matches_and_bm25_ranks_over_the_texts_present(
         before in prop::collection::vec(text(), 0..20),
         texts in prop::collection::vec(text(), 1..40),
         commit_every in 1usize..15,
@@ -152,21 +261,14 @@ proptest! {
             }
         }
         writer.commit(3, None).unwrap();
-        for expression in &expressions {
-            let expected = fts5(&texts, expression);
-            let mut got = found(&conn, expression, "");
-            prop_assert_eq!(got.len(), expected.len(), "{}", expression);
-            // Ranks that differ in the last bits may order differently.
-            let mut by_block = expected.clone();
-            by_block.sort_by_key(|(n, _)| *n);
-            got.sort_by_key(|(n, _)| *n);
-            for ((block, rank), (n, own)) in got.iter().zip(&by_block) {
-                prop_assert_eq!(block, n, "{}", expression);
-                prop_assert!((rank - own).abs() <= 1e-9 * own.abs().max(1.0), "{} vs {}", rank, own);
-            }
+        for terms in &expressions {
+            let expression = terms.fts(SnippetIndex::Prose).unwrap();
+            let expected = expected(&texts, terms, &expression);
+            let got = found(&conn, &expression, "");
+            prop_assert_eq!(&got, &expected, "{}", expression);
             // A condition selects among the matches and changes no rank.
-            let narrowed = found(&conn, expression, "AND session = 3 AND at > 100");
-            let kept: Vec<_> = found(&conn, expression, "")
+            let narrowed = found(&conn, &expression, "AND session = 3 AND at > 100");
+            let kept: Vec<_> = expected
                 .into_iter()
                 .filter(|(n, _)| n % 5 == 3 && n % 7 != 0 && n * 10 > 100)
                 .collect();
