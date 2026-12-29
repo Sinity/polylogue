@@ -40,13 +40,14 @@ fn a_fork_cut_reads_only_the_inherited_prefix_and_the_nearest_child_window() {
     let shown = ShownEntries::new(&reader, &composed, &runs, ShowProfile::of(options)).unwrap();
 
     // Compare the payload returned by the store, including unused lookahead,
-    // with two direct reads at the original 16-row window size.
+    // with the original page walk. It asks for 16 entries, then 32,
+    // even if the first span ended before filling that first window.
     let mut expected = Vec::new();
-    for (id, end) in [("parent", 2), ("child", 16)] {
+    for (id, end, limit) in [("parent", 2, 16), ("child", 200, 32)] {
         let pk = reader.item_state(&sid(id)).unwrap().unwrap().session_pk;
         expected.extend(
             reader
-                .item_window(pk, 0..end, true, 16, |_| true)
+                .item_window(pk, 0..end, true, limit, |_| true)
                 .unwrap()
                 .into_iter()
                 .map(|row| row.entry),
@@ -65,8 +66,14 @@ fn a_fork_cut_reads_only_the_inherited_prefix_and_the_nearest_child_window() {
         .unwrap();
     assert_eq!(seen, expected[..4]);
     assert_eq!(shown.windows.get(), (2, bytes));
+    shown.windows.set((0, 0));
     let before = shown.last_before((1, 0)).unwrap().unwrap();
     assert_eq!(before.entry, expected[1]);
+    let parent_bytes: usize = expected[..2]
+        .iter()
+        .map(|entry| serde_json::to_vec(entry).unwrap().len())
+        .sum();
+    assert_eq!(shown.windows.get(), (1, parent_bytes));
     let PagePosition::Entry {
         owner,
         occurrence,
