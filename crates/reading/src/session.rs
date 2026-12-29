@@ -20,6 +20,7 @@ use polylogue_store::requests::{RequestAttribution, ShapeEvidence};
 use std::collections::HashSet;
 use std::sync::Arc;
 
+mod as_of;
 mod bind;
 mod compose;
 mod cut;
@@ -705,15 +706,19 @@ impl SessionReading {
         &mut self,
         reader: &Reader<'_>,
         operation: &crate::operation::Context,
+        captures: Vec<String>,
     ) -> Result<ReadHeader, Error> {
         let (session, title) = self.introduce(reader, operation)?;
-        if let Some(text) = layout_facts::annotation_notice(self.layout_options()) {
-            let notice = ReadItem {
+        let notices = captures
+            .into_iter()
+            .chain(layout_facts::annotation_notice(self.layout_options()));
+        self.lead.splice(
+            1..1,
+            notices.map(|text| ReadItem {
                 source: Source::record(&self.continuation.target),
                 kind: ItemKind::Text { text },
-            };
-            self.lead.insert(1, notice);
-        }
+            }),
+        );
         let id = &self.scope.session;
         let options = self.layout_options();
         let (kind, figures) = if self.scope.logical {
@@ -892,6 +897,8 @@ pub(super) fn page(
             .check(&request.target, &digest)
             .map_err(super::cursor_failure)?;
     }
+    let (boundary, notices) = as_of::open(reader, services, request, &scope)?;
+    let reader = boundary.reader();
     let mut reading = SessionReading::open(
         reader,
         request,
@@ -903,10 +910,10 @@ pub(super) fn page(
     )?;
     // The options as executed, with a relative `at` resolved, so a page's
     // own links stay within this reading; the page budget counts them.
-    let mut header = reading.header(reader, operation)?;
+    let mut header = reading.header(reader, operation, notices)?;
     header.options = Some(Box::new(request.options.clone()));
     let (page, marks) = cut::page(
-        reader,
+        &boundary,
         services,
         request,
         operation,
@@ -928,6 +935,8 @@ pub(super) fn stream(
     scope: Scope,
     output: &mut dyn std::io::Write,
 ) -> Result<ReadFooter, Error> {
+    let (boundary, notices) = as_of::open(reader, services, request, &scope)?;
+    let reader = boundary.reader();
     let mut reading = SessionReading::open(
         reader,
         request,
@@ -938,9 +947,9 @@ pub(super) fn stream(
         None,
     )?;
     let check = || still_wanted(reader);
-    let mut header = reading.header(reader, operation)?;
+    let mut header = reading.header(reader, operation, notices)?;
     header.snapshot = Some(Box::new(super::addressed_snapshot(
-        reader,
+        boundary.source,
         services,
         request,
         operation,
