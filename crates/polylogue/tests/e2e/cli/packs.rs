@@ -263,13 +263,13 @@ fn copies_that_kept_recording_can_exchange_their_later_writes() {
             &shared,
             format!(
                 "{prefix}{}",
-                line(side, "log", &format!("continued {side}"))
+                line(&format!("{side}-log"), "log", &format!("continued {side}"))
             ),
         )
         .unwrap();
         std::fs::write(
             project.join("both.jsonl"),
-            line(side, "both", &format!("new {side}")),
+            line(&format!("{side}-both"), "both", &format!("new {side}")),
         )
         .unwrap();
         std::fs::write(
@@ -329,7 +329,7 @@ fn copies_that_kept_recording_can_exchange_their_later_writes() {
         }
         drop(daemon);
         std::fs::remove_dir_all(receiver.archive().join("index")).unwrap();
-        let _daemon = start_daemon(receiver);
+        let _daemon: Daemon = start_daemon(receiver);
         for (session, prompts) in [
             (
                 "log",
