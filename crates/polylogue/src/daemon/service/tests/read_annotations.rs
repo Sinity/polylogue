@@ -489,11 +489,9 @@ fn write_at(d: &Daemon, id: &str, annotation: NewAnnotation, at: Timestamp) {
 fn ordinary_session_annotation_times_keep_old_new_withdrawn_and_expired_versions() {
     for view in [View::Transcript, View::Context] {
         let now = time("2026-11-21T12:00:00Z");
-        // The transcript is already captured at the first annotation cutoff.
-        let (clock, advance) = capture_clock(time("2026-11-20T07:00:00Z"));
         let mut d = test_daemon::start_with_clock_and_day(
             "neutral target text",
-            clock,
+            polylogue_model::WallClock::new(move || now.into()),
             query_language::time::DaySetting::new(
                 jiff::tz::TimeZone::UTC,
                 "00:00".parse().unwrap(),
@@ -501,7 +499,6 @@ fn ordinary_session_annotation_times_keep_old_new_withdrawn_and_expired_versions
             .unwrap(),
         );
         d.pause_notices();
-        advance(now);
         let first = time("2026-11-21T08:00:00Z");
         let second = time("2026-11-21T09:00:00Z");
         let withdrawn = time("2026-11-21T10:00:00Z");
@@ -658,9 +655,19 @@ fn ordinary_session_annotation_times_keep_old_new_withdrawn_and_expired_versions
 
 #[test]
 fn session_annotation_time_continuations_freeze_relative_time_through_edit_and_restart() {
-    let (clock, advance) = capture_clock(time("2026-11-21T07:00:00Z"));
-    let mut d = test_daemon::start_with_clock("neutral target text", clock);
-    advance(time("2026-11-21T12:00:00Z"));
+    use std::sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    };
+    let original_now = time("2026-11-21T12:00:00Z");
+    let clock = Arc::new(AtomicI64::new(original_now.unix_ms()));
+    let read_clock = clock.clone();
+    let mut d = test_daemon::start_with_clock(
+        "neutral target text",
+        polylogue_model::WallClock::new(move || {
+            jiff::Timestamp::from_millisecond(read_clock.load(Ordering::SeqCst)).unwrap()
+        }),
+    );
     d.pause_notices();
     write_at(
         &d.daemon,
@@ -678,7 +685,7 @@ fn session_annotation_time_continuations_freeze_relative_time_through_edit_and_r
         .clone()
         .expect("the small page continues");
     crate::test_answers::step(Call::new("rows", json!({"selection":"annotation:time-page","steps":[{"verb":"edit","text":"a later timed note"}]})).answer(&d.daemon));
-    advance(time("2026-11-22T12:00:00Z"));
+    clock.store(time("2026-11-22T12:00:00Z").unix_ms(), Ordering::SeqCst);
     d.restart();
     d.pause_notices();
     let mut next = Some(resume);
@@ -1320,49 +1327,12 @@ fn competing_note_heads_and_incoming_links_keep_their_identity() {
     );
 }
 
-fn capture_clock(start: Timestamp) -> (polylogue_model::WallClock, impl Fn(Timestamp)) {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicI64, Ordering},
-    };
-    let clock = Arc::new(AtomicI64::new(start.unix_ms()));
-    let read = Arc::clone(&clock);
-    (
-        polylogue_model::WallClock::new(move || {
-            jiff::Timestamp::from_millisecond(read.load(Ordering::SeqCst)).unwrap()
-        }),
-        move |at| clock.store(at.unix_ms(), Ordering::SeqCst),
-    )
-}
-
 #[test]
-fn as_it_stood_writes_nothing() {
+fn portable_historical_transcript_does_not_add_a_read_run() {
     let mut d = test_daemon::start("historical sample");
     d.pause_notices();
     let position = || d.daemon.reads.reader().unwrap().read_position().unwrap();
-    let files = || {
-        let paths = d.daemon.archive.paths();
-        [
-            paths.inputs_db(),
-            paths.authored_db(),
-            paths.queries_db(),
-            paths.index_db(),
-        ]
-        .into_iter()
-        .flat_map(|path| {
-            let mut wal = path.as_os_str().to_owned();
-            wal.push("-wal");
-            [path, std::path::PathBuf::from(wal)]
-        })
-        .map(|path| match std::fs::read(path) {
-            Ok(bytes) => Some(polylogue_model::BlobHash::of(&bytes)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => panic!("{error}"),
-        })
-        .collect::<Vec<_>>()
-    };
     let before = position();
-    let bytes = files();
     let page = crate::test_answers::read(
         historical_call("session:claude-code:s1", &before, 100000, View::Transcript)
             .answer(&d.daemon),
@@ -1374,136 +1344,4 @@ fn as_it_stood_writes_nothing() {
             .any(|item| matches!(&item.kind,ItemKind::Text{text} if text=="historical sample"))
     );
     assert_eq!(position(), before);
-    assert_eq!(files(), bytes);
-}
-
-#[test]
-fn as_it_stood_reads_newest_chain_at_or_before_point() {
-    use std::io::Write as _;
-    let (clock, advance) = capture_clock(time("2026-03-01T10:00:00Z"));
-    let mut d = test_daemon::start_with_clock("March body", clock);
-    d.pause_notices();
-    let target = "session:claude-code:s1";
-    let at = time("2026-03-02T10:00:00Z");
-    let path = d.home.join(".claude/projects/-p/s1.jsonl");
-    let first = d.daemon.reads.reader().unwrap().read_position().unwrap();
-
-    let resume = |at: &str| {
-        let page = crate::test_answers::read(
-            historical_call(target, &at, 1, View::Transcript).answer(&d.daemon),
-        );
-        Call::from_request(&page.document.footer.next.unwrap().request)
-    };
-    let frozen = resume(&first.to_string());
-    let future = resume("2026-03-04T10:00:00Z");
-    advance(time("2026-03-03T10:00:00Z"));
-    let append = path.clone();
-    d.restart_after_stop(move || {
-        std::fs::OpenOptions::new()
-            .append(true)
-            .open(append)
-            .unwrap()
-            .write_all(polylogue_testkit::claude_user("u2", "s1", "March addition").as_bytes())
-            .unwrap();
-    });
-    d.wait_for(|data| data["store"]["messages"] == 2);
-    d.pause_notices();
-    let after_append = d.daemon.reads.reader().unwrap().read_position().unwrap();
-    assert!(after_append.inputs > first.inputs);
-    crate::test_answers::read(frozen.answer(&d.daemon));
-    let stale = crate::test_answers::refusal(future.answer(&d.daemon));
-    assert_eq!(stale.code.as_deref(), Some("stale_cursor"));
-
-    advance(time("2026-04-01T10:00:00Z"));
-    d.restart_after_stop(move || {
-        std::fs::write(
-            path,
-            polylogue_testkit::claude_user("u1", "s1", "April replacement"),
-        )
-        .unwrap();
-    });
-    d.wait_for(|_| true);
-    d.pause_notices();
-    let now = read(&d.daemon, target, false);
-    assert!(
-        serde_json::to_string(&now.document.items)
-            .unwrap()
-            .contains("April replacement")
-    );
-
-    let page = |point: &str| {
-        crate::test_answers::read(
-            historical_call(target, &point, 100000, View::Transcript).answer(&d.daemon),
-        )
-    };
-    let early = page(&at.to_string());
-    let by_position = page(&first.to_string());
-    let later = page(&after_append.to_string());
-    for (past, appended) in [(&early, false), (&by_position, false), (&later, true)] {
-        let text = serde_json::to_string(&past.document.items).unwrap();
-        assert!(text.contains("March body"), "{text}");
-        assert!(!text.contains("April replacement"), "{text}");
-        assert_eq!(text.contains("March addition"), appended, "{text}");
-    }
-    let notice = later
-        .document
-        .items
-        .iter()
-        .find_map(|item| match &item.kind {
-            ItemKind::Text { text } if text.starts_with("Input ") => Some(text),
-            _ => None,
-        })
-        .unwrap();
-    assert!(notice.contains("captured 2026-03-03T10:00:00Z"), "{notice}");
-    let (chosen, successor) = notice.split_once("Successor: chain ").unwrap();
-    assert!(
-        successor.contains("captured 2026-04-01T10:00:00Z"),
-        "{notice}"
-    );
-    assert_ne!(
-        chosen
-            .split_once("chain ")
-            .unwrap()
-            .1
-            .split_whitespace()
-            .next(),
-        successor.split_whitespace().next()
-    );
-    let (items, records, _) = context_stream(
-        &d.daemon,
-        target,
-        ReadOptions {
-            at: Some(ReadAt::Time(at)),
-            ..Default::default()
-        },
-    );
-    assert_eq!(items, early.document.items);
-    let records = serde_json::to_string(&records).unwrap();
-    assert!(records.contains("March body"));
-    assert!(!records.contains("April replacement"));
-    assert!(!records.contains("March addition"));
-}
-
-#[test]
-fn as_it_stood_before_first_capture_says_no_revision() {
-    let (clock, _) = capture_clock(time("2026-03-01T10:00:00Z"));
-    let d = test_daemon::start_with_clock("captured later", clock);
-    let refusal = crate::test_answers::refusal(
-        historical_call(
-            "session:claude-code:s1",
-            &"2026-02-28T10:00:00Z",
-            100000,
-            View::Transcript,
-        )
-        .answer(&d.daemon),
-    );
-    assert!(
-        refusal.message.contains("no revision at or before"),
-        "{refusal:?}"
-    );
-    assert!(
-        refusal.message.contains("captured 2026-03-01T10:00:00Z"),
-        "{refusal:?}"
-    );
-    assert!(!refusal.message.contains("captured later"));
 }

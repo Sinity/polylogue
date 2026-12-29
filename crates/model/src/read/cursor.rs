@@ -173,9 +173,6 @@ pub struct SessionRead {
     /// The accepted beginning named by a message or time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_position: Option<SessionBoundary>,
-    /// Archive boundary for the successor notices shown on the first page.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub successors_through: Option<i64>,
 }
 
 impl SessionRead {
@@ -189,7 +186,6 @@ impl SessionRead {
             window_end: None,
             until: None,
             from_position: None,
-            successors_through: None,
         }
     }
 }

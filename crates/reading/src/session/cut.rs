@@ -153,7 +153,7 @@ impl SessionReading {
 }
 
 pub(super) fn page(
-    boundary: &super::as_of::Boundary<'_, '_>,
+    reader: &Reader<'_>,
     services: &impl ReadServices,
     original: &ReadRequest,
     operation: &Arc<crate::operation::Context>,
@@ -162,17 +162,11 @@ pub(super) fn page(
     (opened, key): (Option<&PageCursor>, &CursorSeal),
 ) -> Result<(ReadPage, Vec<polylogue_model::user::SeenMark>), Error> {
     ReadLimit::set_stage("read message selection");
-    let reader = boundary.reader();
     let (format, limits, digest) = crate::page_terms(original);
     let request = &reading.request;
     let continuation = &reading.continuation;
     let composed = &reading.composed;
-    let mut versions = reading.versions(reader)?;
-    if let Some(capture) = boundary.version {
-        versions = polylogue_model::BlobHash::of(
-            &serde_json::to_vec(&(versions, capture)).expect("reading versions encode"),
-        );
-    }
+    let versions = reading.versions(reader)?;
     if opened.is_some_and(|opened| opened.rewritten(&versions)) {
         return Err(Error::stale_cursor(
             "this session or one of its linked sessions changed since this page was issued",
@@ -186,8 +180,8 @@ pub(super) fn page(
         selection: SelectionKey::address(&reading.addressed).map_err(Error::internal)?,
         execution: None,
         ran_at: operation.invocation().at,
-        read_position: boundary.source.read_position()?,
-        missing: ReadLimit::during_stage("read coverage", || services.missing(boundary.source))?,
+        read_position: reader.read_position()?,
+        missing: ReadLimit::during_stage("read coverage", || services.missing(reader))?,
         incomplete: Vec::new(),
     };
     let mut pager = PageBuilder::new(

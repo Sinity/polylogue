@@ -467,11 +467,11 @@ fn session_range_jumps_keep_historical_annotations() {
 fn session_jumps_keep_the_reading_they_were_read_from() {
     let r = reader();
     rt().block_on(async {
-        let body = page(&r, "/s/claude-code%3As1?show=inherited&at=now").await;
+        let body = page(&r, "/s/claude-code%3As1?show=inherited&at=today").await;
         let jumps = html_elements(&body, "<nav class=\"read-jumps\"", "</nav>")[0];
         let start = link(jumps, "Start").unwrap();
         assert!(start.contains("show=inherited"), "{start}");
-        assert!(!start.contains("at=now"), "{start}");
+        assert!(!start.contains("at=today"), "{start}");
         let at = start
             .split("at=")
             .nth(1)

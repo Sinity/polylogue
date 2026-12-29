@@ -210,28 +210,6 @@ fn demo_steps_run_through_rows() {
     assert_eq!(status["store"]["sessions_physical"], 8);
     assert_eq!(status["store"]["stored_bytes"], before.stored_bytes);
     assert_eq!(status["store"]["disk_bytes"], before.disk_bytes);
-    let reading = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reading.md"),
-    )
-    .unwrap();
-    let example = reading
-        .split_once("## As it stood")
-        .unwrap()
-        .1
-        .lines()
-        .find_map(|line| line.strip_prefix("polylogue "))
-        .unwrap();
-    let past = env
-        .command()
-        .args(example.split_whitespace())
-        .output()
-        .unwrap();
-    assert!(past.status.success(), "{past:?}");
-    let shown = String::from_utf8(past.stdout).unwrap();
-    assert!(
-        shown.contains("captured ") && shown.contains("Successor:"),
-        "{shown}"
-    );
     // Replay the printed tour through the shell and real client. Explain
     // writes so the second pass cannot add a second decision.
     for step in steps {

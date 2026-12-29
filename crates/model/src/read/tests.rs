@@ -679,7 +679,7 @@ fn read_at_is_a_time_or_a_position_in_one_string() {
     assert_eq!(
         schema["properties"]["at"],
         serde_json::json!({
-            "description":"Physical session transcripts, annotations and pages as captured or authored by this time or position",
+            "description":"Annotations and pages as they stood at this time or position",
             "type":["string","null"]
         })
     );

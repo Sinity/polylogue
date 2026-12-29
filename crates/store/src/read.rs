@@ -48,8 +48,6 @@ mod working_directories;
 pub use import_counts::{ImportCounts, ImportRecordOutcomes, ImportedInput};
 mod parents;
 mod revisions;
-mod transcript_at;
-pub use transcript_at::{CapturedRevision, TranscriptCapture};
 mod trace;
 pub use revisions::RevisionPoint;
 #[cfg(any(test, feature = "fixture"))]
@@ -385,8 +383,7 @@ pub struct Reader<'a> {
     opened: std::cell::RefCell<Option<IndexConnection>>,
     /// The connection and its index file once the read has started.
     started: std::cell::OnceCell<Box<StartedRead>>,
-    // A transient composition borrows its parent’s slot and never returns its connection.
-    holder: Option<ThreadId>,
+    holder: ThreadId,
     background: bool,
     limit: Option<limit::ReadLimit>,
     after: Option<(WriterSender, Position)>,
@@ -736,41 +733,6 @@ impl ReadPool {
         }
     }
 
-    fn make_reader(
-        &self,
-        holder: Option<ThreadId>,
-        background: bool,
-        scope: scope::ReadScopeToken,
-        limit: Option<limit::ReadLimit>,
-        functions: crate::sql_functions::ReadFunctions,
-    ) -> Reader<'_> {
-        functions.checkout(
-            scope.clone(),
-            Arc::clone(&self.outliers),
-            self.archive.stop().clone(),
-            limit.clone(),
-        );
-        Reader {
-            pool: self,
-            opened: std::cell::RefCell::new(None),
-            started: std::cell::OnceCell::new(),
-            holder,
-            background,
-            limit,
-            after: None,
-            search_position: Default::default(),
-            scope,
-            thread_bound: std::marker::PhantomData,
-            vectors: VectorSlot::default(),
-            functions,
-            annotation_history_ready: std::cell::RefCell::new(Default::default()),
-            alternate_session: Default::default(),
-            resident_seen: Default::default(),
-            ended: std::cell::Cell::new(false),
-            open_read: Default::default(),
-        }
-    }
-
     fn connect(&self, path: &Path) -> Result<Connection> {
         let conn = self.archive.open_index_connection(path)?;
         // A complete status refresh crosses the default 16-statement
@@ -967,8 +929,33 @@ impl ReadPool {
             Some((connection, functions)) => (Some(connection), functions),
             None => (None, crate::sql_functions::ReadFunctions::default()),
         };
-        // A failed open also gives the slot back.
-        let reader = self.make_reader(Some(holder), background, scope, limit, functions);
+        functions.checkout(
+            scope.clone(),
+            Arc::clone(&self.outliers),
+            stop.clone(),
+            limit.clone(),
+        );
+        // Hold the slot before the open and BEGIN, which can fail. Every
+        // failure releases the slot and wakes a waiter, including a racing close.
+        let reader = Reader {
+            pool: self,
+            opened: std::cell::RefCell::new(None),
+            started: std::cell::OnceCell::new(),
+            holder,
+            background,
+            limit,
+            after: None,
+            search_position: Default::default(),
+            scope,
+            thread_bound: std::marker::PhantomData,
+            vectors: VectorSlot::default(),
+            functions,
+            annotation_history_ready: std::cell::RefCell::new(Default::default()),
+            alternate_session: Default::default(),
+            resident_seen: Default::default(),
+            ended: std::cell::Cell::new(false),
+            open_read: Default::default(),
+        };
         // A replaced index is a new file, never an old inode reused. Compare
         // around the open without starting a read or delaying an unused slot.
         let idle = idle.filter(|(_, files)| {
@@ -1031,7 +1018,6 @@ impl Drop for Reader<'_> {
     fn drop(&mut self) {
         self.functions.checkin();
         self.vectors.borrow_mut().take();
-        let Some(holder) = self.holder else { return };
         let mut started = self.started.take();
         let mut latest = None;
         while let Some(link) = started {
@@ -1050,18 +1036,18 @@ impl Drop for Reader<'_> {
                     && crate::search::publication::release(conn).is_ok()
             });
         let mut state = self.pool.state.locked();
-        if let Some(held) = state.holders.get_mut(&holder) {
+        if let Some(held) = state.holders.get_mut(&self.holder) {
             *held -= 1;
             if *held == 0 {
-                state.holders.remove(&holder);
+                state.holders.remove(&self.holder);
             }
         }
         if self.background
-            && let Some(held) = state.background.get_mut(&holder)
+            && let Some(held) = state.background.get_mut(&self.holder)
         {
             *held -= 1;
             if *held == 0 {
-                state.background.remove(&holder);
+                state.background.remove(&self.holder);
             }
         }
         state.in_use -= 1;

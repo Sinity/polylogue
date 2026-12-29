@@ -12,9 +12,6 @@
 //! is not a failure, and the chain, still pending by its state, is judged
 //! again ([`End::Refused`]).
 
-mod transcript;
-pub use transcript::replay_transcript;
-
 use crate::chain_names::Names;
 use crate::import::exports;
 use crate::pool::{Context, Cut, Found, Hand, Kind, Rank, Reply, Task, Work};
@@ -530,13 +527,13 @@ impl Rows {
         &mut self,
         context: &Context,
         output: &mut polylogue_model::Output,
-    ) -> Result<(), EngineError> {
+    ) -> Result<(), Ended> {
         for blob in std::mem::take(&mut output.blobs) {
             let file = time(TimedStage::Store, || {
                 context.archive.prepare_bytes(blob.bytes.as_slice())
             })?;
             if file.hash() != blob.hash || file.len() != blob.size {
-                return Err(ChainFailure::bytes_differ().into());
+                return Err(EngineError::Chain(ChainFailure::bytes_differ()).into());
             }
             self.files.push(file);
         }
@@ -951,75 +948,70 @@ impl Records {
         reached: &mut Reached,
         write: &mut Write,
     ) -> Result<bool, Ended> {
-        context.archive.stop().check()?;
-        if reached.at >= chain.stored {
-            return Ok(false);
-        }
-        let held = match write {
-            Write::Extend { .. } => {
-                crate::pool::hold(hand, self.span.min(chain.stored - reached.at))
+        let stop = context.archive.stop();
+        let parser = chain.parser();
+        while reached.at < chain.stored {
+            stop.check()?;
+            let from = reached.at;
+            let end = chain.stored.min(from.saturating_add(self.span));
+            // Each part handed over is counted until the writer is done
+            // with it. A re-parse is counted whole, as the task it is.
+            let held = match write {
+                Write::Extend { .. } => crate::pool::hold(hand, end - from),
+                Write::Reparse { .. } => InFlight::default(),
+            };
+            let started = std::time::Instant::now();
+            if self.source.is_none() {
+                self.source = Some(read::ImportedBlobReader::from_chain(
+                    self.stored.clone(),
+                    Arc::clone(&context.blobs),
+                    from,
+                ));
             }
-            Write::Reparse { .. } => InFlight::default(),
-        };
-        let (rows, parsed_to, more) =
-            self.next_rows(chain, &context.blobs, reached, |rows, output| {
-                context.archive.stop().check()?;
-                rows.prepare_attachments(context, output)
-            })?;
-        if !rows.parts.is_empty() {
-            write.hand(chain, rows, held)?;
-        }
-        reached.at = parsed_to;
-        Ok(more)
-    }
-
-    fn next_rows(
-        &mut self,
-        chain: &Pending,
-        blobs: &Arc<polylogue_store::blobs::Blobs>,
-        reached: &mut Reached,
-        prepare: impl FnMut(&mut Rows, &mut polylogue_model::Output) -> Result<(), EngineError>,
-    ) -> Result<(Rows, u64, bool), EngineError> {
-        let from = reached.at;
-        let end = chain.stored.min(from.saturating_add(self.span));
-        let started = std::time::Instant::now();
-        if self.source.is_none() {
-            self.source = Some(read::ImportedBlobReader::from_chain(
-                self.stored.clone(),
-                Arc::clone(blobs),
+            let source = self.source.as_mut().expect("opened above");
+            // Read forward, the start of a record the last range cut is
+            // kept and not read again.
+            let fresh = end.saturating_sub(self.read_to.max(from));
+            self.read_to = self.read_to.max(end);
+            let bytes = source.read_range(from, end)?;
+            add(TimedStage::Read, started.elapsed());
+            reached.bytes_read += fresh;
+            let range = Range {
                 from,
-            ));
+                end,
+                at_end: end == chain.stored,
+            };
+            let (rows, parsed_to) = read_part(
+                chain,
+                context,
+                parser.as_ref(),
+                bytes,
+                &range,
+                &mut self.state,
+                &mut self.names,
+            )?;
+            source.consume(parsed_to);
+            if !rows.parts.is_empty() {
+                write.hand(chain, rows, held)?;
+            }
+            if parsed_to > from {
+                reached.at = parsed_to;
+                self.span = self.chunk;
+                if !range.at_end {
+                    // Another range follows.
+                    return Ok(true);
+                }
+            } else if !range.at_end {
+                // The record at `from` is longer than the range: the next
+                // part reads a longer one.
+                self.span = (end - from).saturating_mul(2);
+                return Ok(true);
+            } else {
+                // A last record still being written.
+                break;
+            }
         }
-        let source = self.source.as_mut().expect("opened above");
-        // Read forward, the start of a record the last range cut is
-        // kept and not read again.
-        let fresh = end.saturating_sub(self.read_to.max(from));
-        self.read_to = self.read_to.max(end);
-        let bytes = source.read_range(from, end)?;
-        add(TimedStage::Read, started.elapsed());
-        reached.bytes_read += fresh;
-        let range = Range {
-            from,
-            end,
-            at_end: end == chain.stored,
-        };
-        let (rows, parsed_to) = read_part(
-            chain,
-            prepare,
-            chain.parser().as_ref(),
-            bytes,
-            &range,
-            &mut self.state,
-            &mut self.names,
-        )?;
-        source.consume(parsed_to);
-        if parsed_to > from {
-            self.span = self.chunk;
-        } else if !range.at_end {
-            // The first record did not fit. Retain its bytes and extend the range.
-            self.span = (end - from).saturating_mul(2);
-        }
-        Ok((rows, parsed_to, !range.at_end))
+        Ok(false)
     }
 }
 
@@ -1145,13 +1137,13 @@ struct Range {
 /// last complete record.
 fn read_part(
     chain: &Pending,
-    mut prepare: impl FnMut(&mut Rows, &mut polylogue_model::Output) -> Result<(), EngineError>,
+    context: &Context,
     parser: Option<&Parse>,
     bytes: &[u8],
     range: &Range,
     state: &mut Option<Json>,
     names: &mut Names,
-) -> Result<(Rows, u64), EngineError> {
+) -> Result<(Rows, u64), Ended> {
     let finished = chain.finished && range.at_end;
     let mut out = Rows::default();
     let Some(parser) = parser else {
@@ -1179,10 +1171,11 @@ fn read_part(
         .map_err(EngineError::Chain)?;
     let mut parsed_to = range.from;
     for mut step in steps {
+        context.archive.stop().check()?;
         if step.consumed == step.start && !range.at_end {
             continue;
         }
-        prepare(&mut out, &mut step.output)?;
+        out.prepare_attachments(context, &mut step.output)?;
         parsed_to = range.from + step.consumed;
         names.settle(
             &mut step.output,
