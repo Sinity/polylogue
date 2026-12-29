@@ -19,7 +19,7 @@ mod publish;
 mod tests;
 
 /// One chain's statement of a message.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct MessageStatement {
     pub pk: i64,
     pub message_pk: Option<i64>,
@@ -69,43 +69,6 @@ impl MessageStatement {
 
     pub(crate) fn place(&self) -> (i64, i64) {
         (self.position, self.record_position)
-    }
-
-    /// Whether both say the same of the message. Statements of one version
-    /// in the same stored piece name the same texts.
-    fn says_the_same(&self, other: &Self) -> bool {
-        let placed = |existing: &Self| {
-            (
-                existing.place(),
-                existing.order_time,
-                existing.at,
-                existing.start,
-                existing.length,
-                existing.route,
-                existing.completion,
-                existing.id_kind,
-            )
-        };
-        placed(self) == placed(other)
-            && (
-                &self.session,
-                &self.hash,
-                self.stored,
-                &self.layout,
-                &self.response_key,
-                &self.content_name,
-                &self.text_keys,
-                &self.blocks_hash,
-            ) == (
-                &other.session,
-                &other.hash,
-                other.stored,
-                &other.layout,
-                &other.response_key,
-                &other.content_name,
-                &other.text_keys,
-                &other.blocks_hash,
-            )
     }
 
     fn display_order(&self) -> Vec<u8> {
@@ -1497,7 +1460,7 @@ pub(in crate::writer) fn are_stored(
                         text_keys: prior.text_keys.clone(),
                     },
                 )?;
-                if !prior.says_the_same(&restated) {
+                if prior != &restated {
                     return Ok(false);
                 }
             }
@@ -1525,7 +1488,7 @@ fn stated_in(
     let route = row.route(chain.route);
     let offset = parses::position(row.offset)?;
     Ok(MessageStatement {
-        pk: 0,
+        pk: own.map_or(0, |prior| prior.pk),
         message_pk: own.and_then(|prior| prior.message_pk),
         apart: own.and_then(|prior| prior.apart),
         input_pk: chain.input_pk,
@@ -1702,7 +1665,7 @@ pub(in crate::writer) fn write(
         } else {
             stated_in(chain, row, place, own, content)?
         };
-        if own.is_some_and(|old| old.says_the_same(&existing)) {
+        if own == Some(&existing) {
             continue;
         }
         parent_facts(

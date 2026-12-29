@@ -42,6 +42,7 @@ impl Time {
 }
 
 /// One chain's statement under its original event ID.
+#[derive(PartialEq)]
 struct EventStatement {
     input_pk: i64,
     input: String,
@@ -64,39 +65,6 @@ struct EventStatement {
     without_id: Option<i64>,
     /// Its fields, then its data.
     piece: ContentPiece,
-}
-
-impl EventStatement {
-    /// Whether both say the same of the event.
-    fn says_the_same(&self, other: &Self) -> bool {
-        (
-            &self.session,
-            &self.after,
-            self.route,
-            self.position,
-            self.start,
-            self.length,
-            &self.kind,
-            &self.time,
-            &self.hash,
-            &self.imported,
-            self.without_id,
-            self.piece,
-        ) == (
-            &other.session,
-            &other.after,
-            other.route,
-            other.position,
-            other.start,
-            other.length,
-            &other.kind,
-            &other.time,
-            &other.hash,
-            &other.imported,
-            other.without_id,
-            other.piece,
-        )
-    }
 }
 
 /// A statement and the projection that currently selects it.
@@ -889,14 +857,7 @@ pub(in crate::writer) fn are_stored(
             };
             if own.hash != prepared.hash
                 || own.piece.length != prepared.fields_length as i64
-                || !own.says_the_same(&event_statement(
-                    source,
-                    step,
-                    index,
-                    id,
-                    own.piece,
-                    Vec::new(),
-                )?)
+                || own != &event_statement(source, step, index, id, own.piece, Vec::new())?
                 || !pieces.compare(conn, step, prepared, own)?.1
             {
                 return Ok(false);
@@ -993,7 +954,7 @@ pub(in crate::writer) fn write(
         let statement = event_statement(chain, step, i, id, piece, earlier_sources)?;
         if existing
             .as_ref()
-            .is_some_and(|previous| previous.source.says_the_same(&statement))
+            .is_some_and(|previous| previous.source == statement)
         {
             if repeated.contains(id.as_str())
                 && let Some(previous) = existing
