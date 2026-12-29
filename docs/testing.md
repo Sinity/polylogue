@@ -221,6 +221,15 @@ the SQLite counters or the thread clocks.
 
 The control baseline and the requested series share one observation per
 size. A missing answer, cost or rejected control disqualifies a result.
+Each result names the test executable and its BLAKE3 digest. Replicates
+on each side of a comparison must use one build. The requested sizes,
+answer counts, measured costs and named controls must agree across sides.
+The curve lists exponents for adjacent sizes. Only the last pair judges
+growth. Use counts for comparisons because these runs do not establish
+host quiet. Search page peaks cover Rust allocations, excluding SQLite.
+JSONL sink bytes count transfers into output buffers, including any staging
+in the delivery path under test, and exclude internal encoder copies.
+
 Use **test name fragments** for selection, for example
 `comparing_appends` for `capture.prefix`. That family checks the unread
 suffix and counts bytes compared separately from stored bytes decoded.

@@ -680,7 +680,11 @@ pub fn run(
     }
     let seen = &delivery.delays;
     let mut figures = Figures::default();
-    let per_appended = |bytes: Option<u64>| bytes.map(|b| b as f64 / appended.max(1) as f64);
+    let per_appended = |bytes: Option<u64>| {
+        bytes
+            .filter(|_| appended > 0)
+            .map(|b| b as f64 / appended as f64)
+    };
     figures.work(
         "written_bytes_before_flush",
         unflushed.written_bytes.map(|b| b as f64),
@@ -690,9 +694,7 @@ pub fn run(
         per_appended(unflushed.written_bytes),
     );
     figures.time("flush_seconds", Some(flush_seconds));
-    figures.work("cpu_seconds", during.cpu_seconds);
-    figures.work("read_bytes", during.read_bytes.map(|b| b as f64));
-    figures.work("written_bytes", during.written_bytes.map(|b| b as f64));
+    figures.phase("", during);
     figures.work("read_per_appended_byte", per_appended(during.read_bytes));
     figures.work(
         "written_per_appended_byte",

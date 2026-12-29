@@ -1322,15 +1322,7 @@ pub fn accounting_figures(
             .zip(input_bytes)
             .map(|(b, input)| b as f64 / input as f64)
     };
-    figures.work(
-        "read_bytes",
-        accounting.read_bytes.map(|bytes| bytes as f64),
-    );
-    figures.work(
-        "written_bytes",
-        accounting.written_bytes.map(|bytes| bytes as f64),
-    );
-    figures.work("cpu_seconds", accounting.cpu_seconds);
+    figures.phase("", accounting);
     figures.work("instructions", instructions);
     figures.work("read_per_input_byte", per_input(accounting.read_bytes));
     figures.work(
@@ -1866,10 +1858,7 @@ pub fn run(
     accounting_figures(&mut figures, accounting, instructions, input_bytes);
     memory_figures(&mut figures, memory_events);
     if let Some(idle) = idle {
-        let number = |bytes: Option<u64>| bytes.map(|bytes| bytes as f64);
-        figures.work("idle.cpu_seconds", idle.cpu_seconds);
-        figures.work("idle.read_bytes", number(idle.read_bytes));
-        figures.work("idle.written_bytes", number(idle.written_bytes));
+        figures.phase("idle.", idle);
     }
     // The most the archive took at any poll, with what was removed later.
     figures.work(

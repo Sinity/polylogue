@@ -69,16 +69,21 @@ fn comparing_appends_and_changes_at_both_ends_and_the_middle() {
             .stored_chain(&input, number, line.len() as u64)
             .unwrap();
         let mut counters = CaptureTimes::default();
-        for at in [
-            0,
-            line.len() / 2,
-            line.len() - 1,
-            line.len(),
-            line.len() + size as usize - 1,
+        // A growing old prefix with a one-byte tail and a long tail
+        // must leave exactly the same boundary. Include no append at all.
+        for (suffix, change) in [
+            (0, None),
+            (1, Some(0)),
+            (1, Some(line.len() / 2)),
+            (1, Some(line.len() - 1)),
+            (1, Some(line.len())),
+            (size as usize, Some(line.len() + size as usize - 1)),
         ] {
             let mut copy = line.as_bytes().to_vec();
-            copy.resize(line.len() + size as usize, b'x');
-            copy[at] ^= 1;
+            copy.resize(line.len() + suffix, b'x');
+            if let Some(at) = change {
+                copy[at] ^= 1;
+            }
             for _ in 0..passes {
                 let mut stream = copy.as_slice();
                 let result = work
@@ -108,7 +113,7 @@ fn comparing_appends_and_changes_at_both_ends_and_the_middle() {
     };
     Family {
         name: "capture.prefix",
-        size: "payload and suffix bytes",
+        size: "old payload bytes, with empty, one-byte and equal-sized suffixes",
         costs: &[(COMPARED, Growth::Linear)],
     }
     .check(

@@ -141,13 +141,35 @@ fn encoding_a_long_document_as_markdown() {
 
 #[test]
 fn encoding_a_document_one_line_per_part() {
-    let run = |size, work: &mut Work, passes, drop_footer| {
+    const COPIED: &str = "sink_copy_bytes";
+    let run = |size, work: &mut Work, stage: bool, drop_footer| {
         let doc = items(size);
-        let mut lines = String::new();
-        for _ in 0..passes {
-            lines = work.measure(|| encode(&doc, Format::Jsonl));
-            work.count(OUT_BYTES, lines.len() as u64);
-        }
+        let (bytes, copied) = work.measure(|| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            encode_document(
+                &doc,
+                Format::Jsonl,
+                EncodeOptions {
+                    commands: Some(read_commands()),
+                    ..Default::default()
+                },
+                &mut out,
+            )
+            .unwrap();
+            // Count bytes transferred into the output buffer, including a
+            // staging buffer if used. Capacity and allocator traffic differ.
+            let mut copied = out.position();
+            let mut out = out.into_inner();
+            if stage {
+                let mut delivery = Vec::new();
+                copied += std::io::copy(&mut out.as_slice(), &mut delivery).unwrap();
+                out = delivery;
+            }
+            (out, copied)
+        });
+        work.count(COPIED, copied);
+        work.count(OUT_BYTES, bytes.len() as u64);
+        let lines = String::from_utf8(bytes).unwrap();
         let mut parts: Vec<ReadPart> = lines
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
@@ -166,21 +188,22 @@ fn encoding_a_document_one_line_per_part() {
         costs: &[
             (ALLOCATED, Growth::Linear),
             (OUT_BYTES, Growth::Linear),
+            (COPIED, Growth::Linear),
             (INSTRUCTIONS, Growth::Linear),
         ],
     }
     .check(
-        |n, w| run(n, w, 1, false),
+        |n, w| run(n, w, false, false),
         &[
             Control {
-                name: "serializes twice",
-                fails: Fails::CostsMore(OUT_BYTES),
-                run: &|n, w| run(n, w, 2, false),
+                name: "stages the same encoded bytes before delivery",
+                fails: Fails::CostsMore(COPIED),
+                run: &|n, w| run(n, w, true, false),
             },
             Control {
                 name: "omits the footer",
                 fails: Fails::Answers,
-                run: &|n, w| run(n, w, 1, true),
+                run: &|n, w| run(n, w, false, true),
             },
         ],
     );

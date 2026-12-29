@@ -83,6 +83,20 @@ pub fn median_interval(sorted: &[f64]) -> Option<(f64, f64, f64)> {
 
 fn same(a: &[BenchResults], b: &[BenchResults]) -> Result<(), String> {
     let first = &a[0];
+    if first.workload == "growth" {
+        for side in [a, b] {
+            let hash = side[0]
+                .binary_hash
+                .as_deref()
+                .ok_or("missing growth test binary")?;
+            if side
+                .iter()
+                .any(|run| run.binary_hash.as_deref() != Some(hash))
+            {
+                return Err("growth replicates on one side came from different builds".into());
+            }
+        }
+    }
     for run in a.iter().chain(b) {
         if run.workload != first.workload {
             return Err(format!(

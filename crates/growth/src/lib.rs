@@ -162,7 +162,8 @@ pub fn sizes() -> Vec<u64> {
     }
 }
 
-fn sizes_to(largest: u64) -> Vec<u64> {
+/// The complete series requested by the driver, including a non-decade endpoint.
+pub fn sizes_to(largest: u64) -> Vec<u64> {
     std::iter::successors(Some(10), |size: &u64| size.checked_mul(10))
         .take_while(|size| *size < largest)
         .chain([largest])
@@ -267,7 +268,8 @@ impl Family<'_> {
             }
         }
         if let Some(out) = std::env::var_os(OUT) {
-            report.write(&PathBuf::from(out), &rejected, &accepted);
+            let expected: Vec<_> = controls.iter().map(|control| control.name).collect();
+            report.write(&PathBuf::from(out), &expected, &rejected, &accepted);
         }
         println!("{report}");
         for (name, reason) in &rejected {

@@ -253,7 +253,8 @@ fn figures_are_written_whole_with_what_was_rejected() {
     let dir = std::env::temp_dir().join(format!("growth-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let rejected = [("a variant".to_owned(), "it grows".to_owned())];
-    SUM.measure(SMALL, sum).write(&dir, &rejected, &[]);
+    SUM.measure(SMALL, sum)
+        .write(&dir, &["a variant"], &rejected, &[]);
     let names: Vec<_> = std::fs::read_dir(&dir)
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
@@ -261,6 +262,11 @@ fn figures_are_written_whole_with_what_was_rejected() {
     assert_eq!(names, ["sum.json"]);
     let text = std::fs::read(dir.join("sum.json")).unwrap();
     let value: serde_json::Value = serde_json::from_slice(&text).unwrap();
+    assert_eq!(
+        value["controls"]["expected"],
+        serde_json::json!(["a variant"])
+    );
+    assert_eq!(value["costs"][1]["curve"], serde_json::json!([0.0, 0.0]));
     assert_eq!(value["samples"][2]["costs"]["steps"], 1007);
     assert_eq!(value["controls"]["rejected"][0]["why"], "it grows");
     assert_eq!(value["problems"], serde_json::json!([]));

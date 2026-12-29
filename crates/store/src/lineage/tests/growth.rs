@@ -1,6 +1,5 @@
 //! What resolving one session's root takes as the archive's graph grows
-//! (docs/testing.md). The expected graph is walked over the generator's own
-//! list of parents.
+//! (docs/testing.md). The expected roots and conflicts are tabulated independently.
 use super::*;
 use polylogue_growth::{Control, Fails, Family, Growth, INSTRUCTIONS, Work};
 
@@ -9,7 +8,7 @@ const STEPS: &str = "sqlite_steps";
 const FAMILY: u64 = 10;
 
 /// The parents each session of a family states, by its place in it: a chain
-/// of five, a fork of its second, one whose parent the archive lacks, one
+/// of six, a fork of its third, one whose parent the archive lacks, one
 /// with two parents, and a fork of that one.
 fn parents(n: u64) -> Vec<(LinkKind, String)> {
     let base = n - n % FAMILY;
@@ -28,41 +27,42 @@ fn id(name: &str) -> SessionId {
     SessionId::parse(name).unwrap()
 }
 
-/// The answer, following the stated parents one by one.
+/// A fork adds one hop to the third session. The conflict and its child
+/// must identify the same ambiguous edge, even from a later hop.
 fn expected(n: u64) -> SessionLineage {
-    let unresolved = |issue, root_pending| SessionLineage {
+    let base = n - n % FAMILY;
+    let at = |i: u64| id(&format!("test:{}", base + i));
+    let issue = match n % FAMILY {
+        depth @ 0..=5 => return rooted(&format!("test:{base}"), depth),
+        6 => return rooted(&format!("test:{base}"), 3),
+        7 => LineageIssue::MissingParent {
+            child: at(7),
+            parent: id(&format!("test:absent-{n}")),
+        },
+        _ => LineageIssue::ConflictingParents {
+            child: at(8),
+            parents: vec![at(1), at(3)],
+        },
+    };
+    SessionLineage {
         root: None,
         depth: None,
-        root_pending,
+        root_pending: n % FAMILY == 7,
         issue: Some(issue),
-    };
-    let (mut at, mut depth) = (n, 0);
-    loop {
-        let child = id(&format!("test:{at}"));
-        match &parents(at)[..] {
-            [] => return rooted(&format!("test:{at}"), depth),
-            [(_, parent)] => {
-                let Ok(next) = parent["test:".len()..].parse() else {
-                    let parent = id(parent);
-                    return unresolved(LineageIssue::MissingParent { child, parent }, true);
-                };
-                (at, depth) = (next, depth + 1);
-            }
-            several => {
-                let parents = several.iter().map(|(_, parent)| id(parent)).collect();
-                return unresolved(LineageIssue::ConflictingParents { child, parents }, false);
-            }
-        }
     }
 }
 
 fn archive(sessions: u64) -> WriterArchive {
     let mut f = WriterArchive::new();
-    let output = Output {
-        sessions: (0..sessions)
+    // A second source repeats just the last family, in reverse order.
+    // Agreement adds support, even for an edge whose parent is absent.
+    let graph = |nodes: Vec<u64>| Output {
+        sessions: nodes
+            .iter()
             .map(|n| session(&format!("test:{n}")))
             .collect(),
-        links: (0..sessions)
+        links: nodes
+            .into_iter()
             .flat_map(|n| {
                 let child = format!("test:{n}");
                 parents(n)
@@ -72,7 +72,20 @@ fn archive(sessions: u64) -> WriterArchive {
             .collect(),
         ..Output::default()
     };
-    f.write_output("input-graph", "claude-code", "/p/graph", output, 1);
+    f.write_output(
+        "input-graph",
+        "claude-code",
+        "/p/graph",
+        graph((0..sessions).collect()),
+        1,
+    );
+    f.write_output(
+        "overlap",
+        "claude-code",
+        "/p/overlap",
+        graph((sessions - FAMILY..sessions).rev().collect()),
+        1,
+    );
     f
 }
 
@@ -317,6 +330,28 @@ fn merge_and_retract(
     statements.retain(|statement| statement.input_pk != 1);
     let found = work.measure(|| merge(&statements));
     work.answer(&found, &conflicting_relations(size, false));
+}
+
+/// An overlapping observation does not add a new call. The first
+/// supporting input can change independently of the coordinates.
+#[test]
+fn repeated_calls_keep_their_coordinates_and_first_support() {
+    for size in [2, 7, 31] {
+        for copies in [0, 1, 4] {
+            let mut statements = spawn_statements(size);
+            for _ in 0..copies {
+                statements.extend(spawn_statements(size));
+            }
+            for first in [3, 1] {
+                let mut expected = spawn_relations(size);
+                for relation in &mut expected {
+                    relation.input_pk = first;
+                }
+                assert_eq!(relations(&statements), expected);
+                statements.reverse();
+            }
+        }
+    }
 }
 
 /// Families that only the instructions can judge (docs/testing.md).

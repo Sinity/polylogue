@@ -540,7 +540,7 @@ fn a_prompt_after_messages_that_many_sessions_state() {
 
 #[test]
 fn equal_prompt_occurrences_survive_a_retransmission() {
-    let run = |size: u64, work: &mut Work, passes, collapse: bool| {
+    let run = |size: u64, work: &mut Work, passes, change: fn(&mut Vec<(String, String)>)| {
         crate::activity::enable_writer_profile();
         let mut w = WriterArchive::new();
         let prompts = || {
@@ -556,9 +556,7 @@ fn equal_prompt_occurrences_survive_a_retransmission() {
             }
         });
         let mut found = transcript(&w, "s");
-        if collapse {
-            found.dedup_by(|a, b| a.1 == b.1);
-        }
+        change(&mut found);
         let expected = (0..size)
             .map(|n| (format!("claude-code:s-p{n}"), "again".to_owned()))
             .collect::<Vec<_>>();
@@ -570,17 +568,22 @@ fn equal_prompt_occurrences_survive_a_retransmission() {
         costs: &[(STEPS, Growth::Linear)],
     }
     .check(
-        |n, w| run(n, w, 1, false),
+        |n, w| run(n, w, 1, |_| {}),
         &[
             Control {
                 name: "replays the batch three times",
                 fails: Fails::CostsMore(STEPS),
-                run: &|n, w| run(n, w, 3, false),
+                run: &|n, w| run(n, w, 3, |_| {}),
             },
             Control {
                 name: "folds equal bodies",
                 fails: Fails::Answers,
-                run: &|n, w| run(n, w, 1, true),
+                run: &|n, w| run(n, w, 1, |rows| rows.dedup_by(|a, b| a.1 == b.1)),
+            },
+            Control {
+                name: "repeats an earlier ID in place of its neighbor",
+                fails: Fails::Answers,
+                run: &|n, w| run(n, w, 1, |rows| rows[1].0 = rows[0].0.clone()),
             },
         ],
     );

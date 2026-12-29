@@ -332,7 +332,11 @@ fn reading_disjoint_slices_of_a_shared_blob() {
         let blob = piece(42);
         let width = 17;
         let w = Fixture::new(size * width);
-        let offset = |n: u64| (n * 97) % (PIECE as u64 - width);
+        let offset = |n: u64| match n % 4 {
+            0 => 0,
+            1 => PIECE as u64 - width,
+            _ => (n * 97) % (PIECE as u64 - width),
+        };
         w.add_group((0..size).map(|n| (n * width, width, offset(n), blob.as_slice())));
         let chain = w.load(size * width);
         let plain: Vec<_> = (0..size)
@@ -348,8 +352,19 @@ fn reading_disjoint_slices_of_a_shared_blob() {
             if shifted {
                 read.rotate_left(1);
             }
+            work.count("requested_bytes", chain.length);
             work.answer(&blake3::hash(&read), &blake3::hash(&plain));
             work.answer(&read, &plain);
+            // Cross from the final bytes of the blob back to an interior slice.
+            let start = 2 * width - 1;
+            let part = measure(work, &w, || {
+                chain.read_range(&w.store, start, start + 3).unwrap()
+            });
+            work.count("requested_bytes", 3);
+            work.answer(
+                &part.as_slice(),
+                &&plain[start as usize..start as usize + 3],
+            );
         }
     };
     Family {

@@ -226,7 +226,7 @@ fn turn(
 /// The writer's SQLite steps, the rows summaries folded and the index rows
 /// written for one appended turn of `shape` to a session already `length`
 /// turns long, once its summaries are current.
-fn append_work(shape: Shape, length: u32) -> (u64, u64, i64) {
+fn append_work(shape: Shape, length: u32) -> (u64, u64, i64, [i64; 2]) {
     crate::activity::enable_writer_profile();
     let mut w = WriterArchive::new();
     let mut previous = None;
@@ -309,14 +309,13 @@ fn append_work(shape: Shape, length: u32) -> (u64, u64, i64) {
     w.write(appended, messages);
     w.writer.summarize().unwrap();
     let after = work();
-    eprintln!(
-        "{shape:?} at {length} turns, rows by table: {:?}",
-        index_writes_by_table(&w)
-    );
+    let writes = index_writes_by_table(&w);
+    eprintln!("{shape:?} at {length} turns, rows by table: {writes:?}");
     (
         after.0 - before.0,
         after.1 - before.1,
         index_writes(&w) - rows_before,
+        ["block", "tool_call"].map(|table| writes.get(table).copied().unwrap_or_default()),
     )
 }
 
@@ -336,7 +335,14 @@ fn an_append_costs_the_same_at_5_and_400_turns_in_every_session_shape() {
     ] {
         let short = append_work(shape, 5);
         let long = append_work(shape, 400);
-        eprintln!("{shape:?}: (steps, folded, written) {short:?} at 5 turns, {long:?} at 400");
+        if matches!(shape, Shape::Tools) {
+            // Extra block or tool rewrites can hide in the total row allowance.
+            assert!(short.3.iter().all(|&writes| writes > 0));
+            assert_eq!(short.3, long.3);
+        }
+        eprintln!(
+            "{shape:?}: (steps, folded, written, [blocks, calls]) {short:?} at 5 turns, {long:?} at 400"
+        );
         let within = |short: f64, long: f64| long <= (short.max(1.0) * 1.25).ceil();
         if !(within(short.0 as f64, long.0 as f64)
             && within(short.1 as f64, long.1 as f64)
