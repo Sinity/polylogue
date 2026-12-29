@@ -631,8 +631,9 @@ fn observation_of(conn: &Connection, entry: &Entry) -> Result<Option<Observation
 
 /// Refuses an archive that a release without qualified names gave entries of
 /// another copy of itself: they stand among its own there, under its own
-/// recorder, and nothing tells them apart any more. Asked once, before the
-/// first import by a release that keeps them apart.
+/// recorder. Its own entries since such an import have numbers above the
+/// pack's last. Asked once, before the first import by a release that keeps
+/// them apart.
 pub(super) fn only_own_entries(conn: &Connection, blobs: &Blobs) -> Result<()> {
     if conn.exists(
         "SELECT EXISTS(SELECT 1 FROM inputs.meta WHERE key = ?1)",
@@ -641,17 +642,30 @@ pub(super) fn only_own_entries(conn: &Connection, blobs: &Blobs) -> Result<()> {
         return Ok(());
     }
     let own: String = conn.scalar("SELECT id FROM inputs.recorder WHERE pk = 1", [])?;
-    let packs: Vec<[u8; 32]> = conn
-        .prepare("SELECT id FROM inputs.pack ORDER BY id")?
-        .query_map([], |row| row.get(0))?
+    let packs: Vec<([u8; 32], i64)> = conn
+        .prepare("SELECT id, commit_number FROM inputs.pack ORDER BY commit_number")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    for id in packs.into_iter().map(BlobHash) {
+    for (id, first_commit) in packs {
+        let id = BlobHash(id);
         let manifest = super::manifest(conn, blobs, id)?;
-        if manifest
+        let Some(&(_, last)) = manifest
             .cut
             .get(&super::GroupKind::Inputs)
-            .is_some_and(|cut| cut.contains_key(&own))
-        {
+            .and_then(|cut| cut.get(&own))
+        else {
+            continue;
+        };
+        if conn.exists(
+            "SELECT EXISTS(SELECT 1 FROM inputs.revision
+                 WHERE recorder = 1 AND commit_number >= ?1 AND sequence <= ?2)
+             OR EXISTS(SELECT 1 FROM inputs.observation
+                 WHERE recorder = 1 AND commit_number >= ?1 AND sequence <= ?2)
+             OR EXISTS(SELECT 1 FROM inputs.pack_record
+                 WHERE kind = 'entry' AND conflict = 0 AND pack = ?3
+                   AND record ->> 'recorder' = ?4)",
+            params![first_commit, last, &id.0[..], own],
+        )? {
             return Err(super::refuse(
                 Outcome::Conflicting,
                 format!("pack {id}"),

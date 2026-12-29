@@ -324,22 +324,39 @@ fn an_entry_without_a_witness_is_not_joined_by_its_length() {
     }
 }
 
-/// A release before this one let a pack of another copy in among our own.
+/// A release before this one let entries of another copy in among our own.
+/// One that only left disputes behind did no harm.
 #[test]
 fn an_archive_that_mixed_another_copys_entries_with_its_own_takes_no_pack() {
     use crate::Change::First;
-    let w = numbers::recording_as(ID);
-    see(&w, "log", ("/a", 1), First, b"base");
-    let other = numbers::recording_as(ID);
-    see(&other, "log", ("/b", 2), First, b"other");
-    let pack = export(&other, "other.pack", &[]);
+    let copy = |path: &str, inputs: &[&str]| {
+        let w = numbers::recording_as(ID);
+        see(&w, "log", ("/a", 1), First, b"base");
+        for (i, input) in inputs.iter().enumerate() {
+            see(&w, input, (path, 2 + i as i64), First, input.as_bytes());
+        }
+        w
+    };
+    let w = copy("/a", &["ours"]);
+    let pack = export(&copy("/b", &["theirs", "last"]), "other.pack", &[]);
     admit(&w, &pack);
-    let db = crate::archive::open_write(&w.archive.paths().inputs_db(), 1).unwrap();
-    let marks = db
-        .execute("DELETE FROM meta WHERE key='own_entries_apart'", [])
+    see(&w, "since", ("/a", 9), First, b"since");
+    let inputs = w.archive.paths().inputs_db();
+    let earlier = |mixed: &str| {
+        let db = crate::archive::open_write(&inputs, 1).unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA foreign_keys=OFF; DELETE FROM meta WHERE key='own_entries_apart'; {mixed}"
+        ))
         .unwrap();
-    assert_eq!(marks, 1);
-    drop(db);
+    };
+    // Our own entry since then has the number after our last.
+    earlier(
+        "UPDATE revision SET sequence=4 WHERE input='since';
+         UPDATE observation SET sequence=4 WHERE input='since'",
+    );
+    let again = import_at(&w, &pack).unwrap();
+    assert!(again.conflicts.is_empty(), "{again:?}");
+    earlier("UPDATE revision SET recorder=1, sequence=3 WHERE input='last'");
     let refused = import_at(&w, &pack).unwrap_err().to_string();
     assert!(refused.contains("before that import"), "{refused}");
 }
