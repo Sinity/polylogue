@@ -17,7 +17,7 @@ use super::statements::{Restated, statement_session};
 use super::statements::{StatementKind, replacement_reads};
 use super::*;
 use crate::change_summary::ChangeSummary;
-use crate::row::Columns as _;
+use crate::row::{Columns as _, Rows as _};
 use polylogue_model::read::BlockMetrics;
 use polylogue_model::statement as compose;
 use polylogue_model::{FieldGroup, FinishState, MessageId, Route, SessionKind};
@@ -433,6 +433,8 @@ impl<'c> Reducer<'c> {
     }
 }
 
+const INPUT_CHAINS: &str = "SELECT chain FROM parse_state WHERE input_pk=?1";
+
 struct CompositionWork<'a, 'c> {
     context: &'a Context<'c>,
     reducer: Reducer<'c>,
@@ -443,13 +445,9 @@ struct CompositionWork<'a, 'c> {
     calls: BTreeSet<(i64, String)>,
     /// Displayed IDs of events to recompose when the message they follow moves.
     events: BTreeSet<String>,
-    /// Event IDs that only gained statements from new inputs, with the
-    /// statement shown and the newcomers: their selection is decided among
-    /// these alone ([`Self::screen_event_additions`]).
-    event_additions: BTreeMap<String, (i64, Vec<events::Candidate>)>,
     /// Rows of the event page being composed, not yet written.
     new_events: Vec<[Value; 10]>,
-    /// The chains of each input, for [`Self::screen_event_additions`].
+    /// Chains to check for other statements of a new message or event.
     input_chains: HashMap<i64, Vec<i64>>,
     /// Texts a cleared block named; those nothing names any more leave.
     released_texts: BTreeSet<i64>,
@@ -580,7 +578,6 @@ impl<'a, 'c> CompositionWork<'a, 'c> {
             sessions: BTreeMap::new(),
             calls: BTreeSet::new(),
             events: BTreeSet::new(),
-            event_additions: BTreeMap::new(),
             new_events: Vec::new(),
             input_chains: HashMap::new(),
             released_texts: BTreeSet::new(),
@@ -596,6 +593,23 @@ impl<'c> CompositionWork<'_, 'c> {
         self.context.tx
     }
 
+    /// Only a new supplier can be compared just with the winner. If another
+    /// chain states this ID, selecting the newest can displace an old source.
+    fn other_chain_states(&mut self, sql: &str, input: i64, own: i64, id: &str) -> Result<bool> {
+        use std::collections::hash_map::Entry;
+        let tx = self.tx();
+        let chains = match self.input_chains.entry(input) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(slot) => slot.insert(tx.values(INPUT_CHAINS, [input])?),
+        };
+        for &chain in chains.iter() {
+            if chain != own && tx.prepare_cached(sql)?.exists(params![input, chain, id])? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn run(&mut self, mut touched: ChangedNames) -> Result<()> {
         // A reference names a content or scoped message by the kind its
         // statement declares, so a statement arriving or leaving can rename
@@ -609,10 +623,9 @@ impl<'c> CompositionWork<'_, 'c> {
             }
         }
         self.screen_message_additions(&mut touched)?;
-        self.screen_event_additions(&mut touched)?;
-        self.affected_event_sessions(&mut touched)?;
+        self.name_changed_events(&mut touched)?;
         let ChangedNames {
-            sessions,
+            mut sessions,
             whole,
             messages,
             prepared,
@@ -626,7 +639,7 @@ impl<'c> CompositionWork<'_, 'c> {
             links,
             origin_links,
             documents,
-            event_additions: _,
+            event_additions,
             message_additions: _,
             calls,
             order: _,
@@ -732,17 +745,17 @@ impl<'c> CompositionWork<'_, 'c> {
         }
         let whole_sessions: Vec<String> = whole_sessions.into_iter().collect();
         let mut session_work: BTreeSet<String> = whole_sessions.iter().cloned().collect();
-        for stated in &sessions {
-            session_work.insert(self.reducer.ids.session(stated)?);
-            session_work.insert(stated.clone());
-        }
         // Moving membership can uncover an earlier displayed key.
         // Reduction reads final identity from statements, so moving their
         // membership cannot change an already reduced key's result.
         session_work.extend(self.compose_messages(in_content_order(message_ids))?);
         self.reducer.prepared = Default::default();
         self.pair_calls(calls)?;
-        self.compose_events(events)?;
+        sessions.extend(self.compose_events(events, event_additions)?);
+        for stated in &sessions {
+            session_work.insert(self.reducer.ids.session(stated)?);
+            session_work.insert(stated.clone());
+        }
         self.compose_links(links, &whole_sessions)?;
         for document in documents {
             self.compose_document(&document)?;
