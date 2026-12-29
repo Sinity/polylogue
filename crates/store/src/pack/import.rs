@@ -321,7 +321,16 @@ fn not_whole(error: StoreError, blob: BlobHash) -> StoreError {
 
 fn name(record: &Record) -> String {
     match record {
-        Record::Entry(entry) => entry.id().to_string(),
+        Record::Entry(entry) => format!(
+            "{} (input {}){}",
+            entry.id(),
+            entry.input.id,
+            if entry.commit.is_none() {
+                ". No originating commit. Pack again from the source archive with this release"
+            } else {
+                ""
+            }
+        ),
         record => format!("{} {}", record.kind(), record.identity()),
     }
 }

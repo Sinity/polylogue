@@ -380,6 +380,7 @@ fn packs(
                         .copied()
                         .unwrap_or_default()
                         < last
+                        && !crate::pack::held_as_original(conn, recorder, last)?
                     {
                         found.problem(
                             ProblemKind::Incomplete,
@@ -432,12 +433,8 @@ fn kept_records(
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
         let line: String = row.get(2)?;
-        if BlobHash::of(line.as_bytes()) != BlobHash(row.get(1)?) || row.get::<_, bool>(3)? {
-            found.problem(
-                ProblemKind::InvalidRecord,
-                id,
-                "damaged or conflicting pack record",
-            );
+        if BlobHash::of(line.as_bytes()) != BlobHash(row.get(1)?) {
+            found.problem(ProblemKind::InvalidRecord, id, "damaged pack record");
             continue;
         }
         let Ok(record) = serde_json::from_str::<Record>(&line) else {
@@ -451,6 +448,13 @@ fn kept_records(
                 "pack record has another identity",
             );
             continue;
+        }
+        if row.get::<_, bool>(3)? && !crate::pack::resolved(conn, &record)? {
+            found.problem(
+                ProblemKind::InvalidRecord,
+                &id,
+                "conflicting pack record unavailable to readers",
+            );
         }
         if matches!(record, Record::Body(_)) {
             recovery.bodies += 1;

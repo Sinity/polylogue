@@ -149,8 +149,56 @@ fn kept(conn: &Connection, id: &EntryId) -> Result<Option<Entry>> {
     }
 }
 
+/// Imported rows were committed here *by the import*. Only a native
+/// acquisition can use that file's commit identity as its witness.
+fn native_commit(conn: &Connection, recorder: i64, number: i64) -> Result<Option<String>> {
+    if recorder != 1 {
+        return Ok(None);
+    }
+    conn.value(
+        "SELECT lower(hex(identity)) FROM inputs.commit_identity WHERE commit_number = ?1",
+        [number],
+    )
+}
+
+fn basis(
+    conn: &Connection,
+    input: &str,
+    step: &Step,
+    number: i64,
+) -> Result<Option<(EntryId, String, BlobHash)>> {
+    let of = match step {
+        Step::Gone { revision } | Step::Seen { revision, .. } => revision.clone(),
+        Step::Appended(bytes) => {
+            let chain = revision_of(conn, input, &bytes.chain)?.or_stored("missing chain start")?;
+            let previous: i64 = conn.scalar(
+                "SELECT number FROM inputs.revision WHERE input=?1 AND chain=?2
+                 AND number < ?3 AND length=?4 ORDER BY number DESC LIMIT 1",
+                params![input, chain.number, number, number_in_range(bytes.offset)?],
+            )?;
+            name_of(conn, input, previous)?
+        }
+        step => {
+            let chain = &step.bytes().expect("a step that stores").chain;
+            if revision_of(conn, input, chain)?.is_none_or(|row| row.number == number) {
+                return Ok(None);
+            }
+            chain.clone()
+        }
+    };
+    let Some(parent) = read_entry(conn, &of, false)? else {
+        return Ok(None);
+    };
+    let hash = parent.fingerprint()?;
+    Ok(parent.commit.map(|id| (of, id, hash)))
+}
+
 /// One entry this archive holds, as the archive that recorded it states it.
 pub(super) fn entry_at(conn: &Connection, id: &EntryId) -> Result<Option<Entry>> {
+    read_entry(conn, id, true)
+}
+
+fn read_entry(conn: &Connection, id: &EntryId, with_basis: bool) -> Result<Option<Entry>> {
     if let Some(kept) = kept(conn, id)? {
         return Ok(Some(kept));
     }
@@ -205,7 +253,18 @@ pub(super) fn entry_at(conn: &Connection, id: &EntryId) -> Result<Option<Entry>>
             row.sources.map(BlobHash),
         ),
     };
+    let commit_number = revision
+        .as_ref()
+        .map(|r| r.commit_number)
+        .or_else(|| observation.as_ref().map(|o| o.commit_number))
+        .expect("one of the two is here");
     Ok(Some(Entry {
+        commit: native_commit(conn, recorder, commit_number)?,
+        basis: if with_basis {
+            basis(conn, &input, &step, number)?
+        } else {
+            None
+        },
         recorder: id.0.clone(),
         sequence: id.1,
         stamp: number,
@@ -287,11 +346,25 @@ fn place_of(row: &ObservationRow) -> Result<PlaceSeen> {
     })
 }
 
+/// Re-converting the same history can give every commit a new random
+/// identity. Witnesses disambiguate contradictions, never create them.
+pub(super) fn same_statement(held: &Entry, given: &Entry) -> bool {
+    let mut given = given.clone();
+    given.commit.clone_from(&held.commit);
+    if let (Some((a, _, _)), Some((b, _, _))) = (&given.basis, &held.basis)
+        && a != b
+    {
+        return false;
+    }
+    given.basis.clone_from(&held.basis);
+    *held == given
+}
+
 /// Whether two statements of one entry say the same. Stored bytes can be cut
 /// into other blobs than they were recorded in, so extents are compared by
 /// what they hold.
 fn same(blobs: &Blobs, held: &Entry, given: &Entry) -> Result<bool> {
-    if held == given {
+    if same_statement(held, given) {
         return Ok(true);
     }
     let bare = |entry: &Entry| {
@@ -301,13 +374,92 @@ fn same(blobs: &Blobs, held: &Entry, given: &Entry) -> Result<bool> {
         }
         entry
     };
-    if bare(held) != bare(given) {
+    if !same_statement(&bare(held), &bare(given)) {
         return Ok(false);
     }
     match (held.step.bytes(), given.step.bytes()) {
         (Some(held), Some(given)) => same_bytes(blobs, &held.extents, &given.extents),
         _ => Ok(true),
     }
+}
+
+/// Entries with this original number, under their qualified names. The
+/// primary key limits the search to that number even in a large archive.
+fn variants(
+    conn: &Connection,
+    original: &EntryId,
+    mut matches: impl FnMut(&Entry) -> Result<bool>,
+) -> Result<bool> {
+    let mut statement = conn.prepare_cached(
+        "SELECT record FROM inputs.pack_record WHERE kind='entry' AND conflict=0
+         AND identity >= ?1 AND identity < ?2",
+    )?;
+    let mut rows = statement.query(params![
+        format!("entry 1 of fork:{}:", original.1),
+        format!("entry 1 of fork:{};", original.1)
+    ])?;
+    while let Some(row) = rows.next()? {
+        if let Record::Entry(entry) = serde_json::from_str(&row.get::<_, String>(0)?)?
+            && entry.id().original().is_some_and(|(of, _)| &of == original)
+            && matches(&entry)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// A referenced revision can have either name here. Prefer the actual
+/// commit when two different continuations later added an identical tail.
+pub(super) fn basis_entry(
+    conn: &Connection,
+    id: &EntryId,
+    commit: &str,
+    hash: BlobHash,
+) -> Result<Option<Entry>> {
+    let raw = id.unqualified();
+    let primary = read_entry(conn, &raw, false)?;
+    if let Some(parent) = &primary
+        && parent.commit.as_deref() == Some(commit)
+    {
+        return Ok(if parent.fingerprint()? == hash {
+            primary
+        } else {
+            None
+        });
+    }
+    if let Some(other) = kept(conn, &raw.qualified(hash))? {
+        return Ok(Some(other));
+    }
+    match primary {
+        Some(entry) if entry.fingerprint()? == hash => Ok(Some(entry)),
+        _ => Ok(None),
+    }
+}
+
+/// Never erase the old pack's evidence. Its dispute ceases to be outstanding
+/// only when a witnessed version of precisely that statement was admitted.
+pub(crate) fn resolved(conn: &Connection, record: &Record) -> Result<bool> {
+    let Record::Entry(old) = record else {
+        return Ok(false);
+    };
+    if old.commit.is_some() {
+        return Ok(false);
+    }
+    Ok(kept(conn, &old.id().qualified(old.fingerprint()?))?
+        .is_some_and(|accepted| accepted.statement() == **old))
+}
+
+/// The sender can have qualified the acquisition kept here under its
+/// original name. Verify the statement, not just the occupied sequence.
+pub(crate) fn held_as_original(conn: &Connection, recorder: &str, last: i64) -> Result<bool> {
+    let Some((id, hash)) = EntryId(recorder.into(), last).original() else {
+        return Ok(false);
+    };
+    Ok(read_entry(conn, &id, false)?
+        .map(|e| e.fingerprint())
+        .transpose()?
+        == Some(hash))
 }
 
 /// The part `[from, to)` of the bytes the extents hold together.
@@ -368,6 +520,8 @@ enum Placed {
     },
     /// All of them are here.
     Within,
+    /// Two acquisitions continued the same prefix with different bytes.
+    Branch(StepBytes),
     Differs,
 }
 
@@ -384,10 +538,7 @@ impl Admission<'_> {
     /// they build on, except that a member can name an input of another pack.
     pub fn admit(&self, record: &Record) -> Result<Outcome> {
         let outcome = match record {
-            Record::Entry(entry) => match self.entry(entry)? {
-                Admitted::As(outcome) => outcome,
-                Admitted::Kept => return self.keep(record, false),
-            },
+            Record::Entry(entry) => return self.acquisition(entry),
             Record::Container(container) => self.container(container)?,
             Record::Member(member) => self.member(member)?,
             Record::Body(_) | Record::External(_) => return self.keep(record, false),
@@ -429,8 +580,11 @@ impl Admission<'_> {
             .query_row(params![kind, identity, &hash.0[..]], |row| {
                 Ok((row.get(0)?, row.get(1)?))
             })?;
-        let conflict = conflict || others;
-        if conflict {
+        // An imported acquisition's witness must remain available when a
+        // later record contradicts it. A dispute cannot replace its rows.
+        let entry = matches!(record, Record::Entry(_));
+        let conflict = conflict || (others && !entry);
+        if conflict && !entry {
             // Which of them came first says nothing about which is right.
             self.tx.execute(
                 "UPDATE inputs.pack_record SET conflict = 1
@@ -462,16 +616,86 @@ impl Admission<'_> {
         })
     }
 
+    fn acquisition(&self, given: &Entry) -> Result<Outcome> {
+        let mut entry = given.clone();
+        let original = given.id().unqualified();
+        if let Some((id, commit, hash)) = &mut entry.basis {
+            let Some(parent) = basis_entry(self.tx, id, commit, *hash)? else {
+                return self.keep(&Record::Entry(Box::new(given.clone())), true);
+            };
+            let Some(prefix) = parent.step.bytes() else {
+                return self.keep(&Record::Entry(Box::new(given.clone())), true);
+            };
+            if parent.input != entry.input || parent.stamp >= entry.stamp {
+                return self.keep(&Record::Entry(Box::new(given.clone())), true);
+            }
+            let local = parent.id();
+            match &mut entry.step {
+                Step::Gone { revision } | Step::Seen { revision, .. } if revision == id => {
+                    *revision = local.clone();
+                }
+                Step::Appended(bytes)
+                    if prefix.length == bytes.offset
+                        && bytes.chain.unqualified() == prefix.chain.unqualified() =>
+                {
+                    bytes.chain = prefix.chain.clone();
+                }
+                Step::First(bytes) | Step::Rewritten(bytes) if &bytes.chain == id => {
+                    bytes.chain = local.clone();
+                }
+                _ => return self.keep(&Record::Entry(Box::new(given.clone())), true),
+            }
+            *id = local;
+        }
+        let rename = |entry: &mut Entry, id: EntryId| {
+            let own = entry.id();
+            if let Some(bytes) = entry.step.bytes_mut()
+                && bytes.chain == own
+            {
+                bytes.chain = id.clone();
+            }
+            (entry.recorder, entry.sequence) = (id.0, id.1);
+        };
+        rename(&mut entry, original.clone());
+        let mut outcome = None;
+        if let Some(held) = entry_at(self.tx, &original)? {
+            if same(self.blobs, &held, &entry)? {
+                outcome = Some(Outcome::Repeated);
+            } else if let (Some(a), Some(b)) = (&held.commit, &given.commit)
+                && a != b
+            {
+                let fork = original.qualified(entry.fingerprint()?);
+                rename(&mut entry, fork.clone());
+                if let Some(earlier) = entry_at(self.tx, &fork)? {
+                    outcome = Some(if same(self.blobs, &earlier, &entry)? {
+                        Outcome::Repeated
+                    } else {
+                        Outcome::Conflicting
+                    });
+                } else if variants(self.tx, &original, |other| Ok(other.commit == given.commit))? {
+                    // This very commit is already here under another name.
+                    outcome = Some(Outcome::Conflicting);
+                }
+            } else {
+                outcome = Some(Outcome::Conflicting);
+            }
+        }
+        let result = match outcome {
+            Some(outcome) => outcome,
+            None => match self.entry(&entry)? {
+                Admitted::As(outcome) => outcome,
+                Admitted::Kept => self.keep(&Record::Entry(Box::new(entry.clone())), false)?,
+            },
+        };
+        if result == Outcome::Conflicting {
+            return self.keep(&Record::Entry(Box::new(entry)), true);
+        }
+        Ok(result)
+    }
+
     fn entry(&self, entry: &Entry) -> Result<Admitted> {
         const CONFLICTING: Result<Admitted> = Ok(Admitted::As(Outcome::Conflicting));
         let tx = self.tx;
-        if let Some(held) = entry_at(tx, &entry.id())? {
-            return Ok(Admitted::As(if same(self.blobs, &held, entry)? {
-                Outcome::Repeated
-            } else {
-                Outcome::Conflicting
-            }));
-        }
         let input = entry.input.id.as_str();
         let of_another_origin = tx.scalar::<bool>(
             "SELECT EXISTS(SELECT 1 FROM inputs.input WHERE id = ?1 AND origin <> ?2)",
@@ -483,6 +707,7 @@ impl Admission<'_> {
         let number = self.number(entry)?;
         // What the entry adds, all known before the first row is written.
         let mut revision = None;
+        let branch;
         let (class, held, chain, length) = match &entry.step {
             Step::Seen { revision: of, .. } | Step::Gone { revision: of } => {
                 let Some(held) = revision_of(tx, input, of)? else {
@@ -512,11 +737,17 @@ impl Admission<'_> {
             }
             step => {
                 let bytes = step.bytes().expect("a step that stores");
-                let (chain, from) = match self.placed(entry, number, bytes)? {
-                    Placed::Follows(chain) => (chain, bytes.offset),
+                let (chain, from, bytes) = match self.placed(entry, number, bytes)? {
+                    Placed::Follows(chain) => (chain, bytes.offset, bytes),
                     Placed::Overlaps { chain, held } => {
-                        self.keep(&Record::Entry(Box::new(entry.clone())), false)?;
-                        (chain, held)
+                        if entry.commit.is_none() {
+                            self.keep(&Record::Entry(Box::new(entry.clone())), false)?;
+                        }
+                        (chain, held, bytes)
+                    }
+                    Placed::Branch(full) => {
+                        branch = full;
+                        (number, 0, &branch)
                     }
                     Placed::Within => return Ok(Admitted::Kept),
                     Placed::Differs => return CONFLICTING,
@@ -524,7 +755,9 @@ impl Admission<'_> {
                 let (kind, class) = match step {
                     Step::First(_) => (RevisionKind::First, ObservationClass::First),
                     Step::Imported(_) => (RevisionKind::Imported, ObservationClass::Imported),
-                    Step::Appended(_) => (RevisionKind::Appended, ObservationClass::Appended),
+                    Step::Appended(_) if chain != number => {
+                        (RevisionKind::Appended, ObservationClass::Appended)
+                    }
                     _ => (RevisionKind::Rewritten, ObservationClass::Rewritten),
                 };
                 let length = number_in_range(bytes.length)?;
@@ -533,8 +766,8 @@ impl Admission<'_> {
             }
         };
 
-        if number != entry.stamp {
-            // It states its own number wherever it goes from here.
+        if entry.commit.is_some() || entry.basis.is_some() || number != entry.stamp {
+            // The import commit cannot stand in for the originating one.
             self.keep(&Record::Entry(Box::new(entry.clone())), false)?;
         }
         let recorder = self.recorder(entry)?;
@@ -619,24 +852,37 @@ impl Admission<'_> {
     /// first, whichever arrived first.
     fn number(&self, entry: &Entry) -> Result<i64> {
         let input = entry.input.id.as_str();
-        let holder = |number: i64| -> Result<Option<String>> {
-            self.tx.value(
-                "SELECT n.id FROM (
-                     SELECT recorder FROM inputs.revision WHERE input = ?1 AND number = ?2
-                     UNION ALL SELECT recorder FROM inputs.observation WHERE id = ?3) h
+        let holder = |number: i64| -> Result<Option<EntryId>> {
+            Ok(self
+                .tx
+                .prepare_cached(
+                    "SELECT n.id, h.sequence FROM (
+                     SELECT recorder, sequence FROM inputs.revision WHERE input = ?1 AND number = ?2
+                     UNION ALL SELECT recorder, sequence FROM inputs.observation WHERE id = ?3) h
                  JOIN inputs.recorder n ON n.pk = h.recorder LIMIT 1",
-                params![
-                    input,
-                    number,
-                    crate::input_rows::observation_id(number, input)
-                ],
-            )
+                )?
+                .query_row(
+                    params![
+                        input,
+                        number,
+                        crate::input_rows::observation_id(number, input)
+                    ],
+                    |row| Ok(EntryId(row.get(0)?, row.get(1)?)),
+                )
+                .optional()?)
         };
         let stated = entry.stamp;
         let Some(other) = holder(stated)? else {
             return Ok(stated);
         };
-        if entry.recorder < other && stated > 1 && holder(stated - 1)?.is_none() {
+        let first = if entry.id().unqualified().0 == other.unqualified().0 {
+            let earlier =
+                entry_at(self.tx, &other)?.or_stored("missing holder of an entry number")?;
+            entry.fingerprint()? < earlier.fingerprint()?
+        } else {
+            entry.id().unqualified().0 < other.unqualified().0
+        };
+        if first && stated > 1 && holder(stated - 1)?.is_none() {
             return Ok(stated - 1);
         }
         let mut number = stated + 1;
@@ -655,7 +901,14 @@ impl Admission<'_> {
         let Some(start) = revision_of(tx, input, &bytes.chain)? else {
             return Ok(Placed::Differs);
         };
-        let chain = start.chain;
+        let chain = if let Some((id, _, _)) = &entry.basis
+            && entry.step.is_append()
+            && let Some(prefix) = revision_of(tx, input, id)?
+        {
+            prefix.chain
+        } else {
+            start.chain
+        };
         let (held, last): (Option<i64>, Option<i64>) = tx
             .prepare_cached(
                 "SELECT max(length), max(number) FROM inputs.revision
@@ -664,7 +917,7 @@ impl Admission<'_> {
             .query_row(params![input, chain], |row| Ok((row.get(0)?, row.get(1)?)))?;
         let held = length_of(held.or_stored("a chain has no revision")?)?;
         let newest = last.is_some_and(|last| last < number);
-        if chain != start.number || held < bytes.offset {
+        if start.chain != start.number || held < bytes.offset {
             return Ok(Placed::Differs);
         }
         if held == bytes.offset && newest {
@@ -673,16 +926,33 @@ impl Admission<'_> {
         let both = held.min(bytes.length);
         let there = extents(tx, input, chain, bytes.offset, both)?;
         let given = cut(&bytes.extents, 0, both - bytes.offset);
-        Ok(if !same_bytes(self.blobs, &there, &given)? {
-            Placed::Differs
-        } else if bytes.length <= held {
-            Placed::Within
-        } else if newest {
-            Placed::Overlaps { chain, held }
-        } else {
-            // Its bytes would come before a revision that lacks them.
-            Placed::Differs
-        })
+        let matches = same_bytes(self.blobs, &there, &given)?;
+        Ok(
+            if entry.step.is_append()
+                && entry.basis.is_some()
+                && entry.commit.is_some()
+                && (!matches || (!newest && bytes.length > held))
+            {
+                let mut full = extents(tx, input, chain, 0, bytes.offset)?;
+                full.extend_from_slice(&bytes.extents);
+                Placed::Branch(StepBytes {
+                    chain: entry.id(),
+                    offset: 0,
+                    length: bytes.length,
+                    extents: full,
+                    compared: bytes.compared,
+                })
+            } else if !matches {
+                Placed::Differs
+            } else if bytes.length <= held {
+                Placed::Within
+            } else if newest {
+                Placed::Overlaps { chain, held }
+            } else {
+                // Its bytes would come before a revision that lacks them.
+                Placed::Differs
+            },
+        )
     }
 
     /// Stores the bytes of a step from byte `from` of its chain on.

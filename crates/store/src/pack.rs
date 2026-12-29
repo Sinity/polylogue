@@ -6,6 +6,8 @@
 //! the order of packs, nor repetition, nor how entries are divided among
 //! packs changes what an archive holds afterwards.
 
+const ENTRY_COMMIT: &str = "entry-commit";
+
 mod authored;
 mod container;
 mod export;
@@ -27,6 +29,7 @@ pub use records::{
     InputName, Made, Member, Order, PlaceSeen, ProviderCall, Query, QueryVector, Record, Request,
     Run, Step, StepBytes, Vector, VectorFailure,
 };
+pub(crate) use rows::{held_as_original, resolved};
 pub use writer::PackWriter;
 
 /// The manifest retained at admission, addressed by the pack ID.

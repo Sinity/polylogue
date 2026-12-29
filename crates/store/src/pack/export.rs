@@ -176,7 +176,23 @@ impl Export<'_> {
                     .filter(|line| !line.is_empty())
                 {
                     match canonical(line, &name)? {
-                        Record::Entry(_) => {}
+                        Record::Entry(entry) => {
+                            if let Some(here) = entry_at(self.inputs, &entry.id())?
+                                && !super::rows::same_statement(&here, &entry)
+                            {
+                                return Err(StoreError::Conflict(format!(
+                                    "{} differs from the base pack. Export without --since to include both histories.",
+                                    entry.id()
+                                )));
+                            }
+                        }
+                        Record::Conflict(conflict)
+                            if matches!(*conflict.record, Record::Entry(_)) =>
+                        {
+                            return Err(StoreError::Conflict(
+                                "The base pack contains disputed acquisitions. Export without --since.".into(),
+                            ));
+                        }
                         Record::Blob(blob) => self.mark("carried", blob.blob)?,
                         record @ (Record::Vector(_) | Record::QueryVector(_)) => {
                             self.mark("carried", hash_of(&super::vectors::placeless(&record))?)?;
@@ -341,6 +357,9 @@ impl Export<'_> {
                 return Err(StoreError::stored(0, "a kept entry is another record"));
             };
             if row.get::<_, bool>(1)? {
+                if super::rows::resolved(inputs, &record)? {
+                    continue;
+                }
                 self.put_new(&Record::Conflict(Conflict {
                     record: Box::new(record),
                 }))?;
@@ -349,7 +368,9 @@ impl Export<'_> {
                 .is_none_or(|last| entry.sequence > *last)
                 && !inputs.exists(
                     "SELECT EXISTS(SELECT 1 FROM inputs.recorder n JOIN inputs.revision v
-                         ON v.recorder = n.pk AND v.sequence = ?2 WHERE n.id = ?1)",
+                         ON v.recorder = n.pk AND v.sequence = ?2 WHERE n.id = ?1)
+                      OR EXISTS(SELECT 1 FROM inputs.recorder n JOIN inputs.observation o
+                         ON o.recorder = n.pk AND o.sequence = ?2 WHERE n.id = ?1)",
                     params![entry.recorder, entry.sequence],
                 )?
             {

@@ -201,7 +201,7 @@ fn later_effects(root: &Path, term: &str) {
         model: "model".into(),
         query: true,
         inputs: 1,
-        tokens: if term == "right" { 8 } else { 7 },
+        tokens: 7,
         reported: true,
         free_allowance: 0,
         pico_usd_per_token: 20_000,

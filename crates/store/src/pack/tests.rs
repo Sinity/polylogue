@@ -176,19 +176,25 @@ fn export(w: &WriterArchive, name: &str, since: &[&PathBuf]) -> PathBuf {
     path
 }
 
-/// What [`held`] shows beside which packs it came by. The record of a body
-/// says how its blob came, and the blob is shown.
-fn evidence(w: &WriterArchive) -> Vec<String> {
-    let packs: Vec<_> = held(w)
-        .into_iter()
+/// Compare the physical observations, revisions, extents and blobs, and
+/// every exportable entry including its original witness. Native entries
+/// and imported entries store that witness in different places.
+fn evidence(w: &WriterArchive) -> (Vec<String>, Vec<Entry>) {
+    let mut rows = held(w);
+    let packs: Vec<_> = rows
+        .iter()
         .filter(|row| row.split(' ').count() == 2 && row.ends_with(" 1"))
         .map(|row| row.split(' ').next().unwrap().to_owned())
         .collect();
-    let mut rows = held(w);
     rows.retain(|row| {
-        !row.starts_with("body ") && !packs.iter().any(|pack| row.starts_with(pack.as_str()))
+        !row.starts_with("body ")
+            && !row.starts_with("entry ")
+            && !packs.iter().any(|pack| row.starts_with(pack.as_str()))
     });
-    rows
+    let path = export(w, "evidence.pack", &[]);
+    let statements = entries(&path);
+    std::fs::remove_file(path).unwrap();
+    (rows, statements)
 }
 
 /// What another archive exported of packs it had imported is the evidence
