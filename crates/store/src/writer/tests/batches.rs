@@ -909,6 +909,7 @@ fn report_overtaken_copy(w: &TestArchive) {
         .queue
         .send(IndexWriterMessage::LogCopied(log_copy::Copied {
             busy: false,
+            waited_for_reader: false,
             log: 1,
             frames: 1,
         }))
@@ -968,6 +969,40 @@ fn waited_rows_held_for_the_log_do_not_wait_for_a_reader() {
         .expect("the rows were written while the reader stayed");
     assert_eq!(messages_seen(&w), stored + 2);
     reader.execute_batch("COMMIT").unwrap();
+}
+
+/// Readers that follow each other without a gap keep the log from being
+/// truncated, and holding writes does not change that. A row somebody waits
+/// for is held no longer than by the first hold, however long it goes on.
+#[test]
+fn readers_do_not_lengthen_the_hold_on_waited_rows() {
+    let w = archive_with_log_limit(LIMIT, Duration::from_secs(120));
+    drop(store_waited(&w, "first"));
+    let mut readers = std::collections::VecDeque::new();
+    let started = std::time::Instant::now();
+    let mut longest = Duration::ZERO;
+    let mut stored = 0;
+    while started.elapsed() < Duration::from_secs(10) {
+        let reader = crate::archive::open_read(&w.archive.paths.index_db()).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT count(*) FROM message;")
+            .unwrap();
+        readers.push_back(reader);
+        // The one before ends only after the next has begun.
+        if readers.len() > 2 {
+            drop(readers.pop_front());
+        }
+        let asked = std::time::Instant::now();
+        store_waited(&w, &format!("steady{stored}"))
+            .recv_timeout(Duration::from_secs(60))
+            .unwrap();
+        longest = longest.max(asked.elapsed());
+        stored += 1;
+    }
+    assert!(log_size(&w) > LIMIT, "the readers kept the log");
+    // The rest is the work of storing itself on a busy machine.
+    let most = log_copy::ALL_HELD + Duration::from_secs(1);
+    assert!(longest < most, "{longest:?} for one of {stored} rows");
 }
 
 /// Stores a session while the first search batch is held, and asks to be

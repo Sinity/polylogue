@@ -167,6 +167,12 @@ pub enum ScheduleStep {
     },
     /// Nothing happens: so many sessions with a transcript are shown.
     Shows { sessions: usize },
+    /// Sessions known only by events at this point.
+    Waiting { sessions: usize },
+    /// Store two synthetic query answers and their purchase receipts.
+    SeedVectors,
+    /// Check exact answers by key and that each purchase appears once.
+    CheckVectors,
     /// A store held at `point` while a file grows to an end.
     HeldAt {
         point: &'static str,
@@ -436,7 +442,10 @@ impl Schedule {
             | ScheduleStep::Remove { .. }
             | ScheduleStep::Author { .. }
             | ScheduleStep::LeaveArchive
+            | ScheduleStep::SeedVectors
+            | ScheduleStep::CheckVectors
             | ScheduleStep::Shows { .. }
+            | ScheduleStep::Waiting { .. }
             | ScheduleStep::BringAuthored { .. }
             | ScheduleStep::PackRefused { .. }
             | ScheduleStep::Import {
@@ -468,12 +477,16 @@ pub fn is_export(file: &File) -> bool {
     file.path.starts_with(EXPORTS)
 }
 
-/// Whether `file` is a document: a file parsed whole, and so written
-/// whole. A browser capture is one JSON object, or a log of them that grows.
+/// Documents and browser fetch outcomes are published whole. A browser
+/// capture log, unlike an individual JSON document, grows by appends.
 pub fn is_document(file: &File) -> bool {
     let capture = Path::new(".local/state/polylogue/browser-capture");
     file.path.starts_with(".gemini")
-        || file.path.starts_with(capture) && file.bytes.first() == Some(&b'{')
+        || file.path.starts_with(capture)
+            && (file.bytes.first() == Some(&b'{')
+                || file
+                    .bytes
+                    .starts_with(polylogue_model::capture_log::FILE_MAGIC))
 }
 
 /// A Gemini CLI chat of one prompt, which is a document.
@@ -769,6 +782,17 @@ impl Delivery<'_> {
             ScheduleStep::ImportKilledAt { file, point, skip } => {
                 let path = self.place_export(file);
                 self.killed_at(point, skip, serde_json::json!({"import": path}));
+            }
+            ScheduleStep::SeedVectors => authored::seed_vectors(self.engine()),
+            ScheduleStep::CheckVectors => authored::check_vectors(self.engine()),
+            ScheduleStep::Waiting { sessions } => {
+                let waiting = self
+                    .home
+                    .count("SELECT count(*) AS n FROM session WHERE has_transcript = 0");
+                assert_eq!(
+                    waiting, sessions as i64,
+                    "sessions still without transcripts"
+                );
             }
             ScheduleStep::Shows { sessions } => {
                 let shown = self

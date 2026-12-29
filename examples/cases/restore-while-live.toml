@@ -7,7 +7,8 @@ about = "An archive left for an empty one while tools go on writing comes back w
 #   late      a hook that waits for a session whose transcript comes last
 #   never     a hook of a session without any transcript
 #   capture   a browser conversation and the image it shows
-#   claim, brief   authored before the cut; brief was delivered
+#   diagnosis, claim and translation    written before the cut
+#   brief    delivered before the cut
 #   later     authored in the new archive
 
 [[file]]
@@ -44,7 +45,8 @@ asset = "restore-while-live/capture.json"
 
 [[file]]
 name = "image"
-at = ".local/state/polylogue/browser-capture/chatgpt/held.pfile"
+# The browser locates files by the hashes of the stream path and the receipt digest with its slot.
+at = ".local/state/polylogue/browser-capture/chatgpt/b29aed8be79394ef8a1da550a4cc0648c0ea7cfaf85a6513429c0e86549a34c6-0006721eee179a708feb7c6feb3cec4f6d9807200a2edea0cc2f35cd6719746c-body.pfile"
 asset = "restore-while-live/image.pfile"
 
 [[file]]
@@ -55,7 +57,7 @@ claude = [
 ]
 
 [[note]]
-name = "claim"
+name = "diagnosis"
 about = "message:claude-code:m2"
 text = "the linker runs twice because of the second binary"
 
@@ -63,6 +65,20 @@ text = "the linker runs twice because of the second binary"
 name = "later"
 about = "session:claude-code:late"
 text = "answered in the new archive"
+
+[[claim]]
+name = "claim"
+about = "session:claude-code:morning"
+evidence = "message:claude-code:m2"
+text = "The linker ran twice."
+
+[[translation]]
+name = "translation"
+message = "claude-code:m2"
+original = "the linker runs twice"
+from = "en"
+to = "pl"
+text = "Linker działa dwa razy."
 
 [[brief]]
 name = "brief"
@@ -73,7 +89,7 @@ text = "yesterday the build took nine minutes"
 name = "left while a session goes on, the export last"
 steps = [
   { write = { file = "morning", lines = 2 } }, { write = { file = "hooks" } }, { write = { file = "capture" } }, { write = { file = "image" } }, "store",
-  { author = "claim" }, { author = "brief" },
+  { author = "diagnosis" }, { author = "claim" }, { author = "translation" }, { author = "brief" },
   "leave_archive",
   { held_at = { point = "write.archive_commit", write = { file = "morning" } } },
   { author = "later" }, { write = { file = "again" } }, "store",
@@ -84,7 +100,7 @@ steps = [
 [[way]]
 name = "the export first and in pieces, a line cut inside a record"
 steps = [
-  { write = { file = "hooks", lines = 3 } }, { write = { file = "morning", lines = 1, bytes = 9 } }, { author = "claim" }, { author = "brief" },
+  { write = { file = "hooks", lines = 3 } }, { write = { file = "morning", lines = 1, bytes = 9 } }, { author = "diagnosis" }, { author = "claim" }, { author = "translation" }, { author = "brief" },
   "leave_archive",
   { bring_fails_at = "import.before_authored_restore" }, { bring_fails_at = "import.after_authored_restore" }, "bring_authored",
   { write = { file = "late" } }, "store",
@@ -96,12 +112,28 @@ steps = [
 [[way]]
 name = "the import and a store are killed"
 steps = [
-  { write = { file = "morning" } }, { write = { file = "hooks" } }, { author = "claim" }, { author = "brief" },
+  { write = { file = "morning" } }, { write = { file = "hooks" } }, { author = "diagnosis" }, { author = "claim" }, { author = "translation" }, { author = "brief" },
   "leave_archive",
   { killed_at = { point = "segment.after_sync" } },
   { bring_killed_at = "import.before_authored_restore" }, { bring_killed_at = "import.after_authored_restore" }, "bring_authored",
   { write = { file = "capture" } }, { write = { file = "image" } }, { write = { file = "late" } }, { write = { file = "again" } },
   { killed_at = { point = "capture.after_commit" } }, "store",
+]
+
+[[way]]
+name = "a sealed prefix, live tail and delayed hooks across a repeated delta"
+steps = [
+  { write = { file = "morning", lines = 2 } }, { write = { file = "hooks", lines = 1 } }, "store",
+  { author = "diagnosis" }, { author = "claim" }, { author = "translation" }, { author = "brief" }, "seed_vectors", { pack = { name = "base" } },
+  { write = { file = "hooks" } }, { write = { file = "capture" } }, { write = { file = "image" } }, "store",
+  { pack = { name = "delta", since = "base" } }, "leave_archive",
+  { pack_refused = "delta" }, { import_pack = { name = "base" } }, "check_vectors",
+  { held_at = { point = "write.archive_commit", write = { file = "morning" } } },
+  { author = "later" }, { write = { file = "again" } }, "store",
+  { import_pack = { name = "delta", fails_at = "pack.records" } },
+  { import_pack = { name = "delta" } }, "store", { shows = 2 }, { waiting = 2 },
+  { write = { file = "late" } }, "store", { shows = 3 }, { waiting = 1 },
+  { import_pack = { name = "delta" } }, { import_pack = { name = "base" } }, "restart", "store", "check_vectors",
 ]
 
 [facts]
@@ -111,26 +143,32 @@ notes = [
   "message:claude-code:m2: the linker runs twice because of the second binary",
   "session:claude-code:late: answered in the new archive",
 ]
+claims = ["session:claude-code:morning <- message:claude-code:m2: The linker ran twice."]
+translations = ["translation:pl message:claude-code:m2 block:claude-code:m2#0: Linker działa dwa razy."]
 briefs = ["claude-code:morning: yesterday the build took nine minutes"]
 
 [[facts.session]]
 id = "claude-code:morning"
+hook_ids = ["01a0f1c0-0000-7000-8000-000000000001", "01a0f1c0-0000-7000-8000-000000000002", "01a0f1c0-0000-7000-8000-000000000003"]
 texts = ["why is the build slow", "the linker runs twice", "fix it"]
 events = ["hook_session_start", "hook_pre_tool_use", "hook_pre_tool_use"]
 
 [[facts.session]]
 id = "claude-code:late"
+hook_ids = ["01a0f1c0-0000-7000-8000-000000000004"]
 texts = ["are you there"]
 events = ["hook_session_start"]
 
 [[facts.session]]
 id = "claude-code:never"
+hook_ids = ["01a0f1c0-0000-7000-8000-000000000005"]
 events = ["hook_session_start"]
 
 [[facts.session]]
 id = "chatgpt:fixture"
 title = "Attachment example"
 texts = ["Caption this image."]
+attachments = ["chatgpt:message-upload 1 0 d421a60bff1621f522c1470dbb031ee1a2ed960e955501816dd5229e457854b8"]
 
 [facts.counts]
 messages = 5
