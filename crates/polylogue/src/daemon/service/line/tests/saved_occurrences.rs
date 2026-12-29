@@ -207,7 +207,7 @@ fn a_saved_query_read_cannot_continue_under_an_older_compiler() {
     let page = crate::test_answers::read(line(
         &d,
         "read-ordered",
-        json!({"selection":format!("{saved} | sort by id"), "steps":[{"verb":"read","view":"raw","budget":1}]}),
+        json!({"selection":format!("{saved} | sort by id"), "steps":[{"verb":"read","view":"overview","budget":1}]}),
     ));
     let SelectionKey::Query { query } = page.snapshot.selection else {
         panic!("the sorted result must be a query");
