@@ -2463,3 +2463,5 @@ fn hazard_malformed_server_counts_leave_a_diagnostic() {
     assert_eq!(step.output.messages.len(), 1);
     assert_eq!(step.counts.field_faults.values().sum::<u64>(), 1);
 }
+
+mod growth;

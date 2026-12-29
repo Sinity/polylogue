@@ -76,9 +76,16 @@ workspace-hack, schema history and any package checks. It skips
 quick Nix and extension checks only for nonempty diffs confined to Rust
 files under `crates/` and `xtask/` and
 Markdown under `docs/`. It builds the affected test targets and runs the affected safety
-cases selected by `MERGE_TESTS` in `xtask/src/main.rs`. These cover archive
+cases selected by `merge_tests` in `xtask/src/main.rs`. These cover archive
 integrity, faults, schema changes, activation and recovery. Keep new safety
-suites in that selection. When only Markdown under `docs/` changes and the
+suites in that selection. Changes to the settings catalog or its cases in
+`crates/polylogue/src/tests.rs` check that each key affects its consumer.
+Changes to the agent manual or the command and protocol declarations that
+supply it check how many whole session titles fit beside the manual in the
+startup brief. The same check runs for changes to `brief.rs`,
+`brief/directory.rs`, `brief/fit.rs` or `brief/tests.rs` in that crate.
+
+When only Markdown under `docs/` changes and the
 only affected tests read CLI and MCP examples at runtime, the merge check
 skips their build. The safety filter would exclude both after compilation.
 Other readers and mixed changes retain normal selection. Scheduled master CI runs
@@ -135,8 +142,8 @@ path from a second terminal to read the conversation, or open the printed web
 address. Reuse `"$dev_root"` to keep the archive and inputs across restarts. The printed `archive:` line is the archive the started daemon reports serving. The root's `config/polylogue/polylogue.toml` is written only when missing; if one already there sends the daemon to another archive, a `note:` line under it says which file, why, and the `archive = ` line that serves the root's own.
 Omit `--root` for a temporary archive removed on shutdown. The sandbox passes
 through `PATH`, clears the rest of the inherited environment, and sets
-`HOME`, the XDG directories and `TMPDIR` under the root. It chooses a free
-web port. Use a fresh root and the printed CLI to keep source discovery and
+`HOME`, the XDG directories and `TMPDIR` under the root. The daemon binds an ephemeral
+loopback port and reports its URL in the banner and `runtime.json`. Use a fresh root and the printed CLI to keep source discovery and
 client requests within the temporary deployment. The
 `cargo_xtask_run_serves_its_scratch_archive_and_stops_with_its_daemon`
 scenario exercises this launcher with `--binary` and a parent environment

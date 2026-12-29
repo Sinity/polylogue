@@ -22,6 +22,10 @@ struct CaseFile {
     #[serde(default)]
     note: Vec<Note>,
     #[serde(default)]
+    claim: Vec<Claim>,
+    #[serde(default)]
+    translation: Vec<Translation>,
+    #[serde(default)]
     brief: Vec<Brief>,
     #[serde(default)]
     body: Vec<Body>,
@@ -57,6 +61,26 @@ struct Written {
 struct Note {
     name: String,
     about: String,
+    text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Claim {
+    name: String,
+    about: String,
+    evidence: String,
+    text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Translation {
+    name: String,
+    message: String,
+    original: String,
+    from: String,
+    to: String,
     text: String,
 }
 
@@ -155,6 +179,9 @@ enum Step {
     HeldAt(Held),
     AppendLines(Lines),
     Shows(usize),
+    Waiting(usize),
+    SeedVectors,
+    CheckVectors,
     OtherSpelling,
     Pack(PackStep),
     ImportPack(PackStep),
@@ -292,7 +319,13 @@ fn build(path: &Path, text: &str, case: CaseFile) -> Result<Case, String> {
         names.push(name);
         files.push(File { path: at, bytes });
     }
-    let (authored_names, authored) = authored(case.note, case.brief, case.body)?;
+    let (authored_names, authored) = authored(
+        case.note,
+        case.claim,
+        case.translation,
+        case.brief,
+        case.body,
+    )?;
     let mut ways: Vec<(String, Schedule)> = Vec::new();
     for way in case.way {
         if ways.iter().any(|(name, _)| *name == way.name) {
@@ -337,6 +370,8 @@ fn build(path: &Path, text: &str, case: CaseFile) -> Result<Case, String> {
 /// The records the case writes into the archive, notes first, by name.
 fn authored(
     notes: Vec<Note>,
+    claims: Vec<Claim>,
+    translations: Vec<Translation>,
     briefs: Vec<Brief>,
     bodies: Vec<Body>,
 ) -> Result<(Vec<String>, Vec<Authored>), String> {
@@ -346,6 +381,44 @@ fn authored(
         polylogue_model::Reference::parse(&about).map_err(|error| format!("{about}: {error}"))?;
         names.push(name);
         records.push(Authored::Note { about, text });
+    }
+    for Claim {
+        name,
+        about,
+        evidence,
+        text,
+    } in claims
+    {
+        for reference in [&about, &evidence] {
+            polylogue_model::Reference::parse(reference)
+                .map_err(|error| format!("{reference}: {error}"))?;
+        }
+        names.push(name);
+        records.push(Authored::Claim {
+            about,
+            evidence,
+            text,
+        });
+    }
+    for Translation {
+        name,
+        message,
+        original,
+        from,
+        to,
+        text,
+    } in translations
+    {
+        polylogue_model::MessageId::parse(&message)
+            .map_err(|error| format!("{message}: {error}"))?;
+        names.push(name);
+        records.push(Authored::Translation {
+            message,
+            original,
+            from,
+            to,
+            text,
+        });
     }
     for Brief {
         name,
@@ -364,7 +437,7 @@ fn authored(
     }
     for (at, name) in names.iter().enumerate() {
         if names[..at].contains(name) {
-            return Err(format!("two notes, briefs or bodies are named {name}"));
+            return Err(format!("two authored records are named {name}"));
         }
     }
     Ok((names, records))
@@ -648,6 +721,11 @@ fn schedule_step(
         Step::NewIndexKilledAt(at) => To::NewIndexKilledAt {
             point: point(&at.point)?,
             skip: at.skip,
+        },
+        Step::SeedVectors => To::SeedVectors,
+        Step::CheckVectors => To::CheckVectors,
+        Step::Waiting(sessions) => To::Waiting {
+            sessions: *sessions,
         },
         Step::Shows(sessions) => To::Shows {
             sessions: *sessions,

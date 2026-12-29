@@ -8,7 +8,7 @@ use clap::Parser;
 use devkit::cli::tools;
 const PROJECT: &str = "polylogue";
 
-use devkit::select::{Comparison, Workspace};
+use devkit::select::{Changes, Comparison, Workspace};
 use devkit::{Nextest, Run, TestStatus};
 use std::path::Path;
 use std::process::ExitCode;
@@ -55,7 +55,7 @@ enum Cli {
     },
     /// The checkout's daemon, standalone, in a sandbox on a scratch root:
     /// nothing of the caller's environment reaches it, and its web reader
-    /// has a free port. Prints where it serves and the CLI script that
+    /// binds an ephemeral port. Prints where it serves and the CLI script that
     /// reaches it; stopping the command stops the daemon.
     Run(development::Development),
     /// Tests only: every test, or what the `cargo nextest run` arguments
@@ -124,6 +124,48 @@ const MERGE_TESTS: &str = concat!(
     "test(/crash|restart|reopen|interrup|roll_?back|kill|uncommitted|checkpoint/) | ",
     "test(/damag|torn_|truncat|failed_sync|sync_failure|failed_write|failed_final_spool/)",
 );
+
+// The startup brief spends its fixed budget on the generated agent manual
+// before it lists sessions. A new argument can displace a whole title.
+// The settings catalog likewise has a consumer outside its defining crate.
+fn merge_tests(files: &[String]) -> String {
+    let mut filter = MERGE_TESTS.to_owned();
+    let mut include = |name: &str| {
+        filter.push_str(&format!(" | (binary_id(=polylogue) & test(={name}))"));
+    };
+    if files.iter().any(|file| {
+        matches!(
+            file.as_str(),
+            "crates/model/src/settings.rs" | "crates/polylogue/src/tests.rs"
+        )
+    }) {
+        include("tests::every_catalog_key_changes_an_output");
+    }
+    let mut sources = files
+        .iter()
+        .filter_map(|file| file.strip_prefix("crates/polylogue/src/"));
+    if sources.any(|path| {
+        matches!(
+            path,
+            "brief.rs"
+                | "brief/directory.rs"
+                | "brief/fit.rs"
+                | "brief/tests.rs"
+                | "commands.rs"
+                | "explain.rs"
+                | "explain/card.md"
+                | "explain/guide.md"
+                | "mcp.rs"
+                | "cli/calling_process.rs"
+                | "protocol.rs"
+        ) || path.strip_prefix("protocol/").is_some_and(|module| {
+            module.ends_with(".rs") && !module.contains('/') && module != "tests.rs"
+        })
+    }) {
+        include("brief::tests::a_directory_of_many_sessions_lists_whole_titles");
+    }
+    filter
+}
 
 /// Set by a workflow whose hosts may not count instructions. Everywhere else
 /// a missing counter fails the families that need it.
@@ -399,11 +441,20 @@ fn main() -> ExitCode {
             clippy(run)
         }),
         Cli::Check { base } => run("check", &base_arguments(base.reference()), |run| {
-            let merge = std::env::var("DEVKIT_TEST_BASE").is_ok_and(|base| !base.is_empty());
+            // Only the host supplies this base. Devkit intersects it with our
+            // filter and clears it for children and isolated retries.
+            let merge = std::env::var("DEVKIT_TEST_BASE")
+                .ok()
+                .filter(|base| !base.is_empty())
+                .map(|base| {
+                    Changes::capture(&run.root, &base, &run.tree)
+                        .map(|changes| merge_tests(changes.files()))
+                })
+                .transpose()?;
             let mut args = base_arguments(base.reference());
-            if merge {
+            if let Some(filter) = &merge {
                 run.ignored_errors()?;
-                args.extend(["-E".into(), MERGE_TESTS.into()]);
+                args.extend(["-E".into(), filter.clone()]);
             }
             let mut options = nextest(test_arguments(&args));
             options.allow_no_tests = base.reference().is_some();
@@ -425,7 +476,7 @@ fn main() -> ExitCode {
             run.validate(fmt_check)?;
             run.validate(|run| run.step("generated files", |_| Ok(generate(true)?)))?;
             run.validate(workspace_hack)?;
-            let merge_changes = comparison.filter(|_| merge);
+            let merge_changes = comparison.filter(|_| merge.is_some());
             let check_packages =
                 merge_changes.is_none_or(|diff| needs_nix_and_extension(diff.changes.files()));
             run.validate(|run| {
@@ -467,9 +518,9 @@ fn main() -> ExitCode {
             if !files.is_some_and(|files| {
                 !files.is_empty() && files.iter().all(|file| nix::is_nix_source(file))
             }) {
-                if merge {
+                if let Some(filter) = &merge {
                     eprintln!(
-                        "Pre-release merge check: building affected tests, running {MERGE_TESTS}. Clippy and ordinary Rust tests deferred to scheduled master CI."
+                        "Pre-release merge check: building affected tests, running {filter}. Clippy and ordinary Rust tests deferred to scheduled master CI."
                     );
                 } else {
                     clippy(run)?;

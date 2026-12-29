@@ -1706,22 +1706,34 @@ fn cuts_and_sorts_read_their_rows_and_not_the_selection_however_written() {
 
 #[test]
 fn a_limit_over_a_search_keeps_the_best_ranked_rows_across_pages() {
+    // Every fourth prompt has the same body. The newest wins each tie.
     let fixture = timed_prompts(64);
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let mut options = options_for_search();
-    options.page_size = Some(2);
-    let whole = crate::query::compile("messages where needle", &options).unwrap();
-    let best = pages(&reader, &whole);
-    assert_eq!(best.len(), 16);
-    let limited = crate::query::compile("messages where needle | limit 5", &options).unwrap();
-    // Three pages of two, two and one row, then nothing.
-    let first = reader.query_page(&limited, None).unwrap();
-    assert!(first.more);
-    assert_eq!(ids(&first.rows), ids(&best[..2]));
-    assert_eq!(ids(&pages(&reader, &limited)), ids(&best[..5]));
-    assert_eq!(reader.query_count(&limited).unwrap(), Some((5, 0)));
-    assert_eq!(ids(&reader.query_rows(&limited).unwrap()), ids(&best[..5]));
+    for width in [1, 2, 5, 17] {
+        options.page_size = Some(width);
+        for limit in [1, 5, 16, 17] {
+            let query = format!("messages where needle | limit {limit}");
+            let program = crate::query::compile(&query, &options).unwrap();
+            let expected = (0..64)
+                .step_by(4)
+                .rev()
+                .take(limit)
+                .map(|n| format!("test:timed-{n:05}"))
+                .collect::<Vec<_>>();
+            let first = reader.query_page(&program, None).unwrap();
+            let end = expected.len().min(width as usize);
+            assert_eq!(first.more, end < expected.len());
+            assert_eq!(ids(&first.rows), expected[..end]);
+            assert_eq!(ids(&pages(&reader, &program)), expected);
+            assert_eq!(
+                reader.query_count(&program).unwrap(),
+                Some((expected.len() as u64, 0))
+            );
+            assert_eq!(ids(&reader.query_rows(&program).unwrap()), expected);
+        }
+    }
 }
 
 #[test]
