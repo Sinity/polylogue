@@ -601,18 +601,22 @@ fn show(
     if answer.is_error() {
         return fail_answer(policy, json, &answer);
     }
-    // JSON passes the answer through as received; anything that reads the
-    // value first checks it is the operation's declared type.
-    if let Err(failure) = crate::commands::declarations().validate_answer(cmd.name, &answer) {
+    // The text renderer already decodes through the declared reply type.
+    // Only custom output needs that check separately.
+    let declarations = crate::commands::declarations();
+    let mismatch = |failure: command_surface::Failure| {
         let mismatch = crate::protocol::protocol_mismatch(cmd.name, failure.message);
-        return fail_with(policy, json, &mismatch, &[]);
-    }
+        fail_with(policy, json, &mismatch, &[])
+    };
     match (cmd.output, client) {
-        (Some(output), Some(client)) => output(values, &answer, client, json),
+        (Some(output), Some(client)) => match declarations.validate_answer(cmd.name, &answer) {
+            Ok(()) => output(values, &answer, client, json),
+            Err(failure) => mismatch(failure),
+        },
         _ => {
-            match crate::commands::declarations().render_text(cmd.name, &answer, style(policy)) {
+            match declarations.render_text(cmd.name, &answer, style(policy)) {
                 Ok(text) => print!("{text}"),
-                Err(failure) => return fail_with(policy, json, &failure, &[]),
+                Err(failure) => return mismatch(failure),
             }
             notes(
                 &crate::protocol::notes(&answer).cloned().collect::<Vec<_>>(),
