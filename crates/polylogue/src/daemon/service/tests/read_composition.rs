@@ -398,6 +398,60 @@ fn streamed_child_open_inherits_outer_options_with_its_own_target_and_deadline()
 }
 
 #[test]
+fn html_links_a_delegation_only_when_the_export_includes_its_session() {
+    let (_archive, runtime) = morrow();
+    let export = |selected: &[u8]| {
+        let mut read = request(
+            "",
+            View::Dialogue,
+            ReadDelivery::Stream,
+            ReadBudget::Default,
+        );
+        read.references = Some(
+            selected
+                .iter()
+                .map(|&n| Reference::Session(session(n)))
+                .collect(),
+        );
+        read.format = Format::Html;
+        let (bytes, answer) = read_call(read).answer_with_events(&runtime.daemon);
+        let records = delivered_records(&bytes, &answer);
+        let frames = command_surface::SseDecoder::new().push(&bytes).unwrap();
+        let header = serde_json::from_str(&frames[0].data).unwrap();
+        let mut encoder = polylogue_render::Encoder::new(
+            &header,
+            Format::Html,
+            polylogue_render::EncodeOptions {
+                standalone_html: true,
+                commands: Some(crate::commands::declarations()),
+                ..Default::default()
+            },
+            Vec::new(),
+        )
+        .unwrap();
+        for record in records {
+            if let ReadRecord::Presentation { parts } = record {
+                for part in parts {
+                    if let ReadPart::Item(item) = part {
+                        encoder.push(&item).unwrap();
+                    }
+                }
+            }
+        }
+        String::from_utf8(encoder.finish(&ReadFooter::default()).unwrap()).unwrap()
+    };
+    let child = Reference::Session(session(3)).to_string();
+    let link = format!("href=\"#{}\"", child.replace(':', "%3A"));
+    let single = export(&[2]);
+    assert!(single.contains("<code class=\"ready-call\">"), "{single}");
+    assert!(!single.contains(&link));
+    let together = export(&[2, 3, 3]);
+    assert!(together.contains(&link), "{together}");
+    assert_eq!(together.matches(&format!("id=\"{child}\"")).count(), 1);
+    assert!(!together.contains("href=\"/"));
+}
+
+#[test]
 fn page_slot_requests_continue_with_the_same_options_in_both_directions() {
     use serde_json::{Value, json};
 

@@ -178,16 +178,80 @@ pub(crate) fn markdown(text: &str) -> Markup {
     pulldown_cmark::html::push_html(&mut output, events);
     PreEscaped(output)
 }
+/// A fixed stream announces its sessions before their cards arrive. A query
+/// stream does not, so it cannot promise a forward link to another session.
+/// Repeated readings share the first heading's fragment.
+#[derive(Default)]
+pub struct Export {
+    sessions: std::collections::HashMap<String, std::cell::Cell<bool>>,
+}
+
+impl Export {
+    pub(crate) fn from_header(header: &ReadHeader) -> Self {
+        use polylogue_model::bundle::BundleSelection;
+        if header.view.takes_message_range()
+            && let Some(snapshot) = &header.snapshot
+            && let BundleSelection::Fixed { references, .. } = &snapshot.selection
+        {
+            return Self::sessions(references.iter().filter_map(|reference| match reference {
+                polylogue_model::Reference::Session(id) => Some(id),
+                _ => None,
+            }));
+        }
+        Self::default()
+    }
+
+    pub(crate) fn sessions<'a>(ids: impl Iterator<Item = &'a polylogue_model::SessionId>) -> Self {
+        Self {
+            sessions: ids
+                .map(|id| (format!("session:{id}"), std::cell::Cell::new(false)))
+                .collect(),
+        }
+    }
+
+    fn anchor(&self, id: &polylogue_model::SessionId) -> Option<String> {
+        let target = format!("session:{id}");
+        (!self.sessions.get(&target)?.replace(true)).then_some(target)
+    }
+
+    fn link(&self, call: &ReadyCall) -> Option<String> {
+        let request = &call.request;
+        let selection = request.arguments.get("selection")?.as_str()?;
+        let [step] = request.arguments.get("steps")?.as_array()?.as_slice() else {
+            return None;
+        };
+        (request.operation == "rows"
+            && step["verb"] == "read"
+            && request.cursor.is_none()
+            && step.get("cursor").is_none()
+            && step.get("fixed_run").is_none()
+            && self.sessions.contains_key(selection))
+        .then(|| format!("#{}", encode_url_component(selection)))
+    }
+}
+
 /// What a fragment is rendered for.
 #[derive(Clone, Copy)]
 pub(crate) struct Rendering<'a> {
     pub zone: &'a jiff::tz::TimeZone,
     pub commands: Option<&'a OperationDeclarations>,
-    /// The fragment is a page of the web reader: references link to its
-    /// routes and controls that need its script are offered. An export has
-    /// neither.
-    pub reader: bool,
+    /// Only the web reader can navigate live routes or use scripted controls.
+    pub export: Option<&'a Export>,
 }
+
+impl Rendering<'_> {
+    fn in_reader(&self) -> bool {
+        self.export.is_none()
+    }
+
+    fn link(&self, call: &ReadyCall) -> Option<String> {
+        match self.export {
+            Some(export) => export.link(call),
+            None => crate::ready::reader_url(self.commands?, &call.request).ok(),
+        }
+    }
+}
+
 /// The web reader's page for a reference: its object URL where it has one,
 /// else its reading as a line, or its rows for a saved result. `None` for a
 /// reference nothing reads.
@@ -228,29 +292,23 @@ pub fn reference_url(reference: &str) -> Option<String> {
 }
 /// A reference as text, linked to its page in the web reader.
 fn reference(text: &str, rendering: &Rendering<'_>) -> Markup {
-    html! { @if let Some(url) = reference_url(text).filter(|_| rendering.reader) { a href=(url) { (text) } } @else { (text) } }
+    html! { @if let Some(url) = reference_url(text).filter(|_| rendering.in_reader()) { a href=(url) { (text) } } @else { (text) } }
 }
 /// A message's page with one more option of `read` (`show=tools:full`).
 fn message_url(message: &polylogue_model::MessageId, option: &str) -> String {
     format!("/m/{}?{option}", encode_url_component(&message.to_string()))
 }
-fn ready(
-    call: &ReadyCall,
-    reader: bool,
-    commands: Option<&OperationDeclarations>,
-) -> Result<Markup, Failure> {
-    let commands = commands.ok_or_else(|| {
+fn ready(call: &ReadyCall, rendering: &Rendering<'_>) -> Result<Markup, Failure> {
+    let commands = rendering.commands.ok_or_else(|| {
         Failure::new(
             FailureKind::BadRequest,
             "rendering a ready call requires operation declarations",
         )
     })?;
     let cli = crate::commands::cli_command(commands, &call.request)?;
-    if !reader {
-        return Ok(html! { code class="ready-call" { (cli) } });
-    }
+    let link = rendering.link(call);
     Ok(
-        html! { @if let Ok(url) = crate::ready::reader_url(commands, &call.request) { a class="ready-call" href=(url) { (cli) } } @else { code class="ready-call" { (cli) } } },
+        html! { @if let Some(url) = link { a class="ready-call" href=(url) { (cli) } } @else { code class="ready-call" { (cli) } } },
     )
 }
 /// The notes after an attachment's description, shared with the text encoders.
@@ -279,7 +337,7 @@ fn note_value(value: &serde_json::Value) -> Markup {
 /// A note shown beside what it is about, with the way to its own page.
 fn annotation(mark: &AnnotationMark, rendering: &Rendering<'_>) -> Markup {
     html! { aside class="note" {
-        p class="meta" { "◆ " (&mark.kind) @if let Some(root) = &mark.concurrent_root { " · concurrent head of annotation:" (root) } @if let Some(key) = &mark.key { " " (key) } " · " (mark.author.to_string()) @if let Some(url) = reference_url(&mark.reference).filter(|_| rendering.reader) { " · " a href=(url) { "open note" } } }
+        p class="meta" { "◆ " (&mark.kind) @if let Some(root) = &mark.concurrent_root { " · concurrent head of annotation:" (root) } @if let Some(key) = &mark.key { " " (key) } " · " (mark.author.to_string()) @if let Some(url) = reference_url(&mark.reference).filter(|_| rendering.in_reader()) { " · " a href=(url) { "open note" } } }
         (note_value(&mark.value))
     } }
 }
@@ -337,7 +395,7 @@ fn notes(type_name: &str, data: &serde_json::Value, rendering: &Rendering<'_>) -
             @if let Some(links) = note["links"].as_array().filter(|links| !links.is_empty()) {
                 ul class="note-links" { @for link in links { @if let Some(target) = link["reference"].as_str() { li { (link["role"].as_str().unwrap_or("about")) " " (reference(target, rendering)) } } } }
             }
-            @if let Some(root) = note["root"].as_str().filter(|_| rendering.reader) {
+            @if let Some(root) = note["root"].as_str().filter(|_| rendering.in_reader()) {
                 p class="meta" { a href=(format!("/search?q={}", encode_url_component(&format!("annotations where root:{root}")))) { "Revisions of this note" } }
             }
         }
@@ -347,7 +405,7 @@ fn notes(type_name: &str, data: &serde_json::Value, rendering: &Rendering<'_>) -
 fn saved_query_item(item: &SavedQueryItem, rendering: &Rendering<'_>) -> Result<Markup, Failure> {
     let zone = rendering.zone;
     Ok(html! {
-        @if rendering.reader { @match item {
+        @if rendering.in_reader() { @match item {
             SavedQueryItem::Revision(revision) => {
                 p { "Revision " (revision.revision) ": " (revision.standing.as_str()) " · " (reference(&revision.reference, rendering)) " · " (reference(&revision.hash, rendering)) " · " (&revision.author) " · " (revision.saved_at.map_or_else(|| "time unknown".into(), |at| polylogue_model::local_minute(at, zone))) }
                 p { a href=(format!("/search?q={}", encode_url_component(&revision.text))) { code { (&revision.text) } } }
@@ -356,24 +414,24 @@ fn saved_query_item(item: &SavedQueryItem, rendering: &Rendering<'_>) -> Result<
             SavedQueryItem::Watch { reference: watch } => { p { "Watch: " @if let Some(watch) = watch { (reference(watch, rendering)) } @else { "none" } } },
             SavedQueryItem::Dependent { reference: dependent, .. } => { p { "Dependent: " (reference(dependent, rendering)) } },
         } } @else { @for line in crate::encode::saved_query_item_lines(item, zone) { p { (line) } } }
-        @if let SavedQueryItem::Dependent { resave, .. } = item { @for call in resave { (ready(call, rendering.reader, rendering.commands)?) } }
+        @if let SavedQueryItem::Dependent { resave, .. } = item { @for call in resave { (ready(call, rendering)?) } }
     })
 }
 fn card(card: &Card, rendering: &Rendering<'_>) -> Result<Markup, Failure> {
-    let (zone, commands) = (rendering.zone, rendering.commands);
+    let zone = rendering.zone;
     Ok(html! { section class="read-card" { @match card {
         Card::SavedQuery { item } => { (saved_query_item(item, rendering)?) },
         Card::Trace(card) => { @for line in crate::encode::trace_lines(card) {p {(line)} } },
         Card::Run { query_id,read_position,author,count,exact,outcome } => { @for line in crate::encode::run_lines(query_id.as_ref(), read_position, author, *count, *exact, outcome.as_ref()) { p { (line) } } },
         Card::Interval { interval } => { p { (crate::encode::interval_line(interval)) } },
         Card::Fields { title,figures: shown } => { h3 { (title) } (figures(shown)) },
-        Card::Session { session,open,lineage_complete,annotations } => { @if lineage_complete == &ValueState::known(false) { p class="lineage-incomplete" { "Parents incomplete" } } h3 { (crate::encode::session_heading(session)) } @for line in crate::encode::session_lines(session, zone) { p { (line) } } @for mark in annotations { (annotation(mark, rendering)) } @if let Some(call)=open { (ready(call, rendering.reader, commands)?) } },
-        Card::LinkNode { reference,lineage,title,parents,own_messages,inherited_messages,own_cost,tree_cost,asked,open } => { h3 id=[(!rendering.reader).then_some(reference)] { @if *asked { "▶ " } (reference) " · " (value(title)) } p { "parents: " (parents.join(", ")) } @if let Some(lineage)=lineage { p { (crate::encode::lineage_text(lineage)) } } p { (value(own_messages)) " own + " (value(inherited_messages)) " inherited · cost " (value(own_cost)) " own / " (value(tree_cost)) " tree" } @if let Some(call)=open { (ready(call, rendering.reader, commands)?) } },
+        Card::Session { session,open,lineage_complete,annotations } => { @if lineage_complete == &ValueState::known(false) { p class="lineage-incomplete" { "Parents incomplete" } } h3 id=[rendering.export.filter(|_|open.is_none()).and_then(|export|export.anchor(&session.id))] { (crate::encode::session_heading(session)) } @for line in crate::encode::session_lines(session, zone) { p { (line) } } @for mark in annotations { (annotation(mark, rendering)) } @if let Some(call)=open { (ready(call, rendering)?) } },
+        Card::LinkNode { reference,lineage,title,parents,own_messages,inherited_messages,own_cost,tree_cost,asked,open } => { h3 id=[(!rendering.in_reader()).then_some(reference)] { @if *asked { "▶ " } (reference) " · " (value(title)) } p { "parents: " (parents.join(", ")) } @if let Some(lineage)=lineage { p { (crate::encode::lineage_text(lineage)) } } p { (value(own_messages)) " own + " (value(inherited_messages)) " inherited · cost " (value(own_cost)) " own / " (value(tree_cost)) " tree" } @if let Some(call)=open { (ready(call, rendering)?) } },
         Card::LinkEdge { from,to,relation,reason,branch_point,spawning_call,copies_prefix,cross_link } => {
             // Stable session object URLs keep recorded references without wrapping
             // them in an execution call.
             @let href = |reference: &str| match polylogue_model::Reference::parse(reference) {
-                Ok(polylogue_model::Reference::Session(_)) if !rendering.reader => Some(format!("#{}",encode_url_component(reference))),
+                Ok(polylogue_model::Reference::Session(_)) if !rendering.in_reader() => Some(format!("#{}",encode_url_component(reference))),
                 Ok(polylogue_model::Reference::Session(id)) => Some(format!("/s/{}", encode_url_component(&id.to_string()))),
                 _ => None,
             };
@@ -386,22 +444,24 @@ fn card(card: &Card, rendering: &Rendering<'_>) -> Result<Markup, Failure> {
         },
         Card::Change { edit:e } => { (edit(e)) },
         Card::Live(card) => { dl { dt { "State" } dd { (value(&live::state(card, zone))) } dt { "Waits on" } dd { (value(&live::waits_on(card))) } dt { "Call" } dd { (value(&live::call(card))) } dt { "Task" } dd { (value(&card.task)) } } p { "Peers: " (card.peers.join(", ")) } ul { @for process in &card.processes { @let (name, parent) = live::process_name(process); li { code { (name) } " (parent " (parent) ") · " (value(&process.command)) " · " (value(&live::process_state(process, card.at))) " · " (crate::encode::process_use(&process.used)) } } } },
-        Card::Delegation { card } => { h3 { "→ " (&card.child) } dl { dt { "Objective" } dd { (value(&card.objective)) } dt { "Result" } dd { (value(&card.result)) } dt { "Duration (ms)" } dd { (value(&card.duration_ms)) } dt { "Cost" } dd { (value(&card.cost)) } dt { "Result use" } dd { (value(&card.result_use)) } } p { "Retries: " (card.retries.join(", ")) } @if let Some(call)=&card.open { (ready(call, rendering.reader, commands)?) } },
+        Card::Delegation { card } => { h3 { "→ " (&card.child) } dl { dt { "Objective" } dd { (value(&card.objective)) } dt { "Result" } dd { (value(&card.result)) } dt { "Duration (ms)" } dd { (value(&card.duration_ms)) } dt { "Cost" } dd { (value(&card.cost)) } dt { "Result use" } dd { (value(&card.result_use)) } } p { "Retries: " (card.retries.join(", ")) } @if let Some(call)=&card.open { (ready(call, rendering)?) } },
     } } })
 }
-/// One item of an export or of a fragment written beside one: no links into
-/// the web reader and no controls that need its script.
-pub fn item(
-    item: &ReadItem,
-    zone: &jiff::tz::TimeZone,
-    commands: Option<&OperationDeclarations>,
-) -> Result<Markup, Failure> {
-    let rendering = Rendering {
-        zone,
-        commands,
-        reader: false,
-    };
-    Ok(visible_controls(item_markup(item, &rendering, None)?))
+impl Export {
+    /// A script-free fragment with only local reading links.
+    pub fn item(
+        &self,
+        item: &ReadItem,
+        zone: &jiff::tz::TimeZone,
+        commands: Option<&OperationDeclarations>,
+    ) -> Result<Markup, Failure> {
+        let rendering = Rendering {
+            zone,
+            commands,
+            export: Some(self),
+        };
+        Ok(visible_controls(item_markup(item, &rendering, None)?))
+    }
 }
 /// The line of a tool call: its tool, target, outcome, exit and duration.
 fn call_line(call: &CallItem) -> Markup {
@@ -460,13 +520,13 @@ fn item_content(
     rendering: &Rendering<'_>,
     controls: Option<Markup>,
 ) -> Result<Markup, Failure> {
-    let (zone, commands) = (rendering.zone, rendering.commands);
+    let zone = rendering.zone;
     // Where the web reader shows what a collapsed item holds.
     let expanded = |option: &str| {
         item.source
             .message
             .as_ref()
-            .filter(|_| rendering.reader)
+            .filter(|_| rendering.in_reader())
             .map(|message| message_url(message, option))
     };
     Ok(
@@ -475,7 +535,7 @@ fn item_content(
             // The web reader's header reads as time, who, model: the time's
             // recorded quality is its title, and the message's reference is
             // in its controls, where an export prints both.
-            ItemKind::MessageHeader { header } => { h2 { @if rendering.reader { @let (clock, quality) = crate::encode::message_clock(&header.time, zone); time title=[quality] { (clock) } } @else { time { (crate::encode::message_time(&header.time, zone, false)) } } " " (value(&header.author)) @if let Some(model)=header.model.value() { " · " (model) } @if header.inherited { " · inherited" } @if let Some(context) = &header.context { " · " span class="context" { (crate::encode::context_note(context)) } } @if let Some(note) = crate::encode::branch_note(&header.branch) { " · " (note) } @if let Some(alternate)=&header.alternate { " · ≈ " (&alternate.key) @if alternate.stale { " (stale)" } @if let Some(call)=&alternate.show_original { " " (ready(call, rendering.reader, commands)?) } } } @if !rendering.reader { code { (&item.source.reference) } } @if let Some(controls) = controls { (controls) } @for mark in &header.annotations { (annotation(mark, rendering)) } },
+            ItemKind::MessageHeader { header } => { h2 { @if rendering.in_reader() { @let (clock, quality) = crate::encode::message_clock(&header.time, zone); time title=[quality] { (clock) } } @else { time { (crate::encode::message_time(&header.time, zone, false)) } } " " (value(&header.author)) @if let Some(model)=header.model.value() { " · " (model) } @if header.inherited { " · inherited" } @if let Some(context) = &header.context { " · " span class="context" { (crate::encode::context_note(context)) } } @if let Some(note) = crate::encode::branch_note(&header.branch) { " · " (note) } @if let Some(alternate)=&header.alternate { " · ≈ " (&alternate.key) @if alternate.stale { " (stale)" } @if let Some(call)=&alternate.show_original { " " (ready(call, rendering)?) } } } @if !rendering.in_reader() { code { (&item.source.reference) } } @if let Some(controls) = controls { (controls) } @for mark in &header.annotations { (annotation(mark, rendering)) } },
             ItemKind::ProviderCitation { title,url } => { p class="citation" { "Source · " @if let Some(title) = title { (title) " · " } @if safe_url(url) && (url.starts_with("https://") || url.starts_with("http://")) { a href=(url) rel="noreferrer" { (url) } } @else { (url) } } },
             ItemKind::Text { text } => { div class="archived-text" { (markdown(text)) } },
             ItemKind::Thinking { words,content } => { @match content {
@@ -488,8 +548,8 @@ fn item_content(
             // A call with nothing under its line is the line alone: a
             // disclosure there would open onto nothing.
             ItemKind::Call { call } if call.input.is_none() && call.output.is_none() && call.output_excerpt.is_none() && call.error_line.is_none() && call.edit.is_none() && call.child.is_none() => { p class="tool-call" { (call_line(call)) @if let Some(url) = expanded("show=tools%3Afull") { "  " a href=(url) { "input and output" } } } },
-            ItemKind::Call { call } => { details class="tool-call" open[call.input.is_some() || call.output.is_some()] { summary { (call_line(call)) } @if let Some(error)=&call.error_line { p class="error" { (error) } } @if let Some(input)=&call.input { pre class="input" { (serde_json::to_string_pretty(input).expect("JSON serializes")) } } @if let Some(file)=&call.output_file { p class="output-file" { (crate::encode::output_file_line(file)) } } @if let Some(output)=&call.output { pre class="output" { (output) } } @if let Some(excerpt)=&call.output_excerpt { @for part in &excerpt.parts { @match part { OutputPart::Text {text,..}=>{ pre { (text) } }, OutputPart::Omission {lines,characters,..}=>{ p class="omission" { (crate::encode::skipped_text(*lines, *characters)) } } } } @if let Some(open)=&excerpt.open { (ready(open, rendering.reader, commands)?) } } @if let Some(e)=&call.edit { (edit(e)) } @if let Some(child)=&call.child { (card(&Card::Delegation { card:child.clone() }, rendering)?) } } },
-            ItemKind::Attachment { attachment,supplied_by,availability,link,inline_bytes,verified_hash,open } => { @if let Some(src)=inline_image(attachment,inline_bytes.as_deref(),verified_hash.as_ref()) { img src=(src) alt=(attachment.name.as_deref().unwrap_or("attachment")); } p class="attachment" { "▣ " @if let Some(url)=link.as_deref().filter(|url|safe_url(url)) { a href=(url) { (attachment.name.as_deref().unwrap_or("attachment")) } } @else { (attachment.name.as_deref().unwrap_or("attachment")) } " (" (crate::encode::attachment_details(attachment)) ")" @for note in attachment_notes(supplied_by, availability) { " · " (note) } @if let Some(open)=open { " " (ready(open, rendering.reader, commands)?) } } },
+            ItemKind::Call { call } => { details class="tool-call" open[call.input.is_some() || call.output.is_some()] { summary { (call_line(call)) } @if let Some(error)=&call.error_line { p class="error" { (error) } } @if let Some(input)=&call.input { pre class="input" { (serde_json::to_string_pretty(input).expect("JSON serializes")) } } @if let Some(file)=&call.output_file { p class="output-file" { (crate::encode::output_file_line(file)) } } @if let Some(output)=&call.output { pre class="output" { (output) } } @if let Some(excerpt)=&call.output_excerpt { @for part in &excerpt.parts { @match part { OutputPart::Text {text,..}=>{ pre { (text) } }, OutputPart::Omission {lines,characters,..}=>{ p class="omission" { (crate::encode::skipped_text(*lines, *characters)) } } } } @if let Some(open)=&excerpt.open { (ready(open, rendering)?) } } @if let Some(e)=&call.edit { (edit(e)) } @if let Some(child)=&call.child { (card(&Card::Delegation { card:child.clone() }, rendering)?) } } },
+            ItemKind::Attachment { attachment,supplied_by,availability,link,inline_bytes,verified_hash,open } => { @if let Some(src)=inline_image(attachment,inline_bytes.as_deref(),verified_hash.as_ref()) { img src=(src) alt=(attachment.name.as_deref().unwrap_or("attachment")); } p class="attachment" { "▣ " @if let Some(url)=link.as_deref().filter(|url|safe_url(url)) { a href=(url) { (attachment.name.as_deref().unwrap_or("attachment")) } } @else { (attachment.name.as_deref().unwrap_or("attachment")) } " (" (crate::encode::attachment_details(attachment)) ")" @for note in attachment_notes(supplied_by, availability) { " · " (note) } @if let Some(open)=open { " " (ready(open, rendering)?) } } },
             ItemKind::LinkIssue { issue } => { aside class="indicator link-issue" { "Parents incomplete: " (issue) } },
             ItemKind::Comparison{prompt,columns} => {
                 table { @if let Some(prompt)=prompt { caption { (prompt) } }
@@ -501,45 +561,38 @@ fn item_content(
                 Some(notes) => { (notes) details { summary { "Stored record" } pre { (serde_json::to_string_pretty(data).expect("JSON serializes")) } } },
                 None => { details { summary { (type_name) } pre { (serde_json::to_string_pretty(data).expect("JSON serializes")) } } },
             } },
-            ItemKind::Indicator { time,indicator,text,expand } => { aside class="indicator" data-kind=(indicator.as_str()) { @if let Some(time)=time { @let (clock,quality) = crate::encode::message_clock(time,zone); time title=[quality] { (clock) } " " } (crate::encode::indicator_line(*indicator, text)) @if let Some(call)=expand { " " (ready(call, rendering.reader, commands)?) } } },
+            ItemKind::Indicator { time,indicator,text,expand } => { aside class="indicator" data-kind=(indicator.as_str()) { @if let Some(time)=time { @let (clock,quality) = crate::encode::message_clock(time,zone); time title=[quality] { (clock) } " " } (crate::encode::indicator_line(*indicator, text)) @if let Some(call)=expand { " " (ready(call, rendering)?) } } },
             ItemKind::Omission { count,unit,why,continue_call } => { aside class="omission" { @let line = crate::encode::omission(&crate::encode::value_text(count), unit, why);
-                @if let Some(prefix) = line.strip_suffix(&item.source.reference).filter(|_| rendering.reader) {
+                @if let Some(prefix) = line.strip_suffix(&item.source.reference).filter(|_| rendering.in_reader()) {
                     (prefix) (reference(&item.source.reference, rendering))
                 } @else { (line) }
-                @if let Some(call)=continue_call { " " (ready(call, rendering.reader, commands)?) } } },
+                @if let Some(call)=continue_call { " " (ready(call, rendering)?) } } },
             ItemKind::Card { card:c } => { (card(c, rendering)?) },
             ItemKind::Slot { slot } => { (page::slot(item, slot, rendering)?) },
             ItemKind::Raw { record } => { p { (crate::encode::raw_line(record)) } @if let Ok(text)=std::str::from_utf8(&record.bytes) { pre { (text) } } @else { @let encoded = { use base64::Engine; base64::engine::general_purpose::STANDARD.encode(&record.bytes) }; p { "binary bytes (base64)" } pre { (encoded) } } },
             // A piece that starts inside a code fence or a table is read after the lines that opened it.
-            ItemKind::TextPiece { text,position,until,total,opens_inside,heading } => { @if let Some(heading) = heading { (item_content(&ReadItem { source: item.source.clone(), kind: (**heading).clone() }, &Rendering { reader: false, ..*rendering }, None)?) } @if position.character > 0 { p class="fragment-position" { (crate::encode::text_came_before(position.character)) } } @if !crate::encode::piece_is_markdown(heading.as_deref()) { pre class="archived-text" { (text) } } @else { div class="archived-text" { @match opens_inside { Some(opening) => { (markdown(&format!("{opening}{text}"))) }, None => { (markdown(text)) } } } } @if until < total { p class="fragment-position" { (crate::encode::text_follows(total - until)) } } },
+            ItemKind::TextPiece { text,position,until,total,opens_inside,heading } => { @if let Some(heading) = heading { (item_content(&ReadItem { source: item.source.clone(), kind: (**heading).clone() }, &Rendering { export: Some(&Export::default()), ..*rendering }, None)?) } @if position.character > 0 { p class="fragment-position" { (crate::encode::text_came_before(position.character)) } } @if !crate::encode::piece_is_markdown(heading.as_deref()) { pre class="archived-text" { (text) } } @else { div class="archived-text" { @match opens_inside { Some(opening) => { (markdown(&format!("{opening}{text}"))) }, None => { (markdown(text)) } } } } @if until < total { p class="fragment-position" { (crate::encode::text_follows(total - until)) } } },
             ItemKind::Fragment { position,until,total,.. } => { p class="fragment-position" { (crate::encode::fragment_heading(position, *until, *total)) } },
         } },
     )
 }
 /// What the reading left out and what cites it. Paging links are the
 /// surrounding page's (`web::read`).
-fn footer(
-    footer: &ReadFooter,
-    commands: Option<&OperationDeclarations>,
-) -> Result<Markup, Failure> {
-    Ok(visible_controls(footer_markup(footer, commands)?))
+fn footer(footer: &ReadFooter, rendering: &Rendering<'_>) -> Result<Markup, Failure> {
+    Ok(visible_controls(footer_markup(footer, rendering)?))
 }
 /// The block every reading ends with, under one heading in every format.
 pub(crate) fn cited_and_linked(
-    reader: bool,
     footer: &ReadFooter,
-    commands: Option<&OperationDeclarations>,
+    rendering: &Rendering<'_>,
 ) -> Result<Markup, Failure> {
     Ok(visible_controls(
-        html! { @if !footer.referenced_by.is_empty() { h2 { (crate::encode::CITED_AND_LINKED) } @for reference in &footer.referenced_by { p { code { @if let Some(url) = reference_url(&reference.reference).filter(|_| reader) { a href=(url) { (&reference.reference) } } @else { (&reference.reference) } } " · " (&reference.role) @if let Some(call)=&reference.open { " " (ready(call, reader, commands)?) } } } } },
+        html! { @if !footer.referenced_by.is_empty() { h2 { (crate::encode::CITED_AND_LINKED) } @for reference in &footer.referenced_by { p { code { @if let Some(url) = reference_url(&reference.reference).filter(|_| rendering.in_reader()) { a href=(url) { (&reference.reference) } } @else { (&reference.reference) } } " · " (&reference.role) @if let Some(call)=&reference.open { " " (ready(call, rendering)?) } } } } },
     ))
 }
-fn footer_markup(
-    footer: &ReadFooter,
-    commands: Option<&OperationDeclarations>,
-) -> Result<Markup, Failure> {
+fn footer_markup(footer: &ReadFooter, rendering: &Rendering<'_>) -> Result<Markup, Failure> {
     Ok(
-        html! { footer class="read-footer" { @for coverage in &footer.coverage { p { (coverage.omitted) " " (coverage.target.as_str()) " omitted from " (coverage.view) } } (cited_and_linked(true, footer, commands)?) } },
+        html! { footer class="read-footer" { @for coverage in &footer.coverage { p { (coverage.omitted) " " (coverage.target.as_str()) " omitted from " (coverage.view) } } (cited_and_linked(footer, rendering)?) } },
     )
 }
 /// The text of the message whose header is `items[at]`, as its text items
@@ -571,7 +624,7 @@ pub fn reader_items(
     let rendering = Rendering {
         zone: &zone,
         commands,
-        reader: true,
+        export: None,
     };
     document
         .items
@@ -636,7 +689,7 @@ pub(crate) fn document(
     }
     close(&mut card, &mut pieces);
     Ok(
-        html! { article class="read-document" { (visible_controls(header_markup(&document.header, true))) (places) @for piece in pieces { (piece) } (footer(&document.footer, commands)?) } },
+        html! { article class="read-document" { (visible_controls(header_markup(&document.header, true))) (places) @for piece in pieces { (piece) } (footer(&document.footer, &Rendering { zone: &zone, commands, export: None })?) } },
     )
 }
 /// Shared design tokens are embedded directly in the export. This is the same

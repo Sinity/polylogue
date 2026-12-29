@@ -54,6 +54,7 @@ pub struct Encoder<'a, W: Write> {
     options: EncodeOptions<'a>,
     first: bool,
     messages: crate::csv::Messages,
+    export: html::Export,
     citations: u64,
     cited_message: Option<polylogue_model::MessageId>,
     /// Clock times print in this zone; UTC when the header names none.
@@ -79,6 +80,11 @@ impl<'a, W: Write> Encoder<'a, W> {
             options,
             first: true,
             messages: Default::default(),
+            export: if format == Format::Html && options.standalone_html {
+                html::Export::from_header(header)
+            } else {
+                html::Export::default()
+            },
             citations: 0,
             cited_message: None,
             zone: header_zone(header),
@@ -255,7 +261,8 @@ impl<'a, W: Write> Encoder<'a, W> {
                 write!(
                     self.out,
                     "{}",
-                    html::item(item, &self.zone, self.options.commands,)
+                    self.export
+                        .item(item, &self.zone, self.options.commands,)
                         .map_err(io::Error::other)?
                         .into_string()
                 )?;
@@ -295,9 +302,16 @@ impl<'a, W: Write> Encoder<'a, W> {
                 write!(
                     self.out,
                     "{}",
-                    html::cited_and_linked(false, footer, self.options.commands)
-                        .map_err(io::Error::other)?
-                        .into_string()
+                    html::cited_and_linked(
+                        footer,
+                        &html::Rendering {
+                            zone: &self.zone,
+                            commands: self.options.commands,
+                            export: Some(&self.export),
+                        }
+                    )
+                    .map_err(io::Error::other)?
+                    .into_string()
                 )?;
                 self.out.write_all(b"</article>")?;
                 if self.options.standalone_html {
@@ -1031,6 +1045,21 @@ pub fn encode_document(
     out: &mut dyn Write,
 ) -> io::Result<()> {
     let mut encoder = Encoder::new(&document.header, format, options, out)?;
+    if format == Format::Html && options.standalone_html {
+        encoder.export = html::Export::sessions(document.items.iter().filter_map(|item| {
+            if let ItemKind::Card { card } = &item.kind
+                && let Card::Session {
+                    session,
+                    open: None,
+                    ..
+                } = card.as_ref()
+            {
+                Some(&session.id)
+            } else {
+                None
+            }
+        }));
+    }
     for item in &document.items {
         encoder.push(item)?;
     }

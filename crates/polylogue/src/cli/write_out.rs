@@ -457,9 +457,12 @@ fn write_read_stream(
                     } else {
                         None
                     };
-                    // The snapshot and options describe the transfer, not the document.
-                    header.snapshot = None;
-                    header.options = None;
+                    // A fixed selection tells HTML which sessions will have
+                    // local headings. Structured documents omit transfer metadata.
+                    if format != Format::Html {
+                        header.snapshot = None;
+                        header.options = None;
+                    }
                     let encoder = output
                         .map(|output| {
                             polylogue_render::Encoder::new(
