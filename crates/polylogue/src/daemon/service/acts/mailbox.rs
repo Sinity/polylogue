@@ -174,14 +174,24 @@ pub(super) fn finish_pending(
         }
         return Ok(());
     }
-    for (session, ids) in &sessions {
-        for id in ids {
-            // The others are still settled, and this one is looked at again.
-            if let Err(error) = route_held(d, invocation, session, id) {
+    // The state can settle between this and the look below. A message still
+    // held is not closed then: the next pass gives it its route.
+    let mut held = Vec::new();
+    for (session, ids) in &mut sessions {
+        ids.retain(|id| {
+            let still = route_held(d, invocation, session, id, now).unwrap_or_else(|error| {
                 d.acts
                     .mailbox_failed("route a held message", &error.message);
+                true
+            });
+            if still {
+                held.push(session.clone());
             }
-        }
+            !still
+        });
+    }
+    for session in held {
+        d.acts.hand_to_hook(&session).ok();
     }
     let stopped = {
         let reader = d.reads.reader()?;

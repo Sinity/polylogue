@@ -8,7 +8,7 @@ use super::recipients::{
     role_reference, role_text,
 };
 use super::record::{
-    accepted_act, accepted_send, act_report, author, now, record_outcome, refused,
+    accepted_act, accepted_send, act_report, author, consume, now, record_outcome, refused,
 };
 use super::resume::resume_send;
 use super::running::{may_wake, refuse_wake, session_state};
@@ -25,6 +25,7 @@ use polylogue_model::{
     DeliveryEvent, DeliveryOutcome, DeliverySender, Reason, Reference, SessionId,
 };
 use polylogue_reading::operation::Invocation;
+use polylogue_store::user_writes::{Mailbox, new_request_id};
 use serde_json::json;
 
 /// What a message says and how far it may go to arrive.
@@ -205,9 +206,13 @@ pub(crate) fn send_message(
     for (n, session) in sessions.iter().enumerate() {
         let (cwd, way) = send_channel(d, invocation, session, live, hosted_before)?;
         let way = match way {
-            Err(NotSentReason::SessionUnsettled) if hosted_before.is_none() => Route::Held {
-                wakes: !live && may_wake(invocation).is_ok(),
-            },
+            Err(NotSentReason::SessionUnsettled) if hosted_before.is_none() => {
+                Route::Held(may_wake(invocation).is_ok().then_some(if live {
+                    Channel::Inbox
+                } else {
+                    Channel::Resume
+                }))
+            }
             Ok(channel) => Route::Now(channel),
             Err(reason) => Route::Refused(reason),
         };
@@ -298,65 +303,81 @@ pub(super) enum Route {
     Now(Channel),
     /// Whether the session runs is not settled: the message waits in its
     /// mailbox, where its hook may take it, until it is ([`route_held`]).
-    /// `wakes` is whether it may then wake or resume the session.
-    Held {
-        wakes: bool,
-    },
+    /// The channel says how far it may go then ([`DeliveryRecord::was_held`]).
+    Held(Option<Channel>),
     Refused(NotSentReason),
 }
 
 impl Route {
-    /// The channel its delivery is accepted for, which for a held message
-    /// says how far it may go ([`DeliveryRecord::held`]).
+    /// The channel its delivery is accepted for.
     fn accepted(&self) -> Option<Channel> {
         match self {
             Self::Now(channel) => Some(*channel),
-            Self::Held { wakes: true } => Some(Channel::Resume),
-            Self::Held { wakes: false } | Self::Refused(_) => None,
+            Self::Held(furthest) => *furthest,
+            Self::Refused(_) => None,
         }
     }
 }
 
+/// How long a message is held. A session whose state settles later is no
+/// longer the one its sender had in mind.
+pub(super) const HOLD_MS: i64 = 60 * 60 * 1000;
+
 /// Gives the held message `id` the route a send now would take, once its
-/// session's live state is settled. A session that takes mail keeps it in
-/// its mailbox.
+/// session's live state is settled, and answers whether it is still held.
+/// The hook may take it at any time before: a route is written only over a
+/// message nobody has taken.
 pub(super) fn route_held(
     d: &Daemon,
     invocation: &Invocation,
     session: &SessionId,
     id: &str,
-) -> Result<(), Failure> {
+    now: i64,
+) -> Result<bool, Failure> {
     let Some(record) = d
         .writer()
         .archive()
         .delivery(id)?
         .filter(DeliveryRecord::held)
     else {
-        return Ok(());
+        return Ok(false);
     };
-    let wakes = record.prepared.channel.is_some();
-    let reach = session_state(d, session, now(d))?;
-    let routed = |channel| {
-        let detail = "its session's live state is settled";
-        let facts = DeliveryFacts::new(DeliveryOutcome::Routed, Some(channel), detail);
-        record_outcome(d, invocation, id, facts)
+    let refuse = |reason| {
+        let expected = vec![id.to_owned()];
+        let close = Mailbox::Close { expected, reason };
+        consume(d, invocation, &new_request_id(), session, close).map(|_| false)
     };
-    let route = match channel(
-        SessionAct::Send { live: !wakes },
-        reach.state,
-        &reach.probe(&d.acts, session),
-    ) {
-        Ok(Channel::Hook) => return routed(Channel::Hook),
-        Ok(Channel::Inbox) if !wakes => return routed(Channel::Hook),
-        Ok(channel) => Route::Now(channel),
-        Err(refusal) if refusal.reason == RefusalReason::SessionUnsettled => return Ok(()),
-        Err(refusal) => Route::Refused(refused(&refusal, reach.state)),
-    };
-    if let Route::Now(channel @ (Channel::Inbox | Channel::Protocol)) = route {
-        routed(channel)?;
+    if now.saturating_sub(record.at.unix_ms()) >= HOLD_MS {
+        return refuse(NotSentReason::SessionUnsettled);
     }
-    let text = &record.prepared.text;
-    hand_over(d, invocation, session, id, text, route, None).map(drop)
+    let furthest = record.prepared.channel;
+    let reach = session_state(d, session, now)?;
+    let probe = reach.probe(&d.acts, session);
+    let live = furthest != Some(Channel::Resume);
+    let chosen = channel(SessionAct::Send { live }, reach.state, &probe);
+    polylogue_store::fault::check("held.route", id)?;
+    let channel = match chosen {
+        Ok(Channel::Inbox) if furthest.is_none() && probe.hooks => Channel::Hook,
+        Ok(Channel::Inbox) if furthest.is_none() => {
+            return refuse(NotSentReason::Unsupported {
+                message: "only its inbox reaches the session, and the sender may not wake it"
+                    .into(),
+            });
+        }
+        Ok(channel) => channel,
+        Err(refusal) if refusal.reason == RefusalReason::SessionUnsettled => return Ok(true),
+        Err(refusal) => return refuse(refused(&refusal, reach.state)),
+    };
+    let route = Mailbox::Route {
+        id: id.to_owned(),
+        channel,
+    };
+    let taken = consume(d, invocation, &new_request_id(), session, route)?;
+    if !taken.changed.is_empty() {
+        let text = &record.prepared.text;
+        hand_over(d, invocation, session, id, text, Route::Now(channel), None)?;
+    }
+    Ok(false)
 }
 
 /// Gives an accepted delivery to its channel. Answers whether its
@@ -372,7 +393,7 @@ fn hand_over(
 ) -> Result<bool, Failure> {
     let chosen = match route {
         Route::Now(channel) => channel,
-        Route::Held { .. } => {
+        Route::Held(_) => {
             let detail = "held until the session's live state is settled";
             let facts = DeliveryFacts::new(DeliveryOutcome::Routed, None, detail);
             record_outcome(d, invocation, delivery, facts)?;

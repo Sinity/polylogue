@@ -178,17 +178,31 @@ impl DeliveryRecord {
         self.deciding_event().map(|event| event.facts.outcome)
     }
 
-    /// Whether this message waits until its session's live state is settled:
-    /// routed last to no channel. It was accepted for `resume` when its
-    /// sender may wake the session, and for no channel otherwise.
+    /// The channel it was routed to last, or was accepted for. None for a
+    /// held message, which is routed to no channel.
+    pub fn route(&self) -> Option<crate::live::channel::Channel> {
+        self.routed()
+            .map_or(self.prepared.channel, |event| event.facts.channel)
+    }
+
+    fn routed(&self) -> Option<&DeliveryEvent> {
+        self.events
+            .iter()
+            .rev()
+            .find(|event| event.facts.outcome == DeliveryOutcome::Routed)
+    }
+
+    /// Whether this message was routed last to no channel: it waits until its
+    /// session's live state is settled. The channel it was accepted for says
+    /// how far it may go then: `resume` to an ended session too, `inbox` to
+    /// an idle one, and none only to the hook of a running one.
+    pub fn was_held(&self) -> bool {
+        self.routed()
+            .is_some_and(|event| event.facts.channel.is_none())
+    }
+
     pub fn held(&self) -> bool {
-        self.deciding_event().is_none()
-            && self
-                .events
-                .iter()
-                .rev()
-                .find(|event| event.facts.outcome == DeliveryOutcome::Routed)
-                .is_some_and(|event| event.facts.channel.is_none())
+        self.deciding_event().is_none() && self.was_held()
     }
 }
 

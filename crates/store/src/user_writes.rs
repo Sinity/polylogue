@@ -185,6 +185,12 @@ pub enum Mailbox {
     Transfer {
         id: String,
     },
+    /// Gives a held message its route, unless a hook took it meanwhile:
+    /// then nothing is changed.
+    Route {
+        id: String,
+        channel: polylogue_model::live::channel::Channel,
+    },
 }
 
 pub struct MailRequest {
@@ -223,6 +229,7 @@ macro_rules! routed {
     };
 }
 const QUEUED: &str = concat!("d.event='message' AND ", routed!(), "='resume'");
+const HELD: &str = concat!("d.event='message' AND ", routed!(), "='held'");
 /// What the session's hook may take.
 const MAIL: &str = concat!(
     "d.event IN ('message','notice') AND coalesce(",
@@ -354,6 +361,17 @@ impl MailRequest {
                     taken.changed.push(id);
                 }
             }
+            Mailbox::Route { id, .. } => {
+                if conn
+                    .prepare_cached(&format!(
+                        "SELECT 1 FROM authored.delivery d WHERE d.recipient_id=?1 AND d.id=?2
+                         AND {AVAILABLE} AND {HELD}"
+                    ))?
+                    .exists([&session, id])?
+                {
+                    taken.changed.push(id.clone());
+                }
+            }
             Mailbox::BeginInbox { id, .. }
             | Mailbox::BeginResume { id }
             | Mailbox::Transfer { id } => {
@@ -392,6 +410,13 @@ impl MailRequest {
                     DeliveryOutcome::Routed,
                     Some(Channel::Hook),
                     "unstarted resume transferred to the session hook",
+                )];
+            }
+            Mailbox::Route { channel, .. } => {
+                return vec![DeliveryFacts::new(
+                    DeliveryOutcome::Routed,
+                    Some(*channel),
+                    "the session's live state is settled",
                 )];
             }
             Mailbox::BeginResume { .. } => (Channel::Resume, "resume launch claimed", None),
