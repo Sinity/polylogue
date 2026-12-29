@@ -1,6 +1,6 @@
 //! A whole export, stored, then split into records and ordered before its items are written.
 use super::*;
-use crate::chain_names::{MemoryNames, settle_step};
+use crate::chain_names::settle_step;
 use polylogue_model::{Output, RecordCounts};
 use polylogue_sources::export::{self, ExportParser, ExportState};
 use polylogue_store::{ParsePart, export_items::ExportItems};
@@ -194,8 +194,6 @@ pub(crate) struct ExportScan {
     repeats_whole_conversations: bool,
     /// The number of the next delivery.
     number: u64,
-    // For larger exports the ordering database also holds earlier names.
-    names: Option<Box<MemoryNames>>,
     began: bool,
     completed: bool,
     read: u64,
@@ -211,7 +209,6 @@ impl ExportScan {
         chain: &polylogue_store::blobs::StoredChain,
         parser: &mut dyn ExportParser,
         blobs: &Arc<polylogue_store::blobs::Blobs>,
-        chunk: u64,
     ) -> Result<Self, EngineError> {
         let source = ExportSource {
             id: &due.input.id,
@@ -219,7 +216,7 @@ impl ExportScan {
             size: due.stored,
             stored_length: chain.length,
         };
-        Self::begin(&source, || chain.reader(Arc::clone(blobs)), parser, chunk)
+        Self::begin(&source, || chain.reader(Arc::clone(blobs)), parser)
     }
 
     /// Scans `source` (opened again by `open` for each rewind) into items
@@ -228,7 +225,6 @@ impl ExportScan {
         source: &ExportSource<'_>,
         open: impl FnMut() -> R,
         parser: &mut dyn ExportParser,
-        chunk: u64,
     ) -> Result<Self, EngineError> {
         let mut scratch = ExportItems::new()?;
         let mut reader = CountingReader::new(open);
@@ -273,7 +269,6 @@ impl ExportScan {
             order_from: 0,
             repeats_whole_conversations: false,
             number: 0,
-            names: (source.size <= chunk).then(|| Box::new(MemoryNames::new(None))),
             began: false,
             completed: false,
             read: reader.count,
@@ -356,14 +351,9 @@ impl ExportScan {
     }
 
     fn settle(&mut self, out: &mut Output) -> Result<(), EngineError> {
-        settle_step(
-            out,
-            self.repeats_whole_conversations,
-            |out| match &mut self.names {
-                Some(names) => names.settle(out),
-                None => self.scratch.settle_names(out),
-            },
-        )
+        settle_step(out, self.repeats_whole_conversations, |out| {
+            self.scratch.settle_names(out)
+        })
     }
 
     /// The next delivery, of `bytes` of the export.
@@ -392,10 +382,10 @@ pub(crate) fn parse_export(
     due: &crate::parse::Pending,
     chain: &polylogue_store::blobs::StoredChain,
     parser: &mut dyn ExportParser,
-    engine: &Engine,
+    blobs: &Arc<polylogue_store::blobs::Blobs>,
     mut emit: impl FnMut(ExportStep) -> Result<(), EngineError>,
 ) -> Result<u64, EngineError> {
-    let mut scan = ExportScan::of(due, chain, parser, &engine.blobs, engine.config.chunk)?;
+    let mut scan = ExportScan::of(due, chain, parser, blobs)?;
     while let Some(step) = scan.next(parser)? {
         emit(step)?;
     }

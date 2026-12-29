@@ -569,10 +569,10 @@ rules for what is pending and how sources are read.
   parses that stepped aside. A task that does not fit waits, and a waiting
   re-parse never holds up a file being written now. Memory does not grow
   with the number of chains, sessions or texts. An extending parse can
-  release message names and resume from committed rows. Replacements and
-  exports larger than one chunk keep names in temporary SQLite tables
-  until the scan ends. An export uses its ordering database for both.
-  This keeps old names from leaking into a replacement. The largest single record,
+  release message names and resume from committed rows. Replacements larger
+  than one chunk keep names in temporary SQLite tables so earlier rows
+  of the superseded parse cannot supply a name. An export keeps names
+  across deliveries in its ordering database until the scan ends. The largest single record,
   text or message can still be held whole. Every cache and buffer
   has a fixed size, the same whatever memory the machine has
   ([memory](operations.md#memory)); parse workers follow the usable
