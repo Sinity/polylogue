@@ -16,8 +16,11 @@ fn membership_distinguishes_an_absent_branch_from_a_recorded_one() {
     use crate::fixture::writer::link;
     use polylogue_model::{LinkKind, MessageId};
     let mut f = WriterArchive::new();
-    let plain = link(LinkKind::Resume, "test:parent", "test:child");
-    let mut branched = plain.clone();
+    // Both links were saved without a branch point. The writer merges
+    // additional evidence of a point into the same link, so only the
+    // unchanged parent still agrees with its saved key.
+    let plain = link(LinkKind::Resume, "test:unchanged", "test:child");
+    let mut branched = link(LinkKind::Resume, "test:parent", "test:child");
     branched.branch_point = Some(MessageId::parse("test:cut").unwrap());
     f.links = vec![plain, branched];
     f.write_session(
@@ -30,21 +33,32 @@ fn membership_distinguishes_an_absent_branch_from_a_recorded_one() {
             Some("resume"),
         )],
     );
-    let key = json!(["test:parent", "test:child", "resume", null, null, null]);
+    let plain = json!(["test:unchanged", "test:child", "resume", null, null, null]);
+    let earlier = json!(["test:parent", "test:child", "resume", null, null, null]);
     f.keep_result(
         "plain",
         "session_links",
         &json!({
             "unit":"session_links", "shape":"rows", "columns":[{"name":"child","kind":"text"}],
-            "rows":[{"child":"test:child"}], "identities":[key]
+            "rows":[{"child":"test:child"},{"child":"test:child"}], "identities":[plain, earlier]
         })
         .to_string(),
     );
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
-    for (condition, branch) in [
-        ("in:result:plain", Value::Null),
-        ("NOT in:result:plain", json!("test:cut")),
+    for (condition, expected) in [
+        ("in:result:plain", plain),
+        (
+            "NOT in:result:plain",
+            json!([
+                "test:parent",
+                "test:child",
+                "resume",
+                null,
+                "test:cut",
+                null
+            ]),
+        ),
     ] {
         let query = reader
             .prepare_query_selection(&format!("session_links where {condition}"), &options())
@@ -54,8 +68,6 @@ fn membership_distinguishes_an_absent_branch_from_a_recorded_one() {
         let Some(RowIdentity::Entity { key: found, .. }) = &rows[0].identity else {
             panic!("missing link identity")
         };
-        let mut expected = key.clone();
-        expected[4] = branch;
         assert_eq!(json!(found), expected, "{condition}");
     }
 }
