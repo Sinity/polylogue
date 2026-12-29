@@ -81,6 +81,15 @@ impl Walk {
     }
 }
 
+/// Where the archive's facts about the watched files stand. Reading those of
+/// every file takes long in a large archive, so a thread of its own does it.
+/// Until it ends, the facts of a file that is looked at are read by its path.
+enum Known {
+    Wanted,
+    Loading(Receiver<polylogue_store::Result<Vec<KnownInput>>>),
+    Loaded,
+}
+
 /// The archive's last facts about one watched location.
 pub(crate) struct Location {
     pub(crate) input_id: String,
@@ -297,7 +306,7 @@ pub(crate) struct Capture {
     /// Reads of the archive's facts, through the serving index's files.
     pub(crate) reads: Arc<ReadPool>,
     pub(crate) locations: BTreeMap<PathBuf, Location>,
-    loaded: bool,
+    known: Known,
     pub(crate) watcher: Option<watch::Roots>,
     pub(crate) wake: Option<crossbeam_channel::Sender<LoopMsg>>,
     /// Paths to compare with the archive: the watcher named them.
@@ -352,6 +361,26 @@ pub(crate) struct Capture {
     repositories: Arc<std::sync::Mutex<repo_lookup::Cache>>,
 }
 
+/// Reads what the archive knows of every watched file.
+const SOURCE_STATE: &str = "source state";
+/// How many of the files stored last a start looks at before the walk.
+const RECENT_FILES: usize = 64;
+const LISTING: &str = "listing files";
+
+fn walk_stage(part: &'static str) -> [activity::StageHandle; 2] {
+    let whole = activity::StageHandle::start_recurring(polylogue_model::missing::stages::CHECKING);
+    let part = whole.child(part);
+    [whole, part]
+}
+
+fn path_of(bytes: Vec<u8>) -> PathBuf {
+    std::ffi::OsString::from_vec(bytes).into()
+}
+
+fn known_path(known: &KnownInput) -> PathBuf {
+    path_of(known.path_bytes.clone())
+}
+
 /// The step that writes them ([`repo_lookup`]).
 pub(crate) const REPOSITORY_LOOKUPS: &str = "repository lookups";
 
@@ -372,7 +401,7 @@ impl Capture {
             writer,
             reads,
             locations: BTreeMap::new(),
-            loaded: false,
+            known: Known::Wanted,
             watcher: None,
             wake: None,
             changed: BTreeSet::new(),
@@ -418,7 +447,20 @@ impl Capture {
     /// The archive's facts are read again before the next comparison: a
     /// write this copy relied on was not confirmed.
     pub(crate) fn reload(&mut self) {
-        self.loaded = false;
+        self.known = Known::Wanted;
+        self.locations.clear();
+        self.to_compare.clear();
+        if self.walk.compares() {
+            // A walk compares with the facts of every file: another one does.
+            self.walk = Walk::None;
+            self.walk_stage = None;
+            self.found.clear();
+            self.walk_wanted = true;
+        }
+    }
+
+    fn loaded(&self) -> bool {
+        matches!(self.known, Known::Loaded)
     }
 
     /// Queue verified live checkout files without walking their directories.
@@ -503,7 +545,8 @@ impl Capture {
     /// Whether nothing is found, queued or running. Sources waiting to be
     /// looked at again later do not count ([`Self::waits`]).
     pub(crate) fn quiet(&self) -> bool {
-        !self.walk_wanted
+        self.loaded()
+            && !self.walk_wanted
             && self.changed.is_empty()
             && self.found.is_empty()
             && matches!(self.walk, Walk::None)
@@ -553,7 +596,7 @@ impl Capture {
         phases: &mut Phases,
     ) -> Result<bool, EngineError> {
         self.take_results(report);
-        self.load(phases)?;
+        self.load(report)?;
         let mut retry_watch = false;
         // A file whose read failed for a cause that may pass is looked at
         // again when its time has come.
@@ -637,44 +680,103 @@ impl Capture {
         self.captures = Databases::default();
     }
 
-    pub(crate) fn load(&mut self, phases: &mut Phases) -> Result<(), EngineError> {
-        if self.loaded {
+    /// Begins to read what the archive knows of the watched files, and takes
+    /// it once it is read.
+    fn load(&mut self, report: &mut Report) -> Result<(), EngineError> {
+        let known = match &self.known {
+            Known::Loaded => return Ok(()),
+            Known::Wanted => return self.begin_load(report),
+            Known::Loading(read) => match read.try_recv() {
+                Ok(known) => known,
+                Err(TryRecvError::Empty) => return Ok(()),
+                Err(TryRecvError::Disconnected) => {
+                    self.known = Known::Wanted;
+                    return Err(EngineError::internal(
+                        "reading the source state ended early",
+                    ));
+                }
+            },
+        };
+        self.known = Known::Wanted;
+        for known in known? {
+            // What a look has read or stored meanwhile is newer.
+            if !self.locations.contains_key(&known_path(&known)) {
+                self.take_known(known);
+            }
+        }
+        self.known = Known::Loaded;
+        Ok(())
+    }
+
+    fn begin_load(&mut self, report: &mut Report) -> Result<(), EngineError> {
+        // A read begun before the state was wanted again ends first.
+        if self.background.running(SOURCE_STATE) {
             return Ok(());
         }
-        phases.enter("loading source state");
-        let known: Vec<KnownInput> = self
+        // A session still running wrote to its file while no daemon did
+        // look, and may write nothing more: the files stored last go first.
+        let recent = self
             .reads
             .reader()?
-            .known_watched_inputs(&self.config.machine)?;
-        for location in self.locations.values_mut() {
-            *location = Location::new(std::mem::take(&mut location.input_id), location.origin);
+            .recent_watched_paths(&self.config.machine, RECENT_FILES)?;
+        self.changed.extend(recent.into_iter().map(path_of));
+        let (reads, machine) = (Arc::clone(&self.reads), self.config.machine.clone());
+        let stop = self.archive.stop().clone();
+        let (give, read) = std::sync::mpsc::channel();
+        self.start(
+            SOURCE_STATE,
+            move |_| {
+                let known = polylogue_store::cancellation::under(&stop, || {
+                    reads.background_reader()?.known_watched_inputs(&machine)
+                });
+                // A loop that has ended or wants it read again takes none.
+                give.send(known).ok();
+                Vec::new()
+            },
+            report,
+        );
+        if self.background.running(SOURCE_STATE) {
+            self.known = Known::Loading(read);
+            if self.walk_wanted && self.walk_stage.is_none() {
+                self.walk_stage = Some(walk_stage("loading source state"));
+            }
         }
-        self.to_compare.clear();
-        for mut known in known {
-            use std::os::unix::ffi::OsStringExt;
-            let path = PathBuf::from(std::ffi::OsString::from_vec(std::mem::take(
-                &mut known.path_bytes,
-            )));
-            let Some(origin) = ORIGINS.iter().find(|origin| origin.name == known.format) else {
-                continue;
-            };
-            let location = self
-                .locations
-                .entry(path)
-                .or_insert_with(|| Location::new(known.input_id.clone(), origin));
-            // An earlier run can have stopped before a whole comparison. A
-            // file found shorter since was compared whole for that.
-            let due = known.end_only && known.facts.is_some_and(|facts| facts.size >= known.stored);
-            *location = Location {
+        Ok(())
+    }
+
+    /// Reads what the archive knows of the file at `path`, unless it is known
+    /// or every file's facts are.
+    pub(crate) fn know(&mut self, path: &Path) -> Result<(), EngineError> {
+        if self.loaded() || self.locations.contains_key(path) {
+            return Ok(());
+        }
+        let known = self
+            .reads
+            .reader()?
+            .known_watched_input_at(&self.config.machine, path.as_os_str().as_encoded_bytes())?;
+        if let Some(known) = known {
+            self.take_known(known);
+        }
+        Ok(())
+    }
+
+    fn take_known(&mut self, known: KnownInput) {
+        let Some(origin) = ORIGINS.iter().find(|origin| origin.name == known.format) else {
+            return;
+        };
+        // An earlier run can have stopped before a whole comparison. A
+        // file found shorter since was compared whole for that.
+        let due = known.end_only && known.facts.is_some_and(|facts| facts.size >= known.stored);
+        self.locations.insert(
+            known_path(&known),
+            Location {
                 facts: known.facts,
                 chain: known.chain,
                 stored: known.stored,
                 due,
                 ..Location::new(known.input_id, origin)
-            };
-        }
-        self.loaded = true;
-        Ok(())
+            },
+        );
     }
 
     /// Moves what the watcher saw into the paths to look at.
@@ -830,7 +932,7 @@ impl Capture {
 
     /// Whether the next look begins a walk: one ends before the next.
     fn begins_walk(&self) -> bool {
-        self.walk_wanted && matches!(self.walk, Walk::None)
+        self.loaded() && self.walk_wanted && matches!(self.walk, Walk::None)
     }
 
     /// Finds the files to compare: those at the paths that changed, then
@@ -846,7 +948,8 @@ impl Capture {
             let (found, unreadable) = collect::scan_paths(&self.config, &self.changed);
             self.take_changed(found, unreadable, report)?;
         }
-        if matches!(self.walk, Walk::Listed(_))
+        if self.loaded()
+            && matches!(self.walk, Walk::Listed(_))
             && let Walk::Listed(scan) = std::mem::replace(&mut self.walk, Walk::None)
         {
             phases.enter("finding source files");
@@ -884,10 +987,10 @@ impl Capture {
         );
         if self.background.running(SOURCE_WALK) {
             self.walk = Walk::Listing(listed);
-            let whole =
-                activity::StageHandle::start_recurring(polylogue_model::missing::stages::CHECKING);
-            let part = whole.child("listing files");
-            self.walk_stage = Some([whole, part]);
+            match &mut self.walk_stage {
+                Some([whole, part]) => *part = whole.child(LISTING),
+                none => *none = Some(walk_stage(LISTING)),
+            }
         }
     }
 
@@ -954,6 +1057,9 @@ impl Capture {
         report: &mut Report,
     ) -> Result<(), EngineError> {
         let changed = std::mem::take(&mut self.changed);
+        for path in found.iter().map(|file| &file.path).chain(&changed) {
+            self.know(path)?;
+        }
         if matches!(self.walk, Walk::Listing(_) | Walk::Listed(_)) {
             self.looked.extend(changed.iter().cloned());
         }
@@ -1037,6 +1143,11 @@ impl Capture {
         for path in unseen {
             self.observe_gone(&path)?;
         }
+        // Files below a folder that went are known once all are.
+        self.walk_wanted |= !self.loaded()
+            && changed
+                .iter()
+                .any(|path| !seen.contains(path) && !self.locations.contains_key(path));
         Ok(())
     }
 
@@ -1099,6 +1210,7 @@ impl Capture {
             }
             if let Ok(meta) = meta {
                 report.inputs_seen += 1;
+                self.know(&file.path)?;
                 let capture = self.compare_file(&file, FileFacts::of(&meta), ahead, report)?;
                 if let Some(capture) = capture {
                     self.queue(capture, ahead, report);
@@ -1575,6 +1687,13 @@ impl Capture {
             ..
         } = captured;
         self.ended(&file.input.id);
+        // The facts taken here are newer than those being read.
+        if let Err(error) = self.know(&file.path) {
+            report
+                .errors
+                .push(Failure::new(file.path.display(), &error).doing("capture"));
+            self.reload();
+        }
         report.bytes_read += read + times.prefix_bytes;
         report.bytes_stored += stored;
         report.file_capture.add(times);

@@ -206,6 +206,21 @@ fn a_watched_side_recording_can_be_read_by_importing_its_exact_revision() {
     );
 }
 
+/// Reads the state of every watched file.
+fn load(engine: &mut crate::Engine) {
+    let mut report = Report::default();
+    engine.capture.load(&mut report).unwrap();
+    while !engine.capture.loaded() {
+        engine
+            .answered
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        engine.capture.take_results(&mut report);
+        engine.capture.load(&mut report).unwrap();
+    }
+    assert!(report.errors.is_empty(), "{report:?}");
+}
+
 fn failure(about: &str) -> Failure {
     Failure::bug(about, "a failure a test put there")
 }
@@ -364,7 +379,7 @@ fn a_path_named_during_a_walk_is_looked_at_ahead_of_the_walks_files() {
     let (mut engine, _lock) = engine_of(&home);
     let mut report = Report::default();
     let mut phases = crate::run::Phases::unseen();
-    engine.capture.load(&mut phases).unwrap();
+    load(&mut engine);
     engine.capture.walk();
     while !matches!(engine.capture.walk, Walk::Comparing(_)) {
         engine.capture.look(&mut report, &mut phases).unwrap();
@@ -460,6 +475,60 @@ fn a_file_written_while_the_sources_are_listed_does_not_wait() {
     fault::clear();
     assert_eq!(sessions(), 2);
     assert!(engine.capture.locations[&now].facts.is_some());
+}
+
+/// Reading what a large archive knows of every file takes long. Meanwhile a
+/// line written now, and one written while no daemon ran, are stored and
+/// parsed, and nothing beside the loop takes the connection it reads through.
+#[cfg(feature = "faults")]
+#[test]
+fn a_file_written_while_the_source_state_is_read_does_not_wait() {
+    use polylogue_store::fault::{self, Action};
+    let home = polylogue_testkit::ClaudeHome::new();
+    let line = polylogue_testkit::claude_user;
+    for name in ["one", "two", "gone"] {
+        home.append(&format!("{name}.jsonl"), &line(name, name, "kept"));
+    }
+    {
+        let (mut engine, _lock) = engine_of(&home);
+        let errors = engine.run_until_idle().unwrap().errors;
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+    home.append("one.jsonl", &line("one-2", "one", "without a daemon"));
+    std::fs::remove_file(home.file("gone.jsonl")).unwrap();
+
+    let (mut engine, _lock) = engine_of(&home);
+    fault::arm("read.watched_inputs", "", Action::Hold, 0, 1);
+    let release = fault::ReleaseOnDrop;
+    let mut report = Report::default();
+    engine.drive(&mut report, None, |_| true).unwrap();
+    assert!(fault::wait_held_within(Duration::from_secs(10)));
+    home.append("two.jsonl", &line("two-2", "two", "written now"));
+    engine.capture.changed.insert(home.file("two.jsonl"));
+    let messages = || home.count("SELECT count(*) AS n FROM message");
+    let within = Instant::now() + Duration::from_secs(10);
+    engine
+        .drive(&mut report, Some(within), |_| messages() == 5)
+        .unwrap();
+    assert_eq!(messages(), 5, "they wait for the source state");
+    assert!(matches!(engine.capture.known, Known::Loading(_)));
+    let stored = || home.count("SELECT count(*) AS n FROM inputs.revision");
+    let before = stored();
+
+    drop(release);
+    let errors = engine.run_until_idle().unwrap().errors;
+    assert!(errors.is_empty(), "{errors:?}");
+    fault::clear();
+    // The facts read meanwhile are older than what was stored: they replace
+    // nothing, and no file is stored again.
+    assert_eq!(stored(), before);
+    assert_eq!(home.texts("one"), ["kept", "without a daemon"]);
+    assert_eq!(home.texts("two"), ["kept", "written now"]);
+    assert!(
+        engine.capture.locations[&home.file("gone.jsonl")]
+            .facts
+            .is_none()
+    );
 }
 
 /// A folder that became a link is listed under its new path only. Its files
@@ -934,8 +1003,7 @@ fn an_append_stored_before_a_crash_adds_nothing_after_the_restart() {
     // Its facts are compared, and its bytes when those are not known.
     for known in [true, false] {
         if !known {
-            let mut phases = crate::run::Phases::unseen();
-            engine.capture.load(&mut phases).unwrap();
+            load(&mut engine);
             let location = engine.capture.locations.get_mut(&path).unwrap();
             location.facts = None;
         }

@@ -145,6 +145,26 @@ impl Reader<'_> {
         Ok(self.known_inputs_at(machine, Some(path), false)?.pop())
     }
 
+    /// The paths on `machine` of the `inputs` files that got bytes last,
+    /// among the last few thousand revisions.
+    pub fn recent_watched_paths(&self, machine: &str, inputs: usize) -> Result<Vec<Vec<u8>>> {
+        Ok(self
+            .conn()?
+            .prepare_cached(
+                "WITH last AS MATERIALIZED (
+                    SELECT input, commit_number FROM inputs.revision
+                    WHERE kind <> 'imported' ORDER BY commit_number DESC LIMIT 4096
+                 ), recent AS MATERIALIZED (
+                    SELECT input FROM last GROUP BY input
+                    ORDER BY max(commit_number) DESC LIMIT ?2)
+                 SELECT DISTINCT o.path_bytes
+                 FROM recent CROSS JOIN inputs.observation o ON o.input = recent.input
+                 WHERE o.machine = ?1 AND o.path_bytes IS NOT NULL",
+            )?
+            .query_map(params![machine, inputs as i64], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     fn known_inputs_at(
         &self,
         machine: &str,
