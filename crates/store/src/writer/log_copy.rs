@@ -26,8 +26,11 @@
 //! the log is truncated, so beyond 1 GiB it takes in only the open batch,
 //! what somebody waits for and what following the archive writes; after a
 //! minute it goes on and logs why. A copy a commit overtook leaves only what
-//! that commit wrote: the next copy holds back every write, for at most
-//! [`ALL_HELD`], so that captures that never pause cannot overtake each copy.
+//! that commit wrote: the next copy holds back every write for a moment, so that
+//! captures that never pause cannot overtake each copy. The moment is
+//! [`ALL_HELD`] and doubles with every copy overtaken again, up to
+//! [`ALL_HELD_MOST`], until the log is truncated: how long a copy and its sync
+//! take is up to the drive.
 //! The writer counts copies a reader cut
 //! short, truncations a reader refused, the largest log a batch left and the
 //! time it held work back. Each full-text file's thread copies and
@@ -145,9 +148,56 @@ fn run(conn: &Connection, started: &Receiver<bool>, queue: &WriterQueue) {
 
 const RETRY: Duration = Duration::from_millis(50);
 
-/// The longest a write somebody waits for is held for the log. A copy that
-/// needs longer lets it go on and leaves a shorter rest for the next.
+/// How long the first copy after an overtaken one holds a write somebody
+/// waits for. A copy that needs longer lets it go on, and the next holds for
+/// twice as long.
 pub(super) const ALL_HELD: Duration = Duration::from_millis(500);
+
+/// The longest a write somebody waits for is held for the log at a time.
+pub(super) const ALL_HELD_MOST: Duration = Duration::from_secs(16);
+
+/// The hold on every write while a copy makes good one a commit overtook.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct AllHeld {
+    /// Until when it lasts. Past that it stays set until the writes held so
+    /// have gone on, and no new hold begins before: no write is caught by
+    /// two of them.
+    pub until: Option<Instant>,
+    /// How long the next one lasts.
+    next: Duration,
+}
+
+impl Default for AllHeld {
+    fn default() -> Self {
+        Self {
+            until: None,
+            next: ALL_HELD,
+        }
+    }
+}
+
+impl AllHeld {
+    pub(super) fn begin(&mut self, now: Instant) {
+        if self.until.is_none() {
+            self.until = Some(now + self.next);
+            self.next = (self.next * 2).min(ALL_HELD_MOST);
+        }
+    }
+
+    pub(super) fn holds(&self, now: Instant) -> bool {
+        self.until.is_some_and(|until| now < until)
+    }
+
+    /// The writes it held have gone on.
+    pub(super) fn end(&mut self) {
+        self.until = None;
+    }
+
+    /// The log is empty again: the next hold is as short as the first.
+    pub(super) fn log_truncated(&mut self) {
+        self.next = ALL_HELD;
+    }
+}
 
 /// What one copy did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

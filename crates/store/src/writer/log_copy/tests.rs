@@ -1,6 +1,6 @@
-use super::{Kept, KeptCounts, copy};
+use super::{ALL_HELD_MOST, AllHeld, Kept, KeptCounts, copy};
 use rusqlite::Connection;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A writer, a reader and the copy's own connection on one database in
 /// write-ahead-log mode, with no automatic copy.
@@ -203,4 +203,27 @@ fn the_warning_counts_each_reason_apart() {
         kept.to_string(),
         "4 copies (1 stopped short by a reader, 2 overtaken by a commit, 1 ended with a batch open)"
     );
+}
+
+/// How long a copy and its sync take is up to the drive, so a hold that was
+/// too short is followed by one twice as long, until the log is truncated.
+#[test]
+fn a_hold_on_every_write_doubles_until_the_log_is_truncated() {
+    let start = Instant::now();
+    let mut held = AllHeld::default();
+    assert!(!held.holds(start));
+    let mut lengths = Vec::new();
+    for _ in 0..7 {
+        held.begin(start);
+        lengths.push(held.until.unwrap().duration_since(start).as_millis());
+        // Writes it held have not gone on: no second hold catches them.
+        held.begin(start + Duration::from_secs(60));
+        assert!(held.holds(start));
+        assert!(!held.holds(start + ALL_HELD_MOST));
+        held.end();
+    }
+    assert_eq!(lengths, [500, 1_000, 2_000, 4_000, 8_000, 16_000, 16_000]);
+    held.log_truncated();
+    held.begin(start);
+    assert_eq!(held.until, Some(start + Duration::from_millis(500)));
 }

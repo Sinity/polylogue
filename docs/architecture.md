@@ -686,8 +686,11 @@ inside one transaction.
   waiting for readers on its last frame. At the log limit the copy thread
   spaces retries at least 50 ms apart so live writes can continue. When a
   commit overtook the copy, the next one, which has only that commit's pages
-  left, holds back every write for at most half a second: captures that
-  follow each other without a pause would otherwise overtake every copy.
+  left, holds back every write for half a second: captures that follow each
+  other without a pause would otherwise overtake every copy. If one overtakes
+  it again, the hold after that lasts twice as long, up to 16 seconds, until
+  the log has been emptied: how long a copy and its sync take is up to the
+  drive. Writes that were held go on before the next hold begins.
   The limit is a threshold, not a disk quota. After a minute the writer
   resumes background work too. A read with no deadline can pin its snapshot
   indefinitely, so the log can grow by every subsequent commit until that

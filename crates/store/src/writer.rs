@@ -658,7 +658,7 @@ impl IndexWriter {
             page_bytes,
             copying: None,
             overtaken: false,
-            all_held_until: None,
+            all_held: log_copy::AllHeld::default(),
             copied_bytes: 0,
             log_per_row: 0.0,
             log_limit: if unread_fill {
@@ -1096,11 +1096,8 @@ struct IndexWriterThread {
     /// A commit overtook the last copy of a log past its limit: the next
     /// copy starts once this turn's work is done, and holds everything.
     overtaken: bool,
-    /// Until when copies hold back also the work somebody waits for
-    /// ([`log_copy::ALL_HELD`]). Past that it stays set until the work held
-    /// so has gone on, and no new hold of this kind begins before: no write
-    /// is caught by two of them.
-    all_held_until: Option<std::time::Instant>,
+    /// The copies that hold back also the work somebody waits for.
+    all_held: log_copy::AllHeld,
     /// The index is in a fill nobody reads ([`crate::summary::unread_fill`]).
     unread_fill: bool,
     /// Log size at the last copy, reset when SQLite starts over.
@@ -1529,8 +1526,8 @@ impl IndexWriterThread {
     /// never wait for the writer while they hold it, and readers' queries;
     /// status names the read open longest ([`crate::timing::oldest_read`]). A
     /// commit made while the log was copied leaves only what it wrote for the
-    /// next copy, which therefore holds everything back, for at most
-    /// [`log_copy::ALL_HELD`]: small files captured one after another are all
+    /// next copy, which therefore holds everything back for a moment, from
+    /// [`log_copy::ALL_HELD`] to [`log_copy::ALL_HELD_MOST`]: small files captured one after another are all
     /// waited for, and would overtake every copy. After the limit's `hold`
     /// the writer goes on and says why.
     fn after_log_copy(&mut self, done: log_copy::Copied) {
@@ -1592,6 +1589,7 @@ impl IndexWriterThread {
         self.copied_bytes = log;
         if truncated {
             self.log_hold_spent = false;
+            self.all_held.log_truncated();
         }
         if !truncated
             && !self.log_hold_spent
@@ -1633,10 +1631,7 @@ impl IndexWriterThread {
                 && crate::archive::log_bytes(self.page_bytes) < self.log_limit.bytes)
         {
             turn::Hold::Nothing
-        } else if self
-            .all_held_until
-            .is_some_and(|until| std::time::Instant::now() < until)
-        {
+        } else if self.all_held.holds(std::time::Instant::now()) {
             turn::Hold::Everything
         } else {
             turn::Hold::Unwaited
@@ -1648,8 +1643,7 @@ impl IndexWriterThread {
         self.commit_batch();
         self.copy_index_log();
         if self.copying.is_some() {
-            self.all_held_until
-                .get_or_insert_with(|| std::time::Instant::now() + log_copy::ALL_HELD);
+            self.all_held.begin(std::time::Instant::now());
         }
     }
 
