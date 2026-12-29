@@ -177,8 +177,8 @@ struct Served {
     daemon: Process,
     archive: PathBuf,
     socket: PathBuf,
-    /// Whether it started its web reader.
-    web: bool,
+    /// The bound URL reported by the running daemon.
+    web: Option<String>,
 }
 
 fn banner(sandbox: &Sandbox, archive: &Path, served: &Served, cli: &Path) -> Result<(), String> {
@@ -206,9 +206,7 @@ fn write_state(
     let state = serde_json::json!({
         "processes": served.map(|served| served.daemon.id()).into_iter().collect::<Vec<_>>(),
         "socket": served.map(|served| &served.socket),
-        "web": served
-            .filter(|served| served.web)
-            .map(|_| format!("http://{}/", sandbox.listen())),
+        "web": served.and_then(|served| served.web.as_deref()),
         "archive": served.map(|served| &served.archive),
         "cli": cli,
         "stale": stale,
@@ -375,13 +373,13 @@ fn start(sandbox: &Sandbox, binary: &Path) -> Result<Served, String> {
             serving = served_paths(&line, &sandbox.runtime());
         }
         if let Some((archive, socket)) = &serving
-            && line.contains("polylogue: web reader ")
+            && let Some((_, reader)) = line.split_once("polylogue: web reader ")
         {
             let (archive, socket) = (archive.clone(), socket.clone());
-            let web = line.contains("polylogue: web reader on ");
+            let web = reader.strip_prefix("on ").map(str::to_owned);
             println!("daemon: {}", daemon.id());
-            if web {
-                println!("web reader: http://{}/", sandbox.listen());
+            if let Some(url) = &web {
+                println!("web reader: {url}");
             }
             std::thread::spawn(move || {
                 for line in lines.map_while(Result::ok) {

@@ -55,7 +55,7 @@ enum Cli {
     },
     /// The checkout's daemon, standalone, in a sandbox on a scratch root:
     /// nothing of the caller's environment reaches it, and its web reader
-    /// has a free port. Prints where it serves and the CLI script that
+    /// binds an ephemeral port. Prints where it serves and the CLI script that
     /// reaches it; stopping the command stops the daemon.
     Run(development::Development),
     /// Tests only: every test, or what the `cargo nextest run` arguments
