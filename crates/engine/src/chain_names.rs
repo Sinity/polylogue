@@ -5,10 +5,8 @@ use polylogue_model::{ChainFailure, Output};
 use polylogue_sources::chain_names::{ChainNames, NoEarlierRows, SettleError, settle};
 use polylogue_store::chain_names::{ChainRows, StagedNames};
 
-pub(crate) type MemoryNames = ChainNames<Option<ChainRows>>;
-
 pub(crate) enum Names {
-    InMemory(Box<MemoryNames>),
+    InMemory(Box<ChainNames<Option<ChainRows>>>),
     Staged(Box<StagedNames>),
 }
 

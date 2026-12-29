@@ -1035,7 +1035,6 @@ impl Export {
                 &self.stored,
                 parser,
                 &context.blobs,
-                context.chunk,
             )?);
         }
         let scan = self.scan.as_mut().expect("scanned above");
