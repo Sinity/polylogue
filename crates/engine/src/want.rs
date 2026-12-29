@@ -55,6 +55,20 @@ pub fn missing(reader: &Reader<'_>, session: &SessionId) -> polylogue_store::Res
     reader.pending_for_session(&crate::parser_contracts(), session)
 }
 
+/// On a failed read, give the caller the same ranges the parser would
+/// attempt. A match by path is evidence of pending work, not of membership.
+pub fn pending_ranges<'a>(
+    reader: &Reader<'_>,
+    sessions: impl Iterator<Item = &'a SessionId>,
+) -> polylogue_store::Result<Vec<polylogue_store::PendingChain>> {
+    let mut files = std::collections::BTreeSet::new();
+    for session in sessions {
+        files.extend(missing(reader, session)?);
+    }
+    let inputs: Vec<_> = files.iter().map(String::as_str).collect();
+    reader.pending_chains_for(&inputs, crate::parser_versions())
+}
+
 /// The sessions readers wait for now.
 #[derive(Default)]
 pub struct Wants(Mutex<HashMap<Vec<String>, Weak<Want>>>);
