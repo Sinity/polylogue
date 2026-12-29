@@ -9,6 +9,7 @@ dep-format-version = "4"
 resolver = "2"
 platforms = ["x86_64-unknown-linux-gnu"]
 
-# Only xtask and the test sandbox use devkit. Keep it out of product builds.
-[final-excludes]
+# Only xtask needs devkit's CLI, history and watcher. Unifying those
+# dependencies would pull them back into the sandbox and product builds.
+[traversal-excludes]
 third-party = [{ name = "devkit", git = "https://github.com/Sinity/polylogue-sinex-common", branch = "master" }]

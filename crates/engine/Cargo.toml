@@ -43,6 +43,7 @@ faults = ["polylogue-store/faults"]
 fixture = []
 
 [dev-dependencies]
+polylogue-growth.workspace = true
 polylogue-query = { workspace = true, features = ["fixture"] }
 uuid.workspace = true
 jiff.workspace = true

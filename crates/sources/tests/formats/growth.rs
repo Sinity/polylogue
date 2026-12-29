@@ -207,16 +207,59 @@ fn one_long_escaped_text() {
     );
 }
 
-/// A tool call whose input holds `branches` values, each inside 50 objects:
+/// A tool call whose input holds `branches` values, each inside `depth` objects:
 /// a record is read to 128 levels (docs/capture.md).
-fn nested_call(branches: u64) -> (String, String) {
-    let branch = |n| format!("{}{n}{}", r#"{"in":"#.repeat(50), "}".repeat(50));
+fn nested_call(branches: u64, depth: usize) -> (String, String) {
+    let branch = |n| format!("{}{n}{}", r#"{"in":"#.repeat(depth), "}".repeat(depth));
     let branches: Vec<_> = (0..branches).map(branch).collect();
     let value = format!(r#"{{"all":[{}]}}"#, branches.join(","));
     let record = format!(
         r#"{{"type":"assistant","uuid":"a","sessionId":"s","timestamp":"2026-03-03T08:00:00Z","message":{{"id":"m","role":"assistant","model":"model","content":[{{"type":"tool_use","id":"call","name":"Tool","input":{value}}}]}}}}"#
     );
     (record + "\n", value)
+}
+
+/// Keep width fixed across the JSON nesting boundary. An invalid line
+/// consumes its own bytes without moving the next message's source range.
+#[test]
+fn depth_and_empty_text_leave_the_next_record_at_its_real_offset() {
+    for depth in [0, 1, 32, 96, 128] {
+        let (record, value) = nested_call(1, depth);
+        let empty = r#"{"type":"user","uuid":"empty","sessionId":"s","message":{"role":"user","content":""}}"#;
+        let (tail, id, _) = claude_code_record(7);
+        let prefix = format!("{record}\n{empty}\n");
+        let bytes = format!("{prefix}{tail}\n");
+        let steps = parse_claude_code(bytes.as_bytes());
+        let step = &steps[0];
+        let messages = &step.output.messages;
+        let empty_row = &messages[usize::from(depth < 128)];
+        assert_eq!(empty_row.message.id.to_string(), "claude-code:empty");
+        assert_eq!(empty_row.message.at, None);
+        assert!(empty_row.message.text().is_empty());
+        assert_eq!(
+            (empty_row.offset, empty_row.end),
+            (record.len() as u64 + 1, prefix.len() as u64 - 1)
+        );
+        let last = messages.last().unwrap();
+        assert_eq!(last.message.id.to_string(), id);
+        assert_eq!(
+            (last.offset, last.end),
+            (prefix.len() as u64, (bytes.len() - 1) as u64)
+        );
+        assert_eq!(step.consumed, bytes.len() as u64);
+        let bad = step.counts.unreadable.values().sum::<u64>();
+        assert_eq!(bad, u64::from(depth == 128));
+        if depth < 128 {
+            let Block::ToolCall { input, .. } = &messages[0].message.blocks[0] else {
+                panic!("missing nested call")
+            };
+            assert_eq!(input.to_string(), value);
+            assert_eq!(
+                (messages[0].offset, messages[0].end),
+                (0, (record.len() - 1) as u64)
+            );
+        }
+    }
 }
 
 #[test]
@@ -235,7 +278,7 @@ fn one_nested_value() {
     };
     family.check(
         |size, work| {
-            let (record, value) = nested_call(size);
+            let (record, value) = nested_call(size, 50);
             let steps = work.measure(|| parse_claude_code(record.as_bytes()));
             check(work, &steps, &value);
         },
@@ -243,7 +286,7 @@ fn one_nested_value() {
             name: "copies the rest of the value at each branch",
             fails: Fails::Grows(ALLOCATED),
             run: &|size, work| {
-                let (record, value) = nested_call(size);
+                let (record, value) = nested_call(size, 50);
                 let steps = work.measure(|| {
                     let branch = value.len() / size as usize;
                     for n in 0..size as usize {

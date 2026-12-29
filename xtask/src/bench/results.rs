@@ -40,6 +40,20 @@ impl Kind {
 pub struct Figures(pub Vec<(String, Kind, Option<f64>)>);
 
 impl Figures {
+    /// Add the counters that can be differenced between two readings.
+    /// Memory high water belongs to the unit, never to an idle interval.
+    pub fn phase(&mut self, prefix: &str, usage: super::unit::Accounting) {
+        self.work(format!("{prefix}cpu_seconds"), usage.cpu_seconds);
+        self.work(
+            format!("{prefix}read_bytes"),
+            usage.read_bytes.map(|n| n as f64),
+        );
+        self.work(
+            format!("{prefix}written_bytes"),
+            usage.written_bytes.map(|n| n as f64),
+        );
+    }
+
     pub fn work(&mut self, name: impl Into<String>, value: Option<f64>) {
         self.0.push((name.into(), Kind::Work, value));
     }
@@ -146,6 +160,7 @@ pub struct BenchResults {
     pub answers: Value,
     pub path: PathBuf,
     pub workload: String,
+    pub binary_hash: Option<String>,
     pub sample: Value,
     pub conditions: Value,
     pub outcome: String,
@@ -198,6 +213,7 @@ pub fn read(path: &Path) -> Result<BenchResults, String> {
         final_status: value["detail"]["final_status"].clone(),
         answers: value["detail"]["answers"].clone(),
         path: path.to_owned(),
+        binary_hash: value["binary"]["blake3"].as_str().map(str::to_owned),
         workload: value["workload"].as_str().unwrap_or_default().to_owned(),
         sample: value["sample"].clone(),
         conditions: value["conditions"].clone(),
