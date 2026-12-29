@@ -3,10 +3,13 @@ use super::*;
 use polylogue_model::Reason;
 use polylogue_model::{BlobHash, Reference};
 
-fn prepare(
+fn prepare<T>(
     reader: &Reader<'_>,
+    services: &impl ReadServices,
     request: &ReadRequest,
-) -> Result<(ReadRequest, ReadRecord, BlobHash), Error> {
+    operation: &Arc<Context>,
+    show: impl FnOnce(&CompiledTarget<'_>, ReadSnapshot, ReadHeader, TraceCard) -> Result<T, Error>,
+) -> Result<T, Error> {
     let card = if let Some(file) = request.target.strip_prefix("file:") {
         let (spec, line) = file
             .rsplit_once("#L")
@@ -42,7 +45,6 @@ fn prepare(
             .record_chain(&item)?
             .ok_or_else(|| Error::not_found(&item))?
     };
-    let digest = BlobHash::of(&serde_json::to_vec(&card).map_err(Error::internal)?);
     let message = card
         .chain
         .iter()
@@ -59,37 +61,44 @@ fn prepare(
         references: None,
         ..request.clone()
     };
-    let record = ReadRecord::Presentation {
+    prepared(
+        reader,
+        services,
+        operation,
+        &holder,
+        |compiled, mut snapshot, mut header| {
+            let target = compiled
+                .selection
+                .direct_target()
+                .ok_or_else(|| Error::internal("trace has no concrete message selection"))?;
+            if !compiled.selection.contains(reader, &target.reference())? {
+                return Err(Error::not_found(&request.target));
+            }
+            snapshot.selector.clone_from(&request.target);
+            header.target.clone_from(&request.target);
+            header.kind = HeaderKind::Record {
+                record_type: "trace".into(),
+            };
+            show(compiled, snapshot, header, card)
+        },
+    )
+}
+
+fn record(card: TraceCard) -> ReadRecord {
+    // The resolved file names a commit. Its line is part of the trace
+    // address too, so copying the source selects that same observation.
+    let reference = match card.chain.first() {
+        Some(TraceStep::FileRead { line, .. }) => format!("{}#L{line}", card.item),
+        _ => card.item.to_string(),
+    };
+    ReadRecord::Presentation {
         parts: vec![ReadPart::Item(ReadItem {
-            source: Source::record(card.item.to_string()),
+            source: Source::record(reference),
             kind: ItemKind::Card {
                 card: Box::new(Card::Trace(Box::new(card))),
             },
         })],
-    };
-    Ok((holder, record, digest))
-}
-
-/// The reading's header renamed for the traced record, once the message
-/// holding that record is confirmed to be in the caller's selection.
-fn trace_header(
-    reader: &Reader<'_>,
-    request: &ReadRequest,
-    compiled: &CompiledTarget<'_>,
-    mut header: ReadHeader,
-) -> Result<ReadHeader, Error> {
-    let target = compiled
-        .selection
-        .direct_target()
-        .ok_or_else(|| Error::internal("trace has no concrete message selection"))?;
-    if !compiled.selection.contains(reader, &target.reference())? {
-        return Err(Error::not_found(&request.target));
     }
-    header.target = request.target.clone();
-    header.kind = HeaderKind::Record {
-        record_type: "trace".into(),
-    };
-    Ok(header)
 }
 
 pub(super) fn page(
@@ -99,15 +108,16 @@ pub(super) fn page(
     operation: &Arc<Context>,
     history: Option<HistorySlot>,
 ) -> Result<ReadPage, Error> {
-    let (holder, record, digest) = prepare(reader, request)?;
-    prepared(
+    prepare(
         reader,
         services,
+        request,
         operation,
-        &holder,
-        |compiled, mut snapshot, header| {
-            snapshot.selector.clone_from(&request.target);
-            let header = trace_header(reader, request, compiled, header)?;
+        |compiled, snapshot, header, card| {
+            let mut digest = blake3::Hasher::new();
+            serde_json::to_writer(&mut digest, &card).map_err(Error::internal)?;
+            let digest = BlobHash(*digest.finalize().as_bytes());
+            let record = record(card);
             let page = rows_page(
                 reader,
                 services,
@@ -135,15 +145,13 @@ pub(super) fn stream(
     operation: &Arc<Context>,
     output: &mut dyn Write,
 ) -> Result<ReadFooter, Error> {
-    let (holder, record, _) = prepare(reader, request)?;
-    prepared(
+    prepare(
         reader,
         services,
+        request,
         operation,
-        &holder,
-        |compiled, mut snapshot, header| {
-            snapshot.selector.clone_from(&request.target);
-            let header = trace_header(reader, request, compiled, header)?;
+        |_, snapshot, header, card| {
+            let record = record(card);
             rows_stream(
                 operation,
                 reader,

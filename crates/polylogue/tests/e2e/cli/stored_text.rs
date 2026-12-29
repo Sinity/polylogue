@@ -115,6 +115,41 @@ fn credential_shaped_fragments_stay_unchanged_and_in_order() {
 }
 
 #[test]
+fn a_file_trace_source_reopens_the_same_line_at_the_observed_commit() {
+    let revision = "0123456789abcdef0123456789abcdef01234567";
+    let command = format!("git show {revision}:src/lib.rs");
+    with_source(
+        &[
+            source_record(
+                "a1",
+                "assistant",
+                json!([
+                    {"type":"tool_use","id":"c1","name":"Bash","input":{"command":command}}
+                ]),
+            ),
+            source_record(
+                "u1",
+                "user",
+                json!([
+                    {"type":"tool_result","tool_use_id":"c1","content":"first\nsecond\n"}
+                ]),
+            ),
+        ],
+        |fixture, _| {
+            let trace = |target| {
+                let out = cli(fixture, &["--json", target, "read", "--view", "trace"]);
+                assert!(out.status.success(), "{out:?}");
+                read_page(json(&out)).document.items
+            };
+            let items = trace("file:src/lib.rs#L2");
+            let source = &items[0].source.reference;
+            assert_eq!(source, &format!("file:src/lib.rs@{revision}#L2"));
+            assert_eq!(trace(source), items);
+        },
+    );
+}
+
+#[test]
 fn tool_aliases_preserve_input_values_and_result_bytes() {
     let input = json!({"command":"private-command-tail-----END PRIVATE KEY----- visible command","notes":"independent notes","number":0,"enabled":false,"empty":"","nil":null});
     let output = "-----BEGIN PRIVATE KEY-----private-result λ🙂";

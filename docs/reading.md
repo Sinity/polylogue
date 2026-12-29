@@ -266,8 +266,8 @@ The blind reading labels the rows `A`, `B` (`1…k` beyond two) in an order draw
 
 The `trace` view says where an item came from. It takes a message, span, block or tool call, or a file line (`file:PATH#Ln`), and shows:
 
-- for a file line, the tool call that last wrote it;
-- for any item, the chain from the record to the input record it was parsed from, the stored bytes, and the reader version that read them.
+- for a file line, a recorded read at a specific commit and any matching writes. The source reference includes the resolved commit and line number. Matching text alone cannot establish the last writer.
+- for any item, the chain from the record to the input record it was parsed from, the stored bytes and the available reader checkpoint.
 
 ```console
 $ polylogue 'file:crates/store/src/writer.rs#L120' read --view trace
