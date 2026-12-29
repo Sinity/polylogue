@@ -422,28 +422,33 @@ fn main() -> ExitCode {
                     );
                 }
             }
-            fmt_check(run)?;
-            run.step("generated files", |_| Ok(generate(true)?))?;
-            workspace_hack(run)?;
+            run.validate(fmt_check)?;
+            run.validate(|run| run.step("generated files", |_| Ok(generate(true)?)))?;
+            run.validate(workspace_hack)?;
             let merge_changes = comparison.filter(|_| merge);
             let check_packages =
                 merge_changes.is_none_or(|diff| needs_nix_and_extension(diff.changes.files()));
-            run.step("schema history", |run| {
-                Ok(schema_history::check_head(
-                    &run.root,
-                    merge_changes.map(|diff| diff.changes.base()),
-                )?)
+            run.validate(|run| {
+                run.step("schema history", |run| {
+                    Ok(schema_history::check_head(
+                        &run.root,
+                        merge_changes.map(|diff| diff.changes.base()),
+                    )?)
+                })
             })?;
             if check_packages {
-                nix::check(run)?;
-                for args in [&["ci"][..], &["run", "check"]] {
-                    run.command(
-                        "extension",
-                        std::process::Command::new("npm")
-                            .args(["--prefix", "extension", "--cache", "extension/.npm-cache"])
-                            .args(args),
-                    )?;
-                }
+                run.validate(nix::check)?;
+                run.validate(|run| {
+                    for args in [&["ci"][..], &["run", "check"]] {
+                        run.command(
+                            "extension",
+                            std::process::Command::new("npm")
+                                .args(["--prefix", "extension", "--cache", "extension/.npm-cache"])
+                                .args(args),
+                        )?;
+                    }
+                    Ok(())
+                })?;
             } else {
                 eprintln!(
                     "Merge changes confined to Rust and documentation. Skipping Nix and extension checks."

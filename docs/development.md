@@ -46,6 +46,9 @@ operation names alongside the declarations.
 
 `cargo xtask check` runs formatting, generated file checks, quick Nix checks,
 schema history, extension installation and checks, Clippy and the Rust suite.
+A failed validation, including a denied lint, leaves the check failed while
+independent steps and tests continue. A compilation error stops the build.
+Standalone `lint` still stops at the first failure.
 The schema check compares an ordinary commit to its first parent and checks
 each transition in a staged batch. Run it in a checkout with Git history.
 Use `--changed` or `--base REF` to narrow the Rust tests while developing.
