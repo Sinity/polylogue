@@ -1,4 +1,4 @@
-use super::{ALL_HELD, AllHeld, Kept, KeptCounts, copy};
+use super::{ALL_HELD, AllHeld, Copied, Kept, KeptCounts, copy};
 use rusqlite::Connection;
 use std::time::{Duration, Instant};
 
@@ -68,9 +68,14 @@ fn the_copy_takes_what_no_reader_holds_and_never_holds_the_writer() {
     assert!(held.busy);
     assert!(held.frames < held.log, "{held:?}");
     assert!(!held.whole());
-    // A copy that waits gives up when the wait ends, with the same result.
+    assert!(!held.waited_for_reader);
+    // A copy that waits gives up when the wait ends, as far as the other.
     let waited = copy(&copier, Duration::from_millis(50)).unwrap();
-    assert_eq!(waited, held);
+    let expected = Copied {
+        waited_for_reader: true,
+        ..held
+    };
+    assert_eq!(waited, expected);
     // The writer goes on, and the log grows.
     write(&writer, 50);
     let grown = copy(&copier, Duration::ZERO).unwrap();
