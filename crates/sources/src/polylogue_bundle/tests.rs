@@ -329,3 +329,72 @@ fn unsupported_stored_bundle_record_reports_malformed_not_callback() {
         "{callback:?}"
     );
 }
+
+#[test]
+fn archived_annotations_replay_without_reimporting_or_losing_the_query() {
+    let identity = "ab".repeat(32);
+    let mut header = json!({"record":"manifest","data":{
+        "format":"polylogue-bundle","version":2,
+        "query":format!("query:{identity}"),"query_text":"annotations where kind:note",
+        "ran_at":"2026-01-02T03:04:05.678Z",
+        "read_position":{"index_instance":"archive","index":1,"inputs":2,"authored":3,"queries":4},
+        "counts":{"sessions":0,"messages":0,"documents":0,"events":0,"links":0,
+            "authored":0,"runs":0,"annotations":1,"alternates":0,"alternate_parts":0,
+            "text_fragments":0,"blobs":0},
+        "flags":{"format":"jsonl","with_blobs":false,"read":{}},
+        "enabled_alternates":[],"author":"operator"
+    }});
+    let note = json!({"record":"annotation","data":{"ref":"annotation:n@n","annotation":{
+        "id":"n","root":"n","kind":"note","key":null,"value":"Original note",
+        "author":"operator","via":"import","machine":"archive",
+        "created_at":"2025-01-02T03:04:05.678Z","valid_until":null,
+        "links":[{"role":"about","reference":"session:codex:example","seen_hash":null}]
+    }}});
+    let input = format!("{header}\n{note}\n");
+    assert!(manifest(input.as_bytes()).unwrap().is_err());
+    assert!(visit(&mut input.as_bytes(), |_, _, _| Ok(())).is_err());
+    let converted = archived::convert(header.to_string().as_bytes()).unwrap();
+    assert_eq!(
+        converted.selection,
+        BundleSelection::Query {
+            query: polylogue_model::BlobHash([0xab; 32])
+        }
+    );
+    assert_eq!(converted.selector, "annotations where kind:note");
+    assert_eq!(converted.read_position.to_string(), "archive:1:2:3:4");
+    assert_eq!(converted.ran_at.unix_ms(), 1_767_323_045_678);
+    assert_eq!(converted.execution, None);
+    let parse = |input: &str| {
+        let mut parser = open(Path::new("bundle.jsonl")).unwrap();
+        crate::export::fixture::parse(&mut parser, input.as_bytes()).unwrap()
+    };
+    let step = parse(&input);
+    assert_eq!(step.counts.used["manifest"], 1);
+    assert_eq!(
+        step.counts.skipped["authored: historical state restored by import"],
+        1
+    );
+    assert!(step.counts.unreadable.is_empty());
+    assert!(!parse(&header.to_string()).counts.unreadable.is_empty());
+    assert!(
+        !parse(&format!("{input}{note}"))
+            .counts
+            .unreadable
+            .is_empty()
+    );
+    let message =
+        serde_json::to_string(&Record::Message(Box::new(message_record("m", 1)))).unwrap();
+    assert!(
+        !parse(&format!("{header}\n{message}"))
+            .counts
+            .unreadable
+            .is_empty()
+    );
+    header["data"]["future"] = json!(true);
+    assert!(
+        !parse(&format!("{header}\n{note}"))
+            .counts
+            .unreadable
+            .is_empty()
+    );
+}

@@ -386,6 +386,41 @@ fn sessions_opened_before_they_are_indexed_say_so_and_hold_nothing_up() {
         let code = failure.code.as_deref();
         assert_eq!(code, Some("not_yet_available"), "{failure:?}");
     }
+    // Whatever is asked of the session, and by an agent too.
+    let asked = |session: &str| {
+        let message = format!("message:{}-1", session.trim_start_matches("session:"));
+        [
+            (session.to_owned(), serde_json::json!([])),
+            (
+                message,
+                serde_json::json!([{"verb": "read", "view": "trace"}]),
+            ),
+            (session.to_owned(), serde_json::json!([{"verb": "resume"}])),
+        ]
+        .map(|(selection, steps)| {
+            let arguments = serde_json::json!({"selection": selection, "steps": steps});
+            let call = || {
+                let mut call = test_daemon::Call::new("rows", arguments.clone());
+                call.request.deadline = command_surface::Deadline::Milliseconds(1_500);
+                call
+            };
+            let over_mcp =
+                crate::mcp::tests::structured_request(d.daemon.archive.paths(), &call().request);
+            [call().answer(&d.daemon), over_mcp].map(|answer| {
+                let failure = crate::test_answers::refusal(answer);
+                (failure.code, failure.message)
+            })
+        })
+    };
+    let [shown, traced, resumed] = asked(stored);
+    for (code, message) in shown.into_iter().chain(traced) {
+        assert_eq!(code.as_deref(), Some("not_yet_available"), "{message}");
+    }
+    // Whether it runs is asked before what it holds.
+    for (code, message) in resumed {
+        assert_eq!(code.as_deref(), Some("refused"), "{message}");
+        assert!(message.starts_with("session_unsettled"), "{message}");
+    }
 
     let patient = {
         let socket = socket.clone();
