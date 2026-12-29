@@ -59,6 +59,7 @@ impl Contents {
     /// Reads the pack at `path` for `archive`, and admits nothing.
     pub fn check(archive: &crate::Archive, path: &Path) -> Result<Self> {
         let held = crate::index::file::archive_sources(archive.paths())?;
+        super::rows::only_own_entries(&held, &archive.blobs()?)?;
         Self::read(Pack::open(path)?, &held, &archive.paths().scratch_dir())
     }
 

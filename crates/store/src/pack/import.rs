@@ -43,6 +43,7 @@ impl PackRecords {
         commit_number: i64,
     ) -> Result<Vec<Outcome>> {
         let id = &self.pack.0[..];
+        super::rows::own_entries_stay_apart(tx)?;
         // A pack is named from its first commit on, so one that was stopped
         // is known to be incomplete.
         tx.execute(
@@ -55,6 +56,7 @@ impl PackRecords {
             blobs,
             pack: self.pack,
             commit_number,
+            disputed: Default::default(),
         };
         let outcomes = self
             .records

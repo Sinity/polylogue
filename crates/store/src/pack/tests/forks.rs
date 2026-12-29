@@ -3,21 +3,20 @@
 use super::*;
 use crate::staging::{Op, Store};
 use base64::Engine as _;
-use proptest::prelude::*;
 use std::io::Read as _;
 use std::sync::Arc;
 
-const ID: &str = "11112222333344445555666677778888";
+pub(super) const ID: &str = "11112222333344445555666677778888";
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Fact {
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Fact {
     Write(String),
     Look(String),
     Gone,
 }
 type History = Vec<(i64, String, String, Fact)>;
 
-fn look(w: &WriterArchive, at: i64, path: &str, fact: &Fact) {
+pub(super) fn look(w: &WriterArchive, at: i64, path: &str, fact: &Fact) {
     let over = w.head("log").unwrap();
     let op = match fact {
         Fact::Gone => Op::Gone { over },
@@ -187,189 +186,160 @@ fn the_shorter_copy_keeps_its_location_and_the_prefix_it_actually_saw() {
     }
 }
 
-fn perform(w: &WriterArchive, history: &mut History, at: i64, path: &str, action: u8) {
-    use crate::Change::{Appended, First, Rewritten};
-    let prior = history
-        .iter()
-        .rev()
-        .find_map(|(_, input, _, fact)| match fact {
-            Fact::Write(text) if input == "log" => Some(text.as_str()),
+/// Copies that split at different points: what one kept only because a
+/// longer reading covers it is still what the next entry follows.
+fn split_twice() -> WriterArchive {
+    use crate::Change::{Appended, First};
+    let copy = |path: &str, parts: &[&str]| {
+        let w = numbers::recording_as(ID);
+        see(&w, "log", ("/a", 1), First, b"base");
+        let mut from = 4;
+        for (i, part) in parts.iter().enumerate() {
+            let at = (path, 2 + i as i64);
+            see(&w, "log", at, Appended { from }, part.as_bytes());
+            from += part.len() as u64;
+        }
+        w
+    };
+    let receiver = copy("/a", &["AAAAAAAA"]);
+    let longer = copy("/b", &["BBBB", "CCCCCC"]);
+    let shorter = copy("/b", &["BBBB", "CC", "CCCCDD"]);
+    look(&shorter, 9, "/b", &Fact::Look("baseBBBBCC".into()));
+    for (i, other) in [&longer, &shorter].into_iter().enumerate() {
+        admit(&receiver, &export(other, &format!("{i}.pack"), &[]));
+    }
+    receiver
+}
+
+fn texts(w: &WriterArchive) -> Vec<String> {
+    let mut texts: Vec<_> = super::histories::physical(w)
+        .into_iter()
+        .filter_map(|row| match row.fact {
+            Fact::Write(text) => Some(text),
             _ => None,
         })
-        .unwrap_or("");
-    let mut input = "log".to_owned();
-    let own = format!("[{at}]");
-    let fact = match action {
-        0 => {
-            see(
-                w,
-                &input,
-                (path, at),
-                Appended {
-                    from: prior.len() as u64,
-                },
-                own.as_bytes(),
-            );
-            Fact::Write(format!("{prior}{own}"))
-        }
-        1 | 5 => {
-            if action == 5 {
-                input = format!("new-{at}");
-            }
-            see(
-                w,
-                &input,
-                (path, at),
-                if action == 5 || prior.is_empty() {
-                    First
-                } else {
-                    Rewritten
-                },
-                own.as_bytes(),
-            );
-            Fact::Write(own)
-        }
-        _ => {
-            let fact = match action {
-                2 => Fact::Look(prior[..prior.len() - 1].into()),
-                3 => Fact::Look(prior.into()),
-                _ => Fact::Gone,
-            };
-            look(w, at, path, &fact);
-            fact
-        }
-    };
-    history.push((at, input, path.into(), fact));
+        .collect();
+    texts.sort();
+    texts
 }
 
-fn replay(common: &[u8], branches: Vec<(u8, bool, Vec<u8>)>) {
-    let mut copies = Vec::new();
-    let mut expected = Vec::new();
-    for (i, (order, delta, ops)) in branches.into_iter().enumerate() {
-        let w = numbers::recording_as(ID);
-        let mut list = Vec::new();
-        perform(&w, &mut list, 1, "/a", 1);
-        for (j, &op) in common.iter().enumerate() {
-            perform(&w, &mut list, 2 + j as i64, "/a", op);
-        }
-        let start = list.len();
-        if i == 0 {
-            expected = list.clone();
-        }
-        let base = export(&w, "base.pack", &[]);
-        for (j, op) in ops.into_iter().enumerate() {
-            perform(
-                &w,
-                &mut list,
-                10 + i as i64 + 3 * j as i64,
-                ["/a", "/b", "/c"][i],
-                op,
-            );
-        }
-        expected.extend_from_slice(&list[start..]);
-        let pack = if delta {
-            export(&w, "later.pack", &[&base])
+#[test]
+fn a_continuation_follows_an_entry_that_a_longer_reading_covers() {
+    let w = split_twice();
+    assert_eq!(
+        texts(&w),
+        [
+            "base",
+            "baseAAAAAAAA",
+            "baseBBBB",
+            "baseBBBBCCCCCC",
+            "baseBBBBCCCCCCDD",
+        ]
+    );
+    let verified = crate::verify::restored(w.archive.paths().home(), None).unwrap();
+    assert!(
+        verified.recovery.unwrap().complete,
+        "{:?}",
+        verified.problems
+    );
+}
+
+/// Every damage leaves the statement of the entry whole and its rows wrong,
+/// as an import that joined it to other bytes would.
+#[test]
+fn verify_finds_an_entry_stored_after_other_bytes_than_it_followed() {
+    let blob = BlobHash::of(b"CCCCDD");
+    let entry = "input='log' AND recorder=(SELECT pk FROM recorder WHERE id LIKE 'fork:4:%')";
+    let look = "input='log' AND recorder=(SELECT pk FROM recorder WHERE id LIKE 'fork:5:%')";
+    let own = "(SELECT chain FROM revision WHERE recorder=1 AND sequence=2)";
+    let branch = format!(
+        "INSERT INTO extent SELECT x.input, r.number, x.chain_offset,
+             min(x.length, 10-x.chain_offset), x.blob, x.blob_offset, x.commit_number
+             FROM extent x, revision r WHERE x.input='log' AND x.chain={own}
+             AND x.chain_offset<10 AND r.{entry};
+         INSERT INTO extent SELECT 'log', number, 10, 6, x'{blob}', 0, commit_number
+             FROM revision WHERE {entry};
+         UPDATE revision SET chain=number WHERE {entry};"
+    );
+    let spliced = format!(
+        "UPDATE extent SET chain={own}, chain_offset=12, length=4
+             WHERE input='log' AND blob=x'{blob}';
+         UPDATE revision SET chain={own} WHERE {entry};"
+    );
+    let elsewhere = format!("UPDATE observation SET revision=NULL, chain={own} WHERE {look};");
+    let shorter = format!("UPDATE observation SET length=length-1 WHERE {look};");
+    let gone = format!("DELETE FROM observation WHERE {look};");
+    for damage in [branch, spliced, elsewhere, shorter, gone] {
+        let w = split_twice();
+        let db = crate::archive::open_write(&w.archive.paths().inputs_db(), 1).unwrap();
+        let before = db.total_changes();
+        db.execute_batch(&format!("PRAGMA foreign_keys=OFF; {damage}"))
+            .unwrap();
+        assert!(db.total_changes() > before, "{damage}");
+        drop(db);
+        let verified = crate::verify::restored(w.archive.paths().home(), None).unwrap();
+        assert!(!verified.recovery.unwrap().complete, "{damage}");
+    }
+}
+
+/// Entry 2 of the other copy is a dispute, and entry 3 of it fits after our
+/// own by its length alone.
+#[test]
+fn an_entry_without_a_witness_is_not_joined_by_its_length() {
+    use crate::Change::{Appended, First};
+    for id in [ID, "99990000999900009999000099990000"] {
+        let [ours, theirs] = ["OURS", "them"].map(|own| {
+            let w = numbers::recording_as(ID);
+            see(&w, "log", ("/a", 1), First, b"base");
+            see(&w, "log", ("/a", 2), Appended { from: 4 }, own.as_bytes());
+            w
+        });
+        see(&theirs, "log", ("/a", 3), Appended { from: 8 }, b"!");
+        let receiver = if id == ID {
+            ours
         } else {
-            export(&w, "all.pack", &[])
+            let receiver = numbers::recording_as(id);
+            let pack = super::histories::without_witnesses(&ours);
+            assert!(import_at(&receiver, &pack).unwrap().conflicts.is_empty());
+            admit(&receiver, &export(&ours, "ours.pack", &[]));
+            receiver
         };
-        copies.push((order, w, base, pack));
+        let old = super::histories::without_witnesses(&theirs);
+        let report = import_at(&receiver, &old).unwrap();
+        assert_eq!(report.conflicts.len(), 2, "{report:?}");
+        assert!(report.conflicts[1].contains("Pack again"));
+        assert_eq!(texts(&receiver), ["base", "baseOURS"]);
+        admit(&receiver, &export(&theirs, "again.pack", &[]));
+        assert_eq!(
+            texts(&receiver),
+            ["base", "baseOURS", "basethem", "basethem!"]
+        );
+        let home = receiver.archive.paths().home();
+        let verified = crate::verify::restored(home, None).unwrap();
+        assert!(
+            verified.recovery.unwrap().complete,
+            "{:?}",
+            verified.problems
+        );
     }
-    expected.sort_by_key(|event| event.0);
-    copies.sort_by_key(|copy| copy.0);
-    let receiver = &copies[0].1;
-    for (_, _, base, pack) in &copies[1..] {
-        admit(receiver, base);
-        admit(receiver, pack);
-    }
-    onward(receiver, &expected);
 }
 
+/// A release before this one let a pack of another copy in among our own.
 #[test]
-fn the_earlier_copy_was_longer_than_the_recent_one() {
-    replay(
-        &[0],
-        vec![(2, true, vec![0, 0, 0, 0]), (1, false, vec![0, 2])],
-    );
-}
-
-/// Copies that part after `common` and record on their own, each at times
-/// of its own, and what all of them together acquired.
-fn parted(common: &[u8], branches: &[Vec<u8>]) -> (Vec<WriterArchive>, History) {
-    let mut copies = Vec::new();
-    let mut expected = Vec::new();
-    for (i, ops) in branches.iter().enumerate() {
-        let w = numbers::recording_as(ID);
-        let mut list = Vec::new();
-        perform(&w, &mut list, 1, "/a", 1);
-        for (j, &op) in common.iter().enumerate() {
-            perform(&w, &mut list, 2 + j as i64, "/a", op);
-        }
-        let start = if i == 0 { 0 } else { list.len() };
-        for (j, &op) in ops.iter().enumerate() {
-            perform(
-                &w,
-                &mut list,
-                10 + i as i64 + 3 * j as i64,
-                ["/a", "/b", "/c"][i],
-                op,
-            );
-        }
-        expected.extend_from_slice(&list[start..]);
-        copies.push(w);
-    }
-    expected.sort_by_key(|event| event.0);
-    (copies, expected)
-}
-
-/// Three copies pass on what they have, their own and what they were given,
-/// first in any order and then until each has heard from each other. All of
-/// them then hold every acquisition once, whatever names it came under.
-fn exchange(common: &[u8], branches: &[Vec<u8>], first: &[(usize, usize)]) {
-    let (copies, expected) = parted(common, branches);
-    let n = copies.len();
-    let all = (0..n).flat_map(|from| (0..n).map(move |to| (from, to)));
-    let steps = first.iter().map(|(from, to)| (from % n, to % n));
-    for (step, (from, to)) in steps.chain(all.clone()).chain(all).enumerate() {
-        if from != to {
-            let pack = export(&copies[from], &format!("step-{step}.pack"), &[]);
-            admit(&copies[to], &pack);
-        }
-    }
-    for copy in &copies {
-        check(copy, &export(copy, "after.pack", &[]), &expected);
-    }
-}
-
-#[test]
-fn what_a_third_copy_passes_on_is_the_acquisition_already_held() {
-    // The first two part, tell each other, and the third hears of the
-    // second's entries from the first before it meets the second itself.
-    exchange(
-        &[0, 0],
-        &[vec![0, 0, 1], vec![0, 2], vec![0, 4, 5]],
-        &[(1, 0), (0, 2), (2, 1)],
-    );
-}
-
-proptest! {
-    #![proptest_config(ProptestConfig { cases: 8, max_shrink_iters: 8, ..ProptestConfig::default() })]
-    #[test]
-    fn three_copies_agree_in_whatever_order_they_exchange(
-        common in prop::collection::vec(0u8..6, 0..4),
-        branches in prop::collection::vec(prop::collection::vec(0u8..6, 1..5), 3),
-        first in prop::collection::vec((0usize..3, 0usize..3), 0..5),
-    ) {
-        exchange(&common, &branches, &first);
-    }
-}
-
-proptest! {
-    #![proptest_config(ProptestConfig { cases: 12, max_shrink_iters: 8, ..ProptestConfig::default() })]
-    #[test]
-    fn arbitrary_histories_survive_a_third_party_and_deltas(
-        common in prop::collection::vec(0u8..6,0..4),
-        branches in prop::collection::vec((any::<u8>(),any::<bool>(),prop::collection::vec(0u8..6,1..7)),2..4),
-    ) {
-        replay(&common, branches);
-    }
+fn an_archive_that_mixed_another_copys_entries_with_its_own_takes_no_pack() {
+    use crate::Change::First;
+    let w = numbers::recording_as(ID);
+    see(&w, "log", ("/a", 1), First, b"base");
+    let other = numbers::recording_as(ID);
+    see(&other, "log", ("/b", 2), First, b"other");
+    let pack = export(&other, "other.pack", &[]);
+    admit(&w, &pack);
+    let db = crate::archive::open_write(&w.archive.paths().inputs_db(), 1).unwrap();
+    let marks = db
+        .execute("DELETE FROM meta WHERE key='own_entries_apart'", [])
+        .unwrap();
+    assert_eq!(marks, 1);
+    drop(db);
+    let refused = import_at(&w, &pack).unwrap_err().to_string();
+    assert!(refused.contains("before that import"), "{refused}");
 }

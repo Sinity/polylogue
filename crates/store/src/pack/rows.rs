@@ -16,6 +16,8 @@ use crate::{ConnExt as _, OptionExt as _, Result, StoreError};
 use base64::Engine as _;
 use polylogue_model::BlobHash;
 use rusqlite::{Connection, OptionalExtension as _, params};
+use std::cell::RefCell;
+use std::collections::HashMap;
 
 row! {
     /// What an entry says of its bytes beside where they were found.
@@ -191,6 +193,11 @@ fn basis(
     let Some(parent) = read_entry(conn, &of, false)? else {
         return Ok(None);
     };
+    if let Step::Seen { length, .. } = step
+        && parent.step.bytes().is_none_or(|held| held.length < *length)
+    {
+        return Ok(None);
+    }
     let hash = parent.fingerprint()?;
     Ok(Some((of, parent.commit, hash)))
 }
@@ -309,18 +316,21 @@ fn looked(conn: &Connection, observation: &ObservationRow) -> Result<Step> {
     // of this branch that actually supplied every byte of the sighting.
     let held = match observation.revision {
         Some(number) => number,
-        None => conn
-            .value(
-                "SELECT number FROM inputs.revision
+        // An import of an earlier release could put a sighting before the
+        // reading that covers it. It then names the start of the chain.
+        None => match conn.value(
+            "SELECT number FROM inputs.revision
              WHERE input=?1 AND chain=?2 AND number<?3 AND length>=?4 ORDER BY number LIMIT 1",
-                params![
-                    observation.input,
-                    observation.chain,
-                    observation.number,
-                    observation.length
-                ],
-            )?
-            .or_stored("no revision covers the sighting")?,
+            params![
+                observation.input,
+                observation.chain,
+                observation.number,
+                observation.length
+            ],
+        )? {
+            Some(number) => number,
+            None => observation.chain.or_stored("a sighting names no chain")?,
+        },
     };
     let revision = name_of(conn, &observation.input, held)?;
     Ok(if observation.kind == ObservationClass::Deleted {
@@ -374,11 +384,39 @@ pub(super) fn same_statement(held: &Entry, given: &Entry) -> bool {
     *held == given
 }
 
+/// Whether two sightings of equal length name two revisions of one chain. An
+/// earlier release named the start of the chain, without a basis, where this
+/// one names the revision that held the bytes.
+fn same_look(conn: &Connection, held: &Entry, given: &Entry) -> Result<bool> {
+    let (
+        Step::Seen { revision: of, .. },
+        Step::Seen {
+            revision: named, ..
+        },
+    ) = (&held.step, &given.step)
+    else {
+        return Ok(false);
+    };
+    if held.basis.is_some() && given.basis.is_some() {
+        return Ok(false);
+    }
+    let mut alike = given.clone();
+    if let Step::Seen { revision, .. } = &mut alike.step {
+        revision.clone_from(of);
+    }
+    if !same_statement(held, &alike) {
+        return Ok(false);
+    }
+    let input = held.input.id.as_str();
+    let chain = physical_chain(conn, input, of)?;
+    Ok(chain.is_some() && chain == physical_chain(conn, input, named)?)
+}
+
 /// Whether two statements of one entry say the same. Stored bytes can be cut
 /// into other blobs than they were recorded in, so extents are compared by
 /// what they hold.
-fn same(blobs: &Blobs, held: &Entry, given: &Entry) -> Result<bool> {
-    if same_statement(held, given) {
+fn same(conn: &Connection, blobs: &Blobs, held: &Entry, given: &Entry) -> Result<bool> {
+    if same_statement(held, given) || same_look(conn, held, given)? {
         return Ok(true);
     }
     let bare = |entry: &Entry| {
@@ -452,31 +490,68 @@ pub(super) fn basis_entry(
     }
 }
 
-fn supplying_chain(conn: &Connection, entry: &Entry, start: i64) -> Result<i64> {
-    if let Some((id, _, _)) = &entry.basis
-        && entry.step.is_append()
-        && let Some(prefix) = revision_of(conn, &entry.input.id, id)?
-    {
-        return Ok(prefix.chain);
+/// The chain here that holds every byte the entry `of` had reached. An entry
+/// is kept without a revision when a longer reading held its bytes already;
+/// they then lie where the entry it continued has its own.
+fn physical_chain(conn: &Connection, input: &str, of: &EntryId) -> Result<Option<i64>> {
+    let mut at = of.clone();
+    let mut before = i64::MAX;
+    loop {
+        if let Some(row) = revision_of(conn, input, &at)? {
+            return Ok(Some(row.chain));
+        }
+        let Some(entry) = kept(conn, &at)? else {
+            return Ok(None);
+        };
+        // Each step goes back in time, also through damaged records.
+        if entry.input.id != input || entry.stamp >= before {
+            return Ok(None);
+        }
+        before = entry.stamp;
+        at = match (entry.basis, entry.step.bytes()) {
+            (Some((basis, _, _)), _) => basis,
+            (None, Some(bytes)) if bytes.chain != at => bytes.chain.clone(),
+            (None, _) => return Ok(None),
+        };
     }
-    Ok(start)
 }
 
-/// A stored witness alone cannot substitute for the revision. The only
-/// bytes allowed without a revision are already covered by another reading.
+/// The chain an entry's bytes go to when its own chain starts at `start`.
+fn supplying_chain(conn: &Connection, entry: &Entry, start: i64) -> Result<Option<i64>> {
+    match &entry.basis {
+        Some((id, _, _)) if entry.step.is_append() => physical_chain(conn, &entry.input.id, id),
+        _ => Ok(Some(start)),
+    }
+}
+
+/// Whether two chains of an input begin with the same `length` bytes.
+fn same_start(
+    conn: &Connection,
+    blobs: &Blobs,
+    input: &str,
+    (left, right): (i64, i64),
+    length: u64,
+) -> Result<bool> {
+    Ok(left == right
+        || same_bytes(
+            blobs,
+            &extents(conn, input, left, 0, length)?,
+            &extents(conn, input, right, 0, length)?,
+        )?)
+}
+
+/// Whether a reader finds what the entry states. A stored witness alone
+/// cannot substitute for its rows. Bytes are allowed without a revision of
+/// their own only where a longer reading covers them.
 pub(crate) fn readable(conn: &Connection, blobs: &Blobs, entry: &Entry) -> Result<bool> {
     entry.check("stored entry")?;
-    let input = &entry.input.id;
-    let Some(bytes) = entry.step.bytes() else {
-        let (Step::Seen { revision, .. } | Step::Gone { revision }) = &entry.step else {
-            unreachable!("a step without bytes is a look")
-        };
-        if revision_of(conn, input, revision)?.is_none() {
-            return Ok(kept(conn, revision)?.is_some());
+    let input = entry.input.id.as_str();
+    let bytes = match &entry.step {
+        Step::Seen { revision, length } => {
+            return look_readable(conn, blobs, entry, revision, Some(*length));
         }
-        return conn.exists("SELECT EXISTS(SELECT 1 FROM inputs.observation o
-            JOIN inputs.recorder r ON r.pk=o.recorder WHERE r.id=?1 AND o.sequence=?2 AND o.input=?3)",
-            params![entry.recorder,entry.sequence,input]);
+        Step::Gone { revision } => return look_readable(conn, blobs, entry, revision, None),
+        step => step.bytes().expect("a step that stores"),
     };
     let chain = if let Some(row) = revision_of(conn, input, &entry.id())? {
         if row.length != number_in_range(bytes.length)? {
@@ -487,7 +562,9 @@ pub(crate) fn readable(conn: &Connection, blobs: &Blobs, entry: &Entry) -> Resul
         let Some(start) = revision_of(conn, input, &bytes.chain)? else {
             return Ok(false);
         };
-        let chain = supplying_chain(conn, entry, start.chain)?;
+        let Some(chain) = supplying_chain(conn, entry, start.chain)? else {
+            return Ok(false);
+        };
         // A discarded tail can leave all its extents behind.
         if !conn.exists(
             "SELECT EXISTS(SELECT 1 FROM inputs.revision
@@ -498,9 +575,106 @@ pub(crate) fn readable(conn: &Connection, blobs: &Blobs, entry: &Entry) -> Resul
         }
         chain
     };
+    if bytes.offset > 0 {
+        // What the entry followed: its own bytes can fit after others.
+        let before = entry.basis.as_ref().map_or(&bytes.chain, |(id, _, _)| id);
+        let Some(followed) = physical_chain(conn, input, before)? else {
+            return Ok(false);
+        };
+        if !same_start(conn, blobs, input, (chain, followed), bytes.offset)? {
+            return Ok(false);
+        }
+    }
     let known = extents(conn, input, chain, bytes.offset, bytes.length)?;
     same_bytes(blobs, &known, &bytes.extents)
 }
+
+/// Whether a look has its row, and that shows the bytes of the entry named.
+fn look_readable(
+    conn: &Connection,
+    blobs: &Blobs,
+    entry: &Entry,
+    of: &EntryId,
+    length: Option<u64>,
+) -> Result<bool> {
+    let input = entry.input.id.as_str();
+    let Some(row) = observation_of(conn, entry)? else {
+        return Ok(false);
+    };
+    let Some(named) = physical_chain(conn, input, of)? else {
+        return Ok(false);
+    };
+    let shown = match row.revision {
+        Some(number) => conn.scalar_optional(
+            "SELECT chain FROM inputs.revision WHERE input = ?1 AND number = ?2",
+            params![input, number],
+        )?,
+        None => row.chain,
+    };
+    let Some(shown) = shown else {
+        return Ok(false);
+    };
+    match length {
+        None => Ok(row.kind == ObservationClass::Deleted && shown == named),
+        Some(length) => Ok(row.length == Some(number_in_range(length)?)
+            && same_start(conn, blobs, input, (shown, named), length)?),
+    }
+}
+
+fn observation_of(conn: &Connection, entry: &Entry) -> Result<Option<ObservationRow>> {
+    let Some(recorder) = recorder(conn, &entry.recorder)? else {
+        return Ok(None);
+    };
+    let row = conn.maybe(&ObservationRow::OF_ENTRY, params![recorder, entry.sequence])?;
+    Ok(row.filter(|row| row.input == entry.input.id))
+}
+
+/// Refuses an archive that a release without qualified names gave entries of
+/// another copy of itself: they stand among its own there, under its own
+/// recorder, and nothing tells them apart any more. Asked once, before the
+/// first import by a release that keeps them apart.
+pub(super) fn only_own_entries(conn: &Connection, blobs: &Blobs) -> Result<()> {
+    if conn.exists(
+        "SELECT EXISTS(SELECT 1 FROM inputs.meta WHERE key = ?1)",
+        [OWN_ENTRIES_APART],
+    )? {
+        return Ok(());
+    }
+    let own: String = conn.scalar("SELECT id FROM inputs.recorder WHERE pk = 1", [])?;
+    let packs: Vec<[u8; 32]> = conn
+        .prepare("SELECT id FROM inputs.pack ORDER BY id")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for id in packs.into_iter().map(BlobHash) {
+        let manifest = super::manifest(conn, blobs, id)?;
+        if manifest
+            .cut
+            .get(&super::GroupKind::Inputs)
+            .is_some_and(|cut| cut.contains_key(&own))
+        {
+            return Err(super::refuse(
+                Outcome::Conflicting,
+                format!("pack {id}"),
+                "this archive took it in with an earlier release, which kept entries of another \
+                 copy of the archive among its own. Import into a copy of the archive from \
+                 before that import",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The first import records that [`only_own_entries`] held.
+pub(super) fn own_entries_stay_apart(tx: &Connection) -> Result<()> {
+    tx.prepare_cached(
+        "INSERT INTO inputs.meta(key, value) VALUES (?1, '1') ON CONFLICT DO NOTHING",
+    )?
+    .execute([OWN_ENTRIES_APART])?;
+    Ok(())
+}
+
+/// The key in the meta of `inputs.db` that says so.
+const OWN_ENTRIES_APART: &str = "own_entries_apart";
 
 /// Never erase the old pack's evidence. Its dispute ceases to be outstanding
 /// only when a witnessed version of precisely that statement was admitted.
@@ -511,7 +685,7 @@ pub(crate) fn resolved(conn: &Connection, record: &Record) -> Result<bool> {
     let id = old.id().unqualified();
     for candidate in [id.clone(), id.qualified(old.fingerprint()?)] {
         if let Some(accepted) = entry_at(conn, &candidate)? {
-            if accepted.statement() == old.statement() {
+            if accepted.statement() == old.statement() || same_look(conn, &accepted, old)? {
                 return Ok(true);
             }
             if old.commit.is_some() && accepted.commit == old.commit {
@@ -519,7 +693,10 @@ pub(crate) fn resolved(conn: &Connection, record: &Record) -> Result<bool> {
             }
         }
     }
-    Ok(false)
+    // The qualified name holds the hash of how this release states it.
+    Ok(matches!(old.step, Step::Seen { .. })
+        && old.basis.is_none()
+        && variants(conn, &id, |other| same_look(conn, other, old))?)
 }
 
 /// The sender can have qualified the acquisition kept here under its
@@ -603,6 +780,8 @@ pub(crate) struct Admission<'a> {
     pub blobs: &'a Blobs,
     pub pack: BlobHash,
     pub commit_number: i64,
+    /// What [`Self::disputed`] found in this transaction, by recorder.
+    pub disputed: RefCell<HashMap<String, bool>>,
 }
 
 impl Admission<'_> {
@@ -638,6 +817,12 @@ impl Admission<'_> {
     /// Keeps a record as it states itself. One that names something already
     /// kept with other content is a conflict too, and both stay.
     fn keep(&self, record: &Record, conflict: bool) -> Result<Outcome> {
+        if let Record::Entry(entry) = record
+            && (conflict || entry.id().original().is_some())
+        {
+            let of = entry.id().unqualified().0;
+            self.disputed.borrow_mut().insert(of, true);
+        }
         let identity = record.identity();
         let line =
             canonical_json::canonical_json(record).map_err(|error| malformed(&identity, error))?;
@@ -738,7 +923,7 @@ impl Admission<'_> {
         entry.rename(original.clone());
         let primary = entry_at(self.tx, &original)?;
         if let Some(held) = &primary {
-            if same(self.blobs, held, &entry)? {
+            if same(self.tx, self.blobs, held, &entry)? {
                 return self.repeated(held, entry);
             }
             if given.commit.is_some() && held.commit == given.commit {
@@ -746,15 +931,23 @@ impl Admission<'_> {
             }
         }
         let local = recorder(self.tx, &original.0)? == Some(1);
+        if primary.is_none() && given.commit.is_none() && !local && self.disputed(&original.0)? {
+            return self.keep(&Record::Entry(Box::new(given.clone())), true);
+        }
         if local || primary.is_some() {
             let fork = original.qualified(entry.fingerprint()?);
             entry.rename(fork.clone());
             if let Some(other) = entry_at(self.tx, &fork)? {
-                return if same(self.blobs, &other, &entry)? {
+                return if same(self.tx, self.blobs, &other, &entry)? {
                     self.repeated(&other, entry)
                 } else {
                     self.keep(&Record::Entry(Box::new(given.clone())), true)
                 };
+            }
+            // Without its commit nothing says whether an entry that names
+            // this archive is of another copy of it.
+            if local && given.commit.is_none() {
+                return self.keep(&Record::Entry(Box::new(given.clone())), true);
             }
             if let Some(held) = primary
                 && (held.commit.is_none() || given.commit.is_none())
@@ -776,11 +969,44 @@ impl Admission<'_> {
                 self.keep(&Record::Entry(Box::new(given.clone())), true)
             }
             Admitted::As(outcome) => Ok(outcome),
-            Admitted::Kept => self.keep(&Record::Entry(Box::new(entry)), false),
+            Admitted::Kept => {
+                // Losing the record alone then leaves a recorder without it.
+                self.recorder(&entry)?;
+                self.keep(&Record::Entry(Box::new(entry)), false)
+            }
         }
     }
 
+    /// Whether more than one copy of the archive `of` recorded what is here,
+    /// or was offered. What an entry without its commit follows is then open:
+    /// equal lengths alone would put it after the bytes of another copy.
+    fn disputed(&self, of: &str) -> Result<bool> {
+        if let Some(known) = self.disputed.borrow().get(of) {
+            return Ok(*known);
+        }
+        let found = self.tx.exists(
+            "SELECT EXISTS(SELECT 1 FROM inputs.recorder
+                 WHERE id >= 'fork:' AND id < 'fork;' AND substr(id, -length(?1) - 1) = ':' || ?1)
+             OR EXISTS(SELECT 1 FROM inputs.pack_record
+                 WHERE kind = 'entry' AND conflict = 1 AND record ->> 'recorder' = ?1)",
+            [of],
+        )?;
+        self.disputed.borrow_mut().insert(of.into(), found);
+        Ok(found)
+    }
+
     fn repeated(&self, held: &Entry, entry: Entry) -> Result<Outcome> {
+        if entry.step.bytes().is_none() && observation_of(self.tx, held)?.is_none() {
+            // An earlier release only kept a look at an entry that a longer
+            // reading covers.
+            let mut look = held.clone();
+            if look.commit.is_none() {
+                look.commit.clone_from(&entry.commit);
+            }
+            if let Admitted::As(Outcome::Accepted) = self.entry(&look)? {
+                return Ok(Outcome::Accepted);
+            }
+        }
         if held.commit.is_none() && entry.commit.is_some() {
             // The same old statement now has evidence of its origin.
             return self.keep(&Record::Entry(Box::new(entry)), false);
@@ -800,34 +1026,39 @@ impl Admission<'_> {
             return CONFLICTING;
         }
         let number = self.number(entry)?;
+        let mut covered = false;
         // What the entry adds, all known before the first row is written.
         let mut revision = None;
         let branch;
         let (class, held, chain, length) = match &entry.step {
             Step::Seen { revision: of, .. } | Step::Gone { revision: of } => {
-                let Some(held) = revision_of(tx, input, of)? else {
-                    // A look at an entry that is only kept is kept with it.
-                    return if kept(tx, of)?.is_some() {
-                        Ok(Admitted::Kept)
-                    } else {
-                        CONFLICTING
-                    };
+                let held = match revision_of(tx, input, of)? {
+                    Some(held) => Some((held.number, held.chain, held.length, held.kind)),
+                    // A longer reading covers the entry it saw. The look
+                    // names the chain that holds the bytes.
+                    None => {
+                        covered = true;
+                        self.covering(input, of, number)?
+                    }
+                };
+                let Some((held, chain, reached, kind)) = held else {
+                    return CONFLICTING;
                 };
                 match &entry.step {
                     Step::Seen { length, .. } => {
                         let length = number_in_range(*length)?;
-                        let class = if held.kind == RevisionKind::Imported {
+                        let class = if kind == RevisionKind::Imported {
                             ObservationClass::Imported
                         } else {
                             ObservationClass::Back
                         };
-                        if held.length == length {
-                            (class, Some(held.number), None, Some(length))
+                        if reached == length {
+                            (class, Some(held), None, Some(length))
                         } else {
-                            (class, None, Some(held.chain), Some(length))
+                            (class, None, Some(chain), Some(length))
                         }
                     }
-                    _ => (ObservationClass::Deleted, Some(held.number), None, None),
+                    _ => (ObservationClass::Deleted, Some(held), None, None),
                 }
             }
             step => {
@@ -865,6 +1096,7 @@ impl Admission<'_> {
             || entry.basis.is_some()
             || entry.id().original().is_some()
             || number != entry.stamp
+            || covered
         {
             // The import commit cannot stand in for the originating one.
             self.keep(&Record::Entry(Box::new(entry.clone())), false)?;
@@ -945,6 +1177,44 @@ impl Admission<'_> {
         Ok(Admitted::As(Outcome::Accepted))
     }
 
+    /// The revision before `number` that shows most of the entry `of`, which
+    /// a longer reading covers: its number, chain, length and kind.
+    fn covering(
+        &self,
+        input: &str,
+        of: &EntryId,
+        number: i64,
+    ) -> Result<Option<(i64, i64, i64, RevisionKind)>> {
+        let Some(chain) = physical_chain(self.tx, input, of)? else {
+            return Ok(None);
+        };
+        let Some(seen) = kept(self.tx, of)? else {
+            return Ok(None);
+        };
+        let Some(bytes) = seen.step.bytes() else {
+            return Ok(None);
+        };
+        Ok(self
+            .tx
+            .prepare_cached(
+                "SELECT number, length FROM inputs.revision
+                 WHERE input = ?1 AND chain = ?2 AND number < ?3
+                 ORDER BY length >= ?4 DESC, iif(length >= ?4, number, -number) LIMIT 1",
+            )?
+            .query_row(
+                params![input, chain, number, number_in_range(bytes.length)?],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .map(|(held, length)| {
+                let kind = match seen.step {
+                    Step::Imported(_) => RevisionKind::Imported,
+                    _ => RevisionKind::Appended,
+                };
+                (held, chain, length, kind)
+            }))
+    }
+
     /// The number an entry gets here: the one it states, unless another
     /// archive that ends its numbers with the same digits gave its own entry
     /// of the input that number. Then the archive with the smaller ID comes
@@ -1000,7 +1270,9 @@ impl Admission<'_> {
         let Some(start) = revision_of(tx, input, &bytes.chain)? else {
             return Ok(Placed::Differs);
         };
-        let chain = supplying_chain(tx, entry, start.chain)?;
+        let Some(chain) = supplying_chain(tx, entry, start.chain)? else {
+            return Ok(Placed::Differs);
+        };
         let (held, last): (Option<i64>, Option<i64>) = tx
             .prepare_cached(
                 "SELECT max(length), max(number) FROM inputs.revision

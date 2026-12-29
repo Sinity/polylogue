@@ -2,6 +2,7 @@
 
 mod files;
 mod forks;
+mod histories;
 mod numbers;
 
 use super::*;
