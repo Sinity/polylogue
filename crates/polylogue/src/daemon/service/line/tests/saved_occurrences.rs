@@ -1,0 +1,96 @@
+//! An entity can appear more than once in a saved answer.
+use super::*;
+use crate::protocol::line::StepAnswer;
+
+const FIRST: &str = "session:claude-code:s1";
+const SECOND: &str = "session:claude-code:s2";
+
+fn save(d: &TestDaemon, id: &str, mut input: Value) -> String {
+    input["steps"] = json!([{"verb":"save"}]);
+    let StepAnswer::Saved(report) = crate::test_answers::step(line(d, id, input)) else {
+        panic!("expected saved rows")
+    };
+    report.saved_rows.result
+}
+
+fn joined(d: &TestDaemon) -> String {
+    let result = save(d, "repeat", json!({"references":[SECOND, SECOND]}));
+    format!("sessions | join ({result}) on id = id")
+}
+
+#[test]
+fn limiting_a_join_selects_one_pair_even_if_the_same_session_matches_twice() {
+    let d = two_sessions();
+    let joined = joined(&d);
+    let limited = listing_value(&d, &format!("{joined} | limit 1 | fields id"));
+    assert_eq!(limited["rows"], json!([{"id":"claude-code:s2"}]));
+}
+
+#[test]
+fn a_join_pages_both_occurrences_of_the_same_pair() {
+    let d = two_sessions();
+    let query = joined(&d);
+    let page = |cursor: Option<&str>| {
+        let answer = Call::new(
+            "rows",
+            json!({"selection":query,"fields":["id"],"page_size":1}),
+        )
+        .cursor(cursor)
+        .answer(&d.daemon);
+        crate::test_answers::ok(crate::test_answers::listing(answer))
+    };
+    let first = page(None);
+    assert_eq!(first["rows"], json!([{"id":"claude-code:s2"}]));
+    let second = page(Some(first["next"].as_str().unwrap()));
+    assert_eq!(second["rows"], first["rows"]);
+    assert_eq!(second["offset"], 1);
+    assert!(second["next"].is_null());
+    let back = page(Some(second["previous"].as_str().unwrap()));
+    assert_eq!(back["rows"], first["rows"]);
+    assert_eq!(back["offset"], 0);
+}
+
+#[test]
+fn identical_repeated_references_have_no_moves() {
+    let d = two_sessions();
+    let input = json!({"references":[SECOND, FIRST, SECOND]});
+    let a = save(&d, "before", input.clone());
+    let b = save(&d, "after", input);
+    let answer = line(
+        &d,
+        "compare",
+        json!({"selection":format!("{b} | diff ({a})")}),
+    );
+    assert!(
+        matches!(answer.outcome, command_surface::Outcome::Empty(_))
+            || answer
+                .value()
+                .is_some_and(|v| v["reply"]["rows"] == json!([])),
+        "{answer:?}"
+    );
+}
+
+#[test]
+fn membership_recognizes_a_saved_resume_link_without_a_branch_or_spawning_call() {
+    let d = test_daemon::start_with_sources_and_workers(
+        "first prompt",
+        &|home| {
+            let mut record: Value =
+                serde_json::from_str(&polylogue_testkit::claude_user("u2", "s2", "resume"))
+                    .unwrap();
+            record["resumeSessionId"] = json!("s1");
+            std::fs::write(
+                home.join(".claude/projects/-p/s2.jsonl"),
+                format!("{record}\n"),
+            )
+            .unwrap();
+        },
+        1,
+        2,
+    );
+    let result = save(&d, "links", json!({"selection":"session_links"}));
+    let kept = listing_value(&d, &result);
+    assert_eq!(kept["rows"].as_array().unwrap().len(), 1);
+    let members = listing_value(&d, &format!("session_links where in:{result}"));
+    assert_eq!(members["rows"], kept["rows"]);
+}
