@@ -203,6 +203,31 @@ impl Family<'_> {
         Report::new(self, sizes, samples)
     }
 
+    // Controls need the small baseline even when the requested series ends
+    // earlier. Measure each size once so a retry cannot hide a bad answer.
+    fn series(&self, sizes: &[u64], run: &dyn Fn(u64, &mut Work)) -> (Report, Report) {
+        let small = self.measure(SMALL, run);
+        let extra: Vec<_> = sizes
+            .iter()
+            .copied()
+            .filter(|n| !SMALL.contains(n))
+            .collect();
+        let mut samples: Vec<_> = small
+            .samples
+            .iter()
+            .filter(|s| sizes.contains(&s.size))
+            .cloned()
+            .collect();
+        samples.extend(self.measure(&extra, run).samples);
+        let mut report = Report::new(self, sizes, samples);
+        for problem in &small.problems {
+            if !report.problems.contains(problem) {
+                report.problems.push(problem.clone());
+            }
+        }
+        (small, report)
+    }
+
     /// Checks the operation at the sizes of this run and that each control
     /// is rejected for its own reason. The controls take the small sizes.
     ///
@@ -211,10 +236,7 @@ impl Family<'_> {
     /// When the operation has a problem or a control has none.
     pub fn check(&self, run: impl Fn(u64, &mut Work), controls: &[Control<'_>]) {
         assert!(!controls.is_empty(), "{} has no control", self.name);
-        let small = self.measure(SMALL, &run);
-        let sizes = sizes();
-        let larger = (sizes != SMALL).then(|| self.measure(&sizes, &run));
-        let mut report = larger.unwrap_or_else(|| small.clone());
+        let (small, mut report) = self.series(&sizes(), &run);
         let by_instructions = self.needs_instructions(controls);
         if let Some(test) = std::thread::current().name()
             && test.contains("growth::")

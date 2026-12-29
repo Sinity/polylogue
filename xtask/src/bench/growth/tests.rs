@@ -5,7 +5,7 @@ fn family(steps: [u64; 2], problems: &[&str]) -> Value {
     json!({"family": "sum", "size": "numbers",
         "samples": [{"size": 10, "costs": {"steps": steps[0]}, "seconds": 0.5, "answers": 1},
                     {"size": 100, "costs": {"steps": steps[1]}, "seconds": 0.7, "answers": 1}],
-        "costs": [], "problems": problems, "controls": {"rejected": [], "accepted": []}})
+        "costs": [], "problems": problems, "controls": {"rejected": [{"name": "double", "why": "twice the steps"}], "accepted": []}})
 }
 
 /// The results file of a family that wrote `value`.
@@ -77,4 +77,18 @@ fn every_crate_with_families_is_built() {
         .collect();
     built.sort_unstable();
     assert_eq!(with_families, built);
+}
+
+#[test]
+fn an_empty_series_or_an_unchecked_answer_cannot_be_compared() {
+    for (field, value) in [
+        ("/samples", json!([])),
+        ("/samples/0/answers", json!(0)),
+        ("/samples/1/costs", json!({})),
+        ("/controls/rejected", json!([])),
+    ] {
+        let mut incomplete = family([20, 200], &[]);
+        *incomplete.pointer_mut(field).unwrap() = value;
+        assert_eq!(results(&incomplete).unwrap().outcome, "failed");
+    }
 }

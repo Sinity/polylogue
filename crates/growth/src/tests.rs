@@ -273,3 +273,26 @@ fn a_run_ends_with_the_largest_size_it_was_given() {
     assert_eq!(sizes_to(3_400), [10, 100, 1_000, 3_400]);
     assert_eq!(sizes_to(100), [10, 100]);
 }
+
+#[test]
+fn the_control_baseline_and_the_requested_run_share_observations() {
+    let calls = std::cell::RefCell::new(Vec::new());
+    let (_, report) = SUM.series(&sizes_to(3400), &|n, work| {
+        calls.borrow_mut().push(n);
+        sum(n, work);
+        if n == 100 {
+            work.answer(&0, &1);
+        }
+    });
+    assert_eq!(calls.into_inner(), [10, 100, 1000, 3400]);
+    assert!(matches!(
+        report.problems.as_slice(),
+        [Problem::WrongAnswer { size: 100, .. }]
+    ));
+    let broken = SUM.measure(SMALL, |n, work| {
+        sum(n, work);
+        work.answer(&0, &1);
+        assert_ne!(n, 100);
+    });
+    assert_eq!(broken.rejected_for(Fails::Answers, &report), None);
+}

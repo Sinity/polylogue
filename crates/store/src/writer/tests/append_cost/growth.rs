@@ -518,3 +518,51 @@ fn a_prompt_after_messages_that_many_sessions_state() {
         }],
     );
 }
+
+#[test]
+fn equal_prompt_occurrences_survive_a_retransmission() {
+    let run = |size: u64, work: &mut Work, passes, collapse: bool| {
+        crate::activity::enable_writer_profile();
+        let mut w = WriterArchive::new();
+        let prompts = || {
+            (0..size)
+                .flat_map(|n| prompt(n, "again"))
+                .collect::<Vec<_>>()
+        };
+        w.write("s", prompts());
+        w.restart();
+        count(&mut w, work, |w| {
+            for _ in 0..passes {
+                w.write("s", prompts());
+            }
+        });
+        let mut found = transcript(&w, "s");
+        if collapse {
+            found.dedup_by(|a, b| a.1 == b.1);
+        }
+        let expected = (0..size)
+            .map(|n| (format!("claude-code:s-p{n}"), "again".to_owned()))
+            .collect::<Vec<_>>();
+        work.answer(&found, &expected);
+    };
+    Family {
+        name: "writer.occurrences",
+        size: "distinct prompts with equal bodies",
+        costs: &[(STEPS, Growth::Linear)],
+    }
+    .check(
+        |n, w| run(n, w, 1, false),
+        &[
+            Control {
+                name: "replays the batch three times",
+                fails: Fails::CostsMore(STEPS),
+                run: &|n, w| run(n, w, 3, false),
+            },
+            Control {
+                name: "folds equal bodies",
+                fails: Fails::Answers,
+                run: &|n, w| run(n, w, 1, true),
+            },
+        ],
+    );
+}

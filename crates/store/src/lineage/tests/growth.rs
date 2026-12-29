@@ -411,3 +411,64 @@ mod by_instructions {
         );
     }
 }
+
+#[test]
+fn resolving_a_member_among_many_aliases() {
+    use polylogue_model::annotation::{AnnotationKind, LinkRole, NewAnnotation, NewAnnotationLink};
+    use polylogue_model::{Reference, user::UserWrite};
+    let run = |size: u64, work: &mut Work, passes, wrong: bool| {
+        let mut w = WriterArchive::new();
+        w.write("a", vec![]);
+        w.write("b", vec![]);
+        let alias = |n| format!("reviewer{n}");
+        let annotations = (0..size)
+            .map(|n| NewAnnotation {
+                kind: AnnotationKind::Member,
+                key: Some(alias(n)),
+                value: None,
+                valid_until: None,
+                links: vec![NewAnnotationLink {
+                    role: LinkRole::About,
+                    reference: Reference::Session(id(if n == 0 {
+                        "claude-code:a"
+                    } else {
+                        "claude-code:b"
+                    })),
+                }],
+            })
+            .collect();
+        w.user(UserWrite::Assert { annotations }).unwrap();
+        let pool = w.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let key = alias(if wrong { 0 } else { size - 1 });
+        for _ in 0..passes {
+            let (found, steps) = work.measure(|| {
+                crate::fixture::steps(reader.conn().unwrap(), |_| {
+                    reader.member_session(&key, None).unwrap()
+                })
+            });
+            work.count(STEPS, steps);
+            work.answer(&found, &id("claude-code:b"));
+        }
+    };
+    Family {
+        name: "lineage.alias",
+        size: "member names",
+        costs: &[(STEPS, Growth::Linear)],
+    }
+    .check(
+        |n, w| run(n, w, 1, false),
+        &[
+            Control {
+                name: "resolves twice",
+                fails: Fails::CostsMore(STEPS),
+                run: &|n, w| run(n, w, 2, false),
+            },
+            Control {
+                name: "uses the first member",
+                fails: Fails::Answers,
+                run: &|n, w| run(n, w, 1, true),
+            },
+        ],
+    );
+}

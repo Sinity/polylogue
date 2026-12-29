@@ -138,3 +138,50 @@ fn encoding_a_long_document_as_markdown() {
         ],
     );
 }
+
+#[test]
+fn encoding_a_document_one_line_per_part() {
+    let run = |size, work: &mut Work, passes, drop_footer| {
+        let doc = items(size);
+        let mut lines = String::new();
+        for _ in 0..passes {
+            lines = work.measure(|| encode(&doc, Format::Jsonl));
+            work.count(OUT_BYTES, lines.len() as u64);
+        }
+        let mut parts: Vec<ReadPart> = lines
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        if drop_footer {
+            parts.pop();
+        }
+        let mut expected = vec![ReadPart::Header(doc.header)];
+        expected.extend(doc.items.into_iter().map(ReadPart::Item));
+        expected.push(ReadPart::Footer(Box::new(doc.footer)));
+        work.answer(&parts, &expected);
+    };
+    Family {
+        name: "encode.jsonl",
+        size: "document items",
+        costs: &[
+            (ALLOCATED, Growth::Linear),
+            (OUT_BYTES, Growth::Linear),
+            (INSTRUCTIONS, Growth::Linear),
+        ],
+    }
+    .check(
+        |n, w| run(n, w, 1, false),
+        &[
+            Control {
+                name: "serializes twice",
+                fails: Fails::CostsMore(OUT_BYTES),
+                run: &|n, w| run(n, w, 2, false),
+            },
+            Control {
+                name: "omits the footer",
+                fails: Fails::Answers,
+                run: &|n, w| run(n, w, 1, true),
+            },
+        ],
+    );
+}

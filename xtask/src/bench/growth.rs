@@ -23,6 +23,8 @@ const TARGETS: &[&str] = &[
     "-p",
     "polylogue",
     "-p",
+    "polylogue-engine",
+    "-p",
     "polylogue-model",
     "-p",
     "polylogue-render",
@@ -124,7 +126,18 @@ fn results(family: &Value) -> Result<Results, String> {
         figures.time(format!("seconds.{size}"), sample["seconds"].as_f64());
     }
     let clean = |list: &Value| list.as_array().is_some_and(Vec::is_empty);
-    let completed = clean(&family["problems"]) && clean(&family["controls"]["accepted"]);
+    let completed = clean(&family["problems"])
+        && clean(&family["controls"]["accepted"])
+        && family["controls"]["rejected"]
+            .as_array()
+            .is_some_and(|controls| !controls.is_empty())
+        && samples.len() >= 2
+        && samples.iter().all(|sample| {
+            sample["answers"].as_u64().is_some_and(|n| n > 0)
+                && sample["costs"]
+                    .as_object()
+                    .is_some_and(|counts| counts.values().any(Value::is_u64))
+        });
     Ok(Results {
         workload: "growth",
         run: name.to_owned(),

@@ -325,3 +325,51 @@ mod by_instructions {
         );
     }
 }
+
+#[test]
+fn reading_disjoint_slices_of_a_shared_blob() {
+    let run = |size: u64, work: &mut Work, passes, shifted: bool| {
+        let blob = piece(42);
+        let width = 17;
+        let w = Fixture::new(size * width);
+        let offset = |n: u64| (n * 97) % (PIECE as u64 - width);
+        w.add_group((0..size).map(|n| (n * width, width, offset(n), blob.as_slice())));
+        let chain = w.load(size * width);
+        let plain: Vec<_> = (0..size)
+            .flat_map(|n| {
+                let at = offset(n) as usize;
+                blob[at..at + width as usize].iter().copied()
+            })
+            .collect();
+        for _ in 0..passes {
+            let mut read = measure(work, &w, || {
+                chain.read_range(&w.store, 0, chain.length).unwrap()
+            });
+            if shifted {
+                read.rotate_left(1);
+            }
+            work.answer(&blake3::hash(&read), &blake3::hash(&plain));
+            work.answer(&read, &plain);
+        }
+    };
+    Family {
+        name: "chain.shared",
+        size: "noncontiguous extents of one blob",
+        costs: &[(DECODED, Growth::Linear), (INSTRUCTIONS, Growth::Linear)],
+    }
+    .check(
+        |n, w| run(n, w, 1, false),
+        &[
+            Control {
+                name: "reconstructs twice",
+                fails: Fails::CostsMore(DECODED),
+                run: &|n, w| run(n, w, 2, false),
+            },
+            Control {
+                name: "starts one byte late",
+                fails: Fails::Answers,
+                run: &|n, w| run(n, w, 1, true),
+            },
+        ],
+    );
+}

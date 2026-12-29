@@ -104,6 +104,22 @@ steps = [
   { killed_at = { point = "capture.after_commit" } }, "store",
 ]
 
+[[way]]
+name = "a sealed prefix, live tail and delayed hooks across a repeated delta"
+steps = [
+  { write = { file = "morning", lines = 2 } }, { write = { file = "hooks", lines = 1 } }, "store",
+  { author = "claim" }, { author = "brief" }, { pack = { name = "base" } },
+  { write = { file = "hooks" } }, { write = { file = "capture" } }, { write = { file = "image" } }, "store",
+  { pack = { name = "delta", since = "base" } }, "leave_archive",
+  { pack_refused = "delta" }, { import_pack = { name = "base" } },
+  { held_at = { point = "write.archive_commit", write = { file = "morning" } } },
+  { author = "later" }, { write = { file = "again" } }, "store",
+  { import_pack = { name = "delta", killed_at = "pack.records" } },
+  { import_pack = { name = "delta" } }, "store", { shows = 2 },
+  { write = { file = "late" } }, "store", { shows = 3 },
+  { import_pack = { name = "delta" } }, { import_pack = { name = "base" } }, "restart", "store",
+]
+
 [facts]
 sessions = ["claude-code:morning", "claude-code:late", "chatgpt:fixture"]
 waiting = ["claude-code:never"]

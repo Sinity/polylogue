@@ -170,6 +170,15 @@ impl Report {
     /// The reason this variant is rejected, when it is the one named.
     /// `operation` is the series of the real one.
     pub(crate) fn rejected_for(&self, fails: Fails, operation: &Report) -> Option<String> {
+        // An interrupted or unmeasured control proves nothing, even when
+        // another size had the intended defect.
+        if self
+            .problems
+            .iter()
+            .any(|problem| !matches!(problem, Problem::Grows { .. } | Problem::WrongAnswer { .. }))
+        {
+            return None;
+        }
         match fails {
             Fails::Grows(named) => self.problems.iter().find_map(|problem| {
                 let grows = matches!(problem, Problem::Grows { cost, .. } if *cost == named);

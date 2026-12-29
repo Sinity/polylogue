@@ -76,3 +76,53 @@ fn the_best_hits_over_several_files() {
         ],
     );
 }
+
+#[test]
+fn a_deep_page_among_tied_hits() {
+    let run = |size: u64, work: &mut Work, passes, shift: i64| {
+        let texts = hits(size);
+        let conn = index(&texts, &[], |n| file_of(n as i64 + 1));
+        let offset = (size as i64 - PAGE) / 2;
+        let end = offset + PAGE + shift;
+        let (page, steps) = work.measure(|| {
+            crate::fixture::steps(&conn, |conn| {
+                let mut rows = Vec::new();
+                for _ in 0..passes {
+                    rows = ranked(conn, "amber", Some(end));
+                }
+                rows.into_iter()
+                    .skip((offset + shift) as usize)
+                    .map(|row| row.0)
+                    .collect::<Vec<_>>()
+            })
+        });
+        work.count(STEPS, steps);
+        let expected = one_table(&texts, "amber")
+            .into_iter()
+            .skip(offset as usize)
+            .take(PAGE as usize)
+            .map(|row| row.0)
+            .collect::<Vec<_>>();
+        work.answer(&page, &expected);
+    };
+    Family {
+        name: "search.deep",
+        size: "matching texts",
+        costs: &[(STEPS, Growth::Linear), (INSTRUCTIONS, Growth::Linear)],
+    }
+    .check(
+        |n, w| run(n, w, 1, 0),
+        &[
+            Control {
+                name: "ranks the prefix twice",
+                fails: Fails::CostsMore(STEPS),
+                run: &|n, w| run(n, w, 2, 0),
+            },
+            Control {
+                name: "skips a tied row",
+                fails: Fails::Answers,
+                run: &|n, w| run(n, w, 1, 1),
+            },
+        ],
+    );
+}

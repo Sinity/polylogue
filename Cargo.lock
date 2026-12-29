@@ -2363,6 +2363,7 @@ dependencies = [
  "jiff",
  "libc",
  "notify",
+ "polylogue-growth",
  "polylogue-model",
  "polylogue-query",
  "polylogue-sandbox",

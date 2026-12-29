@@ -219,6 +219,22 @@ the SQLite counters or the thread clocks.
 
 **Growth of single operations.** A crate shows that the cost of an operation grows as its size does in tests in a module `growth`, with `polylogue_growth::Family`: the sizes, how each counted cost may grow (not at all, or in proportion), an answer computed another way at every size, and slow or wrong variants the check must reject, each for the reason it names. The suite takes sizes 10, 100 and 1,000. A cost whose exponent between the two largest sizes is more than 0.25 above the declared one fails, as does a size without an answer or a cost. Costs are counts (user instructions of the measuring thread where the host counts them, bytes allocated, SQLite steps, bytes decoded); times are only reported. A family that nothing but instructions can judge stands in the module `growth::by_instructions` and fails as not measured where the host does not count them. The hosted workflows set `POLYLOGUE_MAY_NOT_COUNT_INSTRUCTIONS`: on such a host `cargo xtask test` and `check` then skip that module and say so. The merge check never sets it.
 
+The control baseline and the requested series share one observation per
+size. A missing answer, cost or rejected control disqualifies a result.
+Use **test name fragments** for selection, for example
+`comparing_appends` for `capture.prefix`. That family checks the unread
+suffix and counts bytes compared separately from stored bytes decoded.
+`parse.zstd` measures concatenated frame decoding. `chain.shared` checks
+noncontiguous slices of one blob. `lineage.alias` measures global member
+resolution and `writer.occurrences` replays equal text under distinct IDs.
+`search.deep` takes a page from the ranked prefix across files, while
+`query.repeat` reuses a listing cursor on one connection. `encode.jsonl`
+checks typed frames and `encode.pack` restores the exported binary body
+outside the timed region. The restore-while-live case also interrupts a
+delta after the live writer resumes and checks the session count before
+and after the missing transcript arrives.
+
+
 ```sh
 cargo xtask bench growth --largest 100000 --out DIR [NAME...]
 ```
