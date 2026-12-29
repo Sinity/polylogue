@@ -575,6 +575,16 @@ pub struct RunSummary {
     pub work: Report,
 }
 
+/// The oldest current wait for a stored file to be parsed.
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ParseWait {
+    /// A reader request (`reader`), a new commit (`new`) or the initial list (`backlog`).
+    pub reason: String,
+    /// When catch-up learned of the pending work.
+    pub since: polylogue_model::Timestamp,
+}
+
 /// What the running loop reports, for `status`. A client that waits for a
 /// change to be read waits until the change shows and the loop is not
 /// busy: rows become visible to readers before their summaries are.
@@ -607,6 +617,9 @@ pub struct LoopStatus {
     /// The full index being built beside the serving one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub second_index: Option<SecondIndex>,
+    /// The oldest current parse wait on the serving index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parse_wait: Option<ParseWait>,
 }
 
 /// The running loop's [`LoopStatus`] and a count of the changes to what
@@ -958,17 +971,6 @@ impl Engine {
     /// Starts the writers on an archive the caller has locked.
     pub fn new(config: Config, archive: Archive) -> Result<Self, EngineError> {
         let writer = Writer::start(&archive)?;
-        Self::on(config, archive, writer)
-    }
-
-    /// [`Engine::new`] for [`Engine::prepare_index`]: nothing reads the
-    /// index before it is prepared.
-    pub fn preparing(config: Config, archive: Archive) -> Result<Self, EngineError> {
-        let writer = Writer::start_preparing(&archive)?;
-        Self::on(config, archive, writer)
-    }
-
-    fn on(config: Config, archive: Archive, writer: Writer) -> Result<Self, EngineError> {
         let config = config.fit_workers_to_readers();
         let engine = Self::with_writer(config, archive, writer)?;
         polylogue_store::log!(

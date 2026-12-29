@@ -842,7 +842,7 @@ pub fn times(reader: &Reader<'_>, selection: &Selection) -> Result<Vec<SessionTi
     let single = selection.single(reader)?.is_some();
     let conn = reader.conn()?;
     let mut statement = conn.prepare(&format!("SELECT s.pk,s.id {page}"))?;
-    let rows = statement.query_map(rusqlite::params_from_iter(params), |r| {
+    let rows = statement.query_map(rusqlite::params_from_iter(params.iter()), |r| {
         <(i64, String)>::try_from(r)
     })?;
     rows.map(|row| {
@@ -993,7 +993,7 @@ pub fn together(reader: &Reader<'_>, selection: &Selection) -> Result<Vec<Togeth
     let conn = reader.conn()?;
     let roots = conn
         .prepare(&format!("SELECT s.pk,s.id {page}"))?
-        .query_map(rusqlite::params_from_iter(params), |r| {
+        .query_map(rusqlite::params_from_iter(params.iter()), |r| {
             <(i64, String)>::try_from(r)
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;

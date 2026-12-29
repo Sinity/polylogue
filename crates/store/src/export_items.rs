@@ -3,8 +3,10 @@
 //! after a stop ([`ExportItems::in_directory`]).
 use crate::ConnExt as _;
 use crate::OptionExt as _;
+use crate::chain_names::StagedNames;
 use crate::{Result, StoreError};
-use polylogue_model::{MessageId, SessionId};
+use polylogue_model::{MessageId, Output, SessionId};
+use polylogue_sources::chain_names::SettleError;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -27,6 +29,7 @@ pub struct ExportItems {
     order: Order,
     scan_group: Option<(i64, u64)>,
     kept: bool,
+    names_started: bool,
 }
 
 /// Closed scan orders over the same staged payload bytes. `Grouped` reads
@@ -100,7 +103,26 @@ impl ExportItems {
             order: Order::Primary,
             scan_group: None,
             kept,
+            names_started: false,
         })
+    }
+
+    /// One scan owns the names of all its deliveries. Never persist them
+    /// with a resumable package's ordering or payload.
+    pub fn settle_names(
+        &mut self,
+        out: &mut Output,
+    ) -> std::result::Result<(), SettleError<StoreError>> {
+        if self.kept {
+            return Err(SettleError::Lookup(StoreError::internal(
+                "export names require temporary items",
+            )));
+        }
+        if !self.names_started {
+            StagedNames::create(&self.db).map_err(SettleError::Lookup)?;
+            self.names_started = true;
+        }
+        StagedNames::on(&self.db).settle_from(out, 0)
     }
 
     fn ensure_no_open_scan(&self) -> Result<()> {

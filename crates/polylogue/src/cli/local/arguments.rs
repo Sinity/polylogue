@@ -10,14 +10,12 @@ fn claude_code_harness() -> crate::hook::Harness {
 #[derive(Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Daemon {
-    /// Stop once the loop has no work and print its summary. With --no-sources, prepare the index offline unless selecting a prepared index
+    /// Stop once the loop has no work and print its summary. With --no-sources, accept no requests
     #[serde(default)]
     pub until_idle: bool,
     /// Read no root locations, spools, tool databases or collectors: parse and derive only what the archive stores, and import what is given
     #[serde(default)]
     pub no_sources: bool,
-    /// Select this prepared index directory inside the archive's index directory
-    pub prepared_index: Option<String>,
     /// Stop once no client has the corpus in use: how a client starts its daemon
     #[serde(default)]
     #[schemars(extend("unlisted" = true))]

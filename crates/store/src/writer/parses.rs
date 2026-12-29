@@ -1,4 +1,4 @@
-//! A chain's parse (schema/index/parse.sql): writing the statements a parse
+//! A chain's parse (schema/index/parse/): writing the statements a parse
 //! step makes, and starting the replacement of a parse. Every statement
 //! names its input and chain and holds what the chain's records say about
 //! one thing, so writing or replacing a parse changes exactly the

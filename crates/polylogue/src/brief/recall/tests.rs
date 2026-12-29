@@ -19,7 +19,6 @@ fn passage(message: &str, written_by: &str, at: Option<i64>, text: &str) -> Pass
 fn candidate(passage: Passage) -> Candidate {
     Candidate {
         passage,
-        title: None,
         found_in: vec!["prose"],
         snippet: None,
         before: None,
@@ -160,7 +159,8 @@ fn the_passage_is_cut_around_the_densest_match() {
         &query(&["restic", "backup", "volume"]),
         vec![candidate(passage("long", "model", Some(1), &text))],
     );
-    let (text, whole) = render(&placed[0], Form::Passage, 3, &jiff::tz::TimeZone::UTC);
+    let Shown { text, whole, .. } =
+        render(&placed[0], Form::Neighbours, 3, &jiff::tz::TimeZone::UTC);
     assert!(
         text.contains("The restic backup of the volume is nightly."),
         "{text}"
@@ -168,6 +168,24 @@ fn the_passage_is_cut_around_the_densest_match() {
     assert!(!text.contains("restic appears once here"), "{text}");
     assert!(text.contains("  the message, bytes "), "{text}");
     assert!(!whole);
+}
+
+#[test]
+fn an_exact_passage_with_no_neighbours_is_whole_and_cites_only_its_source() {
+    let body = "é".repeat(PASSAGE / 2);
+    let entries = place(
+        &[],
+        vec![candidate(passage("test:only", "model", None, &body))],
+    );
+    let shown = render(&entries[0], Form::Neighbours, 0, &jiff::tz::TimeZone::UTC);
+    assert!(shown.whole);
+    assert_eq!(shown.refs, ["session:test:s1", "message:test:only"]);
+    assert_eq!(
+        shown.text,
+        format!(
+            "message:test:only  unknown time  written by a model  in session:test:s1\n  holds 0 of the 0 words; found in prose\n  the message:\n  ┃ {body}\n\n"
+        )
+    );
 }
 
 /// Archived text is marked line by line, and a line that would read as a
@@ -192,4 +210,27 @@ fn recall_bounds_a_single_oversized_matching_token() {
     );
     let (a, b) = around(&word, entries[0].focus, PASSAGE);
     assert_eq!(&word[a..b], "z".repeat(PASSAGE));
+}
+
+#[test]
+fn a_preceding_prompt_needs_distinct_words_but_a_direct_hit_does_not() {
+    let prompt = |id, text| Candidate {
+        found_in: vec![PROMPT_BEFORE_A_HIT],
+        ..candidate(passage(id, "human", None, text))
+    };
+    let placed = place(
+        &query(&["restic", "backup", "volume"]),
+        vec![
+            prompt("repeated", "restic restic"),
+            prompt("two", "RESTIC volume"),
+            candidate(passage("direct", "human", None, "backup")),
+        ],
+    );
+    assert_eq!(
+        placed
+            .into_iter()
+            .map(|e| e.candidate.passage.message)
+            .collect::<Vec<_>>(),
+        ["two", "direct"]
+    );
 }

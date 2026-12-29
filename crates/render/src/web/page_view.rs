@@ -270,7 +270,7 @@ pub fn body(
         rendering: Rendering {
             zone: &zone,
             commands: Some(commands),
-            reader: true,
+            export: None,
         },
     };
     let look = &address.look;

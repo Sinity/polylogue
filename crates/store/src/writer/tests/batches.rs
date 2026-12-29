@@ -853,9 +853,15 @@ fn the_writer_goes_on_after_the_hold() {
     let w = archive_with_log_limit(LIMIT, Duration::from_secs(1));
     write_apart(&w, 0..1);
     let reader = crate::archive::open_read(&w.archive.paths.index_db()).unwrap();
-    reader
-        .execute_batch("BEGIN; SELECT count(*) FROM message;")
-        .unwrap();
+    let count = || {
+        reader
+            .query_row("SELECT count(*) FROM message", [], |row| {
+                row.get::<_, u64>(0)
+            })
+            .unwrap()
+    };
+    reader.execute_batch("BEGIN").unwrap();
+    let pinned = count();
     write_apart(&w, 1..30);
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while messages_seen(&w) < 30 {
@@ -866,7 +872,9 @@ fn the_writer_goes_on_after_the_hold() {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert!(facts().log.largest_log_bytes > LIMIT);
+    assert_eq!(count(), pinned, "the held snapshot did not advance");
     reader.execute_batch("COMMIT").unwrap();
+    assert_eq!(count(), 30, "the next snapshot includes later commits");
 }
 
 const LIMIT: u64 = 256 << 10;
@@ -960,6 +968,84 @@ fn waited_rows_held_for_the_log_do_not_wait_for_a_reader() {
         .expect("the rows were written while the reader stayed");
     assert_eq!(messages_seen(&w), stored + 2);
     reader.execute_batch("COMMIT").unwrap();
+}
+
+/// Stores a session while the first search batch is held, and asks to be
+/// told when its search text is settled.
+fn wait_for_held_search(w: &TestArchive) -> Receiver<crate::Result<()>> {
+    w.writer.index_filled();
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    let searched = group(w, &["searched"]);
+    fault::arm("search.before_apply", "", Action::Hold, 0, 1);
+    for answer in w.writer.store_group(searched).unwrap() {
+        answer.unwrap();
+    }
+    assert!(fault::wait_held_within(Duration::from_secs(30)));
+    ask_for_search(w)
+}
+
+fn ask_for_search(w: &TestArchive) -> Receiver<crate::Result<()>> {
+    let (reply, answer) = std::sync::mpsc::sync_channel(1);
+    w.writer
+        .index
+        .queue
+        .send(IndexWriterMessage::FinishSearch(reply))
+        .unwrap();
+    answer
+}
+
+/// A caller that left keeps none of the others waiting: rows and summaries
+/// are answered while search is held, and the search wait that stayed is
+/// answered once search goes on.
+#[test]
+fn a_caller_that_left_delays_no_other_answer() {
+    let w = test_archive();
+    let _release = fault::ReleaseOnDrop;
+    drop(wait_for_held_search(&w));
+    let stayed = ask_for_search(&w);
+    let (reply, summarized) = std::sync::mpsc::sync_channel(1);
+    w.writer
+        .index
+        .queue
+        .send(IndexWriterMessage::Summarize(reply, None))
+        .unwrap();
+    summarized
+        .recv_timeout(Duration::from_secs(30))
+        .expect("summaries waited for search")
+        .unwrap();
+    store_waited(&w, "meanwhile")
+        .recv_timeout(Duration::from_secs(30))
+        .expect("rows waited for search");
+    assert!(fault::held());
+    assert!(stayed.try_recv().is_err(), "answered before search ran");
+
+    fault::release();
+    stayed
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the wait ended with search")
+        .unwrap();
+    fault::clear();
+}
+
+/// A stop ends every wait: with its answer where the work was done, else
+/// with the writer gone.
+#[test]
+fn a_stop_ends_a_wait_for_search() {
+    let mut w = test_archive();
+    let _release = fault::ReleaseOnDrop;
+    let waiting = wait_for_held_search(&w);
+    std::thread::scope(|scope| {
+        let writer = &mut w.writer;
+        let stopping = scope.spawn(move || writer.stop());
+        fault::release();
+        stopping.join().unwrap();
+    });
+    let ended = waiting.recv_timeout(Duration::from_secs(30));
+    assert!(
+        !matches!(ended, Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
+        "the wait outlived its writer"
+    );
+    fault::clear();
 }
 
 /// Whether `session`'s summaries are applied by what the writer does from

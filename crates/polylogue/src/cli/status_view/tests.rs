@@ -328,7 +328,7 @@ SOURCES    checked 13:58:04 · 0 of 4,120 files changed
 }
 
 /// Catching up after a start: the stored files read newest first with how
-/// far back they are complete, session details and search filling at
+/// far the scan has reached, session details and search filling at
 /// once, each with its rate and time left; the headline takes the longest.
 #[test]
 fn catching_up_after_a_start() {
@@ -390,7 +390,7 @@ polylogue  ◐ catching up · about 25 min left
 
 NOW        parsing stored files, newest first
            ######################........  76%  112,592 of 147,392 files · 61 files/s · about 10 min left
-           latest batch reached files observed on 3 Oct
+           latest batch reached files dated 3 Oct
            34,800 codex files are stored but not parsed yet; they are being parsed now, newest first
 
            computing titles and counts
@@ -399,7 +399,7 @@ NOW        parsing stored files, newest first
 
            filling search, newest first
            ##########################....  89%  1.84M of 2.05M texts · 1,400 texts/s · about 25 min left
-           searchable back to 14 Nov; a search says when it may miss older matches
+           latest batch reached texts dated 14 Nov
            more than 10,000 texts are not in the search index yet, so a search can miss matches in them; search fills n…
 
 ARCHIVE    11,980 sessions · message and tool counts pending · 2,040 documents
@@ -465,7 +465,7 @@ polylogue  ◐ search is filling: 210,000 texts not searchable yet · about 25 m
 
 NOW        filling search, newest first
            ##########################....  89%  1.84M of 2.05M texts · 1,400 texts/s · about 25 min left
-           searchable back to 3 Oct; a search says when it may miss older matches
+           latest batch reached texts dated 3 Oct
            210,000 texts are not in the search index yet, so a search can miss matches in them; search fills newest fir…
 "
     );
@@ -917,6 +917,15 @@ fn details_show_the_process_counters() {
     ] {
         assert!(text.contains(expected), "{expected}\nin\n{text}");
     }
+    let at =
+        |before_ms: i64| polylogue_model::Timestamp::from_unix_ms(wide.now_ms - before_ms).unwrap();
+    status.loop_status.parse_wait = Some(polylogue_engine::ParseWait {
+        reason: "backlog".into(),
+        since: at(240_000),
+    });
+    let waits = render(&status, &[], &wide);
+    let expected = "longest wait to be parsed 4m so far (backlog)";
+    assert!(waits.contains(expected), "{expected}\nin\n{waits}");
     status.counters.as_mut().unwrap().writer.messages = 0;
     let replay = render(&status, &[], &wide);
     assert!(

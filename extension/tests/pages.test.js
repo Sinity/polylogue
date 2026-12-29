@@ -579,6 +579,7 @@ describe("the in-page panel", () => {
     const note = selectionNote(select("a", "b"), window.location.href, window.polylogueProvider);
     expect(note.source).toMatchObject({ provider: "chatgpt", conversation_id: "c1", message_id: "m1" });
     expect(note.quote).toContain("first part");
+    expect(selectionNote(select("a", "b"), "https://chatgpt.com/", window.polylogueProvider)).toBeNull();
     expect(selectionNote(select("c", "d"), window.location.href, window.polylogueProvider).source.message_id).toBe("m2");
     expect(selectionNote(select("a", "c"), window.location.href, window.polylogueProvider)).toBeNull();
     if (window.document.getElementById("controls")) {

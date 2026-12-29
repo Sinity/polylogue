@@ -32,9 +32,7 @@ fn read(reader: &Reader<'_>, target: &str, cursor: Option<String>) -> Result<Rea
         },
     );
     request.cursor = cursor;
-    crate::resolve_start(reader, &operation, &mut request)?;
-    let request = crate::with_alternates(reader, &services, request)?;
-    crate::page(reader, &services, &request, &operation, None).map(|(page, _)| page)
+    crate::page(reader, &services, &mut request, &operation, None).map(|(page, _)| page)
 }
 
 #[test]

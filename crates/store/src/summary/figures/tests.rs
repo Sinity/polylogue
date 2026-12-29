@@ -64,11 +64,11 @@ fn a_code_cell_counts_unless_a_command_it_ran_does() {
         ],
     );
     assert_eq!(
-        w.rows("SELECT tool_call_count, error_count, tool_error_counts FROM session"),
+        w.rows("SELECT tool_call_count, error_count, tool_counts FROM session"),
         [json!({
             "tool_call_count": 4,
             "error_count": 2,
-            "tool_error_counts": r#"[["exec",1],["shell",1]]"#,
+            "tool_counts": r#"[["exec","error",1],["exec","unknown",1],["shell","error",1],["shell","ok",1]]"#,
         })]
     );
     // Completion offers every tool named, whether its calls count or not.

@@ -30,6 +30,45 @@ fn at(ms: i64) -> Timestamp {
     Timestamp::from_unix_ms(ms).unwrap()
 }
 
+fn outputs(card: LiveCard) -> (serde_json::Value, String) {
+    use polylogue_model::read::{
+        Format, HeaderKind, ItemKind, ReadDocument, ReadHeader, ReadItem, Source, View,
+    };
+    let target = "session:test:live";
+    let document = ReadDocument {
+        header: ReadHeader {
+            target: target.into(),
+            view: View::Live,
+            title: ValueState::NotRecorded,
+            kind: HeaderKind::Record {
+                record_type: "session".into(),
+            },
+            figures: vec![],
+            zone: None,
+            snapshot: None,
+            options: None,
+        },
+        items: vec![ReadItem {
+            source: Source::record(target),
+            kind: ItemKind::Card {
+                card: Box::new(Card::Live(Box::new(card))),
+            },
+        }],
+        footer: Default::default(),
+    };
+    let encode = |format| {
+        let mut bytes = vec![];
+        polylogue_render::encode_document(&document, format, Default::default(), &mut bytes)
+            .unwrap();
+        bytes
+    };
+    let mut json: serde_json::Value = serde_json::from_slice(&encode(Format::Json)).unwrap();
+    (
+        json["items"][0]["kind"]["card"].take(),
+        String::from_utf8(encode(Format::Terminal)).unwrap(),
+    )
+}
+
 /// The card carries the state, the wait, the open call and each process
 /// with the instants they began, not with words for them.
 #[test]
@@ -70,8 +109,15 @@ fn the_live_card_carries_states_and_instants() {
     );
     let used = json!({"state": "unavailable", "reason": "not read here"});
     let known = |value: &str| json!({"state": "value", "value": value});
+    let (structured, terminal) = outputs(card);
+    assert!(
+        terminal.contains(
+            "state waiting for 7m · waits on permission · call Bash for 8m · task tide-12"
+        )
+    );
+    assert!(terminal.contains("cargo test · running for 9m · tool call t1 · in /work/tide · use unavailable (not read here)"));
     assert_eq!(
-        serde_json::to_value(Card::Live(Box::new(card))).unwrap(),
+        structured,
         json!({
             "kind": "live",
             "at": at(now),
@@ -124,7 +170,7 @@ fn the_live_card_states_what_is_absent() {
     let card = observed(&detail, at(now));
     assert_eq!(card.state, LiveState::Unknown);
     assert_eq!(
-        (card.since, card.process_alive, card.call),
+        (card.since, card.process_alive, card.call.as_ref()),
         (None, None, None)
     );
     assert_eq!(card.harness_says.as_deref(), Some("busy"));
@@ -135,6 +181,16 @@ fn the_live_card_states_what_is_absent() {
     assert_eq!(card.processes[0].command, unknown("no command recorded"));
     assert_eq!(card.processes[0].ended_at, Some(at(4 * MIN)));
     assert!(!card.processes[0].exit_seen);
+    let (structured, terminal) = outputs(card);
+    assert_eq!(structured["processes"][0]["exit_seen"], false);
+    assert!(terminal.contains("unknown (no command recorded) · last watched 6m ago"));
+
+    detail.facts = LiveFacts::default();
+    detail.processes.clear();
+    let (structured, terminal) = outputs(observed(&detail, at(now)));
+    assert_eq!(structured["state"], "unknown");
+    assert!(structured.get("call").is_none());
+    assert!(terminal.contains("state unknown · waits on n/a · call unknown (no tool call open) · task unknown (no stated task)"));
 }
 
 /// A stale card carries when the process went.

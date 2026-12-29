@@ -46,6 +46,28 @@ fn a_shell_call_s_command_is_normalized_by_the_derive_step() {
 }
 
 #[test]
+fn an_append_publishes_new_counts_without_rewriting_current_rule_versions() {
+    let mut w = WriterArchive::new();
+    w.write("a", prose("a", 1, 1_000, "one"));
+    crate::archive::open_write(&w.archive.index_db(), 1)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE stamp_write(name TEXT);
+             CREATE TRIGGER rewritten AFTER UPDATE ON summary_state BEGIN
+                 INSERT INTO stamp_write VALUES (new.name); END;
+             CREATE TRIGGER added AFTER INSERT ON summary_state BEGIN
+                 INSERT INTO stamp_write VALUES (new.name); END;",
+        )
+        .unwrap();
+    w.write("a", prose("a", 2, 2_000, "two"));
+    assert!(w.rows("SELECT name FROM stamp_write").is_empty());
+    assert_eq!(
+        one(&w, "SELECT message_count FROM session"),
+        json!({"message_count": 2})
+    );
+}
+
+#[test]
 fn a_reopened_fold_reaches_a_renamed_command_in_its_saved_prefix() {
     let mut w = WriterArchive::new();
     w.write("a", bash("a", 1, 1_000, "cargo test -p x", true, "ok"));
@@ -392,23 +414,56 @@ fn a_summary_upgrade_logs_its_population_once_and_recomputes_after_reopen() {
 }
 
 #[test]
-fn changing_the_counts_rule_republishes_total_and_per_tool_errors() {
+fn adding_tool_counts_reuses_ordered_checkpoints_and_reads_calls_until_publication() {
     let mut w = WriterArchive::new();
-    w.write("a", bash("a", 1, 1_000, "exit 1", false, "failed"));
-    let query = "SELECT error_count, tool_error_counts FROM session";
-    let expected = json!({"error_count": 1, "tool_error_counts": "[[\"Bash\",1]]"});
+    let mut messages = bash("a", 1, 1_000, "exit 1", false, "failed");
+    for n in 0..1200 {
+        messages.extend(prose("a", n, 2_000 + i64::from(n) * 20, "later"));
+    }
+    w.write("a", messages);
+    let query = "SELECT error_count, tool_counts FROM session";
+    let expected = json!({"error_count": 1, "tool_counts": "[[\"Bash\",\"error\",1]]"});
     assert_eq!(one(&w, query), expected);
     w.writer.stop();
     let mut index = crate::archive::open_write(&w.archive.index_db(), 64).unwrap();
-    age_ordered_rule(&index, "counts", 2);
+    // The preceding release stored only error pairs under the same ordered stamp.
     index
-        .execute(
-            "UPDATE session SET error_count=0, tool_error_counts=NULL",
-            [],
+        .execute_batch(
+            "DELETE FROM summary_state WHERE name='tool_counts';
+         UPDATE meta SET value=json_remove(value,'$.tool_counts') WHERE key='summary_versions';",
         )
         .unwrap();
+    index
+        .execute("UPDATE session SET tool_counts=?1", [r#"[["Bash",1]]"#])
+        .unwrap();
+    let options = crate::fixture::options::query_options(
+        "2026-10-29T12:00:00Z",
+        "Etc/UTC",
+        0,
+        &["claude-code"],
+    );
+    let program = crate::query::compile("tool_calls | group by outcome", &options).unwrap();
+    let read = || {
+        let pool = w.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let mut page = reader.query_page(&program, None).unwrap();
+        assert!(!page.more);
+        assert_eq!(page.rows.len(), 1);
+        crate::query::execute::present(&program, &mut page.rows[0]).unwrap();
+        assert_eq!(page.rows, [json!({"outcome": "error", "count": 1})]);
+    };
+    read();
+    super::mark_moved_versions(&mut index, &super::builtin_versions()).unwrap();
+    drop(index);
+    read();
+    let mut index = crate::archive::open_write(&w.archive.index_db(), 64).unwrap();
+    let before = super::rows_summarized();
     assert_eq!(super::run(&mut index).unwrap(), 1);
+    let folded = super::rows_summarized() - before;
+    assert!(folded <= super::ordered::EVERY, "folded {folded} rows");
     assert_eq!(one(&w, query), expected);
+    read();
+    assert_eq!(super::run(&mut index).unwrap(), 0);
 }
 
 /// Two inputs about one session, written in the given order.
@@ -1069,10 +1124,7 @@ fn a_value_computed_from_rows_that_changed_is_not_stored() {
         deriving.join().unwrap();
     });
     w.writer.summarize().unwrap();
-    assert_eq!(
-        state(),
-        (Some(3_000), 2, 0, super::declared().count() as i64)
-    );
+    assert_eq!(state(), (Some(3_000), 2, 0, super::ALL.len() as i64));
 }
 
 #[test]
@@ -1780,7 +1832,7 @@ fn a_moved_ordered_rule_marks_each_behind_session_once_and_skips_a_current_one()
             .prepare(
                 "SELECT s.id, d.name, d.version FROM summary_state d
                  JOIN session s ON s.pk = d.session_pk
-                 WHERE d.name NOT IN ('lineage','session','repository','triage','tokens','command_norm','cost')
+                 WHERE d.name NOT IN ('lineage','session','repository','triage','tokens','tool_counts','command_norm','cost')
                  ORDER BY s.id, d.name",
             )
             .unwrap()

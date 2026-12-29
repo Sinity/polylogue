@@ -806,7 +806,7 @@ fn forge_link(
         ));
     };
     let s = x.s();
-    let n = c.bind(Param::Int(number));
+    let n = c.bind(SqlValue::Int(number));
     Ok(match repo {
         Some(repo) => {
             let p = c.text_param(&repo.to_lowercase());

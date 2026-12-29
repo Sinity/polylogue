@@ -2,6 +2,9 @@
 use crate::StoreError;
 use query_language::{cursor::CursorContext, time::ResolvedTime};
 
+/// Listings and readings must resume under the same row order and identity rules.
+pub const COMPILER_VERSION: &str = "shared-query-v7";
+
 /// The supplying positions are common to query listings and reading.
 pub fn context(
     query: query_language::identity::QueryId,

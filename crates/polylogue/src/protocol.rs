@@ -626,27 +626,10 @@ pub fn suggestion_text(failure: &Failure) -> Option<std::borrow::Cow<'_, str>> {
 
 /// The value of an answer that carries one, or its failure.
 pub fn into_value<T>(answer: Answer<T>) -> Result<T, Failure> {
-    match answer {
-        command_surface::Answer {
-            outcome: command_surface::Outcome::Ok(value),
-            ..
-        }
-        | command_surface::Answer {
-            outcome: command_surface::Outcome::Empty(value),
-            ..
-        }
-        | command_surface::Answer {
-            outcome: command_surface::Outcome::Degraded { value, .. },
-            ..
-        } => Ok(value),
-        command_surface::Answer {
-            outcome: command_surface::Outcome::Error(error),
-            ..
-        }
-        | command_surface::Answer {
-            outcome: command_surface::Outcome::ErrorAfter { error, .. },
-            ..
-        } => Err(error),
+    use command_surface::Outcome;
+    match answer.outcome {
+        Outcome::Ok(value) | Outcome::Empty(value) | Outcome::Degraded { value, .. } => Ok(value),
+        Outcome::Error(error) | Outcome::ErrorAfter { error, .. } => Err(error),
     }
 }
 
@@ -655,12 +638,24 @@ pub fn into_value<T>(answer: Answer<T>) -> Result<T, Failure> {
 /// the new lines not read yet in its notes.
 ///
 /// [`Missing::leaves_gap`]: polylogue_model::missing::Missing::leaves_gap
-pub fn read<T>(value: T, missing: &[polylogue_model::missing::Missing]) -> Answer<T> {
-    let said = polylogue_model::missing::sentences(missing);
+pub fn read<T>(
+    value: T,
+    missing: &[polylogue_model::missing::Missing],
+    incomplete: &[String],
+    empty: bool,
+) -> Answer<T> {
+    let mut said = polylogue_model::missing::sentences(missing);
     if polylogue_model::missing::gaps(missing) {
+        said.extend_from_slice(incomplete);
         return Answer::degraded(value, said);
     }
-    let mut answer = Answer::ok(value);
+    let mut answer = if !incomplete.is_empty() {
+        Answer::degraded(value, incomplete.to_vec())
+    } else if empty {
+        Answer::empty(value)
+    } else {
+        Answer::ok(value)
+    };
     answer.envelope.notes = said;
     answer
 }

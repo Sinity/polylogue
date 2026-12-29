@@ -428,7 +428,7 @@ pub(crate) fn context(
         prepared,
         coverage,
     };
-    crate::protocol::read(reply, &missing)
+    crate::protocol::read(reply, &missing, &[], false)
 }
 
 /// A claimed delivery waits for its committed receipt. Prepared context

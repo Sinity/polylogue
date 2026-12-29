@@ -493,7 +493,7 @@ fn named_session_drives_a_page_of_shell_calls() {
         false,
         crate::query::PageColumns::All,
     );
-    let mut params = crate::selection::values(&program.params);
+    let mut params = program.params.clone();
     params.push(crate::SqlValue::Int(101));
     let plan = reader
         .query(&format!("EXPLAIN QUERY PLAN {sql}"), &params)

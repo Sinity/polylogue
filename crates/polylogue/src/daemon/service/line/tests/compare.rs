@@ -29,12 +29,30 @@ fn blind_compare_shows_labels_and_maps_a_judgment_to_the_kept_rows() {
         columns.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(),
         ["A", "B"]
     );
-    let again = read(line(&d, "repeat", request));
+    let again = read(line(&d, "repeat", request.clone()));
     assert_eq!(first.document.items, again.document.items);
+    let mut paged = request;
+    paged["steps"][0]["budget"] = json!(1);
+    let small = read(line(&d, "small", paged));
+    let next = small.document.footer.next.unwrap().request;
     let judge = json!({"selection":result,"steps":[{"verb":"judge","verdict":"A","on":"correctness","seed":7}]});
     let StepAnswer::Wrote(written) = step(line(&d, "choose", judge)) else {
         panic!("expected comparison")
     };
+    // The judgment changes the read position. Restart the same blind
+    // comparison without replaying the cursor or choosing new labels.
+    let error = crate::test_answers::refusal(Call::from_request(&next).answer(&d.daemon));
+    assert_eq!(error.code.as_deref(), Some("stale_cursor"));
+    let Some(command_surface::Suggestion::Request(restart)) = error.suggestion() else {
+        panic!("{error:?}")
+    };
+    assert_ne!(restart.request_id, next.request_id);
+    let step = &restart.arguments["steps"][0];
+    assert!(step["cursor"].is_null());
+    assert_eq!(step["seed"], 7);
+    assert_eq!(step["blind"], true);
+    let restarted = read(Call::from_request(restart).answer(&d.daemon));
+    assert_eq!(restarted.document.items, small.document.items);
     let row = d
         .daemon
         .reads

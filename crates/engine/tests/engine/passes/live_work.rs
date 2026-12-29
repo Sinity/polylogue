@@ -515,12 +515,15 @@ fn a_rollout_that_never_stored_fails_no_more_once_it_is_gone() {
     let path = dir.join("rollout-2026-11-21T10-00-00-unreadable.jsonl");
     let meta = serde_json::json!({"type":"session_meta","payload":{
         "id":"unreadable","timestamp":"2026-11-21T10:00:00Z","cwd":"/synthetic"}});
-    fs::write(&path, format!("{meta}\n")).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    // The watcher could open a newly written rollout before chmod.
+    let staged = w.dir.path().join("unreadable");
+    fs::write(&staged, format!("{meta}\n")).unwrap();
+    fs::set_permissions(&staged, fs::Permissions::from_mode(0o000)).unwrap();
     assert!(
-        fs::File::open(&path).is_err(),
+        fs::File::open(&staged).is_err(),
         "this test needs a user that cannot open a mode 000 file"
     );
+    fs::rename(staged, &path).unwrap();
     fails_until_gone(&run, &path);
     drop(run);
 }

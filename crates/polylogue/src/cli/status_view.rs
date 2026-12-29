@@ -123,7 +123,7 @@ pub(crate) fn render(status: &Answer, view: &View<'_>) -> String {
             },
         ),
         ("MEMORY", memory(status)),
-        ("COUNTERS", counters(status)),
+        ("COUNTERS", counters(status, view.now_ms)),
         ("THREADS", threads(status, view)),
         ("RECENT", recent(status, view)),
         (
@@ -285,11 +285,9 @@ fn now(status: &Answer, view: &View<'_>) -> Vec<String> {
         if let Some(reached) = stage.reached {
             let date = view.date(reached.unix_ms());
             lines.push(view.dim(&match stage.name.as_str() {
-                stages::PARSING => format!("latest batch reached files observed on {date}"),
-                stages::SEARCH => format!(
-                    "searchable back to {date}; a search says when it may miss older matches"
-                ),
-                _ => format!("done back to {date}"),
+                stages::PARSING => format!("latest batch reached files dated {date}"),
+                stages::SEARCH => format!("latest batch reached texts dated {date}"),
+                _ => format!("latest batch reached {date}"),
             }));
         }
         if let Some(seconds) = stage.seconds_without_progress(view.now_ms)
@@ -1379,9 +1377,9 @@ fn threads(status: &Answer, view: &View<'_>) -> Vec<String> {
 const THREAD_KINDS_SHOWN: usize = 8;
 
 /// With `--details`, the daemon process since it started: its CPU,
-/// seconds per pipeline stage, CPU per kind of thread, and the index
-/// writer's work.
-fn counters(status: &Answer) -> Vec<String> {
+/// seconds per pipeline stage, CPU per kind of thread, the index
+/// writer's work and the oldest current parse wait.
+fn counters(status: &Answer, now_ms: i64) -> Vec<String> {
     let Some(counters) = &status.counters else {
         return Vec::new();
     };
@@ -1447,6 +1445,14 @@ fn counters(status: &Answer) -> Vec<String> {
     }
     if counters.writer.messages > 0 || counters.writer.statements > 0 {
         lines.push(format!("index writer {}", counters.writer));
+    }
+    if let Some(wait) = &status.loop_status.parse_wait {
+        let ms = u64::try_from(now_ms.saturating_sub(wait.since.unix_ms())).unwrap_or_default();
+        lines.push(format!(
+            "longest wait to be parsed {} so far ({})",
+            duration(ms, polylogue_render::DurationUnit::Second),
+            wait.reason
+        ));
     }
     lines
 }

@@ -18,7 +18,7 @@ use polylogue_model::authorship::Channel;
 use polylogue_model::user::UserWrite;
 use polylogue_model::{Code, Reference};
 use polylogue_reading::operation::Context;
-use polylogue_store::read::limit::ReadLimit;
+use polylogue_store::read::{SessionSteps, limit::ReadLimit};
 use std::cell::RefCell;
 use std::io::Write;
 use std::sync::Arc;
@@ -1703,17 +1703,23 @@ fn explain(
         LineSubject::Reference(_) => SelectionForm::Reference,
         LineSubject::References(_) => SelectionForm::References,
     };
-    let plan = match &given {
-        LineSubject::Query(text) => Some(plan(call, text)?),
+    let (plan, sessions) = match &given {
+        LineSubject::Query(text) => plan(call, text)?,
         LineSubject::Reference(reference)
             if polylogue_query::catalog::reference_unit(reference).is_some()
                 || matches!(reference, Reference::Result { .. }) =>
         {
-            Some(plan(call, &reference.selection_text())?)
+            plan(call, &reference.selection_text())?
         }
-        _ => None,
+        LineSubject::References(references)
+            if references
+                .iter()
+                .any(|r| matches!(r, Reference::Session(_))) =>
+        {
+            (None, session_steps(&call.reader()?, call, references)?)
+        }
+        _ => (None, Vec::new()),
     };
-    let sessions = session_steps(&given, call)?;
     let selection = Selection {
         given,
         resolved: None,
@@ -1751,27 +1757,22 @@ fn explain(
     })))
 }
 
-/// How far each step has the sessions `given` names.
+/// Inspect only explicit names, even when a search has no matches yet.
 fn session_steps(
-    given: &LineSubject,
+    reader: &polylogue_store::Reader<'_>,
     call: &Call<'_>,
-) -> Result<Vec<polylogue_store::read::SessionSteps>, Failure> {
-    let named = match given {
-        LineSubject::Reference(reference) => std::slice::from_ref(reference),
-        LineSubject::References(references) => references.as_slice(),
-        LineSubject::None | LineSubject::Query(_) => &[],
-    };
-    let mut reader = None;
+    named: &[Reference],
+) -> Result<Vec<SessionSteps>, Failure> {
+    let mut seen = std::collections::HashSet::new();
     let mut found = Vec::new();
+    let machine = &call.invocation.machine;
     for reference in named {
         let Reference::Session(session) = reference else {
             continue;
         };
-        if reader.is_none() {
-            reader = Some(call.reader()?);
+        if !seen.insert(session) {
+            continue;
         }
-        let Some(reader) = &reader else { continue };
-        let machine = &call.invocation.machine;
         let steps = reader.session_steps(
             &polylogue_engine::parser_contracts(),
             session,
@@ -1791,11 +1792,14 @@ fn session_steps(
 }
 
 /// The selection query's plan.
-fn plan(call: &Call<'_>, text: &str) -> Result<serde_json::Value, Failure> {
+fn plan(
+    call: &Call<'_>,
+    text: &str,
+) -> Result<(Option<serde_json::Value>, Vec<SessionSteps>), Failure> {
     let reader = call.reader()?;
     let context = call.context()?;
     let d = call.daemon;
-    crate::daemon::query::with_ranking(
+    let explanation = crate::daemon::query::with_ranking(
         &reader,
         &d.warm,
         &d.config,
@@ -1810,7 +1814,10 @@ fn plan(call: &Call<'_>, text: &str) -> Result<serde_json::Value, Failure> {
                 },
             )
         },
-    )
+    )?;
+    let plan = serde_json::json!({"subject": "query", "explanation": explanation});
+    let named = polylogue_query::plan::named_references(explanation.parsed);
+    Ok((Some(plan), session_steps(&reader, call, &named)?))
 }
 
 /// The latency class a line is held to, by its steps: a brief is a

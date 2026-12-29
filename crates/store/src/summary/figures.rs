@@ -43,7 +43,7 @@ const COUNTS: Table = Table {
         "compaction_count",
         "tool_call_count",
         "error_count",
-        "tool_error_counts",
+        "tool_counts",
         "prompt_title",
         "last_active_at",
         "last_active_until",
@@ -174,7 +174,7 @@ fn one(values: impl IntoIterator<Item = Cell>) -> Rows {
 /// Every figure of the session `pk`, from its rows.
 pub(crate) fn figures(conn: &Connection, pk: i64) -> Result<Figures> {
     let mut counts = counts::Value::default();
-    let mut errors: BTreeMap<Option<String>, i64> = BTreeMap::new();
+    let mut calls: BTreeMap<(Option<String>, String), i64> = BTreeMap::new();
     let mut values = values::Value::default();
     let mut title = title::State::default();
     let mut inputs = session::Spans::default();
@@ -194,8 +194,10 @@ pub(crate) fn figures(conn: &Connection, pk: i64) -> Result<Figures> {
             counts.tool_calls += 1;
             if call.outcome == "error" {
                 counts.errors += 1;
-                *errors.entry(call.tool.clone()).or_default() += 1;
             }
+            *calls
+                .entry((call.tool.clone(), call.outcome.clone()))
+                .or_default() += 1;
         }
     }
     work.end(&mut found);
@@ -205,8 +207,15 @@ pub(crate) fn figures(conn: &Connection, pk: i64) -> Result<Figures> {
     let (timing, parties) = time::compute(conn, pk, CLUSTER_GAP_MS)?;
     let facts = session::facts(conn, pk, &inputs)?;
     let (at, until, precision) = facts.last_active;
-    let errors = (!errors.is_empty())
-        .then(|| serde_json::to_string(&errors.into_iter().collect::<Vec<_>>()))
+    let calls = (!calls.is_empty())
+        .then(|| {
+            serde_json::to_string(
+                &calls
+                    .into_iter()
+                    .map(|((tool, outcome), count)| (tool, outcome, count))
+                    .collect::<Vec<_>>(),
+            )
+        })
         .transpose()?;
     let live = live::live(conn, pk)?;
     Ok(vec![
@@ -223,7 +232,7 @@ pub(crate) fn figures(conn: &Connection, pk: i64) -> Result<Figures> {
                 counts.compactions.into(),
                 counts.tool_calls.into(),
                 counts.errors.into(),
-                errors.into(),
+                calls.into(),
                 title.title().into(),
                 at.into(),
                 until.into(),

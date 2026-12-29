@@ -1,26 +1,57 @@
-//! The earlier rows a parse's chain-local names are settled against
-//! (`polylogue_sources::chain_names`): the rows settled earlier in the same
-//! run of the driver, in front of the chain's committed rows when the run
-//! continues the committed parse.
-use polylogue_sources::chain_names::ChainNames;
-use polylogue_store::chain_names::ChainRows;
+//! An extension can yield and read older names from its committed prefix.
+//! A replacement or export must retain its own lookups until the scan ends.
+use crate::EngineError;
+use polylogue_model::{ChainFailure, Output};
+use polylogue_sources::chain_names::{ChainNames, NoEarlierRows, SettleError, settle};
+use polylogue_store::chain_names::{ChainRows, StagedNames};
 
-pub(crate) type Names = ChainNames<Option<ChainRows>>;
+pub(crate) enum Names {
+    InMemory(Box<ChainNames<Option<ChainRows>>>),
+    Staged(Box<StagedNames>),
+}
 
-/// The names for a run over `chain` of `input` that starts at `start`.
-/// `None` when the run starts past the first byte but the chain's committed
-/// parse does not stand there: it must be read from its start.
-pub(crate) fn open(
-    writer: &polylogue_store::WriterSender,
-    input: &str,
-    chain: i64,
-    parse_version: &str,
-    start: u64,
-) -> polylogue_store::Result<Option<Names>> {
-    if start == 0 {
-        return Ok(Some(ChainNames::new(None)));
+impl Names {
+    pub(crate) fn in_memory(before: Option<ChainRows>) -> Self {
+        Self::InMemory(Box::new(ChainNames::new(before)))
     }
-    Ok(writer
-        .chain_rows(input, chain, parse_version, start)?
-        .map(|rows| ChainNames::new(Some(rows))))
+
+    pub(crate) fn staged() -> polylogue_store::Result<Self> {
+        Ok(Self::Staged(Box::new(StagedNames::new()?)))
+    }
+
+    pub(crate) fn held_bytes(&self) -> u64 {
+        match self {
+            Self::InMemory(names) => names.held_bytes(),
+            Self::Staged(_) => 0,
+        }
+    }
+
+    pub(crate) fn settle(
+        &mut self,
+        out: &mut Output,
+        start: u64,
+        whole: bool,
+    ) -> Result<(), EngineError> {
+        settle_step(out, whole, |out| match self {
+            Self::InMemory(names) => names.settle_from(out, start),
+            Self::Staged(names) => names.settle_from(out, start),
+        })
+    }
+}
+
+/// Whole conversations have their own namespace, even within a large export.
+pub(crate) fn settle_step(
+    out: &mut Output,
+    whole: bool,
+    keep: impl FnOnce(&mut Output) -> Result<(), SettleError<polylogue_store::StoreError>>,
+) -> Result<(), EngineError> {
+    if whole {
+        settle(out, &mut NoEarlierRows)
+            .map_err(|error| ChainFailure::malformed(error.problem()))?;
+        return Ok(());
+    }
+    keep(out).map_err(|error| match error {
+        SettleError::Content(problem) => EngineError::Chain(ChainFailure::malformed(problem)),
+        SettleError::Lookup(error) => error.into(),
+    })
 }

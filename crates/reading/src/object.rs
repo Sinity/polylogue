@@ -221,6 +221,7 @@ pub(super) fn page(
     request: &ReadRequest,
     operation: &Arc<Context>,
     reference: Reference,
+    start: super::PageStart<'_>,
 ) -> Result<ReadPage, Error> {
     let kind = record_kind(&reference);
     execute(
@@ -236,6 +237,7 @@ pub(super) fn page(
                 request,
                 operation,
                 &rows::Rows::Object(&record, kind),
+                start,
                 snapshot,
                 header,
                 content_hash,

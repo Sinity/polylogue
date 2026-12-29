@@ -2,7 +2,7 @@
 //! (`stored_chain`, and `chain_total` over it): the archive's side of a
 //! chain, taken in as the index follows inputs.db. The parse's side and the
 //! totals are kept by the triggers beside the tables
-//! (`schema/index/capture_facts.sql`), in the transaction that changed them.
+//! (`schema/index/capture_facts/`), in the transaction that changed them.
 
 use crate::Result;
 use crate::helpers::ConnExt as _;

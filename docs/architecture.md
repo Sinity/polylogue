@@ -549,7 +549,8 @@ rules for what is pending and how sources are read.
   last, and an input's older chains follow its current one. A time later
   than when Polylogue saw the file counts as when it was seen. Of every
   five inputs taken from the list one is its last, so those with no time do
-  not wait for all others. `status` says how far back the walk has reached.
+  not wait for all others. `status` says how far back the walk has reached,
+  and how long the oldest pending file has waited ([waits](operations.md#stages-and-time-left)).
 - **What a reader opens goes first.** A read that names a session the index
   does not hold has the stored files named after it parsed before anything
   else, and waits for them without holding a reader. Equal requests share one
@@ -567,8 +568,12 @@ rules for what is pending and how sources are read.
   flight, chains being parsed again, export scans and the rows kept by
   parses that stepped aside. A task that does not fit waits, and a waiting
   re-parse never holds up a file being written now. Memory does not grow
-  with the number of chains, sessions or texts: the largest single record,
-  text or message is the largest thing held whole. Every cache and buffer
+  with the number of chains, sessions or texts. An extending parse can
+  release message names and resume from committed rows. Replacements larger
+  than one chunk keep names in temporary SQLite tables so earlier rows
+  of the superseded parse cannot supply a name. An export keeps names
+  across deliveries in its ordering database until the scan ends. The largest single record,
+  text or message can still be held whole. Every cache and buffer
   has a fixed size, the same whatever memory the machine has
   ([memory](operations.md#memory)); parse workers follow the usable
   physical cores, capped by the CPU quota.
@@ -605,8 +610,7 @@ rules for what is pending and how sources are read.
   in the sessions readers open, new input, and the newest twentieth of the
   missing bytes ([upgrades](installing.md#rebuilding-the-index)).
 - **An index nobody reads yet is filled without what only reads need.**
-  This is an index built beside the serving one, or prepared on a copy of
-  the archive ([installing](installing.md#preparing-an-index-for-a-newer-release)).
+  This is an index built beside the serving one.
   Its batches store statements only: they compose no session rows, publish
   no transcript lines and defer most read indexes. The message and event
   period indexes stay in place. Only times with an end enter them, saving
@@ -676,7 +680,7 @@ inside one transaction.
   (alternate text and its search entries, import membership, the inputs'
   activity order) is applied by the index writer from the commits after the
   positions it keeps.
-- **The log stays bounded.** After a large commit the write-ahead log is
+- **The log limit slows background writes.** After a large commit the write-ahead log is
   copied into the index file and emptied while the writer holds back work
   nobody waits for. The writer tries to truncate a fully copied log without
   waiting for readers on its last frame. At the log limit the copy thread
@@ -684,9 +688,12 @@ inside one transaction.
   commit overtook the copy, the next one, which has only that commit's pages
   left, holds back every write for at most half a second: captures that
   follow each other without a pause would otherwise overtake every copy.
-  A reader that lasts very long (a query with no deadline)
-  can keep the log growing until it ends; Polylogue does not end such a
-  reader. The thresholds are in `crates/store/src/writer/log_copy.rs`.
+  The limit is a threshold, not a disk quota. After a minute the writer
+  resumes background work too. A read with no deadline can pin its snapshot
+  indefinitely, so the log can grow by every subsequent commit until that
+  read ends. Ending it or silently advancing it would either interrupt the
+  query or combine answers from different commits. A new read sees the
+  later commits. The thresholds are in `crates/store/src/writer/log_copy.rs`.
   During a fill nobody reads, batches go on beside the copy, up to a larger
   log limit, since a long log slows only readers.
 - **The parser for stored bytes** is selected from the archive's format and

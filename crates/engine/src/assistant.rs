@@ -125,6 +125,7 @@ impl Engine {
         let end = start
             .checked_add(bytes.len() as u64)
             .ok_or_else(|| StoreError::Invalid("assistant stream offset overflow".into()))?;
+        // A predecessor lookup addresses one complete event by its start.
         let body = self.archive.prepare_bytes(bytes.as_slice())?.into();
         let step = Store::new(
             polylogue_store::InputKey {
@@ -174,3 +175,6 @@ impl Engine {
         Ok(serde_json::from_slice::<Original>(&bytes)?.frame.event)
     }
 }
+
+#[cfg(all(test, feature = "faults"))]
+mod tests;

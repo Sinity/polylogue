@@ -949,20 +949,27 @@ fn a_directory_of_many_sessions_lists_whole_titles() {
     .unwrap();
     let fault = |text: &str| listing_fault(text, 100, title);
     assert_eq!(fault(&brief.text), None, "{}", brief.text);
-    // A cut title, and a session left out although it fits, are both seen.
-    let last = brief
+    // A single missing line can fall within the entry map's reserve.
+    // Drop three so the mutation exceeds that allowance at any manual size.
+    let tail: Vec<_> = brief
         .text
         .lines()
-        .rfind(|line| line.contains("  session:claude-code:many-"))
-        .unwrap();
+        .rev()
+        .filter(|line| line.starts_with("- ") && line.contains("  session:claude-code:many-"))
+        .take(3)
+        .collect();
+    let last = tail[0];
     let cut = last.replace("is long enough", "is…");
     let faulty = fault(&brief.text.replace(last, &cut)).unwrap();
     assert!(faulty.starts_with("not the whole title"), "{faulty}");
     let omitted = sessions_omitted(&brief.text);
-    let fewer = brief.text.replace(&format!("{last}\n"), "").replace(
+    let mut fewer = brief.text.replace(
         &format!("{omitted} omitted"),
-        &format!("{} omitted", omitted + 1),
+        &format!("{} omitted", omitted + tail.len()),
     );
+    for line in tail {
+        fewer = fewer.replace(&format!("{line}\n"), "");
+    }
     let faulty = fault(&fewer).unwrap();
     assert!(faulty.ends_with("bytes unused"), "{faulty}");
     // What a session said is marked as data; its title is not.
@@ -1190,8 +1197,16 @@ fn recall_of(
 ) -> PreparedBrief {
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
+    recall_on(&reader, words, budget)
+}
+
+fn recall_on(
+    reader: &Reader<'_>,
+    words: &str,
+    budget: command_surface::TokenBudget,
+) -> PreparedBrief {
     brief_of(
-        &reader,
+        reader,
         &BriefRequest::Words {
             text: words.into(),
             cwd: None,
@@ -1381,6 +1396,42 @@ fn recall_finds_a_persons_message_beneath_a_page_of_agent_messages() {
     );
 }
 
+/// Measure the title statement by running a real lookup on the same
+/// snapshot, without depending on the spelling of the generated SQL.
+fn recall_counting_titles(
+    f: &WriterArchive,
+    words: &str,
+    session: &str,
+    expected: u64,
+    budget: command_surface::TokenBudget,
+) -> PreparedBrief {
+    let pool = f.reads().unwrap();
+    let limit = polylogue_store::read::limit::ReadLimit::without_deadline(Default::default())
+        .with_statement_costs();
+    limit.scope(|| {
+        let reader = pool.reader().unwrap();
+        let p = recall_on(&reader, words, budget);
+        let before: std::collections::HashMap<_, _> = limit
+            .statement_costs()
+            .into_iter()
+            .map(|cost| (cost.sql, cost.runs))
+            .collect();
+        let _ = reader
+            .display_title(&SessionId::parse(session).unwrap())
+            .unwrap();
+        let runs: Vec<_> = limit
+            .statement_costs()
+            .into_iter()
+            .filter_map(|cost| {
+                let prior = before.get(&cost.sql).copied().unwrap_or_default();
+                (cost.runs > prior).then_some(prior)
+            })
+            .collect();
+        assert_eq!(runs, [expected], "title lookups before the probe");
+        p
+    })
+}
+
 /// Agents that repeat an earlier passage word for word are counted on the
 /// earliest message that holds it instead of filling the brief.
 #[test]
@@ -1424,13 +1475,34 @@ fn recall_collapses_repeated_quotations_to_the_earliest() {
             ),
         ],
     );
-    let p = recall_of(&f, "restic backup volume", Default::default());
+    // A hit from a second session contributes only a quotation. Its title
+    // and notes do not belong to the surviving entries.
+    f.write_session(
+        session_of("test:copy", Some("Discarded"), None, Some(T0)),
+        vec![said(
+            "test:copy",
+            "test:quote-3",
+            Role::Assistant,
+            Some(T0 + 4_000),
+            vec![text(&format!("For reference: {statement}."))],
+        )],
+    );
+    note_about(
+        &f,
+        "copy-only",
+        polylogue_model::Author::Operator,
+        T0,
+        &["session:test:copy"],
+    );
+    let p = recall_counting_titles(&f, "restic backup volume", "test:s1", 1, Default::default());
+    assert_eq!(p.search_summary.as_ref().unwrap().sessions, 2);
+    assert!(!p.text.contains("copy-only"), "{}", p.text);
     let mut shown = entries_of(&p.text);
     shown.sort();
     assert_eq!(shown, ["test:first", "test:other"], "{}", p.text);
     assert!(
         p.text.contains(
-            "its matching passage is repeated in 2 later messages: message:test:quote-1 message:test:quote-2"
+            "its matching passage is repeated in 3 later messages: message:test:quote-1 message:test:quote-2 message:test:quote-3"
         ),
         "{}",
         p.text
@@ -3097,7 +3169,13 @@ fn recall_reads_notes_as_often_for_many_sessions_as_for_two() {
             0,
             u32::MAX,
         );
-        let p = recall_of(&f, "wombat burrow", command_surface::TokenBudget::Unlimited);
+        let p = recall_counting_titles(
+            &f,
+            "wombat burrow",
+            "test:s0",
+            count as u64,
+            command_surface::TokenBudget::Unlimited,
+        );
         assert_eq!(p.search_summary.unwrap().sessions, count);
         let reads = fault::recorded("read.query").len();
         fault::clear();

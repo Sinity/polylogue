@@ -115,6 +115,41 @@ fn credential_shaped_fragments_stay_unchanged_and_in_order() {
 }
 
 #[test]
+fn a_file_trace_source_reopens_the_same_line_at_the_observed_commit() {
+    let revision = "0123456789abcdef0123456789abcdef01234567";
+    let command = format!("git show {revision}:src/lib.rs");
+    with_source(
+        &[
+            source_record(
+                "a1",
+                "assistant",
+                json!([
+                    {"type":"tool_use","id":"c1","name":"Bash","input":{"command":command}}
+                ]),
+            ),
+            source_record(
+                "u1",
+                "user",
+                json!([
+                    {"type":"tool_result","tool_use_id":"c1","content":"first\nsecond\n"}
+                ]),
+            ),
+        ],
+        |fixture, _| {
+            let trace = |target| {
+                let out = cli(fixture, &["--json", target, "read", "--view", "trace"]);
+                assert!(out.status.success(), "{out:?}");
+                read_page(json(&out)).document.items
+            };
+            let items = trace("file:src/lib.rs#L2");
+            let source = &items[0].source.reference;
+            assert_eq!(source, &format!("file:src/lib.rs@{revision}#L2"));
+            assert_eq!(trace(source), items);
+        },
+    );
+}
+
+#[test]
 fn tool_aliases_preserve_input_values_and_result_bytes() {
     let input = json!({"command":"private-command-tail-----END PRIVATE KEY----- visible command","notes":"independent notes","number":0,"enabled":false,"empty":"","nil":null});
     let output = "-----BEGIN PRIVATE KEY-----private-result λ🙂";
@@ -930,6 +965,42 @@ fn page_bundle_carries_its_placed_text() {
             let text = String::from_utf8(page.stdout).unwrap();
             assert!(text.contains("Findings"), "{text}");
             assert_eq!(text.matches("Only once").count(), 1, "{text}");
+        },
+    );
+}
+
+#[test]
+fn citations_keep_each_hits_spans_together_and_leave_out_unmatched_messages() {
+    with_source(
+        &[
+            source_record(
+                "u1",
+                "user",
+                json!([
+                    {"type":"text","text":"needle λ"},
+                    {"type":"text","text":"second\nline"}
+                ]),
+            ),
+            source_record("u2", "user", json!("unrelated")),
+            source_record("u3", "user", json!("thimble")),
+        ],
+        |fixture, _| {
+            let cite = |selection| {
+                let out = cli(fixture, &[selection, "read", "--format", "citation"]);
+                assert!(out.status.success(), "{out:?}");
+                String::from_utf8(out.stdout).unwrap()
+            };
+            let expected = format!(
+                "[^1]: \"needle λ\" <span:block:claude-code:u1#0#b=0-9> b3:{} \"second\\nline\" <span:block:claude-code:u1#1#b=0-11> b3:{}\n",
+                polylogue_model::BlobHash::of("needle λ".as_bytes()),
+                polylogue_model::BlobHash::of(b"second\nline"),
+            );
+            assert_eq!(cite("needle"), expected);
+            assert_eq!(cite("messages where needle"), expected);
+            let all = cite("session:claude-code:stored");
+            assert!(all.starts_with(&expected), "{all}");
+            assert_eq!(all.lines().count(), 3);
+            assert!(all.contains("[^3]: \"thimble\""), "{all}");
         },
     );
 }

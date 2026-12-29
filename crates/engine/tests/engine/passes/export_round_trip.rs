@@ -477,6 +477,85 @@ fn an_export_imported_into_a_fresh_archive_gives_the_same_sessions_ids_and_user_
     assert_eq!(user_state(&fresh), source_state);
 }
 
+/// Race through the owning writer, then throw the index away. Neither a
+/// retry nor the rebuild gets to make the decision a second time.
+#[test]
+fn competing_page_edits_keep_the_same_winner_and_history_after_a_rebuild() {
+    use polylogue_model::RevisionReference;
+    use polylogue_store::StoreError;
+    let home = ClaudeHome::new();
+    home.append("s.jsonl", &user("u", "s", "a visible session"));
+    let (winner, state) = {
+        let (mut engine, _lock) = home.engine(64 << 20);
+        assert!(engine.run_until_idle().unwrap().errors.is_empty());
+        let writer = engine.writer();
+        let submit = |request| writer.archive().user(request);
+        let root = submit(request(
+            1,
+            UserWrite::Assert {
+                annotations: vec![polylogue_model::page::default_page("draft")],
+            },
+            Author::Operator,
+        ))
+        .unwrap()
+        .id;
+        let edit = |n, name: &str| {
+            request(
+                n,
+                UserWrite::ReviseAnnotations {
+                    bases: vec![RevisionReference::exact(root.clone(), root.clone())],
+                    patch: AnnotationPatch {
+                        key: Change::Set(name.into()),
+                        ..Default::default()
+                    },
+                    patches: vec![],
+                    additions: vec![],
+                },
+                Author::Operator,
+            )
+        };
+        let left = edit(2, "left");
+        let right = edit(3, "right");
+        let (a, b) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| submit(left.clone()));
+            let b = submit(right.clone());
+            (a.join().unwrap(), b)
+        });
+        let (winner, stale) = match (a, b) {
+            (Ok(_), Err(StoreError::Stale { current, .. })) => (left, current),
+            (Err(StoreError::Stale { current, .. }), Ok(_)) => (right, current),
+            other => panic!("expected one accepted revision and one conflict, got {other:?}"),
+        };
+        assert_eq!(stale, [format!("annotation:{root}@{}", winner.id)]);
+        assert!(submit(winner.clone()).unwrap().repeat);
+        assert_eq!(home.count("SELECT count(*) AS n FROM authored.request"), 2);
+        (winner, user_state(&home))
+    };
+    delete_index(&home.root);
+    let (mut engine, _lock) = home.engine(64 << 20);
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
+    assert!(
+        engine
+            .writer()
+            .archive()
+            .user(winner.clone())
+            .unwrap()
+            .repeat
+    );
+    let page = home
+        .read(|reader| {
+            reader.page(&RevisionReference {
+                root: "draft".into(),
+                revision: None,
+            })
+        })
+        .unwrap();
+    let fact = page.current.unwrap().fact;
+    assert_eq!(fact.id, winner.id);
+    assert_eq!(fact.author, Author::Operator);
+    assert_eq!(user_state(&home), state);
+}
+
 #[test]
 fn conflicting_forks_survive_bundle_export_and_import() {
     let original = ClaudeHome::new();

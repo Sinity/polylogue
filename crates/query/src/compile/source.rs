@@ -51,191 +51,104 @@ struct Expansion<'a> {
 
 impl Expansion<'_> {
     fn query(&mut self, query: &mut Query, position: usize) -> Result<(), QueryError> {
-        query_language::depth::deeper(|| {
-            if let Source::Saved {
-                name,
-                arguments,
-                condition,
-                ..
-            } = query.source.clone()
-            {
-                let (mut base, definition) = saved_body(
-                    &name,
-                    &arguments,
-                    position,
-                    &self.options.saved,
-                    &catalog(self.options),
-                    &self.stack,
-                )?;
-                let body_start = match &mut self.diagnostics {
-                    Some(diagnostics) => diagnostics.include(
-                        &mut base,
-                        &name,
-                        definition.executable_text()?,
-                        position,
-                    ),
-                    None => position,
-                };
-                self.stack.push(name.clone());
-                self.query(&mut base, body_start)?;
-                self.stack.pop();
-                // A caller's `| where` straight after the saved source would
-                // join its selection; it narrows the saved rows as an inline
-                // condition does.
-                // A saved result has no unit defaults to keep.
-                let piped = matches!(base.source, Source::Unit { .. })
-                    && base.transforms.is_empty()
-                    && base.attach.is_empty()
-                    && matches!(
-                        query.transforms.first(),
-                        Some(Transform {
-                            kind: TransformKind::Where { .. },
-                            ..
-                        })
-                    );
-                if let Some(condition) = &condition
-                    && (!base.transforms.is_empty() || !base.attach.is_empty())
-                {
-                    return Err(QueryError::Invalid {
-                        message: format!(
-                            "query:{name} is a shaped result (it has transforms); read it as `query:{name} | where …`, it cannot take conditions"
-                        ),
-                        position: condition.span.start,
-                    });
-                }
-                if condition.is_some() || piped {
-                    let Source::Unit {
-                        condition: base_condition,
-                        ..
-                    } = &mut base.source
-                    else {
-                        return Err(not_built("inline conditions on this saved source"));
-                    };
-                    // The saved relation bound its own defaults, and the caller's
-                    // conditions only narrow it. Its text stays spliced in, so its
-                    // top-level `exists` or `seq` still feeds `| matches`; its
-                    // membership beside the caller's conditions keeps a top-level
-                    // condition such as `hidden:*` from lifting a default it bound,
-                    // written inline or in a `where` stage.
-                    let saved = Condition {
-                        span: Span {
-                            start: position,
-                            end: position,
-                        },
-                        kind: ConditionKind::Saved {
-                            name: name.clone(),
-                            arguments: arguments.clone(),
-                        },
-                    };
-                    let mut conditions: Vec<Condition> =
-                        base_condition.take().into_iter().collect();
-                    conditions.push(saved);
-                    conditions.extend(condition.clone());
-                    *base_condition = Some(Condition {
-                        span: condition.as_ref().map_or(
-                            Span {
-                                start: position,
-                                end: position,
-                            },
-                            |condition| condition.span,
-                        ),
-                        kind: ConditionKind::And { conditions },
-                    });
-                }
-                base.transforms.append(&mut query.transforms);
-                base.attach.append(&mut query.attach);
-                *query = base;
-            }
-            match &mut query.source {
-                Source::Unit {
-                    condition: Some(condition),
-                    ..
-                }
-                | Source::Result {
-                    condition: Some(condition),
-                    ..
-                } => self.condition(condition)?,
-                _ => {}
-            }
-            for attachment in &mut query.attach {
-                for window in &mut attachment.windows {
-                    if let Window::Where(condition) = window {
-                        self.condition(condition)?;
-                    }
-                }
-            }
-            for stage in &mut query.transforms {
-                let position = stage.span.start;
-                match &mut stage.kind {
-                    TransformKind::Where { condition }
-                    | TransformKind::Scope {
-                        condition: Some(condition),
-                        ..
-                    } => self.condition(condition)?,
-                    TransformKind::Combine { query, .. }
-                    | TransformKind::Join { query, .. }
-                    | TransformKind::Diff { query } => self.query(query, position)?,
-                    TransformKind::Extension { arguments, .. } => {
-                        self.extensions(arguments, position)?
-                    }
-                    _ => {}
-                }
-            }
-            Ok(())
-        })
+        crate::plan::walk_at(
+            query,
+            position,
+            None,
+            &mut |query, position| self.splice(query, position),
+            &mut |_, _, _| Ok(()),
+        )
     }
 
-    fn condition(&mut self, condition: &mut Condition) -> Result<(), QueryError> {
-        query_language::depth::deeper(|| {
-            let position = condition.span.start;
-            match &mut condition.kind {
-                ConditionKind::And { conditions }
-                | ConditionKind::Or { conditions }
-                | ConditionKind::Sequence {
-                    steps: conditions, ..
-                } => {
-                    for condition in conditions {
-                        self.condition(condition)?;
-                    }
-                }
-                ConditionKind::Not { condition }
-                | ConditionKind::Exists {
-                    condition: Some(condition),
-                    ..
-                }
-                | ConditionKind::Count {
-                    condition: Some(condition),
-                    ..
-                } => self.condition(condition)?,
-                ConditionKind::In { query, .. } | ConditionKind::Order { query, .. } => {
-                    self.query(query, position)?
-                }
-                ConditionKind::Extension { arguments, .. } => {
-                    self.extensions(arguments, position)?
-                }
-                _ => {}
+    fn splice(&mut self, query: &mut Query, position: usize) -> Result<(), QueryError> {
+        let Source::Saved {
+            name,
+            arguments,
+            condition,
+            ..
+        } = &mut query.source
+        else {
+            return Ok(());
+        };
+        let (mut base, definition) = saved_body(
+            name,
+            arguments,
+            position,
+            &self.options.saved,
+            &catalog(self.options),
+            &self.stack,
+        )?;
+        let body_start = match &mut self.diagnostics {
+            Some(diagnostics) => {
+                diagnostics.include(&mut base, name, definition.executable_text()?, position)
             }
-            Ok(())
-        })
-    }
-    fn extensions(
-        &mut self,
-        arguments: &mut [ExtensionArgument],
-        position: usize,
-    ) -> Result<(), QueryError> {
-        query_language::depth::deeper(|| {
-            for argument in arguments {
-                match argument {
-                    ExtensionArgument::Query(query) => self.query(query, position)?,
-                    ExtensionArgument::Condition(condition) => self.condition(condition)?,
-                    ExtensionArgument::Optional(arguments) | ExtensionArgument::List(arguments) => {
-                        self.extensions(arguments, position)?
-                    }
-                    _ => {}
-                }
-            }
-            Ok(())
-        })
+            None => position,
+        };
+        self.stack.push(name.clone());
+        self.query(&mut base, body_start)?;
+        self.stack.pop();
+        // A caller's `| where` straight after the saved source would
+        // join its selection; it narrows the saved rows as an inline
+        // condition does.
+        // A saved result has no unit defaults to keep.
+        let piped = matches!(base.source, Source::Unit { .. })
+            && base.transforms.is_empty()
+            && base.attach.is_empty()
+            && matches!(
+                query.transforms.first(),
+                Some(Transform {
+                    kind: TransformKind::Where { .. },
+                    ..
+                })
+            );
+        if let Some(condition) = condition.as_ref()
+            && (!base.transforms.is_empty() || !base.attach.is_empty())
+        {
+            return Err(QueryError::Invalid {
+                message: format!(
+                    "query:{name} is a shaped result (it has transforms); read it as `query:{name} | where …`, it cannot take conditions"
+                ),
+                position: condition.span.start,
+            });
+        }
+        if condition.is_some() || piped {
+            let Source::Unit {
+                condition: base_condition,
+                ..
+            } = &mut base.source
+            else {
+                return Err(not_built("inline conditions on this saved source"));
+            };
+            // The saved relation bound its own defaults, and the caller's
+            // conditions only narrow it. Its text stays spliced in, so its
+            // top-level `exists` or `seq` still feeds `| matches`; its
+            // membership beside the caller's conditions keeps a top-level
+            // condition such as `hidden:*` from lifting a default it bound,
+            // written inline or in a `where` stage.
+            let span = Span {
+                start: position,
+                end: position,
+            };
+            let saved = Condition {
+                span,
+                kind: ConditionKind::Saved {
+                    name: std::mem::take(name),
+                    arguments: std::mem::take(arguments),
+                },
+            };
+            let mut conditions: Vec<Condition> = base_condition.take().into_iter().collect();
+            conditions.push(saved);
+            let span = condition.as_ref().map_or(span, |condition| condition.span);
+            conditions.extend(condition.take());
+            *base_condition = Some(Condition {
+                span,
+                kind: ConditionKind::And { conditions },
+            });
+        }
+        base.transforms.append(&mut query.transforms);
+        base.attach.append(&mut query.attach);
+        *query = base;
+        Ok(())
     }
 }
 

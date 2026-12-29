@@ -91,7 +91,6 @@ fn refused(home: &ClaudeHome, startup: &crate::config::Startup, problem: &str) {
     let run = crate::daemon::server::DaemonRun {
         while_used: None,
         captures: false,
-        prepared_index: None,
         lifetime: polylogue_engine::Lifetime::UntilIdle,
     };
     let Err(crate::daemon::server::ServeFailure::Start(error)) =

@@ -225,7 +225,7 @@ pub(super) fn read(
     });
     let columns = population(selection, seed)?;
     let reader = call.reader()?;
-    let request = match &selection.given {
+    let mut request = match &selection.given {
         LineSubject::Reference(reference @ Reference::Result { row: None, .. }) => {
             super::read::request_for(step, reference.to_string())?
         }
@@ -277,11 +277,7 @@ pub(super) fn read(
         address: address.clone(),
         version: None,
     };
-    let deadline = context
-        .invocation()
-        .accepted_request()
-        .map_or(Default::default(), |r| r.deadline);
-    presentation::render(&request, &reader, &context, deadline, listing, |n, _| {
+    let page = presentation::render(&request, &reader, &context, listing, |n, _| {
         let turn = &turns[n];
         let mut cells = Vec::with_capacity(columns.len());
         for (index, column) in columns.iter().enumerate() {
@@ -308,5 +304,6 @@ pub(super) fn read(
                 columns: cells,
             },
         })
-    })
+    });
+    super::read::restarting(page, &mut request, &context)
 }

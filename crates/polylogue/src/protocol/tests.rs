@@ -264,7 +264,7 @@ fn an_ambiguous_reference_names_every_candidate() {
 fn missing_work_degrades_a_read_and_keeps_its_value() {
     use polylogue_model::missing::{Missing, MissingKind};
     let search = Missing::counted(MissingKind::SearchText, 12, false);
-    let answer = read("delivered text", std::slice::from_ref(&search));
+    let answer = read("delivered text", std::slice::from_ref(&search), &[], false);
     assert_eq!(answer.value(), Some(&"delivered text"));
     assert_eq!(answer.exit_code(), 5);
     assert_eq!(answer.http_status(), Some(200));
@@ -273,8 +273,21 @@ fn missing_work_degrades_a_read_and_keeps_its_value() {
         .collect();
     assert_eq!(notes, [search.sentence()]);
 
+    let incomplete = ["a ranking is missing".to_owned()];
+    let both = read("partial", std::slice::from_ref(&search), &incomplete, true);
+    assert_eq!(both.exit_code(), 5);
+    assert_eq!(
+        crate::protocol::notes(&both).cloned().collect::<Vec<_>>(),
+        [search.sentence(), incomplete[0].clone()]
+    );
+    assert_eq!(read("partial", &[], &incomplete, true).exit_code(), 5);
     assert!(matches!(
-        read(json!({}), &[]),
+        read("", &[], &[], true).outcome,
+        command_surface::Outcome::Empty(_)
+    ));
+
+    assert!(matches!(
+        read(json!({}), &[], &[], false),
         command_surface::Answer {
             outcome: command_surface::Outcome::Ok(_),
             ..

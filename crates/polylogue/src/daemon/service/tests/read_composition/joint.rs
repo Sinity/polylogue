@@ -1,7 +1,6 @@
 //! Every row of a reading reads as it does alone, and neighbours in one
 //! session share its card and their messages (docs/reading.md).
 use super::*;
-use polylogue_reading::ReadRequest;
 use serde_json::json;
 
 /// Eight prompts in each of three sessions; `needle` is in the sixth of the
@@ -71,26 +70,6 @@ fn rows(references: &[&str], options: ReadOptions) -> ReadRequest {
         ),
         ..ReadRequest::new("", options)
     }
-}
-
-fn stream_of(d: &Daemon, request: ReadRequest) -> Vec<ReadItem> {
-    let request = ReadRequest {
-        delivery: ReadDelivery::Stream,
-        format: Format::Jsonl,
-        ..request
-    };
-    stream_records(d, read_call(request))
-        .into_iter()
-        .filter_map(|record| match record {
-            ReadRecord::Presentation { parts } => Some(parts),
-            _ => None,
-        })
-        .flatten()
-        .map(|part| match part {
-            ReadPart::Item(item) => item,
-            other => panic!("a streamed record holds an item: {other:?}"),
-        })
-        .collect()
 }
 
 /// The items of a reading, the same streamed, in pages of `budget` tokens,
@@ -173,6 +152,51 @@ fn marks(items: &[ReadItem]) -> Vec<&str> {
         })
         .map(|item| item.source.reference.as_str())
         .collect()
+}
+
+#[test]
+fn the_ends_of_a_fork_cite_the_parent_then_the_child_in_either_direction() {
+    // Morrow L5 copies four messages from L1, then contributes eight.
+    let archive = Morrow::build(MorrowSet::Parents);
+    let runtime = crate::test_daemon::start_runtime(&archive.root, archive.config()).unwrap();
+    let fork = ReadRequest::new(
+        "session:claude-code:7f3a2c10-0105-4000-8000-000000000105",
+        ReadOptions {
+            show: vec!["inherited".into()],
+            first: Some(1),
+            last: Some(1),
+            ..Default::default()
+        },
+    );
+    let items = every_way(&runtime.daemon, fork, 100);
+    assert_eq!(
+        messages(&items),
+        [
+            "d1000000-0000-4000-8000-000000000001",
+            "d5000000-0000-4000-8000-000000000008",
+        ]
+    );
+    let text: Vec<_> = items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            ItemKind::Text { text } => Some((text.as_str(), item.source.text_start)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        text,
+        [
+            (
+                "Prepare the 0.1.0 release: check the changelog and the docs.",
+                Some(0)
+            ),
+            ("Tagged v0.1.0.", Some(0)),
+        ]
+    );
+    assert_eq!(
+        omissions(&items),
+        [(10, "outside the requested message window")]
+    );
 }
 
 #[test]

@@ -33,9 +33,20 @@ pub fn remaining(deadline_ms: i64) -> Duration {
     )
 }
 
-/// What a stopped read that may rank its rows is told instead of lifting
-/// its deadline.
-pub(crate) const RANKED_HINT: &str = "narrow to one session or a shorter time range";
+/// A socket timeout has no statement to suggest, but obeys the same
+/// deadline and scope rules as a stopped daemon read.
+pub(crate) fn timeout_hint(may_lift: bool, one_session: bool) -> &'static str {
+    match (may_lift, one_session) {
+        (true, true) => {
+            "rerun without a deadline (`deadline: null`; `--deadline none` on the command line)"
+        }
+        (true, false) => {
+            "rerun without a deadline (`deadline: null`; `--deadline none` on the command line), or narrow to one session"
+        }
+        (false, true) => "narrow to a shorter time range",
+        (false, false) => "narrow to one session or a shorter time range",
+    }
+}
 
 /// A stopped read names its stage and any shorter query suited to the caller.
 pub fn stopped_read<T>(
@@ -73,16 +84,11 @@ pub(crate) fn describe_stop(
         } else {
             "restrict the query to a shorter time range or one session"
         }
-    } else if crate::daemon::handler::may_lift_deadline(limit, text.is_some()) {
-        if one_session {
-            "rerun without a deadline (`deadline: null`; `--deadline none` on the command line)"
-        } else {
-            "rerun without a deadline (`deadline: null`; `--deadline none` on the command line), or narrow to one session"
-        }
-    } else if one_session {
-        "narrow to a shorter time range"
     } else {
-        RANKED_HINT
+        timeout_hint(
+            crate::daemon::handler::may_lift_deadline(limit, text.is_some()),
+            one_session,
+        )
     };
     failure.hint = Some(hint.into());
     failure.retryable = true;
@@ -193,7 +199,13 @@ fn slow_read(
 }
 
 /// Whether every row of `query` is of a session it names.
-pub(super) fn names_session(query: &str) -> bool {
+pub(crate) fn names_session(query: &str) -> bool {
+    if matches!(
+        polylogue_model::Reference::parse(query),
+        Ok(polylogue_model::Reference::Session(_))
+    ) {
+        return true;
+    }
     use polylogue_query::ast::{ConditionKind, Source};
     let Ok(parsed) = polylogue_query::parse(query) else {
         return false;

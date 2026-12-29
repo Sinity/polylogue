@@ -5,6 +5,7 @@ mod outside_tables;
 mod paging;
 mod query_words;
 mod read_after_write;
+mod saved_occurrences;
 mod saved_queries;
 mod saved_word;
 mod sends;

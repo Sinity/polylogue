@@ -523,9 +523,22 @@ fn a_client_read_deadline_keeps_the_timeout_and_next_request() {
     )
     .unwrap();
     let startup = crate::config::Startup::for_test(engine, root.path());
-    for (words, lifted) in [
-        (&["session:claude-code:ID", "read", "--follow"][..], true),
-        (&["messages where synthetic"][..], false),
+    for (words, lifted, hint) in [
+        (
+            &["session:claude-code:ID", "read", "--follow"][..],
+            true,
+            "rerun without a deadline (`deadline: null`; `--deadline none` on the command line)",
+        ),
+        (
+            &["messages where synthetic"][..],
+            false,
+            "narrow to one session or a shorter time range",
+        ),
+        (
+            &["messages where session:claude-code:ID synthetic"][..],
+            false,
+            "narrow to a shorter time range",
+        ),
     ] {
         let mut line: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
         line.extend(["--deadline".into(), "200".into()]);
@@ -565,21 +578,11 @@ fn a_client_read_deadline_keeps_the_timeout_and_next_request() {
                 )
             );
             assert_eq!(error.message, "the read deadline was exceeded");
+            assert_eq!(error.hint.as_deref(), Some(hint), "{line:?}");
             if !lifted {
-                assert_eq!(
-                    error.hint.as_deref(),
-                    Some("narrow to one session or a shorter time range"),
-                    "{line:?}"
-                );
                 assert!(answer.envelope.next.is_empty(), "{line:?}");
                 continue;
             }
-            assert_eq!(
-                error.hint.as_deref(),
-                Some(
-                    "rerun without a deadline (`deadline: null`; `--deadline none` on the command line), or narrow to one session"
-                )
-            );
             assert_eq!(answer.envelope.next.len(), 1);
             let mut expected = call;
             expected.deadline = command_surface::Deadline::None;

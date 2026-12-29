@@ -288,17 +288,12 @@ impl<W: Write> Encoder<'_, W> {
                 ),
             },
             other => {
-                let mut shown = Encoder {
-                    messages: Default::default(),
-                    citations: 0,
-                    out: Vec::new(),
-                    format: Format::Markdown,
-                    options: self.options,
-                    first: true,
-                    zone: self.zone.clone(),
-                    days: Days::default(),
-                    working_copy: false,
-                };
+                let mut shown = Encoder::fragment(
+                    Format::Markdown,
+                    self.options,
+                    self.zone.clone(),
+                    Vec::new(),
+                );
                 shown.slot_shows(item, slot)?;
                 BlockBody::Generated {
                     label: slot_content_kind(other).into(),

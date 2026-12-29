@@ -10,12 +10,14 @@ use std::collections::BTreeMap;
 mod diagnostics;
 mod objects;
 mod values;
+mod walk;
 pub(crate) use diagnostics::Diagnostics;
 pub use objects::{
-    catalog_fingerprint, check_declarations, edges, query_id_from_reference, referenced_query_ids,
-    referenced_saved_names, referenced_saved_results, rerun,
+    SavedDependencies, catalog_fingerprint, check_declarations, edges, query_id_from_reference,
+    rerun, saved_dependencies,
 };
 use std::sync::Arc;
+pub(crate) use walk::{walk, walk_at};
 
 #[derive(Clone, Debug)]
 pub struct Plan {
@@ -360,13 +362,10 @@ fn prepare_inner(
         let original = Arc::new(
             crate::reads::bind(&query, &catalog).map_err(|e| QueryError::language(e, text))?,
         );
-        values::check(&mut original.query().clone(), original.typing())?;
         let original_text = text.to_owned();
         let mut identity = original.query().clone();
-        for name in referenced_saved_names(&identity) {
-            if identities.contains_key(&name) {
-                continue;
-            }
+        values::check(&mut identity, original.typing())?;
+        for name in saved_dependencies(&mut identity).names {
             crate::compile::source::refuse_cycle(&name, stack, 0)?;
             let definition = crate::compile::saved_definition(&name, &options.saved)?;
             let hash = definition.hash.to_string();
@@ -564,136 +563,6 @@ pub fn named_references(mut query: Query) -> Vec<polylogue_model::Reference> {
     })
     .expect("collecting explicit references is infallible");
     names
-}
-
-pub(crate) fn walk(
-    query: &mut Query,
-    on_query: &mut impl FnMut(&mut Query) -> Result<(), QueryError>,
-    on_condition: &mut impl FnMut(&mut Condition, Option<&str>) -> Result<(), QueryError>,
-) -> Result<(), QueryError> {
-    query_language::depth::deeper(|| {
-        on_query(query)?;
-        let (mut scope, condition) = match &mut query.source {
-            Source::Unit {
-                unit, condition, ..
-            } => (Some(unit.as_str()), condition),
-            Source::Saved { condition, .. } | Source::Result { condition, .. } => (None, condition),
-        };
-        if let Some(c) = condition {
-            visit_condition(c, scope, on_query, on_condition)?;
-        }
-        for attachment in &mut query.attach {
-            for window in &mut attachment.windows {
-                if let Window::Where(c) = window {
-                    visit_condition(c, Some(&attachment.unit), on_query, on_condition)?;
-                }
-            }
-        }
-        // A share reads the rows entering the grouping before it.
-        let mut grouped = None;
-        for stage in &mut query.transforms {
-            if let TransformKind::Aggregate { aggregates } = &mut stage.kind {
-                for aggregate in aggregates {
-                    if let AggregateFunction::Share(c) = &mut aggregate.function {
-                        visit_condition(c, grouped.unwrap_or(scope), on_query, on_condition)?;
-                    }
-                }
-            }
-            grouped = matches!(stage.kind, TransformKind::Group { .. }).then_some(scope);
-            match &mut stage.kind {
-                TransformKind::Where { condition } => {
-                    visit_condition(condition, scope, on_query, on_condition)?
-                }
-                TransformKind::Scope { unit, condition } => {
-                    scope = Some(unit);
-                    if let Some(c) = condition {
-                        visit_condition(c, scope, on_query, on_condition)?;
-                    }
-                }
-                TransformKind::Combine { query, .. }
-                | TransformKind::Join { query, .. }
-                | TransformKind::Diff { query } => {
-                    walk(query, on_query, on_condition)?;
-                    scope = None;
-                }
-                TransformKind::Extension { arguments, .. } => {
-                    visit_extensions(arguments, scope, on_query, on_condition)?;
-                    scope = None;
-                }
-                // Projected columns may shadow any name on the source unit.
-                TransformKind::Fields { .. }
-                | TransformKind::Group { .. }
-                | TransformKind::Aggregate { .. }
-                | TransformKind::Matches => scope = None,
-                _ => {}
-            }
-        }
-        Ok(())
-    })
-}
-fn visit_condition(
-    c: &mut Condition,
-    scope: Option<&str>,
-    on_query: &mut impl FnMut(&mut Query) -> Result<(), QueryError>,
-    on_condition: &mut impl FnMut(&mut Condition, Option<&str>) -> Result<(), QueryError>,
-) -> Result<(), QueryError> {
-    query_language::depth::deeper(|| {
-        on_condition(c, scope)?;
-        match &mut c.kind {
-            ConditionKind::And { conditions } | ConditionKind::Or { conditions } => {
-                for c in conditions {
-                    visit_condition(c, scope, on_query, on_condition)?;
-                }
-            }
-            ConditionKind::Sequence { unit, steps, .. } => {
-                for c in steps {
-                    visit_condition(c, Some(unit), on_query, on_condition)?;
-                }
-            }
-            ConditionKind::Not { condition: c } => {
-                visit_condition(c, scope, on_query, on_condition)?
-            }
-            ConditionKind::Exists {
-                unit,
-                condition: Some(c),
-            }
-            | ConditionKind::Count {
-                unit,
-                condition: Some(c),
-                ..
-            } => visit_condition(c, Some(unit), on_query, on_condition)?,
-            ConditionKind::In { query, .. } | ConditionKind::Order { query, .. } => {
-                walk(query, on_query, on_condition)?
-            }
-            ConditionKind::Extension { arguments, .. } => {
-                visit_extensions(arguments, scope, on_query, on_condition)?
-            }
-            _ => {}
-        }
-        Ok(())
-    })
-}
-fn visit_extensions(
-    arguments: &mut [ExtensionArgument],
-    scope: Option<&str>,
-    on_query: &mut impl FnMut(&mut Query) -> Result<(), QueryError>,
-    on_condition: &mut impl FnMut(&mut Condition, Option<&str>) -> Result<(), QueryError>,
-) -> Result<(), QueryError> {
-    query_language::depth::deeper(|| {
-        for argument in arguments {
-            match argument {
-                ExtensionArgument::Query(query) => walk(query, on_query, on_condition)?,
-                ExtensionArgument::Condition(condition) => {
-                    visit_condition(condition, scope, on_query, on_condition)?
-                }
-                ExtensionArgument::Optional(arguments) | ExtensionArgument::List(arguments) => {
-                    visit_extensions(arguments, scope, on_query, on_condition)?
-                }
-                _ => {}
-            }
-        }
-        Ok(())
-    })
 }
 
 fn normalize_references(query: &mut Query, origins: &[String]) -> Result<(), QueryError> {

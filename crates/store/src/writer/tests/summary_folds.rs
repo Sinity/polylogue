@@ -330,7 +330,7 @@ fn summaries(w: &WriterArchive) -> Json {
             "SELECT id, title, prompt_title, kind, started_at, last_active_at, message_count,
                     human_prompt_count, human_command_count, word_count, human_word_count,
                     model_word_count, thinking_count, compaction_count, tool_call_count,
-                    error_count, tool_error_counts, live_facts, live_last_at, has_transcript
+                    error_count, tool_counts, live_facts, live_last_at, has_transcript
              FROM session ORDER BY id",
         ),
         (

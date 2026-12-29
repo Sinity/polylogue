@@ -7,12 +7,14 @@ use polylogue_model::authored::{ImportAttribution, PreparedRequest};
 
 impl ArchiveSender {
     /// Restores a request a bundle carried without resolving its intent again.
+    #[cfg(any(test, feature = "fixture"))]
     pub fn restore_authored(&self, prepared: PreparedRequest) -> Result<UserOutcome> {
         let restored = self.restored(Group::RestoredRequest(Box::new(prepared)))?;
         Ok(restored.outcome)
     }
 
     /// Restores an assertion and its separately observed import unchanged.
+    #[cfg(any(test, feature = "fixture"))]
     pub fn restore_annotation(
         &self,
         fact: AnnotationFact,

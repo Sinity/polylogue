@@ -170,11 +170,9 @@ pub(in crate::writer) fn write_messages(
         };
         written.push(pk);
         if message.pk.is_some() {
-            tx.prepare_cached("DELETE FROM message_marker WHERE message_pk=?1")?
-                .execute([pk])?;
-        }
-        for marker in &message.markers {
-            markers.push((pk, marker));
+            update_markers(tx, pk, &message.markers)?;
+        } else {
+            markers.extend(message.markers.iter().map(|marker| (pk, marker)));
         }
         for (position, block) in message.blocks.iter().enumerate() {
             next_block += 1;
@@ -432,7 +430,7 @@ pub(in crate::writer) fn write_messages(
     Ok(written)
 }
 
-pub(super) fn insert_marker(tx: &Connection, pk: i64, marker: &MarkerLocation) -> Result<()> {
+fn insert_marker(tx: &Connection, pk: i64, marker: &MarkerLocation) -> Result<()> {
     tx.prepare_cached(
         "INSERT INTO message_marker(message_pk,block,offset,id,problem) VALUES(?1,?2,?3,?4,?5)",
     )?
@@ -443,5 +441,38 @@ pub(super) fn insert_marker(tx: &Connection, pk: i64, marker: &MarkerLocation) -
         marker.id,
         marker.problem
     ])?;
+    Ok(())
+}
+
+/// A change of placement or completion can change the markers even when
+/// every block stays. Compare by source position, independently of moves.
+pub(super) fn update_markers(tx: &Connection, pk: i64, markers: &[MarkerLocation]) -> Result<()> {
+    let mut previous = tx
+        .prepare_cached("SELECT block,offset,id,problem FROM message_marker WHERE message_pk=?1")?
+        .query_map([pk], |row| {
+            Ok((
+                (row.get::<_, usize>(0)?, row.get::<_, usize>(1)?),
+                (row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?),
+            ))
+        })?
+        .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+    for marker in markers {
+        let key = (marker.block, marker.offset);
+        if let Some((id, problem)) = previous.remove(&key) {
+            if id == marker.id && problem == marker.problem {
+                continue;
+            }
+            tx.prepare_cached("UPDATE message_marker SET id=?4,problem=?5 WHERE message_pk=?1 AND block=?2 AND offset=?3")?
+                .execute(params![pk, marker.block, marker.offset, marker.id, marker.problem])?;
+        } else {
+            insert_marker(tx, pk, marker)?;
+        }
+    }
+    for (block, offset) in previous.keys() {
+        tx.prepare_cached(
+            "DELETE FROM message_marker WHERE message_pk=?1 AND block=?2 AND offset=?3",
+        )?
+        .execute(params![pk, block, offset])?;
+    }
     Ok(())
 }

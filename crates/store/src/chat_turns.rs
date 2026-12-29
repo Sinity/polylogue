@@ -1,12 +1,14 @@
 //! Web-chat turns: deliveries the browser extension drafts or submits in a
-//! chat web page ([`polylogue_model::chat`]). The writer applies every step
+//! chat web page ([`polylogue_model::chat`]). The writer resolves every step
 //! ([`crate::user_writes`]), so two extension instances never claim the same
 //! turn, and one claim gets the single permission to submit it.
 
-use crate::authored_records::{delivery_from, insert_delivery_event, stored_request};
+use crate::authored_records::{delivery_from, stored_request};
 use crate::{Reader, Result, StoreError};
 use polylogue_model::BlobHash;
-use polylogue_model::authored::{DeliveryEvent, DeliveryFacts, DeliveryRecord, RunsHere};
+use polylogue_model::authored::{
+    DeliveryChange, DeliveryEvent, DeliveryFacts, DeliveryRecord, RunsHere,
+};
 use polylogue_model::chat::{
     ChatAttachment, ChatClaim, ChatStatus, ChatStep, ChatStepKind as Kind, ChatTurn, ChatUpdate,
 };
@@ -132,22 +134,18 @@ pub(crate) fn refuse_foreign_steps(
     Ok(())
 }
 
-/// Appends one step `request` records of the turn `id`.
-fn insert_step(
-    conn: &Connection,
-    id: &str,
+/// One step `request` adds to the turn `record`.
+fn add_step(
+    mut record: DeliveryRecord,
     request: &UserRequest,
-    seq: i64,
     step: ChatStep,
     detail: Option<&str>,
-) -> Result<()> {
-    let outcome = step.step.outcome();
+) -> DeliveryChange {
     let event = DeliveryEvent {
         request: request.id.clone(),
-        at: polylogue_model::Timestamp::from_unix_ms(request.at.unix_ms())
-            .expect("a stored millisecond timestamp remains representable"),
+        at: crate::user_writes::stored_time(request.at),
         facts: DeliveryFacts {
-            outcome,
+            outcome: step.step.outcome(),
             channel: Some(Channel::Browser),
             reason: (step.step == Kind::Declined)
                 .then_some(polylogue_model::delivery::NotSentReason::Declined),
@@ -155,7 +153,11 @@ fn insert_step(
             chat: Some(Box::new(step)),
         },
     };
-    insert_delivery_event(conn, id, &event, seq)
+    record.events.clear();
+    DeliveryChange {
+        delivery: record,
+        added_events: vec![event],
+    }
 }
 
 fn step(step: Kind, by: &str) -> ChatStep {
@@ -168,7 +170,7 @@ fn step(step: Kind, by: &str) -> ChatStep {
 }
 
 /// Hands the oldest queued turn to `by`, unless another turn is out.
-pub(crate) fn claim(tx: &Connection, by: &str, seq: i64, request: &UserRequest) -> Result<String> {
+pub(crate) fn claim(tx: &Connection, by: &str, request: &UserRequest) -> Result<DeliveryChange> {
     if by.trim().is_empty() {
         return Err(refused("not_the_claimant"));
     }
@@ -177,15 +179,16 @@ pub(crate) fn claim(tx: &Connection, by: &str, seq: i64, request: &UserRequest) 
     let at = request.at.unix_ms();
     let mut next = None;
     for id in ids(tx, "chat IS NOT NULL AND execution='live'")? {
-        match known(tx, &id)?.chat_status(at).0 {
+        let record = known(tx, &id)?;
+        let status = record.chat_status(at).0;
+        match status {
             ChatStatus::Claimed => return Err(none()),
-            ChatStatus::Queued if next.is_none() => next = Some(id),
+            ChatStatus::Queued if next.is_none() => next = Some(record),
             _ => {}
         }
     }
-    let id = next.ok_or_else(none)?;
-    insert_step(tx, &id, request, seq, step(Kind::Claimed, by), None)?;
-    Ok(id)
+    let record = next.ok_or_else(none)?;
+    Ok(add_step(record, request, step(Kind::Claimed, by), None))
 }
 
 fn require_enabled(conn: &Connection, machine: &str) -> Result<()> {
@@ -303,9 +306,8 @@ impl crate::user_writes::PreparationContext {
 pub(crate) fn report(
     tx: &Connection,
     request: &UserRequest,
-    seq: i64,
     submission: Option<&VerifiedSubmission>,
-) -> Result<()> {
+) -> Result<DeliveryChange> {
     let UserWrite::ChatUpdate {
         delivery: id,
         claim,
@@ -420,7 +422,7 @@ pub(crate) fn report(
         }
         _ => return Err(refused("not_the_claimant")),
     };
-    insert_step(tx, id, request, seq, step, detail)
+    Ok(add_step(record, request, step, detail))
 }
 
 /// The oldest turn into `session` that waits for the operator: held for
@@ -470,9 +472,8 @@ pub(crate) fn decide(
     approve: bool,
     by: &str,
     detail: Option<&str>,
-    seq: i64,
     request: &UserRequest,
-) -> Result<()> {
+) -> Result<DeliveryChange> {
     let at = request.at.unix_ms();
     let record = known(tx, id)?;
     if !runs_here(tx, id)? {
@@ -494,7 +495,7 @@ pub(crate) fn decide(
         (true, ChatStatus::AwaitingApproval) => Kind::Approved,
         (true, _) => Kind::Resumed,
     };
-    insert_step(tx, id, request, seq, step(kind, by), detail)
+    Ok(add_step(record, request, step(kind, by), detail))
 }
 
 #[cfg(test)]

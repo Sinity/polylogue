@@ -528,7 +528,6 @@ fn raise_open_file_limit() {
 #[derive(Debug, Clone)]
 pub struct DaemonRun {
     pub captures: bool,
-    pub prepared_index: Option<String>,
     pub lifetime: polylogue_engine::Lifetime,
     /// The corpus whose clients it serves, to stop after the last of them.
     pub while_used: Option<PathBuf>,
@@ -707,16 +706,13 @@ fn serve_owned(
     let mut steps = owner
         .progress
         .steps(super::lifecycle::LifecycleStage::Opening);
-    // Offline preparation owns the archive lock and the ordinary engine loop.
-    // Never start application workers or accept requests on the copy: even a
-    // queued resume can advance authored history before a client connects.
-    if !run.captures
-        && run.lifetime == polylogue_engine::Lifetime::UntilIdle
-        && run.prepared_index.is_none()
-    {
-        let (archive, _) = owner
+    // The archive may be a copy. Only the engine's loop runs on it: a queued
+    // import or message that an application worker resumes would act a
+    // second time.
+    if !run.captures && run.lifetime == polylogue_engine::Lifetime::UntilIdle {
+        let archive = owner
             .archive
-            .open(None, |what| steps.next(what))
+            .open(|what| steps.next(what))
             .map_err(|e| ServeFailure::Start(std::io::Error::other(e)))?;
         let stop = archive.stop().clone();
         let on_signal = stop.clone();
@@ -727,14 +723,14 @@ fn serve_owned(
         let _storage: polylogue_store::cancellation::CancellationWake =
             polylogue_store::storage_failure::on_failure(move || on_storage_failure.cancel());
         steps.next("starting the writers");
-        let engine = polylogue_engine::Engine::preparing(engine, archive)
+        let engine = polylogue_engine::Engine::new(engine, archive)
             .map_err(|e| ServeFailure::Start(std::io::Error::other(e.to_string())))?;
-        steps.next("preparing the index");
-        let result = engine.prepare_index();
+        steps.next("bringing the index to its archive");
+        let result = engine.catch_up_alone();
         supervisor.join().map_err(ServeFailure::Run)?;
         if stop.is_cancelled() {
             return Err(ServeFailure::Run(std::io::Error::other(
-                "index preparation interrupted",
+                "stopped before the index had caught up",
             )));
         }
         return result
