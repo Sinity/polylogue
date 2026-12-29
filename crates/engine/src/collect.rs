@@ -577,6 +577,7 @@ pub(crate) fn scan_with_known(
         let mut files = Vec::new();
         let before = scan.unreadable.len();
         let mut unchecked = Vec::new();
+        let mut unrecognized_paths = Vec::new();
         let status = match fs::metadata(root) {
             Ok(_) => Accessibility::Accessible,
             Err(error) if error.kind() == ErrorKind::NotFound => Accessibility::Absent,
@@ -607,12 +608,20 @@ pub(crate) fn scan_with_known(
                     let reason = Some(reason.to_owned());
                     (Class::Ignored, pattern.to_owned(), None, reason)
                 }
-                Place::Unrecognized => (
-                    Class::Unrecognized,
-                    unrecognized_pattern(path.strip_prefix(root).unwrap_or(&path)),
-                    None,
-                    Some("no declared collection or ignore pattern matched".to_owned()),
-                ),
+                Place::Unrecognized => {
+                    let relative = path.strip_prefix(root).unwrap_or(&path);
+                    unrecognized_paths.push(
+                        relative
+                            .to_str()
+                            .map_or_else(|| format!("{relative:?}"), str::to_owned),
+                    );
+                    (
+                        Class::Unrecognized,
+                        unrecognized_pattern(relative),
+                        None,
+                        Some("no declared collection or ignore pattern matched".to_owned()),
+                    )
+                }
                 Place::Collected {
                     origin,
                     pattern,
@@ -701,7 +710,9 @@ pub(crate) fn scan_with_known(
             })
             .map(|(_, spec)| spec.name.to_owned())
             .collect();
+        unrecognized_paths.sort();
         scan.roots.push(RootFileCounts {
+            unrecognized_paths,
             origins,
             watch_errors: Vec::new(),
             path_bytes: root.as_os_str().as_encoded_bytes().to_vec(),

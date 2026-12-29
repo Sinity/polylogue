@@ -24,6 +24,9 @@ pub struct RootFileCounts {
     pub watch_errors: Vec<String>,
     pub status: Accessibility,
     pub entries: Vec<PatternFileCount>,
+    /// Relative names, without file content. Absent on older walks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unrecognized_paths: Vec<String>,
     pub unavailable_paths: Vec<Vec<u8>>,
 }
 

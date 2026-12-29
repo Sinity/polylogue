@@ -25,6 +25,7 @@ fn walk() -> FileWalk {
         origins: vec![name.into()],
         entries: vec![],
         watch_errors: vec![],
+        unrecognized_paths: Vec::new(),
         unavailable_paths: vec![],
     };
     let mut active = root("codex", Accessibility::Accessible);

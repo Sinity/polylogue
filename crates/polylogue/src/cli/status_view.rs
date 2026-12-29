@@ -1231,6 +1231,9 @@ fn sources(status: &Answer, view: &View<'_>) -> Vec<String> {
                     .collect();
                 lines.push(view.dim(&format!("  ignored: {}", each.join(", "))));
             }
+            for path in &root.unrecognized_paths {
+                lines.push(view.dim(&format!("  unrecognized file  {}", clean(path))));
+            }
             // Each declined location and unrecognized pattern, largest
             // first, so a changed layout or file name is visible.
             for (class, label) in [
