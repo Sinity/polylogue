@@ -1,0 +1,118 @@
+about = "A message sent to a cloud session is the prompt of the turn its receipt links to the provider's, also when an equal one was sent a moment later"
+
+# The history was read before the second turn was in it. Both messages could be
+# its one prompt by their text and times.
+
+[[file]]
+name = "history"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-00000000000b/20260304T100100Z-000000000001.jsonl"
+json_lines = [{ schema = "codex-typed-history/1", provider = "codex", session_id = "019b8d99-6900-7000-8000-00000000000b", version = "rust-v0.180.0", turns = [{ id = "019b8d9a-0000-7000-8000-000000000001", status = "Completed", started_at = 1772618405, completed_at = 1772618440, duration_ms = 35000 }], items = [{ turn_id = "019b8d9a-0000-7000-8000-000000000001", started_at_ms = 1772618405000, item = { type = "user", id = "item-1", content = [{ text = "Continue." }] } }, { turn_id = "019b8d9a-0000-7000-8000-000000000001", started_at_ms = 1772618439000, item = { type = "assistant", id = "item-2", text = "The first half is done.", phase = "FinalAnswer" } }] }]
+
+[[file]]
+name = "history, described"
+describes = { record = "history", retrieved_at = "2026-03-04T10:01:00Z" }
+
+[[file]]
+name = "first follow-up"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-00000000000b/20260304T100000Z-000000000002.jsonl"
+json_lines = [{ schema = "agentctl-confirmed-submission/1", provider = "codex", session_id = "019b8d99-6900-7000-8000-00000000000b", kind = "followup", job_id = "job-01", turn_id = "cloud-0000000000000000000000000001", queued = "2026-03-04T10:00:00Z", receipt_sha256 = "5afd142d616ab08c46adaaa75bf2e0a3bbbe93c7fb6392c016d5e56cdad42aef", text = "Continue.", sha256 = "f3daf2941865055833e9db4c9bab5d1280281952bb1699514a28ee4c67256573" }]
+
+[[file]]
+name = "first follow-up, described"
+describes = { record = "first follow-up", retrieved_at = "2026-03-04T10:00:01Z" }
+
+[[file]]
+name = "second follow-up"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-00000000000b/20260304T100050Z-000000000003.jsonl"
+json_lines = [{ schema = "agentctl-confirmed-submission/1", provider = "codex", session_id = "019b8d99-6900-7000-8000-00000000000b", kind = "followup", job_id = "job-02", turn_id = "cloud-0000000000000000000000000002", queued = "2026-03-04T10:00:50Z", receipt_sha256 = "c19b8fd1b43ee24195d3289dcc99a23335af497ce867df9027d0f947c7a6e762", text = "Continue.", sha256 = "f3daf2941865055833e9db4c9bab5d1280281952bb1699514a28ee4c67256573" }]
+
+[[file]]
+name = "second follow-up, described"
+describes = { record = "second follow-up", retrieved_at = "2026-03-04T10:00:51Z" }
+
+# The program learned later what the provider calls the turns.
+
+[[file]]
+name = "receipt"
+at = ".local/state/polylogue/cloud/sessions/codex/019b8d99-6900-7000-8000-00000000000b/store.jsonl"
+json_lines = [
+  { schema = "hosted-session/1", provider = "codex", session_id = "019b8d99-6900-7000-8000-00000000000b", store = "00000000-0000-4000-8000-000000000001", revision = 2, as_of = "2026-03-04T10:05:00Z", origin = "adopted", project = "example-app", repository = "example-org/example-app", turns = [{ id = "cloud-0000000000000000000000000001", kind = "follow_up", submission = "accepted", times = { requested = { at = "2026-03-04T10:00:00Z", source = "local" } }, model = {  }, effort = {  }, amounts = [], gaps = {  } }, { id = "cloud-0000000000000000000000000002", kind = "follow_up", submission = "accepted", times = { requested = { at = "2026-03-04T10:00:50Z", source = "local" } }, model = {  }, effort = {  }, amounts = [], gaps = {  } }], deliveries = [], gaps = {  } },
+  { schema = "hosted-session/1", provider = "codex", session_id = "019b8d99-6900-7000-8000-00000000000b", store = "00000000-0000-4000-8000-000000000001", revision = 3, as_of = "2026-03-04T10:05:00Z", origin = "adopted", project = "example-app", repository = "example-org/example-app", turns = [{ id = "cloud-0000000000000000000000000001", kind = "follow_up", submission = "accepted", times = { requested = { at = "2026-03-04T10:00:00Z", source = "local" } }, model = {  }, effort = {  }, amounts = [], gaps = {  }, provider_ref = { kind = "turn", id = "019b8d9a-0000-7000-8000-000000000001" } }, { id = "cloud-0000000000000000000000000002", kind = "follow_up", submission = "accepted", times = { requested = { at = "2026-03-04T10:00:50Z", source = "local" } }, model = {  }, effort = {  }, amounts = [], gaps = {  }, provider_ref = { kind = "turn", id = "019b8d9a-0000-7000-8000-000000000002" } }], deliveries = [], gaps = {  } },
+]
+
+# Here the receipts name the responses. The later message was sent and the copy,
+# made after it, has neither it nor an answer to it.
+
+[[file]]
+name = "copy"
+at = ".local/state/polylogue/cloud/snapshots/claude/session_01SyntheticTeleport016/20260304T110000Z-000000000001.jsonl"
+json_lines = [
+  { type = "user", uuid = "u1", sessionId = "77aa0000-0000-4000-8000-000000000016", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T10:00:05.000Z", remoteSourced = true, message = { role = "user", content = "Go on." } },
+  { type = "attachment", uuid = "u0", parentUuid = "u1", sessionId = "77aa0000-0000-4000-8000-000000000016", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T10:00:05.100Z", remoteSourced = true, attachment = { type = "remote_session_change", url = "https://claude.ai/code/session_01SyntheticTeleport016" } },
+  { type = "assistant", uuid = "u2", parentUuid = "u0", sessionId = "77aa0000-0000-4000-8000-000000000016", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T10:00:20.000Z", remoteSourced = true, message = { id = "msg_u1", role = "assistant", model = "claude-opus-4-1", content = [{ type = "text", text = "The second half is done." }], usage = { input_tokens = 10, output_tokens = 1 } } },
+]
+
+[[file]]
+name = "copy, described"
+describes = { record = "copy", retrieved_at = "2026-03-04T11:00:00Z" }
+
+[[file]]
+name = "follow-up"
+at = ".local/state/polylogue/cloud/snapshots/claude/session_01SyntheticTeleport016/20260304T100000Z-000000000002.jsonl"
+json_lines = [{ schema = "agentctl-confirmed-submission/1", provider = "claude", session_id = "session_01SyntheticTeleport016", kind = "followup", job_id = "job-03", turn_id = "cloud-0000000000000000000000000003", queued = "2026-03-04T10:00:00Z", receipt_sha256 = "6463fd77b8651c82531ff725ff911dddd8d1ede5ef7fb6b3f0aa02d7c768b551", text = "Go on.", sha256 = "e9bdd5e0bb23eaec8ef6d4a96c5e60b0a1542b884d395e75472adf759970dd46" }]
+
+[[file]]
+name = "follow-up, described"
+describes = { record = "follow-up", retrieved_at = "2026-03-04T10:00:01Z" }
+
+[[file]]
+name = "lost follow-up"
+at = ".local/state/polylogue/cloud/snapshots/claude/session_01SyntheticTeleport016/20260304T100050Z-000000000003.jsonl"
+json_lines = [{ schema = "agentctl-confirmed-submission/1", provider = "claude", session_id = "session_01SyntheticTeleport016", kind = "followup", job_id = "job-04", turn_id = "cloud-0000000000000000000000000004", queued = "2026-03-04T10:00:50Z", receipt_sha256 = "f40770415e5526dec9d5a7f7706f51dac6a81f08663e8d483f301800f063e1d1", text = "Go on.", sha256 = "e9bdd5e0bb23eaec8ef6d4a96c5e60b0a1542b884d395e75472adf759970dd46" }]
+
+[[file]]
+name = "lost follow-up, described"
+describes = { record = "lost follow-up", retrieved_at = "2026-03-04T10:00:51Z" }
+
+[[file]]
+name = "Claude receipt"
+at = ".local/state/polylogue/cloud/sessions/claude/session_01SyntheticTeleport016/store.jsonl"
+json_lines = [{ schema = "hosted-session/1", provider = "claude", session_id = "session_01SyntheticTeleport016", store = "00000000-0000-4000-8000-000000000001", revision = 3, as_of = "2026-03-04T10:05:00Z", origin = "adopted", project = "example-app", repository = "example-org/example-app", turns = [{ id = "cloud-0000000000000000000000000003", kind = "follow_up", submission = "accepted", times = { requested = { at = "2026-03-04T10:00:00Z", source = "local" } }, model = {  }, effort = {  }, amounts = [], gaps = {  }, provider_ref = { kind = "message", id = "msg_u1" } }, { id = "cloud-0000000000000000000000000004", kind = "follow_up", submission = "accepted", times = { requested = { at = "2026-03-04T10:00:50Z", source = "local" } }, model = {  }, effort = {  }, amounts = [], gaps = {  }, provider_ref = { kind = "message", id = "msg_lost" } }], deliveries = [], gaps = {  } }]
+
+[[way]]
+name = "the receipts last"
+steps = [
+  { write = { file = "history" } }, { write = { file = "history, described" } }, { write = { file = "first follow-up" } }, { write = { file = "first follow-up, described" } }, { write = { file = "second follow-up" } }, { write = { file = "second follow-up, described" } },
+  { write = { file = "copy" } }, { write = { file = "copy, described" } }, { write = { file = "follow-up" } }, { write = { file = "follow-up, described" } }, { write = { file = "lost follow-up" } }, { write = { file = "lost follow-up, described" } },
+  { write = { file = "receipt", lines = 1 } }, "store",
+  { write = { file = "receipt" } }, { write = { file = "Claude receipt" } }, "store",
+]
+
+[[way]]
+name = "the receipts first"
+steps = [
+  { write = { file = "receipt", lines = 1 } }, { write = { file = "Claude receipt" } }, "store",
+  { write = { file = "receipt" } }, { write = { file = "second follow-up" } }, { write = { file = "second follow-up, described" } }, { write = { file = "lost follow-up" } }, { write = { file = "lost follow-up, described" } }, "store",
+  { write = { file = "first follow-up" } }, { write = { file = "first follow-up, described" } }, { write = { file = "follow-up" } }, { write = { file = "follow-up, described" } }, "store",
+  { write = { file = "history" } }, { write = { file = "history, described" } }, { write = { file = "copy" } }, { write = { file = "copy, described" } }, "store",
+]
+
+[facts]
+sessions = ["claude-code:session_01SyntheticTeleport016", "codex:019b8d99-6900-7000-8000-00000000000b"]
+
+[[facts.session]]
+id = "codex:019b8d99-6900-7000-8000-00000000000b"
+holds = [
+  "user: Continue.",
+  "assistant: The first half is done.",
+  "user: Continue.",
+]
+
+[[facts.session]]
+id = "claude-code:session_01SyntheticTeleport016"
+holds = [
+  "user: Go on.",
+  "assistant: The second half is done.",
+  "user: Go on.",
+]
+responses = 1

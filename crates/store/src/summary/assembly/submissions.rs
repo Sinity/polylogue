@@ -7,6 +7,10 @@
 //! or hold it inside a longer prompt. So each prompt is at most one
 //! submission's, equal texts go first, and a submission that no prompt is
 //! stays a message of the session that says how it is known.
+//!
+//! A submission can name the turn it began, and the receipt of that turn
+//! can say what the provider calls it. Then it is a prompt of that turn or
+//! none.
 
 use super::super::duplicates::Mark;
 use super::lists::Item;
@@ -33,6 +37,8 @@ struct Sent {
     at: Option<i64>,
     launched: bool,
     text: String,
+    /// The prompts of the turn it began, when that turn is known.
+    turn: Option<Vec<usize>>,
 }
 
 /// A prompt some record of the session holds.
@@ -76,22 +82,45 @@ pub(super) fn marks(
 ) -> Result<HashMap<i64, Mark>> {
     let row = |pk| &assembly.rows[&Item::Message(pk)];
     let mut sent = Vec::with_capacity(submissions.len());
+    let mut turns = Vec::new();
     for &pk in submissions {
         let text = text(conn, pk)?;
         // A record without its text can be any prompt.
         if !text.is_empty() {
+            let kept = kept(conn, pk)?;
+            if let Some(turn) = &kept.turn_id {
+                turns.push((sent.len(), turn.clone()));
+            }
             sent.push(Sent {
                 pk,
                 at: row(pk).at,
-                launched: launched(conn, pk)?,
+                launched: kept.launched(),
                 text,
+                turn: None,
             });
         }
     }
-    let prompts = match sent.is_empty() {
-        true => Vec::new(),
-        false => prompts(conn, assembly)?,
-    };
+    if sent.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let listed: HashMap<_, _> = assembly
+        .places()
+        .map(|(_, pk, order)| (pk, order))
+        .collect();
+    let place = |pk| (listed.get(&pk).unwrap_or(&row(pk).order), &row(pk).id);
+    let mut prompts = prompts(conn, assembly)?;
+    prompts.sort_by_key(|prompt| place(prompt.pk));
+    if !turns.is_empty()
+        && let Some(receipts) = crate::cloud::receipts(conn, assembly.session_pk)?
+    {
+        for (n, turn) in turns {
+            let turn = receipts.turns.iter().find(|known| known.id == turn);
+            if let Some(known) = turn.and_then(|turn| turn.provider_ref.as_ref()) {
+                let named = crate::cloud::named(conn, assembly.session_pk, known)?;
+                sent[n].turn = Some(prompts_of(&named, &prompts, &place));
+            }
+        }
+    }
     let held = held(&sent, &prompts).into_iter().zip(&sent);
     Ok(held
         .filter_map(|(held, sent)| {
@@ -104,17 +133,33 @@ pub(super) fn marks(
 /// For each message sent, the prompt that is it and how that shows. Both
 /// lists are in their order.
 fn held(sent: &[Sent], prompts: &[Prompt]) -> Vec<Option<(usize, &'static str)>> {
+    let mut held = vec![None; sent.len()];
+    let mut taken = HashSet::new();
+    for (sent, held) in sent.iter().zip(&mut held) {
+        let Some(turn) = &sent.turn else { continue };
+        let of_turn = |text: &dyn Fn(&str) -> bool| {
+            let mut free = turn.iter().filter(|n| !taken.contains(*n));
+            free.find(|n| text(&prompts[**n].text)).copied()
+        };
+        *held = match of_turn(&|text| text == sent.text) {
+            Some(prompt) => Some((prompt, HELD)),
+            None => of_turn(&|text| holds(text, &sent.text)).map(|prompt| (prompt, HELD_WITHIN)),
+        };
+        taken.extend(held.map(|(prompt, _)| prompt));
+    }
     let mut alike = BTreeMap::<&str, (Vec<usize>, Vec<usize>)>::new();
     for (n, sent) in sent.iter().enumerate() {
-        alike.entry(&sent.text).or_default().0.push(n);
+        if sent.turn.is_none() {
+            alike.entry(&sent.text).or_default().0.push(n);
+        }
     }
     for (n, prompt) in prompts.iter().enumerate() {
-        if let Some((_, equal)) = alike.get_mut(prompt.text.as_str()) {
+        if !taken.contains(&n)
+            && let Some((_, equal)) = alike.get_mut(prompt.text.as_str())
+        {
             equal.push(n);
         }
     }
-    let mut held = vec![None; sent.len()];
-    let mut taken = HashSet::new();
     for (submissions, equal) in alike.into_values() {
         for (n, prompt) in paired(sent, prompts, submissions, equal) {
             taken.insert(prompt);
@@ -122,7 +167,7 @@ fn held(sent: &[Sent], prompts: &[Prompt]) -> Vec<Option<(usize, &'static str)>>
         }
     }
     for (sent, held) in sent.iter().zip(&mut held) {
-        if held.is_some() {
+        if held.is_some() || sent.turn.is_some() {
             continue;
         }
         let mut holding = (0..prompts.len()).filter(|&n| {
@@ -174,25 +219,20 @@ fn paired(
     pairs
 }
 
-/// What the session was told, in its order: neither what the harness wrote,
-/// a summary of its own among it, nor a submission.
+/// What the session was told: neither what the harness wrote, a summary of
+/// its own among it, nor a submission.
 fn prompts(conn: &Connection, assembly: &Assembly) -> Result<Vec<Prompt>> {
     let mut statement = conn.prepare_cached(
         "SELECT pk FROM message
          WHERE session_pk = ?1 AND role = 'user' AND written_by IN ('human', 'model', 'unknown')",
     )?;
-    let mut found = statement
+    let found = statement
         .query_map([assembly.session_pk], |row| row.get::<_, i64>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let row = |pk| &assembly.rows[&Item::Message(pk)];
-    found.retain(|&pk| !cloud::is_submission(&row(pk).id));
-    let listed: HashMap<_, _> = assembly
-        .places()
-        .map(|(_, pk, order)| (pk, order))
-        .collect();
-    found.sort_by_key(|pk| (listed.get(pk).unwrap_or(&row(*pk).order), &row(*pk).id));
     found
         .into_iter()
+        .filter(|&pk| !cloud::is_submission(&row(pk).id))
         .map(|pk| {
             Ok(Prompt {
                 pk,
@@ -201,6 +241,28 @@ fn prompts(conn: &Connection, assembly: &Assembly) -> Result<Vec<Prompt>> {
             })
         })
         .collect()
+}
+
+/// The prompts of a turn of which the provider names the messages `named`:
+/// those among them, or else the last one before them.
+fn prompts_of<K: Ord>(
+    named: &HashSet<i64>,
+    prompts: &[Prompt],
+    place: &dyn Fn(i64) -> K,
+) -> Vec<usize> {
+    let own: Vec<usize> = (0..prompts.len())
+        .filter(|&n| named.contains(&prompts[n].pk))
+        .collect();
+    let Some(first) = named.iter().map(|&pk| place(pk)).min() else {
+        return own;
+    };
+    match own.is_empty() {
+        true => {
+            let before = |prompt: &Prompt| place(prompt.pk) < first;
+            prompts.iter().rposition(before).into_iter().collect()
+        }
+        false => own,
+    }
 }
 
 /// The text of a message, without the space around it.
@@ -216,16 +278,16 @@ fn text(conn: &Connection, pk: i64) -> Result<String> {
     Ok(texts.join("\n").trim().to_owned())
 }
 
-fn launched(conn: &Connection, pk: i64) -> Result<bool> {
-    let submission: Option<String> = conn
+fn kept(conn: &Connection, pk: i64) -> Result<Submission> {
+    let kept: Option<String> = conn
         .prepare_cached(
             "SELECT json_extract(attrs_json, '$.attrs.submission') FROM message WHERE pk = ?1",
         )?
         .query_row([pk], |row| row.get(0))
         .optional()?
         .flatten();
-    let submission = submission.and_then(|text| serde_json::from_str::<Json>(&text).ok());
-    Ok(submission.is_some_and(|kept| Submission::read(&kept).is_some_and(|it| it.launched())))
+    let kept = kept.and_then(|text| serde_json::from_str::<Json>(&text).ok());
+    Ok(kept.as_ref().and_then(Submission::read).unwrap_or_default())
 }
 
 /// Whether `prompt` holds the whole of `sent`, as words of its own.

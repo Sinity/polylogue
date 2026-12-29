@@ -10,8 +10,8 @@ use crate::content::{ContentRange, Reader as Content};
 use crate::summary::assembly::submissions::HELD_WITHIN;
 use crate::{ConnExt as _, Reader, Result, StoreError};
 use polylogue_model::cloud::{
-    CLOUD_RECORD_EVENT, CLOUD_SNAPSHOT_EVENT, Provider, RecordFile, Retrieval, SUBMISSION_SCHEMA,
-    Snapshot, thread,
+    CLOUD_RECORD_EVENT, CLOUD_SESSION_EVENT, CLOUD_SNAPSHOT_EVENT, CloudSession, Line, Provider,
+    ProviderRef, RecordFile, Retrieval, SUBMISSION_SCHEMA, Snapshot, thread,
 };
 use polylogue_model::{Json, MessageId, SessionId};
 use polylogue_sources::{claude_code, cloud_snapshot::ORIGIN};
@@ -250,6 +250,60 @@ impl Reader<'_> {
             false => DecodedCall::WithoutHistory,
         }))
     }
+}
+
+/// What the receipts of the session say together ([`CloudSession`]).
+pub(crate) fn receipts(conn: &Connection, session_pk: i64) -> Result<Option<CloudSession>> {
+    let mut statement = conn.prepare_cached(
+        "SELECT s.content_group, s.content_start + s.content_length, s.data_length
+         FROM event e JOIN event_parse s ON s.pk = e.statement_pk
+         WHERE e.session_pk = ?1 AND e.kind = ?2 ORDER BY e.id",
+    )?;
+    let mut rows = statement.query(params![session_pk, CLOUD_SESSION_EVENT])?;
+    let mut content = Content::with_group_cache();
+    let mut lines = Vec::new();
+    while let Some(row) = rows.next()? {
+        let line: Json = content.json(
+            conn,
+            ContentRange {
+                group: row.get(0)?,
+                start: row.get(1)?,
+                length: row.get(2)?,
+            },
+        )?;
+        lines.extend(Line::read(&line).ok());
+    }
+    Ok(CloudSession::of(lines))
+}
+
+/// The messages of the session that a name of the provider stands for: all
+/// of a turn, the record or response of that name, or the response to a
+/// request.
+pub(crate) fn named(
+    conn: &Connection,
+    session_pk: i64,
+    name: &ProviderRef,
+) -> Result<HashSet<i64>> {
+    let sql = match name.kind.as_str() {
+        "turn" => {
+            "SELECT pk FROM message
+             WHERE session_pk = ?1 AND json_extract(attrs_json, '$.attrs.turn_id') = ?2"
+        }
+        "message" => {
+            "SELECT m.pk FROM message m
+             JOIN session s ON s.pk = m.session_pk JOIN message_parse p ON p.pk = m.statement_pk
+             WHERE m.session_pk = ?1 AND (m.id = s.origin || ':' || ?2 OR p.response_key = ?2)"
+        }
+        "request" => {
+            "SELECT pk FROM message
+             WHERE session_pk = ?1 AND json_extract(attrs_json, '$.production.request_id') = ?2"
+        }
+        _ => return Ok(HashSet::new()),
+    };
+    Ok(conn
+        .prepare_cached(sql)?
+        .query_map(params![session_pk, name.id], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 /// How many of the client's own transcripts on this machine hold a part of

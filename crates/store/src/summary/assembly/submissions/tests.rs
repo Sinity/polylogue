@@ -7,6 +7,7 @@ fn sent(minute: i64, text: &str) -> Sent {
         at: Some(minute * 60_000),
         launched: false,
         text: text.into(),
+        turn: None,
     }
 }
 
@@ -108,4 +109,44 @@ fn a_message_that_another_word_only_begins_with_is_not_within_it() {
     assert!(!holds("Żółty", "ółty"));
     assert!(holds("(go on)", "go on"));
     assert!(holds("Find outliers, then find out", "find out"));
+}
+
+/// Without the link the later message is the one that has the prompt: it
+/// was sent within the two minutes the clocks can differ by.
+#[test]
+fn a_message_whose_turn_is_known_is_a_prompt_of_that_turn_or_none() {
+    let prompts = [got(1, "Continue."), got(9, "Please: Continue. Thanks.")];
+    let of_turn = |sent: Sent, turn: &[usize]| Sent {
+        turn: Some(turn.to_vec()),
+        ..sent
+    };
+    let first = || of_turn(sent(0, "Continue."), &[0]);
+    let nowhere = of_turn(sent(2, "Continue."), &[]);
+    assert_eq!(held(&[first(), nowhere], &prompts), [Some((0, HELD)), None]);
+    let within = of_turn(sent(2, "Continue."), &[1]);
+    assert_eq!(
+        held(&[first(), within], &prompts),
+        [Some((0, HELD)), Some((1, HELD_WITHIN))]
+    );
+    // What a linked message is, no other message can be.
+    let unlinked = sent(2, "Continue.");
+    assert_eq!(
+        held(&[first(), unlinked], &prompts),
+        [Some((0, HELD)), Some((1, HELD_WITHIN))]
+    );
+    // The receipt can name a turn whose prompt says something else.
+    let other = of_turn(sent(0, "Stop."), &[0, 1]);
+    assert_eq!(held(&[other], &prompts), [None]);
+}
+
+#[test]
+fn a_turn_named_by_its_answer_began_with_the_prompt_before_it() {
+    let prompt = |pk| Prompt { pk, ..got(0, "") };
+    let prompts = [prompt(1), prompt(4), prompt(7)];
+    let place = |pk: i64| pk;
+    let of = |named: &[i64]| prompts_of(&named.iter().copied().collect(), &prompts, &place);
+    assert_eq!(of(&[5, 6]), [1]);
+    assert_eq!(of(&[3, 4, 5]), [1]);
+    assert_eq!(of(&[0]), [0usize; 0]);
+    assert_eq!(of(&[]), [0usize; 0]);
 }
