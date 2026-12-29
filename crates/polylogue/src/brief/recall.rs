@@ -35,8 +35,6 @@ pub(super) const PROMPT_BEFORE_A_HIT: &str = "the prompt before a hit";
 /// One message the search found, with what the brief read of it.
 pub(super) struct Candidate {
     pub passage: Passage,
-    /// The session's title, when it has one.
-    pub title: Option<String>,
     /// The lists that rank it.
     pub found_in: Vec<&'static str>,
     /// The search's snippet, for a hit whose match is not in its prose.
@@ -49,16 +47,18 @@ pub(super) struct Candidate {
 /// A candidate placed in the brief.
 pub(super) struct Entry {
     pub candidate: Candidate,
+    /// Shared by the surviving entries of the same session.
+    pub title: Option<std::sync::Arc<str>>,
     /// The distinct query words its text holds, in the query's order.
-    pub holds: Vec<String>,
+    holds: Vec<String>,
     /// Later messages that repeat its matching passage, oldest first.
-    pub repeated_in: Vec<String>,
+    repeated_in: Vec<String>,
     /// The bytes of its text that hold the most query words.
     focus: (usize, usize),
 }
 
 impl Entry {
-    pub fn by_a_person(&self) -> bool {
+    fn by_a_person(&self) -> bool {
         self.candidate.passage.written_by == "human"
     }
 }
@@ -71,24 +71,25 @@ fn keyed(text: &str) -> Vec<(String, usize, usize)> {
         .collect()
 }
 
-/// The stretch of `words` (by index) no longer than `limit` bytes that
-/// holds the most distinct query words, the earliest such; `None` when the
-/// text holds none of them.
+/// All matched words in query order, and the earliest stretch within the
+/// byte limit holding the most distinct matches, if any.
 fn densest(
     words: &[(String, usize, usize)],
     query: &[String],
     limit: usize,
-) -> Option<(usize, usize)> {
+) -> (Vec<String>, Option<(usize, usize)>) {
     let hits: Vec<(usize, usize)> = words
         .iter()
         .enumerate()
         .filter_map(|(at, (word, _, _))| Some((at, query.iter().position(|q| q == word)?)))
         .collect();
+    let mut present = vec![false; query.len()];
     let mut counts = vec![0usize; query.len()];
     let mut distinct = 0;
     let mut best: Option<(usize, usize, usize)> = None;
     let mut first = 0;
     for (last, &(at, word)) in hits.iter().enumerate() {
+        present[word] = true;
         counts[word] += 1;
         if counts[word] == 1 {
             distinct += 1;
@@ -107,24 +108,18 @@ fn densest(
             best = Some((distinct, hits[first].0, hits[last].0));
         }
     }
-    best.map(|(_, from, to)| (from, to))
-}
-
-/// `words` joined as one string in which a whole-word match is a substring
-/// match.
-fn joined<'a>(words: impl Iterator<Item = &'a String>) -> String {
-    let mut out = String::from(" ");
-    for word in words {
-        out.push_str(word);
-        out.push(' ');
-    }
-    out
+    let holds = query
+        .iter()
+        .zip(present)
+        .filter(|(_, seen)| *seen)
+        .map(|(word, _)| word.clone())
+        .collect();
+    (holds, best.map(|(_, from, to)| (from, to)))
 }
 
 /// A message's words with the stretch that holds the most query words.
 struct Words {
     keys: Vec<String>,
-    whole: String,
     /// The first and last word of the densest stretch.
     dense: Option<(usize, usize)>,
 }
@@ -138,12 +133,16 @@ impl Words {
             return false;
         };
         let stretch = &earlier.keys[from..=to];
-        if !self.whole.contains(&joined(stretch.iter())) {
-            return false;
-        }
-        (0..self.keys.len().saturating_sub(stretch.len() - 1))
-            .filter(|at| self.keys[*at..*at + stretch.len()] == *stretch)
-            .any(|at| {
+        self.keys
+            .windows(stretch.len())
+            .enumerate()
+            .any(|(at, window)| {
+                if window != stretch {
+                    return false;
+                }
+                if stretch.len() >= QUOTE_WORDS {
+                    return true;
+                }
                 let before = self.keys[..at]
                     .iter()
                     .rev()
@@ -175,32 +174,24 @@ pub(super) fn place(query: &[String], candidates: Vec<Candidate>) -> Vec<Entry> 
         .filter_map(|(order, candidate)| {
             let text = &candidate.passage.text;
             let words = keyed(text);
-            let holds: Vec<String> = query
-                .iter()
-                .filter(|q| words.iter().any(|(word, _, _)| word == *q))
-                .cloned()
-                .collect();
+            let (holds, dense) = densest(&words, query, PASSAGE);
             // The preceding prompt is context for its reply. It also earns
             // an entry of its own only when enough distinct words match.
             if candidate.found_in == [PROMPT_BEFORE_A_HIT] && holds.len() < enough {
                 return None;
             }
-            let dense = densest(&words, query, PASSAGE);
             let focus = dense.map_or((0, 0), |(from, to)| (words[from].1, words[to].2));
             let keys: Vec<String> = words.into_iter().map(|(word, _, _)| word).collect();
             Some(Read {
                 entry: Entry {
                     candidate,
+                    title: None,
                     holds,
                     repeated_in: Vec::new(),
                     focus,
                 },
                 order,
-                words: Words {
-                    whole: joined(keys.iter()),
-                    keys,
-                    dense,
-                },
+                words: Words { keys, dense },
             })
         })
         .collect();
@@ -315,13 +306,47 @@ enum Form {
     Whole,
 }
 
+/// Placement has already put people first. Fit that prefix, session notes,
+/// then the remaining hits. Only admitted hits can request neighbouring turns.
+pub(super) fn sections<'a>(
+    fit: &mut fit::Fitter<'a>,
+    brief: &super::BriefContext<'a, '_>,
+    words: usize,
+    entries: Vec<Entry>,
+    notes: Vec<fit::Item<'static>>,
+    pull: &str,
+) {
+    let people = entries.partition_point(Entry::by_a_person);
+    let mut hits = entries.into_iter().map(|entry| Hit {
+        entry,
+        reader: brief.reader,
+        words,
+        zone: brief.context.clock.day.zone(),
+    });
+    let heading = format!("What people submitted ({people}), including any quoted text:\n");
+    fit.section(
+        &heading,
+        hits.by_ref().take(people),
+        "messages people wrote",
+        pull,
+    );
+    fit.section(
+        "Notes on these sessions:",
+        notes,
+        "notes on these sessions",
+        pull,
+    );
+    let heading = format!("What agents and tools wrote about it ({}):\n", hits.len());
+    fit.section(&heading, hits, "messages agents and tools wrote", pull);
+}
+
 /// An entry with what its longer forms need.
-pub(super) struct Hit<'a> {
-    pub entry: Entry,
-    pub reader: &'a Reader<'a>,
+struct Hit<'a> {
+    entry: Entry,
+    reader: &'a Reader<'a>,
     /// How many distinct words the query has.
-    pub words: usize,
-    pub zone: &'a jiff::tz::TimeZone,
+    words: usize,
+    zone: &'a jiff::tz::TimeZone,
 }
 
 impl fit::Entry for Hit<'_> {
@@ -351,24 +376,7 @@ impl fit::Entry for Hit<'_> {
                 .reader
                 .neighbouring_passage(message, Neighbour::After)?;
         }
-        let (text, whole) = render(&self.entry, form, self.words, self.zone);
-        let c = &self.entry.candidate;
-        let mut refs = vec![
-            format!("session:{}", c.passage.session),
-            format!("message:{}", c.passage.message),
-        ];
-        if form >= Form::Neighbours {
-            for near in [&c.before, &c.after].into_iter().flatten() {
-                refs.push(format!("message:{}", near.message));
-            }
-        }
-        Ok(Some(Shown {
-            text,
-            refs,
-            // The message may be whole before its neighbours are shown.
-            whole: whole && form >= Form::Neighbours,
-            failed: false,
-        }))
+        Ok(Some(render(&self.entry, form, self.words, self.zone)))
     }
 }
 
@@ -389,9 +397,13 @@ fn neighbour(out: &mut String, label: &str, passage: &Passage) {
     out.push_str(&datamarked(&passage.text[from..to], "  "));
 }
 
-fn render(entry: &Entry, shown: Form, words: usize, zone: &jiff::tz::TimeZone) -> (String, bool) {
+fn render(entry: &Entry, shown: Form, words: usize, zone: &jiff::tz::TimeZone) -> Shown {
     let c = &entry.candidate;
     let p = &c.passage;
+    let mut refs = vec![
+        format!("session:{}", p.session),
+        format!("message:{}", p.message),
+    ];
     let mut out = format!(
         "message:{}  {}  written by {}  in session:{}",
         p.message,
@@ -399,7 +411,7 @@ fn render(entry: &Entry, shown: Form, words: usize, zone: &jiff::tz::TimeZone) -
         written_by(p),
         p.session
     );
-    if let Some(title) = &c.title {
+    if let Some(title) = &entry.title {
         write!(out, " ({title})").expect("writing to a String");
     }
     out.push('\n');
@@ -418,6 +430,7 @@ fn render(entry: &Entry, shown: Form, words: usize, zone: &jiff::tz::TimeZone) -
     if shown >= Form::Neighbours
         && let Some(before) = &c.before
     {
+        refs.push(format!("message:{}", before.message));
         neighbour(
             &mut out,
             if before.written_by == "human" && !entry.by_a_person() {
@@ -466,6 +479,7 @@ fn render(entry: &Entry, shown: Form, words: usize, zone: &jiff::tz::TimeZone) -
     if shown >= Form::Neighbours
         && let Some(after) = &c.after
     {
+        refs.push(format!("message:{}", after.message));
         neighbour(&mut out, "the turn after it", after);
     }
     if !entry.repeated_in.is_empty() {
@@ -488,7 +502,13 @@ fn render(entry: &Entry, shown: Form, words: usize, zone: &jiff::tz::TimeZone) -
         .expect("writing to a String");
     }
     out.push('\n');
-    (out, whole)
+    Shown {
+        text: out,
+        refs,
+        // A whole message can still grow to include the neighbouring turns.
+        whole: whole && shown >= Form::Neighbours,
+        failed: false,
+    }
 }
 
 #[cfg(test)]

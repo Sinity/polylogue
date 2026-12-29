@@ -81,34 +81,7 @@ pub(super) fn recall_brief(
         &found.words,
         ReadLimit::timed("passages", || passages(reader, &found))?,
     );
-    let search_summary = found.summary();
-    let mut closing = found.closing(&search_summary);
-    let sessions = title_sessions(reader, &mut entries)?;
-    let notes = session_notes(reader, &sessions, context)?;
-    if !sessions.is_empty() {
-        let unjudged = unjudged_other_annotations(reader, &sessions, context)?;
-        if unjudged != 0 {
-            writeln!(
-                closing,
-                "{unjudged} agent annotations on these sessions have no operator judgment."
-            )
-            .expect("writing to a String");
-        }
-    }
-    let words = found.words.len();
-    let pull = format!(
-        "{} --budget none",
-        brief_command(text_in.trim(), cwd, recipient)
-    );
-    let (people, agents): (Vec<_>, Vec<_>) = entries
-        .into_iter()
-        .map(|entry| recall::Hit {
-            entry,
-            reader,
-            words,
-            zone: context.clock.day.zone(),
-        })
-        .partition(|hit| hit.entry.by_a_person());
+    let (notes, unjudged) = session_evidence(brief, &mut entries)?;
     let mut opening = found.opening(text_in, brief.delivery_id);
     if found.hits.is_empty()
         && let Some(unread) =
@@ -116,23 +89,24 @@ pub(super) fn recall_brief(
     {
         writeln!(opening, "{unread}.").expect("writing to a String");
     }
+    let search_summary = found.summary();
+    let mut closing = found.closing(&search_summary);
+    if unjudged != 0 {
+        writeln!(
+            closing,
+            "{unjudged} agent annotations on these sessions have no operator judgment."
+        )
+        .expect("writing to a String");
+    }
+    let pull = format!(
+        "{} --budget none",
+        brief_command(text_in.trim(), cwd, recipient)
+    );
     let mut fit = Fitter::new(budget, opening);
     for &what in &found.late {
         fit.missed(what);
     }
-    let heading = format!(
-        "What people submitted ({}), including any quoted text:\n",
-        people.len()
-    );
-    fit.section(&heading, people, "messages people wrote", &pull);
-    fit.section(
-        "Notes on these sessions:",
-        notes,
-        "notes on these sessions",
-        &pull,
-    );
-    let heading = format!("What agents and tools wrote about it ({}):\n", agents.len());
-    fit.section(&heading, agents, "messages agents and tools wrote", &pull);
+    recall::sections(&mut fit, brief, found.words.len(), entries, notes, &pull);
     Ok(PreparedBrief {
         search_summary: Some(search_summary),
         next: found.next,
@@ -622,7 +596,6 @@ fn passages(reader: &Reader<'_>, found: &Collected) -> Result<Vec<recall::Candid
         {
             if known.insert(prompt.message.clone()) {
                 prompts.push(recall::Candidate {
-                    title: None,
                     passage: prompt.clone(),
                     found_in: vec![recall::PROMPT_BEFORE_A_HIT],
                     snippet: None,
@@ -633,7 +606,6 @@ fn passages(reader: &Reader<'_>, found: &Collected) -> Result<Vec<recall::Candid
             before = Some(prompt);
         }
         candidates.push(recall::Candidate {
-            title: None,
             passage,
             found_in: h.found_in.clone(),
             snippet: snippets.remove(&h.message),
@@ -645,44 +617,36 @@ fn passages(reader: &Reader<'_>, found: &Collected) -> Result<Vec<recall::Candid
     Ok(candidates)
 }
 
-/// Only the ranked passages need titles and notes. Look up each surviving
-/// session once, preserving first appearance for the notes section.
-fn title_sessions(
-    reader: &Reader<'_>,
+/// Collect titles and notes only for the sessions that survived ranking.
+/// Notes follow the first appearance of each session, even without a title.
+fn session_evidence(
+    brief: &BriefContext<'_, '_>,
     entries: &mut [recall::Entry],
-) -> Result<Vec<Reference>, StoreError> {
+) -> Result<(Vec<Item<'static>>, u64), StoreError> {
+    let BriefContext {
+        reader, context, ..
+    } = *brief;
     let mut sessions = Vec::new();
-    let mut titles = HashMap::<SessionId, Option<String>>::new();
+    let mut titles = HashMap::<SessionId, Option<Arc<str>>>::new();
     for entry in entries {
-        let candidate = &mut entry.candidate;
-        let Ok(id) = SessionId::parse(&candidate.passage.session) else {
+        let Ok(id) = SessionId::parse(&entry.candidate.passage.session) else {
             continue;
         };
-        candidate.title = match titles.entry(id) {
-            std::collections::hash_map::Entry::Occupied(slot) => slot.get().clone(),
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                let title = reader.display_title(slot.key())?;
+        use std::collections::hash_map::Entry;
+        entry.title = match titles.entry(id) {
+            Entry::Occupied(slot) => slot.into_mut(),
+            Entry::Vacant(slot) => {
+                let title = reader.display_title(slot.key())?.map(Arc::from);
                 sessions.push(Reference::Session(slot.key().clone()));
-                slot.insert(title.clone());
-                title
+                slot.insert(title)
             }
-        };
+        }
+        .clone();
     }
-    Ok(sessions)
-}
-
-/// Notes on the sessions found, session by session, with their author and
-/// judgment. One selection reads those on all of them, and one more which
-/// agents' notes were accepted: trust is never inferred from authorship.
-fn session_notes(
-    reader: &Reader<'_>,
-    sessions: &[Reference],
-    context: &Arc<polylogue_reading::operation::Context>,
-) -> Result<Vec<Item<'static>>, StoreError> {
     if sessions.is_empty() {
-        return Ok(Vec::new());
+        return Ok((vec![], 0));
     }
-    let about = annotations::about(sessions);
+    let about = annotations::about(&sessions);
     let found = annotations::list(reader, &about, context)?;
     let accepted = if found.iter().any(|note| note.fact.author.is_agent()) {
         annotations::ids(
@@ -694,7 +658,7 @@ fn session_notes(
         Vec::new()
     };
     let mut notes = Vec::new();
-    for session in sessions {
+    for session in &sessions {
         for note in &found {
             if !note.fact.about().any(|reference| reference == session) {
                 continue;
@@ -705,5 +669,8 @@ fn session_notes(
             notes.push(note_item(reader, note, judged, context)?);
         }
     }
-    Ok(notes)
+    Ok((
+        notes,
+        unjudged_other_annotations(reader, &sessions, context)?,
+    ))
 }
