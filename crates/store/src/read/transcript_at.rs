@@ -1,6 +1,7 @@
 //! Reopen a physical session by capture, independently of message timestamps.
 use super::*;
 use polylogue_model::read::ReadAt;
+use std::collections::BTreeSet;
 use std::os::unix::ffi::OsStringExt as _;
 
 #[derive(Clone, Copy, Debug)]
@@ -18,13 +19,39 @@ pub struct TranscriptCapture {
     pub undated: bool,
 }
 
+/// What a transcript as captured is made of.
+pub struct TranscriptCaptures {
+    /// The session under each of its names, the sessions it inherits from
+    /// and its direct children: whose rows the reading composes.
+    pub sessions: BTreeSet<String>,
+    pub inputs: Vec<TranscriptCapture>,
+    time: Option<i64>,
+    commit: Option<i64>,
+}
+
+/// The names of session ?1, of its ancestors and of its direct children. A
+/// reference is no relationship: following mentions would reach the archive.
+const FAMILY: &str = "WITH RECURSIVE own(id) AS (
+        SELECT ?1
+        UNION SELECT alias FROM own JOIN session_alias ON session_id=own.id
+        UNION SELECT session_id FROM own JOIN session_alias ON alias=own.id
+    ), above(id) AS (
+        SELECT id FROM own
+        UNION SELECT alias FROM above JOIN session_alias ON session_id=above.id
+        UNION SELECT session_id FROM above JOIN session_alias ON alias=above.id
+        UNION SELECT parent_id FROM above JOIN link_parse ON child_id=above.id AND kind<>'reference'
+    ), names(id) AS (
+        SELECT id FROM above
+        UNION SELECT child_id FROM own JOIN link_parse ON parent_id=own.id AND kind<>'reference'
+    )";
+
 impl Reader<'_> {
     pub fn transcript_captures(
         &self,
         session: &SessionId,
         at: &ReadAt,
         successors_through: Option<i64>,
-    ) -> Result<Vec<TranscriptCapture>> {
+    ) -> Result<TranscriptCaptures> {
         let (time, commit) = match at {
             ReadAt::Time(at) => (Some(at.unix_ms()), None),
             ReadAt::Position(at) => (None, Some(at.inputs)),
@@ -35,14 +62,12 @@ impl Reader<'_> {
         let conn = self.conn()?;
         // Use statements, not today's winners. A rewrite or a withdrawn link
         // can remove a message or the only route to an inherited prefix.
-        let mut inputs = conn.prepare_cached(
-            "WITH RECURSIVE names(id) AS (
-                SELECT ?1
-                UNION SELECT alias FROM names JOIN session_alias ON session_id=names.id
-                UNION SELECT session_id FROM names JOIN session_alias ON alias=names.id
-                UNION SELECT parent_id FROM names JOIN link_parse ON child_id=names.id
-                UNION SELECT child_id FROM names JOIN link_parse ON parent_id=names.id
-            ), sources(pk) AS (
+        let sessions = conn
+            .prepare_cached(&format!("{FAMILY} SELECT id FROM names"))?
+            .query_map([session.to_string()], |row| row.get(0))?
+            .collect::<rusqlite::Result<BTreeSet<String>>>()?;
+        let mut inputs = conn.prepare_cached(&format!(
+            "{FAMILY}, sources(pk) AS (
                 SELECT input_pk FROM names JOIN session_parse ON session_id=names.id
                 UNION SELECT input_pk FROM names JOIN message_parse ON session_id=names.id
                 UNION SELECT input_pk FROM names JOIN event_parse ON session_id=names.id
@@ -50,8 +75,8 @@ impl Reader<'_> {
                 UNION SELECT input_pk FROM names JOIN session_alias ON session_id=names.id
             )
             SELECT k.id, i.origin FROM sources JOIN input_key k USING(pk)
-            JOIN inputs.input i ON i.id=k.id ORDER BY k.id",
-        )?;
+            JOIN inputs.input i ON i.id=k.id ORDER BY k.id"
+        ))?;
         let mut revisions = conn.prepare_cached(
             "SELECT number, chain, length, seen_at, kind='imported',
                 coalesce(seen_at<=?2 OR commit_number<=?3,0),
@@ -145,7 +170,68 @@ impl Reader<'_> {
                 undated,
             });
         }
-        Ok(captures)
+        Ok(TranscriptCaptures {
+            sessions,
+            inputs: captures,
+            time,
+            commit,
+        })
+    }
+
+    /// The members and asset descriptions of the imports the selected inputs
+    /// came by, as far as they were observed by the cutoff: a file from an
+    /// export is found through them.
+    pub(crate) fn copy_imports(
+        &self,
+        to: &Connection,
+        captures: &TranscriptCaptures,
+    ) -> Result<()> {
+        let from = self.conn()?;
+        let inputs: Vec<&str> = captures.inputs.iter().map(|c| c.input.as_str()).collect();
+        let inputs = serde_json::to_string(&inputs)?;
+        const MEMBERS: &str = "FROM import_member m JOIN inputs.observation o ON o.id=m.observation
+             WHERE m.import_id IN (SELECT s.import_id FROM json_each(?1) i
+                 JOIN import_member s ON s.input=i.value)
+               AND (o.seen_at<=?2 OR o.commit_number<=?3)";
+        for (table, rows) in [
+            ("import_member", format!("SELECT m.* {MEMBERS}")),
+            (
+                "import_asset_metadata",
+                format!("SELECT x.* FROM import_asset_metadata x
+                         WHERE (x.input,x.revision,x.sidecar) IN (SELECT m.input,m.revision,m.sidecar {MEMBERS})"),
+            ),
+            (
+                "import_asset_sidecar",
+                format!("SELECT x.* FROM import_asset_sidecar x
+                         WHERE (x.input,x.revision,x.sidecar) IN (SELECT m.input,m.revision,m.sidecar {MEMBERS})"),
+            ),
+        ] {
+            let mut read = from.prepare_cached(&rows)?;
+            let columns = read.column_count();
+            let places = vec!["?"; columns].join(",");
+            let mut write = to.prepare(&format!("INSERT INTO main.{table} VALUES ({places})"))?;
+            let mut rows = read.query(params![inputs, captures.time, captures.commit])?;
+            while let Some(row) = rows.next()? {
+                self.check()?;
+                let values = (0..columns)
+                    .map(|n| row.get::<_, rusqlite::types::Value>(n))
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                write.execute(rusqlite::params_from_iter(values))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The inputs that hold messages.
+    pub fn inputs_with_messages(&self) -> Result<BTreeSet<String>> {
+        Ok(self
+            .conn()?
+            .prepare_cached(
+                "SELECT id FROM input_key k WHERE EXISTS
+                 (SELECT 1 FROM message_parse m WHERE m.input_pk=k.pk)",
+            )?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     /// An independent cache for the replay's row numbers. The read never
@@ -180,11 +266,9 @@ impl Reader<'_> {
         replay
             .started
             .get_or_init(|| StartedRead::new((conn, files)));
-        if replay.read_position()? != position {
-            return Err(StoreError::SourceChanged(
-                "archive advanced while opening the historical transcript",
-            ));
-        }
+        // This snapshot can be a little newer than the source's. What the
+        // reading composes was selected there, by revision.
+        replay.read_position()?;
         Ok(replay)
     }
 }

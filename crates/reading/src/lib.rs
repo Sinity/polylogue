@@ -208,12 +208,13 @@ fn resolve_start(
 
 pub trait ReadServices {
     /// Parse the selected bytes into a disposable transcript with the same
-    /// parser and composition rules as the installed index.
+    /// parser and composition rules as the installed index, and say which
+    /// inputs could not be read whole.
     fn replay_transcript<'a>(
         &self,
         source: &'a Reader<'_>,
-        captures: Vec<polylogue_store::read::TranscriptCapture>,
-    ) -> Result<Reader<'a>, Error>;
+        captures: polylogue_store::read::TranscriptCaptures,
+    ) -> Result<(Reader<'a>, Vec<String>), Error>;
 
     fn assess_method(
         &self,
@@ -1649,10 +1650,12 @@ fn rows_stream(
     };
     let mut stream = output::Stream::begin(output, &check, &header)?;
     if let Some(text) = layout_facts::annotation_notice(&request.options) {
-        stream.item(ReadItem {
-            source: Source::record(&request.target),
-            kind: ItemKind::Text { text },
-        })?;
+        for text in [layout_facts::TODAY.to_owned(), text] {
+            stream.item(ReadItem {
+                source: Source::record(&request.target),
+                kind: ItemKind::Text { text },
+            })?;
+        }
     }
     let mut blobs = if request.delivery == ReadDelivery::Bundle {
         let mut blobs = blobs::Blobs::new(reader)?;

@@ -6,6 +6,11 @@ use polylogue_model::{Block, MessageId, is_harness_message, read::*};
 use polylogue_store::Reader;
 use std::ops::ControlFlow;
 
+/// Said by a reading that `--at` was asked of and whose transcript it does
+/// not select.
+pub(super) const TODAY: &str =
+    "The transcript is today's. Only annotations follow the time asked for.";
+
 pub(super) fn annotation_notice(options: &ReadOptions) -> Option<String> {
     match options.annotation_at()? {
         AnnotationAt::Position(_) => Some(format!(

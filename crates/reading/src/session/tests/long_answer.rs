@@ -16,8 +16,8 @@ impl ReadServices for Services {
     fn replay_transcript<'a>(
         &self,
         _: &'a Reader<'_>,
-        _: Vec<polylogue_store::read::TranscriptCapture>,
-    ) -> Result<Reader<'a>, Error> {
+        _: polylogue_store::read::TranscriptCaptures,
+    ) -> Result<(Reader<'a>, Vec<String>), Error> {
         panic!("this fixture has no capture parser")
     }
 

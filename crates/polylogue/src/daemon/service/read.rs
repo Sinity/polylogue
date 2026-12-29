@@ -14,8 +14,8 @@ impl ReadServices for Daemon {
     fn replay_transcript<'a>(
         &self,
         source: &'a Reader<'_>,
-        captures: Vec<polylogue_store::read::TranscriptCapture>,
-    ) -> Result<Reader<'a>, Error> {
+        captures: polylogue_store::read::TranscriptCaptures,
+    ) -> Result<(Reader<'a>, Vec<String>), Error> {
         use polylogue_engine::EngineError;
         polylogue_engine::replay_transcript(source, captures).map_err(|error| match error {
             EngineError::Store(error) => Error::Store(error),

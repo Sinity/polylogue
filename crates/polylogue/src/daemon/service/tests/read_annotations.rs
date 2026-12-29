@@ -1410,7 +1410,10 @@ fn as_it_stood_reads_newest_chain_at_or_before_point() {
     d.pause_notices();
     let after_append = d.daemon.reads.reader().unwrap().read_position().unwrap();
     assert!(after_append.inputs > first.inputs);
-    crate::test_answers::read(frozen.answer(&d.daemon));
+    // The rest of the first reading is still what it began with.
+    let rest = crate::test_answers::read(frozen.answer(&d.daemon));
+    let rest = serde_json::to_string(&rest.document.items).unwrap();
+    assert!(!rest.contains("March addition"), "{rest}");
     let stale = crate::test_answers::refusal(future.answer(&d.daemon));
     assert_eq!(stale.code.as_deref(), Some("stale_cursor"));
 

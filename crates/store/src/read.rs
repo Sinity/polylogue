@@ -49,7 +49,7 @@ pub use import_counts::{ImportCounts, ImportRecordOutcomes, ImportedInput};
 mod parents;
 mod revisions;
 mod transcript_at;
-pub use transcript_at::{CapturedRevision, TranscriptCapture};
+pub use transcript_at::{CapturedRevision, TranscriptCapture, TranscriptCaptures};
 mod trace;
 pub use revisions::RevisionPoint;
 #[cfg(any(test, feature = "fixture"))]

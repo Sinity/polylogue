@@ -9,8 +9,9 @@ pub struct TranscriptReplay<'a> {
 }
 
 impl<'a> TranscriptReplay<'a> {
-    pub fn new(source: &'a Reader<'_>) -> Result<Self> {
+    pub fn new(source: &'a Reader<'_>, captures: &crate::read::TranscriptCaptures) -> Result<Self> {
         let reader = source.transient_index()?;
+        source.copy_imports(reader.conn()?, captures)?;
         let mut pending = rows::Pending::default();
         // This index is composed in one transaction from empty. Its initial
         // rewrite versions must stay stable across later live commits. The
