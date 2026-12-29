@@ -210,7 +210,7 @@ impl StoredTime {
 }
 pub(crate) fn stored_time(unit: Unit, field: &str, a: &Aliases) -> Option<StoredTime> {
     let (at, until, precision, periods, bytes, storage) = match (unit, field) {
-        (Messages | Blocks | ToolCalls, "at") => (
+        (Messages | Blocks | Attachments | ToolCalls, "at") => (
             "{m}.at",
             "{m}.at_until",
             "{m}.at_precision",
@@ -332,6 +332,14 @@ pub struct HasValue {
     pub name: &'static str,
     pub sql: fn(&str) -> String,
 }
+
+/// A tool result is evidence even in a user-role message. Otherwise a file
+/// going to the model alone cannot identify its supplier.
+pub(crate) const ATTACHMENT_SUPPLIER: &str = "CASE
+    WHEN {b}.kind='tool_result' THEN 'tool'
+    WHEN {m}.written_by='human' AND json_extract({r}.value,'$.direction')='input' THEN 'operator'
+    WHEN {m}.written_by='model' AND json_extract({r}.value,'$.direction')='output' THEN 'model'
+    END";
 
 /// Only tool results need a body read. Their attachment list stays in the
 /// block even when the output text and structured data are stored separately.

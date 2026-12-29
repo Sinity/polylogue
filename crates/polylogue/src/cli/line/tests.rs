@@ -562,7 +562,8 @@ fn stage_counts_are_refused_with_the_reason() {
 #[test]
 fn an_unbuilt_unit_name_is_refused_instead_of_searched() {
     assert_eq!(parsed(&["prices"]).first, FirstWord::Unit);
-    for unit in ["pastes", "attachments", "commits"] {
+    assert_eq!(parsed(&["attachments"]).first, FirstWord::Unit);
+    for unit in ["pastes", "commits"] {
         let error = refused(&[unit]);
         assert_eq!(error.code, Code::NotBuilt, "{unit}");
         assert!(error.candidates.iter().any(|name| name == "sessions"));

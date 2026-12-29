@@ -63,6 +63,7 @@ Each unit declares, once, its rows, key and identity, default filters, default o
 |---|---|
 | `sessions` | logical sessions by default ([sessions.md](sessions.md#logical-sessions)); `physical:true` lists physical sessions |
 | `messages`, `blocks`, `tool_calls`, `documents`, `events`, `session_links`, `turns`, `files` | as parsed ([sessions.md](sessions.md)); `session_links` are the links between sessions ([sessions.md](sessions.md#session-links)) |
+| `attachments` | one image or file per original message block and attachment position, including files returned by tools |
 | `orders` | one row per instruction to a subagent, up to the next one ([sessions.md](sessions.md#orders)) |
 | `annotations` | annotations ([annotations.md](annotations.md)) |
 | `alternates` | alternates and their parts ([annotations.md](annotations.md#alternates)) |
@@ -85,6 +86,7 @@ Raw tool-call failures are queryable as recorded outcomes: `tool_calls where out
 Field rules:
 
 - **Session-field shorthand.** In a row query, a session field without `session.` means `session.<field>` when the row unit has no field of that name; `--explain` shows the full form.
+- **`attachments`** identifies each slot by `message`, the original zero-based `block` number and the zero-based `position` within it. A search word matches the file name. `size` is the stored body length when known, otherwise the stated byte count. Try `attachments where size:unknown` for missing lengths or `attachments where size = 0` for empty files. `availability` reports `present`, `unavailable` or `failed`. Use `availability:unknown` for missing or ambiguous evidence. `reason` gives the cause. `supplied_by` identifies uploads, model output and tool results ([attachment fields](sessions.md#attachments)). A slot uses the same import and capture evidence as a reading of its message. Open the message to request the bytes and check their integrity. Block numbers and sizes above the signed 64-bit range are displayed as decimal strings to preserve every digit.
 - **`has:attachments`** selects messages and sessions with images or files attached directly or returned by a tool. A tool's separate file holding its full output does not count as an attachment.
 - **String matching** is case-insensitive in every script (`Écho` matches `écho`), page names included. `title`, `path`, `command` and `input` match substrings; `output` and `thinking` match words; `cwd` matches subtrees (whole path components, case-sensitive, `_` and `%` literal, a trailing slash ignored, `/` matching every absolute path); everything else matches whole values.
 - **Session tree fields** on `sessions`: `parent:X` (the sessions X links to as children), `root:X` and `depth` (the explicit lineage), `link:` (the kind or reason of an incoming link), `connected:X` (every session linked to X, in any direction) and `family:X` (X's parent and the parent's other children, never X; a mention is not a child). Each is a structure field and lifts the merging into logical sessions. From a subagent, `polylogue 'family:self'` lists its parent and its siblings.
@@ -115,7 +117,7 @@ Each unit binds its default filters once, when its source is bound (a unit, `que
 |---|---|
 | `sessions` | Continuations, subagents and forks merge into their logical root. Measures include the whole logical session. A top-level `physical:true`, `kind:`, `id:` or structure field, or a reference, lifts that grouping. A top-level `source:` or a reference can include sessions known only from events. |
 | listings and search over every unit with a session | not `hidden`; measures and population counts include hidden sessions and say how many |
-| `messages`, `blocks`, `tool_calls` | not duplicate copies; on the active path, or path unknown |
+| `messages`, `blocks`, `attachments`, `tool_calls` | not duplicate copies; on the active path, or path unknown |
 | `tool_calls` | a code cell whose commands are counted is excluded: its commands are the script-run calls recorded after the cell's call and before its result; a cell without a result counts itself |
 | `annotations` | current and not withdrawn; withdrawal records and read marks stay out unless `kind:` explicitly selects them |
 | `alternates` | current and not withdrawn; `current:`, `root:` or `withdrawn:` selects revision history |

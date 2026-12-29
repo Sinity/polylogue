@@ -6,7 +6,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 pub(super) fn matches(
-    reader: &Reader<'_>,
+    reader: &AssetRead<'_>,
     conn: &Connection,
     rule: &PromptAttachments,
     input: &str,

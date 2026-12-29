@@ -10,6 +10,7 @@
 //! - `pl_content(group_body, start, length)`: the same piece as bytes;
 //! - `pl_has_attachments(block_body)`: whether the stored block carries
 //!   any [attachments](polylogue_model::Block::attachments);
+//! - `pl_attachments(message, position)`: the current file slots in one original block;
 //! - `pl_group_body(body, at, length)`: a content group's bytes, from its
 //!   row or from the index's content file
 //!   ([`crate::content::register_group_body`]);
@@ -454,10 +455,10 @@ fn decompress(ctx: &Context<'_>, i: usize) -> rusqlite::Result<Option<Vec<u8>>> 
 #[derive(Clone, Default)]
 pub(crate) struct ReadFunctions {
     pub calendar: CalendarContext,
-    outliers: Arc<Mutex<Option<Comparison>>>,
+    snapshot: Arc<Mutex<Option<ReadSnapshot>>>,
 }
 
-struct Comparison {
+struct ReadSnapshot {
     stop: crate::cancellation::Cancellation,
     limit: Option<crate::read::limit::ReadLimit>,
     scope: crate::read::scope::ReadScopeToken,
@@ -473,7 +474,7 @@ impl ReadFunctions {
         stop: crate::cancellation::Cancellation,
         limit: Option<crate::read::limit::ReadLimit>,
     ) {
-        *self.outliers.locked() = Some(Comparison {
+        *self.snapshot.locked() = Some(ReadSnapshot {
             stop,
             limit,
             scope,
@@ -483,22 +484,50 @@ impl ReadFunctions {
     }
 
     pub(crate) fn checkin(&self) {
-        self.outliers.locked().take();
+        self.snapshot.locked().take();
     }
 
     pub(crate) fn end_snapshot(&self) {
-        if let Some(held) = self.outliers.locked().as_mut() {
+        if let Some(held) = self.snapshot.locked().as_mut() {
             held.winners = None;
         }
     }
 
-    pub(crate) fn register(&self, conn: &Connection) -> rusqlite::Result<()> {
+    #[allow(unsafe_code)]
+    pub(crate) fn register(
+        &self,
+        conn: &Connection,
+        archive: crate::Archive,
+    ) -> rusqlite::Result<()> {
+        let held = Arc::clone(&self.snapshot);
+        conn.create_scalar_function(
+            "pl_attachments",
+            2,
+            FunctionFlags::SQLITE_UTF8,
+            move |ctx| {
+                let id: String = ctx.get(0)?;
+                let position: String = ctx.get(1)?;
+                // SAFETY: the borrowed connection is used only for synchronous
+                // SELECTs inside this callback, on the running statement's thread.
+                let conn = unsafe { ctx.get_connection()? };
+                let slot = held.locked();
+                let read = slot.as_ref().expect("checked out reader");
+                crate::assets::AssetRead {
+                    conn: &conn,
+                    archive: &archive,
+                    scope: &read.scope,
+                    limit: read.limit.as_ref(),
+                }
+                .attachments(&id, &position)
+                .map_err(crate::cancellation::function_error)
+            },
+        )?;
         register_calendar(conn, &self.calendar)?;
-        let held = Arc::clone(&self.outliers);
+        let held = Arc::clone(&self.snapshot);
         conn.create_scalar_function("pl_outlier", 1, FunctionFlags::SQLITE_UTF8, move |ctx| {
             let pk = ctx.get::<Option<i64>>(0)?;
             let mut slot = held.locked();
-            let Comparison {
+            let ReadSnapshot {
                 stop,
                 limit,
                 scope,
