@@ -518,7 +518,11 @@ fn packs_restore_into_a_service_that_captures_and_is_killed() {
             daemon = serving(command(&new), &[]);
         }
         for pack in [first, second, second, first] {
-            ran(&new, &["import", pack]);
+            let out = cli(&new, &["import", pack]);
+            // 5: stored, and not all of it is indexed yet.
+            assert!(matches!(out.status.code(), Some(0 | 5)), "{out:?}");
+            let said = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(!said.contains("conflict"), "{said}");
         }
         drop(stopping);
         let written: usize = writer.join().unwrap();
