@@ -292,6 +292,77 @@ fn the_earlier_copy_was_longer_than_the_recent_one() {
     );
 }
 
+/// Copies that part after `common` and record on their own, each at times
+/// of its own, and what all of them together acquired.
+fn parted(common: &[u8], branches: &[Vec<u8>]) -> (Vec<WriterArchive>, History) {
+    let mut copies = Vec::new();
+    let mut expected = Vec::new();
+    for (i, ops) in branches.iter().enumerate() {
+        let w = numbers::recording_as(ID);
+        let mut list = Vec::new();
+        perform(&w, &mut list, 1, "/a", 1);
+        for (j, &op) in common.iter().enumerate() {
+            perform(&w, &mut list, 2 + j as i64, "/a", op);
+        }
+        let start = if i == 0 { 0 } else { list.len() };
+        for (j, &op) in ops.iter().enumerate() {
+            perform(
+                &w,
+                &mut list,
+                10 + i as i64 + 3 * j as i64,
+                ["/a", "/b", "/c"][i],
+                op,
+            );
+        }
+        expected.extend_from_slice(&list[start..]);
+        copies.push(w);
+    }
+    expected.sort_by_key(|event| event.0);
+    (copies, expected)
+}
+
+/// Three copies pass on what they have, their own and what they were given,
+/// first in any order and then until each has heard from each other. All of
+/// them then hold every acquisition once, whatever names it came under.
+fn exchange(common: &[u8], branches: &[Vec<u8>], first: &[(usize, usize)]) {
+    let (copies, expected) = parted(common, branches);
+    let n = copies.len();
+    let all = (0..n).flat_map(|from| (0..n).map(move |to| (from, to)));
+    let steps = first.iter().map(|(from, to)| (from % n, to % n));
+    for (step, (from, to)) in steps.chain(all.clone()).chain(all).enumerate() {
+        if from != to {
+            let pack = export(&copies[from], &format!("step-{step}.pack"), &[]);
+            admit(&copies[to], &pack);
+        }
+    }
+    for copy in &copies {
+        check(copy, &export(copy, "after.pack", &[]), &expected);
+    }
+}
+
+#[test]
+fn what_a_third_copy_passes_on_is_the_acquisition_already_held() {
+    // The first two part, tell each other, and the third hears of the
+    // second's entries from the first before it meets the second itself.
+    exchange(
+        &[0, 0],
+        &[vec![0, 0, 1], vec![0, 2], vec![0, 4, 5]],
+        &[(1, 0), (0, 2), (2, 1)],
+    );
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 8, max_shrink_iters: 8, ..ProptestConfig::default() })]
+    #[test]
+    fn three_copies_agree_in_whatever_order_they_exchange(
+        common in prop::collection::vec(0u8..6, 0..4),
+        branches in prop::collection::vec(prop::collection::vec(0u8..6, 1..5), 3),
+        first in prop::collection::vec((0usize..3, 0usize..3), 0..5),
+    ) {
+        exchange(&common, &branches, &first);
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 12, max_shrink_iters: 8, ..ProptestConfig::default() })]
     #[test]
