@@ -179,8 +179,7 @@
       dot.className = `dot ${said.tone}`;
       chipDot.className = `dot ${said.tone}`;
       chip.setAttribute("aria-label", `Open Polylogue: ${said.label}`);
-      // A failed request leaves Capture available, so the operator can retry.
-      captureButton.disabled = page?.capturing || (!page?.conversation && !page?.error);
+      captureButton.disabled = !root.polylogueCaptureState.canCapture(page);
       shell.hidden = false;
     }
 

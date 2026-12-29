@@ -96,8 +96,7 @@
     $("page-state").textContent = said.label;
     $("page-heading").textContent = page?.title || "This page";
     $("page-detail").textContent = [page?.session && `session:${page.session}`, said.detail].filter(Boolean).join(" · ");
-    // A failed request leaves Capture available, so the operator can retry.
-    $("capture").disabled = page?.capturing || (!page?.conversation && !page?.error);
+    $("capture").disabled = !globalThis.polylogueCaptureState.canCapture(page);
     $("reader").disabled = !globalThis.polylogueCaptureState.inArchive(said.state);
     $("show-site").hidden = !page?.hidden_site;
   }
