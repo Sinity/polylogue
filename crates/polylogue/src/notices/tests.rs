@@ -750,9 +750,15 @@ fn a_watch_keeps_one_identity_across_held_and_confirmed_policy_changes() {
             request
         };
         crate::test_answers::step(request.answer(d));
-        let before = load(d).unwrap().map(|c| c.identity().unwrap());
+        let before = load(d).unwrap();
         if hold == "3m" {
             worker = evaluate::Worker::default();
+            std::fs::write(
+                fixture.home.join(".claude/projects/-p/new.jsonl"),
+                polylogue_testkit::claude_user("u2", "new", "during the hold"),
+            )
+            .unwrap();
+            fixture.wait_for(|s| s["store"]["messages"] == 2);
         }
         let (_, deliveries) = worker.refresh(d, operation(d).unwrap()).unwrap();
         assert!(deliveries.is_empty());
@@ -779,14 +785,46 @@ fn a_watch_keeps_one_identity_across_held_and_confirmed_policy_changes() {
         );
         assert!(!unusable.iter().any(|r| r.id == *id));
         let after = load(d).unwrap();
-        if held {
-            assert_eq!(after.as_ref().map(|c| c.identity().unwrap()), before);
+        if revision == 0 {
+            assert!(before.is_none() && after.is_none());
+            continue;
         }
-        let active = after
+        let checkpoint = after.unwrap();
+        let version = &checkpoint
+            .rules
             .iter()
-            .flat_map(|c| &c.rules)
-            .find(|r| r.version.id == *id);
-        assert_eq!(active.map_or(0, |r| r.version.revision), revision, "{hold}");
+            .find(|r| r.version.id == *id)
+            .unwrap()
+            .version;
+        assert_eq!(version.revision, revision, "{hold}");
+        // The shared checkpoint records that this rule is incomplete and
+        // still evaluates other rules. Its last complete answer must stand.
+        let occurrence = |name| shared_signals::Occurrence {
+            id: format!("session:claude-code:{name}"),
+            period: String::new(),
+        };
+        let observed = checkpoint
+            .evaluator
+            .observed_row(version, &occurrence("s1"))
+            .unwrap();
+        assert_eq!(checkpoint.evaluator.incomplete().contains(version), held);
+        if held {
+            assert_eq!(
+                before
+                    .unwrap()
+                    .evaluator
+                    .observed_row(version, &occurrence("s1")),
+                Some(observed)
+            );
+        }
+        assert_eq!(
+            checkpoint
+                .evaluator
+                .observed_row(version, &occurrence("new"))
+                .is_some(),
+            revision == 2,
+            "{hold}"
+        );
     }
 }
 
