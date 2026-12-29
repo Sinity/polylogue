@@ -112,7 +112,7 @@ impl<'a, 'c> FillStep<'a, 'c> {
         let displaced = std::mem::take(&mut work.displaced);
         work.compose_messages(displaced)?;
         work.pair_calls(BTreeSet::new())?;
-        work.compose_events(BTreeSet::new())?;
+        work.compose_events(BTreeSet::new(), BTreeMap::new())?;
         parses::remove_released_texts(work.context.tx, &work.released_texts)?;
         super::super::facts::messages_composed(work.composed);
         Ok(work.written)

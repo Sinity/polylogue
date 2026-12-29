@@ -1159,7 +1159,7 @@ struct SourceReader<'a> {
     stored: &'a mut crate::content::Reader,
     // Keep only the latest comparison for each incoming frame.
     group_matches: HashMap<usize, (i64, bool)>,
-    decoded: Option<(usize, Vec<u8>)>,
+    incoming: crate::content::PreparedPieces<'a>,
 }
 
 impl SourceReader<'_> {
@@ -1193,21 +1193,7 @@ impl SourceReader<'_> {
         }
 
         // Neighbours and omissions can change the frame or move the piece.
-        if self
-            .decoded
-            .as_ref()
-            .is_none_or(|(index, _)| *index != place.group)
-        {
-            self.decoded = Some((place.group, crate::content::decode(&group.body)?));
-        }
-        let packed = self
-            .decoded
-            .as_ref()
-            .and_then(|(_, bytes)| {
-                bytes.get(place.start as usize..(place.start + place.length) as usize)
-            })
-            .ok_or_else(|| StoreError::internal("a prepared piece lies outside its group"))?;
-        Ok(self.stored.bytes(tx, stored)? == packed)
+        Ok(self.stored.bytes(tx, stored)? == self.incoming.bytes(place)?)
     }
 
     fn reuse(
@@ -1342,7 +1328,7 @@ fn select_edits(
         step,
         group_matches: HashMap::new(),
         stored,
-        decoded: None,
+        incoming: step.rows.content.reader(),
     };
     let mut edits = Vec::new();
     let mut names = slots(step)?.into_iter();
@@ -1409,7 +1395,7 @@ pub(in crate::writer) fn are_stored(
         step,
         group_matches: HashMap::new(),
         stored: &mut stored,
-        decoded: None,
+        incoming: step.rows.content.reader(),
     };
     let mut names = slots(step)?.into_iter();
     loop {
@@ -2947,16 +2933,8 @@ impl CompositionWork<'_, '_> {
             {
                 return Ok(None);
             }
-            for chain in self.input_chains(added.input_pk)? {
-                if chain != added.chain
-                    && tx
-                        .prepare_cached(INPUT_STATES)?
-                        .query_row(params![added.input_pk, chain, id], |_| Ok(()))
-                        .optional()?
-                        .is_some()
-                {
-                    return Ok(None);
-                }
+            if self.other_chain_states(INPUT_STATES, added.input_pk, added.chain, id)? {
+                return Ok(None);
             }
         }
         let key = crate::summary::Key::message(&order, id);

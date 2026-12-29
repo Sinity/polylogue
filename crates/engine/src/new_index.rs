@@ -67,14 +67,13 @@ pub(super) struct NewIndex {
 }
 
 enum State {
-    Starting(Pending<Writer>, ServingWriter),
+    Starting(Pending<Writer>),
     Online(Box<Online>),
 }
 
 struct Online {
     writer: Writer,
     catch_up: CatchUp,
-    serving: ServingWriter,
 }
 
 impl NewIndex {
@@ -114,7 +113,7 @@ impl NewIndex {
         if let Some(parent) = &self.parent {
             parent.check()?;
         }
-        if let State::Starting(starting, serving) = &self.state {
+        if let State::Starting(starting) = &self.state {
             let Some(writer) = take(starting)? else {
                 return Ok(None);
             };
@@ -126,11 +125,7 @@ impl NewIndex {
                 engine.catch_up.wake.clone(),
             )?;
             engine.pool.lend_to(&catch_up.writer);
-            self.state = State::Online(Box::new(Online {
-                writer,
-                catch_up,
-                serving: Arc::clone(serving),
-            }));
+            self.state = State::Online(Box::new(Online { writer, catch_up }));
         }
 
         let State::Online(index) = &mut self.state else {
@@ -173,7 +168,7 @@ impl NewIndex {
             ready,
             self.parent.as_deref(),
             |writer| {
-                *index
+                *engine
                     .serving
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = writer;
@@ -276,7 +271,6 @@ impl Engine {
     }
 
     fn start_new_index(&mut self, parent: Parent, reply: Option<Reply>) {
-        let serving = self.serving_writer();
         let sender = self.writer.sender();
         let root = self.archive.root.clone();
         // Unknown totals give the serving index no share; the list waits.
@@ -299,7 +293,7 @@ impl Engine {
                     parent,
                     reply,
                     stage: activity::StageHandle::start("rebuilding the index"),
-                    state: State::Starting(starting, serving),
+                    state: State::Starting(starting),
                     settling: None,
                 });
             }

@@ -1,17 +1,17 @@
 //! A shell call's normalized command (a row value the writer writes with the
 //! call). The call's action comes from its origin's parser.
 
-use super::RowValue;
+use super::{Kind, Summary};
 use crate::Result;
 use rusqlite::{Connection, params};
 
-pub(super) const COMMAND_NORM: RowValue = RowValue {
+pub(super) const COMMAND_NORM: Summary = Summary {
     name: "command_norm",
     version: super::Version::Rules(2),
-    compute: |conn, pk, out| {
+    kind: Kind::Row(|conn, pk, out| {
         out.command_norm = normalize(conn, pk)?;
         Ok(())
-    },
+    }),
 };
 
 /// A session's shell calls. The unary `+` keeps the planner off

@@ -46,6 +46,28 @@ fn a_shell_call_s_command_is_normalized_by_the_derive_step() {
 }
 
 #[test]
+fn an_append_publishes_new_counts_without_rewriting_current_rule_versions() {
+    let mut w = WriterArchive::new();
+    w.write("a", prose("a", 1, 1_000, "one"));
+    crate::archive::open_write(&w.archive.index_db(), 1)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE stamp_write(name TEXT);
+             CREATE TRIGGER rewritten AFTER UPDATE ON summary_state BEGIN
+                 INSERT INTO stamp_write VALUES (new.name); END;
+             CREATE TRIGGER added AFTER INSERT ON summary_state BEGIN
+                 INSERT INTO stamp_write VALUES (new.name); END;",
+        )
+        .unwrap();
+    w.write("a", prose("a", 2, 2_000, "two"));
+    assert!(w.rows("SELECT name FROM stamp_write").is_empty());
+    assert_eq!(
+        one(&w, "SELECT message_count FROM session"),
+        json!({"message_count": 2})
+    );
+}
+
+#[test]
 fn a_reopened_fold_reaches_a_renamed_command_in_its_saved_prefix() {
     let mut w = WriterArchive::new();
     w.write("a", bash("a", 1, 1_000, "cargo test -p x", true, "ok"));
@@ -1102,10 +1124,7 @@ fn a_value_computed_from_rows_that_changed_is_not_stored() {
         deriving.join().unwrap();
     });
     w.writer.summarize().unwrap();
-    assert_eq!(
-        state(),
-        (Some(3_000), 2, 0, super::declared().count() as i64)
-    );
+    assert_eq!(state(), (Some(3_000), 2, 0, super::ALL.len() as i64));
 }
 
 #[test]

@@ -121,6 +121,44 @@ fn an_event_selects_one_of_two_retained_statements_in_either_arrival_order() {
     );
 }
 
+#[test]
+fn an_event_can_change_winner_while_an_unselected_source_keeps_its_session() {
+    // All suppliers give the same data and route, so the first input ID
+    // wins. Only the event statements name these sessions.
+    let supplier = |name: &str| {
+        let mut read = batch(name, Route::Live, 0, vec![], &[]);
+        let mut event = stated("shared", 1_000, (0, 10));
+        event.session = Some(sid(name));
+        read.parse[0].output.push_event(event);
+        read.parse[0].output.events[0].id = Some("7".repeat(64));
+        read
+    };
+    let w = test_archive();
+    let sessions = "SELECT s.id, count(e.pk) AS n FROM session s LEFT JOIN event e
+                    ON e.session_pk=s.pk WHERE s.has_transcript=0 GROUP BY s.id ORDER BY s.id";
+    for name in ["b", "c", "a"] {
+        w.store_reading(supplier(name), Some(&SOURCE_RECORD))
+            .unwrap();
+        assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    }
+    assert_eq!(
+        rows(&w, sessions),
+        [
+            json!({"id":"claude-code:a","n":1}),
+            json!({"id":"claude-code:b","n":0}),
+            json!({"id":"claude-code:c","n":0}),
+        ]
+    );
+    replace(&w, batch("a", Route::Live, 0, vec![], &[]));
+    assert_eq!(
+        rows(&w, sessions),
+        [
+            json!({"id":"claude-code:b","n":1}),
+            json!({"id":"claude-code:c","n":0}),
+        ]
+    );
+}
+
 /// Records every write to projections and statements in `event_write`.
 fn record_event_writes(w: &TestArchive) {
     assert!(w.writer.flush().unwrap().errors.is_empty());
