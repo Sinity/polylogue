@@ -253,7 +253,8 @@ fn figures_are_written_whole_with_what_was_rejected() {
     let dir = std::env::temp_dir().join(format!("growth-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let rejected = [("a variant".to_owned(), "it grows".to_owned())];
-    SUM.measure(SMALL, sum).write(&dir, &rejected, &[]);
+    SUM.measure(SMALL, sum)
+        .write(&dir, &["a variant"], &rejected, &[]);
     let names: Vec<_> = std::fs::read_dir(&dir)
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
@@ -261,6 +262,11 @@ fn figures_are_written_whole_with_what_was_rejected() {
     assert_eq!(names, ["sum.json"]);
     let text = std::fs::read(dir.join("sum.json")).unwrap();
     let value: serde_json::Value = serde_json::from_slice(&text).unwrap();
+    assert_eq!(
+        value["controls"]["expected"],
+        serde_json::json!(["a variant"])
+    );
+    assert_eq!(value["costs"][1]["curve"], serde_json::json!([0.0, 0.0]));
     assert_eq!(value["samples"][2]["costs"]["steps"], 1007);
     assert_eq!(value["controls"]["rejected"][0]["why"], "it grows");
     assert_eq!(value["problems"], serde_json::json!([]));
@@ -272,4 +278,27 @@ fn a_run_ends_with_the_largest_size_it_was_given() {
     assert_eq!(sizes_to(1_000), SMALL);
     assert_eq!(sizes_to(3_400), [10, 100, 1_000, 3_400]);
     assert_eq!(sizes_to(100), [10, 100]);
+}
+
+#[test]
+fn the_control_baseline_and_the_requested_run_share_observations() {
+    let calls = std::cell::RefCell::new(Vec::new());
+    let (_, report) = SUM.series(&sizes_to(3400), &|n, work| {
+        calls.borrow_mut().push(n);
+        sum(n, work);
+        if n == 100 {
+            work.answer(&0, &1);
+        }
+    });
+    assert_eq!(calls.into_inner(), [10, 100, 1000, 3400]);
+    assert!(matches!(
+        report.problems.as_slice(),
+        [Problem::WrongAnswer { size: 100, .. }]
+    ));
+    let broken = SUM.measure(SMALL, |n, work| {
+        sum(n, work);
+        work.answer(&0, &1);
+        assert_ne!(n, 100);
+    });
+    assert_eq!(broken.rejected_for(Fails::Answers, &report), None);
 }

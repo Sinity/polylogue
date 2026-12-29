@@ -355,6 +355,13 @@ impl Unit {
         false
     }
 
+    /// What the unit spends while nothing is asked of it for `time`; `None`
+    /// when its main process ends meanwhile.
+    pub fn left_alone(&self, time: Duration) -> Option<Accounting> {
+        let before = self.accounting();
+        (!self.wait_exited(time)).then(|| self.accounting().since(before))
+    }
+
     /// Asks the daemon (`pid`, from its status) to stop as a service
     /// manager would, waits up to `limit`, kills what remains, and returns
     /// the unit's final accounting.
