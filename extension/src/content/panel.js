@@ -112,14 +112,12 @@
 
     const noteSection = element(doc, "section");
     noteSection.append(element(doc, "h3", "", "Note on a selected passage"));
-    const quote = element(doc, "div", "quote", "Select text inside one message to write a note about it.");
+    const quote = element(doc, "div", "quote");
     const body = doc.createElement("textarea");
     body.rows = 4;
     body.setAttribute("aria-label", "Note");
-    body.hidden = true;
     const noteButtons = element(doc, "div", "buttons");
     const saveButton = element(doc, "button", "primary", "Save note");
-    saveButton.disabled = true;
     const openNote = element(doc, "button", "", "Open saved note");
     const openMessage = element(doc, "button", "", "Message and notes");
     openNote.hidden = openMessage.hidden = true;
@@ -127,8 +125,7 @@
     const noteStatus = element(doc, "p", "meta");
     noteStatus.setAttribute("role", "status");
     noteSection.append(quote, body, noteButtons, noteStatus);
-    // Where the page names no message, there is nothing to put a note on.
-    noteSection.hidden = !provider.messageAt;
+    noteSection.hidden = true;
     panel.append(head, noteSection);
 
     const chip = element(doc, "button", "chip");
@@ -221,8 +218,17 @@
 
     function updateSelection() {
       if (saving || shadow.activeElement === body) return;
-      const next = selectionNote(root.getSelection?.(), root.location.href, provider);
-      if (!next) return;
+      const selection = root.getSelection?.();
+      const next = selectionNote(selection, root.location.href, provider);
+      if (!next) {
+        // Opening the panel can collapse the selection. Only a new passage
+        // can displace an empty draft, never a draft being written.
+        if (selection && !selection.isCollapsed && !unsaved()) {
+          note = null;
+          noteSection.hidden = true;
+        }
+        return;
+      }
       // Selecting another passage never discards a note being written.
       if (unsaved()) {
         if (next.quote !== note.quote || next.source.message_id !== note.source.message_id) {
@@ -237,8 +243,7 @@
       draft = null;
       quote.textContent = next.quote;
       body.value = "";
-      body.hidden = false;
-      saveButton.disabled = false;
+      noteSection.hidden = false;
       noteStatus.textContent = "";
     }
 
