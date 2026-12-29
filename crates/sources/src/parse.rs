@@ -43,7 +43,7 @@ pub trait Parser {
     fn flush(&self, _parser_state: &mut Self::ParserState, _out: &mut Output, _finished: bool) {}
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ParseStep {
     pub output: Output,
     pub counts: RecordCounts,

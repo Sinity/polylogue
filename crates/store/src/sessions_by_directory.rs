@@ -84,7 +84,7 @@ pub struct ScopedLiveSession {
 }
 
 /// A Bead whose latest claim under a directory is still open.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenBead {
     pub id: String,
     pub session: String,

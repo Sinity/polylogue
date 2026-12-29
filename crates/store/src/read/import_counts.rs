@@ -3,7 +3,7 @@ use super::*;
 use polylogue_model::chain::Outcomes;
 use std::collections::BTreeSet;
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ImportCounts {
     pub sessions: u64,
     pub documents: u64,

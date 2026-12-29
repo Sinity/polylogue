@@ -40,13 +40,13 @@ impl From<&Schema> for Sample {
         }
     }
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TableChange {
     pub table: String,
     pub before: Option<Table>,
     pub after: Option<Table>,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Diff {
     pub rule_version: u32,
     pub before: Sample,

@@ -8,14 +8,14 @@ use serde::{Deserialize, Serialize};
 
 /// The extension instance `by` takes the oldest queued chat action, while
 /// chat actions are on.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ChatClaim {
     /// The extension instance taking the action
     pub by: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ChatReport {
     /// The chat action
@@ -26,7 +26,7 @@ pub struct ChatReport {
 
 /// The operator's answer to a held turn from the extension's popup: the
 /// same answer as `answer allow|deny` on its web-chat session.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HeldTurnAnswer {
     /// The chat action
@@ -38,7 +38,7 @@ pub struct HeldTurnAnswer {
 }
 
 /// A chat action attachment's bytes, base64.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ChatAttachment {
     /// The chat action
@@ -49,7 +49,7 @@ pub struct ChatAttachment {
 }
 
 /// The extension asks for the running reader's authenticated address.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReaderUrl {
     /// The session whose page to open; without one, the reader's first page
@@ -65,7 +65,7 @@ pub struct ReaderAddress {
 
 /// The extension instance `by` takes the import job it holds or the
 /// oldest waiting one.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ImportJobClaim {
     /// The extension instance taking the job
@@ -81,7 +81,7 @@ pub struct ImportJobClaim {
     pub deferred: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ImportJobReport {
     /// The job
@@ -93,7 +93,7 @@ pub struct ImportJobReport {
 }
 
 /// Asks, without writing, whether `by` still holds the job under this claim.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ImportJobCheck {
     /// The job
@@ -112,7 +112,7 @@ pub struct ImportJobHeld {
 }
 
 /// A report from the current claim. Traversal stays in the browser.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ImportReport {
     pub generation: String,
@@ -124,7 +124,7 @@ pub struct ImportReport {
 
 /// Asks what the archive holds of some of a web chat's conversations (the
 /// session, its message count and when it was last captured).
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Conversations {
     /// The web chat, by the extension's name for it
@@ -135,7 +135,7 @@ pub struct Conversations {
 
 /// A selection in a chat web page saved as the operator's note on that
 /// message. The request ID is the note's idempotency key.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SelectionNote {
     /// The note's text

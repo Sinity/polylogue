@@ -17,7 +17,7 @@ macro_rules! record {
         pub struct $name {$(pub $field: $ty),*}
     };
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub enum ClaimValue {
     Text(String),
@@ -405,7 +405,7 @@ impl Setting {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub enum DecisionValue {
     Text(String),

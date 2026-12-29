@@ -337,15 +337,14 @@ pub struct BackgroundUpdate {
 /// message, so a response that closes after a later user message still
 /// sorts where it opened. `input` is the store's small key for the input,
 /// assigned in the order inputs were first seen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OrderKey {
     pub input: i64,
     pub offset: u64,
 }
 
 /// How one record ended. Every record ends in exactly one.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecordOutcome {
     /// The record became rows: messages, events, links, session facts.
     Used,

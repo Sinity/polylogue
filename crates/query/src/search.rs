@@ -68,7 +68,7 @@ impl SnippetTerms {
 }
 
 /// What the words of a selection search for and how they rank it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Search {
     /// What a ranked row's snippet looks for.
     pub terms: Option<SnippetTerms>,

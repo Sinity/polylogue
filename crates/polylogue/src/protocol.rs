@@ -35,9 +35,9 @@ pub mod complete {
 pub mod embed {
     //! Embedding builds and their previews.
     use schemars::JsonSchema;
-    use serde::{Deserialize, Serialize};
+    use serde::Deserialize;
 
-    #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+    #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
     #[serde(deny_unknown_fields)]
     pub struct Arguments {
         /// A sessions query selecting the work; use | limit N to bound its rows
@@ -51,9 +51,9 @@ pub mod embed {
 pub mod help {
     //! Pages of the language and the full command reference.
     use schemars::JsonSchema;
-    use serde::{Deserialize, Serialize};
+    use serde::Deserialize;
 
-    #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+    #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
     #[serde(deny_unknown_fields)]
     pub struct Arguments {
         /// The language topic or verb to describe
@@ -78,7 +78,7 @@ pub mod input {
     /// Bytes in one answer unless `length` asks for fewer.
     pub const RANGE_BYTES: u64 = 64 * 1024;
 
-    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[derive(Debug, Clone, Deserialize, JsonSchema)]
     #[serde(deny_unknown_fields)]
     pub struct Arguments {
         /// The input's ID: the BLAKE3 of an imported file, or the ID a trace shows. The BLAKE3 of a stored body no input names also reads it
@@ -118,7 +118,7 @@ pub mod pack {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
 
-    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[derive(Debug, Clone, Deserialize, JsonSchema)]
     #[serde(deny_unknown_fields)]
     pub struct Arguments {
         /// The file to write; it must not exist
@@ -148,7 +148,7 @@ pub mod import {
     use schemars::JsonSchema;
     use serde::{Deserialize, Serialize};
 
-    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[derive(Debug, Clone, Deserialize, JsonSchema)]
     #[serde(deny_unknown_fields)]
     pub struct StatusArguments {
         /// BLAKE3 addresses of the imported inputs to check
@@ -256,9 +256,9 @@ pub mod resume {
 pub mod schema {
     //! Schema operations validate the declaration's accepted selection arguments.
     use schemars::JsonSchema;
-    use serde::{Deserialize, Serialize};
+    use serde::Deserialize;
 
-    #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+    #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
     #[serde(deny_unknown_fields)]
     pub struct InferArguments {
         /// One origin (default: all origins)
@@ -284,7 +284,7 @@ pub mod schema {
         pub field: Vec<String>,
     }
 
-    #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+    #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
     #[serde(deny_unknown_fields)]
     pub struct UnreadArguments {
         /// One origin (default: all origins)
@@ -302,7 +302,7 @@ pub mod setting {
     use schemars::JsonSchema;
     use serde::{Deserialize, Serialize};
 
-    #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+    #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
     #[serde(deny_unknown_fields)]
     pub struct Arguments {
         /// The setting; without it, list catalog, defaults, scopes and values

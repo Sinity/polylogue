@@ -979,8 +979,7 @@ impl ReadDocument {
     }
 }
 /// The original ordinal remains meaningful when a view omits earlier blocks.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SourceBlock {
     pub source: Source,
     pub block: Block,

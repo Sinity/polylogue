@@ -6,7 +6,6 @@ use crate::row::{Rows as _, Statement, row};
 use crate::{Reader, Result};
 use polylogue_model::{Block, Document, DocumentId, Json, read::DocumentRawSource};
 use rusqlite::params;
-use serde::Serialize;
 
 use std::ops::ControlFlow;
 
@@ -252,7 +251,7 @@ fn decoded_block(row: DocumentBlockRow) -> Result<Block> {
     Ok(block)
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct DocumentSource {
     pub input: String,
     pub chain: i64,

@@ -5,7 +5,6 @@
 //! and read bodies only for the lines of one page.
 use super::{EntryKey, Expansion, ReadOptions, View, estimate_tokens};
 use crate::{Block, Message, PromptKind, ToolAction, WrittenBy};
-use serde::{Deserialize, Serialize};
 
 mod counts;
 pub use counts::*;
@@ -30,8 +29,7 @@ stored_names! {
 }
 
 /// The context facts an in-place event carries for composition.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Boundary {
     /// Everything before is replaced by the summary that follows.
     Compaction,
@@ -51,22 +49,17 @@ impl Boundary {
 }
 
 /// One index entry. Everything here is known without decoding a body again.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexEntry {
     pub key: EntryKey,
     pub kind: EntryKind,
     pub written_by: WrittenBy,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_kind: Option<PromptKind>,
     /// On the active path: yes, no, or unknown (no marked leaf).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_path: Option<bool>,
     /// A message with more than one stored reply.
-    #[serde(default)]
     pub branch_point: bool,
     /// Milliseconds since the epoch, when the source gave a time.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<i64>,
     /// Estimated tokens of the one-line form.
     pub tokens_line: u64,
@@ -75,33 +68,23 @@ pub struct IndexEntry {
     /// Tells what the entry shows from what it showed before. Two texts can
     /// cost the same tokens, and a cursor holds only while what it passed is
     /// the same. Zero on a message's header.
-    #[serde(skip)]
     pub digest: u32,
     /// Lines of a tool result's output, which the head-and-tail cut removes.
-    #[serde(default)]
     pub output_lines: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<ToolAction>,
     /// The call's target, cut to 120 characters.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     /// The provider call ID of a call or result, for pairing on a page.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call_id: Option<String>,
     /// An event's kind, as stored.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_kind: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boundary: Option<Boundary>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction: Option<crate::CompactionBoundary>,
     /// The provider-reported input of the response that produced a model
     /// message: plain input plus cache reads plus cache writes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_tokens: Option<u64>,
     /// For a microcompaction: the call IDs whose results it removed from
     /// the context.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cleared: Vec<String>,
 }
 impl IndexEntry {

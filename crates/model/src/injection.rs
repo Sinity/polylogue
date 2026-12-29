@@ -42,7 +42,7 @@ pub struct InjectionEvidence {
 
 /// What a producer states it emitted after success. The invocation record is
 /// distinct from a reference into the source transcript; it attributes no Message.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HookContextEmission {
     pub invocation: String,
