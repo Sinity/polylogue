@@ -1463,6 +1463,43 @@ fn replay_waits_for_each_final_file_and_times_only_observed_writes() {
     assert_eq!(delivery.delays, [1.0, 1.5, 2.25]);
 }
 
+/// An append counts as indexed once its own bytes are read, also while a
+/// later one waits, and a file that cannot be read holds nothing back.
+#[test]
+fn the_index_says_through_which_commit_everything_is_read() {
+    let index = rusqlite::Connection::open_in_memory().unwrap();
+    index
+        .execute_batch(
+            "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE stored_chain(input TEXT, chain INTEGER, reads INTEGER, refused INTEGER,
+            failure TEXT, stored INTEGER, seen_to INTEGER, PRIMARY KEY (input, chain));
+        CREATE INDEX stored_chain_unread ON stored_chain(input, chain) WHERE seen_to < stored;
+        ATTACH ':memory:' AS inputs;
+        CREATE TABLE inputs.extent(input TEXT, chain INTEGER, chain_offset INTEGER,
+            length INTEGER, commit_number INTEGER);
+        INSERT INTO meta VALUES ('inputs_commit', '9');
+        INSERT INTO extent VALUES ('a', 1, 0, 10, 5), ('a', 1, 10, 10, 7), ('a', 1, 20, 10, 9),
+            ('refused', 1, 0, 10, 2), ('failed', 1, 0, 10, 3), ('unread', 1, 0, 10, 4);
+        INSERT INTO stored_chain VALUES ('a', 1, 1, 0, '', 30, 10),
+            ('refused', 1, 1, 1, '', 10, 0), ('failed', 1, 1, 0, 'format', 10, 0),
+            ('unread', 1, 0, 0, '', 10, 0);",
+        )
+        .unwrap();
+    let after = |seen: i64| {
+        index
+            .execute(
+                "UPDATE stored_chain SET seen_to = ?1 WHERE input = 'a'",
+                [seen],
+            )
+            .unwrap();
+        appends::read_through(&index).unwrap()
+    };
+    assert_eq!(after(10), 6);
+    assert_eq!(after(20), 8);
+    assert_eq!(after(25), 8);
+    assert_eq!(after(30), 9);
+}
+
 /// A serving run replays on a base or keeps one; it cannot do both, and
 /// a base's index is its own.
 #[test]
@@ -1645,6 +1682,30 @@ fn import_items_and_recorded_discovery_make_one_population() {
         );
     }
     assert_eq!(sample::copy_path("home/a"), "home/a");
+}
+
+#[test]
+fn a_daemon_that_ends_while_left_alone_has_no_idle_cost() {
+    let dir = tempfile::tempdir().unwrap();
+    let left_alone = |script: &str, time| {
+        let unit = unit::Unit::start(
+            "left-alone",
+            &["/bin/sh".into(), "-c".into(), script.into()],
+            &[("PATH".into(), std::env::var_os("PATH").unwrap())],
+            &unit::Limits {
+                inherited: true,
+                ..Default::default()
+            },
+            &dir.path().join("log"),
+            dir.path(),
+        )
+        .unwrap();
+        let spent = unit.left_alone(time);
+        unit.finish(None, std::time::Duration::from_secs(5));
+        spent
+    };
+    assert!(left_alone("exit 0", std::time::Duration::from_secs(20)).is_none());
+    assert!(left_alone("exec sleep 30", std::time::Duration::from_millis(200)).is_some());
 }
 
 #[test]

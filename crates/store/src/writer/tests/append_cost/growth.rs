@@ -429,3 +429,92 @@ fn a_parent_that_goes_on_after_many_resumed_it() {
         }],
     );
 }
+
+/// The prompts `from..to` of `s`, each answering the one before.
+fn chained(from: u64, to: u64) -> Vec<Message> {
+    let mut prompts: Vec<_> = (from..to).flat_map(|n| prompt(n, "a question")).collect();
+    for (n, prompt) in (from..to).zip(&mut prompts) {
+        let before = n.checked_sub(1);
+        prompt.parent = before.map(|n| MessageId::parse(&format!("claude-code:s-p{n}")).unwrap());
+    }
+    prompts
+}
+
+const SHARED: u64 = 5;
+
+/// The session `r{n}`, which goes on from the shared prompts: its file states
+/// them as its own, then one more.
+fn sharing(n: u64) -> (polylogue_model::Session, Vec<Message>) {
+    let name = format!("r{n}");
+    let id = crate::fixture::writer::sid(&name);
+    let mut own = prose(&name, 0, 500_000 + n as i64, "its own question");
+    own[0].parent = Some(MessageId::parse(&format!("claude-code:s-p{}", SHARED - 1)).unwrap());
+    let mut messages: Vec<_> = chained(0, SHARED).into_iter().chain(own).collect();
+    for message in &mut messages {
+        message.session = id.clone();
+    }
+    let session = polylogue_model::Session::new(id, polylogue_model::SessionKind::Main);
+    (session, messages)
+}
+
+/// An archive where `size` sessions state the prompts of `s`, read by a
+/// writer that has only just started.
+fn shared_by(size: u64) -> WriterArchive {
+    crate::activity::enable_writer_profile();
+    let mut w = WriterArchive::new();
+    w.write("s", chained(0, SHARED));
+    // Together: the fixture checks the whole index after each write.
+    w.write_many((0..size).map(sharing).collect());
+    w.writer.summarize().unwrap();
+    w.restart();
+    w
+}
+
+const SHARED_COSTS: &[(&str, Growth)] = &[
+    (STEPS, Growth::Linear),
+    (FOLDED, Growth::Constant),
+    (PAGES, Growth::Linear),
+];
+
+/// Many sessions state the same messages, and no file says where it has them
+/// from. One of the sessions goes on: its prompt composes them all again, and
+/// each asks which of those sessions state its parent. Each shared message is
+/// shown once, so the session reads only its own (docs/sessions.md).
+#[test]
+fn a_prompt_after_messages_that_many_sessions_state() {
+    let run = |size: u64, work: &mut Work, prompts: u64| {
+        let mut w = shared_by(size);
+        let mut before = "claude-code:r0-p0".to_owned();
+        let mut said = vec![before.clone()];
+        count(&mut w, work, |w| {
+            for n in 1..=prompts {
+                let at = 600_000 + n as i64;
+                let mut next = prose("r0", u32::try_from(n).unwrap(), at, "one more question");
+                next[0].parent = Some(MessageId::parse(&before).unwrap());
+                before = next[0].id.to_string();
+                said.push(before.clone());
+                w.write_underived("r0", next);
+            }
+        });
+        let read: Vec<_> = transcript(&w, "r0").into_iter().map(|(id, _)| id).collect();
+        work.answer(&read, &said);
+        let shared = w.rows("SELECT id FROM message WHERE id GLOB 'claude-code:s-p*' ORDER BY id");
+        let once: Vec<_> = (0..SHARED)
+            .map(|n| json!({"id": format!("claude-code:s-p{n}")}))
+            .collect();
+        work.answer(&shared, &once);
+    };
+    Family {
+        name: "writer.shared-messages",
+        size: "sessions that state them",
+        costs: SHARED_COSTS,
+    }
+    .check(
+        |size, work| run(size, work, 1),
+        &[Control {
+            name: "one prompt for every tenth session",
+            fails: Fails::Grows(STEPS),
+            run: &|size, work| run(size, work, size / 10),
+        }],
+    );
+}
