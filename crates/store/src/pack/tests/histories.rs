@@ -94,7 +94,7 @@ impl Copy {
                 let before = &known.chains[newest].reached.last().unwrap().1;
                 let stated = format!("+{from} {} <{before}>", &text[from..]);
                 let change = Appended { from: from as u64 };
-                see(&self.w, input, (path, at), change, text[from..].as_bytes());
+                see(&self.w, input, (path, at), change, &text.as_bytes()[from..]);
                 let fact = Fact::Write(text.clone());
                 let key = self.event(input, at, path, fact, &stated);
                 let chain = &mut self.inputs.get_mut(input).unwrap().chains[newest];
@@ -168,7 +168,6 @@ impl Copy {
 /// One revision or look as the rows of the archive have it.
 #[derive(Debug, Clone)]
 pub(super) struct Physical {
-    id: String,
     sequence: i64,
     input: String,
     at: i64,
@@ -211,7 +210,6 @@ pub(super) fn physical(w: &WriterArchive) -> Vec<Physical> {
                 _ => Fact::Gone,
             };
             Ok(Physical {
-                id: id.to_string(),
                 sequence: id.unqualified().1,
                 input,
                 at: row.get(3)?,
