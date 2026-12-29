@@ -953,6 +953,24 @@ pub fn declarations() -> &'static std::sync::Arc<command_surface::OperationDecla
                         });
                 }
             }
+            // A comparison is one more piece of evidence each time, unlike the
+            // other verdicts of `judge`.
+            declarations
+                .state_request_ids(
+                    "rows",
+                    |arguments| {
+                        !arguments["steps"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|step| {
+                                step["verb"] == "judge"
+                                    && !(step["on"].is_null() && step["seed"].is_null())
+                            })
+                    },
+                    polylogue_store::user_writes::new_request_id,
+                )
+                .expect("the line declares its state writes once");
             for &tool in ToolAccess::ALL {
                 if declared_tools.contains(&tool) {
                     declarations
