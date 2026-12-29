@@ -72,7 +72,6 @@ impl Operation for Line {
         })
     }
     fn run(rows: Rows, call: &Call<'_>) -> Result<Answer<LineAnswer>, Failure> {
-        absent::await_named(&rows, call)?;
         let exact_send = rows
             .steps
             .iter()
@@ -138,6 +137,7 @@ impl Operation for Line {
             return Err(refused_pick());
         }
         check(&rows, &given)?;
+        absent::prioritize(&rows, &given, call)?;
         if picking(&rows) {
             match (&given, rows.steps.as_slice()) {
                 (LineSubject::None, [Step::Resume(step), Step::Pick(_)]) => {

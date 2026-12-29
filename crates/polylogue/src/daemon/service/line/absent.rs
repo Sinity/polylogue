@@ -2,7 +2,7 @@
 mod query;
 
 use super::super::{accepting, wait};
-use super::{Failure, LineSubject, given};
+use super::{Failure, LineSubject};
 use crate::commands::ToolAccess;
 use crate::daemon::handler::Call;
 use crate::protocol::line::Rows;
@@ -15,10 +15,9 @@ const LONGEST: Duration = Duration::from_secs(10);
 /// How often a waiting read looks whether its caller has left.
 const LOOK_EVERY: Duration = Duration::from_millis(100);
 
-/// Has the files of the sessions `rows` names parsed first and, for a line
-/// that only reads, waits for them. No reader is held meanwhile. The line
-/// itself says what is still absent afterwards.
-pub(super) fn await_named(rows: &Rows, call: &Call<'_>) -> Result<(), Failure> {
+/// Promote inputs only after resolving the selection. Hold no reader
+/// while waiting, and let the requested operation report what is missing.
+pub(super) fn prioritize(rows: &Rows, given: &LineSubject, call: &Call<'_>) -> Result<(), Failure> {
     let limit = ReadLimit::current();
     let ask = |files, until| {
         let want = call.daemon.wants.ask(files, |message| {
@@ -38,23 +37,19 @@ pub(super) fn await_named(rows: &Rows, call: &Call<'_>) -> Result<(), Failure> {
             })
         })
     };
-    let named = match given(rows) {
-        Ok(LineSubject::Query(text)) => {
-            let files = query::pending(rows, call, &text)?;
-            if !files.is_empty() {
-                ask(
-                    files,
-                    wait::until(Duration::from_millis(50), limit.as_ref()),
-                )?;
-            }
-            return Ok(());
+    if let Some(text) = given.query() {
+        let files = query::pending(rows, call, text)?;
+        if !files.is_empty() {
+            ask(
+                files,
+                wait::until(Duration::from_millis(50), limit.as_ref()),
+            )?;
         }
-        Ok(LineSubject::Reference(reference)) => vec![reference],
-        Ok(LineSubject::References(references)) => references,
-        // The line itself refuses what cannot be read.
-        Ok(LineSubject::None) | Err(_) => return Ok(()),
-    };
-    let mut sessions: Vec<SessionId> = named
+        return Ok(());
+    }
+    let mut sessions: Vec<SessionId> = given
+        .named_rows()
+        .unwrap_or_default()
         .iter()
         .filter_map(Reference::session)
         .cloned()
