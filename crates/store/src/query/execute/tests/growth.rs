@@ -428,12 +428,15 @@ fn check_tool_period(size: u64, work: &mut Work, change: impl Fn(&mut String)) {
     let selection = "tool_calls where tool:Bash since:2026-05-01 | count";
     let mut program = crate::query::compile(selection, &options()).unwrap();
     change(&mut program.statements.selected);
-    let (rows, steps) = work.measure(|| {
+    let (mut rows, steps) = work.measure(|| {
         crate::fixture::steps(reader.conn().unwrap(), |_| {
             reader.query_rows(&program).unwrap()
         })
     });
     work.count(STEPS, steps);
+    for row in &mut rows {
+        present(&program, row).unwrap();
+    }
     work.answer(&rows, &vec![serde_json::json!({"count": 1})]);
 }
 
