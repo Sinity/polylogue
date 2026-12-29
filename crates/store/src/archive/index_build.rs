@@ -95,6 +95,18 @@ pub(crate) struct IndexFiles {
 }
 
 impl IndexFiles {
+    /// Keep the source generation pinned, but never look up a transient
+    /// composition's row numbers in the installed index's caches.
+    pub(crate) fn isolated(&self) -> Result<Arc<Self>> {
+        Ok(Arc::new(Self {
+            path: self.path.clone(),
+            identity: self.identity,
+            summaries: Default::default(),
+            resident: Default::default(),
+            _pin: self._pin.try_clone()?,
+        }))
+    }
+
     /// Makes the built index, its text entries and content synced before
     /// changing the selector. A SQLite checkpoint may be copying a WAL into
     /// its database, so sync both files and let SQLite order that copy.

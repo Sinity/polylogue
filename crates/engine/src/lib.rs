@@ -25,6 +25,8 @@ mod growth;
 mod local_files;
 mod new_index;
 mod parse;
+pub use parse::replay_transcript;
+const DEFAULT_CHUNK: u64 = 16 << 20;
 mod pool;
 mod read;
 mod repo_lookup;
@@ -384,7 +386,7 @@ impl Config {
             bytes_in_flight: polylogue_store::memory::PARSE_IN_FLIGHT,
             machine,
             host,
-            chunk: 16 << 20,
+            chunk: DEFAULT_CHUNK,
             live_every: Duration::from_secs(2),
             capture_stall_after: STALLED_AFTER,
             captures: true,

@@ -13,6 +13,14 @@ pub(super) struct Services {
 }
 
 impl ReadServices for Services {
+    fn replay_transcript<'a>(
+        &self,
+        _: &'a Reader<'_>,
+        _: polylogue_store::read::TranscriptCaptures,
+    ) -> Result<(Reader<'a>, Vec<String>), Error> {
+        panic!("this fixture has no capture parser")
+    }
+
     fn requests(&self) -> &polylogue_model::user::RequestMetadata {
         &self.requests
     }
