@@ -4,7 +4,7 @@ use super::ReadError;
 use crate::{BlockKind, Message, PromptKind, Role};
 use serde::{Deserialize, Serialize};
 
-/// The moment a reading's annotations and pages are taken at: an exact local
+/// The cutoff for a transcript, its annotations or a page: an exact local
 /// archive position or a time. The wire form is one string.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -195,7 +195,7 @@ pub struct ReadOptions {
     /// Include stored embeddings of selected prose in a directory bundle
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub with_vectors: bool,
-    /// Annotations and pages as they stood at this time or position
+    /// Physical session transcripts, annotations and pages as captured or authored by this time or position
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<String>")]
     pub at: Option<ReadAt>,

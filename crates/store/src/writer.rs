@@ -92,6 +92,8 @@ mod log_copy;
 pub(crate) mod parses;
 mod recompute;
 pub(crate) mod rows;
+mod transcript_replay;
+pub use transcript_replay::TranscriptReplay;
 mod schedule;
 mod search;
 pub(crate) mod session_rows;
@@ -2334,6 +2336,11 @@ impl IndexWriterThread {
                             &b.source,
                             p,
                             rows::AppendWrite {
+                                latest_revision: crate::parse_state::latest_revision(
+                                    archive,
+                                    &b.source.input.id,
+                                    *chain,
+                                )?,
                                 chain: *chain,
                                 source_commit: &source_commit,
                                 inputs: archive,

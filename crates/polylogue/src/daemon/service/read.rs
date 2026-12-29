@@ -11,6 +11,20 @@ use polylogue_store::{Reader, WriterSender};
 use std::sync::Arc;
 
 impl ReadServices for Daemon {
+    fn replay_transcript<'a>(
+        &self,
+        source: &'a Reader<'_>,
+        captures: Vec<polylogue_store::read::TranscriptCapture>,
+    ) -> Result<Reader<'a>, Error> {
+        use polylogue_engine::EngineError;
+        polylogue_engine::replay_transcript(source, captures).map_err(|error| match error {
+            EngineError::Store(error) => Error::Store(error),
+            EngineError::Stopped => Error::Store(polylogue_store::StoreError::Stopped),
+            EngineError::Chain(failure) => Error::NotYetAvailable(failure.to_string()),
+            other => Error::Io(other.to_string()),
+        })
+    }
+
     fn assess_method(
         &self,
         reader: &Reader<'_>,

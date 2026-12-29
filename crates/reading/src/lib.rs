@@ -198,6 +198,14 @@ fn resolve_start(
 }
 
 pub trait ReadServices {
+    /// Parse the selected bytes into a disposable transcript with the same
+    /// parser and composition rules as the installed index.
+    fn replay_transcript<'a>(
+        &self,
+        source: &'a Reader<'_>,
+        captures: Vec<polylogue_store::read::TranscriptCapture>,
+    ) -> Result<Reader<'a>, Error>;
+
     fn assess_method(
         &self,
         _reader: &Reader<'_>,
