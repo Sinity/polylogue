@@ -203,8 +203,11 @@ fn authenticated_retired_context_and_changed_definitions_refuse_continuation() {
             .code(),
         "invalid_query"
     );
-    for compiler in ["shared-query-v1", "shared-query-v2"] {
+    for compiler in ["shared-query-v1", "shared-query-v2", "shared-query-v6"] {
         let mut retired = continuation.clone();
+        if compiler == "shared-query-v6" {
+            retired.after.values.pop().unwrap();
+        }
         retired
             .context
             .versions

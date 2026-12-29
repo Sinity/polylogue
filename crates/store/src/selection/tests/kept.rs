@@ -12,6 +12,55 @@ fn answer(f: &WriterArchive, text: &str) -> Vec<Value> {
 }
 
 #[test]
+fn membership_distinguishes_an_absent_branch_from_a_recorded_one() {
+    use crate::fixture::writer::link;
+    use polylogue_model::{LinkKind, MessageId};
+    let mut f = WriterArchive::new();
+    let plain = link(LinkKind::Resume, "test:parent", "test:child");
+    let mut branched = plain.clone();
+    branched.branch_point = Some(MessageId::parse("test:cut").unwrap());
+    f.links = vec![plain, branched];
+    f.write_session(
+        session_of("test:child"),
+        vec![said(
+            "test:child",
+            "test:m",
+            Role::User,
+            Some(1),
+            Some("resume"),
+        )],
+    );
+    let key = json!(["test:parent", "test:child", "resume", null, null, null]);
+    f.keep_result(
+        "plain",
+        "session_links",
+        &json!({
+            "unit":"session_links", "shape":"rows", "columns":[{"name":"child","kind":"text"}],
+            "rows":[{"child":"test:child"}], "identities":[key]
+        })
+        .to_string(),
+    );
+    let pool = f.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    for (condition, branch) in [
+        ("in:result:plain", Value::Null),
+        ("NOT in:result:plain", json!("test:cut")),
+    ] {
+        let query = reader
+            .prepare_query_selection(&format!("session_links where {condition}"), &options())
+            .unwrap();
+        let rows = all_rows(&reader, &query);
+        assert_eq!(rows.len(), 1, "{condition}");
+        let Some(RowIdentity::Entity { key: found, .. }) = &rows[0].identity else {
+            panic!("missing link identity")
+        };
+        let mut expected = key.clone();
+        expected[4] = branch;
+        assert_eq!(json!(found), expected, "{condition}");
+    }
+}
+
+#[test]
 fn kept_stages_use_captured_values_after_rows_change() {
     let mut f = fixture();
     let body = {

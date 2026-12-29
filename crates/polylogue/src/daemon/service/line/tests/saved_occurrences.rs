@@ -58,8 +58,44 @@ fn identical_repeated_references_have_no_moves() {
     let input = json!({"references":[SECOND, FIRST, SECOND]});
     let a = save(&d, "before", input.clone());
     let b = save(&d, "after", input);
+    assert_no_changes(&d, &b, &a);
+}
+
+#[test]
+fn the_join_order_does_not_depend_on_the_saved_order_of_different_matches() {
+    let d = two_sessions();
+    let joined = |name, refs| {
+        let saved = save(&d, name, json!({"references":refs}));
+        format!("sessions | join ({saved}) on id = id")
+    };
+    let a = joined("before", [FIRST, SECOND]);
+    let b = joined("after", [SECOND, FIRST]);
+    assert_no_changes(&d, &b, &a);
+}
+
+#[test]
+fn distinct_removes_repeated_pairs() {
+    let d = two_sessions();
+    let query = joined(&d);
+    assert_eq!(
+        listing_value(&d, &format!("{query} | distinct | fields id"))["rows"],
+        json!([{"id":"claude-code:s2"}])
+    );
+}
+
+#[test]
+fn distinct_removes_repeated_saved_sessions() {
+    let d = two_sessions();
+    let saved = save(&d, "repeat", json!({"references":[SECOND, SECOND]}));
+    assert_eq!(
+        listing_value(&d, &format!("{saved} | distinct | fields id"))["rows"],
+        json!([{"id":"claude-code:s2"}])
+    );
+}
+
+fn assert_no_changes(d: &TestDaemon, b: &str, a: &str) {
     let answer = line(
-        &d,
+        d,
         "compare",
         json!({"selection":format!("{b} | diff ({a})")}),
     );
