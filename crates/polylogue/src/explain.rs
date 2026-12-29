@@ -184,8 +184,12 @@ pub(crate) fn page(
             {
                 return Ok(help);
             }
+            if arguments.unit.is_none() && Unit::from_name(topic).is_some() {
+                return declarations("fields", Some(topic), arguments.page_size, cursor)
+                    .map_err(Failure::bad_request);
+            }
             return Err(Failure::bad_value(format!(
-                "help {topic}: no such topic, verb or command; topics: query, units, fields, transforms, views, capabilities, origins, settings, channels, derived, kinds, saved, keys"
+                "help {topic}: no such topic, unit, verb or command; topics: query, units, fields, transforms, views, capabilities, origins, settings, channels, derived, kinds, saved, keys"
             )));
         }
     };

@@ -193,6 +193,11 @@ fn shared_tree_keeps_boolean_modes_values_and_spans() {
 
 #[test]
 fn compact_comparisons_and_unknown_fields_have_executable_corrections() {
+    for text in ["calls where tool:Bash", "tool_calls where name:Bash"] {
+        let error = parse(text).unwrap_err();
+        assert_eq!(error.suggestion(), Some("tool_calls where tool:Bash"));
+        parse(error.suggestion().unwrap()).unwrap();
+    }
     for (text, correction, code, expected) in [
         (
             "messages:>=10",

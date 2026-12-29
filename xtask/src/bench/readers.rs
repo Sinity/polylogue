@@ -596,6 +596,14 @@ fn fixed_probes() -> Vec<Probe> {
         ),
         search("tool calls by tool", "tool_calls | group by tool | count"),
         search(
+            "calls by tool prefix in the last month",
+            r#"tool_calls where glob(tool, "mcp__sinex*") = true since:30d | group by tool | count | limit 40"#,
+        ),
+        search(
+            "calls to one MCP server in the last month",
+            "tool_calls where mcp_server:sinex since:30d | group by tool | count | limit 40",
+        ),
+        search(
             "calls whose command holds a word",
             "tool_calls where command:git | limit 20",
         ),

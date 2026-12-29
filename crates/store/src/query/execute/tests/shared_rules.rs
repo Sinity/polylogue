@@ -661,6 +661,57 @@ fn substring_units_read_prefixes_and_phrases_by_words() {
 }
 
 #[test]
+fn a_tool_window_uses_the_result_time_even_when_the_call_began_earlier() {
+    use crate::fixture::query_archives::call_block;
+    let id = "test:monthly";
+    let call = |key: &str, name: &str, at| {
+        message_in(
+            id,
+            &format!("test:{key}"),
+            Role::Assistant,
+            at,
+            vec![call_block(key, name, None, None)],
+        )
+    };
+    let f = archive_of(vec![(
+        id,
+        vec![
+            call("before", "mcp__demo__list", 1000),
+            call("overlap", "mcp__demo__list", 2000),
+            message_in(
+                id,
+                "test:result",
+                Role::User,
+                6000,
+                vec![result_block("overlap", ToolOutcome::Ok, "ok")],
+            ),
+            call("after", "mcp__demo__list", 7000),
+            call("another", "mcp__other__list", 8000),
+        ],
+    )]);
+    let pool = f.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    for tool in [
+        r#"glob(tool, "mcp__demo*") = true"#,
+        "mcp_server:demo",
+        "tool:mcp__demo__list",
+    ] {
+        let base = format!("tool_calls where {tool} since:1970-01-01T00:00:05Z");
+        let grouped = |extra: &str| {
+            group_rows(
+                &reader,
+                &format!("{base} {extra} | group by tool | count | limit 40"),
+            )
+        };
+        assert_eq!(
+            grouped(""),
+            [serde_json::json!({"tool":"mcp__demo__list","count":2})]
+        );
+        assert_eq!(grouped(""), grouped("idx >= 0"));
+    }
+}
+
+#[test]
 fn a_tool_call_without_a_name_has_no_tool() {
     let calls = [None, Some("unknown")]
         .into_iter()
@@ -871,9 +922,16 @@ fn grouped_calls_match_the_rows_through_visibility_replacement_and_pending_work(
                     "where tool:Bash origin:claude-code",
                 ),
             ] {
+                // A condition on the call block position always reads individual calls.
+                let scan = format!("{ordinary} idx >= 0");
+                assert_eq!(
+                    groups(ordinary, transform),
+                    groups(&scan, transform),
+                    "{ordinary} | {transform}"
+                );
                 assert_eq!(
                     groups(fast, transform),
-                    groups(ordinary, transform),
+                    groups(&scan, transform),
                     "{fast} | {transform}"
                 );
             }

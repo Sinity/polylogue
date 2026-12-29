@@ -51,6 +51,8 @@ fn on_session(filter: &Filter) -> bool {
 /// The default call population in selected sessions, optionally failures only.
 pub(super) struct CallCount<'q> {
     sessions: Vec<&'q Filter>,
+    tools: Vec<&'q Filter>,
+    window: Vec<&'q Filter>,
     failures: bool,
     visible: bool,
     keys: Option<&'q [query_language::ast::Column]>,
@@ -81,7 +83,30 @@ impl Compiler<'_> {
             .conjuncts()
             .into_iter()
             .partition(|filter| failed_calls(filter));
-        if !sessions.iter().all(|filter| on_session(filter)) {
+        let (tools, rest): (Vec<_>, Vec<_>) = sessions.into_iter().partition(|term| match term {
+            Filter::Field(FieldTest {
+                field: FieldId::ToolCallsTool | FieldId::ToolCallsMcpServer,
+                ..
+            }) => true,
+            Filter::Scalar { predicate, .. } => {
+                !predicate.reads(&mut |name| !matches!(name, "tool" | "mcp_server"))
+            }
+            _ => false,
+        });
+        let (window, sessions): (Vec<_>, Vec<_>) = rest.into_iter().partition(|term| {
+            matches!(
+                term,
+                Filter::Field(FieldTest {
+                    field: FieldId::ToolCallsSince | FieldId::ToolCallsUntil,
+                    test: Test::Time(TimeTest::Within(_)),
+                    ..
+                })
+            )
+        });
+        // The ordinary time index leads when no tool keys can rule out a session.
+        if (!window.is_empty() && tools.is_empty())
+            || !sessions.iter().all(|filter| on_session(filter))
+        {
             return None;
         }
         let (keys, aggregates, at) = match transforms {
@@ -103,6 +128,8 @@ impl Compiler<'_> {
         }
         Some(CallCount {
             sessions,
+            tools,
+            window,
             failures: !errors.is_empty(),
             visible,
             keys,
@@ -132,6 +159,27 @@ impl Compiler<'_> {
                 LoweringContext::plain(false),
             )?);
         }
+        let call = RowContext::plain(Unit::ToolCalls);
+        let lower = |compiler: &mut Self, filters: &[&Filter]| {
+            if filters.is_empty() {
+                Ok("1".to_owned())
+            } else {
+                compiler.lower_conjuncts(filters, &call, LoweringContext::plain(false))
+            }
+        };
+        let tool = lower(self, &counting.tools)?;
+        let time = lower(self, &counting.window)?;
+        // A whole-session count proves absence even for a shorter period.
+        // On a hit, check the actual call and its result message: the start
+        // alone cannot tell whether a call overlaps the requested window.
+        let (totals, individual) = if counting.window.is_empty() {
+            ("SELECT * FROM matching UNION ALL", "NOT s.ready")
+        } else {
+            (
+                "",
+                "NOT s.ready OR s._session IN (SELECT _session FROM matching)",
+            )
+        };
         let restrict = if counting.failures {
             " WHERE outcome='error'"
         } else {
@@ -142,16 +190,19 @@ impl Compiler<'_> {
                 SELECT {s}.pk AS _session, {s}.tool_counts AS counts, {s}.live_facts,
                        ({current} AND json_extract({s}.live_facts,'$.open_call.call_id') IS NULL) AS ready
                 FROM session {s} WHERE {where_shown}
-             ), calls AS (
+             ), matching AS (
+                SELECT * FROM (
                 SELECT s._session, json_extract(entry.value,'$[0]') AS tool,
                        nullif(json_extract(entry.value,'$[1]'),'unknown') AS outcome,
                        json_extract(entry.value,'$[2]') AS _count
                 FROM shown s CROSS JOIN json_each(s.counts) entry WHERE s.ready
-                UNION ALL
-                SELECT s._session, t.tool, {outcome}, 1
+                ) t WHERE {tool}
+             ), calls AS (
+                {totals}
+                SELECT s._session, t.tool, {outcome} AS outcome, 1 AS _count
                 FROM shown s CROSS JOIN tool_call t ON t.session_pk=s._session
-                JOIN block b ON b.pk=t.call_block_pk JOIN message m ON m.pk=b.message_pk
-                WHERE NOT s.ready AND {own} AND {counted}
+                CROSS JOIN block b ON b.pk=t.call_block_pk CROSS JOIN message m ON m.pk=b.message_pk
+                WHERE ({individual}) AND {tool} AND {time} AND {own} AND {counted}
              ) SELECT * FROM calls{restrict}",
             current = crate::session_sql::current(s, "tool_counts"),
             where_shown = and_all(&conditions),
