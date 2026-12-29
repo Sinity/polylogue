@@ -1458,3 +1458,80 @@ fn status_counts_no_file_without_a_reader_in_the_example_archive() {
     assert_eq!(files.total(FileState::NoReader), 0, "{files:?}");
     assert_eq!(files.total(FileState::UnknownOrigin), 0, "{files:?}");
 }
+
+/// Three parses of one input: the first still contributes a distinct
+/// message and the middle one is covered in full. A kept file has no
+/// parse. Check coverage and counts on the same snapshot, including after
+/// the index has been rebuilt from these originals.
+#[test]
+fn complete_coverage_counts_shown_rows_once_across_rewrites_and_a_kept_file() {
+    use polylogue_store::read::FileState;
+    let home = ClaudeHome::new();
+    let shared = claude_user("same", "history", "shared");
+    let path = home.file("history.jsonl");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let side = home.home.join(".codex/shell_snapshots");
+    std::fs::create_dir_all(&side).unwrap();
+    std::fs::write(side.join("snapshot.sh"), b"kept without a parser\n").unwrap();
+    let check = |engine: &crate::Engine| {
+        polylogue_store::fixture::assert_figures(engine.archive.paths());
+        let reader = engine.reads.reader().unwrap();
+        let status = reader.status().unwrap();
+        let files = reader.file_counts(&crate::parser_contracts()).unwrap();
+        assert_eq!(files.total(FileState::Read), 3, "{files:?}");
+        assert_eq!(files.total(FileState::Side), 1, "{files:?}");
+        assert!(
+            reader
+                .status_missing(&files, Some(status.summaries_pending))
+                .unwrap()
+                .is_empty()
+        );
+        let shown = reader
+            .messages(
+                &polylogue_model::SessionId::parse("claude-code:history").unwrap(),
+                false,
+            )
+            .unwrap();
+        let mut texts: Vec<_> = shown
+            .iter()
+            .map(|message| message.blocks[0].text().unwrap())
+            .collect();
+        texts.sort();
+        assert_eq!(texts, ["latest", "older only", "shared"]);
+        let totals = status.totals.unwrap();
+        assert_eq!(
+            (status.sessions, totals.messages, totals.tool_calls),
+            (1, shown.len() as u64, 0)
+        );
+        let summaries = reader
+            .query(
+                "SELECT message_count,human_prompt_count,tool_call_count,error_count FROM session",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            summaries,
+            [
+                serde_json::json!({"message_count":3,"human_prompt_count":3,"tool_call_count":0,"error_count":0})
+            ]
+        );
+    };
+    {
+        let (mut engine, _lock) = crate::import::tests::engine(&home, 1024);
+        for bytes in [
+            claude_user("older", "history", "older only") + &shared,
+            shared.clone(),
+            claude_user("latest", "history", "latest") + &shared,
+        ] {
+            std::fs::write(&path, bytes).unwrap();
+            let pass = engine.run_until_idle().unwrap();
+            assert!(pass.errors.is_empty(), "{pass:?}");
+        }
+        check(&engine);
+    }
+    polylogue_testkit::delete_index(&home.root);
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 1024);
+    let pass = engine.run_until_idle().unwrap();
+    assert!(pass.errors.is_empty(), "{pass:?}");
+    check(&engine);
+}

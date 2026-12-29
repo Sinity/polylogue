@@ -125,29 +125,55 @@ impl<'a, 'c> FillStep<'a, 'c> {
     /// Composes every link and document and settles every session, once
     /// all messages and events are composed.
     pub(in crate::writer) fn sessions(&mut self) -> Result<()> {
+        // A binding with competing claims names the original ID on
+        // every row. Deduplicate after binding, as for an incremental edit.
+        self.each(
+            "SELECT DISTINCT
+                 coalesce((SELECT session_id FROM session_binding WHERE alias=l.parent_id LIMIT 1), l.parent_id),
+                 coalesce((SELECT session_id FROM session_binding WHERE alias=l.child_id LIMIT 1), l.child_id),
+                 l.kind, l.reason
+             FROM link_parse l ORDER BY 1,2,3,4",
+            |work, row| work.compose_relation(links::RelationKey::try_from(row)?),
+        )?;
+        self.each(
+            "SELECT DISTINCT document_id FROM document_parse",
+            |work, row| work.compose_document(&row.get::<_, String>(0)?),
+        )?;
+        // Settlement can insert and remove sessions. Freeze the population
+        // before writing, including unbound names whose old rows may go.
+        self.each(
+            "WITH stated(id) AS MATERIALIZED (
+                 SELECT session_id FROM session_parse UNION SELECT session_id FROM message_parse
+                 UNION SELECT session_id FROM event_parse WHERE session_id IS NOT NULL
+                 UNION SELECT id FROM session
+             )
+             SELECT id FROM stated
+             UNION SELECT b.session_id FROM session_binding b JOIN stated s ON s.id=b.alias
+             ORDER BY 1",
+            |work, row| work.settle_session(&row.get::<_, String>(0)?),
+        )
+    }
+
+    /// The distinct keys can spill to SQLite's temporary files. Keep only
+    /// one range of lookups in the reducer, in the same writer transaction.
+    fn each(
+        &mut self,
+        sql: &str,
+        mut write: impl FnMut(&mut CompositionWork<'a, 'c>, &rusqlite::Row<'_>) -> Result<()>,
+    ) -> Result<()> {
         let work = &mut self.0;
         let tx = work.tx();
-        let named = |sql: &str| -> Result<Vec<String>> {
-            Ok(tx
-                .prepare(sql)?
-                .query_map([], |row| row.get(0))?
-                .collect::<rusqlite::Result<_>>()?)
-        };
-        work.compose_every_link()?;
-        for document in named("SELECT DISTINCT document_id FROM document_parse")? {
-            work.compose_document(&document)?;
-        }
-        let mut sessions = BTreeSet::new();
-        for stated in named(
-            "SELECT session_id FROM session_parse UNION SELECT session_id FROM message_parse
-             UNION SELECT session_id FROM event_parse WHERE session_id IS NOT NULL
-             UNION SELECT id FROM session",
-        )? {
-            sessions.insert(work.reducer.ids.session(&stated)?);
-            sessions.insert(stated);
-        }
-        for session in sessions {
-            work.settle_session(&session)?;
+        let mut statement = tx.prepare(sql)?;
+        let mut keys = statement.query([])?;
+        let mut left = RANGE;
+        while let Some(row) = keys.next()? {
+            if left == 0 {
+                work.reducer = Reducer::new(tx, work.context.changes.records_rows());
+                work.sessions.clear();
+                left = RANGE;
+            }
+            write(work, row)?;
+            left -= 1;
         }
         Ok(())
     }

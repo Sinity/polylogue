@@ -21,7 +21,16 @@ const LINES: &str = "SELECT count(*) FROM transcript_line";
 #[test]
 fn a_fill_stopped_halfway_ends_with_the_rows_of_a_served_index() {
     let write = |w: &mut WriterArchive, names: &[&str]| {
-        for session in ["s", "t"] {
+        // More sessions and distinct relations than a test range. A
+        // repeated parent names the same relation in both steps.
+        for session in ["s", "t", "u", "v", "w"] {
+            if session != "s" {
+                w.links.push(crate::fixture::writer::link(
+                    polylogue_model::LinkKind::Spawn,
+                    "claude-code:s",
+                    &format!("claude-code:{session}"),
+                ));
+            }
             let messages = names
                 .iter()
                 .enumerate()

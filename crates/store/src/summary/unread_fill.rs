@@ -131,12 +131,14 @@ pub(crate) fn finish(tx: &Connection) -> Result<()> {
         return Ok(());
     }
     let started = std::time::Instant::now();
-    let sessions: Vec<i64> = tx
-        .prepare("SELECT pk FROM session")?
-        .query_map([], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    for &pk in &sessions {
-        super::publish_marks(tx, pk)?;
+    // Publishing marks changes messages and events, never the session keys.
+    let mut sessions = 0u64;
+    {
+        let mut statement = tx.prepare("SELECT pk FROM session ORDER BY pk")?;
+        for pk in statement.query_map([], |row| row.get::<_, i64>(0))? {
+            super::publish_marks(tx, pk?)?;
+            sessions += 1;
+        }
     }
     let counter = crate::archive::bump_counter(tx)?;
     tx.execute("UPDATE session SET commit_number = ?1", [counter])?;
@@ -162,7 +164,7 @@ pub(crate) fn finish(tx: &Connection) -> Result<()> {
     crate::log!(
         info,
         "writer: the ended fill marked {} sessions in {:.3} s",
-        sessions.len(),
+        sessions,
         started.elapsed().as_secs_f64()
     );
     Ok(())
