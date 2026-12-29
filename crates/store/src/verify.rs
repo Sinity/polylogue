@@ -112,10 +112,13 @@ row! {
          FROM inputs.revision r
          WHERE NOT EXISTS (SELECT 1 FROM inputs.chain c WHERE c.input=r.input AND c.number=r.chain)
          UNION ALL
-         SELECT lower(hex(c.hash)), 'incomplete container membership'
+         -- `member_count` is the file's own count. An import records the
+         -- members it read, which can be fewer.
+         SELECT lower(hex(c.hash)), 'members the container cannot have, or none'
          FROM inputs.container c LEFT JOIN inputs.container_member m ON m.container=c.hash
          GROUP BY c.hash
-         HAVING count(m.position) <> c.member_count OR min(m.position) < 0 OR max(m.position) >= c.member_count
+         HAVING (count(m.position) = 0 AND c.member_count > 0) OR count(m.position) > c.member_count
+             OR min(m.position) < 0 OR max(m.position) >= c.member_count
          ORDER BY subject";
         const UNCOVERED_REVISIONS = "WITH coverage AS (
             SELECT input, chain, max(chain_offset + length) AS end_offset FROM inputs.extent GROUP BY input, chain

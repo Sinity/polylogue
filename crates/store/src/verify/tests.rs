@@ -725,3 +725,31 @@ fn an_unreadable_catalogue_or_identity_is_an_incomplete_restore() {
         );
     }
 }
+
+/// An import records the members of a container that it read: a symbolic link
+/// in a tar is counted by the file and has no row.
+#[test]
+fn a_container_can_have_more_members_than_were_read() {
+    let stored = two_inputs();
+    let inputs = stored.archive.paths().inputs_db();
+    let change = |sql: &str| {
+        let db = crate::archive::open_write(&inputs, 1).unwrap();
+        db.execute_batch(sql).unwrap();
+    };
+    change(
+        "INSERT INTO container(hash, format, length, member_count, commit_number)
+             VALUES (zeroblob(32), 'tar', 9, 5, 1);
+         INSERT INTO container_member(container, position, kind, path_bytes, commit_number)
+             VALUES (zeroblob(32), 1, 'file', x'61', 1), (zeroblob(32), 4, 'file', x'62', 1);",
+    );
+    assert_eq!(stored.verify(None).problems, []);
+    for damage in [
+        "UPDATE container_member SET position = 5 WHERE position = 4",
+        "DELETE FROM container_member",
+    ] {
+        change(damage);
+        let problems = stored.verify(None).problems;
+        assert_eq!(problems.len(), 1, "{damage}: {problems:?}");
+        assert_eq!(problems[0].subject, "00".repeat(32));
+    }
+}
