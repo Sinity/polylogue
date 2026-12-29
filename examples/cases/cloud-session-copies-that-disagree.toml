@@ -1,0 +1,66 @@
+about = "Of two copies that hold the output of a command at different lengths, the longer one is shown, and each command once"
+
+# Each copy has one of the two outputs whole, so neither copy is the better one.
+
+[[file]]
+name = "first copy"
+at = ".local/state/polylogue/cloud/snapshots/claude/session_01SyntheticTeleport017/20260304T090000Z-000000000001.jsonl"
+json_lines = [
+  { type = "user", uuid = "v1", sessionId = "77aa0000-0000-4000-8000-000000000017", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:01.000Z", remoteSourced = true, message = { role = "user", content = "Read the config file." } },
+  { type = "attachment", uuid = "v0", parentUuid = "v1", sessionId = "77aa0000-0000-4000-8000-000000000017", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:01.100Z", remoteSourced = true, attachment = { type = "remote_session_change", url = "https://claude.ai/code/session_01SyntheticTeleport017" } },
+  { type = "assistant", uuid = "v2", parentUuid = "v0", sessionId = "77aa0000-0000-4000-8000-000000000017", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:05.000Z", remoteSourced = true, message = { id = "msg_v1", role = "assistant", model = "claude-opus-4-1", content = [{ type = "tool_use", id = "toolu_v1", name = "Bash", input = { command = "ls" } }], usage = { input_tokens = 10, output_tokens = 1 } } },
+  { type = "user", uuid = "v3", parentUuid = "v2", sessionId = "77aa0000-0000-4000-8000-000000000017", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:06.000Z", remoteSourced = true, message = { role = "user", content = [{ type = "tool_result", tool_use_id = "toolu_v1", content = "demo.toml\nnotes.md\nsrc" }] } },
+  { type = "assistant", uuid = "v4", parentUuid = "v3", sessionId = "77aa0000-0000-4000-8000-000000000017", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:08.000Z", remoteSourced = true, message = { id = "msg_v2", role = "assistant", model = "claude-opus-4-1", content = [{ type = "tool_use", id = "toolu_v2", name = "Bash", input = { command = "cat demo.toml" } }], usage = { input_tokens = 10, output_tokens = 1 } } },
+  { type = "user", uuid = "v5", parentUuid = "v4", sessionId = "77aa0000-0000-4000-8000-000000000017", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:09.000Z", remoteSourced = true, message = { role = "user", content = [{ type = "tool_result", tool_use_id = "toolu_v2", content = "[demo]" }] } },
+]
+
+[[file]]
+name = "first copy, described"
+describes = { record = "first copy", retrieved_at = "2026-03-04T09:00:00Z" }
+
+[[file]]
+name = "second copy"
+at = ".local/state/polylogue/cloud/snapshots/claude/session_01SyntheticTeleport017/20260304T100000Z-000000000002.jsonl"
+json_lines = [
+  { type = "user", uuid = "v1", sessionId = "22bb0000-0000-4000-8000-000000000017", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:01.000Z", remoteSourced = true, message = { role = "user", content = "Read the config file." } },
+  { type = "attachment", uuid = "v0", parentUuid = "v1", sessionId = "22bb0000-0000-4000-8000-000000000017", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:01.100Z", remoteSourced = true, attachment = { type = "remote_session_change", url = "https://claude.ai/code/session_01SyntheticTeleport017" } },
+  { type = "assistant", uuid = "v2", parentUuid = "v0", sessionId = "22bb0000-0000-4000-8000-000000000017", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:05.000Z", remoteSourced = true, message = { id = "msg_v1", role = "assistant", model = "claude-opus-4-1", content = [{ type = "tool_use", id = "toolu_v1", name = "Bash", input = { command = "ls" } }], usage = { input_tokens = 10, output_tokens = 1 } } },
+  { type = "user", uuid = "v3", parentUuid = "v2", sessionId = "22bb0000-0000-4000-8000-000000000017", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:06.000Z", remoteSourced = true, message = { role = "user", content = [{ type = "tool_result", tool_use_id = "toolu_v1", content = "demo.toml" }] } },
+  { type = "assistant", uuid = "v4", parentUuid = "v3", sessionId = "22bb0000-0000-4000-8000-000000000017", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:08.000Z", remoteSourced = true, message = { id = "msg_v2", role = "assistant", model = "claude-opus-4-1", content = [{ type = "tool_use", id = "toolu_v2", name = "Bash", input = { command = "cat demo.toml" } }], usage = { input_tokens = 10, output_tokens = 1 } } },
+  { type = "user", uuid = "v5", parentUuid = "v4", sessionId = "22bb0000-0000-4000-8000-000000000017", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:09.000Z", remoteSourced = true, message = { role = "user", content = [{ type = "tool_result", tool_use_id = "toolu_v2", content = "[demo]\nname = \"demo\"\nlevel = 3" }] } },
+]
+
+[[file]]
+name = "second copy, described"
+describes = { record = "second copy", retrieved_at = "2026-03-04T10:00:00Z" }
+
+[[way]]
+name = "the first copy first"
+steps = [
+  { write = { file = "first copy" } }, { write = { file = "first copy, described" } }, "store",
+  { write = { file = "second copy" } }, { write = { file = "second copy, described" } }, "store",
+]
+
+[[way]]
+name = "the second copy first"
+steps = [
+  { write = { file = "second copy" } }, { write = { file = "second copy, described" } }, "store",
+  { write = { file = "first copy" } }, { write = { file = "first copy, described" } }, "store",
+]
+
+[facts]
+sessions = ["claude-code:session_01SyntheticTeleport017"]
+
+[[facts.session]]
+id = "claude-code:session_01SyntheticTeleport017"
+holds = [
+  "user: Read the config file.",
+  "call Bash: ls",
+  "result: demo.toml\nnotes.md\nsrc",
+  "call Bash: cat demo.toml",
+  "result: [demo]\nname = \"demo\"\nlevel = 3",
+]
+responses = 2
+
+[facts.counts]
+tool_calls = 2

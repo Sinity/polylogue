@@ -204,3 +204,6 @@ fn name_events(v: &Json, local: &str, events: &mut [EventRow]) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -427,3 +427,57 @@ fn claude_transcripts_of_the_version_before_are_not_read_again() {
     assert_eq!(pass(&w), 0);
     assert_eq!(w.count(older), 0);
 }
+
+/// A transcript that holds records copied out of a cloud session was read as
+/// one local session by the version before. It is read again, and nothing
+/// else is: a local session can have a page of its own.
+#[test]
+fn only_a_transcript_with_copied_records_is_read_again() {
+    let w = ClaudeHome::new();
+    let page = |session: &str| {
+        serde_json::json!({"type": "attachment", "uuid": format!("{session}-page"),
+            "sessionId": session, "timestamp": "2026-01-01T00:00:00Z",
+            "attachment": {"type": "remote_session_change",
+                "url": format!("https://claude.ai/code/session_01Synthetic{session}")}})
+    };
+    let copied = |record: &str| {
+        let mut record: serde_json::Value = serde_json::from_str(record).unwrap();
+        record["remoteSourced"] = true.into();
+        format!("{record}\n")
+    };
+    w.append(
+        "local.jsonl",
+        &(user("l1", "local", "hello") + &format!("{}\n", page("local"))),
+    );
+    let copy = copied(&user("c1", "copy", "asked in the cloud"))
+        + &copied(&page("copy").to_string())
+        + &assistant("c2", "copy", "said here");
+    w.append("copy.jsonl", &copy);
+    let pass = |w: &ClaudeHome| {
+        let (mut e, _lock) = w.engine(64 << 20);
+        let pass = e.run_until_idle().unwrap();
+        assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+        pass.bytes_read
+    };
+    assert_ne!(pass(&w), 0);
+    {
+        use polylogue_store::fixture::{parse_before_narrow_change, unknown_before};
+        let (archive, _lock) = Archive::open_or_create(&w.root).unwrap();
+        for kind in ["user", "assistant"] {
+            let unknown = ["/remoteSourced", "/requestSessionId"];
+            unknown_before(&archive, "claude-code", kind, &unknown).unwrap();
+        }
+        parse_before_narrow_change(&archive, "claude-code").unwrap();
+    }
+    assert_eq!(pass(&w), copy.len() as u64);
+    assert_eq!(pass(&w), 0);
+    assert_eq!(
+        w.count(
+            "SELECT count(*) AS n FROM parse_state WHERE parser_version LIKE '%claude-code=14%'"
+        ),
+        0
+    );
+    assert_eq!(w.texts("local"), ["hello"]);
+    assert_eq!(w.texts("copy"), ["said here"]);
+    assert_eq!(w.texts("session_01Syntheticcopy"), ["asked in the cloud"]);
+}

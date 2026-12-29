@@ -157,11 +157,13 @@ pub(crate) static MESSAGE_FIELDS: Fields = Fields::new(
         ("promptSource", Read(T::String)),
         (
             "remoteSourced",
-            Kept("the record was copied out of a cloud session; decides which copy counts a response"),
+            Kept("whether the record was copied out of a cloud session, whose it then is"),
         ),
         (
             "requestSessionId",
-            Kept("the session the request was made in, where it is not the record's; no reader yet"),
+            Kept(
+                "the session the request was made in, where it is not the record's; no reader yet",
+            ),
         ),
         (
             "permissionMode",

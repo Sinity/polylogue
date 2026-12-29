@@ -18,8 +18,9 @@ use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
 pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-code", 15);
-/// Version 15 keeps what a record says about the cloud session it was copied
-/// out of. No other record is read otherwise.
+/// Version 15 reads a record that was copied out of a cloud session as that
+/// session's ([`cloud_copy`]). A file that holds none keeps its parse: only
+/// this version keeps the mark such a message has.
 pub(crate) const COPIED_OUT_CHANGE: crate::origin::NarrowChange = crate::origin::NarrowChange {
     part: PART,
     from: 14,
