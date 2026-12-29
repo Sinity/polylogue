@@ -919,20 +919,12 @@ fn details_show_the_process_counters() {
     }
     let at =
         |before_ms: i64| polylogue_model::Timestamp::from_unix_ms(wide.now_ms - before_ms).unwrap();
-    status.loop_status.parse_waits = polylogue_engine::ParseWaits {
-        waiting: Some(polylogue_engine::ParseWait {
-            waited_as: polylogue_engine::WaitedAs::Backlog,
-            since: at(240_000),
-            until: None,
-        }),
-        longest_ended: Some(polylogue_engine::ParseWait {
-            waited_as: polylogue_engine::WaitedAs::New,
-            since: at(72_000),
-            until: Some(at(60_000)),
-        }),
-    };
+    status.loop_status.parse_wait = Some(polylogue_engine::ParseWait {
+        reason: "backlog".into(),
+        since: at(240_000),
+    });
     let waits = render(&status, &[], &wide);
-    let expected = "longest wait to be parsed 4m so far (backlog) · 12s ended (new)";
+    let expected = "longest wait to be parsed 4m so far (backlog)";
     assert!(waits.contains(expected), "{expected}\nin\n{waits}");
     status.counters.as_mut().unwrap().writer.messages = 0;
     let replay = render(&status, &[], &wide);
