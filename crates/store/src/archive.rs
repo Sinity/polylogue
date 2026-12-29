@@ -189,6 +189,7 @@ impl Archive {
     pub fn index_log_limit(&self) -> IndexLogLimit {
         *self.index_log
     }
+    #[cfg(any(test, feature = "fixture"))]
     pub fn with_index_log_limit(mut self, limit: IndexLogLimit) -> Self {
         self.index_log = std::sync::Arc::new(limit);
         self

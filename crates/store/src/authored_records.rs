@@ -348,16 +348,17 @@ pub(crate) fn visit(
 ) -> Result<()> {
     let mut statement =
         conn.prepare("SELECT id FROM authored.request ORDER BY commit_number,created_at,id")?;
-    let ids = statement
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for id in ids {
+    let mut ids = statement.query([])?;
+    while let Some(row) = ids.next()? {
+        let id: String = row.get(0)?;
         let prepared =
             portable_request(conn, &id)?.ok_or_else(|| StoreError::NotFound(id.clone()))?;
         accept(&prepared)?;
     }
     Ok(())
 }
+
+#[cfg(any(test, feature = "fixture"))]
 impl crate::Reader<'_> {
     pub fn visit_authored(
         &self,
