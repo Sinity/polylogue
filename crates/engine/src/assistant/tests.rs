@@ -2,7 +2,7 @@ use super::*;
 use polylogue_store::fault::{self, Action};
 
 #[test]
-fn an_interrupted_multi_extent_event_can_be_retried_by_its_exact_bytes() {
+fn an_interrupted_large_event_can_be_retried_by_its_exact_bytes() {
     let home = polylogue_testkit::ClaudeHome::new();
     let (engine, _lock) = crate::import::tests::engine(&home, 64);
     let send = |sequence, event| {
@@ -81,7 +81,7 @@ fn an_interrupted_multi_extent_event_can_be_retried_by_its_exact_bytes() {
         .archive
         .stored_chain(&first.input, first.chain, third.end)
         .unwrap();
-    assert!(chain.extents().unwrap().len() > 3);
+    assert_eq!(chain.extents().unwrap().len(), 3);
     for event in [first, second, third] {
         let bytes = chain
             .read_range(&engine.blobs, event.start, event.end)

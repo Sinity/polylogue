@@ -18,8 +18,7 @@ fn row(at: u64) -> MessageRow {
 
 #[test]
 fn a_late_response_part_keeps_its_first_name_without_reopening_the_message() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut names = StagedNames::new(dir.path()).unwrap();
+    let mut names = StagedNames::new().unwrap();
     let mut first = row(0);
     first.response = Some("split".into());
     let id = first.message.id.clone();
@@ -51,14 +50,11 @@ fn a_late_response_part_keeps_its_first_name_without_reopening_the_message() {
     output.messages.push(child);
     names.settle_from(&mut output, 4098).unwrap();
     assert_eq!(output.messages[0].message.parent, Some(id));
-    drop(names);
-    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
 }
 
 #[test]
 fn explicit_positions_precede_counts_and_an_empty_alias_is_not_a_missing_alias() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut names = StagedNames::new(dir.path()).unwrap();
+    let mut names = StagedNames::new().unwrap();
     let empty = row(0).message.id;
     let mut output = Output::default();
     output.aliases.push(Alias {
@@ -88,7 +84,7 @@ fn explicit_positions_precede_counts_and_an_empty_alias_is_not_a_missing_alias()
 }
 
 #[test]
-fn restarting_a_replacement_reproduces_the_uninterrupted_parse() {
+fn staged_names_match_in_memory_references_and_repeated_content() {
     use polylogue_sources::chain_names::{ChainNames, NoEarlierRows};
 
     let mut parent = row(10);
@@ -121,17 +117,14 @@ fn restarting_a_replacement_reproduces_the_uninterrupted_parse() {
         expected[1].messages[0].message.id,
         expected[2].messages[0].message.id
     );
-    let dir = tempfile::tempdir().unwrap();
-    for stop in 1..=steps.len() {
-        let mut staged = StagedNames::new(dir.path()).unwrap();
-        for (mut out, want) in steps.clone().into_iter().zip(&expected).take(stop) {
-            let start = out.messages[0].offset;
-            staged.settle_from(&mut out, start).unwrap();
-            assert_eq!(&out, want);
-        }
-        // An interrupted replacement publishes no prefix. A new one reads
-        // the original chain from zero, even after an ID was renumbered.
-        drop(staged);
-        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    let mut staged = StagedNames::new().unwrap();
+    let mut export = crate::export_items::ExportItems::new().unwrap();
+    for (mut out, want) in steps.into_iter().zip(&expected) {
+        let mut item = out.clone();
+        let start = out.messages[0].offset;
+        staged.settle_from(&mut out, start).unwrap();
+        assert_eq!(&out, want);
+        export.settle_names(&mut item).unwrap();
+        assert_eq!(&item, want);
     }
 }

@@ -833,7 +833,7 @@ impl<'p> ChainParse<'p> {
             return Err(Ended(End::Refused));
         }
         let names = if chain.reparse && chain.stored > context.chunk {
-            Names::staged(&context.archive.staging_dir())?
+            Names::staged()?
         } else if chain.from == 0 {
             Names::in_memory(None)
         } else {
@@ -1035,7 +1035,7 @@ impl Export {
                 &self.stored,
                 parser,
                 &context.blobs,
-                &context.archive.staging_dir(),
+                context.chunk,
             )?);
         }
         let scan = self.scan.as_mut().expect("scanned above");
