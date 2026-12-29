@@ -379,11 +379,74 @@ fn copies_that_kept_recording_can_exchange_their_later_writes() {
     }
 }
 
-/// The later pack first, then both, twice, with the archive they came from
-/// gone, a session of this home growing all the time, and the service killed
-/// before and in the middle of what it admits.
+/// Has the kernel end `command`, and whatever it starts, at its first network
+/// socket. Local sockets stay allowed.
+#[allow(unsafe_code)]
+fn without_network(mut command: Command) -> Command {
+    use std::os::unix::process::CommandExt as _;
+    let op = |code: u32, jt, jf, k| libc::sock_filter {
+        code: code as u16,
+        jt,
+        jf,
+        k,
+    };
+    let load = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
+    let equal = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
+    let answer = libc::BPF_RET | libc::BPF_K;
+    // The number of the call, then its first argument: the address family.
+    let filter = [
+        op(load, 0, 0, 0),
+        op(equal, 0, 3, libc::SYS_socket as u32),
+        op(load, 0, 0, 16),
+        op(equal, 2, 0, libc::AF_INET as u32),
+        op(equal, 1, 0, libc::AF_INET6 as u32),
+        op(answer, 0, 0, libc::SECCOMP_RET_ALLOW),
+        op(answer, 0, 0, libc::SECCOMP_RET_KILL_PROCESS),
+    ];
+    // SAFETY: between fork and exec only prctl is called, which allocates
+    // nothing. The program points at `filter`, which the closure owns.
+    unsafe {
+        command.pre_exec(move || {
+            let program = libc::sock_fprog {
+                len: filter.len() as u16,
+                filter: filter.as_ptr().cast_mut(),
+            };
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                || libc::prctl(
+                    libc::PR_SET_SECCOMP,
+                    libc::SECCOMP_MODE_FILTER,
+                    &raw const program,
+                ) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    command
+}
+
 #[test]
-fn packs_restore_into_a_service_that_captures_and_is_killed() {
+fn a_network_socket_ends_a_program_without_network() {
+    use std::os::unix::process::ExitStatusExt as _;
+    let run = |family: &str| {
+        let script = format!("import socket; socket.socket(socket.{family}).close()");
+        let mut python = Command::new("python3");
+        python.args(["-I", "-c", &script]);
+        without_network(python).status().unwrap()
+    };
+    assert!(run("AF_UNIX").success());
+    for family in ["AF_INET", "AF_INET6"] {
+        assert_eq!(run(family).signal(), Some(libc::SIGSYS), "{family}");
+    }
+}
+
+/// Into an empty home without a network: the later pack first, then both,
+/// twice, with the archive they came from gone, a session of this home
+/// growing all the time, and the service killed before and in the middle of
+/// what it admits. Everything is there once, and nothing is sent or bought.
+#[test]
+fn an_archive_comes_back_into_an_empty_home_that_captures_without_a_network() {
     use polylogue_store::verify::{ProblemKind, Verification};
     use std::sync::atomic::{AtomicBool, Ordering};
     // More than one commit of entries, so that a kill can fall between two.
@@ -406,17 +469,32 @@ fn packs_restore_into_a_service_that_captures_and_is_killed() {
         assert!(out.status.success(), "{args:?}: {out:?}");
     };
     (0..SESSIONS).for_each(session);
+    use base64::Engine as _;
+    let image = b"synthetic picture of the harbour";
+    let encoded = base64::engine::general_purpose::STANDARD.encode(image);
+    let shown = serde_json::json!({
+        "type": "user", "uuid": "image", "sessionId": "old-image",
+        "timestamp": "2026-03-01T10:00:00Z",
+        "message": {"role": "user", "content": [{"type": "image", "source":
+            {"type": "base64", "media_type": "image/png", "data": encoded}}]}
+    });
+    std::fs::write(project.join("old-image.jsonl"), format!("{shown}\n")).unwrap();
+    const OLD: usize = SESSIONS + 1;
     let daemon = start_daemon(&old);
-    wait_status(&old, |s| s["store"]["messages"] == SESSIONS);
+    wait_status(&old, |s| s["store"]["messages"] == OLD);
     let [base, later] = ["base.pack", "later.pack"].map(|name| root.join(name));
     let [first, second] = [&base, &later].map(|path| path.to_str().unwrap());
     ran(&old, &["dev", "pack", first]);
     session(SESSIONS);
-    wait_status(&old, |s| s["store"]["messages"] == SESSIONS + 1);
+    wait_status(&old, |s| s["store"]["messages"] == OLD + 1);
     ran(
         &old,
         &["claude-code:old-0", "note", "written before the loss"],
     );
+    drop(daemon);
+    // An accepted and a completed delivery, and a vector that was paid for.
+    later_effects(old.archive(), "harbour");
+    let daemon = start_daemon(&old);
     ran(&old, &["dev", "pack", second, "--since", first]);
     drop(daemon);
     let revisions = |home: &Path| -> std::collections::BTreeSet<(String, i64, i64)> {
@@ -437,6 +515,11 @@ fn packs_restore_into_a_service_that_captures_and_is_killed() {
     std::fs::create_dir_all(&project).unwrap();
     let mut tail = std::fs::File::create(project.join("tail.jsonl")).unwrap();
     let paths = polylogue_store::paths::HomePaths::of(new.archive());
+    let offline = || {
+        let mut command = without_network(command(&new));
+        command.env("POLYLOGUE_LISTEN", "off");
+        command
+    };
     let stop = AtomicBool::new(false);
     let verify = || -> Verification {
         let home = new.archive().to_str().unwrap();
@@ -463,7 +546,7 @@ fn packs_restore_into_a_service_that_captures_and_is_killed() {
             }
         }
         let stopping = Stop(&stop);
-        let mut daemon = serving(command(&new), &[]);
+        let mut daemon = serving(offline(), &[]);
         let early = cli(&new, &["import", second]);
         assert_eq!(early.status.code(), Some(4), "{early:?}");
         let said = format!("{early:?}");
@@ -515,7 +598,7 @@ fn packs_restore_into_a_service_that_captures_and_is_killed() {
                     partial.problems
                 );
             }
-            daemon = serving(command(&new), &[]);
+            daemon = serving(offline(), &[]);
         }
         for pack in [first, second, second, first] {
             let out = cli(&new, &["import", pack]);
@@ -526,7 +609,7 @@ fn packs_restore_into_a_service_that_captures_and_is_killed() {
         }
         drop(stopping);
         let written: usize = writer.join().unwrap();
-        wait_status(&new, |s| s["store"]["messages"] == SESSIONS + 1 + written);
+        wait_status(&new, |s| s["store"]["messages"] == OLD + 1 + written);
         let read = |session: &str| {
             let out = cli(&new, &["--json", &format!("claude-code:{session}"), "read"]);
             read_text(&read_page(json(&out)).document.items)
@@ -539,6 +622,21 @@ fn packs_restore_into_a_service_that_captures_and_is_killed() {
         let notes = cli(&new, &["annotations", "read"]);
         let notes = String::from_utf8_lossy(&notes.stdout).into_owned();
         assert_eq!(notes.matches("written before the loss").count(), 1);
+        let out = cli(&new, &["--json", "claude-code:old-image", "read"]);
+        let items = read_page(json(&out)).document.items;
+        let open = items
+            .iter()
+            .find_map(|item| match &item.kind {
+                polylogue_model::read::ItemKind::Attachment { open, .. } => open.as_deref(),
+                _ => None,
+            })
+            .expect("the picture can be opened");
+        let answer = follow(&new, open);
+        let page = attachment_page(answer.value().unwrap());
+        assert_eq!(page["content_base64"], encoded);
+        // The whole archive, with the bodies its messages show.
+        let live = json(&cli(&new, &["status", "--verify", "--json"]));
+        assert_eq!(live["verification"]["recovery"]["complete"], true, "{live}");
         drop(daemon);
         written
     });
@@ -550,6 +648,23 @@ fn packs_restore_into_a_service_that_captures_and_is_killed() {
     let recovered = whole.recovery.unwrap();
     assert!(recovered.complete);
     assert_eq!(recovered.packs, 2);
+    assert_eq!(recovered.purchases, 1);
+    assert_eq!(recovered.query_vectors, 1);
+    assert_eq!(recovered.deliveries, 2);
+    let db = polylogue_store::archive::open_read(&paths.authored_db()).unwrap();
+    let sent: (i64, i64) = db
+        .query_row(
+            "SELECT count(*) FILTER (WHERE execution <> 'historical'),
+                 (SELECT count(*) FROM delivery_event) FROM delivery",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        sent,
+        (0, 1),
+        "both are history, with the one outcome they had"
+    );
     // Nothing of the old archive was entered as this home's own.
     let db = polylogue_store::archive::open_read(&paths.inputs_db()).unwrap();
     let foreign: i64 = db
