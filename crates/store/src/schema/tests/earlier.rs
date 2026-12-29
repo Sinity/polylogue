@@ -267,3 +267,144 @@ fn a_chain_that_names_no_revision_stops_the_step() {
         ["file 1", "live 1", "live 3", "old 1"]
     );
 }
+
+/// Give both upgrades the same identity, including the cursor signing key
+/// that would otherwise be chosen at random when the archive opens.
+fn previous_home(root: &Path) -> crate::paths::HomePaths {
+    use crate::archive::metadata;
+    let paths = crate::paths::HomePaths::of(root);
+    let mut json = metadata::create(&paths, id()).unwrap();
+    for (file, rows) in [
+        (&INPUTS, INPUT_ROWS),
+        (&AUTHORED, NOTE_ROWS),
+        (&QUERIES, ""),
+        (&VECTORS, CALL_ROWS),
+    ] {
+        first_version(&paths.archive_dir(), file, rows);
+        json.files.insert(file.schema);
+    }
+    Connection::open(paths.inputs_db())
+        .unwrap()
+        .execute_batch("INSERT INTO meta VALUES ('cursor_key',hex(zeroblob(32)))")
+        .unwrap();
+    metadata::write(&paths, &json).unwrap();
+    paths
+}
+
+fn assert_same_as_uninterrupted(paths: &crate::paths::HomePaths) {
+    let dir = tempfile::tempdir().unwrap();
+    let reference = previous_home(dir.path());
+    drop(crate::Archive::open_or_create(dir.path()).unwrap());
+    // An ordinary open completes the remaining steps. A second open must
+    // neither repeat one nor find any unfinished work.
+    for _ in 0..2 {
+        drop(crate::Archive::open_or_create(paths.home()).unwrap());
+        for file in ARCHIVE_FILES {
+            let conn = Connection::open(file.schema.path(paths)).unwrap();
+            assert_eq!(user_version(&conn, "main").unwrap(), file.version());
+            assert_eq!(
+                schema_rows(&conn, "main").unwrap(),
+                declared_rows(file.steps).unwrap()
+            );
+            assert_eq!(lines(&conn, "PRAGMA integrity_check"), ["ok"]);
+            assert!(lines(&conn, "PRAGMA foreign_key_check").is_empty());
+            conn.execute(
+                "ATTACH ?1 AS fresh",
+                [file.schema.path(&reference).to_str().unwrap()],
+            )
+            .unwrap();
+            for table in lines(
+                &conn,
+                "SELECT name FROM main.sqlite_schema WHERE type='table'",
+            ) {
+                for (from, to) in [("main", "fresh"), ("fresh", "main")] {
+                    let difference = format!(
+                        r#"SELECT * FROM {from}."{table}" EXCEPT SELECT * FROM {to}."{table}""#
+                    );
+                    assert_eq!(
+                        lines(&conn, &difference),
+                        Vec::<String>::new(),
+                        "{}.{table}",
+                        file.schema.name()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn a_kill_after_inputs_commit_resumes_before_converting_note_sources() {
+    use std::os::unix::process::ExitStatusExt;
+    const CHILD: &str = "POLYLOGUE_UPGRADE_CHILD";
+    if let Some(root) = std::env::var_os(CHILD) {
+        crate::fault::arm(
+            "archive.file_ready",
+            "inputs",
+            crate::fault::Action::StopProcess,
+            0,
+            1,
+        );
+        drop(crate::Archive::open_or_create(Path::new(&root)).unwrap());
+        panic!("missed the commit");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let paths = previous_home(dir.path());
+    let mut child = polylogue_sandbox::die_with_parent(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "schema::tests::earlier::a_kill_after_inputs_commit_resumes_before_converting_note_sources"])
+            .env(CHILD, dir.path()),
+    ).spawn().unwrap();
+    let mut status = 0;
+    let pid = child.id() as libc::pid_t;
+    // SAFETY: this test is the child's only waiter and owns the status slot.
+    assert_eq!(
+        unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED) },
+        pid
+    );
+    assert!(
+        libc::WIFSTOPPED(status),
+        "child exited before the commit: {status}"
+    );
+    child.kill().unwrap();
+    assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+    assert_eq!(libc::WSTOPSIG(status), libc::SIGSTOP);
+    assert!(
+        !inspect(&paths.inputs_db(), &INPUTS, true, &id())
+            .unwrap()
+            .is_older()
+    );
+    assert!(
+        inspect(&paths.authored_db(), &AUTHORED, true, &id())
+            .unwrap()
+            .is_older()
+    );
+    assert_same_as_uninterrupted(&paths);
+}
+
+#[test]
+fn no_space_for_the_call_index_leaves_the_purchases_for_the_next_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = previous_home(dir.path());
+    for file in [&INPUTS, &AUTHORED, &QUERIES] {
+        drop(open(&file.schema.path(&paths), file, true).unwrap());
+    }
+    let path = paths.vectors_db();
+    let vectors = inspect(&path, &VECTORS, true, &id()).unwrap();
+    vectors.forbid_growth();
+    let error = vectors.finish(&id()).unwrap_err();
+    assert!(
+        matches!(&error, StoreError::Sqlite(rusqlite::Error::SqliteFailure(code, _))
+        if code.extended_code == rusqlite::ffi::SQLITE_FULL),
+        "{error}"
+    );
+    let conn = Connection::open(&path).unwrap();
+    assert_eq!(user_version(&conn, "main").unwrap(), 1);
+    assert_eq!(
+        lines(&conn, "SELECT id, cost_nusd FROM provider_call ORDER BY id"),
+        ["2 0", "5 9"]
+    );
+    drop(conn);
+    assert_same_as_uninterrupted(&paths);
+}

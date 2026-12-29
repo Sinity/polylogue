@@ -658,7 +658,7 @@ fn a_newer_cut_must_still_hold_the_earlier_values() {
     assert_eq!(later.counts.inputs, 3);
     stored.edit("UPDATE input SET origin='another' WHERE id='whole'");
     let changed = check();
-    assert!(!changed.recovery.unwrap().complete);
+    assert!(!changed.recovery.as_ref().unwrap().complete);
     assert_eq!(kinds(&changed), [ProblemKind::Lost]);
     assert_eq!(changed.problems[0].subject, "inputs.input");
 }
