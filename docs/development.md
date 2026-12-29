@@ -73,9 +73,16 @@ workspace-hack, schema history and any package checks. It skips
 quick Nix and extension checks only for nonempty diffs confined to Rust
 files under `crates/` and `xtask/` and
 Markdown under `docs/`. It builds the affected test targets and runs the affected safety
-cases selected by `MERGE_TESTS` in `xtask/src/main.rs`. These cover archive
+cases selected by `merge_tests` in `xtask/src/main.rs`. These cover archive
 integrity, faults, schema changes, activation and recovery. Keep new safety
-suites in that selection. When only Markdown under `docs/` changes and the
+suites in that selection. Changes to the settings catalog or its cases in
+`crates/polylogue/src/tests.rs` check that each key affects its consumer.
+Changes to the agent manual or the command and protocol declarations that
+supply it check how many whole session titles fit beside the manual in the
+startup brief. The same check runs for changes to `brief.rs`,
+`brief/directory.rs`, `brief/fit.rs` or `brief/tests.rs` in that crate.
+
+When only Markdown under `docs/` changes and the
 only affected tests read CLI and MCP examples at runtime, the merge check
 skips their build. The safety filter would exclude both after compilation.
 Other readers and mixed changes retain normal selection. Scheduled master CI runs
