@@ -189,7 +189,9 @@ impl Compiler<'_> {
         );
         let mut relation = Relation::new(RowSql::Derived(sql), unit, shape, row_kind);
         relation.columns = projected;
-        relation.occurrence = Some("_pk".into());
+        if native_unit.is_some() {
+            relation.occurrences.push("_pk".into());
+        }
         if !matched {
             // The saved count covers the primary rows only. Matches have
             // their own population and must still be counted separately.

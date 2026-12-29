@@ -62,7 +62,7 @@ impl Compiler<'_> {
                 "{}, {}, {}",
                 pair.coarse,
                 pair.distance_key,
-                qualified_columns(&pair_columns(&inner), "i")
+                qualified_order(&inner.identity_order(), "i")
             ),
             MatchChoice::FirstBy { keys } => {
                 if keys.is_empty() {
@@ -93,7 +93,7 @@ impl Compiler<'_> {
                                 "match.coarse" => Ok((pair.coarse.clone(), ColKind::Bool)),
                                 "match.id" => {
                                     inner.field_on(compiler, "id", at, "i").or_else(|_| {
-                                        let columns = inner.entity_columns().unwrap_or_default();
+                                        let columns = inner.entity_columns();
                                         let identity =
                                             if matches!(inner.row_kind, RowKind::UnitRows { .. })
                                                 && columns.len() == 1
@@ -119,7 +119,7 @@ impl Compiler<'_> {
                         if key.descending { " DESC" } else { "" }
                     ));
                 }
-                terms.push(qualified_columns(&pair_columns(&inner), "i"));
+                terms.push(qualified_order(&inner.identity_order(), "i"));
                 terms.join(", ")
             }
         };
@@ -232,9 +232,7 @@ impl Compiler<'_> {
                 },
             )),
         );
-        // A pair names two occurrences, even when both refer to the
-        // same two entities as another pair. Distance still sorts first.
-        let mut identity = pair_columns(outer);
+        let mut identity = outer.entity_columns().to_vec();
         if matches!(on, JoinOn::Order { .. }) {
             for value in [&pair.coarse, &pair.distance_key] {
                 let slot = self.slot();
@@ -242,11 +240,18 @@ impl Compiler<'_> {
                 outer.order.push(OrderKey::ascending(&slot));
             }
         }
-        for key in pair_columns(&inner) {
-            let slot = self.slot();
-            select_list.push(format!("i.{} AS {}", column_sql(&key), column_sql(&slot)));
-            outer.order.push(OrderKey::ascending(&slot));
-            identity.push(slot);
+        // A repeated pair has the same entity keys, but each side can
+        // supply its own tie-breakers for paging and limits.
+        for (keys, target) in [
+            (inner.entity_columns(), &mut identity),
+            (inner.occurrences.as_slice(), &mut outer.occurrences),
+        ] {
+            for key in keys {
+                let slot = self.slot();
+                select_list.push(format!("i.{} AS {}", column_sql(key), column_sql(&slot)));
+                outer.order.push(OrderKey::ascending(&slot));
+                target.push(slot);
+            }
         }
         let ctes = if pair.ctes.is_empty() {
             String::new()
@@ -264,6 +269,7 @@ impl Compiler<'_> {
         self.set_rows(outer, sql);
         projected.install(outer);
         outer.row_kind = RowKind::Distinct { columns: identity };
+        outer.kept = None;
         outer.count = None;
         outer.members = None;
         Ok(())
@@ -538,13 +544,6 @@ fn order_invalid(message: &str, position: usize) -> QueryError {
         message: message.into(),
         position,
     }
-}
-fn pair_columns(relation: &Relation) -> Vec<String> {
-    let mut columns = relation.identity_columns();
-    if columns.is_empty() {
-        columns.push("_pk".into());
-    }
-    columns
 }
 fn qualified_columns(columns: &[String], alias: &str) -> String {
     if columns.is_empty() {

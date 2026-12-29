@@ -26,19 +26,21 @@ fn limiting_a_join_selects_one_pair_even_if_the_same_session_matches_twice() {
     assert_eq!(limited["rows"], json!([{"id":"claude-code:s2"}]));
 }
 
+fn one_row(d: &TestDaemon, query: &str, fields: &[&str], cursor: Option<&str>) -> Value {
+    let answer = Call::new(
+        "rows",
+        json!({"selection":query,"fields":fields,"page_size":1}),
+    )
+    .cursor(cursor)
+    .answer(&d.daemon);
+    crate::test_answers::ok(crate::test_answers::listing(answer))
+}
+
 #[test]
 fn a_join_pages_both_occurrences_of_the_same_pair() {
     let d = two_sessions();
     let query = joined(&d);
-    let page = |cursor: Option<&str>| {
-        let answer = Call::new(
-            "rows",
-            json!({"selection":query,"fields":["id"],"page_size":1}),
-        )
-        .cursor(cursor)
-        .answer(&d.daemon);
-        crate::test_answers::ok(crate::test_answers::listing(answer))
-    };
+    let page = |cursor: Option<&str>| one_row(&d, &query, &["id"], cursor);
     let first = page(None);
     assert_eq!(first["rows"].as_array().unwrap().len(), 1);
     assert_eq!(first["rows"][0]["id"], "claude-code:s2");
@@ -136,6 +138,26 @@ fn diff_reports_real_moves_and_the_unpaired_copy_once() {
             {"change":"joined", "old_rank":null, "new_rank":3}
         ])
     );
+}
+
+#[test]
+fn diff_pages_the_extra_occurrences_of_one_pair_in_both_directions() {
+    let d = two_sessions();
+    let repeated = save(&d, "repeat", json!({"references":[SECOND, SECOND, SECOND]}));
+    let single = save(&d, "single", json!({"references":[SECOND]}));
+    let query = format!(
+        "sessions | join ({repeated}) on id = id | diff (sessions | join ({single}) on id = id)"
+    );
+    let page = |cursor: Option<&str>| one_row(&d, &query, &["change", "new_rank"], cursor);
+    let first = page(None);
+    let second = page(Some(first["next"].as_str().unwrap()));
+    assert_eq!(first["rows"][0]["change"], "joined");
+    assert_eq!(first["rows"][0]["new_rank"], 2);
+    assert_eq!(second["rows"][0]["change"], "joined");
+    assert_eq!(second["rows"][0]["new_rank"], 3);
+    assert!(second["next"].is_null());
+    let back = page(Some(second["previous"].as_str().unwrap()));
+    assert_eq!(back["rows"], first["rows"]);
 }
 
 #[test]

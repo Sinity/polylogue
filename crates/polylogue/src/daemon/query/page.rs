@@ -18,7 +18,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-const COMPILER_VERSION: &str = "shared-query-v6";
+const COMPILER_VERSION: &str = "shared-query-v7";
 
 /// The versions of what a query reads besides its text and definitions:
 /// the operation's settings, the query catalog and the ranking provider.
@@ -347,6 +347,13 @@ pub(super) fn place(
     options: &Options,
     why: bool,
 ) -> Result<Place, Failure> {
+    if cursor.context.versions.get("compiler").map(String::as_str) != Some(COMPILER_VERSION)
+        || cursor.context.versions.get("definitions") != Some(&definitions(program)?)
+    {
+        return Err(Failure::stale_cursor(
+            "the query compiler or saved definitions changed",
+        ));
+    }
     let arity = match &program.measure {
         Some(measure) => super::super::measure::find_checked(&measure.what)?
             .0
@@ -360,13 +367,6 @@ pub(super) fn place(
     {
         return Err(invalid(
             "the cursor belongs to different query options or ordering",
-        ));
-    }
-    if cursor.context.versions.get("compiler").map(String::as_str) != Some(COMPILER_VERSION)
-        || cursor.context.versions.get("definitions") != Some(&definitions(program)?)
-    {
-        return Err(Failure::stale_cursor(
-            "the query compiler or saved definitions changed",
         ));
     }
     polylogue_store::query::continuation::check_resolved_times(
