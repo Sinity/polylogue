@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::content::ContentPiece;
+use crate::encoding::TimeColumns;
 use crate::row_keys::Keyed;
 use rusqlite::params_from_iter;
 use rusqlite::types::ToSqlOutput;
@@ -22,25 +23,6 @@ pub(super) fn page_size() -> usize {
         .max(1)
 }
 
-/// An event's time as its row's columns hold it (`TimeColumns`).
-#[derive(Clone, Default, PartialEq)]
-struct Time {
-    at: Option<i64>,
-    until: Option<i64>,
-    precision: Option<String>,
-}
-
-impl Time {
-    /// From the three columns starting at `column`.
-    fn of(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Self> {
-        Ok(Self {
-            at: row.get(column)?,
-            until: row.get(column + 1)?,
-            precision: row.get(column + 2)?,
-        })
-    }
-}
-
 /// One chain's statement under its original event ID.
 #[derive(PartialEq)]
 struct EventStatement {
@@ -58,7 +40,7 @@ struct EventStatement {
     start: Option<i64>,
     length: Option<i64>,
     kind: String,
-    time: Time,
+    time: TimeColumns,
     hash: Vec<u8>,
     imported: String,
     /// The key of the name it would have without its ID.
@@ -201,7 +183,7 @@ fn each(
                 imported: r.get(13)?,
                 without_id: r.get(24)?,
                 piece: ContentPiece::of(r, 14)?,
-                time: Time::of(r, 21)?,
+                time: TimeColumns::read(r, 21)?,
             },
             selected: r.get(18)?,
             shown_as: r.get(19)?,
@@ -223,8 +205,8 @@ impl EventStatement {
         fn text(value: &str) -> ToSqlOutput<'_> {
             ToSqlOutput::from(value)
         }
-        fn some_text(value: Option<&String>) -> ToSqlOutput<'_> {
-            value.map_or(ToSqlOutput::Owned(Value::Null), |value| text(value))
+        fn some_text(value: Option<&str>) -> ToSqlOutput<'_> {
+            value.map_or(ToSqlOutput::Owned(Value::Null), text)
         }
         fn integer(value: impl Into<Value>) -> ToSqlOutput<'static> {
             ToSqlOutput::Owned(value.into())
@@ -233,12 +215,12 @@ impl EventStatement {
             integer(self.input_pk),
             integer(self.chain),
             text(&self.id),
-            some_text(self.session.as_ref()),
+            some_text(self.session.as_deref()),
             text(self.route.as_str()),
             integer(self.position),
             integer(self.start),
             integer(self.length),
-            some_text(self.after.as_ref()),
+            some_text(self.after.as_deref()),
             text(&self.kind),
             integer(self.time.at),
             ToSqlOutput::from(self.hash.as_slice()),
@@ -248,7 +230,7 @@ impl EventStatement {
             integer(self.piece.length),
             integer(self.piece.data_length),
             integer(self.time.until),
-            some_text(self.time.precision.as_ref()),
+            some_text(self.time.precision_name()),
             integer(self.without_id),
         ]
     }
@@ -331,7 +313,7 @@ struct ShownEvent {
     statement_pk: i64,
     place: Placement,
     kind: String,
-    time: Time,
+    time: TimeColumns,
 }
 
 /// A statement and the coordinates needed to project it if it is chosen.
@@ -348,7 +330,7 @@ struct Candidate {
     position: i64,
     start: Option<i64>,
     kind: String,
-    time: Time,
+    time: TimeColumns,
 }
 
 /// A candidate from a row of [`CANDIDATES_BY_PK`].
@@ -366,7 +348,7 @@ fn candidate(r: &rusqlite::Row<'_>) -> Result<Candidate> {
         position: r.get(9)?,
         start: r.get(10)?,
         kind: r.get(11)?,
-        time: Time::of(r, 13)?,
+        time: TimeColumns::read(r, 13)?,
     })
 }
 
@@ -594,7 +576,7 @@ impl CompositionWork<'_, '_> {
                     statement.kind,
                     time.at,
                     time.until,
-                    time.precision,
+                    time.precision_name(),
                     placed.order,
                     statement.pk,
                 ])?;
@@ -607,7 +589,7 @@ impl CompositionWork<'_, '_> {
                 statement.kind.clone().into(),
                 time.at.into(),
                 time.until.into(),
-                time.precision.clone().into(),
+                time.precision_name().map(str::to_owned).into(),
                 placed.order.clone().into(),
                 statement.pk.into(),
             ];
@@ -700,11 +682,7 @@ fn event_statement(
         start: range.map(|(start, _)| start as i64),
         length: range.map(|(start, end)| end as i64 - start as i64),
         kind: event.kind.clone(),
-        time: Time {
-            at: event.time.at,
-            until: event.time.until,
-            precision: event.time.precision_name().map(str::to_owned),
-        },
+        time: event.time,
         hash: prepared.hash.to_vec(),
         imported: serde_json::to_string(&sources)?,
         without_id: prepared.without_id,
@@ -1308,7 +1286,7 @@ impl CompositionWork<'_, '_> {
                             order: row.get(6)?,
                         },
                         kind: row.get(7)?,
-                        time: Time::of(row, 8)?,
+                        time: TimeColumns::read(row, 8)?,
                     },
                 ))
             })?
