@@ -1,0 +1,13 @@
+{
+  "sessions": [],
+  "counts": {
+    "records": 2,
+    "used": {
+      "manifest": 1
+    },
+    "skipped": {
+      "authored: historical state restored by import": 1
+    },
+    "unreadable": {}
+  }
+}
