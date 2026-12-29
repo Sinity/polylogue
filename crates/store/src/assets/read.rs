@@ -3,7 +3,7 @@ use polylogue_model::attachment_binding::{
     AttachmentBinding, AttachmentCandidate, AttachmentNamespace, StatedAttachmentSource,
 };
 use polylogue_model::bundle::{self, Record};
-use polylogue_model::{Attachment, BlobHash, MessageId};
+use polylogue_model::{Attachment, AttachmentFailure, BlobHash, MessageId};
 use polylogue_sources::origin::PromptAttachments;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
@@ -56,7 +56,38 @@ pub struct AttachmentResolution {
     pub binding: String,
 }
 
+pub struct AttachmentPlace {
+    pub message: MessageId,
+    pub block: usize,
+    pub attachment: usize,
+    pub input: Option<String>,
+    pub binding: String,
+    pub blob: Option<polylogue_model::BlobHash>,
+}
+
+pub enum Availability {
+    Present(AttachmentPlace),
+    Unknown(&'static str),
+    Unavailable(String),
+    Failed(AttachmentFailure),
+}
+
 impl AttachmentResolution {
+    /// Byte failures leave the slot in a listing. Cancellation, changed
+    /// scope and internal errors still stop the entire read.
+    pub fn unavailable_error(error: &StoreError) -> bool {
+        matches!(
+            error,
+            StoreError::Io(_)
+                | StoreError::IoAt { .. }
+                | StoreError::Blobs(_)
+                | StoreError::BlobCorrupt(_)
+                | StoreError::NotFound(_)
+                | StoreError::Refused(_)
+                | StoreError::StoredValue { .. }
+        )
+    }
+
     pub fn inline_blob(&self) -> Option<BlobHash> {
         if self.state == AttachmentState::Available && self.matches.is_empty() {
             self.stored.or(self.alternate_blob)
@@ -158,20 +189,16 @@ impl Supplier {
 
     fn bundle_bindings(
         &self,
-        reader: &Reader<'_>,
+        reader: &AssetRead<'_>,
         message: &MessageId,
     ) -> Result<Vec<AttachmentBinding>> {
         let end = self
             .start
             .checked_add(self.length)
             .ok_or_else(|| StoreError::stored_data("invalid bundle message range"))?;
-        let bytes = reader.stored_range(
-            &self.input,
-            self.chain,
-            self.start,
-            end,
-            &reader.blob_reader()?,
-        )?;
+        let bytes = reader
+            .chain(&self.input, self.chain, self.start..end)?
+            .read_range(&reader.archive.blobs()?, self.start, end)?;
         match serde_json::from_slice::<Record>(&bytes)? {
             Record::Message(record)
                 if record.message.id == *message && record.source_version == self.version =>
@@ -193,7 +220,7 @@ impl Reader<'_> {
     /// names stays named when it is not stored.
     pub fn find_document_files(&self, document: &mut polylogue_model::Document) -> Result<()> {
         let wanted = |file: &Attachment| -> Result<bool> {
-            Ok(file.source_id.is_some() && self.as_stored(file)?.blob.is_none())
+            Ok(file.source_id.is_some() && self.asset_read()?.as_stored(file)?.blob.is_none())
         };
         let mut any = false;
         for file in document
@@ -241,33 +268,16 @@ impl Reader<'_> {
         Ok(())
     }
 
-    /// `file` as a record shows it: `size` is the length of the body it
-    /// names once that is stored, and `stated_size` keeps what the source
-    /// says where that differs or the body is absent.
+    /// Size a descriptor against the current read.
     pub fn sized(&self, file: &Attachment) -> Result<Attachment> {
-        let mut file = file.stated();
-        if let Some(hash) = file.blob {
-            match self.stored_body(&hash)? {
-                Some(length) if file.size == Some(length) => {}
-                Some(length) => file.stated_size = Some(file.size.replace(length)),
-                None => file.stated_size = file.size.map(Some),
-            }
-        }
-        Ok(file)
+        self.asset_read()?.sized(file)
     }
 
-    /// `file` with the length of its stored body, or, when the body it names
-    /// is not here, without that name. A statement keeps the name, so the
-    /// body is found whenever it arrives.
-    fn as_stored(&self, file: &Attachment) -> Result<Attachment> {
-        let mut file = file.clone();
-        if let Some(hash) = file.blob {
-            match self.stored_body(&hash)? {
-                Some(length) => file.size = Some(length),
-                None => file.blob = None,
-            }
-        }
-        Ok(file)
+    pub fn attachment_availability(
+        &self,
+        resolution: &AttachmentResolution,
+    ) -> Result<Availability> {
+        self.asset_read()?.availability(resolution)
     }
 
     /// Open an address against the currently selected layout.
@@ -292,7 +302,14 @@ impl Reader<'_> {
                 attachment: attachment_index,
             }
         })?;
-        self.resolve_attachment(&supplier, message, block, attachment_index, source, None)
+        self.asset_read()?.resolve_attachment(
+            &supplier,
+            message,
+            block,
+            attachment_index,
+            source,
+            None,
+        )
     }
 
     /// A layout already has the selected message. Address its descriptor by
@@ -316,7 +333,8 @@ impl Reader<'_> {
                 attachment: index,
             })?;
         let supplier = Supplier::selected(self.conn()?, id, block as u64, row.source_version)?;
-        self.resolve_attachment(&supplier, id, block, index, source, None)
+        self.asset_read()?
+            .resolve_attachment(&supplier, id, block, index, source, None)
     }
 
     /// Resolve only blocks surviving the requested view. Their ordinals and
@@ -344,13 +362,13 @@ impl Reader<'_> {
             )?;
             for (index, source) in body.attachments().iter().enumerate() {
                 self.check()?;
-                let resolved = self.resolve_attachment(
+                let resolved = self.asset_read()?.resolve_attachment(
                     &supplier,
                     &message.id,
                     position,
                     index,
                     source,
-                    Some(&mut export),
+                    Some((self, &mut export)),
                 )?;
                 export.slots.insert((block, index as u64), resolved);
             }
@@ -361,6 +379,178 @@ impl Reader<'_> {
             .retain(|binding| seen.insert(binding.clone()));
         Ok(export)
     }
+}
+
+/// The same pinned inputs and deadline for a reader and for its SQLite
+/// callback. Neither route checks out another reader or changes snapshot.
+pub(crate) struct AssetRead<'a> {
+    pub(crate) conn: &'a Connection,
+    pub(crate) archive: &'a crate::Archive,
+    pub(crate) scope: &'a crate::read::scope::ReadScopeToken,
+    pub(crate) limit: Option<&'a crate::read::limit::ReadLimit>,
+}
+
+impl AssetRead<'_> {
+    pub(super) fn check(&self) -> Result<()> {
+        self.archive.stop().check()?;
+        self.scope.check()?;
+        self.limit
+            .map_or(Ok(()), crate::read::limit::ReadLimit::check)
+    }
+
+    pub(crate) fn chain(
+        &self,
+        input: &str,
+        chain: i64,
+        range: std::ops::Range<u64>,
+    ) -> Result<crate::blobs::StoredChain> {
+        crate::staging::require_range(self.conn, input, chain, range.clone())?;
+        let catalog = self.archive.paths.inputs_db();
+        crate::blobs::StoredChain::load_on(self.conn, &catalog, input, chain, range)
+    }
+
+    pub(crate) fn stored_body(&self, hash: &BlobHash) -> Result<Option<u64>> {
+        crate::ConnExt::scalar_optional(
+            self.conn,
+            "SELECT length FROM inputs.blob WHERE hash=?1",
+            [hash.0.as_slice()],
+        )
+    }
+
+    /// `file` as a record shows it: `size` is the length of the body it
+    /// names once that is stored, and `stated_size` keeps what the source
+    /// says where that differs or the body is absent.
+    fn sized(&self, file: &Attachment) -> Result<Attachment> {
+        let mut file = file.stated();
+        if let Some(hash) = file.blob {
+            match self.stored_body(&hash)? {
+                Some(length) if file.size == Some(length) => {}
+                Some(length) => file.stated_size = Some(file.size.replace(length)),
+                None => file.stated_size = file.size.map(Some),
+            }
+        }
+        Ok(file)
+    }
+
+    /// `file` with the length of its stored body, or, when the body it names
+    /// is not here, without that name. A statement keeps the name, so the
+    /// body is found whenever it arrives.
+    fn as_stored(&self, file: &Attachment) -> Result<Attachment> {
+        let mut file = file.clone();
+        if let Some(hash) = file.blob {
+            match self.stored_body(&hash)? {
+                Some(length) => file.size = Some(length),
+                None => file.blob = None,
+            }
+        }
+        Ok(file)
+    }
+
+    fn availability(&self, resolution: &AttachmentResolution) -> Result<Availability> {
+        let place = |input, blob| {
+            Availability::Present(AttachmentPlace {
+                message: resolution.message.clone(),
+                block: resolution.block,
+                attachment: resolution.attachment_index,
+                input,
+                binding: resolution.binding.clone(),
+                blob,
+            })
+        };
+        if let Some(hash) = resolution.inline_blob() {
+            self.archive.blobs()?.extent(&hashed_blobs::Hash(hash.0))?;
+            return Ok(place(None, Some(hash)));
+        }
+        if resolution.state == AttachmentState::Unavailable && !resolution.refusals.is_empty() {
+            return Ok(Availability::Unavailable(resolution.refusals.join(", ")));
+        }
+        if !matches!(
+            resolution.state,
+            AttachmentState::Available | AttachmentState::Ambiguous
+        ) && let Some(failure) = resolution.source.failure
+        {
+            return Ok(Availability::Failed(failure));
+        }
+        match resolution.state {
+            AttachmentState::Unknown => Ok(Availability::Unknown(
+                "the attachment has no source identity or import scope to match stored files",
+            )),
+            AttachmentState::Ambiguous => Ok(Availability::Unknown(
+                "several bodies are stated for this attachment",
+            )),
+            AttachmentState::Unavailable => Ok(Availability::Unavailable(
+                "the attachment's stored file is unavailable".into(),
+            )),
+            AttachmentState::Available => {
+                let [asset] = resolution.matches.as_slice() else {
+                    return Err(StoreError::internal(
+                        "an available attachment must match exactly one stored file",
+                    ));
+                };
+                Ok(place(Some(asset.input.clone()), asset.blob))
+            }
+        }
+    }
+
+    /// One block at a time, keeping tool-result slots in source order.
+    /// json_each supplies their zero-based index, including repeated files.
+    pub(crate) fn attachments(&self, id: &str, position: &str) -> Result<String> {
+        self.check()?;
+        let message = MessageId::parse(id).map_err(StoreError::stored_data)?;
+        let block = position.parse::<usize>().map_err(StoreError::stored_data)?;
+        let supplier = Supplier::at(self.conn, &message, block as u64)?;
+        let body = crate::ordered_blocks::body(
+            self.conn,
+            &mut crate::content::Reader::default(),
+            supplier.piece,
+            false,
+        )?;
+        let mut rows = Vec::new();
+        for (index, file) in body.attachments().iter().enumerate() {
+            self.check()?;
+            let resolved = self
+                .resolve_attachment(&supplier, &message, block, index, file, None)
+                .and_then(|resolved| Ok((self.availability(&resolved)?, resolved.source)));
+            let (availability, source) = match resolved {
+                Ok(pair) => pair,
+                Err(error) if AttachmentResolution::unavailable_error(&error) => {
+                    self.check()?;
+                    (
+                        Availability::Unavailable(error.to_string()),
+                        self.sized(file)?,
+                    )
+                }
+                Err(error) => return Err(error),
+            };
+            let (state, reason) = match availability {
+                Availability::Present(_) => (Some("present"), None),
+                Availability::Unknown(why) => (None, Some(why.to_owned())),
+                Availability::Unavailable(why) => (Some("unavailable"), Some(why)),
+                Availability::Failed(failure) => {
+                    (Some("failed"), Some(failure.describe().to_owned()))
+                }
+            };
+            // SQLite promotes large unsigned JSON numbers to lossy doubles.
+            // Keep their decimal spelling for exact identity and display.
+            let number = |n: u64| match i64::try_from(n) {
+                Ok(n) => serde_json::Value::from(n),
+                Err(_) => serde_json::Value::from(n.to_string()),
+            };
+            rows.push(serde_json::json!({
+                "block": number(block as u64),
+                "name": source.name,
+                "media_type": source.media_type,
+                "source_id": source.source_id,
+                "size": source.size.map(number),
+                "availability": state,
+                "reason": reason,
+                "direction": source.direction,
+                "blob": source.blob.map(|hash| hash.to_string()),
+                "stated_size": source.stated_size.flatten().map(number),
+            }));
+        }
+        Ok(serde_json::to_string(&rows)?)
+    }
 
     fn resolve_attachment(
         &self,
@@ -369,9 +559,9 @@ impl Reader<'_> {
         block: usize,
         attachment_index: usize,
         source: &Attachment,
-        mut export: Option<&mut AttachmentExport>,
+        mut export: Option<(&Reader<'_>, &mut AttachmentExport)>,
     ) -> Result<AttachmentResolution> {
-        let conn = self.conn()?;
+        let conn = self.conn;
         let statement = &source.stated();
         let source = &self.as_stored(statement)?;
         let origin = supplier.origin.as_str();
@@ -455,7 +645,7 @@ impl Reader<'_> {
                         self.check()?;
                         bundle_matches(conn, scope, hash, Some(size), &mut matches)?;
                     }
-                    if let Some(out) = export.as_deref_mut() {
+                    if let Some((_, out)) = export.as_mut() {
                         for mut binding in claims.iter().cloned() {
                             binding.exported_from = supplier.namespace(scope);
                             out.bindings.push(binding);
@@ -463,7 +653,7 @@ impl Reader<'_> {
                     }
                 }
                 if scopes.is_empty()
-                    && let Some(out) = export.as_deref_mut()
+                    && let Some((_, out)) = export.as_mut()
                 {
                     out.bindings.extend(claims);
                 }
@@ -479,7 +669,7 @@ impl Reader<'_> {
                     } else {
                         scope_matches(conn, scope, id, declared_size, &mut local)?;
                     }
-                    if let Some(out) = export.as_deref_mut() {
+                    if let Some((reader, out)) = export.as_mut() {
                         let mut binding = AttachmentBinding {
                             source_version: supplier.version,
                             namespace: supplier.namespace(scope),
@@ -490,7 +680,7 @@ impl Reader<'_> {
                             source_id: id.into(),
                             candidates: Vec::new(),
                         };
-                        out.declare(self, &mut binding, local.values_mut())?;
+                        out.declare(reader, &mut binding, local.values_mut())?;
                         out.bindings.push(binding);
                     }
                     for (key, asset) in local {
@@ -520,10 +710,10 @@ impl Reader<'_> {
             }
         }
         if origin == bundle::FORMAT
-            && let Some(out) = export
+            && let Some((reader, out)) = export
         {
             for asset in matches.values() {
-                out.receive(self, asset)?;
+                out.receive(reader, asset)?;
             }
         }
         let mut matches = matches.into_values().collect::<Vec<_>>();
@@ -676,14 +866,14 @@ impl AttachmentExport {
 /// Match the native file identity inside the same stated message and chat.
 /// Distinct bodies for that identity are ambiguous.
 fn captured_attachment_blobs(
-    reader: &Reader<'_>,
+    reader: &AssetRead<'_>,
     message: &MessageId,
     supplier: i64,
     captured_origin: &str,
     source_id: &str,
     size: Option<u64>,
 ) -> Result<BTreeSet<BlobHash>> {
-    let conn = reader.conn()?;
+    let conn = reader.conn;
     let mut statement = conn.prepare_cached(
         "SELECT other.pk
          FROM message shown JOIN message_parse selected ON selected.pk = ?4 AND selected.message_pk=shown.pk
@@ -1006,15 +1196,15 @@ fn scope_matches(
 
 /// The BLAKE3 hash of a pinned member's bytes, read in fixed-size chunks.
 fn hash_member(
-    reader: &Reader<'_>,
+    reader: &AssetRead<'_>,
     input: &str,
     chain: i64,
     pin: &AssetSource,
 ) -> Result<BlobHash> {
     let size = pin.length;
     let mut source = reader
-        .stored_chain(input, chain, size)?
-        .reader(Arc::new(reader.blob_reader()?));
+        .chain(input, chain, 0..size)?
+        .reader(Arc::new(reader.archive.blobs()?));
     let mut buffer = [0u8; 64 * 1024];
     let mut digest = blake3::Hasher::new();
     let mut length = 0u64;

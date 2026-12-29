@@ -1,6 +1,6 @@
 //! Call and result are distinct observations. Neither binds the source
 //! session to a Git identity or proves which edits reached the index.
-mod git;
+pub(super) mod git;
 use super::*;
 use crate::places::attribution::Checkouts;
 use crate::row::Columns as _;
@@ -147,13 +147,12 @@ impl Reader<'_> {
         Ok(())
     }
 
-    pub(super) fn matching_writes(
+    pub(super) fn line_writes(
         &self,
         path: &str,
         line: usize,
-        content: &str,
-        card: &mut TraceCard,
-    ) -> Result<()> {
+        content: Option<&str>,
+    ) -> Result<Vec<TraceStep>> {
         // A checkout path can be shared or reused. Even a full match is
         // a comparison, never a choice of writer by timestamp.
         let mut statement=self.conn()?.prepare_cached(&format!(
@@ -162,36 +161,50 @@ impl Reader<'_> {
              JOIN session s ON s.pk=m.session_pk
              WHERE t.action IN ('file_write','file_edit') AND t.outcome='ok' AND coalesce(t.exit_code,0)=0
              AND (t.path=?1 OR (substr(t.path,1,1)='/' AND substr(t.path,-length(?1)-1)='/'||?1))
-             AND NOT ({}) ORDER BY m.id,b.position",crate::query::fields::hidden("s")))?;
+             AND NOT ({}) ORDER BY s.id,t.path,m.session_order DESC,b.position DESC",crate::query::fields::hidden("s")))?;
         let mut rows = statement.query([path])?;
+        let mut writes = Vec::new();
         while let Some(row) = rows.next()? {
             self.check()?;
+            let session: SessionId = row.id(2)?;
+            let path: String = row.get(4)?;
+            // Without a revision, keep the last recorded addition at this
+            // position in each transcript. Sessions have no shared order.
+            if content.is_none()
+                && matches!(writes.last(), Some(TraceStep::MatchingWrite {
+                session: s, path: p, ..
+            }) if s == &session && p == &path)
+            {
+                continue;
+            }
             let message: MessageId = row.id(0)?;
             let n = ordinal(row.get(1)?)?;
             let Some(pair) = self.message_tool_pair(&message, n)? else {
                 continue;
             };
             let Some(result) = pair.result else { continue };
-            let Some(patch_hash) = matching_patch(&pair.call.block, &result.block, line, content)
-            else {
+            let Some((text, patch_hash)) = patch_line(&pair.call.block, &result.block, line) else {
                 continue;
             };
-            card.chain.push(TraceStep::MatchingWrite {
+            if content.is_some_and(|expected| text != expected) {
+                continue;
+            }
+            writes.push(TraceStep::MatchingWrite {
                 call: Reference::Block { message, n },
                 result: source_ref(&result.source)?,
-                session: row.id(2)?,
+                session,
                 written_by: row.get(3)?,
-                path: row.get(4)?,
+                path,
                 line,
-                line_hash: BlobHash::of(content.as_bytes()),
+                line_hash: BlobHash::of(text.as_bytes()),
                 patch_hash,
             });
         }
-        Ok(())
+        Ok(writes)
     }
 }
 
-fn ordinal(value: String) -> Result<u64> {
+pub(super) fn ordinal(value: String) -> Result<u64> {
     value
         .parse()
         .map_err(|error| StoreError::stored_data(format!("tool block: {error}")))
@@ -201,7 +214,7 @@ fn source_ref(source: &Source) -> Result<Reference> {
         .map_err(|error| StoreError::stored_data(format!("tool source: {error}")))
 }
 
-fn matching_patch(call: &Block, result: &Block, line: usize, content: &str) -> Option<BlobHash> {
+fn patch_line<'a>(call: &'a Block, result: &'a Block, line: usize) -> Option<(&'a str, BlobHash)> {
     let Block::ToolCall {
         tool: Some(tool),
         written_text,
@@ -220,8 +233,10 @@ fn matching_patch(call: &Block, result: &Block, line: usize, content: &str) -> O
     match tool.as_str() {
         "Write" => {
             let text = written_text.as_deref()?;
-            (text.split_terminator('\n').nth(line - 1) == Some(content))
-                .then(|| BlobHash::of(text.as_bytes()))
+            Some((
+                text.split_terminator('\n').nth(line - 1)?,
+                BlobHash::of(text.as_bytes()),
+            ))
         }
         "Edit" | "MultiEdit" => {
             let data = data.as_ref()?;
@@ -239,8 +254,11 @@ fn matching_patch(call: &Block, result: &Block, line: usize, content: &str) -> O
                     if !entry.starts_with(['+', ' ']) {
                         return None;
                     }
-                    if next == line && entry.strip_prefix('+') == Some(content) {
-                        return Some(BlobHash::of(&serde_json::to_vec(hunk).ok()?));
+                    if next == line {
+                        return Some((
+                            entry.strip_prefix('+')?,
+                            BlobHash::of(&serde_json::to_vec(hunk).ok()?),
+                        ));
                     }
                     next = next.checked_add(1)?;
                 }

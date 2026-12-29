@@ -80,5 +80,7 @@
 
   globalThis.polylogueProvider = {
     ...site, fetchConversation, list, fetchFile, generating,
+    // The wrapper adds "response-" to the native responseId.
+    messageAt: (node) => site.messageUuidAt(node, "id", "response-"),
   };
 })();

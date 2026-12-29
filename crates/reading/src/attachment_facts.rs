@@ -1,21 +1,17 @@
 //! Attachment pages use stored file metadata. The byte operation checks bodies.
 //! Stored descriptors and the names their sources gave stay unchanged.
 use super::{AttachmentPlace, Error};
-use polylogue_model::{Attachment, AttachmentFailure, MessageId, read::*};
-use polylogue_store::{Reader, StoreError, assets::AttachmentState};
+use polylogue_model::{Attachment, MessageId, read::*};
+use polylogue_store::{
+    Reader, StoreError,
+    assets::{AttachmentResolution, Availability},
+};
 
 pub(super) type ReadyAttachment<'a> = dyn Fn(&AttachmentPlace) -> Result<ReadyCall, Error> + 'a;
 
 pub(super) enum Evidence<'a> {
     Page(&'a polylogue_model::bundle::MessageRecord),
     Stream(&'a polylogue_store::assets::AttachmentExport),
-}
-
-enum Availability {
-    Present(AttachmentPlace),
-    Unknown(&'static str),
-    Unavailable(String),
-    Failed(AttachmentFailure),
 }
 
 fn resolve(
@@ -61,49 +57,7 @@ fn resolve(
         }
         .into());
     }
-    let place = |input, blob| {
-        Availability::Present(AttachmentPlace {
-            message: message.clone(),
-            block: block_index,
-            attachment: attachment_index,
-            input,
-            binding: resolution.binding.clone(),
-            blob,
-        })
-    };
-    if let Some(hash) = resolution.inline_blob() {
-        reader.blob_reader()?.extent(&hashed_blobs::Hash(hash.0))?;
-        return Ok(place(None, Some(hash)));
-    }
-    if resolution.state == AttachmentState::Unavailable && !resolution.refusals.is_empty() {
-        return Ok(Availability::Unavailable(resolution.refusals.join(", ")));
-    }
-    if !matches!(
-        resolution.state,
-        AttachmentState::Available | AttachmentState::Ambiguous
-    ) && let Some(failure) = attachment.failure
-    {
-        return Ok(Availability::Failed(failure));
-    }
-    match resolution.state {
-        AttachmentState::Unknown => Ok(Availability::Unknown(
-            "the attachment has no source identity or import scope to match stored files",
-        )),
-        AttachmentState::Ambiguous => Ok(Availability::Unknown(
-            "several bodies are stated for this attachment",
-        )),
-        AttachmentState::Unavailable => Ok(Availability::Unavailable(
-            "the attachment's stored file is unavailable".into(),
-        )),
-        AttachmentState::Available => {
-            let [asset] = resolution.matches.as_slice() else {
-                return Err(StoreError::internal(
-                    "an available attachment must match exactly one stored file",
-                ));
-            };
-            Ok(place(Some(asset.input.clone()), asset.blob))
-        }
-    }
+    reader.attachment_availability(resolution)
 }
 
 pub(super) fn prepare(
@@ -142,15 +96,7 @@ pub(super) fn prepare(
     reader.check()?;
     let resolved = match resolve(reader, message, block, index, attachment, evidence) {
         Ok(resolved) => resolved,
-        Err(
-            error @ (StoreError::Io(_)
-            | StoreError::IoAt { .. }
-            | StoreError::Blobs(_)
-            | StoreError::BlobCorrupt(_)
-            | StoreError::NotFound(_)
-            | StoreError::Refused(_)
-            | StoreError::StoredValue { .. }),
-        ) => {
+        Err(error) if AttachmentResolution::unavailable_error(&error) => {
             // A cancellation or scope change outranks a simultaneous byte error.
             reader.check()?;
             Availability::Unavailable(error.to_string())

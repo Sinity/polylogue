@@ -259,14 +259,7 @@ pub struct CompileInput<'a> {
     pub ranking_identity: Option<String>,
     pub near: &'a NearFn<'a>,
 }
-pub struct AttachmentPlace {
-    pub message: MessageId,
-    pub block: usize,
-    pub attachment: usize,
-    pub input: Option<String>,
-    pub binding: String,
-    pub blob: Option<polylogue_model::BlobHash>,
-}
+pub use polylogue_store::assets::AttachmentPlace;
 
 /// Resolve one request on its reader. The start, alternates and page
 /// position all come from the same authenticated cursor.

@@ -193,15 +193,21 @@ fn run() -> ExitCode {
             let mut argv = vec!["polylogue".to_owned()];
             argv.extend(words.iter().cloned());
             // `--help` and `-h` as the first word are `help`.
-            if matches!(invocation.shape, Shape::Help) {
-                argv[1] = "help".into();
-            } else if let Shape::Command(Some(row)) = invocation.shape
+            let name = match &invocation.shape {
+                Shape::Help => {
+                    argv[1] = "help".into();
+                    Some("help")
+                }
+                Shape::Command(Some(row)) => Some(row.name),
+                _ => None,
+            };
+            if let Some(name) = name
                 && let [command @ .., flag] = words.as_slice()
                 && matches!(flag.as_str(), "--help" | "-h")
-                && command.iter().map(String::as_str).eq(row.name.split(' '))
+                && command.iter().map(String::as_str).eq(name.split(' '))
             {
                 argv.truncate(1);
-                argv.extend(["help".to_owned(), row.name.to_owned()]);
+                argv.extend(["help".to_owned(), name.to_owned()]);
             }
             let matches = match cli::command().try_get_matches_from(&argv) {
                 Ok(matches) => matches,

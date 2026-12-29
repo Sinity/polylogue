@@ -56,21 +56,6 @@ row! {
     }
 }
 
-row! {
-    struct FileRead {
-        message: MessageId,
-        ordinal: String,
-        command: String,
-    }
-    statements {
-        const FOR_PATH = "SELECT m.id AS message, coalesce(b.source_position,cast(b.position AS TEXT)) AS ordinal, t.command
-            FROM tool_call t JOIN block b ON b.pk=t.call_block_pk JOIN message m ON m.pk=b.message_pk
-            WHERE t.outcome='ok' AND t.command GLOB 'git show *'
-              AND instr(t.command, ?1)>0
-            ORDER BY m.at DESC, m.id DESC, b.position DESC";
-    }
-}
-
 impl Reader<'_> {
     /// A literal object read identifies its own revision. A nearby prompt
     /// or the current checkout cannot establish what a tool actually saw.
@@ -86,60 +71,61 @@ impl Reader<'_> {
                 reason: "a file trace needs a path and a positive line number".into(),
             });
         }
+        use crate::row::Columns as _;
         let mut reads = BTreeMap::new();
-        for read in self.conn()?.all(&FileRead::FOR_PATH, [path])? {
+        let mut query = self.conn()?.prepare_cached(&format!(
+            "SELECT m.id,coalesce(b.source_position,cast(b.position AS TEXT)),t.command
+             FROM tool_call t JOIN block b ON b.pk=t.call_block_pk JOIN message m ON m.pk=b.message_pk
+             JOIN session s ON s.pk=m.session_pk
+             WHERE t.outcome='ok' AND coalesce(t.exit_code,0)=0 AND t.run_by_script=0
+               AND t.command GLOB 'git show *' AND instr(t.command, ?1)>0 AND NOT ({})
+             ORDER BY m.at DESC, m.id DESC, b.position DESC",
+            crate::query::fields::hidden("s")
+        ))?;
+        let mut rows = query.query([path])?;
+        while let Some(row) = rows.next()? {
             self.check()?;
-            let Some(spec) = read.command.strip_prefix("git show ") else {
+            let recorded: String = row.get(2)?;
+            let Some(hash) = evidence::git::file_revision(&recorded, path) else {
                 continue;
             };
-            let Some((hash, _)) = spec.trim_start_matches(['\'', '"']).split_once(':') else {
-                continue;
-            };
-            if !matches!(hash.len(), 40 | 64)
-                || !hash.bytes().all(|c| c.is_ascii_hexdigit())
-                || commit.is_some_and(|wanted| !wanted.eq_ignore_ascii_case(hash))
-            {
+            if commit.is_some_and(|wanted| !wanted.eq_ignore_ascii_case(hash)) {
                 continue;
             }
-            // Compare a single literal argument. A pipeline, substitution or
-            // redirect can change the returned lines.
-            let object = format!("{hash}:{path}");
-            let literal = (path
-                .chars()
-                .all(|c| c.is_alphanumeric() || "/_.-".contains(c))
-                && spec == object)
-                || (!path.contains('\'')
-                    && (spec == format!("'{object}'") || spec == format!("{hash}:'{path}'")))
-                || (!path.contains(['"', '$', '`', '\\'])
-                    && (spec == format!("\"{object}\"") || spec == format!("{hash}:\"{path}\"")));
-            if !literal {
-                continue;
-            }
-            let ordinal = read
-                .ordinal
-                .parse::<u64>()
-                .map_err(|error| StoreError::stored_data(format!("file read block: {error}")))?;
-            let Some(pair) = self.message_tool_pair(&read.message, ordinal)? else {
+            let message: MessageId = row.id(0)?;
+            let ordinal = evidence::ordinal(row.get(1)?)?;
+            let Some(pair) = self.message_tool_pair(&message, ordinal)? else {
                 continue;
             };
             let Some((command, stdout)) = pair.result.as_ref().and_then(|result| {
                 polylogue_sources::claude_code::blocks::bash_stdout(&pair.call.block, &result.block)
+                    .or_else(|| {
+                        polylogue_sources::codex::exec_output(&pair.call.block, &result.block)
+                    })
             }) else {
                 continue;
             };
             let Some(content) = stdout.split_terminator('\n').nth(line - 1) else {
                 continue;
             };
-            if command != read.command {
+            if command != recorded {
                 continue;
             }
-            reads.entry(hash.to_ascii_lowercase()).or_insert((
-                content.to_owned(),
-                Reference::Block {
-                    message: read.message,
-                    n: ordinal,
-                },
-            ));
+            let (observed, _) = reads.entry(hash.to_ascii_lowercase()).or_insert_with(|| {
+                (
+                    content.to_owned(),
+                    Reference::Block {
+                        message,
+                        n: ordinal,
+                    },
+                )
+            });
+            if observed.as_str() != content {
+                return Err(StoreError::ReferenceUnavailable {
+                    reference: format!("file:{path}@{hash}#L{line}"),
+                    reason: "recorded reads disagree about the content of this line".into(),
+                });
+            }
         }
         if reads.len() > 1 {
             return Err(StoreError::Ambiguous {
@@ -159,7 +145,33 @@ impl Reader<'_> {
             });
         }
         let Some((commit, (content, source))) = reads.pop_first() else {
-            return Ok(None);
+            if commit.is_some() {
+                return Ok(None);
+            }
+            let writes = self.line_writes(path, line, None)?;
+            if writes.is_empty() {
+                return Ok(None);
+            }
+            let [TraceStep::MatchingWrite { call, .. }] = writes.as_slice() else {
+                return Err(StoreError::Ambiguous {
+                    reference: format!("file:{path}#L{line}"),
+                    candidates: writes
+                        .iter()
+                        .filter_map(|step| match step {
+                            TraceStep::MatchingWrite { call, .. } => Some(call.to_string()),
+                            _ => None,
+                        })
+                        .collect(),
+                });
+            };
+            let Some(mut card) = self.record_chain(call)? else {
+                return Ok(None);
+            };
+            card.chain.extend(writes);
+            card.chain.push(TraceStep::Unavailable {
+                reason: "Last recorded write at this line in transcript order. No recorded revision establishes that it survived".into(),
+            });
+            return Ok(Some(card));
         };
         let Some(mut card) = self.record_chain(&source)? else {
             return Ok(None);
@@ -168,8 +180,8 @@ impl Reader<'_> {
             path: path.into(),
             commit: commit.clone(),
         };
-        card.missing.retain(|item| item != "file-line lineage");
-        self.matching_writes(path, line, &content, &mut card)?;
+        card.chain
+            .extend(self.line_writes(path, line, Some(&content))?);
         card.chain.push(TraceStep::Unavailable {reason: "A matching write cannot establish which bytes were staged or who originated this line".into()});
         card.chain.insert(
             0,
@@ -269,11 +281,6 @@ impl Reader<'_> {
             chain: vec![TraceStep::Record {
                 reference: reference.clone(),
             }],
-            missing: vec![
-                "quote origins".into(),
-                "paste origins".into(),
-                "file-line lineage".into(),
-            ],
         };
         let message_ref = Reference::Message(message.clone());
         if &message_ref != reference {
@@ -312,8 +319,9 @@ impl Reader<'_> {
                 ));
             }
             if sparse {
-                card.missing
-                    .push("per-block origins for sparse content".into());
+                card.chain.push(TraceStep::Unavailable {
+                    reason: "per-block origins for sparse content".into(),
+                });
             }
             let identify = multiple || renamed;
             card.chain.push(TraceStep::InputRecord {
@@ -372,6 +380,11 @@ impl Reader<'_> {
                     reason: format!("reader version is unavailable for {input} chain {chain}"),
                 });
             }
+        }
+        if matches!(reference, Reference::Message(_)) {
+            card.chain.push(TraceStep::Unavailable {
+                reason: "paste origins are not traced".into(),
+            });
         }
         card.chain.extend(matching);
         self.invocations(reference, &message, &mut card)?;
@@ -434,7 +447,6 @@ impl Reader<'_> {
 /// The rows this module declares statements for, for the every-statement test.
 #[cfg(test)]
 pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
-    check.row::<FileRead>();
     check.row::<TraceSource>();
     check.row::<TraceExtent>();
 }

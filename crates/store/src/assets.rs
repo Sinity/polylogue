@@ -12,7 +12,11 @@ pub(crate) mod received;
 use polylogue_sources::origin::export_assets;
 pub(crate) use received::received_source;
 mod read;
-pub use read::{AssetMatch, AttachmentExport, AttachmentResolution, AttachmentState, not_stored};
+pub(crate) use read::AssetRead;
+pub use read::{
+    AssetMatch, AttachmentExport, AttachmentPlace, AttachmentResolution, AttachmentState,
+    Availability, not_stored,
+};
 
 pub const RULES: u32 = 1;
 

@@ -1,5 +1,5 @@
 use super::*;
-use polylogue_model::{Block, Role};
+use polylogue_model::{AttachmentFailure, Block, Role};
 use polylogue_store::{
     ReadPool,
     fixture::writer::{WriterArchive, message, sid},
@@ -159,5 +159,90 @@ fn attachment_descriptor_mismatch_names_the_mismatch() {
         format!(
             "the attachment descriptor for {message} block 0 attachment 0 differs from the one its source records"
         )
+    );
+}
+
+#[test]
+fn attachments_unit_lists_availability() {
+    use polylogue_store::{fixture::options::query_options, query::compile};
+    let mut writer = WriterArchive::new();
+    let sizes = [None, Some(0), Some(17)];
+    let files = sizes
+        .into_iter()
+        .enumerate()
+        .map(|(i, size)| {
+            Block::File(Attachment {
+                name: Some(format!("report-{i}.txt")),
+                size,
+                failure: (i == 1).then_some(AttachmentFailure::InvalidBase64),
+                blob: (i == 2).then(|| polylogue_model::BlobHash::of(b"not stored")),
+                ..Attachment::default()
+            })
+        })
+        .collect();
+    let row = message("file", "attachments", Role::User, 1, files);
+    let id = row.id.clone();
+    writer.write("attachments", vec![row]);
+    let pool = ReadPool::open(&writer.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    let opts = query_options("2026-10-29T12:00:00Z", "Etc/UTC", 0, &["claude-code"]);
+    let query = |text| {
+        let program = compile(text, &opts).unwrap();
+        let mut rows = vec![];
+        reader
+            .visit_query_values(&program, |row| {
+                rows.push(row);
+                Ok::<_, StoreError>(std::ops::ControlFlow::Continue(()))
+            })
+            .unwrap();
+        rows
+    };
+    let rows = query("attachments");
+    assert_eq!(rows.len(), 3);
+    for (i, size) in sizes.into_iter().enumerate() {
+        let mut read = item(&reader, &id);
+        read.source.block = Some(i as u64);
+        let ItemKind::Attachment { attachment, .. } = &mut read.kind else {
+            unreachable!()
+        };
+        **attachment = reader.attachment(&id, i, 0).unwrap().source;
+        let prepared = prepare(&reader, read, 0, None, &|_| panic!("no stored file")).unwrap();
+        let ItemKind::Attachment {
+            attachment,
+            availability,
+            ..
+        } = prepared.kind
+        else {
+            unreachable!()
+        };
+        assert_eq!(attachment.size, size);
+        assert_eq!(rows[i]["message"], id.to_string());
+        assert_eq!(rows[i]["block"], i);
+        assert_eq!(rows[i]["position"], 0);
+        assert_eq!(rows[i]["size"], serde_json::json!(attachment.size));
+        match i {
+            0 => {
+                assert!(matches!(availability, ValueState::Unknown { .. }));
+                assert!(rows[i]["availability"].is_null());
+            }
+            1 => {
+                assert_eq!(
+                    availability,
+                    ValueState::known("failed: invalid inline base64".into())
+                );
+                assert_eq!(rows[i]["availability"], "failed");
+            }
+            _ => {
+                assert!(matches!(availability, ValueState::Unavailable { .. }));
+                assert_eq!(rows[i]["availability"], "unavailable");
+            }
+        }
+    }
+    assert_eq!(query("attachments where size:unknown"), rows[..1]);
+    assert_eq!(query("attachments where size = 0"), rows[1..2]);
+    assert_eq!(query("attachments where NOT size = 0"), rows[2..]);
+    assert_eq!(
+        query("attachments where report availability:unknown"),
+        rows[..1]
     );
 }

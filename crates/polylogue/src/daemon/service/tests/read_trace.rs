@@ -26,7 +26,7 @@ fn card(page: &ReadPage) -> &TraceCard {
 }
 
 #[test]
-fn trace_shows_record_chain_and_names_unbuilt_sources() {
+fn trace_reopens_the_record_and_its_stored_bytes() {
     let text = "neutral trace text";
     let original = polylogue_testkit::claude_user("u1", "s1", text).into_bytes();
     let mut d = test_daemon::start(text);
@@ -39,10 +39,6 @@ fn trace_shows_record_chain_and_names_unbuilt_sources() {
     );
     assert_eq!(first.document.header.view, View::Trace);
     assert_eq!(first.document.header.target, "message:claude-code:u1");
-    assert_eq!(
-        trace.missing,
-        ["quote origins", "paste origins", "file-line lineage"]
-    );
     let (input, chain, start, end) = trace
         .chain
         .iter()
@@ -93,7 +89,7 @@ fn trace_shows_record_chain_and_names_unbuilt_sources() {
             "trace is provenance, not transcript"
         );
         assert!(text.contains("Stored bytes:"));
-        assert!(text.contains("quote origins: not built yet"));
+        assert!(text.contains("paste origins are not traced"));
     }
     d.restart();
     d.pause_notices();
@@ -298,4 +294,88 @@ fn trace_pages_keep_every_source_after_restart() {
             .count(),
         9
     );
+}
+
+#[test]
+fn trace_file_line_names_writing_call() {
+    let d = test_daemon::start_over_morrow(&|_| {});
+    let page = crate::test_answers::read(read("file:Cargo.toml#L1").answer(&d.daemon));
+    let trace = card(&page);
+    let writer = crate::test_answers::read(
+        read("tool:claude-code:7f3a2c10-0001-4000-8000-000000000001#toolu_0102").answer(&d.daemon),
+    );
+    assert!(
+        card(&writer)
+            .chain
+            .iter()
+            .any(|step| matches!(step, TraceStep::Invocation { call, .. } if call == &trace.item))
+    );
+    assert!(
+        trace
+            .chain
+            .iter()
+            .any(|step| matches!(step, TraceStep::MatchingWrite {
+        call, line: 1, line_hash, ..
+    } if call == &trace.item && *line_hash == BlobHash::of(b"[package]")))
+    );
+    assert!(
+        !trace
+            .chain
+            .iter()
+            .any(|step| matches!(step, TraceStep::FileRead { .. }))
+    );
+}
+
+#[test]
+fn derived_trace_sets_rebuild_identically() {
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let seed = |home: &std::path::Path| {
+        let records = [
+            json!({"type":"user","uuid":"paste","sessionId":"work","timestamp":"2026-03-01T10:01:00Z",
+                "message":{"role":"user","content":"inspect blue fern"}}),
+            json!({"type":"assistant","uuid":"show","sessionId":"work","parentUuid":"paste","timestamp":"2026-03-01T10:01:01Z",
+                "message":{"id":"msg_show","role":"assistant","stop_reason":"tool_use","content":[
+                    {"type":"tool_use","id":"read-file","name":"Bash","input":{"command":format!("git show {commit}:src/lib.rs")}}]}}),
+            json!({"type":"user","uuid":"result","sessionId":"work","parentUuid":"show","timestamp":"2026-03-01T10:01:02Z",
+                "message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"read-file","content":"one\ntwo\n"}]},
+                "toolUseResult":{"stdout":"one\ntwo\n","stderr":""}}),
+        ];
+        std::fs::write(
+            home.join(".claude/projects/-p/work.jsonl"),
+            records.map(|v| format!("{v}\n")).concat(),
+        )
+        .unwrap();
+    };
+    let mut d = test_daemon::start_with_sources_and_workers("a blue fern grows", &seed, 3, 2);
+    let traces = |d: &test_daemon::TestDaemon| {
+        [
+            "span:message:claude-code:paste#b=8-17",
+            "file:src/lib.rs#L2",
+        ]
+        .map(|target| {
+            let page = crate::test_answers::read(read(target).answer(&d.daemon));
+            card(&page).clone()
+        })
+    };
+    let before = traces(&d);
+    let occurrence = before[0].chain.iter().find_map(|step| match step {
+        TraceStep::Occurrence { span, .. } => Some(span.to_string()),
+        _ => None,
+    });
+    assert_eq!(
+        occurrence.as_deref(),
+        Some("span:block:claude-code:u1#0#b=2-11")
+    );
+    assert!(
+        matches!(before[1].chain.first(),Some(TraceStep::FileRead{line:2,commit:id,..}) if id==commit)
+    );
+    let index = d.daemon.archive.paths.index_db();
+    d.restart_after_stop(|| {
+        rusqlite::Connection::open(index)
+            .unwrap()
+            .execute_batch("PRAGMA user_version=1")
+            .unwrap();
+    });
+    d.wait_for(|status| status["store"]["messages"] == 4 && status["store"]["search_pending"] == 0);
+    assert_eq!(traces(&d), before);
 }

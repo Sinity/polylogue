@@ -192,10 +192,26 @@ fn help_and_version_answer_with_an_unreadable_configuration() {
 fn command_help_uses_the_topic_with_examples_offline() {
     let dir = tempfile::tempdir().unwrap();
     let env = crate::Fixture::under(dir.path());
-    for name in ["status", "dev schema infer", "import"] {
+    let reference = super::cli(&env, &["help", "--all"]);
+    assert!(reference.status.success(), "{reference:?}");
+    let manual = std::str::from_utf8(&reference.stdout).unwrap();
+    // The full reference prints the command name flush left before its
+    // options and examples.
+    let commands = manual
+        .lines()
+        .filter_map(|line| line.strip_prefix("polylogue "));
+    let mut checked = Vec::new();
+    for name in commands {
         let topic = super::cli(&env, &["help", name]);
         assert!(topic.status.success(), "{topic:?}");
-        assert!(String::from_utf8_lossy(&topic.stdout).contains("Examples:"));
+        let text = std::str::from_utf8(&topic.stdout).unwrap();
+        assert!(text.contains("Examples:"), "{name}: {text}");
+        assert!(
+            text.lines()
+                .any(|line| line.strip_prefix("polylogue ") == Some(name)),
+            "{name}: {text}"
+        );
+        checked.push(name);
         for flag in ["--help", "-h"] {
             let mut args = name.split(' ').collect::<Vec<_>>();
             args.push(flag);
@@ -204,4 +220,9 @@ fn command_help_uses_the_topic_with_examples_offline() {
             assert_eq!(output.stdout, topic.stdout, "{args:?}");
         }
     }
+    assert!(
+        checked.contains(&"status")
+            && checked.contains(&"dev schema infer")
+            && checked.contains(&"set")
+    );
 }

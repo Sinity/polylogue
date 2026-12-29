@@ -22,5 +22,21 @@ globalThis.polylogueConversation = function (name) {
     return { id: conversationId(location.href), temporary: false };
   }
 
-  return { name, path, conversationId, pageUrl, currentConversation };
+  function isUuid(value) {
+    return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
+  }
+
+  // A nested marker leaves the passage's owner ambiguous, even when both
+  // ends of the selection are outside the nested message.
+  function messageUuidAt(node, attribute, prefix = "") {
+    const selector = prefix ? `[${attribute}^="${prefix}"]` : `[${attribute}]`;
+    const at = node?.nodeType === 1 ? node : node?.parentElement;
+    if (at?.closest('[role="toolbar"], [data-no-copy], button')) return null;
+    const element = at?.closest(selector);
+    if (!element || element.parentElement?.closest(selector) || element.querySelector(selector)) return null;
+    const id = element.getAttribute(attribute).slice(prefix.length);
+    return isUuid(id) ? { element, id } : null;
+  }
+
+  return { name, path, conversationId, pageUrl, currentConversation, isUuid, messageUuidAt };
 };

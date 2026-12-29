@@ -597,6 +597,18 @@ fn not_withdrawn(a: &Aliases) -> String {
     format!("NOT {}", fields::withdrawn_annotation(&a.row))
 }
 
+/// Finding a slot's stored file takes several lookups. Only the blocks that
+/// carry a file, which few tool results do, are asked for theirs.
+fn attachments_from(a: &Aliases) -> String {
+    a.expand(&format!(
+        "message {{m}} CROSS JOIN block {{b}} ON {{b}}.message_pk={{m}}.pk AND {}
+         JOIN session {{s}} ON {{s}}.pk={{m}}.session_pk
+         CROSS JOIN json_each(pl_attachments({{m}}.id,
+             coalesce({{b}}.source_position, CAST({{b}}.position AS TEXT)))) {{r}}",
+        crate::query::fields::block_has_attachments("{b}")
+    ))
+}
+
 fn intervals_from(a: &Aliases) -> String {
     format!(
         "session_interval {r} JOIN session {s} ON {s}.pk={r}.session_pk AND {}",

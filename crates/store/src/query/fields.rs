@@ -210,7 +210,7 @@ impl StoredTime {
 }
 pub(crate) fn stored_time(unit: Unit, field: &str, a: &Aliases) -> Option<StoredTime> {
     let (at, until, precision, periods, bytes, storage) = match (unit, field) {
-        (Messages | Blocks | ToolCalls, "at") => (
+        (Messages | Blocks | Attachments | ToolCalls, "at") => (
             "{m}.at",
             "{m}.at_until",
             "{m}.at_precision",
@@ -333,14 +333,28 @@ pub struct HasValue {
     pub sql: fn(&str) -> String,
 }
 
+/// A tool result is evidence even in a user-role message. Otherwise a file
+/// going to the model alone cannot identify its supplier.
+pub(crate) const ATTACHMENT_SUPPLIER: &str = "CASE
+    WHEN {b}.kind='tool_result' THEN 'tool'
+    WHEN {m}.written_by='human' AND json_extract({r}.value,'$.direction')='input' THEN 'operator'
+    WHEN {m}.written_by='model' AND json_extract({r}.value,'$.direction')='output' THEN 'model'
+    END";
+
 /// Only tool results need a body read. Their attachment list stays in the
 /// block even when the output text and structured data are stored separately.
-fn message_has_attachments(m: &str) -> String {
-    let body = crate::content::sql_for(crate::content::BODY_BYTES_SQL, "xb");
+pub(crate) fn block_has_attachments(b: &str) -> String {
+    let body = crate::content::sql_for(crate::content::BODY_BYTES_SQL, b);
     format!(
-        "EXISTS (SELECT 1 FROM block xb WHERE xb.message_pk = {m}.pk
-         AND CASE WHEN xb.kind = 'tool_result' THEN pl_has_attachments({body})
-                  ELSE xb.kind IN ('image', 'file') END)"
+        "CASE WHEN {b}.kind = 'tool_result' THEN pl_has_attachments({body})
+              ELSE {b}.kind IN ('image', 'file') END"
+    )
+}
+
+fn message_has_attachments(m: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM block xb WHERE xb.message_pk = {m}.pk AND {})",
+        block_has_attachments("xb")
     )
 }
 
