@@ -686,8 +686,15 @@ inside one transaction.
   waiting for readers on its last frame. At the log limit the copy thread
   spaces retries at least 50 ms apart so live writes can continue. When a
   commit overtook the copy, the next one, which has only that commit's pages
-  left, holds back every write for at most half a second: captures that
-  follow each other without a pause would otherwise overtake every copy.
+  left, holds back every write for half a second: captures that follow each
+  other without a pause would otherwise overtake every copy. If that copy
+  needed longer than its hold, the next hold lasts twice as long, up to 4
+  seconds, until the log has been emptied: how long a copy and its sync take
+  is up to the drive. A reader that keeps the log never lengthens a hold and
+  ends it at once, since holding writes would not help. Writes that were held
+  go on before the next hold begins. The archive has them already; what waits
+  is their row in the index. On a drive that needs more than 4 seconds even
+  for so short a copy, the log grows until a copy is faster or writes pause.
   The limit is a threshold, not a disk quota. After a minute the writer
   resumes background work too. A read with no deadline can pin its snapshot
   indefinitely, so the log can grow by every subsequent commit until that
