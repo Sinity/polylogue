@@ -16,14 +16,15 @@ pub fn catalog_fingerprint() -> &'static str {
     static FINGERPRINT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         // Catalog has no arbitrary JSON maps; derived struct serialization has stable
         // field order even when serde_json's preserve_order feature is enabled.
-        // Help text does not change what a query means, so editing it must
-        // not stale stored runs.
+        // Help text and which corrections a refusal offers do not change what
+        // a query means, so editing them must not stale stored runs.
         let mut meaning = (*crate::catalog::catalog(&[])).clone();
         for unit in &mut meaning.units {
             unit.help.clear();
             for field in &mut unit.fields {
                 field.help.clear();
                 field.read_as.clear();
+                field.pattern = Default::default();
             }
         }
         for function in &mut meaning.functions {

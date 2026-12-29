@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 /// Start a session Polylogue hosts, in `cwd`, with `text` as its first
 /// turn: on `harness`, or as an instance of `role`.
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Start {
     /// The first turn
@@ -39,7 +39,7 @@ pub struct Start {
 }
 
 /// A hook takes the messages and notices pending for its session.
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Claim {
     pub session: SessionId,
@@ -56,7 +56,7 @@ pub struct Claim {
 }
 
 /// The synchronous permission hook asks for a decision given ahead.
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Permission {
     pub session: SessionId,

@@ -33,7 +33,7 @@ use std::sync::Arc;
 /// One daemon operation: its argument and reply types, how a request is
 /// treated, and what answers it.
 pub(crate) trait Operation: 'static {
-    type Arguments: DeserializeOwned + JsonSchema;
+    type Arguments: Serialize + DeserializeOwned + JsonSchema;
     type Reply: Serialize + DeserializeOwned + JsonSchema;
     /// The reply as text for a person or a model.
     const PRINT: fn(&Self::Reply, TextStyle) -> String = crate::print::json::<Self::Reply>;
@@ -43,8 +43,8 @@ pub(crate) trait Operation: 'static {
     fn run(arguments: Self::Arguments, call: &Call<'_>) -> Result<Answer<Self::Reply>, Failure>;
     /// The same request answered as one reply, for a caller that cannot
     /// hold a stream; none when it does not stream.
-    fn without_stream(_arguments: &Self::Arguments) -> Result<Option<Value>, Failure> {
-        Ok(None)
+    fn without_stream(_arguments: &Self::Arguments) -> Option<Self::Arguments> {
+        None
     }
 }
 
@@ -369,7 +369,9 @@ impl<O: Operation> Row for OperationRow<O> {
         let arguments = decode::<O::Arguments>(arguments)?;
         Ok(Inspection {
             policy: O::policy(&arguments, channel)?,
-            without_stream: O::without_stream(&arguments)?,
+            without_stream: O::without_stream(&arguments)
+                .map(|arguments| serde_json::to_value(arguments).map_err(Failure::internal))
+                .transpose()?,
         })
     }
 

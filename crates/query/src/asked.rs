@@ -105,6 +105,7 @@ fn declared(unit: Unit, name: &str, definition: &Shape) -> Asked {
         unit,
         name: Box::leak(name.to_owned().into_boxed_str()),
         kind,
+        scalar: kind != Kind::Special,
         values: (!words.is_empty()).then(|| &*Box::leak(words.into_boxed_slice())),
         origin_values: false,
         stored_unknown: None,

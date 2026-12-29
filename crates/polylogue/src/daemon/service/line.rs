@@ -34,9 +34,9 @@ impl Operation for Line {
     type Reply = LineAnswer;
     const PRINT: fn(&Self::Reply, TextStyle) -> String = crate::print::line;
     /// Each read pages instead of streaming or following.
-    fn without_stream(rows: &Rows) -> Result<Option<serde_json::Value>, Failure> {
+    fn without_stream(rows: &Rows) -> Option<Rows> {
         if !streams(rows) || picking(rows) {
-            return Ok(None);
+            return None;
         }
         let mut paged = rows.clone();
         for step in &mut paged.steps {
@@ -45,9 +45,7 @@ impl Operation for Line {
                 read.delivery = polylogue_model::read::ReadDelivery::Page;
             }
         }
-        serde_json::to_value(paged)
-            .map(Some)
-            .map_err(Failure::internal)
+        Some(paged)
     }
     /// A line changes the archive when a step writes or acts (a brief writes nothing: a hook's brief becomes a
     /// delivery with its receipt); a line with a streamed read, or one that

@@ -511,7 +511,7 @@ macro_rules! polylogue_field_declarations {
                 => Rule::NONE.sql("{s}.kind"),
             SessionsTitle = f(Sessions, "title", Substring, "the displayed title")
                 => Rule::NONE.sql_fn(sessions_title),
-            SessionsRepo = sp(Sessions, "repo", "the repository: name, owner/name or URL")
+            SessionsRepo = sp(Sessions, "repo", "the repository: name, owner/name or URL").scalar()
                 => Rule::NONE.custom(custom::repo).sql_fn(|a| places::session(&a.s, "repo")),
             SessionsRepoBasis = v(
                     Sessions,
@@ -547,6 +547,7 @@ macro_rules! polylogue_field_declarations {
                     "cwd",
                     "working directory, and the directories below it",
                 )
+                .scalar()
                 => Rule::NONE.custom(custom::cwd).sql("{s}.cwd"),
             // Gone: an export that lists every conversation of the session's account
             // (one input, or every input of its import) holds messages newer than the
@@ -674,7 +675,7 @@ macro_rules! polylogue_field_declarations {
                     "Claude Code or the originating client named by this Codex thread, unknown without consistent evidence",
                 )
                 => Rule::NONE.sql("{s}.harness"),
-            SessionsModel = sp(Sessions, "model", "a model that wrote at least one message")
+            SessionsModel = sp(Sessions, "model", "a model that wrote at least one message").scalar()
                 => Rule::NONE.custom(custom::model).sql(
                         "(SELECT x.model FROM message x WHERE x.session_pk = {s}.pk AND x.model IS NOT NULL GROUP BY x.model ORDER BY count(*) DESC LIMIT 1)",
                     ),
@@ -683,12 +684,14 @@ macro_rules! polylogue_field_declarations {
                     "project",
                     "a project it worked in: a repository or directory name, or a path",
                 )
+                .scalar()
                 => Rule::NONE.custom(custom::project).sql_fn(|a| places::session(&a.s, "project")),
             SessionsStartedIn = sp(
                     Sessions,
                     "started_in",
                     "the project its tree's root session started in",
                 )
+                .scalar()
                 => Rule::NONE.custom(custom::started_in).sql_fn(|a| places::started_in(&a.s)),
             SessionsTag = sp(
                     Sessions,
@@ -963,6 +966,7 @@ macro_rules! polylogue_field_declarations {
                     "worked_in",
                     "for model responses: the project worked on; several share one response",
                 )
+                .scalar()
                 => Rule::NONE.custom(custom::worked_in).sql_fn(|a| places::response(&a.m, &a.s)),
             MessagesWorkBasis = v(
                     Messages,
@@ -977,6 +981,7 @@ macro_rules! polylogue_field_declarations {
                     "started_in",
                     "the project its session's tree started in",
                 )
+                .scalar()
                 => Rule::NONE.custom(custom::started_in).sql_fn(|a| places::started_in(&a.s)),
             MessagesAt = f(Messages, "at", Time, "provider time") => Rule::NONE.sql("{m}.at"),
             MessagesFirstSeen = f(
@@ -1098,6 +1103,7 @@ macro_rules! polylogue_field_declarations {
                     "mcp_server",
                     "for MCP tools, the server part of the name",
                 )
+                .scalar()
                 => Rule::NONE.custom(custom::mcp_server).sql_fn(|a| mcp_server_name(&format!("{}.tool", a.t))),
             ToolCallsAction = v(
                     ToolCalls,
@@ -1106,7 +1112,7 @@ macro_rules! polylogue_field_declarations {
                     "shell, file_read, file_write, file_edit, search, web, …",
                 )
                 => Rule::NONE.sql("{t}.action"),
-            ToolCallsCommand = sp(ToolCalls, "command", "the shell command (substring)")
+            ToolCallsCommand = sp(ToolCalls, "command", "the shell command (substring)").scalar()
                 => Rule::NONE.custom(custom::tool_call_text).sql("{t}.command"),
             ToolCallsCommandNorm = f(
                     ToolCalls,
@@ -1123,18 +1129,21 @@ macro_rules! polylogue_field_declarations {
                     "path",
                     "a file path in the arguments (substring)",
                 )
+                .scalar()
                 => Rule::NONE.custom(custom::tool_call_text).sql("{t}.path"),
             ToolCallsRepo = sp(
                     ToolCalls,
                     "repo",
                     "a repository the call names, else its response's: name, owner/name or URL",
                 )
+                .scalar()
                 => Rule::NONE.custom(custom::repo).sql_fn(|a| places::call(&a.t, &a.m, &a.s, "repo")),
             ToolCallsProject = sp(
                     ToolCalls,
                     "project",
                     "a project the call names, else its response's",
                 )
+                .scalar()
                 => Rule::NONE.custom(custom::project).sql_fn(|a| places::call(&a.t, &a.m, &a.s, "project")),
             ToolCallsOutcome = v(
                     ToolCalls,

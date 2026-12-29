@@ -231,7 +231,7 @@ pub struct Measure {
     pub resolved: ResolvedQuery,
 }
 
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Sql {
     /// One SQL statement
