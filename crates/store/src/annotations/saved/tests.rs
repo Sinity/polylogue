@@ -268,6 +268,7 @@ fn saved_query_record_keeps_history_kept_watch_and_dependent_identities() {
             rows_json: "{\"unit\":\"sessions\",\"columns\":[],\"rows\":[]}".into(),
         },
         5,
+        None,
     )
     .unwrap();
     drop(conn);

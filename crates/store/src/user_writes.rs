@@ -477,8 +477,10 @@ pub(crate) fn apply_resolving(
     seq: i64,
     preparation: Preparation<'_>,
 ) -> Result<WriteResult> {
-    let prepared = resolve(tx, original, r, seq, preparation)?;
-    crate::authored_records::commit(tx, &prepared, seq)?;
+    let (prepared, saved) = resolve(tx, original, r, seq, preparation)?;
+    if !matches!(r.write, UserWrite::MarkSeen { .. }) || !prepared.outcome.repeat {
+        crate::authored_records::commit(tx, &prepared, saved, seq)?;
+    }
     WriteResult::recorded(&prepared, prepared.outcome.clone())
 }
 
@@ -490,7 +492,7 @@ fn resolve(
     r: &UserRequest,
     seq: i64,
     preparation: Preparation<'_>,
-) -> Result<PreparedRequest> {
+) -> Result<(PreparedRequest, Option<crate::selection::SavedParts>)> {
     let at = r.at.unix_ms();
     let hash = |reference: &polylogue_model::Reference| {
         if !reference.holds_text() {
@@ -522,6 +524,7 @@ fn resolve(
             .resolve(input)
     };
     let mut accepted = r.clone();
+    let mut decoded = None;
     let mut effect = AuthoredEffect {
         deliveries: literal_deliveries(r),
         ..AuthoredEffect::default()
@@ -575,7 +578,7 @@ fn resolve(
                 })
                 .collect::<Result<Vec<_>>>()?;
             if statements.is_empty() {
-                // The writer rolls this back.
+                // No request or revision to record.
                 UserOutcome {
                     repeat: true,
                     ..own()
@@ -585,7 +588,8 @@ fn resolve(
             }
         }
         UserWrite::Save(selected) => {
-            let (report, kept) = save::resolve(tx, selected, context, &mut resolve_saved)?;
+            let (report, kept, parts) = save::resolve(tx, selected, context, &mut resolve_saved)?;
+            decoded = Some(parts);
             if let UserWrite::Save(save) = &mut accepted.write {
                 save.outcomes = Some(report);
             }
@@ -817,11 +821,14 @@ fn resolve(
     // Portable results have always ordered the facts by ID. Per-part
     // outcomes above use placement order, including skipped positions.
     effect.annotations.sort_unstable_by(|a, b| a.id.cmp(&b.id));
-    Ok(PreparedRequest {
-        request: accepted,
-        outcome,
-        effect,
-    })
+    Ok((
+        PreparedRequest {
+            request: accepted,
+            outcome,
+            effect,
+        },
+        decoded,
+    ))
 }
 
 #[cfg(test)]

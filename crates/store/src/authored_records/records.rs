@@ -135,8 +135,12 @@ pub(crate) fn insert_saved_result(
     conn: &Connection,
     value: &SavedResult,
     counter: i64,
-) -> Result<u64> {
-    let decoded = crate::selection::decode_saved_result_body(&value.id, &value.rows_json)?;
+    parts: Option<crate::selection::SavedParts>,
+) -> Result<()> {
+    let decoded = match parts {
+        Some(parts) => parts,
+        None => crate::selection::decode_saved_result_body(&value.id, &value.rows_json)?,
+    };
     let source = &decoded.source;
     conn.execute(
         "INSERT INTO authored.saved_result(id,name,query,ran_at,read_position,unit,shape,columns_json,
@@ -178,7 +182,7 @@ pub(crate) fn insert_saved_result(
             ])?;
         }
     }
-    Ok(decoded.rows.len() as u64)
+    Ok(())
 }
 /// Whether this delivery is stored already. Another one under its ID is a
 /// conflict; where it may run is this archive's own fact.
@@ -321,6 +325,7 @@ pub(super) fn insert(
     effect: &AuthoredEffect,
     counter: i64,
     execution: RunsHere,
+    mut saved: Option<crate::selection::SavedParts>,
 ) -> Result<()> {
     let restored = execution == RunsHere::Historical;
     let annotations = if restored {
@@ -329,8 +334,10 @@ pub(super) fn insert(
         &[]
     };
     crate::annotations::apply_revisions(conn, annotations, &effect.alternates, counter)?;
+    // A live Save resolved its one body to report its exact row count.
+    // Restored results arrive as recorded bytes.
     for value in &effect.saved_rows {
-        insert_saved_result(conn, value, counter)?;
+        insert_saved_result(conn, value, counter, saved.take())?;
     }
     for change in &effect.deliveries {
         insert_delivery(conn, &change.delivery, counter, execution)?;

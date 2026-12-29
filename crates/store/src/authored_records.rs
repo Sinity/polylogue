@@ -284,8 +284,13 @@ pub fn validate(prepared: &PreparedRequest) -> Result<()> {
 }
 
 /// Stores a request resolved here with what it changed.
-pub(crate) fn commit(tx: &Connection, prepared: &PreparedRequest, counter: i64) -> Result<()> {
-    records::insert(tx, &prepared.effect, counter, RunsHere::Live)?;
+pub(crate) fn commit(
+    tx: &Connection,
+    prepared: &PreparedRequest,
+    saved: Option<crate::selection::SavedParts>,
+    counter: i64,
+) -> Result<()> {
+    records::insert(tx, &prepared.effect, counter, RunsHere::Live, saved)?;
     insert_request(tx, prepared, counter)
 }
 
@@ -311,7 +316,7 @@ pub(crate) fn restore(
         return Ok(outcome);
     }
     validate(prepared)?;
-    records::insert(tx, &prepared.effect, counter, RunsHere::Historical)?;
+    records::insert(tx, &prepared.effect, counter, RunsHere::Historical, None)?;
     if let Some(receipts) = &prepared.effect.line_receipts {
         let mut native = prepared.clone();
         native.effect.line_receipts = None;
