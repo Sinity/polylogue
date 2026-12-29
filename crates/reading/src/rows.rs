@@ -451,7 +451,7 @@ impl<'a, 'pool> Walk<'a, 'pool, '_, '_> {
     fn visit_session(
         &mut self,
         row: &SelectionRow,
-        scope: session::Scope,
+        mut scope: session::Scope,
         before: Option<(MessageId, MessageId)>,
         after: Option<(MessageId, MessageId)>,
     ) -> Result<bool, Error> {
@@ -494,8 +494,14 @@ impl<'a, 'pool> Walk<'a, 'pool, '_, '_> {
             && options.view != View::Context
             && self.reader.message_session(&hit)?.as_ref() == Some(&scope.session)
         {
-            options.from = Some(polylogue_model::message_reference(&hit.to_string()));
-            from_hit = true;
+            // A transcript continues from the listed hit. A citation of it
+            // names just that message, unless the caller asked for a range.
+            if request.format == Format::Citation && options.until.is_none() {
+                scope.range = Some((hit.clone(), hit));
+            } else {
+                options.from = Some(polylogue_model::message_reference(&hit.to_string()));
+                from_hit = true;
+            }
         }
         let reading = session::SessionReading::for_row(
             self.reader,

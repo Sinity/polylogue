@@ -935,6 +935,42 @@ fn page_bundle_carries_its_placed_text() {
 }
 
 #[test]
+fn citations_keep_each_hits_spans_together_and_leave_out_unmatched_messages() {
+    with_source(
+        &[
+            source_record(
+                "u1",
+                "user",
+                json!([
+                    {"type":"text","text":"needle λ"},
+                    {"type":"text","text":"second\nline"}
+                ]),
+            ),
+            source_record("u2", "user", json!("unrelated")),
+            source_record("u3", "user", json!("thimble")),
+        ],
+        |fixture, _| {
+            let cite = |selection| {
+                let out = cli(fixture, &[selection, "read", "--format", "citation"]);
+                assert!(out.status.success(), "{out:?}");
+                String::from_utf8(out.stdout).unwrap()
+            };
+            let expected = format!(
+                "[^1]: \"needle λ\" <span:block:claude-code:u1#0#b=0-9> b3:{} \"second\\nline\" <span:block:claude-code:u1#1#b=0-11> b3:{}\n",
+                polylogue_model::BlobHash::of("needle λ".as_bytes()),
+                polylogue_model::BlobHash::of(b"second\nline"),
+            );
+            assert_eq!(cite("needle"), expected);
+            assert_eq!(cite("messages where needle"), expected);
+            let all = cite("session:claude-code:stored");
+            assert!(all.starts_with(&expected), "{all}");
+            assert_eq!(all.lines().count(), 3);
+            assert!(all.contains("[^3]: \"thimble\""), "{all}");
+        },
+    );
+}
+
+#[test]
 fn portable_outputs_preserve_message_bytes_and_local_destinations() {
     use std::os::unix::fs::PermissionsExt;
     with_source(

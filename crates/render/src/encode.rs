@@ -55,6 +55,7 @@ pub struct Encoder<'a, W: Write> {
     first: bool,
     messages: crate::csv::Messages,
     citations: u64,
+    cited_message: Option<polylogue_model::MessageId>,
     /// Clock times print in this zone; UTC when the header names none.
     zone: jiff::tz::TimeZone,
     days: Days,
@@ -79,6 +80,7 @@ impl<'a, W: Write> Encoder<'a, W> {
             first: true,
             messages: Default::default(),
             citations: 0,
+            cited_message: None,
             zone: header_zone(header),
             days: Days::default(),
             // Model-facing reads keep the archive notice and the reading
@@ -214,16 +216,26 @@ impl<'a, W: Write> Encoder<'a, W> {
             }
             Format::Csv => self.messages.push(&mut self.out, item)?,
             Format::Citation => {
-                if let ItemKind::Text { text } = &item.kind
+                // Repeated rows may name the same message. Its header starts
+                // a new occurrence even when the previous ID is identical.
+                if matches!(item.kind, ItemKind::MessageHeader { .. }) {
+                    self.cited_message = None;
+                } else if let ItemKind::Text { text } = &item.kind
                     && !text.is_empty()
                     && let Some(start) = item.source.text_start
                     && let (Some(message), Some(block)) = (&item.source.message, item.source.block)
                 {
-                    self.citations += 1;
-                    writeln!(
+                    if self.cited_message.as_ref() != Some(message) {
+                        if self.citations > 0 {
+                            writeln!(self.out)?;
+                        }
+                        self.citations += 1;
+                        write!(self.out, "[^{}]:", self.citations)?;
+                        self.cited_message = Some(message.clone());
+                    }
+                    write!(
                         self.out,
-                        "[^{}]: {} <span:block:{message}#{block}#b={start}-{}> b3:{}",
-                        self.citations,
+                        " {} <span:block:{message}#{block}#b={start}-{}> b3:{}",
                         serde_json::to_string(text)?,
                         start + text.len() as u64,
                         polylogue_model::BlobHash::of(text.as_bytes())
@@ -273,6 +285,7 @@ impl<'a, W: Write> Encoder<'a, W> {
                 self.out.write_all(b"}\n")
             }
             Format::Csv => self.messages.finish(&mut self.out),
+            Format::Citation if self.citations > 0 => writeln!(self.out),
             Format::Citation => Ok(()),
             Format::Jsonl => {
                 json(&mut self.out, &ReadPart::Footer(Box::new(footer.clone())))?;
