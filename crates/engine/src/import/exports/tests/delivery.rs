@@ -61,16 +61,10 @@ fn parser(plan: &Stored) -> Box<dyn ExportParser> {
 
 fn collect(engine: &Engine, plan: &Stored) -> Vec<ParsePart> {
     let mut steps = Vec::new();
-    parse_export(
-        &plan.due,
-        &plan.chain,
-        &mut *parser(plan),
-        &engine.blobs,
-        |item| {
-            steps.push(item.into_parse(&plan.due));
-            Ok(())
-        },
-    )
+    parse_export(&plan.due, &plan.chain, &mut *parser(plan), engine, |item| {
+        steps.push(item.into_parse(&plan.due));
+        Ok(())
+    })
     .unwrap();
     for (number, step) in steps.iter().enumerate() {
         if step.failure.is_none() {
@@ -186,18 +180,12 @@ fn forced_export_reread_corrects_the_clock_of_the_same_deliveries() {
     // Model a previous scan with an incorrect activity time.
     let (mut staged, committed) =
         Replacement::of(&writer, due.input.clone(), due.chain, due.stored).unwrap();
-    parse_export(
-        due,
-        &plan.chain,
-        &mut *parser(&plan),
-        &engine.blobs,
-        |item| {
-            let mut step = item.into_parse(due);
-            step.export_newest_at = Some(500);
-            staged.push(step)?;
-            Ok(())
-        },
-    )
+    parse_export(due, &plan.chain, &mut *parser(&plan), &engine, |item| {
+        let mut step = item.into_parse(due);
+        step.export_newest_at = Some(500);
+        staged.push(step)?;
+        Ok(())
+    })
     .unwrap();
     staged.end().unwrap();
     committed.recv().unwrap().unwrap();
@@ -435,7 +423,7 @@ fn successful_short_scans_cannot_complete_even_after_a_full_rewound_pass() {
             &plan.due,
             &plan.chain,
             &mut ShortSuccess { rewind },
-            &engine.blobs,
+            &engine,
             |item| {
                 steps.push(item.into_parse(&plan.due));
                 Ok(())

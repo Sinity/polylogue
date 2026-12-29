@@ -44,7 +44,6 @@ use std::time::{Duration, Instant};
 
 mod assistant;
 pub use assistant::StoredAssistantEvent;
-pub use catch_up::{ParseWait, ParseWaits, WaitedAs};
 pub use fill_time::{FillStage, SecondIndex, SlowFill};
 pub use growth::{CaptureStall, STALLED_AFTER};
 
@@ -576,6 +575,16 @@ pub struct RunSummary {
     pub work: Report,
 }
 
+/// The oldest current wait for a stored file to be parsed.
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ParseWait {
+    /// A reader request (`reader`), a new commit (`new`) or the initial list (`backlog`).
+    pub reason: String,
+    /// When catch-up learned of the pending work.
+    pub since: polylogue_model::Timestamp,
+}
+
 /// What the running loop reports, for `status`. A client that waits for a
 /// change to be read waits until the change shows and the loop is not
 /// busy: rows become visible to readers before their summaries are.
@@ -608,9 +617,9 @@ pub struct LoopStatus {
     /// The full index being built beside the serving one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub second_index: Option<SecondIndex>,
-    /// How long stored files wait to be parsed.
-    #[serde(default)]
-    pub parse_waits: ParseWaits,
+    /// The oldest current parse wait on the serving index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parse_wait: Option<ParseWait>,
 }
 
 /// The running loop's [`LoopStatus`] and a count of the changes to what

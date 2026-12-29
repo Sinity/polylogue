@@ -280,16 +280,43 @@ fn a_group_gains_a_later_file_and_keeps_its_rows() {
     }
     record(&conn, &versions);
     conn.execute_batch(
-        "INSERT INTO content_group(id, hash, length, body) VALUES (1, randomblob(32), 1, x'00');",
+        r#"INSERT INTO session(pk,id,origin,native_id,kind,cwd,commit_number,tool_error_counts)
+             VALUES (1,'claude-code:s','claude-code','s','main','/src',1,'[["read",2]]');
+           INSERT INTO checkout(path,ordinal,from_at,until_at,repository,holds_git)
+             VALUES ('/src',1,NULL,50,'before',1),('/src',2,50,NULL,'after',1);
+           INSERT INTO live_interval(session_pk,aspect,value,started_at,ended_at,closed_by,closed)
+             VALUES (1,'activity','working',40,60,'event',x'01');
+           INSERT INTO side_file(input,origin,kind,session_id,file,revision)
+             VALUES ('output','claude-code','tool output','claude-code:s','claude-code:s/out',7);"#,
     )
     .unwrap();
+    // The checkout at the start of the interval differs from the one at
+    // its end. The old error pairs survive the rename until summarized.
+    let answer = |counts: &str| {
+        conn.query_row(
+            &format!(
+                "SELECT json_array(s.id, c.repository, l.value, l.ended_at - l.started_at,
+                                   f.file, f.revision, json(s.{counts}))
+                 FROM session s JOIN live_interval l ON l.session_pk = s.pk
+                 JOIN checkout c ON c.path = s.cwd
+                    AND (c.from_at IS NULL OR c.from_at <= l.started_at)
+                    AND (c.until_at IS NULL OR l.started_at < c.until_at)
+                 JOIN side_file f ON f.session_id = s.id"
+            ),
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    let before = answer("tool_error_counts");
+    assert_eq!(
+        before,
+        r#"["claude-code:s","before","working",20,"claude-code:s/out",7,[["read",2]]]"#
+    );
     assert_ne!(schema_rows(&conn, "main").unwrap(), whole);
     assert_eq!(check_groups(&conn).unwrap(), GroupCheck::Current);
     assert_eq!(schema_rows(&conn, "main").unwrap(), whole);
-    let kept: i64 = conn
-        .query_row("SELECT count(*) FROM content_group", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(kept, 1);
+    assert_eq!(answer("tool_counts"), before);
     let changes = conn.total_changes();
     assert_eq!(check_groups(&conn).unwrap(), GroupCheck::Current);
     assert_eq!(conn.total_changes(), changes);

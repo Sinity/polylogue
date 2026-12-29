@@ -550,7 +550,7 @@ rules for what is pending and how sources are read.
   than when Polylogue saw the file counts as when it was seen. Of every
   five inputs taken from the list one is its last, so those with no time do
   not wait for all others. `status` says how far back the walk has reached,
-  and how long a file has waited at most ([waits](operations.md#stages-and-time-left)).
+  and how long the oldest pending file has waited ([waits](operations.md#stages-and-time-left)).
 - **What a reader opens goes first.** A read that names a session the index
   does not hold has the stored files named after it parsed before anything
   else, and waits for them without holding a reader. Equal requests share one
@@ -569,9 +569,10 @@ rules for what is pending and how sources are read.
   parses that stepped aside. A task that does not fit waits, and a waiting
   re-parse never holds up a file being written now. Memory does not grow
   with the number of chains, sessions or texts. An extending parse can
-  release message names and resume from committed rows. Multi-part replacements
-  and export scans look names up on the staging disk until the scan ends,
-  so earlier rows of a superseded parse cannot supply a name. The largest single record,
+  release message names and resume from committed rows. Replacements and
+  exports larger than one chunk keep names in temporary SQLite tables
+  until the scan ends. An export uses its ordering database for both.
+  This keeps old names from leaking into a replacement. The largest single record,
   text or message can still be held whole. Every cache and buffer
   has a fixed size, the same whatever memory the machine has
   ([memory](operations.md#memory)); parse workers follow the usable
