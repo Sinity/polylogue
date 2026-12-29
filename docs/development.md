@@ -12,7 +12,7 @@ The local merge check builds in a fresh target inside the job's scratch director
 
 ## While writing
 
-Type-check a package and its tests with `cargo xtask compile -p PACKAGE --tests` (`compile` on a job runner). Run the tests you write or change with `cargo xtask test -p PACKAGE --lib -E 'test(NAME)'` (`focused`). Use `focused -- --workspace` for the whole suite. Use `--test NAME` for an integration target or `-p polylogue --lib` for the application's unit tests. The default targets are those marked for testing, including opted-in examples. Each package declares the features its tests need in its dev dependencies. Declare shared dependency features in `[workspace.dependencies]` and run `cargo xtask gen` after changing dependencies or features.
+Type-check a package and its tests with `cargo xtask compile -p PACKAGE --tests` (`compile` on a job runner). Run the tests you write or change with `cargo xtask test -p PACKAGE --lib -E 'test(NAME)'` (`focused`). Use `focused -- --workspace` for the whole suite. Use `--test NAME` for an integration target or `-p polylogue --lib` for the application's unit tests. The default targets are those marked for testing, including opted-in examples. Each package declares the features its tests need in its dev dependencies. Enable devkit’s CLI, benchmark and server features only in xtask so sandbox consumers need only the daemon helpers. Declare shared dependency features in `[workspace.dependencies]` and run `cargo xtask gen` after changing dependencies or features.
 
 On this host, start cold tests with `focused` and cold type checks with `compile`. They share warm verification checkouts. For a custom compiler invocation use `exec --snapshot`. Use live `exec` only for an already warm local target or a required ignored override. For example, in a dedicated worktree with a warm incremental target run
 
@@ -26,7 +26,7 @@ The benchmark driver uses testkit’s daemon client and activity encoder. Keep t
 
 For store unit tests use `cargo xtask test -p polylogue-store --lib`. These use the child-process helpers in `polylogue-sandbox` without building the engine or a second copy of the store. Run the public query compiler cases with `cargo xtask test -p polylogue-store-contract --test contract`. The query integration cases use archives built through the engine and share its test binary. Run them with `cargo xtask test -p polylogue-engine --test engine -E 'test(/^store::/)'`.
 
-A changed file outside a package selects the tests whose sources name it, such as `include_str!("../../../README.md")` or `../../docs` joined to the manifest directory. A changed data file there also selects every other test, unless a package declares under `package.metadata.devkit.read-by-tests` in its manifest which tests read it. The check verifies declared reader names against the reported tests in each selected package, including filtered and ignored cases.
+A changed file outside a package selects the tests whose sources name it, such as `include_str!("../../../README.md")` or `../../docs` joined to the manifest directory. A changed data file there also selects every other test, unless a package declares under `package.metadata.devkit.read-by-tests` in its manifest which tests read it. The check verifies declared reader names against the reported tests in each selected package, including filtered and ignored cases. It uses the original inventory even after a test failure. A failed reader check rules out a host retry.
 
 For related edits, combine cases in a warm checkout, for example `cargo xtask test -p polylogue-store --lib -E 'test(first_case) | test(second_case)'`. For quick feedback, a recent pass on a nearby revision can justify skipping a rerun after an unrelated edit. The [landing queue](#landing) checks the combined tree.
 
@@ -46,6 +46,9 @@ operation names alongside the declarations.
 
 `cargo xtask check` runs formatting, generated file checks, quick Nix checks,
 schema history, extension installation and checks, Clippy and the Rust suite.
+A failed validation, including a denied lint, leaves the check failed while
+independent steps and tests continue. A compilation error stops the build.
+Standalone `lint` still stops at the first failure.
 The schema check compares an ordinary commit to its first parent and checks
 each transition in a staged batch. Run it in a checkout with Git history.
 Use `--changed` or `--base REF` to narrow the Rust tests while developing.

@@ -47,10 +47,33 @@ fn only_known_unrelated_changes_skip_nix_and_extension_checks() {
     }
 }
 
+fn lock_fixture(root: &Path) {
+    // Disk scratch may be under target/. A parent link-common config would
+    // otherwise direct generate-lockfile into the real checkout's linked lock.
+    fs::create_dir(root.join(".cargo")).unwrap();
+    fs::write(
+        root.join(".cargo/config.toml"),
+        "[resolver]\nlockfile-path = 'Cargo.lock'\n",
+    )
+    .unwrap();
+    let lockfile = devkit::cargo_command()
+        .args(["generate-lockfile", "--offline"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(
+        lockfile.status.success(),
+        "{}",
+        String::from_utf8_lossy(&lockfile.stderr)
+    );
+    assert!(root.join("Cargo.lock").is_file());
+}
+
 fn landing_tests(root: &Path) -> Vec<devkit::TestOutcome> {
     let mut run = Run::unrecorded("landing", "test", &[]);
     run.root = root.into();
-    let changes = Changes::capture(root, "HEAD", &devkit::Tree::observe(root)).unwrap();
+    run.tree = devkit::Tree::observe(root);
+    let changes = Changes::capture(root, "HEAD", &run.tree).unwrap();
     let filter = merge_tests(changes.files());
     let args = ["--base", "HEAD", "-E", &filter];
     let mut options = nextest(test_arguments(&owned(&args)));
@@ -130,7 +153,7 @@ mod brief;
 #[test] fn ordinary() {}
 "#,
     );
-    devkit::cargo_metadata(root, &["--offline"]).unwrap();
+    lock_fixture(root);
     git(root, &["init", "-q"]);
     git(root, &["add", "."]);
     git(root, &["commit", "-qm", "baseline"]);
@@ -217,20 +240,18 @@ fn recovery() { assert_eq!(include_str!("../../docs/state.md"), "revised"); }
     fs::write(root.join("docs/cli.md"), "example").unwrap();
     fs::write(root.join("docs/state.md"), "fixture").unwrap();
     fs::write(root.join(".gitignore"), "/target/\n").unwrap();
-    assert!(
-        devkit::cargo_command()
-            .args(["generate-lockfile", "--offline"])
-            .current_dir(root)
-            .status()
-            .unwrap()
-            .success()
-    );
+    lock_fixture(root);
     git(root, &["init", "-q"]);
     git(root, &["add", "."]);
     git(root, &["commit", "-qm", "baseline"]);
     let deferred = || {
-        let changes = Changes::capture(root, "HEAD", &devkit::Tree::observe(root)).unwrap();
-        deferred_examples(root, &changes).unwrap()
+        let mut run = Run::unrecorded("doc-examples", "check", &[]);
+        run.root = root.into();
+        run.tree = devkit::Tree::observe(root);
+        let selected = run
+            .select_tests("test", nextest(owned(&["--base", "HEAD"])))
+            .unwrap();
+        deferred_examples(selected.comparison().unwrap())
     };
     fs::write(root.join("docs/cli.md"), "revised").unwrap();
     assert!(deferred());
@@ -386,19 +407,11 @@ polylogue-engine={path='../polylogue-engine',features=['faults','fixture']}
         .unwrap()
         .write_all(b"\n[[example]]\nname='checked'\ntest=true\nrequired-features=['fixture']\n")
         .unwrap();
-    let lockfile = devkit::cargo_command()
-        .args(["generate-lockfile", "--offline"])
-        .current_dir(root)
-        .output()
-        .unwrap();
-    assert!(
-        lockfile.status.success(),
-        "{}",
-        String::from_utf8_lossy(&lockfile.stderr)
-    );
+    lock_fixture(root);
     let execute = |args: &[&str]| {
         let mut run = Run::unrecorded("selection-fixture", "test", &[]);
         run.root = root.into();
+        run.tree = devkit::Tree::observe(root);
         let mut options = nextest(test_arguments(&owned(args)));
         options.env.push((
             "CARGO_TARGET_DIR".into(),
