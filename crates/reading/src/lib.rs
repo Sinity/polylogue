@@ -186,7 +186,16 @@ fn resolve_start(
         } else {
             None
         };
+        let successors_through = if !scope.logical
+            && request.options.view == View::Transcript
+            && request.options.at.is_some()
+        {
+            Some(reader.read_position()?.inputs)
+        } else {
+            None
+        };
         request.start = ReadStart::Bound(Box::new(SessionRead {
+            successors_through,
             from_seen,
             after,
             ..SessionRead::beginning(scope.session, logical)

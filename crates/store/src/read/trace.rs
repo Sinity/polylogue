@@ -1,7 +1,6 @@
 //! The message's recorded source routes, without guessing a byte range or blob.
 mod evidence;
 mod occurrences;
-mod paste;
 use super::{tool_pairs::call_source, *};
 use polylogue_model::{
     FieldGroup, Reference, Route,
@@ -384,11 +383,7 @@ impl Reader<'_> {
         }
         card.chain.extend(matching);
         self.invocations(reference, &message, &mut card)?;
-        match reference {
-            Reference::Message(_) => self.pastes(&message, &mut card)?,
-            Reference::Span { .. } => self.occurrences(reference, &message, &mut card)?,
-            _ => {}
-        }
+        self.occurrences(reference, &message, &mut card)?;
         Ok(Some(card))
     }
 

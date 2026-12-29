@@ -43,15 +43,6 @@ impl Reader<'_> {
         })?;
         let range = bounds.finish().map_err(invalid)?;
         let needle = &prefix[range.start as usize..range.end as usize];
-        self.same_text(needle, message, card)
-    }
-
-    pub(super) fn same_text(
-        &self,
-        needle: &str,
-        message: &MessageId,
-        card: &mut TraceCard,
-    ) -> Result<()> {
         // The ends of a selection can be inside words. Use complete
         // interior words as anchors, then compare the entire original.
         let tokens = polylogue_model::text::tokens(needle);

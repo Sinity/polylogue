@@ -45,7 +45,8 @@ pub(super) fn open<'a, 'pool>(
     }) else {
         return Ok((boundary, Vec::new()));
     };
-    let captures = reader.transcript_captures(&scope.session, at)?;
+    let through = bind::session_read(request).and_then(|bound| bound.successors_through);
+    let captures = reader.transcript_captures(&scope.session, at, through)?;
     if captures.is_empty() {
         return Err(Error::not_found(format!(
             "no recorded source for session {}",

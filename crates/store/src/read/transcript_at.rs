@@ -23,6 +23,7 @@ impl Reader<'_> {
         &self,
         session: &SessionId,
         at: &ReadAt,
+        successors_through: Option<i64>,
     ) -> Result<Vec<TranscriptCapture>> {
         let (time, commit) = match at {
             ReadAt::Time(at) => (Some(at.unix_ms()), None),
@@ -53,7 +54,8 @@ impl Reader<'_> {
         )?;
         let mut revisions = conn.prepare_cached(
             "SELECT number, chain, length, seen_at, kind='imported',
-                coalesce(seen_at<=?2 OR commit_number<=?3,0)
+                coalesce(seen_at<=?2 OR commit_number<=?3,0),
+                ?4 IS NULL OR commit_number<=?4
              FROM inputs.revision WHERE input=?1 ORDER BY number",
         )?;
         // Follow inputs.input_reading's format preference among observations
@@ -78,7 +80,7 @@ impl Reader<'_> {
             let mut successor = None;
             let mut undated = false;
             let mut imported = false;
-            let mut rows = revisions.query(params![input, time, commit])?;
+            let mut rows = revisions.query(params![input, time, commit, successors_through])?;
             while let Some(row) = rows.next()? {
                 let revision = CapturedRevision {
                     point: RevisionPoint {
@@ -94,9 +96,14 @@ impl Reader<'_> {
                     successor = None;
                 } else if revision.seen_at.is_none() && time.is_some() {
                     undated = true;
-                } else {
+                } else if row.get::<_, bool>(6)? {
+                    // New in-range evidence still changes the selection. A
+                    // successor discovered later must not move an opening line.
                     successor.get_or_insert(revision);
                 }
+            }
+            if selected.is_empty() && successor.is_none() && !undated {
+                continue;
             }
             let (format, path) = location
                 .query_row(params![input, time, commit], |r| {

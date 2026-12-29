@@ -344,52 +344,29 @@ fn derived_trace_sets_rebuild_identically() {
             records.map(|v| format!("{v}\n")).concat(),
         )
         .unwrap();
-        let history = json!({"display":"inspect blue fern","sessionId":"work","timestamp":1772359260000_i64,
-            "pastedContents":{"1":{"id":1,"type":"text","content":"blue fern"}}});
-        std::fs::write(home.join(".claude/history.jsonl"), format!("{history}\n")).unwrap();
     };
     let mut d = test_daemon::start_with_sources_and_workers("a blue fern grows", &seed, 3, 2);
     let traces = |d: &test_daemon::TestDaemon| {
         [
-            "message:claude-code:paste",
             "span:message:claude-code:paste#b=8-17",
             "file:src/lib.rs#L2",
         ]
         .map(|target| {
             let page = crate::test_answers::read(read(target).answer(&d.daemon));
-            if target.starts_with("message:") {
-                for format in [Format::Terminal, Format::Markdown, Format::Html] {
-                    let text = encoded(&page, format);
-                    assert!(
-                        text.contains("Paste (exact)") && !text.contains("blue fern"),
-                        "{text}"
-                    );
-                }
-            }
             card(&page).clone()
         })
     };
     let before = traces(&d);
-    assert!(
-        before[0]
-            .chain
-            .iter()
-            .any(|step| matches!(step,TraceStep::Paste{
-        boundary:PasteBoundary::Exact,history:Some(_),body_hash:Some(hash),..
-    } if *hash==BlobHash::of(b"blue fern")))
+    let occurrence = before[0].chain.iter().find_map(|step| match step {
+        TraceStep::Occurrence { span, .. } => Some(span.to_string()),
+        _ => None,
+    });
+    assert_eq!(
+        occurrence.as_deref(),
+        Some("span:block:claude-code:u1#0#b=2-11")
     );
-    for trace in &before[..2] {
-        let occurrence = trace.chain.iter().find_map(|step| match step {
-            TraceStep::Occurrence { span, .. } => Some(span.to_string()),
-            _ => None,
-        });
-        assert_eq!(
-            occurrence.as_deref(),
-            Some("span:block:claude-code:u1#0#b=2-11")
-        );
-    }
     assert!(
-        matches!(before[2].chain.first(),Some(TraceStep::FileRead{line:2,commit:id,..}) if id==commit)
+        matches!(before[1].chain.first(),Some(TraceStep::FileRead{line:2,commit:id,..}) if id==commit)
     );
     let index = d.daemon.archive.paths.index_db();
     d.restart_after_stop(|| {
