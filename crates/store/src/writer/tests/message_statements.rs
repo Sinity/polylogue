@@ -93,6 +93,29 @@ fn row_writes(w: &TestArchive) -> Vec<String> {
         .collect()
 }
 
+/// After checking which rows moved, compare every derived table, including
+/// the summaries and search entries, with a first fill of the final reading.
+fn assert_as_filled(w: &TestArchive, reading: Batch) {
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    // The test's write log is the only table that records the edit itself.
+    crate::archive::open_write(&w.archive.index_db(), 1)
+        .unwrap()
+        .execute("DELETE FROM row_write", [])
+        .unwrap();
+    let fresh = TestArchive::unread();
+    fresh.store_reading(reading, Some(&SOURCE_RECORD)).unwrap();
+    fresh.writer.index_filled();
+    fresh.writer.summarize().unwrap();
+    assert!(fresh.writer.flush().unwrap().errors.is_empty());
+    let compared =
+        crate::index_rows::compare(&w.archive.index_db(), &fresh.archive.index_db(), 5).unwrap();
+    assert!(
+        compared.differences.is_empty(),
+        "{:?}",
+        compared.differences
+    );
+}
+
 /// Replace the parse of the current chain, including all its appends.
 fn replace(w: &TestArchive, mut read: Batch) {
     let head = w.head(&read.input.id).unwrap();
@@ -244,12 +267,6 @@ fn a_message_changed_outside_its_blocks_keeps_their_rows() {
         )];
         read
     };
-    const BESIDE: &str = "SELECT e.id,e.kind,e.at,e.after_message_id,
-            (SELECT count(*) FROM session_link) AS relations FROM event e ORDER BY e.id";
-    const ROWS: &str = "SELECT m.id,m.model,b.position,b.kind,hex(t.hash) AS text,c.command,
-            c.outcome,c.result_message_id FROM message m JOIN block b ON b.message_pk=m.pk
-         LEFT JOIN text t ON t.id=b.text_id LEFT JOIN tool_call c ON c.call_block_pk=b.pk
-         ORDER BY m.id,b.position";
     let w = test_archive();
     w.store_reading(model("before"), Some(&SOURCE_RECORD))
         .unwrap();
@@ -275,20 +292,21 @@ fn a_message_changed_outside_its_blocks_keeps_their_rows() {
         "{writes:?}"
     );
     assert_eq!(texts(&w), shown);
-    let beside = rows(&w, BESIDE);
-    assert_eq!(beside.len(), 1);
-    assert_eq!(beside[0]["relations"], 1);
-
-    let first = test_archive();
-    first
-        .store_reading(model("after"), Some(&SOURCE_RECORD))
-        .unwrap();
-    first.writer.summarize().unwrap();
-    let after = rows(&w, ROWS);
-    assert_eq!(after, rows(&first, ROWS));
-    assert_eq!(beside, rows(&first, BESIDE));
-    assert_eq!(rows(&w, MARKERS), rows(&first, MARKERS));
-    assert!(after.iter().all(|row| row["model"] == "after"));
+    assert_eq!(
+        rows(
+            &w,
+            "SELECT count(*) AS events, (SELECT count(*) FROM session_link) AS links FROM event"
+        ),
+        [json!({"events": 1, "links": 1})]
+    );
+    assert_eq!(
+        rows(
+            &w,
+            "SELECT model, count(*) AS messages FROM message GROUP BY model"
+        ),
+        [json!({"model": "after", "messages": 3})]
+    );
+    assert_as_filled(&w, model("after"));
 }
 
 #[test]
@@ -314,12 +332,9 @@ fn correcting_the_call_time_keeps_the_block_and_pairing() {
     let call = rows(&w, CALL);
     assert_eq!(call[0]["at"], 2_100);
     assert_eq!(call[0]["result_at"], 3_000);
-    let fresh = test_archive();
-    fresh
-        .store_reading(reading(2_100), Some(&SOURCE_RECORD))
-        .unwrap();
-    fresh.writer.summarize().unwrap();
-    assert_eq!(call, rows(&fresh, CALL));
+    assert_eq!(call[0]["outcome"], "ok");
+    assert_eq!(call[0]["result_message_id"], "claude-code:result");
+    assert_as_filled(&w, reading(2_100));
 }
 
 /// A capture log restating whole conversations, in two records: the first
