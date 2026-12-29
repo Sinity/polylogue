@@ -1,7 +1,7 @@
 //! A whole export, stored, then split into records and ordered before its items are written.
 use super::*;
+use crate::chain_names::Names;
 use polylogue_model::{Output, RecordCounts};
-use polylogue_sources::chain_names::{ChainNames, NoEarlierRows, settle};
 use polylogue_sources::export::{self, ExportParser, ExportState};
 use polylogue_store::{ParsePart, export_items::ExportItems};
 
@@ -196,7 +196,7 @@ pub(crate) struct ExportScan {
     number: u64,
     // An export is read whole in one run, so the rows its earlier items
     // settled are all the chain's earlier rows.
-    names: ChainNames<NoEarlierRows>,
+    names: Names,
     began: bool,
     completed: bool,
     read: u64,
@@ -212,6 +212,7 @@ impl ExportScan {
         chain: &polylogue_store::blobs::StoredChain,
         parser: &mut dyn ExportParser,
         blobs: &Arc<polylogue_store::blobs::Blobs>,
+        directory: &Path,
     ) -> Result<Self, EngineError> {
         let source = ExportSource {
             id: &due.input.id,
@@ -219,7 +220,12 @@ impl ExportScan {
             size: due.stored,
             stored_length: chain.length,
         };
-        Self::begin(&source, || chain.reader(Arc::clone(blobs)), parser)
+        Self::begin(
+            &source,
+            || chain.reader(Arc::clone(blobs)),
+            parser,
+            directory,
+        )
     }
 
     /// Scans `source` (opened again by `open` for each rewind) into items
@@ -228,6 +234,7 @@ impl ExportScan {
         source: &ExportSource<'_>,
         open: impl FnMut() -> R,
         parser: &mut dyn ExportParser,
+        directory: &Path,
     ) -> Result<Self, EngineError> {
         let mut scratch = ExportItems::new()?;
         let mut reader = CountingReader::new(open);
@@ -272,7 +279,7 @@ impl ExportScan {
             order_from: 0,
             repeats_whole_conversations: false,
             number: 0,
-            names: ChainNames::new(NoEarlierRows),
+            names: Names::staged(directory)?,
             began: false,
             completed: false,
             read: reader.count,
@@ -316,8 +323,7 @@ impl ExportScan {
             {
                 self.repeats_whole_conversations = step.repeats_whole_conversations;
                 self.names
-                    .settle(&mut step.output)
-                    .map_err(|error| polylogue_model::ChainFailure::malformed(error.problem()))?;
+                    .settle(&mut step.output, 0, self.repeats_whole_conversations)?;
                 return Ok(Some(self.step(step.output, step.counts, 0)));
             }
         }
@@ -343,12 +349,8 @@ impl ExportScan {
         // One element the parser cannot read is that element's outcome; the
         // export's other elements still parse. Its bytes stay stored.
         let mut step = parsed.unwrap_or_else(|error| export::unreadable_item(error, range.clone()));
-        if self.repeats_whole_conversations {
-            settle(&mut step.output, &mut NoEarlierRows).map(|_| ())
-        } else {
-            self.names.settle(&mut step.output)
-        }
-        .map_err(|error| polylogue_model::ChainFailure::malformed(error.problem()))?;
+        self.names
+            .settle(&mut step.output, 0, self.repeats_whole_conversations)?;
         // A delivery's part names no bytes, so its fields name their item's.
         for field in &mut step.counts.unexpected_fields {
             field.last_end.get_or_insert(range.end);
@@ -390,7 +392,8 @@ pub(crate) fn parse_export(
     blobs: &Arc<polylogue_store::blobs::Blobs>,
     mut emit: impl FnMut(ExportStep) -> Result<(), EngineError>,
 ) -> Result<u64, EngineError> {
-    let mut scan = ExportScan::of(due, chain, parser, blobs)?;
+    let scratch = tempfile::tempdir()?;
+    let mut scan = ExportScan::of(due, chain, parser, blobs, scratch.path())?;
     while let Some(step) = scan.next(parser)? {
         emit(step)?;
     }

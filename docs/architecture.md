@@ -568,8 +568,11 @@ rules for what is pending and how sources are read.
   flight, chains being parsed again, export scans and the rows kept by
   parses that stepped aside. A task that does not fit waits, and a waiting
   re-parse never holds up a file being written now. Memory does not grow
-  with the number of chains, sessions or texts: the largest single record,
-  text or message is the largest thing held whole. Every cache and buffer
+  with the number of chains, sessions or texts. An extending parse can
+  release message names and resume from committed rows. Multi-part replacements
+  and export scans look names up on the staging disk until the scan ends,
+  so earlier rows of a superseded parse cannot supply a name. The largest single record,
+  text or message can still be held whole. Every cache and buffer
   has a fixed size, the same whatever memory the machine has
   ([memory](operations.md#memory)); parse workers follow the usable
   physical cores, capped by the CPU quota.

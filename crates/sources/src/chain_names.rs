@@ -312,10 +312,10 @@ impl<B: EarlierRows> EarlierRows for ChainNames<B> {
 
 /// A message given a new occurrence number in this step.
 pub struct RenumberedMessage {
-    name: String,
-    written_at: u64,
-    source_start: u64,
-    occurrence: u64,
+    pub name: String,
+    pub written_at: u64,
+    pub source_start: u64,
+    pub occurrence: u64,
 }
 
 /// Settles the chain-local names of one step's rows against the chain's
@@ -328,7 +328,8 @@ pub fn settle<E>(
     settle_from(out, earlier, 0)
 }
 
-fn settle_from<E>(
+/// As [`settle`], with the first byte of this step for same-position upserts.
+pub fn settle_from<E>(
     out: &mut Output,
     earlier: &mut dyn EarlierRows<Error = E>,
     start: u64,
