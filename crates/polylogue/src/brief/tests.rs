@@ -949,20 +949,27 @@ fn a_directory_of_many_sessions_lists_whole_titles() {
     .unwrap();
     let fault = |text: &str| listing_fault(text, 100, title);
     assert_eq!(fault(&brief.text), None, "{}", brief.text);
-    // A cut title, and a session left out although it fits, are both seen.
-    let last = brief
+    // A single missing line can fall within the entry map's reserve.
+    // Drop three so the mutation exceeds that allowance at any manual size.
+    let tail: Vec<_> = brief
         .text
         .lines()
-        .rfind(|line| line.contains("  session:claude-code:many-"))
-        .unwrap();
+        .rev()
+        .filter(|line| line.starts_with("- ") && line.contains("  session:claude-code:many-"))
+        .take(3)
+        .collect();
+    let last = tail[0];
     let cut = last.replace("is long enough", "is…");
     let faulty = fault(&brief.text.replace(last, &cut)).unwrap();
     assert!(faulty.starts_with("not the whole title"), "{faulty}");
     let omitted = sessions_omitted(&brief.text);
-    let fewer = brief.text.replace(&format!("{last}\n"), "").replace(
+    let mut fewer = brief.text.replace(
         &format!("{omitted} omitted"),
-        &format!("{} omitted", omitted + 1),
+        &format!("{} omitted", omitted + tail.len()),
     );
+    for line in tail {
+        fewer = fewer.replace(&format!("{line}\n"), "");
+    }
     let faulty = fault(&fewer).unwrap();
     assert!(faulty.ends_with("bytes unused"), "{faulty}");
     // What a session said is marked as data; its title is not.
