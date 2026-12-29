@@ -40,9 +40,11 @@ const FAMILY: &str = "WITH RECURSIVE own(id) AS (
         UNION SELECT alias FROM above JOIN session_alias ON session_id=above.id
         UNION SELECT session_id FROM above JOIN session_alias ON alias=above.id
         UNION SELECT parent_id FROM above JOIN link_parse ON child_id=above.id AND kind<>'reference'
+        UNION SELECT parent_id FROM above JOIN shared_prefix ON child_id=above.id AND mode<>'restated'
     ), names(id) AS (
         SELECT id FROM above
         UNION SELECT child_id FROM own JOIN link_parse ON parent_id=own.id AND kind<>'reference'
+        UNION SELECT child_id FROM own JOIN shared_prefix ON parent_id=own.id AND mode<>'restated'
     )";
 
 impl Reader<'_> {

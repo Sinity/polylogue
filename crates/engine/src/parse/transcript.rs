@@ -57,12 +57,11 @@ fn append(
         return Err(ChainFailure::refused(reason).into());
     }
     let stored = source.stored_chain(&chain.input.id, chain.chain, chain.stored)?;
-    let mut append = |mut part: ParsePart| -> Result<(), EngineError> {
+    let mut append = |part: ParsePart| -> Result<(), EngineError> {
         source.check()?;
         if let Some(failure) = &part.failure {
             return Err(failure.clone().into());
         }
-        keep_sessions(&mut part.output, sessions);
         replay.append(&chain.input, revision.point, part)?;
         Ok(())
     };
@@ -70,6 +69,7 @@ fn append(
         let mut scan = exports::ExportScan::of(&chain, &stored, &mut *parser, blobs)?;
         while let Some(mut item) = scan.next(&mut *parser)? {
             check_attachments(&mut item.output)?;
+            keep_sessions(&mut item.output, sessions);
             append(item.into_parse(&chain))?;
         }
         return Ok(());
@@ -90,7 +90,9 @@ fn append(
         let (rows, parsed_to, more) =
             records.next_rows(&chain, blobs, &mut reached, |_, output| {
                 source.check()?;
-                check_attachments(output)
+                check_attachments(output)?;
+                keep_sessions(output, sessions);
+                Ok(())
             })?;
         for part in rows.parts {
             append(part)?;
