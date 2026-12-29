@@ -725,7 +725,8 @@ fn trace_edit_counts_only_added_lines_and_separates_directory_mentions() {
         .unwrap();
     let edit = reader
         .record_chain(&Reference::parse("tool:claude-code:edit#t1").unwrap())
-        .unwrap();
+        .unwrap()
+        .expect("recorded edit call");
     assert!(
         edit.chain
             .iter()
