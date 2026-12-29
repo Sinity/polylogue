@@ -362,9 +362,9 @@ fn the_browser_message_must_still_open_its_attachment() {
     let file = case
         .files
         .iter_mut()
-        .find(|f| f.path.ends_with("held.pfile"))
+        .find(|f| f.path.extension().is_some_and(|ext| ext == "pfile"))
         .unwrap();
-    file.path = "unobserved/held.pfile".into();
+    file.path.set_file_name("held.pfile");
     let error = case.run().unwrap_err().to_string();
     assert!(
         error.contains("the attachments of chatgpt:fixture")
