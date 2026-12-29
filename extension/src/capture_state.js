@@ -50,10 +50,10 @@
    * capture of it. What is held comes before how the last capture went.
    */
   function of(page) {
+    if (page?.capturing) return CAPTURING;
     if (page?.error) return COULD_NOT_CHECK;
     if (!page?.provider) return NOT_A_CHAT_PAGE;
     if (!page.conversation) return NO_CONVERSATION_OPEN;
-    if (page.capturing) return CAPTURING;
     if (page.host === "missing") return HOST_NOT_INSTALLED;
     if (page.host !== "ok") return HOST_DID_NOT_ANSWER;
     if (page.state === "archived") {

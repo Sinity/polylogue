@@ -89,7 +89,7 @@ The panel, the popup and the toolbar badge show one state, computed in one place
 | *The daemon did not answer* | nothing is in the spool, and the archive could not be asked | `…` |
 | *Polylogue did not answer*, *Polylogue is not installed for this browser* | the messaging host failed, or is missing | `!` |
 
-A view of a conversation that has not been captured says "Not captured yet". A conversation the archive or the spool holds is shown as held; a later capture of it that failed is reported on a line under that state, never in its place. A messaging host that is installed and fails to answer is reported as Polylogue not answering, in the panel and the popup alike.
+A view of a conversation that has not been captured says "Not captured yet". For a conversation in the archive or spool, the panel and popup keep the stored state visible. They show a later failed attempt and its retry count alongside any parser rejection. A refresh started before a capture finishes cannot replace its result. A messaging host that is installed and fails to answer is reported as Polylogue not answering, in the panel and the popup alike.
 
 ## Provider URLs
 

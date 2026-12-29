@@ -17,9 +17,10 @@ const state = (changes = {}) => ({
 });
 
 /** The popup page with the background's answers given by `answer(message)`. */
-async function open(answer) {
+async function open(answer, schedule) {
   const dom = new JSDOM(source("popup.html"), { url: "chrome-extension://x/popup.html", runScripts: "outside-only" });
   const { window } = dom;
+  if (schedule) window.setTimeout = schedule;
   const sent = [];
   window.chrome = {
     runtime: { id: "x", sendMessage: async (message) => { sent.push(message); return answer(message); } },
@@ -109,6 +110,29 @@ describe("the popup", () => {
       "notes.txt · text/plain · 900 bytes",
     ]);
     expect(row.textContent).toContain("2 files sent first:");
+  });
+
+  it("keeps a failed capture visible across a late refresh, then recovers", async () => {
+    let tick, fail, late;
+    const { window, text } = await open((message) => {
+      if (message.type === "polylogue.capture") return new Promise((resolve) => { fail = resolve; });
+      if (fail && !late) return new Promise((resolve) => { late = resolve; });
+      return state();
+    }, (refresh) => { tick = refresh; });
+    const capture = window.document.getElementById("capture");
+    capture.click();
+    capture.click();
+    expect(text("page-state")).toBe("Capturing…");
+    expect(capture.disabled).toBe(true);
+    const stale = tick();
+    fail({ error: "lost connection" });
+    await until(() => !capture.disabled, "the capture result");
+    late(state());
+    await stale;
+    expect(text("page-detail")).toBe("lost connection");
+    await tick();
+    expect(text("page-state")).toBe("In the archive: 1 message");
+    window.close();
   });
 
   it("keeps Capture available and says why when the capture request fails", async () => {

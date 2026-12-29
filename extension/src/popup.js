@@ -286,7 +286,6 @@
 
   $("capture").addEventListener("click", async () => {
     capturing = true;
-    asked += 1;
     $("page-error").textContent = "";
     showPage({ ...page, error: undefined, capturing: true });
     let answer;
@@ -295,6 +294,8 @@
     } catch (error) {
       answer = { error: String(error?.message || error) };
     }
+    // Even a refresh begun during the capture predates this outcome.
+    asked += 1;
     capturing = false;
     showPage(answer);
     // A refresh would replace the failure with the page's state.
