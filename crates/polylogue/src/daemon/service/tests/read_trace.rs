@@ -89,6 +89,7 @@ fn trace_reopens_the_record_and_its_stored_bytes() {
             "trace is provenance, not transcript"
         );
         assert!(text.contains("Stored bytes:"));
+        assert!(text.contains("paste origins are not traced"));
     }
     d.restart();
     d.pause_notices();

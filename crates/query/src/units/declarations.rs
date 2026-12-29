@@ -164,9 +164,7 @@ macro_rules! polylogue_unit_declarations {
                     ("message", Messages, Via::Same),
                 ],
                 store: {
-                    from: T(
-                        "message {m} CROSS JOIN block {b} ON {b}.message_pk={m}.pk AND {b}.kind IN ('image','file','tool_result') JOIN session {s} ON {s}.pk={m}.session_pk CROSS JOIN json_each(pl_attachments({m}.id, coalesce({b}.source_position, CAST({b}.position AS TEXT)))) {r}",
-                    ),
+                    from: Expr::Fn(attachments_from),
                     key: "({b}.pk || ':' || {r}.key)",
                     time: "{m}.at",
                     newest_first: false,

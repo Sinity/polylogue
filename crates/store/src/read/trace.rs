@@ -381,6 +381,11 @@ impl Reader<'_> {
                 });
             }
         }
+        if matches!(reference, Reference::Message(_)) {
+            card.chain.push(TraceStep::Unavailable {
+                reason: "paste origins are not traced".into(),
+            });
+        }
         card.chain.extend(matching);
         self.invocations(reference, &message, &mut card)?;
         self.occurrences(reference, &message, &mut card)?;
