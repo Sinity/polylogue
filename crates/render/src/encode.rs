@@ -68,34 +68,43 @@ impl<'a, W: Write> Encoder<'a, W> {
         follow_up_text(self.options, call)
     }
 
+    fn fragment(
+        format: Format,
+        options: EncodeOptions<'a>,
+        zone: jiff::tz::TimeZone,
+        out: W,
+    ) -> Self {
+        Self {
+            out,
+            format,
+            options,
+            first: true,
+            messages: Default::default(),
+            export: Default::default(),
+            citations: 0,
+            cited_message: None,
+            zone,
+            days: Days::default(),
+            working_copy: false,
+        }
+    }
+
     pub fn new(
         header: &ReadHeader,
         format: Format,
         options: EncodeOptions<'a>,
         out: W,
     ) -> io::Result<Self> {
-        let mut encoder = Self {
-            out,
-            format,
-            options,
-            first: true,
-            messages: Default::default(),
-            export: if format == Format::Html && options.standalone_html {
-                html::Export::from_header(header)
-            } else {
-                html::Export::default()
-            },
-            citations: 0,
-            cited_message: None,
-            zone: header_zone(header),
-            days: Days::default(),
-            // Model-facing reads keep the archive notice and the reading
-            // form; a working copy is the file and nothing else.
-            working_copy: format == Format::Markdown
-                && header.view == polylogue_model::read::View::Transcript
-                && !options.model_facing
-                && matches!(&header.kind, HeaderKind::Record { record_type } if record_type == "page"),
-        };
+        let mut encoder = Self::fragment(format, options, header_zone(header), out);
+        if format == Format::Html && options.standalone_html {
+            encoder.export = html::Export::from_header(header);
+        }
+        // Model-facing reads keep the archive notice and the reading
+        // form; a working copy is the file and nothing else.
+        encoder.working_copy = format == Format::Markdown
+            && header.view == polylogue_model::read::View::Transcript
+            && !options.model_facing
+            && matches!(&header.kind, HeaderKind::Record { record_type } if record_type == "page");
         if encoder.working_copy {
             let figure = |name: &str| {
                 header
