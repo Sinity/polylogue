@@ -206,6 +206,37 @@ fn tree(root: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
 }
 
 #[test]
+fn previews_use_the_target_harness_version_without_an_installed_program() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().join("home");
+    let startup = crate::config::Startup::for_test(
+        crate::test_daemon::engine_config(home.clone()),
+        &directory.path().join("archive"),
+    );
+    for (harness, before, since, event) in [
+        ("codex", "0.178.0", "0.179.0", "Interrupt"),
+        ("claude-code", "2.1.354", "2.1.355", "CwdChanged"),
+    ] {
+        for version in [before, since] {
+            let (exit, output) = run_install(
+                &startup,
+                &[harness, "--harness-version", version, "--dry-run"],
+            );
+            assert_eq!(exit, ExitCode::SUCCESS);
+            let preview: serde_json::Value = serde_json::from_slice(&output).unwrap();
+            let settings: serde_json::Value =
+                serde_json::from_str(preview["files"][0]["content"].as_str().unwrap()).unwrap();
+            assert_eq!(settings["hooks"].get(event).is_some(), version == since);
+            assert_eq!(
+                settings["hooks"]["SessionStart"].as_array().unwrap().len(),
+                1
+            );
+        }
+    }
+    assert!(tree(&home).is_empty());
+}
+
+#[test]
 fn install_harness_dry_run_prints_every_file_and_writes_nothing() {
     let directory = tempfile::tempdir().unwrap();
     let home = directory.path().join("home");
