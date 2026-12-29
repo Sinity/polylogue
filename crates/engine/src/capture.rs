@@ -1572,6 +1572,12 @@ impl Capture {
         report.bytes_read += read + times.prefix_bytes;
         report.bytes_stored += stored;
         report.file_capture.add(times);
+        if times.prefix_bytes != 0 {
+            *report
+                .prefix_bytes_by_origin
+                .entry(file.origin.name.to_owned())
+                .or_default() += times.prefix_bytes;
+        }
         // A file named by its provider's ID is known at its place once the
         // archive holds it there.
         if result.is_ok()

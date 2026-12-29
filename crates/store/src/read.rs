@@ -877,6 +877,7 @@ impl ReadPool {
             .map(|limit| limit.cancellation.on_cancel(wake()));
         let idle = {
             let mut state = self.state.lock().map_err(pool_poisoned)?;
+            let mut waited = false;
             loop {
                 stop.check()?;
                 scope.check()?;
@@ -890,6 +891,9 @@ impl ReadPool {
                     || state.background.is_empty()
                     || state.background.contains_key(&holder);
                 if state.in_use < capacity && class_free {
+                    if waited {
+                        limit::ReadLimit::set_stage("read connection checkout");
+                    }
                     state.in_use += 1;
                     #[cfg(any(test, feature = "fixture"))]
                     self.changed.notify_all();
@@ -913,6 +917,7 @@ impl ReadPool {
                     state.waiters += 1;
                     self.changed.notify_all();
                 }
+                waited = true;
                 limit::ReadLimit::set_stage("waiting for a free reader");
                 state = match limit.as_ref().and_then(limit::ReadLimit::remaining) {
                     Some(left) => {

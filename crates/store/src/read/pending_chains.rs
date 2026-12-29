@@ -6,6 +6,7 @@
 //! [`parse_need`] judges each; nothing here decides by itself whether a chain
 //! is caught up.
 use super::*;
+use crate::stored_chains::DUE_SIDECAR;
 use polylogue_model::chain::{ChainFacts, ChainState, ParseNeed, parse_need};
 use std::os::unix::ffi::OsStringExt as _;
 use std::path::PathBuf;
@@ -134,13 +135,13 @@ impl Reader<'_> {
                     files.extend(pending);
                 }
                 let assets: Vec<String> = conn.values(
-                    "SELECT DISTINCT m.input FROM json_each(?1) i
-                     CROSS JOIN import_member source ON source.input = i.value
-                     JOIN import_member m ON m.import_id = source.import_id
-                     WHERE m.sidecar IS NOT NULL AND m.body_hash IS NOT NULL
-                       AND NOT EXISTS (SELECT 1 FROM import_asset_sidecar s
-                         WHERE s.input = m.input AND s.revision = m.revision
-                           AND s.sidecar = m.sidecar AND s.version = ?2)",
+                    &format!(
+                        "SELECT DISTINCT m.input FROM import_member m
+                     WHERE m.import_id IN (
+                        SELECT source.import_id FROM json_each(?1) i
+                        CROSS JOIN import_member source ON source.input = i.value)
+                       AND {DUE_SIDECAR}"
+                    ),
                     params![inputs, crate::assets::RULES],
                 )?;
                 files.extend(assets);
@@ -278,16 +279,14 @@ impl Reader<'_> {
             .collect::<Result<Vec<_>>>()?;
         // A later result can add a role to an input whose ordinary
         // interpretation is already complete. Seek only this page of inputs.
-        let mut roles = self.conn()?.prepare_cached(
+        let mut roles = self.conn()?.prepare_cached(&format!(
             "SELECT m.input,m.revision,m.sidecar,m.chain,m.length,w.observed_at,w.format
              FROM json_each(?1) ids CROSS JOIN import_member m ON m.input=ids.value
              JOIN catch_up_order w ON w.input=m.input
-             WHERE m.sidecar IS NOT NULL AND m.body_hash IS NOT NULL
-               AND NOT EXISTS(SELECT 1 FROM import_asset_sidecar s
-                  WHERE s.input=m.input AND s.revision=m.revision AND s.sidecar=m.sidecar AND s.version=?2)
+             WHERE {DUE_SIDECAR}
              GROUP BY m.input,m.revision,m.sidecar
              ORDER BY w.observed_at DESC,m.input DESC,m.revision DESC,m.sidecar"
-        )?;
+        ))?;
         let mut rows = roles.query(params![
             serde_json::to_string(selected)?,
             crate::assets::RULES

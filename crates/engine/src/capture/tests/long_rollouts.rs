@@ -152,7 +152,9 @@ impl Long {
 fn continuous_appends_compare_the_end_until_the_first_ones_time_comes() {
     let mut long = Long::stored();
     long.append(&answer("a0", "one"));
-    let work = long.pass().file_capture;
+    let mut total = long.pass();
+    assert_eq!(total.prefix_bytes_by_origin["codex"], END);
+    let work = total.file_capture;
     assert_eq!(work.provider_prefix_bytes, END);
     assert_eq!(work.prefix_encoded_bytes, 0);
     assert!(long.end_only());
@@ -161,7 +163,10 @@ fn continuous_appends_compare_the_end_until_the_first_ones_time_comes() {
     assert!(long.engine().capture.wakes_at().unwrap() <= due);
     for n in 1..5 {
         long.append(&answer(&format!("a{n}"), "more"));
-        assert_eq!(long.pass().file_capture.provider_prefix_bytes, END);
+        let report = long.pass();
+        assert_eq!(report.file_capture.provider_prefix_bytes, END);
+        total.add(report);
+        assert_eq!(total.prefix_bytes_by_origin["codex"], (n + 1) * END);
         assert_eq!(long.due_at(), Some(due), "a later append moves no deadline");
     }
 

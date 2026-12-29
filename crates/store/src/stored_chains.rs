@@ -292,6 +292,13 @@ fn alike(
     })
 }
 
+/// The receiving role on import member m needs parsing under rules ?2.
+/// All three paths (startup, reader priority and dispatch) use this test.
+pub(crate) const DUE_SIDECAR: &str = "m.sidecar IS NOT NULL AND m.body_hash IS NOT NULL
+     AND NOT EXISTS (SELECT 1 FROM main.import_asset_sidecar s
+        WHERE s.input = m.input AND s.revision = m.revision
+          AND s.sidecar = m.sidecar AND s.version = ?2)";
+
 /// The inputs with a chain to parse under the parser `versions`, or with a
 /// role a later import declared for bytes already parsed, newest activity
 /// first. `None` while the table leaves chains out ([`unfollowed`]).
@@ -319,10 +326,7 @@ pub(crate) fn pending_inputs(
         &format!(
             "SELECT p.input FROM ({chains}
                  SELECT m.input FROM main.import_member m
-                 WHERE m.sidecar IS NOT NULL AND m.body_hash IS NOT NULL
-                   AND NOT EXISTS (SELECT 1 FROM main.import_asset_sidecar s
-                       WHERE s.input = m.input AND s.revision = m.revision
-                         AND s.sidecar = m.sidecar AND s.version = ?2)) p
+                 WHERE {DUE_SIDECAR}) p
              LEFT JOIN main.catch_up_order w ON w.input = p.input
              ORDER BY w.observed_at DESC, p.input DESC"
         ),
