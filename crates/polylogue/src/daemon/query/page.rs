@@ -6,6 +6,7 @@
 //! ranked.
 use super::{Failure, Options, Program};
 use polylogue_model::ReadPosition;
+use polylogue_store::query::continuation::COMPILER_VERSION;
 use polylogue_store::vectors::Similarity;
 #[cfg(test)]
 use query_language::cursor::SealedCursor;
@@ -17,8 +18,6 @@ use query_language::{Error, ErrorKind};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
-
-const COMPILER_VERSION: &str = "shared-query-v7";
 
 /// The versions of what a query reads besides its text and definitions:
 /// the operation's settings, the query catalog and the ranking provider.

@@ -62,7 +62,7 @@ impl Compiler<'_> {
                 "{}, {}, {}",
                 pair.coarse,
                 pair.distance_key,
-                qualified_order(&inner.identity_order(), "i")
+                qualified_order(&inner.identity.order(), "i")
             ),
             MatchChoice::FirstBy { keys } => {
                 if keys.is_empty() {
@@ -93,18 +93,19 @@ impl Compiler<'_> {
                                 "match.coarse" => Ok((pair.coarse.clone(), ColKind::Bool)),
                                 "match.id" => {
                                     inner.field_on(compiler, "id", at, "i").or_else(|_| {
-                                        let columns = inner.entity_columns();
-                                        let identity =
-                                            if matches!(inner.row_kind, RowKind::UnitRows { .. })
-                                                && columns.len() == 1
-                                            {
-                                                format!("i.{}", column_sql(&columns[0]))
-                                            } else {
-                                                format!(
-                                                    "json_array({})",
-                                                    qualified_columns(columns, "i")
-                                                )
-                                            };
+                                        let columns = inner.identity.entity();
+                                        let identity = if matches!(
+                                            inner.identity.kind,
+                                            RowKind::UnitRows { .. }
+                                        ) && columns.len() == 1
+                                        {
+                                            format!("i.{}", column_sql(&columns[0]))
+                                        } else {
+                                            format!(
+                                                "json_array({})",
+                                                qualified_columns(columns, "i")
+                                            )
+                                        };
                                         Ok((identity, ColKind::Text))
                                     })
                                 }
@@ -119,7 +120,7 @@ impl Compiler<'_> {
                         if key.descending { " DESC" } else { "" }
                     ));
                 }
-                terms.push(qualified_order(&inner.identity_order(), "i"));
+                terms.push(qualified_order(&inner.identity.order(), "i"));
                 terms.join(", ")
             }
         };
@@ -232,7 +233,6 @@ impl Compiler<'_> {
                 },
             )),
         );
-        let mut identity = outer.entity_columns().to_vec();
         if matches!(on, JoinOn::Order { .. }) {
             for value in [&pair.coarse, &pair.distance_key] {
                 let slot = self.slot();
@@ -240,19 +240,12 @@ impl Compiler<'_> {
                 outer.order.push(OrderKey::ascending(&slot));
             }
         }
-        // A repeated pair has the same entity keys, but each side can
-        // supply its own tie-breakers for paging and limits.
-        for (keys, target) in [
-            (inner.entity_columns(), &mut identity),
-            (inner.occurrences.as_slice(), &mut outer.occurrences),
-        ] {
-            for key in keys {
-                let slot = self.slot();
-                select_list.push(format!("i.{} AS {}", column_sql(key), column_sql(&slot)));
-                outer.order.push(OrderKey::ascending(&slot));
-                target.push(slot);
-            }
-        }
+        outer.identity.join(&inner.identity, |key| {
+            let slot = self.slot();
+            select_list.push(format!("i.{} AS {}", column_sql(key), column_sql(&slot)));
+            outer.order.push(OrderKey::ascending(&slot));
+            slot
+        });
         let ctes = if pair.ctes.is_empty() {
             String::new()
         } else {
@@ -268,7 +261,11 @@ impl Compiler<'_> {
         );
         self.set_rows(outer, sql);
         projected.install(outer);
-        outer.row_kind = RowKind::Distinct { columns: identity };
+        // A single aggregate can now pair with several rows. Saving the
+        // pairs as a summary would discard their distinct addresses.
+        if outer.shape == Shape::Summary && !matches!(outer.identity.kind, RowKind::Summary) {
+            outer.shape = Shape::Rows;
+        }
         outer.kept = None;
         outer.count = None;
         outer.members = None;

@@ -69,8 +69,7 @@ pub struct ReadRequest {
     pub format: Format,
     pub budget: ReadBudget,
     pub cursor: Option<String>,
-    /// The alternates the reading renders, resolved once by
-    /// the reading; empty before.
+    /// Empty until `resolve` binds the requested alternates, cursor or defaults.
     pub alternates: Vec<String>,
 }
 impl ReadRequest {
@@ -504,20 +503,20 @@ impl CompiledTarget<'_> {
     }
 
     fn page_version(&self) -> Result<polylogue_model::BlobHash, Error> {
-        // History already includes the bound query ID. Other queries over
-        // kept rows must name their result bindings even if the new
-        // population has exactly the same row keys as the old one.
-        if let Some(history) = self.history {
-            return history.version();
-        }
-        if self
-            .selection
-            .question()
-            .is_none_or(|plan| plan.bindings().saved_results.is_empty())
-        {
+        use polylogue_model::BlobHash;
+        use polylogue_store::query::continuation::COMPILER_VERSION;
+        let Some(plan) = self.selection.question() else {
             return Ok(PageCursor::version(&[]));
-        }
-        Ok(polylogue_model::BlobHash(self.selection.query_id().0))
+        };
+        // A saved name can now bind a different result with the same keys.
+        // History includes that binding together with the authored revisions.
+        let binding = match self.history {
+            Some(history) => Some(history.version()?),
+            None if plan.bindings().saved_results.is_empty() => None,
+            None => Some(BlobHash(self.selection.query_id().0)),
+        };
+        let version = serde_json::to_vec(&(COMPILER_VERSION, binding)).map_err(Error::internal)?;
+        Ok(BlobHash::of(&version))
     }
 }
 
@@ -1006,23 +1005,13 @@ pub fn seed(target: &str) -> u64 {
     )
 }
 
-/// The deadline the caller asked for, carried to every continuation.
-fn deadline(operation: &crate::operation::Context) -> command_surface::Deadline {
-    operation
-        .invocation()
-        .accepted_request()
-        .map_or(command_surface::Deadline::Default, |request| {
-            request.deadline
-        })
-}
-
 fn next_call(
     services: &impl ReadServices,
     request: &ReadRequest,
     cursor: String,
     operation: &Context,
 ) -> Result<ReadyCall, Error> {
-    services.continuation(request, Some(cursor), operation, deadline(operation))
+    services.continuation(request, Some(cursor), operation, operation.deadline())
 }
 
 pub fn is_object_read(request: &ReadRequest) -> bool {

@@ -852,7 +852,7 @@ impl<'a> Compiler<'a> {
         Program {
             read_as,
             query: self.text.to_owned(),
-            row_kind: relation.row_kind,
+            row_kind: relation.identity.kind,
             unit: relation.unit,
             shape: relation.shape,
             session_rows: relation.session_rows,

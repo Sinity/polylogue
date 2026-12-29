@@ -136,10 +136,7 @@ impl Compiler<'_> {
             saved_result.shape.unwrap_or(Shape::Rows)
         };
         let id_param = self.text_param(id);
-        let mut select = vec![
-            "j.ordinal AS _pk".into(),
-            format!("json_array({id_param}, '{part}') AS _saved_source"),
-        ];
+        let mut select = vec!["j.ordinal AS _pk".to_owned()];
         let mut projected = Vec::with_capacity(columns.len());
         for (index, column) in columns.iter().enumerate() {
             let path = self.text_param(&format!(
@@ -163,9 +160,10 @@ impl Compiler<'_> {
             compiled.saved_time = column.kind == ColKind::Time;
             projected.push(compiled);
         }
-        let native_unit =
-            (!matched && saved_result.row_identity && shape == Shape::Rows).then_some(unit);
-        let row_kind = if let Some(unit) = native_unit {
+        // Bind names once, before a projection can hide or rename the keys.
+        let row_kind = if shape == Shape::Summary {
+            RowKind::Summary
+        } else if shape == Shape::Rows && saved_result.row_identity {
             let mut identity = vec![];
             let count = units::spec(unit).identity.len();
             for index in 0..count {
@@ -178,7 +176,23 @@ impl Compiler<'_> {
                 unit,
                 columns: identity,
             }
+        } else if !matched
+            && !saved_result.output_metadata.keys.is_empty()
+            && let Some(columns) = saved_result
+                .output_metadata
+                .keys
+                .iter()
+                .map(|name| {
+                    projected
+                        .iter()
+                        .find(|field| field.name == *name)
+                        .map(|field| field.slot.clone())
+                })
+                .collect::<Option<Vec<_>>>()
+        {
+            RowKind::Group { columns }
         } else {
+            select.push(format!("json_array({id_param}, '{part}') AS _saved_source"));
             RowKind::Distinct {
                 columns: vec!["_saved_source".into(), "_pk".into()],
             }
@@ -189,9 +203,7 @@ impl Compiler<'_> {
         );
         let mut relation = Relation::new(RowSql::Derived(sql), unit, shape, row_kind);
         relation.columns = projected;
-        if native_unit.is_some() {
-            relation.occurrences.push("_pk".into());
-        }
+        relation.identity.saved(id);
         if !matched {
             // The saved count covers the primary rows only. Matches have
             // their own population and must still be counted separately.
@@ -200,7 +212,6 @@ impl Compiler<'_> {
             ));
             relation.kept = Some(relations::KeptRows {
                 result: id.to_owned(),
-                keys: saved_result.output_metadata.keys.clone(),
                 basis: saved_result.output_metadata.basis.clone(),
             });
         }

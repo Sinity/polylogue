@@ -311,7 +311,6 @@ fn ready(call: &ReadyCall, rendering: &Rendering<'_>) -> Result<Markup, Failure>
         html! { @if let Some(url) = link { a class="ready-call" href=(url) { (cli) } } @else { code class="ready-call" { (cli) } } },
     )
 }
-/// The notes after an attachment's description, shared with the text encoders.
 fn edit(edit: &EditView) -> Markup {
     html! { section class="edit" { h3 { (&edit.path) } p { (crate::encode::edit_status(edit)) } pre { (value_text(&edit.diff)) } } }
 }

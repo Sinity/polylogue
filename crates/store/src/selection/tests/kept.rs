@@ -249,6 +249,181 @@ fn kept_join_and_aggregate_use_captured_numeric_slots() {
     );
 }
 
+/// Every row joins on n = 1. The number of pairs and the number of
+/// different pairs therefore follow from the two input populations.
+#[test]
+fn joins_keep_both_sides_of_the_pair_when_cutting_and_comparing() {
+    struct Side {
+        now: &'static str,
+        prior: &'static str,
+        rows: usize,
+        entities: Option<usize>,
+    }
+
+    let f = fixture();
+    for suffix in ["a", "b"] {
+        f.keep_result(
+            &format!("copies-{suffix}"),
+            "sessions | fields messages as n",
+            &json!({
+                "unit":"sessions", "shape":"rows", "columns":[{"name":"n","kind":"number"}],
+                "rows":[{"n":1},{"n":1}], "identities":[["test:one"],["test:one"]]
+            })
+            .to_string(),
+        );
+        f.keep_result(
+            &format!("unnamed-{suffix}"),
+            "synthetic capture",
+            &json!({
+                "unit":"sessions", "shape":"rows", "columns":[{"name":"n","kind":"number"}],
+                "rows":[{"n":1}]
+            })
+            .to_string(),
+        );
+    }
+    for (suffix, second) in [("a", "west"), ("b", "west"), ("c", "north")] {
+        f.keep_result(
+            &format!("groups-{suffix}"),
+            "sessions | group by repo | agg count() as n",
+            &json!({
+                "unit":"sessions", "shape":"groups", "output_metadata":{"keys":["repo"]},
+                "columns":[{"name":"repo","kind":"text"},{"name":"n","kind":"number"}],
+                "rows":[{"repo":"east","n":1},{"repo":second,"n":1}]
+            })
+            .to_string(),
+        );
+    }
+    let native = "sessions | fields messages as n";
+    let summary = "sessions where id = test:one | agg count() as n | sort by n";
+    let sides = [
+        Side {
+            now: native,
+            prior: native,
+            rows: 3,
+            entities: Some(3),
+        },
+        Side {
+            now: "result:copies-a",
+            prior: "result:copies-b",
+            rows: 2,
+            entities: Some(1),
+        },
+        Side {
+            now: "result:groups-a",
+            prior: "result:groups-b",
+            rows: 2,
+            entities: Some(2),
+        },
+        Side {
+            now: "result:unnamed-a",
+            prior: "result:unnamed-b",
+            rows: 1,
+            entities: None,
+        },
+        Side {
+            now: summary,
+            prior: summary,
+            rows: 1,
+            entities: Some(1),
+        },
+    ];
+    let pool = f.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let count = |text: &str| {
+        let selection = reader
+            .prepare_query_selection(text, &options())
+            .unwrap_or_else(|error| panic!("{text}: {error}"));
+        all_rows(&reader, &selection).len()
+    };
+    for left in &sides {
+        for right in &sides {
+            let join = |a, b| format!("{a} | join ({b}) on n = n");
+            let pairs = join(left.now, right.now);
+            let prior = join(left.prior, right.prior);
+            assert_eq!(count(&pairs), left.rows * right.rows, "{pairs}");
+            assert_eq!(count(&format!("{pairs} | limit 1")), 1, "{pairs}");
+            let diff = format!("{pairs} | diff ({prior})");
+            if let (Some(a), Some(b)) = (left.entities, right.entities) {
+                assert_eq!(count(&format!("{pairs} | distinct")), a * b, "{pairs}");
+                assert_eq!(
+                    count(&format!("{pairs} | distinct | limit 1")),
+                    1,
+                    "{pairs}"
+                );
+                assert_eq!(count(&diff), 0, "{diff}");
+            } else {
+                let Err(error) = reader.prepare_query_selection(&diff, &options()) else {
+                    panic!("compared unnamed rows in {diff}");
+                };
+                assert_eq!(error.code(), polylogue_model::Code::InvalidQuery, "{diff}");
+                assert!(
+                    error.to_string().contains("nothing that names them"),
+                    "{diff}: {error}"
+                );
+            }
+        }
+    }
+    // Replacing a group in the same position changes membership, even
+    // with an unchanged join key and the same aggregate values.
+    let groups = |id| format!("{summary} | join (result:groups-{id}) on n = n");
+    let diff = format!("{} | diff ({})", groups("c"), groups("a"));
+    assert_eq!(
+        answer(&f, &format!("{diff} | fields change, match.repo")),
+        [
+            json!({"change":"joined", "match.repo":"north"}),
+            json!({"change":"left", "match.repo":"west"}),
+        ]
+    );
+    assert_eq!(count(&format!("{diff} | limit 1")), 1);
+    assert_eq!(count(&format!("{diff} | diff ({diff})")), 0);
+}
+
+#[test]
+fn nearest_match_uses_the_first_saved_occurrence_at_the_closest_source_time() {
+    let f = fixture();
+    f.keep_result(
+        "copies",
+        "synthetic capture",
+        &json!({
+            "unit":"sessions", "shape":"rows",
+            "columns":[{"name":"n","kind":"number"},{"name":"label","kind":"text"}],
+            "rows":[{"n":1,"label":"z"},{"n":1,"label":"a"}],
+            "identities":[["test:one"],["test:one"]]
+        })
+        .to_string(),
+    );
+    // Saved values alone carry no source time. Each recorded session
+    // supplies its own time and has both copies as matching rows.
+    let inner = "sessions | join (result:copies) on messages = n | fields id, match.label as label";
+    let outer = "sessions where id = test:three";
+    let nearest =
+        format!("{outer} AND after({inner}) within 1s | fields id, match.id, match.label");
+    assert_eq!(
+        answer(&f, &nearest),
+        [json!({"id":"test:three", "match.id":"test:two", "match.label":"z"})]
+    );
+    let pairs = format!("{outer} | join after ({inner}) within 1s");
+    let labels = |suffix| {
+        answer(
+            &f,
+            &format!("{pairs} {suffix} | fields match.id, match.label"),
+        )
+    };
+    let expected = [
+        json!({"match.id":"test:two", "match.label":"z"}),
+        json!({"match.id":"test:two", "match.label":"a"}),
+        json!({"match.id":"test:one", "match.label":"z"}),
+        json!({"match.id":"test:one", "match.label":"a"}),
+    ];
+    assert_eq!(labels(""), expected);
+    assert_eq!(labels("| limit 1"), expected[..1]);
+    assert_eq!(
+        labels("| distinct"),
+        [expected[0].clone(), expected[2].clone()]
+    );
+    assert!(answer(&f, &format!("{pairs} | diff ({pairs})")).is_empty());
+}
+
 #[test]
 fn same_name_text_casts_keep_their_matching_policy() {
     use query_language::catalog::FieldKind;

@@ -161,6 +161,39 @@ fn diff_pages_the_extra_occurrences_of_one_pair_in_both_directions() {
 }
 
 #[test]
+fn a_saved_query_read_cannot_continue_under_an_older_compiler() {
+    use polylogue_model::read::{CursorSeal, PageCursor, PagePosition, SelectionKey};
+    let d = two_sessions();
+    let saved = save(&d, "ordered", json!({"references":[FIRST, SECOND]}));
+    let page = crate::test_answers::read(line(
+        &d,
+        "read-ordered",
+        json!({"selection":format!("{saved} | sort by id"), "steps":[{"verb":"read","view":"raw","budget":1}]}),
+    ));
+    let SelectionKey::Query { query } = page.snapshot.selection else {
+        panic!("the sorted result must be a query");
+    };
+    let mut next = page.document.footer.next.unwrap().request;
+    let reader = d.daemon.reads.reader().unwrap();
+    let seal = CursorSeal {
+        key: reader.cursor_key().unwrap(),
+        index_instance: reader.read_position().unwrap().index_instance,
+    };
+    drop(reader);
+    let text = &mut next.arguments["steps"][0]["cursor"];
+    let mut cursor = PageCursor::open(text.as_str().unwrap(), &seal).unwrap();
+    assert!(matches!(
+        cursor.position,
+        PagePosition::Record { within: None, .. }
+    ));
+    // Before compiler binding, a saved-result reading used the query ID alone.
+    cursor.versions = query;
+    *text = json!(cursor.seal(&seal));
+    let error = crate::test_answers::refusal(Call::from_request(&next).answer(&d.daemon));
+    assert_eq!(error.code.as_deref(), Some("stale_cursor"));
+}
+
+#[test]
 fn membership_recognizes_a_saved_resume_link_without_a_branch_or_spawning_call() {
     let d = test_daemon::start_with_sources_and_workers(
         "first prompt",

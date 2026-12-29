@@ -165,10 +165,99 @@ pub(super) enum RowSql {
     Keyed(Box<Statements>),
 }
 
+/// What makes two rows the same, and what tells their copies apart.
+///
+/// ```text
+/// Input or stage       Entity columns                 Occurrence       Comparable
+/// native / group       unit key / group fields        none             yes
+/// saved native / group recorded key / named fields    saved ordinal    yes
+/// unnamed saved row    local result and ordinal       none             no
+/// summary (also saved) empty (at most one row)        none             yes
+/// join by key or time  both entities                  both sets        if both are
+/// nearest match        outer entity                   outer copies     as outer
+/// diff                 entity compared                change rank¹     yes
+/// distinct             input entity                   none             as input
+/// ```
+///
+/// ¹ Only when either input can repeat. A summary contributes no fields
+/// to a pair. Its SQL row still has a physical key for cuts and sorting.
+#[derive(Clone)]
+pub(super) struct Identity {
+    pub kind: RowKind,
+    occurrences: Vec<String>,
+    /// A local address can identify a row within one answer only.
+    unnamed: Option<String>,
+}
+
+impl Identity {
+    fn new(kind: RowKind) -> Self {
+        Self {
+            kind,
+            occurrences: vec![],
+            unnamed: None,
+        }
+    }
+
+    pub(super) fn saved(&mut self, result: &str) {
+        match self.kind {
+            RowKind::UnitRows { .. } | RowKind::Group { .. } => self.occurrences.push("_pk".into()),
+            RowKind::Distinct { .. } => self.unnamed = Some(result.to_owned()),
+            RowKind::Summary => {}
+        }
+    }
+
+    fn join(&mut self, other: &Self, mut project: impl FnMut(&str) -> String) {
+        let mut columns = self.entity().to_vec();
+        columns.extend(other.entity().iter().map(|name| project(name)));
+        self.occurrences
+            .extend(other.occurrences.iter().map(|name| project(name)));
+        if self.unnamed.is_none() {
+            self.unnamed.clone_from(&other.unnamed);
+        }
+        self.kind = if columns.is_empty() {
+            RowKind::Summary
+        } else {
+            RowKind::Distinct { columns }
+        };
+    }
+
+    fn entity(&self) -> &[String] {
+        match &self.kind {
+            RowKind::UnitRows { columns, .. }
+            | RowKind::Group { columns }
+            | RowKind::Distinct { columns } => columns,
+            RowKind::Summary => &[],
+        }
+    }
+
+    fn comparable(&self, at: usize) -> Result<&[String], QueryError> {
+        if let Some(result) = &self.unnamed {
+            return Err(QueryError::Invalid {
+                message: format!(
+                    "the rows of result:{result} have nothing that names them, so they cannot be compared one by one"
+                ),
+                position: at,
+            });
+        }
+        Ok(self.entity())
+    }
+
+    pub(super) fn order(&self) -> Vec<OrderKey> {
+        let keys = self.entity();
+        if keys.is_empty() {
+            return vec![OrderKey::ascending("_pk")];
+        }
+        keys.iter()
+            .chain(&self.occurrences)
+            .map(|key| OrderKey::ascending(key))
+            .collect()
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Relation {
     pub rows: RowSql,
-    pub row_kind: RowKind,
+    pub identity: Identity,
     pub unit: Unit,
     pub shape: Shape,
     pub session_rows: SessionRows,
@@ -190,9 +279,6 @@ pub(super) struct Relation {
     /// while the relation keeps exactly that order.
     pub fixed_order: Option<Vec<OrderKey>>,
     pub window: Option<RowWindow>,
-    /// Tie-breakers for repeated occurrences of one entity. Cuts and pages
-    /// keep them, but distinct and diff compare the entity alone.
-    pub occurrences: Vec<String>,
     /// The saved result whose rows these are.
     pub kept: Option<KeptRows>,
 }
@@ -201,8 +287,6 @@ pub(super) struct Relation {
 #[derive(Clone)]
 pub(super) struct KeptRows {
     pub result: String,
-    /// The columns that name its groups.
-    pub keys: Vec<String>,
     pub basis: std::collections::BTreeMap<String, String>,
 }
 
@@ -277,38 +361,16 @@ impl Relation {
         Ok(())
     }
 
-    /// The columns whose values say that a row here and a row of another
-    /// answer are the same row.
-    fn compared_by(&self, at: usize) -> Result<Vec<String>, QueryError> {
-        let (Some(kept), RowKind::Distinct { .. }) = (&self.kept, &self.row_kind) else {
-            return Ok(self.entity_columns().to_vec());
-        };
-        let keys: Option<Vec<String>> = kept
-            .keys
-            .iter()
-            .map(|name| self.column(name).map(|column| column.slot.clone()))
-            .collect();
-        keys.filter(|keys| !keys.is_empty() || self.shape == Shape::Summary)
-            .ok_or_else(|| QueryError::Invalid {
-                message: format!(
-                    "the rows of result:{} have nothing that names them, so they cannot be compared one by one",
-                    kept.result
-                ),
-                position: at,
-            })
-    }
-
     pub(super) fn new(rows: RowSql, unit: Unit, shape: Shape, row_kind: RowKind) -> Self {
         Self {
             rows,
             unit,
             shape,
-            row_kind,
+            identity: Identity::new(row_kind),
             session_rows: SessionRows::Physical,
             columns: Vec::new(),
             sources: Vec::new(),
             open_fields: false,
-            occurrences: Vec::new(),
             kept: None,
             main_time: None,
             count: None,
@@ -934,7 +996,7 @@ impl<'a> Compiler<'a> {
                         unreachable!("a measure binds its unit rows");
                     };
                     let input = input.as_ref().map_err(Clone::clone)?;
-                    if !matches!(relation.row_kind, RowKind::UnitRows { .. })
+                    if !matches!(relation.identity.kind, RowKind::UnitRows { .. })
                         || !relation
                             .sources
                             .iter()
@@ -1087,7 +1149,8 @@ impl<'a> Compiler<'a> {
                             Some(seed) => format!(
                                 "pl_random(json_array({}), '{seed}')",
                                 relation
-                                    .identity_order()
+                                    .identity
+                                    .order()
                                     .iter()
                                     .map(|key| format!("r.{}", column_sql(&key.column)))
                                     .collect::<Vec<_>>()
@@ -1158,7 +1221,8 @@ impl<'a> Compiler<'a> {
                 let descending = native_time.is_some_and(|(_, descending)| descending);
                 order.extend(
                     relation
-                        .identity_order()
+                        .identity
+                        .order()
                         .into_iter()
                         .map(|key| OrderKey { descending, ..key }),
                 );
@@ -1437,7 +1501,7 @@ impl Compiler<'_> {
             self.set_rows(relation, format!("SELECT * FROM {input} {window}"));
             return;
         }
-        let identity = relation.identity_order();
+        let identity = relation.identity.order();
         let mut keys = std::collections::BTreeSet::new();
         keys.extend(identity.iter().map(|key| key.column.clone()));
         keys.extend(relation.order.iter().map(|key| key.column.clone()));
@@ -1520,7 +1584,7 @@ impl Relation {
             names.insert("_rank".into());
         }
         if self.sources.iter().any(|source| source.prefix.is_empty())
-            && matches!(self.row_kind, RowKind::UnitRows { .. })
+            && matches!(self.identity.kind, RowKind::UnitRows { .. })
         {
             names.insert("_near".into());
             names.insert("_recency".into());
@@ -1536,30 +1600,11 @@ impl Relation {
         if let SessionRows::PerRow(column) = &self.session_rows {
             names.insert(column.clone());
         }
-        names.extend(self.entity_columns().iter().cloned());
-        names.extend(self.occurrences.iter().cloned());
+        names.extend(self.identity.entity().iter().cloned());
+        names.extend(self.identity.occurrences.iter().cloned());
         names
             .into_iter()
             .map(|name| format!("r.{}", column_sql(&name)))
-            .collect()
-    }
-    fn entity_columns(&self) -> &[String] {
-        match &self.row_kind {
-            RowKind::UnitRows { columns, .. }
-            | RowKind::Group { columns }
-            | RowKind::Distinct { columns } => columns,
-            RowKind::Summary => &[],
-        }
-    }
-
-    pub(super) fn identity_order(&self) -> Vec<OrderKey> {
-        if matches!(self.row_kind, RowKind::Summary) {
-            return self.order.clone();
-        }
-        self.entity_columns()
-            .iter()
-            .chain(&self.occurrences)
-            .map(|key| OrderKey::ascending(key))
             .collect()
     }
 }
@@ -1640,7 +1685,7 @@ impl Compiler<'_> {
         let mut selected = format!("SELECT * FROM ({ranked}) WHERE {ordinal} <= {count}");
         if !join.is_empty() {
             // A selected input row can be first in several model groups.
-            let identity = relation_order(&relation.identity_order());
+            let identity = relation_order(&relation.identity.order());
             let member = self.slot();
             selected = format!(
                 "SELECT * FROM (SELECT *, row_number() OVER (PARTITION BY {identity}) AS {member} \
@@ -1877,17 +1922,16 @@ impl Compiler<'_> {
         relation.order = order;
         // These are groups of the saved result's rows, not its rows.
         relation.kept = None;
-        relation.occurrences.clear();
         relation.shape = if group.is_some() {
             Shape::Groups
         } else {
             Shape::Summary
         };
-        relation.row_kind = if group.is_some() {
+        relation.identity = Identity::new(if group.is_some() {
             RowKind::Group { columns: keys }
         } else {
             RowKind::Summary
-        };
+        });
         relation.session_rows = SessionRows::Physical;
         relation.counts_near = false;
         relation.ranked = false;
@@ -1899,11 +1943,12 @@ impl Compiler<'_> {
     fn relation_distinct(&mut self, relation: &mut Relation) {
         let input = self.input(relation);
         let values = relation
-            .entity_columns()
+            .identity
+            .entity()
             .iter()
             .map(|name| column_sql(name))
             .collect::<Vec<_>>();
-        relation.occurrences.clear();
+        relation.identity.occurrences.clear();
         let ordinal = self.slot();
         let order = relation_order(&relation.order);
         let sql = format!(
@@ -1927,7 +1972,7 @@ impl Compiler<'_> {
         stage: &Transform,
         binding: &TransformBinding,
     ) -> Result<(), QueryError> {
-        if !matches!(relation.row_kind, RowKind::UnitRows { .. })
+        if !matches!(relation.identity.kind, RowKind::UnitRows { .. })
             || !relation
                 .sources
                 .iter()
@@ -2012,19 +2057,18 @@ impl Compiler<'_> {
         let mut before = self.other_query(query, at, None)?;
         let after_input = self.input(relation);
         let before_input = self.input(&mut before);
-        let compared = (relation.compared_by(at)?, before.compared_by(at)?);
-        let summaries = relation.shape == Shape::Summary && before.shape == Shape::Summary;
-        if compared.0.len() != compared.1.len() || (compared.0.is_empty() && !summaries) {
+        let after_keys = relation.identity.comparable(at)?;
+        let before_keys = before.identity.comparable(at)?;
+        if after_keys.len() != before_keys.len() {
             return Err(QueryError::Invalid {
                 message: "diff requires the same row identity on both sides".into(),
                 position: at,
             });
         }
         self.notes.extend(basis_note(relation, &before));
-        let mut matching: Vec<String> = compared
-            .0
+        let mut matching: Vec<String> = after_keys
             .iter()
-            .zip(&compared.1)
+            .zip(before_keys)
             .map(|(left, right)| format!("a.{} IS b.{}", column_sql(left), column_sql(right)))
             .collect();
         let ordinal = self.slot();
@@ -2034,7 +2078,7 @@ impl Compiler<'_> {
         // Compare the nth appearance of a key to its nth appearance in
         // the other answer. Only the absolute ranks determine movement.
         let repeated =
-            !summaries && (!relation.occurrences.is_empty() || !before.occurrences.is_empty());
+            !relation.identity.occurrences.is_empty() || !before.identity.occurrences.is_empty();
         let occurrence = self.slot();
         if repeated {
             matching.push(format!("a.{occurrence} = b.{occurrence}"));
@@ -2056,8 +2100,8 @@ impl Compiler<'_> {
                 "SELECT r.*, row_number() OVER (ORDER BY {order}) AS {rank}{within} FROM {input} r"
             )
         };
-        let after_rows = ranked(relation, &after_input, &compared.0, &ordinal);
-        let before_rows = ranked(&before, &before_input, &compared.1, &previous);
+        let after_rows = ranked(relation, &after_input, after_keys, &ordinal);
+        let before_rows = ranked(&before, &before_input, before_keys, &previous);
         // The public relation carries rows that entered, left, or changed in
         // a value or in rank.
         relation
@@ -2109,11 +2153,7 @@ impl Compiler<'_> {
         values.push(format!(
             "CASE WHEN a.{ordinal} IS NULL THEN b._pk ELSE a._pk END AS _pk"
         ));
-        for (left, right) in relation
-            .entity_columns()
-            .iter()
-            .zip(before.entity_columns())
-        {
+        for (left, right) in after_keys.iter().zip(before_keys) {
             let left = column_sql(left);
             let right = column_sql(right);
             values.push(format!(
@@ -2163,7 +2203,7 @@ impl Compiler<'_> {
         relation.order = vec![OrderKey::ascending(&final_order)];
         // The two sides can contribute the same saved ordinal to different
         // changes, so page the comparison by its own occurrence.
-        relation.occurrences = repeated.then_some(final_order).into_iter().collect();
+        relation.identity.occurrences = repeated.then_some(final_order).into_iter().collect();
         relation.session_rows = SessionRows::Physical;
         relation.ranked = false;
         relation.counts_near = false;
