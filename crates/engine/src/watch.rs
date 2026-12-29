@@ -268,12 +268,15 @@ impl Roots {
                 RecursiveMode::NonRecursive
             };
             if let Err(error) = self.watcher.watch(path, mode) {
-                let retry = config.clock.now().saturating_add(RETRY_AFTER);
+                let retry = config.clock.now().checked_add(RETRY_AFTER).map_or_else(
+                    |_| format!("in {} s", RETRY_AFTER.as_secs()),
+                    |at| format!("at {at}"),
+                );
                 let failure = Failure::new(
                     format!("source root {}", path.display()),
                     &crate::EngineError::from(error),
                 )
-                .doing(&format!("installing watch (retry at {retry})"));
+                .doing(&format!("installing watch (retry {retry})"));
                 self.missing.failed(
                     path.clone(),
                     failure.clone(),
