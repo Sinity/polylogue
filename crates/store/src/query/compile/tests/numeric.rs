@@ -535,11 +535,11 @@ const WITHOUT_A_VALUE: &[(&str, &str)] = &[
     (
         "sessions",
         "action commit connected continued_by continues family issue link output parent pr root \
-         running seen_by since tag thinking until waiting",
+         running seen_by similar since tag thinking until waiting",
     ),
     (
         "messages",
-        "code_lang lang output seen_by since thinking until",
+        "code_lang lang output seen_by similar since thinking until",
     ),
     ("blocks", "id seen_by since until"),
     (
@@ -594,14 +594,15 @@ fn every_catalog_field_states_what_an_unquoted_star_does() {
     for unit in &catalog.units {
         for field in &unit.fields {
             let name = field.name.as_str();
-            // The parser reads these words as time bounds or rankings.
-            if matches!(name, "since" | "until" | "similar") {
+            // The grammar reads these words as time bounds, a ranking or a
+            // reference before it looks for a field.
+            if matches!(name, "since" | "until" | "similar" | "query" | "answer") {
                 continue;
             }
             let (owner, own) = match name.split_once('.') {
                 Some(("session" | "parent" | "child" | "recipient", own)) => ("sessions", own),
                 Some(("message", own)) => ("messages", own),
-                Some(("call", own)) => ("tool_calls", own),
+                Some(("call" | "next" | "previous", own)) => ("tool_calls", own),
                 _ => (unit.name.as_str(), name),
             };
             let related = matches!(name.split_once('.'), Some(("call" | "child", _)));
