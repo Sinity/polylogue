@@ -392,10 +392,17 @@ fn status_content(status: &Value) -> Value {
             store.remove(process);
         }
     }
+    // A daemon with no sources still reports when its last walk ran.
+    // Compare the archive's transcript population independently of whether
+    // either build watched an extra root or reported it quiet since then.
+    let origins: Vec<_> = status["origins"].as_array().into_iter().flatten()
+        .filter(|row| row["sessions"] != 0)
+        .map(|row| json!({"origin":row["origin"],"sessions":row["sessions"],"newest_active":row["newest_active"]}))
+        .collect();
     json!({
         "caught_up": status["caught_up"],
         "store": store,
-        "origins": status["origins"],
+        "origins": origins,
         "files": status["files"],
         "side_files": status["side_files"],
     })

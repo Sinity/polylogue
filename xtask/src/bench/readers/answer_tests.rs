@@ -82,6 +82,18 @@ fn reader_mismatch_disqualifies_both_saved_sides_even_if_marked_completed() {
 }
 
 #[test]
+fn status_comparison_separates_transcripts_from_current_root_state() {
+    let old = json!({"origins":[{"origin":"test","sessions":2}]});
+    let mut later = json!({"origins":[
+        {"origin":"empty","sessions":0,"state":"unavailable"},
+        {"origin":"test","sessions":2,"state":"quiet","newest_active":null}
+    ]});
+    assert_eq!(status_content(&old), status_content(&later));
+    later["origins"][1]["sessions"] = json!(1);
+    assert_ne!(status_content(&old), status_content(&later));
+}
+
+#[test]
 fn costs_follow_the_call_even_when_the_log_is_late() {
     // The safe log key for the caller ID "abc".
     let record = "<6>polylogue: slow read rows (6437b3ac38465133) failed in 28.5 ms, 1000 SQLite steps | waiting for a free reader 20.0 ms, query preparation 7.5 ms | statement: 1000 steps, 0 in full scans, 0 sorts, 1 runs, 7.5 ms: SELECT 1";
