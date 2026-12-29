@@ -86,14 +86,20 @@ fn recovery() { assert_eq!(include_str!("../../docs/state.md"), "revised"); }
     git(root, &["add", "."]);
     git(root, &["commit", "-qm", "baseline"]);
     let deferred = || {
-        let changes = Changes::capture(root, "HEAD", &devkit::Tree::observe(root)).unwrap();
-        deferred_examples(root, &changes).unwrap()
+        let mut run = Run::unrecorded("doc-examples", "check", &[]);
+        run.root = root.into();
+        run.tree = devkit::Tree::observe(root);
+        let selected = run
+            .select_tests("test", nextest(owned(&["--base", "HEAD"])))
+            .unwrap();
+        deferred_examples(selected.comparison().unwrap())
     };
     fs::write(root.join("docs/cli.md"), "revised").unwrap();
     assert!(deferred());
     let safety = || {
         let mut run = Run::unrecorded("doc-examples", "test", &[]);
         run.root = root.into();
+        run.tree = devkit::Tree::observe(root);
         let args = ["--base", "HEAD", "-E", MERGE_TESTS];
         let mut options = nextest(test_arguments(&owned(&args)));
         options.env.push((
@@ -269,6 +275,7 @@ polylogue-engine={path='../polylogue-engine',features=['faults','fixture']}
     let execute = |args: &[&str]| {
         let mut run = Run::unrecorded("selection-fixture", "test", &[]);
         run.root = root.into();
+        run.tree = devkit::Tree::observe(root);
         let mut options = nextest(test_arguments(&owned(args)));
         options.env.push((
             "CARGO_TARGET_DIR".into(),
