@@ -1,7 +1,7 @@
 //! Usage and quota parses in a measure's selection. The writer stores each
 //! reading once per origin, so a copy in another input is not read twice.
 use super::Selection;
-use crate::{Reader, Result};
+use crate::{Reader, Result, SqlValue};
 use serde::de::DeserializeOwned;
 
 /// Visits every parse of `kind` in `selection`, in time order, with its
@@ -13,7 +13,7 @@ pub(super) fn visit<T: DeserializeOwned>(
     mut visit: impl FnMut(&str, Option<i64>, T) -> Result<()>,
 ) -> Result<()> {
     let (cond, mut params) = selection.condition();
-    params.push(kind.to_owned().into());
+    params.to_mut().push(SqlValue::Text(kind.to_owned()));
     let conn = reader.conn()?;
     let mut stmt = conn.prepare(&format!(
         "SELECT s.origin, m.at, {} FROM event m JOIN event_parse p ON p.pk=m.statement_pk

@@ -287,7 +287,7 @@ pub fn validate(prepared: &PreparedRequest) -> Result<()> {
 pub(crate) fn commit(
     tx: &Connection,
     prepared: &PreparedRequest,
-    saved: Option<crate::selection::SavedParts>,
+    saved: Option<crate::selection::SavedParts<'_>>,
     counter: i64,
 ) -> Result<()> {
     records::insert(tx, &prepared.effect, counter, RunsHere::Live, saved)?;

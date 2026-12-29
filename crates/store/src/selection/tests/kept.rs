@@ -376,17 +376,17 @@ fn a_late_page_of_a_saved_result_costs_as_much_as_the_first() {
 #[test]
 fn a_saved_result_is_stored_as_a_header_and_one_row_per_reply_row() {
     let f = fixture();
-    let body = json!({
+    let body = r#"{
         "unit": "sessions",
         "shape": "rows",
-        "columns": [{"name": "id", "kind": "text"}],
-        "rows": [{"id": "test:one"}, {"id": "test:two"}],
-        "identities": [["test:one"], ["test:two"]],
-        "matches": [{"id": "test:one"}],
+        "columns": [{"name": "id", "kind": "text"}, {"name": "score", "kind": "number"}],
+        "rows": [{"id":"test:one", "score":1.00e+2}, {"id":"test:two","score":0}],
+        "identities": [["test:\u006fne"], ["test:two"]],
+        "matches": [{"id":"test:one"}],
         "match_columns": [{"name": "id", "kind": "text"}],
-        "incomplete": [{"kind": "search_text"}],
-    });
-    f.keep_result("parts", "sessions | fields id", &body.to_string());
+        "incomplete": [{"kind":"search_text"}]
+    }"#;
+    f.keep_result("parts", "sessions | fields id", body);
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let conn = reader.conn().unwrap();
@@ -424,20 +424,20 @@ fn a_saved_result_is_stored_as_a_header_and_one_row_per_reply_row() {
             (
                 "rows".into(),
                 0,
-                Some(r#"["test:one"]"#.into()),
-                r#"{"id":"test:one"}"#.into()
+                Some(r#"["test:\u006fne"]"#.into()),
+                r#"{"id":"test:one", "score":1.00e+2}"#.into()
             ),
             (
                 "rows".into(),
                 1,
                 Some(r#"["test:two"]"#.into()),
-                r#"{"id":"test:two"}"#.into()
+                r#"{"id":"test:two","score":0}"#.into()
             ),
             ("matches".into(), 0, None, r#"{"id":"test:one"}"#.into()),
         ]
     );
     // A body whose identities do not match its rows is refused before anything is stored.
-    let mut uneven = body.clone();
+    let mut uneven: serde_json::Value = serde_json::from_str(body).unwrap();
     uneven["identities"] = json!([["test:one"]]);
     assert!(
         f.writer

@@ -112,7 +112,7 @@ impl<'a> Compiler<'a> {
             parts.counted_by_hits = false;
             match (scope.unit, seed) {
                 (Unit::Sessions, Reference::Session(id)) => {
-                    let id = self.bind(Param::Text(id.to_string()));
+                    let id = self.bind(SqlValue::Text(id.to_string()));
                     let excluded = if self.is_logical(scope) {
                         format!(
                             "(SELECT {} FROM session seed WHERE seed.id = {id})",
@@ -128,13 +128,13 @@ impl<'a> Compiler<'a> {
                 (Unit::Messages, Reference::Message(id)) => parts.where_sql.push(format!(
                     "{}.id <> {}",
                     a.m,
-                    self.bind(Param::Text(id.to_string()))
+                    self.bind(SqlValue::Text(id.to_string()))
                 )),
                 (Unit::Annotations, Reference::Annotation(id)) => {
-                    let root = self.bind(Param::Text(id.root));
+                    let root = self.bind(SqlValue::Text(id.root));
                     let revision = id.revision.map_or_else(
                         || fields::current_annotation(&a.row),
-                        |id| format!("{}.id = {}", a.row, self.bind(Param::Text(id))),
+                        |id| format!("{}.id = {}", a.row, self.bind(SqlValue::Text(id))),
                     );
                     parts
                         .where_sql
@@ -1484,7 +1484,7 @@ pub(crate) fn native_projection(
     columns: &[Column],
     options: &Options,
     asked: polylogue_query::asked::AskedFields,
-) -> Result<(String, Vec<Param>), QueryError> {
+) -> Result<(String, Vec<SqlValue>), QueryError> {
     let mut bindings = options.bindings();
     bindings.asked = asked;
     let mut compiler = Compiler::new("", options, &bindings);

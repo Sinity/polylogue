@@ -5,7 +5,7 @@ use crate::query::fields::{
     FieldId::{self, *},
 };
 use crate::session_sql;
-use crate::{Reader, Result};
+use crate::{Reader, Result, SqlValue};
 use rusqlite::types::Value as Sql;
 use serde::Serialize;
 use serde_json::Value;
@@ -152,12 +152,12 @@ pub fn compare(
         };
         let sql = if let Some(value) = live {
             let value = match value {
-                Value::Null => Sql::Null,
-                Value::String(s) => Sql::Text(s),
-                n => Sql::Integer(n.as_i64().expect("numeric session summary")),
+                Value::Null => SqlValue::Null,
+                Value::String(s) => SqlValue::Text(s),
+                n => SqlValue::Int(n.as_i64().expect("numeric session summary")),
             };
-            page_params.push(value.clone());
-            params.push(value);
+            page_params.to_mut().push(value.clone());
+            params.to_mut().push(value);
             format!("?{}", params.len())
         } else if let Expr::Count(column) = expr {
             session_sql::current_count("s", column)
@@ -182,7 +182,7 @@ pub fn compare(
             SELECT {},coalesce(sum(pending),0) FROM compared",
             aggregates.join(",")
         ),
-        rusqlite::params_from_iter(params),
+        rusqlite::params_from_iter(params.iter()),
         |row| {
             let mut varies = vec![];
             let mut unknown = BTreeMap::new();
@@ -197,7 +197,7 @@ pub fn compare(
     )?;
     let sessions = conn
         .prepare(&format!("SELECT s.id,{projection} {page}"))?
-        .query_map(rusqlite::params_from_iter(page_params), |row| {
+        .query_map(rusqlite::params_from_iter(page_params.iter()), |row| {
             let mut values = BTreeMap::new();
             for (i, &id) in fields.iter().enumerate() {
                 let value = match row.get::<_, Sql>(i + 1)? {

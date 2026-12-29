@@ -486,13 +486,13 @@ pub(crate) fn apply_resolving(
 
 /// What the request changes, decided against the records `tx` holds. Nothing
 /// but its annotations is stored yet.
-fn resolve(
+fn resolve<'a>(
     tx: &rusqlite::Connection,
     original: &rusqlite::Connection,
-    r: &UserRequest,
+    r: &'a UserRequest,
     seq: i64,
     preparation: Preparation<'_>,
-) -> Result<(PreparedRequest, Option<crate::selection::SavedParts>)> {
+) -> Result<(PreparedRequest, Option<crate::selection::SavedParts<'a>>)> {
     let at = r.at.unix_ms();
     let hash = |reference: &polylogue_model::Reference| {
         if !reference.holds_text() {

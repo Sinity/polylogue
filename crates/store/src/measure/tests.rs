@@ -1307,7 +1307,7 @@ fn measured_order_seeks_the_requested_ordinal_and_releases_failed_scopes() {
                     let (page, params) = scope.session_page()?;
                     let mut statement = reader.conn()?.prepare(&format!("SELECT s.id {page}"))?;
                     let rows = statement
-                        .query_map(rusqlite::params_from_iter(params), |r| {
+                        .query_map(rusqlite::params_from_iter(params.iter()), |r| {
                             r.get::<_, String>(0)
                         })?
                         .collect::<rusqlite::Result<Vec<_>>>()?;

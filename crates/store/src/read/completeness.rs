@@ -255,9 +255,9 @@ impl Reader<'_> {
         let (sessions, params) = match named {
             Some(named) => (
                 format!("SELECT pk FROM main.session WHERE id IN ({})", named.sql),
-                crate::selection::values(&named.params),
+                named.params.as_slice(),
             ),
-            None => ("SELECT 0".to_owned(), Vec::new()),
+            None => ("SELECT 0".to_owned(), &[][..]),
         };
         let mut statement = conn.prepare(&format!(
             "SELECT coalesce(sum(results) FILTER (WHERE state = 'absent'), 0),

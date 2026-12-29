@@ -55,7 +55,7 @@ fn full_text_terms_of_a_conjunction_are_one_search_however_written() {
         .params
         .iter()
         .filter_map(|param| match param {
-            Param::Text(text) if text.contains(" AND ") => Some(text.as_str()),
+            SqlValue::Text(text) if text.contains(" AND ") => Some(text.as_str()),
             _ => None,
         })
         .collect();

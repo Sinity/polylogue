@@ -1072,7 +1072,8 @@ impl Drop for Reader<'_> {
 
 /// A parameter of read-only SQL, so callers outside the store need no
 /// SQLite types.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(untagged)]
 pub enum SqlValue {
     Int(i64),
     Real(f64),

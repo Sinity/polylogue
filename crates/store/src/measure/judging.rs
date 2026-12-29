@@ -1,5 +1,5 @@
 //! Read current authored comparisons and answers to fields at the query cut.
-use super::{Reader, Result, Selection, StoreError};
+use super::{Reader, Result, Selection, SqlValue, StoreError};
 use crate::row::{Rows as _, row};
 use polylogue_model::{
     Reference,
@@ -205,10 +205,10 @@ fn selected(
     mut visit: impl FnMut(AnnotationFact) -> Result<()>,
 ) -> Result<()> {
     let (condition, mut params) = selection.member_condition("a.rowid")?;
-    params.push(kind.to_owned().into());
+    params.to_mut().push(SqlValue::Text(kind.to_owned()));
     let conn = reader.conn()?;
     let mut statement=conn.prepare_cached(&format!("SELECT a.id FROM authored.annotation a JOIN authored.revision_standing s ON s.kind='annotation' AND s.id=a.id AND s.state='current' WHERE ({condition}) AND a.kind=?{} ORDER BY a.id",params.len()))?;
-    let mut rows = statement.query(rusqlite::params_from_iter(params))?;
+    let mut rows = statement.query(rusqlite::params_from_iter(params.iter()))?;
     while let Some(row) = rows.next()? {
         reader.check()?;
         let id: String = row.get(0)?;

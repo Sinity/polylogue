@@ -23,7 +23,7 @@ impl Reader<'_> {
                 "selection order position has the wrong arity",
             ));
         }
-        let mut params = values(&program.params);
+        let mut params = program.params.clone();
         params.extend(at.values.iter().map(sql_value));
         params.push(SqlValue::Int(1));
         let mut found = None;

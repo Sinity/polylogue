@@ -52,6 +52,26 @@ fn rows(fixture: &WriterArchive, text: &str) -> Vec<Value> {
 }
 
 #[test]
+fn scalar_bindings_keep_their_types_in_sql_and_serialized_parameters() {
+    let fixture = WriterArchive::new();
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let params = [
+        SqlValue::Int(7),
+        SqlValue::Real(7.0),
+        SqlValue::Text("7".into()),
+    ];
+    assert_eq!(serde_json::to_string(&params).unwrap(), r#"[7,7.0,"7"]"#);
+    let rows = reader
+        .query(
+            "SELECT typeof(?3) AS t, typeof(?1) AS i, typeof(?2) AS r",
+            &params,
+        )
+        .unwrap();
+    assert_eq!(rows, [json!({"t":"text", "i":"integer", "r":"real"})]);
+}
+
+#[test]
 fn computed_conditions_keep_unknowns_and_units() {
     let fixture = fixture();
     let ids = |text: &str| {
@@ -199,7 +219,7 @@ fn conditional_is_lazy_and_keeps_the_value_kind() {
     let rows = reader
         .query(
             &format!("SELECT {sql} AS amount FROM session s ORDER BY s.id"),
-            &crate::selection::values(&compiler.params.borrow()),
+            &compiler.params.borrow(),
         )
         .unwrap();
     assert_eq!(
@@ -230,7 +250,7 @@ fn conditional_is_lazy_and_keeps_the_value_kind() {
     let rows = reader
         .query(
             &format!("SELECT {sql} AS guarded"),
-            &crate::selection::values(&compiler.params.borrow()),
+            &compiler.params.borrow(),
         )
         .unwrap();
     assert_eq!(rows[0]["guarded"], Value::Null);

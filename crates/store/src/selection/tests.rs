@@ -1119,7 +1119,7 @@ fn session_field_uses_session_index() {
                     crate::query::PageColumns::All,
                 )
             ),
-            &values(&program.params),
+            &program.params,
         )
         .unwrap()
         .into_iter()

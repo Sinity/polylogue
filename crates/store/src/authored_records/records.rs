@@ -135,7 +135,7 @@ pub(crate) fn insert_saved_result(
     conn: &Connection,
     value: &SavedResult,
     counter: i64,
-    parts: Option<crate::selection::SavedParts>,
+    parts: Option<crate::selection::SavedParts<'_>>,
 ) -> Result<()> {
     let decoded = match parts {
         Some(parts) => parts,
@@ -171,14 +171,17 @@ pub(crate) fn insert_saved_result(
         "INSERT INTO authored.saved_result_row(result,part,ordinal,identity_json,values_json)
          VALUES(?1,?2,?3,?4,?5)",
     )?;
-    for (part, rows) in [("rows", &decoded.rows), ("matches", &decoded.matches)] {
+    for (part, rows, identities) in [
+        ("rows", decoded.rows, decoded.identities),
+        ("matches", decoded.matches, None),
+    ] {
         for (ordinal, row) in rows.iter().enumerate() {
             insert.execute(params![
                 value.id,
                 part,
                 crate::to_i64(ordinal, "saved result row ordinal is out of range")?,
-                row.identity,
-                row.values
+                identities.as_ref().map(|all| all[ordinal].get()),
+                row.get()
             ])?;
         }
     }
@@ -325,7 +328,7 @@ pub(super) fn insert(
     effect: &AuthoredEffect,
     counter: i64,
     execution: RunsHere,
-    mut saved: Option<crate::selection::SavedParts>,
+    mut saved: Option<crate::selection::SavedParts<'_>>,
 ) -> Result<()> {
     let restored = execution == RunsHere::Historical;
     let annotations = if restored {

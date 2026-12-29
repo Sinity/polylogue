@@ -365,7 +365,7 @@ impl Compiler<'_> {
                 OrderRelation::After => format!("{distance} < 0"),
                 _ => "1".into(),
             };
-            let limit = self.bind(Param::Text(count.to_string()));
+            let limit = self.bind(SqlValue::Text(count.to_string()));
             return Ok(PairOrder {
                 ctes,
                 predicate: format!(
@@ -398,7 +398,7 @@ impl Compiler<'_> {
                             .and_then(|v| v.as_nanos().try_into().ok())
                     })
                     .ok_or_else(|| order_invalid("order window requires a fixed duration", at))?;
-                self.bind(Param::Text(nanos.to_string()))
+                self.bind(SqlValue::Text(nanos.to_string()))
             }
             _ => "NULL".into(),
         };

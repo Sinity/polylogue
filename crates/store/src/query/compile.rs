@@ -3,6 +3,7 @@
 //! caller pages it by key and counts it without that order. There is no
 //! row cap: a page is how much travels now, never how much is answered.
 
+use crate::SqlValue;
 use crate::query::ast::*;
 use crate::query::fields::{self, Aliases, Kind};
 use crate::query::time::{self, Milliseconds, Time};
@@ -62,14 +63,6 @@ pub use statements::{
 /// list it is in, with the shared query language's constant.
 use query_language::fusion::K as FUSION_K;
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(untagged)]
-pub enum Param {
-    Int(i64),
-    Real(f64),
-    Text(String),
-}
-
 /// An ID-shaped word or a field condition on a session ID: it names at
 /// most one session, and a reference names exactly one. The caller checks
 /// that before running the query.
@@ -81,7 +74,7 @@ pub struct IdCheck {
     pub reference: bool,
     /// Returns the session IDs the word may name (at most a few).
     pub sql: String,
-    pub params: Vec<Param>,
+    pub params: Vec<SqlValue>,
 }
 
 /// Rows attached to each result row (`with messages(id, role)[last:1]`).
@@ -93,7 +86,7 @@ pub struct AttachedRowsPlan {
     /// `_parent`, then its columns, in each parent's order and inside the
     /// attachment's windows.
     pub sql: String,
-    pub params: Vec<Param>,
+    pub params: Vec<SqlValue>,
     pub columns: Vec<Column>,
 }
 
@@ -126,7 +119,7 @@ pub struct Explanations {
     /// Each default the unit applied, with the count of rows without that
     /// one default, so an answer names what its defaults hid.
     pub defaults: Vec<WhyClause>,
-    pub params: Vec<Param>,
+    pub params: Vec<SqlValue>,
     pub clock: query_language::time::Clock,
 }
 
@@ -161,7 +154,7 @@ pub struct Program {
     pub session_rows: SessionRows,
     /// The statements that select, page, count and read the answer's rows.
     pub statements: Statements,
-    pub params: Vec<Param>,
+    pub params: Vec<SqlValue>,
     /// Every output column but `_pk` (each row unit's key).
     pub columns: Vec<Column>,
     /// Physical SQL slots for logical output names. Private identity and order
@@ -644,7 +637,7 @@ pub(crate) struct Compiler<'a> {
     saved_results: &'a SavedResults,
     // A statement and its embedded operands share one positional namespace.
     // Attachments use a separate compiler and parameter list.
-    params: std::rc::Rc<std::cell::RefCell<Vec<Param>>>,
+    params: std::rc::Rc<std::cell::RefCell<Vec<SqlValue>>>,
     ctes: Vec<String>,
     notes: Vec<String>,
     incomplete: Vec<String>,
@@ -786,7 +779,7 @@ impl<'a> Compiler<'a> {
         self.params.borrow().len()
     }
 
-    fn bind(&mut self, p: Param) -> String {
+    fn bind(&mut self, p: SqlValue) -> String {
         let mut params = self.params.borrow_mut();
         params.push(p);
         format!("?{}", params.len())
@@ -799,7 +792,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn text_param(&mut self, s: &str) -> String {
-        self.bind(Param::Text(s.to_owned()))
+        self.bind(SqlValue::Text(s.to_owned()))
     }
 
     fn fresh(&mut self) -> Aliases {
