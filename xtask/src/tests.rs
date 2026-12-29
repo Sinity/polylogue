@@ -47,6 +47,28 @@ fn only_known_unrelated_changes_skip_nix_and_extension_checks() {
     }
 }
 
+fn lock_fixture(root: &Path) {
+    // Disk scratch may be under target/. A parent link-common config would
+    // otherwise direct generate-lockfile into the real checkout's linked lock.
+    fs::create_dir(root.join(".cargo")).unwrap();
+    fs::write(
+        root.join(".cargo/config.toml"),
+        "[resolver]\nlockfile-path = 'Cargo.lock'\n",
+    )
+    .unwrap();
+    let lockfile = devkit::cargo_command()
+        .args(["generate-lockfile", "--offline"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(
+        lockfile.status.success(),
+        "{}",
+        String::from_utf8_lossy(&lockfile.stderr)
+    );
+    assert!(root.join("Cargo.lock").is_file());
+}
+
 #[test]
 fn landing_skips_example_readers_but_builds_and_runs_the_affected_recovery_test() {
     let dir = tempfile::tempdir_in(polylogue_sandbox::disk_scratch()).unwrap();
@@ -74,14 +96,7 @@ fn recovery() { assert_eq!(include_str!("../../docs/state.md"), "revised"); }
     fs::write(root.join("docs/cli.md"), "example").unwrap();
     fs::write(root.join("docs/state.md"), "fixture").unwrap();
     fs::write(root.join(".gitignore"), "/target/\n").unwrap();
-    assert!(
-        devkit::cargo_command()
-            .args(["generate-lockfile", "--offline"])
-            .current_dir(root)
-            .status()
-            .unwrap()
-            .success()
-    );
+    lock_fixture(root);
     git(root, &["init", "-q"]);
     git(root, &["add", "."]);
     git(root, &["commit", "-qm", "baseline"]);
@@ -262,16 +277,7 @@ polylogue-engine={path='../polylogue-engine',features=['faults','fixture']}
         .unwrap()
         .write_all(b"\n[[example]]\nname='checked'\ntest=true\nrequired-features=['fixture']\n")
         .unwrap();
-    let lockfile = devkit::cargo_command()
-        .args(["generate-lockfile", "--offline"])
-        .current_dir(root)
-        .output()
-        .unwrap();
-    assert!(
-        lockfile.status.success(),
-        "{}",
-        String::from_utf8_lossy(&lockfile.stderr)
-    );
+    lock_fixture(root);
     let execute = |args: &[&str]| {
         let mut run = Run::unrecorded("selection-fixture", "test", &[]);
         run.root = root.into();
