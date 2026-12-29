@@ -1,15 +1,12 @@
 //! The session count columns, folded over the same shown population the
 //! query language reads ([`crate::session_sql::own_messages`]).
 //!
-//! A script call counts through the commands it recorded, so a code call
-//! counts only while the session holds no call run by a script; the fold
-//! keeps code calls apart and decides at the end, so a script call
-//! arriving late changes the count without the earlier rows being read
-//! again.
+//! The effect of a later result on earlier script calls is known only at
+//! the end. Count the calls once there, outside the ordered checkpoints.
 use super::Output;
 use super::ordered::{Context, MessageRow, OrderedSummary, ResumeCheck, SessionRow};
 use crate::Result;
-use crate::session_sql::{COUNT_COLUMNS, CountPopulation, failed_calls};
+use crate::session_sql::{COUNT_COLUMNS, CountPopulation};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
@@ -33,7 +30,7 @@ pub(crate) struct Value {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Projection {
     value: Value,
-    tool_errors: Option<String>,
+    tool_counts: Option<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -64,7 +61,7 @@ impl Value {
 impl OrderedSummary for Counts {
     type State = State;
     const NAME: &'static str = "counts";
-    const VERSION: i64 = 4;
+    const VERSION: i64 = 5;
 
     fn step(
         state: &mut State,
@@ -83,35 +80,27 @@ impl OrderedSummary for Counts {
 
     fn end(state: &State, cx: &Context<'_>, out: &mut Output) -> Result<()> {
         let mut value = state.value.clone();
-        // Which calls count depends on later rows (a code cell's result),
-        // so they are read whole, by the one rule every reader uses.
-        let (calls, errors) = counted_calls(cx.conn, cx.session_pk)?;
-        value.tool_calls = calls;
-        value.errors = errors;
-        let tool_errors = if errors == 0 {
-            None
-        } else {
-            Some(tool_errors(cx.conn, cx.session_pk)?)
-        };
-        out.counts = Some(Projection { value, tool_errors });
+        let groups: Vec<(Option<String>, String, i64)> = cx
+            .conn
+            .prepare_cached(&format!(
+                "SELECT t.tool,t.outcome,count(*) {}
+                 GROUP BY t.tool,t.outcome ORDER BY t.tool,t.outcome",
+                CountPopulation::Calls.source("=?1")
+            ))?
+            .query_map([cx.session_pk], |row| <(_, _, _)>::try_from(row))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (_, outcome, n) in &groups {
+            value.tool_calls += n;
+            if outcome == "error" {
+                value.errors += n;
+            }
+        }
+        let tool_counts = (!groups.is_empty())
+            .then(|| serde_json::to_string(&groups))
+            .transpose()?;
+        out.counts = Some(Projection { value, tool_counts });
         Ok(())
     }
-}
-
-/// Group errors in the supplying snapshot so per-tool counts do not enlarge
-/// the ordered checkpoints.
-fn tool_errors(conn: &Connection, pk: i64) -> Result<String> {
-    let population = failed_calls("t", "m");
-    let counts: Vec<(Option<String>, i64)> = conn
-        .prepare_cached(&format!(
-            "SELECT t.tool,count(*) FROM tool_call t
-             CROSS JOIN block b ON b.pk=t.call_block_pk
-             CROSS JOIN message m ON m.pk=b.message_pk
-             WHERE t.session_pk=?1 AND {population} GROUP BY t.tool ORDER BY t.tool"
-        ))?
-        .query_map([pk], |row| <(_, _)>::try_from(row))?
-        .collect::<rusqlite::Result<_>>()?;
-    Ok(serde_json::to_string(&counts)?)
 }
 
 /// The counts computed from all the session's rows in SQL: what a read of a
@@ -162,18 +151,6 @@ pub(crate) fn compute(conn: &Connection, pk: i64) -> Result<Value> {
     })
 }
 
-/// The session's calls that count as actions, and the failed ones.
-fn counted_calls(conn: &Connection, pk: i64) -> Result<(i64, i64)> {
-    let calls = CountPopulation::Calls;
-    Ok(conn
-        .prepare_cached(&format!(
-            "SELECT {} {}",
-            calls.aggregates(),
-            calls.source("=?1")
-        ))?
-        .query_row([pk], |r| <(_, _)>::try_from(r))?)
-}
-
 /// The session's counts: the stored ones when they are current, else
 /// computed from its rows.
 pub(crate) fn read(conn: &Connection, pk: i64, current: bool) -> Result<Value> {
@@ -207,7 +184,7 @@ pub(super) fn apply(tx: &Connection, pk: i64, projection: &Projection) -> Result
     tx.prepare_cached(
         "UPDATE session SET message_count=?2,human_prompt_count=?3,human_command_count=?4,
              word_count=?5,human_word_count=?6,model_word_count=?7,thinking_count=?8,
-             compaction_count=?9,tool_call_count=?10,error_count=?11,tool_error_counts=?12
+             compaction_count=?9,tool_call_count=?10,error_count=?11,tool_counts=?12
          WHERE pk=?1",
     )?
     .execute(params![
@@ -222,7 +199,7 @@ pub(super) fn apply(tx: &Connection, pk: i64, projection: &Projection) -> Result
         c.compactions,
         c.tool_calls,
         c.errors,
-        projection.tool_errors.as_deref()
+        projection.tool_counts.as_deref()
     ])?;
     Ok(())
 }

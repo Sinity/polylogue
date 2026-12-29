@@ -463,6 +463,9 @@ fn an_index_from_before_the_status_totals_is_kept_and_counts_at_once() {
         );
         let stored = crate::meta_get(&conn, "group_versions").unwrap().unwrap();
         let mut versions = serde_json::from_str(&stored).unwrap();
+        crate::sql_functions::register(&conn).unwrap();
+        conn.execute_batch("ALTER TABLE session RENAME COLUMN tool_counts TO tool_error_counts")
+            .unwrap();
         for (group, step) in [
             (
                 "capture_facts",
