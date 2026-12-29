@@ -29,7 +29,8 @@ pub(crate) fn spawn(
 
 /// Show activity for the part only, including when it unwinds.
 pub(crate) fn during(doing: &(&'static str, String), part: impl FnOnce() -> bool) -> bool {
-    let _guard = polylogue_store::activity::doing_on(doing.0, doing.1.clone());
+    use polylogue_store::activity::{ActivityGuard, doing_on};
+    let _guard: ActivityGuard = doing_on(doing.0, doing.1.clone());
     part()
 }
 
