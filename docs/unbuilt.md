@@ -881,7 +881,6 @@ Each law is a property with a test on the Morrow archive through the real daemon
 
 | Unit | Rows |
 |---|---|
-| `attachments` | the files attached to messages, as parsed ([sessions.md](sessions.md)) |
 | `pastes` | paste spans: content hash, source of the span, state, message and session; `group by hash` gives repeats |
 | `commits` | commit and pull-request links |
 

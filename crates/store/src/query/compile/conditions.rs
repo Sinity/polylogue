@@ -387,7 +387,7 @@ impl<'a> Compiler<'a> {
         }
         let refuse = |unit: Unit| QueryError::Invalid {
             message: format!(
-                "a search word applies to sessions, messages, blocks and notes, not {}; for tool calls use output:\"…\", command:\"…\" or input:\"…\"",
+                "{} does not support a search word. For example, for tool calls use output:\"…\", command:\"…\" or input:\"…\"",
                 unit.name()
             ),
             position: words[0].2.start,

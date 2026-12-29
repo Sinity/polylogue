@@ -51,13 +51,29 @@ fn session(length: u64, readable: bool) -> WriterArchive {
     w
 }
 
-/// The writer's costs so far, in the order of [`COSTS`].
-fn done(w: &WriterArchive) -> [u64; 3] {
+const COUNTERS: [&str; 6] = [
+    STEPS,
+    FOLDED,
+    PAGES,
+    "sql_calls",
+    "rows_changed",
+    "rows_returned",
+];
+
+/// The writer's costs so far, in the order of [`COUNTERS`].
+fn done(w: &WriterArchive) -> [u64; 6] {
     // The writer adds up the pages it read when it takes its next request.
     assert!(w.writer.flush().unwrap().errors.is_empty());
     let profile = crate::activity::writer_profile();
     let folded = crate::summary::rows_summarized();
-    [profile.vm_steps, folded, profile.pages_read]
+    [
+        profile.vm_steps,
+        folded,
+        profile.pages_read,
+        profile.statements.iter().map(|s| s.executions).sum(),
+        profile.statements.iter().map(|s| s.rows_changed).sum(),
+        profile.statements.iter().map(|s| s.rows_returned).sum(),
+    ]
 }
 
 /// Counts what the writer does for `step` and its summaries.
@@ -68,8 +84,11 @@ fn count(w: &mut WriterArchive, work: &mut Work, step: impl FnOnce(&mut WriterAr
         step(w);
         w.writer.summarize().unwrap();
     });
-    let after = done(w);
-    for (at, (cost, _)) in COSTS.iter().enumerate() {
+    record(work, before, done(w));
+}
+
+fn record(work: &mut Work, before: [u64; 6], after: [u64; 6]) {
+    for (at, cost) in COUNTERS.into_iter().enumerate() {
         work.count(cost, after[at] - before[at]);
     }
 }
@@ -427,6 +446,303 @@ fn a_parent_that_goes_on_after_many_resumed_it() {
             fails: Fails::Grows(STEPS),
             run: &|size, work| run(size, work, true),
         }],
+    );
+}
+
+/// The prompts `from..to` of `s`, each answering the one before.
+fn chained(from: u64, to: u64) -> Vec<Message> {
+    let mut prompts: Vec<_> = (from..to).flat_map(|n| prompt(n, "a question")).collect();
+    for (n, prompt) in (from..to).zip(&mut prompts) {
+        let before = n.checked_sub(1);
+        prompt.parent = before.map(|n| MessageId::parse(&format!("claude-code:s-p{n}")).unwrap());
+    }
+    prompts
+}
+
+const SHARED: u64 = 5;
+
+/// The session `r{n}`, which goes on from the shared prompts: its file states
+/// them as its own, then one more.
+fn sharing(n: u64) -> (polylogue_model::Session, Vec<Message>) {
+    let name = format!("r{n}");
+    let id = crate::fixture::writer::sid(&name);
+    let mut own = prose(&name, 0, 500_000 + n as i64, "its own question");
+    own[0].parent = Some(MessageId::parse(&format!("claude-code:s-p{}", SHARED - 1)).unwrap());
+    let mut messages: Vec<_> = chained(0, SHARED).into_iter().chain(own).collect();
+    for message in &mut messages {
+        message.session = id.clone();
+    }
+    let session = polylogue_model::Session::new(id, polylogue_model::SessionKind::Main);
+    (session, messages)
+}
+
+/// An archive where `size` sessions state the prompts of `s`, read by a
+/// writer that has only just started.
+fn shared_by(size: u64) -> WriterArchive {
+    crate::activity::enable_writer_profile();
+    let mut w = WriterArchive::new();
+    w.write("s", chained(0, SHARED));
+    // Together: the fixture checks the whole index after each write.
+    w.write_many((0..size).map(sharing).collect());
+    w.writer.summarize().unwrap();
+    w.restart();
+    w
+}
+
+const SHARED_COSTS: &[(&str, Growth)] = &[
+    (STEPS, Growth::Linear),
+    (FOLDED, Growth::Constant),
+    (PAGES, Growth::Linear),
+];
+
+/// Many sessions state the same messages, and no file says where it has them
+/// from. One of the sessions goes on: its prompt composes them all again, and
+/// each asks which of those sessions state its parent. Each shared message is
+/// shown once, so the session reads only its own (docs/sessions.md).
+#[test]
+fn a_prompt_after_messages_that_many_sessions_state() {
+    let run = |size: u64, work: &mut Work, prompts: u64| {
+        let mut w = shared_by(size);
+        let mut before = "claude-code:r0-p0".to_owned();
+        let mut said = vec![before.clone()];
+        count(&mut w, work, |w| {
+            for n in 1..=prompts {
+                let at = 600_000 + n as i64;
+                let mut next = prose("r0", u32::try_from(n).unwrap(), at, "one more question");
+                next[0].parent = Some(MessageId::parse(&before).unwrap());
+                before = next[0].id.to_string();
+                said.push(before.clone());
+                w.write_underived("r0", next);
+            }
+        });
+        let read: Vec<_> = transcript(&w, "r0").into_iter().map(|(id, _)| id).collect();
+        work.answer(&read, &said);
+        let shared = w.rows("SELECT id FROM message WHERE id GLOB 'claude-code:s-p*' ORDER BY id");
+        let once: Vec<_> = (0..SHARED)
+            .map(|n| json!({"id": format!("claude-code:s-p{n}")}))
+            .collect();
+        work.answer(&shared, &once);
+    };
+    Family {
+        name: "writer.shared-messages",
+        size: "sessions that state them",
+        costs: SHARED_COSTS,
+    }
+    .check(
+        |size, work| run(size, work, 1),
+        &[Control {
+            name: "one prompt for every tenth session",
+            fails: Fails::Grows(STEPS),
+            run: &|size, work| run(size, work, size / 10),
+        }],
+    );
+}
+
+#[test]
+fn equal_prompt_occurrences_survive_a_retransmission() {
+    let run = |size: u64, work: &mut Work, passes, change: fn(&mut Vec<(String, String)>)| {
+        crate::activity::enable_writer_profile();
+        let mut w = WriterArchive::new();
+        let prompts = || {
+            (0..size)
+                .flat_map(|n| prompt(n, "again"))
+                .collect::<Vec<_>>()
+        };
+        w.write("s", prompts());
+        w.restart();
+        count(&mut w, work, |w| {
+            for _ in 0..passes {
+                w.write("s", prompts());
+            }
+        });
+        let mut found = transcript(&w, "s");
+        change(&mut found);
+        let expected = (0..size)
+            .map(|n| (format!("claude-code:s-p{n}"), "again".to_owned()))
+            .collect::<Vec<_>>();
+        work.answer(&found, &expected);
+    };
+    Family {
+        name: "writer.occurrences",
+        size: "distinct prompts with equal bodies",
+        costs: &[(STEPS, Growth::Linear)],
+    }
+    .check(
+        |n, w| run(n, w, 1, |_| {}),
+        &[
+            Control {
+                name: "replays the batch three times",
+                fails: Fails::CostsMore(STEPS),
+                run: &|n, w| run(n, w, 3, |_| {}),
+            },
+            Control {
+                name: "folds equal bodies",
+                fails: Fails::Answers,
+                run: &|n, w| run(n, w, 1, |rows| rows.dedup_by(|a, b| a.1 == b.1)),
+            },
+            Control {
+                name: "repeats an earlier ID in place of its neighbor",
+                fails: Fails::Answers,
+                run: &|n, w| run(n, w, 1, |rows| rows[1].0 = rows[0].0.clone()),
+            },
+        ],
+    );
+}
+
+/// Append beside a reader checking status, search and parent membership
+/// from the same snapshot. Fill changes the parent midway through the child.
+#[test]
+fn linked_session_under_readers() {
+    use crate::fixture::writer::sid;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    crate::activity::enable_writer_profile();
+    let run = |size: u64, sample: &mut Work, extra: u32, omit: bool| {
+        let length = u32::try_from(size).unwrap();
+        let mut w = WriterArchive::new();
+        w.write("parent", prose("parent", 0, 100, "walrus"));
+        w.writer.finish_search().unwrap();
+        let pool = w.reads().unwrap();
+        let (stop, stopping) = mpsc::channel();
+        let (ready, first_read) = mpsc::sync_channel(0);
+        let readers = std::thread::spawn(move || {
+            let mut reads = 0;
+            let mut final_read = false;
+            loop {
+                {
+                    let reader = pool.reader().unwrap();
+                    reader.status().unwrap();
+                    let conn = reader.conn().unwrap();
+                    let hits: i64 = conn
+                        .query_row("SELECT count(*) FROM prose('\"walrus\"')", [], |r| r.get(0))
+                        .unwrap();
+                    assert_eq!(hits, 1);
+                    let count: i64 = conn
+                        .query_row(
+                            "SELECT count(*) FROM message m JOIN session s ON s.pk=m.session_pk
+                         WHERE s.id='claude-code:parent'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    let entries = reader.item_index(&sid("parent")).unwrap().unwrap().entries;
+                    assert_eq!(entries.len(), 2 * count as usize);
+                    if reads == 0 {
+                        assert_eq!(count, 1);
+                        ready.send(()).unwrap();
+                    }
+                    reads += 1;
+                    if final_read {
+                        assert_eq!(count, 2);
+                        return reads;
+                    }
+                }
+                final_read = !matches!(
+                    stopping.recv_timeout(Duration::from_millis(10)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                );
+            }
+        });
+        first_read.recv().unwrap();
+        let started = Instant::now();
+        let mut previous = MessageId::parse("claude-code:parent-p0").unwrap();
+        for half in [0..length / 2, length / 2..length] {
+            let end = half.end;
+            for start in half.step_by(5000) {
+                let mut messages = Vec::new();
+                for n in start..end.min(start.saturating_add(5000)) {
+                    let mut m = prose("s", n, 1000 + i64::from(n), "question")
+                        .pop()
+                        .unwrap();
+                    m.parent = Some(previous);
+                    previous = m.id.clone();
+                    messages.push(m);
+                }
+                if start == 0 {
+                    w.links = vec![link(LinkKind::Spawn, "claude-code:parent", SESSION)];
+                }
+                w.write_underived("s", messages);
+            }
+            if end == length / 2 {
+                w.write_underived("parent", prose("parent", 1, 200, "later"));
+            }
+        }
+        w.writer.summarize().unwrap();
+        w.writer.finish_search().unwrap();
+        let fill = started.elapsed();
+        let mut times = Vec::new();
+        for n in 0..7 + extra - u32::from(omit) {
+            let mut m = prose("s", length + n, 200_000 + i64::from(n), "question")
+                .pop()
+                .unwrap();
+            m.parent = Some(previous);
+            previous = m.id.clone();
+            let from = u64::from(n) * 100;
+            let append = batch("append", Route::Live, from, vec![row(from, m)], &["s"]);
+            let before = done(&w);
+            let start = Instant::now();
+            sample.measure(|| {
+                w.store_reading(append, Some(&[b'x'; 100])).unwrap();
+                w.writer.summarize().unwrap();
+                w.writer.finish_search().unwrap();
+            });
+            let elapsed = start.elapsed();
+            let after = done(&w);
+            record(sample, before, after);
+            times.push((elapsed, after[0] - before[0], after[1] - before[1]));
+        }
+        stop.send(()).unwrap();
+        let reads = readers.join().unwrap();
+        let pool = w.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let status = reader.status().unwrap();
+        assert_eq!((status.search_pending, status.summaries_pending), (0, 0));
+        sample.answer(
+            &status.totals.unwrap().messages,
+            &(size + 9 + u64::from(extra)),
+        );
+        sample.count("reader_snapshots", reads);
+        sample.count(
+            "fill_microseconds",
+            u64::try_from(fill.as_micros()).unwrap(),
+        );
+        // This is the process high-water mark through this size, including
+        // earlier sizes. A fresh process is needed for an isolated peak.
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status")
+            && let Some(kib) = status.lines().find_map(|line| {
+                line.strip_prefix("VmHWM:")?
+                    .split_whitespace()
+                    .next()?
+                    .parse::<u64>()
+                    .ok()
+            })
+        {
+            sample.count("process_peak_kib", kib);
+        }
+        eprintln!(
+            "linked {length}: fill {fill:?}, {reads} reads, appends (time, VM steps, rows) {times:?}"
+        );
+    };
+    Family {
+        name: "writer.linked",
+        size: "messages in a linked session",
+        costs: &[(STEPS, Growth::Constant)],
+    }
+    .check(
+        |n, w| run(n, w, 0, false),
+        &[
+            Control {
+                name: "writes seven more prompts",
+                fails: Fails::CostsMore(STEPS),
+                run: &|n, w| run(n, w, 7, false),
+            },
+            Control {
+                name: "loses the last append",
+                fails: Fails::Answers,
+                run: &|n, w| run(n, w, 0, true),
+            },
+        ],
     );
 }
 

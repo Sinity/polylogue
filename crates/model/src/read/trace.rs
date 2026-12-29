@@ -7,7 +7,6 @@ use serde::{Deserialize, Serialize};
 pub struct TraceCard {
     pub item: Reference,
     pub chain: Vec<TraceStep>,
-    pub missing: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -52,8 +51,8 @@ pub enum TraceStep {
         main: Option<String>,
         covered_by_records: bool,
     },
-    /// Equal bytes at the same line in a reported write. Repeated and
-    /// overwritten writes can match. No causal edge follows from equality.
+    /// A reported write at this line. When a revision was read, its bytes
+    /// also match. Equality cannot establish which write reached a commit.
     MatchingWrite {
         call: Reference,
         result: Reference,
@@ -67,6 +66,7 @@ pub enum TraceStep {
     /// A verbatim occurrence in another indexed prose block.
     Occurrence {
         span: Reference,
+        body_hash: BlobHash,
         at_ms: Option<i64>,
     },
     /// The file revision named by a recorded read and the requested one-based line.

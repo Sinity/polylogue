@@ -120,6 +120,9 @@ pub(crate) enum HelpPage {
         arguments: Vec<command_surface::ArgumentSpec>,
         fields: Value,
         examples: Vec<String>,
+        /// A word can also be a command when it comes first (set).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command: Option<CommandHelp>,
     },
     Command {
         command: String,
@@ -208,6 +211,9 @@ fn verb_help(verb: &command_surface::StepDeclaration) -> HelpPage {
         signature: verb.signature(),
         arguments: verb.arguments().to_vec(),
         fields: verb.input_schema()["properties"].clone(),
+        command: commands::command(verb.verb())
+            .filter(|row| row.cli == commands::Cli::Subcommand)
+            .map(command_row),
         examples: crate::protocol::verbs::examples(verb.verb())
             .iter()
             .map(|e| e.to_string())
@@ -479,10 +485,15 @@ pub(crate) fn print(value: &HelpPage, style: command_surface::TextStyle) -> Stri
             signature,
             arguments,
             examples,
+            command,
             ..
         } => {
             text.push_str(&format!("{signature}\n"));
             details(&mut text, arguments, examples, false);
+            if let Some(row) = command {
+                text.push_str("\nAs the first word:\n");
+                command_details(&mut text, row, true);
+            }
         }
         HelpPage::Command { rows, .. } => {
             for row in rows {

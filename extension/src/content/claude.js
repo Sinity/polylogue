@@ -4,7 +4,6 @@
 (function () {
   const request = (...args) => (globalThis.polylogueFetch || fetch)(...args);
   const PAGE_SIZE = 100;
-  const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
   const site = globalThis.polylogueConversation("claude-ai");
 
@@ -14,7 +13,7 @@
   function organization() {
     try {
       const selected = JSON.parse(localStorage.getItem("omelette-org-settings-cache") || "null")?.orgUuid;
-      return UUID.test(selected || "") ? selected : null;
+      return site.isUuid(selected) ? selected : null;
     } catch {
       return null;
     }
@@ -91,5 +90,7 @@
 
   globalThis.polylogueProvider = {
     ...site, fetchConversation, list, fetchFile, generating,
+    // The turn key is chat_messages[].uuid. Item keys can name just a block.
+    messageAt: (node) => site.messageUuidAt(node, "data-turn-key"),
   };
 })();

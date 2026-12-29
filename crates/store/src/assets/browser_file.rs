@@ -1,7 +1,7 @@
 //! Browser outcomes are evidence beside a particular received log frame.
 //! Find them through the same observation index as other native assets. A
 //! file may precede its log, and a later file never restates a message.
-use super::{AssetMatch, AssetSource, received_source};
+use super::{AssetMatch, AssetRead, AssetSource, received_source};
 use crate::{Reader, Result, StoreError, content};
 use polylogue_model::{
     Attachment, BlobHash, Json,
@@ -132,7 +132,7 @@ impl Capture {
         Ok(())
     }
 
-    fn outcomes(&self, reader: &Reader<'_>, entry: &Entry) -> Result<Outcomes> {
+    fn outcomes(&self, reader: &AssetRead<'_>, entry: &Entry) -> Result<Outcomes> {
         let Some(slot) = &entry.slot else {
             return Ok(unavailable("unsupported browser attachment location"));
         };
@@ -153,8 +153,8 @@ impl Capture {
         let mut matches = BTreeMap::new();
         let mut reasons = Vec::new();
         let prefix = browser_file::prefix(&self.receipt, slot);
-        self.observations(reader.conn()?, &prefix, |input, observation| {
-            let Some(source) = received_source(reader.conn()?, &input, &observation)? else {
+        self.observations(reader.conn, &prefix, |input, observation| {
+            let Some(source) = received_source(reader.conn, &input, &observation)? else {
                 reasons.push("browser file observation is unavailable".into());
                 return Ok(());
             };
@@ -203,13 +203,13 @@ fn unavailable(reason: &str) -> Outcomes {
 
 /// Only historical captures allow the legacy association rules.
 pub(super) fn resolve(
-    reader: &Reader<'_>,
+    reader: &AssetRead<'_>,
     statement_pk: i64,
     block: u64,
     attachment: u64,
     descriptor: &Attachment,
 ) -> Result<Option<Outcomes>> {
-    let conn = reader.conn()?;
+    let conn = reader.conn;
     let mut query = conn.prepare_cached(&format!(
         "SELECT m.message_id,p.pk,{} FROM message_parse m
          JOIN event_parse p ON p.input_pk=m.input_pk AND p.chain=m.chain AND p.session_id=m.session_id
@@ -263,7 +263,7 @@ pub(crate) fn status(reader: &Reader<'_>, event_pk: i64, data: &Json) -> Result<
         .and_then(Json::as_bool)
         == Some(true);
     for entry in &capture.entries {
-        let (matches, reasons) = capture.outcomes(reader, entry)?;
+        let (matches, reasons) = capture.outcomes(&reader.asset_read()?, entry)?;
         pending |= matches.is_empty() && reasons.is_empty();
         missing |= matches.len() != 1;
     }
@@ -324,7 +324,7 @@ pub(super) fn session_version(conn: &Connection, session: &str) -> Result<u64> {
 }
 
 struct Checked<'a, 'b> {
-    reader: &'a Reader<'b>,
+    reader: &'a AssetRead<'b>,
     bytes: crate::blobs::ChainReader,
 }
 
@@ -336,13 +336,13 @@ impl Read for Checked<'_, '_> {
 }
 
 fn verified(
-    reader: &Reader<'_>,
+    reader: &AssetRead<'_>,
     input: &str,
     source: &AssetSource,
 ) -> Result<Option<browser_file::Verified>> {
     let bytes = reader
-        .stored_chain(input, source.chain, source.length)?
-        .reader(Arc::new(reader.blob_reader()?));
+        .chain(input, source.chain, 0..source.length)?
+        .reader(Arc::new(reader.archive.blobs()?));
     let file = browser_file::verify(Checked { reader, bytes });
     reader.check()?;
     match file {
@@ -383,8 +383,14 @@ fn current(reader: &Reader<'_>, asset: &AssetMatch) -> Result<(crate::blobs::Sto
         length: asset.size,
         digest: hash.to_string(),
     };
-    if !browser_file::has_body(Checked { reader, bytes }, offset, &body)?
-        || (asset.size == 0 && hash != BlobHash::of(b""))
+    if !browser_file::has_body(
+        Checked {
+            reader: &reader.asset_read()?,
+            bytes,
+        },
+        offset,
+        &body,
+    )? || (asset.size == 0 && hash != BlobHash::of(b""))
     {
         return Err(changed());
     }

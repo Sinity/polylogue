@@ -1093,6 +1093,49 @@ macro_rules! polylogue_field_declarations {
                     "before the instant or through the logical day",
                 )
                 => Rule::NONE.custom(custom::until),
+            AttachmentsMessage = f(Attachments, "message", Prefix, "the message holding the attachment").reference(Messages)
+                => Rule::NONE.sql("{m}.id"),
+            AttachmentsBlock = f(Attachments, "block", Number, "original block position")
+                => Rule::NONE.sql("json_extract({r}.value,'$.block')"),
+            AttachmentsPosition = f(Attachments, "position", Number, "attachment position within its block")
+                => Rule::NONE.sql("{r}.key"),
+            AttachmentsName = f(Attachments, "name", Substring, "file name as recorded")
+                => Rule::NONE.sql("json_extract({r}.value,'$.name')"),
+            AttachmentsMediaType = f(Attachments, "media_type", Match, "recorded media type")
+                => Rule::NONE.sql("json_extract({r}.value,'$.media_type')"),
+            AttachmentsSize = f(Attachments, "size", Number, "stored length or stated byte count when known")
+                => Rule::NONE.sql("json_extract({r}.value,'$.size')"),
+            AttachmentsAvailability = v(Attachments, "availability", &["present", "unavailable", "failed"], "whether this read can open the attachment")
+                => Rule::NONE.sql("json_extract({r}.value,'$.availability')"),
+            AttachmentsSupplier = v(Attachments, "supplied_by", &["operator", "model", "tool"], "who supplied the file")
+                => Rule::NONE.sql(ATTACHMENT_SUPPLIER),
+            AttachmentsReason = f(Attachments, "reason", Substring, "why the file cannot be opened")
+                => Rule::NONE.sql("json_extract({r}.value,'$.reason')"),
+            AttachmentsBlob = f(Attachments, "blob", Prefix, "the body hash named by the source")
+                => Rule::NONE.sql("json_extract({r}.value,'$.blob')"),
+            AttachmentsStatedSize = f(Attachments, "stated_size", Number, "size stated when the stored length differs or the named body is missing")
+                => Rule::NONE.sql("json_extract({r}.value,'$.stated_size')"),
+            AttachmentsSourceId = f(Attachments, "source_id", Match, "file identifier from the provider")
+                => Rule::NONE.sql("json_extract({r}.value,'$.source_id')"),
+            AttachmentsAt = f(Attachments, "at", Time, "the message time")
+                => Rule::NONE.sql("{m}.at"),
+            AttachmentsDuplicate = f(Attachments, "duplicate", Bool, "its message is duplicated in another input")
+                => Rule::NONE.sql("({m}.duplicate_of IS NOT NULL)"),
+            AttachmentsActive = f(Attachments, "active", Bool, "its message is on the active path")
+                => Rule::NONE.sql("{m}.on_active_path"),
+            AttachmentsMonthDay = f(Attachments, "month_day", Match, MONTH_DAY_HELP)
+                => Rule::NONE.sql("pl_month_day({m}.at)"),
+            AttachmentsAtTimeQuality = v(Attachments, "at.time_quality", &TIME_QUALITIES, SOURCE_TIME_QUALITY_HELP)
+                => Rule::NONE.time_attribute(Attachments, "at", TimeAttribute::Quality),
+            AttachmentsAtPrecision = v(Attachments, "at.precision", &TIME_PRECISIONS, SOURCE_TIME_PRECISION_HELP)
+                => Rule::NONE.time_attribute(Attachments, "at", TimeAttribute::Precision),
+            AttachmentsTimeQuality = v(Attachments, "time_quality", &TIME_QUALITIES, SOURCE_TIME_QUALITY_HELP)
+                => Rule::NONE.time_attribute(Attachments, "at", TimeAttribute::Quality),
+            AttachmentsPrecision = v(Attachments, "precision", &TIME_PRECISIONS, SOURCE_TIME_PRECISION_HELP)
+                => Rule::NONE.time_attribute(Attachments, "at", TimeAttribute::Precision),
+            AttachmentsSince = sp(Attachments, "since", "at or after the time") => Rule::NONE.custom(custom::since),
+            AttachmentsUntil = sp(Attachments, "until", "before the instant or through the logical day") => Rule::NONE.custom(custom::until),
+            AttachmentsSeenBy = sp(Attachments, "seen_by", "its message first seen by the time") => Rule::NONE.custom(custom::seen_by),
             ToolCallsId = f(ToolCalls, "id", Special, "the call as a reference").reference_argument()
                 => Rule::NONE.sql("pl_reference('tool',{s}.id,{t}.call_id)").custom(custom::tool_call_id),
             ToolCallsMessage = f(

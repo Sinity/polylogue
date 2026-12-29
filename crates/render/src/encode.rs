@@ -858,7 +858,7 @@ pub(crate) fn trace_lines(card: &polylogue_model::read::TraceCard) -> Vec<String
                 text
             }
             TraceStep::MatchingWrite {call,result,session,written_by,path,line,line_hash,patch_hash} => format!("Matching write {call} in {session} ({written_by}), result {result}, {path} line {line}, line hash {line_hash}, patch hash {patch_hash} (origin unknown)"),
-            TraceStep::Occurrence {span,at_ms} => format!("Same text at {span}, recorded time {} (copy direction unknown)",at_ms.map_or_else(||"unknown".into(),|t|format!("{t} ms"))),
+            TraceStep::Occurrence {span,body_hash,at_ms} => format!("Same text (b3:{body_hash}) at {span}, recorded time {} (copy direction unknown)",at_ms.map_or_else(||"unknown".into(),|t|format!("{t} ms"))),
             TraceStep::FileRead {path,commit,line} => format!("Read {path} line {line} at commit {commit}"),
             TraceStep::Record{reference}=>format!("Record: {reference}"),
             TraceStep::InputRecord {
@@ -886,9 +886,6 @@ pub(crate) fn trace_lines(card: &polylogue_model::read::TraceCard) -> Vec<String
             TraceStep::ReaderVersion{parse_version,status,parsed_upto}=>format!("Reader checkpoint: {parse_version}, {status}, parsed through byte {parsed_upto}"),
             TraceStep::Unavailable{reason}=>format!("Unavailable: {reason}"),
         });
-    }
-    for missing in &card.missing {
-        lines.push(format!("{missing}: not built yet"));
     }
     lines
 }

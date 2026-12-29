@@ -1326,15 +1326,7 @@ pub fn accounting_figures(
             .zip(input_bytes)
             .map(|(b, input)| b as f64 / input as f64)
     };
-    figures.work(
-        "read_bytes",
-        accounting.read_bytes.map(|bytes| bytes as f64),
-    );
-    figures.work(
-        "written_bytes",
-        accounting.written_bytes.map(|bytes| bytes as f64),
-    );
-    figures.work("cpu_seconds", accounting.cpu_seconds);
+    figures.phase("", accounting);
     figures.work("instructions", instructions);
     figures.work("read_per_input_byte", per_input(accounting.read_bytes));
     figures.work(
@@ -1668,7 +1660,7 @@ pub fn run(
     let poll = Duration::from_secs(args.poll_seconds);
     let mut missed = 0;
     let mut failure = None;
-    let outcome = loop {
+    let mut outcome = loop {
         let remaining = timeout.saturating_sub(started.elapsed());
         if remaining.is_zero() {
             break "timeout";
@@ -1797,11 +1789,13 @@ pub fn run(
         }
     };
     let end_seconds = started.elapsed().as_secs_f64();
-    let idle = (outcome == "completed" && args.idle_seconds > 0).then(|| {
-        let before = unit.accounting();
-        thread::sleep(Duration::from_secs(args.idle_seconds));
-        unit.accounting().since(before)
-    });
+    let mut idle = None;
+    if outcome == "completed" && args.idle_seconds > 0 {
+        idle = unit.left_alone(Duration::from_secs(args.idle_seconds));
+        if idle.is_none() {
+            outcome = "daemon_exited";
+        }
+    }
     stop.store(true, Ordering::Relaxed);
     // Close the measurement window before requesting shutdown. Finish any
     // probe already in flight on the serving daemon and keep its result.
@@ -1868,10 +1862,7 @@ pub fn run(
     accounting_figures(&mut figures, accounting, instructions, input_bytes);
     memory_figures(&mut figures, memory_events);
     if let Some(idle) = idle {
-        let number = |bytes: Option<u64>| bytes.map(|bytes| bytes as f64);
-        figures.work("idle.cpu_seconds", idle.cpu_seconds);
-        figures.work("idle.read_bytes", number(idle.read_bytes));
-        figures.work("idle.written_bytes", number(idle.written_bytes));
+        figures.phase("idle.", idle);
     }
     // The most the archive took at any poll, with what was removed later.
     figures.work(

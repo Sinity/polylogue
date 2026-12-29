@@ -37,7 +37,6 @@ impl Unit {
 /// the page that designs each. A query that starts with one as a bare word
 /// is refused as `not_built` rather than searched for the word.
 const UNBUILT_UNITS: &[(&str, &str)] = &[
-    ("attachments", "query.md#units-and-fields"),
     ("pastes", "query.md#units-and-fields"),
     ("commits", "query.md#units-and-fields"),
 ];

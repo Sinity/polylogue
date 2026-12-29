@@ -1249,7 +1249,7 @@ impl Reader<'_> {
         };
         if self.pool.index_identity()? == files.identity {
             let conn = conn?;
-            self.functions.register(&conn)?;
+            self.functions.register(&conn, self.archive().clone())?;
             Ok(Some((conn, files)))
         } else {
             Ok(None)
@@ -1985,7 +1985,7 @@ impl Reader<'_> {
         chain: i64,
         length: u64,
     ) -> Result<crate::blobs::StoredChain> {
-        self.stored_chain_range(input, chain, 0..length)
+        self.asset_read()?.chain(input, chain, 0..length)
     }
 
     /// Puts back the values a parse of `input`'s chain `chain` left in the
@@ -2048,16 +2048,13 @@ impl Reader<'_> {
         Ok(())
     }
 
-    fn stored_chain_range(
-        &self,
-        input: &str,
-        chain: i64,
-        range: std::ops::Range<u64>,
-    ) -> Result<crate::blobs::StoredChain> {
-        let conn = self.conn()?;
-        crate::staging::require_range(conn, input, chain, range.clone())?;
-        let catalog = self.pool.archive.paths.inputs_db();
-        crate::blobs::StoredChain::load_on(conn, &catalog, input, chain, range)
+    pub(crate) fn asset_read(&self) -> Result<crate::assets::AssetRead<'_>> {
+        Ok(crate::assets::AssetRead {
+            conn: self.conn()?,
+            archive: self.archive(),
+            scope: &self.scope,
+            limit: self.limit.as_ref(),
+        })
     }
 
     /// The chain of `input` to read and how many bytes it holds: `chain`, or
@@ -2081,17 +2078,15 @@ impl Reader<'_> {
         end: u64,
         store: &crate::blobs::Blobs,
     ) -> Result<Vec<u8>> {
-        self.stored_chain_range(input, chain, start..end)?
+        self.asset_read()?
+            .chain(input, chain, start..end)?
             .read_range(store, start, end)
     }
 
     /// The length of the stored body `hash`, also of one no input names;
     /// `None` when there is none.
     pub fn stored_body(&self, hash: &polylogue_model::BlobHash) -> Result<Option<u64>> {
-        self.conn()?.scalar_optional(
-            "SELECT length FROM inputs.blob WHERE hash=?1",
-            [hash.0.as_slice()],
-        )
+        self.asset_read()?.stored_body(hash)
     }
 
     /// Reads a range of the stored body `hash`, with its integrity checks.

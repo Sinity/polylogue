@@ -132,20 +132,29 @@ fn hosted_start_reports_the_harness_exit_and_records_why_it_ended() {
     let sessions = query_rows(&env, &["--json", "sessions", "--fields", "id"]);
     assert_eq!(sessions["rows"], json!([{"id": "claude-code:s1"}]));
     let session = format!("session:{}", event["session"].as_str().unwrap());
-    // The event can be visible before the session fold reaches it.
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    hosted_read(
+        &env,
+        &[&session, "read", "--view", "live"],
+        "exit status: 3: sign-in required",
+    );
+}
+
+/// A visible event can precede its session fold. A later receipt can also
+/// make a read incomplete after status reported that parsing caught up.
+/// As in query_rows, let the daemon signal progress between attempts.
+fn hosted_read(env: &crate::Fixture, args: &[&str], expected: &str) -> String {
+    let until = std::time::Instant::now() + super::READY_DEADLINE;
+    let mut after = None;
     loop {
-        let out = cli(&env, &[&session, "read", "--view", "live"]);
-        if out.status.success()
-            && String::from_utf8_lossy(&out.stdout).contains("exit status: 3: sign-in required")
-        {
-            break;
+        let out = cli(env, args);
+        if out.status.success() && String::from_utf8_lossy(&out.stdout).contains(expected) {
+            return String::from_utf8(out.stdout).unwrap();
         }
         assert!(
-            std::time::Instant::now() < until,
-            "the live view never showed the recorded harness exit for {session}: {out:?}"
+            matches!(out.status.code(), Some(0 | 1 | 5)) && std::time::Instant::now() < until,
+            "expected a complete {args:?} showing {expected:?}: {out:?}"
         );
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        after = super::caught_up_status(env, after)["changes"].as_u64();
     }
 }
 
@@ -194,12 +203,13 @@ done
     assert_eq!(prompt["rows"][0]["session"], session.as_str());
     assert!(prompt.to_string().contains("List the kettle"));
     let read = || {
-        let out = cli(&env, &[&format!("session:{session}"), "read"]);
-        assert!(out.status.success(), "{out:?}");
-        String::from_utf8(out.stdout).unwrap()
+        hosted_read(
+            &env,
+            &[&format!("session:{session}"), "read"],
+            "The kettle has one file.",
+        )
     };
     let alone = read();
-    assert!(alone.contains("The kettle has one file."), "{alone}");
     assert!(alone.contains("ls kettle"), "{alone}");
 
     let mut mcp = super::query_surfaces::Mcp::start(&env);

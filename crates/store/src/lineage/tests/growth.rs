@@ -1,6 +1,5 @@
 //! What resolving one session's root takes as the archive's graph grows
-//! (docs/testing.md). The expected graph is walked over the generator's own
-//! list of parents.
+//! (docs/testing.md). The expected roots and conflicts are tabulated independently.
 use super::*;
 use polylogue_growth::{Control, Fails, Family, Growth, INSTRUCTIONS, Work};
 
@@ -9,7 +8,7 @@ const STEPS: &str = "sqlite_steps";
 const FAMILY: u64 = 10;
 
 /// The parents each session of a family states, by its place in it: a chain
-/// of five, a fork of its second, one whose parent the archive lacks, one
+/// of six, a fork of its third, one whose parent the archive lacks, one
 /// with two parents, and a fork of that one.
 fn parents(n: u64) -> Vec<(LinkKind, String)> {
     let base = n - n % FAMILY;
@@ -28,41 +27,42 @@ fn id(name: &str) -> SessionId {
     SessionId::parse(name).unwrap()
 }
 
-/// The answer, following the stated parents one by one.
+/// A fork adds one hop to the third session. The conflict and its child
+/// must identify the same ambiguous edge, even from a later hop.
 fn expected(n: u64) -> SessionLineage {
-    let unresolved = |issue, root_pending| SessionLineage {
+    let base = n - n % FAMILY;
+    let at = |i: u64| id(&format!("test:{}", base + i));
+    let issue = match n % FAMILY {
+        depth @ 0..=5 => return rooted(&format!("test:{base}"), depth),
+        6 => return rooted(&format!("test:{base}"), 3),
+        7 => LineageIssue::MissingParent {
+            child: at(7),
+            parent: id(&format!("test:absent-{n}")),
+        },
+        _ => LineageIssue::ConflictingParents {
+            child: at(8),
+            parents: vec![at(1), at(3)],
+        },
+    };
+    SessionLineage {
         root: None,
         depth: None,
-        root_pending,
+        root_pending: n % FAMILY == 7,
         issue: Some(issue),
-    };
-    let (mut at, mut depth) = (n, 0);
-    loop {
-        let child = id(&format!("test:{at}"));
-        match &parents(at)[..] {
-            [] => return rooted(&format!("test:{at}"), depth),
-            [(_, parent)] => {
-                let Ok(next) = parent["test:".len()..].parse() else {
-                    let parent = id(parent);
-                    return unresolved(LineageIssue::MissingParent { child, parent }, true);
-                };
-                (at, depth) = (next, depth + 1);
-            }
-            several => {
-                let parents = several.iter().map(|(_, parent)| id(parent)).collect();
-                return unresolved(LineageIssue::ConflictingParents { child, parents }, false);
-            }
-        }
     }
 }
 
 fn archive(sessions: u64) -> WriterArchive {
     let mut f = WriterArchive::new();
-    let output = Output {
-        sessions: (0..sessions)
+    // A second source repeats just the last family, in reverse order.
+    // Agreement adds support, even for an edge whose parent is absent.
+    let graph = |nodes: Vec<u64>| Output {
+        sessions: nodes
+            .iter()
             .map(|n| session(&format!("test:{n}")))
             .collect(),
-        links: (0..sessions)
+        links: nodes
+            .into_iter()
             .flat_map(|n| {
                 let child = format!("test:{n}");
                 parents(n)
@@ -72,7 +72,20 @@ fn archive(sessions: u64) -> WriterArchive {
             .collect(),
         ..Output::default()
     };
-    f.write_output("input-graph", "claude-code", "/p/graph", output, 1);
+    f.write_output(
+        "input-graph",
+        "claude-code",
+        "/p/graph",
+        graph((0..sessions).collect()),
+        1,
+    );
+    f.write_output(
+        "overlap",
+        "claude-code",
+        "/p/overlap",
+        graph((sessions - FAMILY..sessions).rev().collect()),
+        1,
+    );
     f
 }
 
@@ -140,6 +153,74 @@ fn resolving_one_session_among_many() {
                             }
                             _ => found,
                         }
+                    });
+                },
+            },
+        ],
+    );
+}
+
+/// Resolves the last of `size` sessions, each of which continues the one
+/// before it.
+fn resolve_deep(
+    size: u64,
+    work: &mut Work,
+    resolve: impl Fn(&Connection, SessionPk) -> SessionLineage,
+) {
+    let mut f = WriterArchive::new();
+    let name = |n: u64| format!("test:{n}");
+    let output = Output {
+        sessions: (0..size).map(|n| session(&name(n))).collect(),
+        links: (1..size)
+            .map(|n| link(LinkKind::Continuation, &name(n - 1), &name(n)))
+            .collect(),
+        ..Output::default()
+    };
+    f.write_output("input-chain", "claude-code", "/p/chain", output, 1);
+    let conn = db(&f);
+    let last = "SELECT pk FROM session WHERE id=?1";
+    let pk: SessionPk = conn
+        .query_row(last, [name(size - 1)], |r| r.get(0))
+        .unwrap();
+    let (found, steps) = work.measure(|| crate::fixture::steps(&conn, |conn| resolve(conn, pk)));
+    work.count(STEPS, steps);
+    work.answer(&found, &rooted(&name(0), size - 1));
+}
+
+#[test]
+fn resolving_a_session_with_many_ancestors() {
+    // Each step also copies the path walked so far, to find a cycle. Steps
+    // do not count those bytes, which grow with the square of the depth.
+    let family = Family {
+        name: "lineage.depth",
+        size: "sessions from the root to the one resolved",
+        costs: &[(STEPS, Growth::Linear)],
+    };
+    family.check(
+        |size, work| resolve_deep(size, work, compute),
+        &[
+            Control {
+                name: "resolves each ancestor too",
+                fails: Fails::Grows(STEPS),
+                run: &|size, work| {
+                    resolve_deep(size, work, |conn, pk| {
+                        let mut all = conn.prepare("SELECT pk FROM session").unwrap();
+                        let each = all.query_map([], |r| r.get::<_, SessionPk>(0)).unwrap();
+                        for ancestor in each {
+                            compute(conn, ancestor.unwrap());
+                        }
+                        compute(conn, pk)
+                    });
+                },
+            },
+            Control {
+                name: "does not count the root",
+                fails: Fails::Answers,
+                run: &|size, work| {
+                    resolve_deep(size, work, |conn, pk| {
+                        let mut found = compute(conn, pk);
+                        found.depth = found.depth.map(|depth| depth - 1);
+                        found
                     });
                 },
             },
@@ -251,6 +332,28 @@ fn merge_and_retract(
     work.answer(&found, &conflicting_relations(size, false));
 }
 
+/// An overlapping observation does not add a new call. The first
+/// supporting input can change independently of the coordinates.
+#[test]
+fn repeated_calls_keep_their_coordinates_and_first_support() {
+    for size in [2, 7, 31] {
+        for copies in [0, 1, 4] {
+            let mut statements = spawn_statements(size);
+            for _ in 0..copies {
+                statements.extend(spawn_statements(size));
+            }
+            for first in [3, 1] {
+                let mut expected = spawn_relations(size);
+                for relation in &mut expected {
+                    relation.input_pk = first;
+                }
+                assert_eq!(relations(&statements), expected);
+                statements.reverse();
+            }
+        }
+    }
+}
+
 /// Families that only the instructions can judge (docs/testing.md).
 mod by_instructions {
     use super::*;
@@ -342,4 +445,65 @@ mod by_instructions {
             ],
         );
     }
+}
+
+#[test]
+fn resolving_a_member_among_many_aliases() {
+    use polylogue_model::annotation::{AnnotationKind, LinkRole, NewAnnotation, NewAnnotationLink};
+    use polylogue_model::{Reference, user::UserWrite};
+    let run = |size: u64, work: &mut Work, passes, wrong: bool| {
+        let mut w = WriterArchive::new();
+        w.write("a", vec![]);
+        w.write("b", vec![]);
+        let alias = |n| format!("reviewer{n}");
+        let annotations = (0..size)
+            .map(|n| NewAnnotation {
+                kind: AnnotationKind::Member,
+                key: Some(alias(n)),
+                value: None,
+                valid_until: None,
+                links: vec![NewAnnotationLink {
+                    role: LinkRole::About,
+                    reference: Reference::Session(id(if n == 0 {
+                        "claude-code:a"
+                    } else {
+                        "claude-code:b"
+                    })),
+                }],
+            })
+            .collect();
+        w.user(UserWrite::Assert { annotations }).unwrap();
+        let pool = w.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let key = alias(if wrong { 0 } else { size - 1 });
+        for _ in 0..passes {
+            let (found, steps) = work.measure(|| {
+                crate::fixture::steps(reader.conn().unwrap(), |_| {
+                    reader.member_session(&key, None).unwrap()
+                })
+            });
+            work.count(STEPS, steps);
+            work.answer(&found, &id("claude-code:b"));
+        }
+    };
+    Family {
+        name: "lineage.alias",
+        size: "member names",
+        costs: &[(STEPS, Growth::Linear)],
+    }
+    .check(
+        |n, w| run(n, w, 1, false),
+        &[
+            Control {
+                name: "resolves twice",
+                fails: Fails::CostsMore(STEPS),
+                run: &|n, w| run(n, w, 2, false),
+            },
+            Control {
+                name: "uses the first member",
+                fails: Fails::Answers,
+                run: &|n, w| run(n, w, 1, true),
+            },
+        ],
+    );
 }
