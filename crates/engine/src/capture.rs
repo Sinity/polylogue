@@ -713,13 +713,24 @@ impl Capture {
         if self.background.running(SOURCE_STATE) {
             return Ok(());
         }
-        // A session still running wrote to its file while no daemon did
-        // look, and may write nothing more: the files stored last go first.
+        // A session still running may have written to its file while no daemon
+        // looked, and may write nothing more: of the files stored last, those
+        // that differ go before the walk.
         let recent = self
             .reads
             .reader()?
             .recent_watched_paths(&self.config.machine, RECENT_FILES)?;
-        self.changed.extend(recent.into_iter().map(path_of));
+        for path in recent.into_iter().map(path_of) {
+            self.know(&path)?;
+            let found = std::fs::metadata(&path).ok().map(|m| FileFacts::of(&m));
+            if self
+                .locations
+                .get(&path)
+                .is_some_and(|known| known.facts != found)
+            {
+                self.changed.insert(path);
+            }
+        }
         let (reads, machine) = (Arc::clone(&self.reads), self.config.machine.clone());
         let stop = self.archive.stop().clone();
         let (give, read) = std::sync::mpsc::channel();
