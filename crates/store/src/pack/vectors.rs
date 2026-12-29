@@ -266,33 +266,38 @@ fn call_row(tx: &Connection, given: &ProviderCall) -> Result<Outcome> {
 
 /// Gathers vectors until their values fill a blob.
 #[derive(Default)]
-struct Gathered {
+pub(super) struct Gathered {
     values: Vec<u8>,
     records: Vec<Record>,
 }
 
 impl Gathered {
-    fn add(
+    pub(super) fn add(
         &mut self,
+        mut record: Record,
         values: &[u8],
-        record: impl FnOnce(Extent) -> Record,
         write: &mut impl FnMut(&[u8], Vec<Record>) -> Result<()>,
     ) -> Result<()> {
+        let (Record::Vector(Vector { values: range, .. })
+        | Record::QueryVector(QueryVector { values: range, .. })) = &mut record
+        else {
+            self.flush(write)?;
+            return write(&[], vec![record]);
+        };
         if self.values.len() + values.len() > VALUES_BYTES {
             self.flush(write)?;
         }
         // The blob is named when it is full.
-        let range = Extent(
-            BlobHash([0; 32]),
-            self.values.len() as u64,
-            values.len() as u64,
-        );
+        range.1 = self.values.len() as u64;
         self.values.extend_from_slice(values);
-        self.records.push(record(range));
+        self.records.push(record);
         Ok(())
     }
 
-    fn flush(&mut self, write: &mut impl FnMut(&[u8], Vec<Record>) -> Result<()>) -> Result<()> {
+    pub(super) fn flush(
+        &mut self,
+        write: &mut impl FnMut(&[u8], Vec<Record>) -> Result<()>,
+    ) -> Result<()> {
         if self.records.is_empty() {
             return Ok(());
         }
@@ -323,65 +328,53 @@ pub(super) fn placeless(record: &Record) -> Record {
     record
 }
 
-/// Every record of vectors.db `wanted` answers for, each time with the bytes
-/// of one blob of values, which are empty for records that name none.
-pub(super) fn export(
+/// Visit exactly what a pack can carry, before assigning the values to
+/// blobs. Verification needs the lengths, but no second copy of the values.
+pub(crate) fn visit(
     conn: &Connection,
-    wanted: impl Fn(&Record) -> Result<bool>,
-    mut write: impl FnMut(&[u8], Vec<Record>) -> Result<()>,
+    mut accept: impl FnMut(Record, &[u8]) -> Result<()>,
 ) -> Result<()> {
-    let mut gathered = Gathered::default();
     let _flow = conn.each(&VectorRow::ALL, [], |row| {
-        let record = |values| {
+        accept(
             Record::Vector(Vector {
                 text_hash: BlobHash(row.text_hash),
-                embedding_key: row.embedding_key.clone(),
+                embedding_key: row.embedding_key,
                 chunk: row.chunk,
                 chunk_chars: row.chunk_chars,
                 dims: row.dims,
-                values,
+                values: Extent(BlobHash([0; 32]), 0, row.vector.len() as u64),
                 embedded_at: row.embedded_at,
-            })
-        };
-        let unplaced = Extent(BlobHash([0; 32]), 0, row.vector.len() as u64);
-        if wanted(&record(unplaced))? {
-            gathered.add(&row.vector, record, &mut write)?;
-        }
+            }),
+            &row.vector,
+        )?;
         Ok(ControlFlow::Continue(()))
     })?;
     let _flow = conn.each(&QueryVectorRow::ALL, [], |row| {
-        let record = |values| {
+        accept(
             Record::QueryVector(QueryVector {
                 text_hash: BlobHash(row.text_hash),
-                embedding_key: row.embedding_key.clone(),
-                values,
+                embedding_key: row.embedding_key,
+                values: Extent(BlobHash([0; 32]), 0, row.vector.len() as u64),
                 embedded_at: row.embedded_at,
-            })
-        };
-        let unplaced = Extent(BlobHash([0; 32]), 0, row.vector.len() as u64);
-        if wanted(&record(unplaced))? {
-            gathered.add(&row.vector, record, &mut write)?;
-        }
+            }),
+            &row.vector,
+        )?;
         Ok(ControlFlow::Continue(()))
     })?;
-    gathered.flush(&mut write)?;
     let _flow = conn.each(&FailureRow::ALL, [], |row| {
-        let record = Record::VectorFailure(VectorFailure {
-            text_hash: BlobHash(row.text_hash),
-            embedding_key: row.embedding_key,
-            error: row.error,
-            failed_at: row.failed_at,
-        });
-        if wanted(&record)? {
-            write(&[], vec![record])?;
-        }
+        accept(
+            Record::VectorFailure(VectorFailure {
+                text_hash: BlobHash(row.text_hash),
+                embedding_key: row.embedding_key,
+                error: row.error,
+                failed_at: row.failed_at,
+            }),
+            &[],
+        )?;
         Ok(ControlFlow::Continue(()))
     })?;
     let _flow = conn.each(&CallRow::ALL, [], |row| {
-        let record = Record::ProviderCall(row.record());
-        if wanted(&record)? {
-            write(&[], vec![record])?;
-        }
+        accept(Record::ProviderCall(row.record()), &[])?;
         Ok(ControlFlow::Continue(()))
     })?;
     Ok(())

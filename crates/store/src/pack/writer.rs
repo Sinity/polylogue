@@ -29,6 +29,7 @@ pub struct PackWriter {
     groups: Vec<Group>,
     counts: BTreeMap<String, u64>,
     cut: BTreeMap<String, (i64, i64)>,
+    witnessed: bool,
 }
 
 impl PackWriter {
@@ -50,6 +51,7 @@ impl PackWriter {
             groups: Vec::new(),
             counts: BTreeMap::new(),
             cut: BTreeMap::new(),
+            witnessed: false,
         })
     }
 
@@ -70,6 +72,7 @@ impl PackWriter {
             _ => None,
         };
         if let Some(entry) = entry {
+            self.witnessed |= entry.commit.is_some() || entry.basis.is_some();
             let (first, last) = self
                 .cut
                 .entry(entry.recorder.clone())
@@ -207,7 +210,11 @@ impl PackWriter {
         let manifest = Manifest {
             format: "polylogue-pack".into(),
             version: 1,
-            features: Vec::new(),
+            features: if self.witnessed {
+                vec![super::ENTRY_COMMIT.into()]
+            } else {
+                Vec::new()
+            },
             exporter,
             cut: if cut.is_empty() {
                 Cut::new()

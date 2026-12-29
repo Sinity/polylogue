@@ -115,7 +115,7 @@ pub(crate) fn import_answer(
         let (conflicting, unresolved) = (count("conflicting"), count("unresolved"));
         if conflicting > 0 {
             missing.push(format!(
-                "{path}: {conflicting} records conflict with what is here; both are kept: {}{}",
+                "{path}: {conflicting} records conflict with what is here. The incoming records are stored but unavailable to readers: {}{}",
                 pack.conflicts.join(", "),
                 if conflicting > pack.conflicts.len() as u64 {
                     ", ..."

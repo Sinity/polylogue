@@ -91,6 +91,11 @@ pub fn inspect<'a>(
 }
 
 impl Inspected<'_> {
+    #[cfg(test)]
+    pub(super) fn connection(&self) -> &Connection {
+        self.conn.as_ref().unwrap()
+    }
+
     /// Whether the file lacks steps this build has.
     pub fn is_older(&self) -> bool {
         self.version > 0 && self.version < self.file.version()

@@ -54,6 +54,10 @@ pub fn attach(conn: &Connection, paths: &HomePaths, schemas: &[ArchiveSchema]) -
 }
 
 pub(crate) fn attach_readonly(conn: &Connection, path: &Path, schema: ArchiveSchema) -> Result<()> {
+    attach_as(conn, path, schema.name())
+}
+
+pub(crate) fn attach_as(conn: &Connection, path: &Path, name: &str) -> Result<()> {
     // SQLite treats the path of a file URI as encoded, even when the URI
     // is bound as a parameter. The archive path is a literal filename.
     let mut uri = String::from("file:");
@@ -65,10 +69,7 @@ pub(crate) fn attach_readonly(conn: &Connection, path: &Path, schema: ArchiveSch
         }
     }
     uri.push_str("?mode=ro");
-    conn.execute(
-        "ATTACH DATABASE ?1 AS ?2",
-        rusqlite::params![uri, schema.name()],
-    )?;
+    conn.execute("ATTACH DATABASE ?1 AS ?2", rusqlite::params![uri, name])?;
     Ok(())
 }
 

@@ -33,7 +33,7 @@ const TABLES: &str = "
         recorder INTEGER NOT NULL, sequence INTEGER NOT NULL, stamp INTEGER NOT NULL,
         input TEXT NOT NULL, of_recorder INTEGER NOT NULL, of_sequence INTEGER NOT NULL,
         start INTEGER, length INTEGER, group_number INTEGER NOT NULL,
-        line_start INTEGER NOT NULL, line_length INTEGER NOT NULL,
+        line_start INTEGER NOT NULL, line_length INTEGER NOT NULL, basis TEXT, witnessed INTEGER NOT NULL,
         PRIMARY KEY(recorder, sequence)
     ) STRICT, WITHOUT ROWID;
     CREATE INDEX entry_chain ON entry(of_recorder, of_sequence, stamp) WHERE start IS NOT NULL;
@@ -59,6 +59,7 @@ impl Contents {
     /// Reads the pack at `path` for `archive`, and admits nothing.
     pub fn check(archive: &crate::Archive, path: &Path) -> Result<Self> {
         let held = crate::index::file::archive_sources(archive.paths())?;
+        super::rows::only_own_entries(&held, &archive.blobs()?)?;
         Self::read(Pack::open(path)?, &held, &archive.paths().scratch_dir())
     }
 
@@ -90,6 +91,12 @@ impl Contents {
         let this = Self { pack, found };
         let mut reading = Reading {
             found: &this.found,
+            witnessed: this
+                .pack
+                .manifest
+                .features
+                .iter()
+                .any(|feature| feature == super::ENTRY_COMMIT),
             recorders: HashMap::new(),
             counts: BTreeMap::new(),
         };
@@ -166,19 +173,39 @@ impl Contents {
                 "SELECT r.id, e.sequence FROM (
                      SELECT recorder, sequence, stamp,
                             lag(stamp) OVER (PARTITION BY recorder, input ORDER BY sequence) AS before
-                     FROM entry
+                     FROM entry WHERE witnessed=0
                  ) e JOIN recorder r ON r.pk = e.recorder WHERE e.stamp <= e.before LIMIT 1",
                 [],
                 |row| Ok(EntryId(row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        match fallen {
-            Some(id) => Err(malformed(
+        if let Some(id) = fallen {
+            return Err(malformed(
                 id,
                 "its stamp is not above the one before it of its input",
-            )),
-            None => Ok(()),
+            ));
         }
+        // Two branches can interleave under a foreign recorder. Only a
+        // dependency, not an adjacent sequence, orders witnessed entries.
+        let reversed = self
+            .found
+            .query_row(
+                "SELECT r.id,e.sequence FROM entry e JOIN recorder r ON r.pk=e.recorder
+             JOIN recorder b ON b.id=e.basis ->> '$[0][0]'
+             JOIN entry p ON p.recorder=b.pk AND p.sequence=e.basis ->> '$[0][1]'
+             WHERE e.basis IS NOT NULL AND (p.stamp>=e.stamp OR p.input<>e.input OR p.start IS NULL)
+             LIMIT 1",
+                [],
+                |row| Ok(EntryId(row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some(id) = reversed {
+            return Err(malformed(
+                id,
+                "its basis is not an earlier revision of its input",
+            ));
+        }
+        Ok(())
     }
 
     /// Whether head, blobs, groups, manifest and foot fill the file.
@@ -268,7 +295,7 @@ impl Contents {
     /// started it or from a point the archive holds.
     fn check_chains(&self, archive: &Connection) -> Result<()> {
         let mut steps = self.found.prepare(
-            "SELECT o.id, e.of_sequence, r.id, e.sequence, e.input, e.start, e.length
+            "SELECT o.id, e.of_sequence, r.id, e.sequence, e.input, e.start, e.length, e.basis
              FROM entry e INDEXED BY entry_chain JOIN recorder r ON r.pk = e.recorder
              JOIN recorder o ON o.pk = e.of_recorder
              WHERE e.start IS NOT NULL
@@ -335,6 +362,15 @@ impl Contents {
                     ));
                 }
                 _ if reaches_here()? => {}
+                _ if self
+                    .held_basis(archive, row.get(7)?)?
+                    .is_some_and(|parent| {
+                        parent.input.id == input
+                            && parent.step.bytes().is_some_and(|prefix| {
+                                prefix.length == start
+                                    && prefix.chain.unqualified() == chain.unqualified()
+                            })
+                    }) => {}
                 _ => {
                     return Err(refuse(
                         Outcome::Missing,
@@ -364,6 +400,13 @@ impl Contents {
         Ok(())
     }
 
+    /// A delta can continue a branch stored under another name here.
+    fn held_basis(&self, archive: &Connection, basis: Option<String>) -> Result<Option<Entry>> {
+        let Some(line) = basis else { return Ok(None) };
+        let (id, commit, hash): (EntryId, Option<String>, BlobHash) = serde_json::from_str(&line)?;
+        super::rows::basis_entry(archive, &id, commit.as_deref(), hash)
+    }
+
     fn holds(&self, id: &EntryId) -> Result<bool> {
         self.found.exists(
             "SELECT EXISTS(SELECT 1 FROM entry e JOIN recorder r ON r.pk = e.recorder
@@ -376,7 +419,7 @@ impl Contents {
     fn check_looks(&self, archive: &Connection) -> Result<()> {
         let mut looks = self.found.prepare(
             "SELECT r.id, e.sequence, o.id, e.of_sequence, e.input, e.length, t.length,
-                 t.stamp >= e.stamp
+                 t.stamp >= e.stamp, e.basis
              FROM entry e JOIN recorder r ON r.pk = e.recorder
              JOIN recorder o ON o.pk = e.of_recorder
              LEFT JOIN entry t ON t.recorder = e.of_recorder AND t.sequence = e.of_sequence
@@ -394,14 +437,17 @@ impl Contents {
                     format!("it is stamped before {of}, which it saw"),
                 ));
             }
-            let held: Option<i64> = match row.get(6)? {
-                Some(length) => Some(length),
-                None => archive.scalar_optional(
+            let held: Option<i64> = if let Some(length) = row.get(6)? {
+                Some(length)
+            } else if let Some(parent) = self.held_basis(archive, row.get(8)?)? {
+                parent.step.bytes().map(|bytes| bytes.length as i64)
+            } else {
+                archive.scalar_optional(
                     "SELECT v.length FROM inputs.recorder n JOIN inputs.revision v
                          ON v.recorder = n.pk AND v.sequence = ?2
                      WHERE n.id = ?1 AND v.input = ?3",
                     params![of.0, of.1, input],
-                )?,
+                )?
             };
             let Some(held) = held else {
                 return Err(refuse(
@@ -414,7 +460,8 @@ impl Contents {
             // started it, which can be shorter.
             let seen: Option<i64> = row.get(5)?;
             if seen.is_some_and(|length| length > held)
-                && !self.chain_reaches(archive, &of, &input, seen)?
+                && (row.get::<_, Option<String>>(8)?.is_some()
+                    || !self.chain_reaches(archive, &of, &input, seen)?)
             {
                 return Err(malformed(id, format!("it saw more than {of} held")));
             }
@@ -540,6 +587,7 @@ fn catalog_blob(row: &rusqlite::Row<'_>) -> rusqlite::Result<CatalogBlob> {
 }
 
 struct Reading<'a> {
+    witnessed: bool,
     found: &'a Connection,
     recorders: HashMap<String, i64>,
     counts: BTreeMap<String, u64>,
@@ -623,6 +671,12 @@ impl Reading<'_> {
         (group, start, length): (usize, usize, usize),
         name: &str,
     ) -> Result<()> {
+        if !self.witnessed && (entry.commit.is_some() || entry.basis.is_some()) {
+            return Err(malformed(
+                name,
+                "the manifest does not declare entry-commit",
+            ));
+        }
         let (of, range) = match &entry.step {
             Step::Seen { revision, length } => (revision, (None, Some(*length))),
             Step::Gone { revision } => (revision, (None, None)),
@@ -637,7 +691,7 @@ impl Reading<'_> {
         let new = self
             .found
             .prepare_cached(
-                "INSERT INTO entry VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                "INSERT INTO entry VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                  ON CONFLICT DO NOTHING",
             )?
             .execute(params![
@@ -660,6 +714,12 @@ impl Reading<'_> {
                 group as i64,
                 start as i64,
                 length as i64,
+                entry
+                    .basis
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?,
+                entry.commit.is_some() || entry.basis.is_some(),
             ])?;
         if new == 0 {
             return Err(malformed(

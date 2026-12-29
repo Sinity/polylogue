@@ -33,6 +33,15 @@ pub struct SchemaDiff {
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct Verify {
+    /// Home of the restored archive, containing archive/
+    #[schemars(extend("argument_form" = "positional"))]
+    pub root: String,
+    /// Earlier stopped home whose archive rows must still be present
+    pub against: Option<String>,
+}
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Discover {
     /// The directory to walk as if it were the home directory
     #[schemars(extend("argument_form" = "positional"))]

@@ -1,7 +1,9 @@
 //! The handwritten vectors (`vectors/write.py`), read by this build.
 
 mod files;
+mod forks;
 mod growth;
+mod histories;
 mod numbers;
 
 use super::*;
@@ -177,19 +179,25 @@ fn export(w: &WriterArchive, name: &str, since: &[&PathBuf]) -> PathBuf {
     path
 }
 
-/// What [`held`] shows beside which packs it came by. The record of a body
-/// says how its blob came, and the blob is shown.
-fn evidence(w: &WriterArchive) -> Vec<String> {
-    let packs: Vec<_> = held(w)
-        .into_iter()
+/// Compare the physical observations, revisions, extents and blobs, and
+/// every exportable entry including its original witness. Native entries
+/// and imported entries store that witness in different places.
+fn evidence(w: &WriterArchive) -> (Vec<String>, Vec<Entry>) {
+    let mut rows = held(w);
+    let packs: Vec<_> = rows
+        .iter()
         .filter(|row| row.split(' ').count() == 2 && row.ends_with(" 1"))
         .map(|row| row.split(' ').next().unwrap().to_owned())
         .collect();
-    let mut rows = held(w);
     rows.retain(|row| {
-        !row.starts_with("body ") && !packs.iter().any(|pack| row.starts_with(pack.as_str()))
+        !row.starts_with("body ")
+            && !row.starts_with("entry ")
+            && !packs.iter().any(|pack| row.starts_with(pack.as_str()))
     });
-    rows
+    let path = export(w, "evidence.pack", &[]);
+    let statements = entries(&path);
+    std::fs::remove_file(path).unwrap();
+    (rows, statements)
 }
 
 /// What another archive exported of packs it had imported is the evidence
@@ -207,6 +215,29 @@ fn an_export_of_imported_packs_restores_the_same_evidence() {
         import_at(&again, part).unwrap();
     }
     assert_eq!(evidence(&again), evidence(&w));
+    let restored = || crate::verify::restored(again.archive.paths().home(), None).unwrap();
+    let check = restored();
+    assert!(check.recovery.as_ref().unwrap().complete, "{check:?}");
+    // All entries and bytes are still present. Deleting the base's
+    // admission alone breaks the delta's stated dependency.
+    let parent = Pack::open(&base).unwrap().id;
+    let damage = crate::archive::open_write(&again.archive.paths().inputs_db(), 1).unwrap();
+    // The records of its entries name the pack; damage asks no foreign key.
+    damage.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+    let deleted = damage
+        .execute("DELETE FROM pack WHERE id=?1", [&parent.0[..]])
+        .unwrap();
+    assert_eq!(deleted, 1);
+    drop(damage);
+    let broken = restored();
+    assert!(!broken.recovery.as_ref().unwrap().complete);
+    assert!(
+        broken
+            .problems
+            .iter()
+            .any(|problem| problem.detail.contains(&parent.to_string())),
+        "{broken:?}"
+    );
     let once = WriterArchive::new();
     import_at(&once, &whole).unwrap();
     assert_eq!(evidence(&once), evidence(&w));

@@ -6,6 +6,8 @@
 //! the order of packs, nor repetition, nor how entries are divided among
 //! packs changes what an archive holds afterwards.
 
+const ENTRY_COMMIT: &str = "entry-commit";
+
 mod authored;
 mod container;
 mod export;
@@ -13,11 +15,12 @@ mod graph;
 mod import;
 mod records;
 mod rows;
-mod vectors;
+pub(crate) mod vectors;
 mod writer;
 
 pub(crate) use authored::admit;
 pub use container::{Cut, Exporter, Group, GroupKind, Manifest, Omission, Pack, Place};
+pub(crate) use export::visit_queries;
 pub use export::{Exported, Selection};
 pub use graph::Contents;
 pub use import::{Imported, PackRecords};
@@ -26,7 +29,17 @@ pub use records::{
     InputName, Made, Member, Order, PlaceSeen, ProviderCall, Query, QueryVector, Record, Request,
     Run, Step, StepBytes, Vector, VectorFailure,
 };
+pub(crate) use rows::{held_as_original, readable, resolved};
 pub use writer::PackWriter;
+
+/// The manifest retained at admission, addressed by the pack ID.
+pub(crate) fn manifest(
+    conn: &rusqlite::Connection,
+    blobs: &crate::blobs::Blobs,
+    id: polylogue_model::BlobHash,
+) -> crate::Result<Manifest> {
+    container::canonical(&crate::blobs::read(conn, blobs, &id)?, "manifest")
+}
 
 /// Whether the file at `path` starts as a pack does. A damaged pack still
 /// does, and its import says what is wrong with it. Only a regular file is

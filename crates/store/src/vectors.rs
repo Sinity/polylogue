@@ -1007,9 +1007,11 @@ fn record_call(
     )
     .and_then(|nusd| i64::try_from(nusd).ok())
     .ok_or_else(|| StoreError::internal("a provider request's cost is out of range"))?;
+    // Two copies can send the same number of identical requests at the
+    // same time. Give each purchase its own recorder at the point of sale.
     tx.execute(
         "INSERT INTO vectors.provider_call(recorder, sequence, sent_at, provider, model, input_type, inputs, tokens, reported, free_tokens, cost_nusd)
-         SELECT a.value, 1 + coalesce((SELECT max(sequence) FROM vectors.provider_call WHERE recorder = a.value), 0),
+         SELECT a.value || '/' || lower(hex(randomblob(16))), 1,
              ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9
          FROM vectors.meta a WHERE a.key = 'archive_id'",
         params![
