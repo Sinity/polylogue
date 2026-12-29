@@ -26,7 +26,7 @@ fn a_pack_restores_later_writes_once_without_repeating_their_effects() {
     }
     drop(daemon);
     std::fs::remove_file(transcript).unwrap();
-    later_effects(first.archive());
+    later_effects(first.archive(), "tides");
     let daemon = start_daemon(&first);
     let out = cli(&first, &["dev", "pack", file]);
     assert!(out.status.success(), "{out:?}");
@@ -164,7 +164,7 @@ fn a_pack_restores_later_writes_once_without_repeating_their_effects() {
 
 /// Use the production writers with a synthetic provider response. The
 /// sending archive is stopped, so no network endpoint or credential exists.
-fn later_effects(root: &Path) {
+fn later_effects(root: &Path, term: &str) {
     use polylogue_model::user::{Delivery, UserWrite};
     use polylogue_store::vectors::{ProviderCall, Vectors};
 
@@ -201,7 +201,7 @@ fn later_effects(root: &Path) {
         model: "model".into(),
         query: true,
         inputs: 1,
-        tokens: 7,
+        tokens: if term == "right" { 8 } else { 7 },
         reported: true,
         free_allowance: 0,
         pico_usd_per_token: 20_000,
@@ -209,10 +209,160 @@ fn later_effects(root: &Path) {
     vectors
         .put_bought_query_vector(
             "synthetic/model/2/query/unit",
-            "tides",
+            term,
             &[1., 0.],
             Some(&receipt),
             &polylogue_model::WallClock::fixed(jiff::Timestamp::from_millisecond(6).unwrap()),
         )
         .unwrap();
+}
+
+/// Both writers were started from the same stopped archive, with no
+/// declaration that either was a restore. Only the packs retain the sources.
+#[test]
+fn copies_that_kept_recording_can_exchange_their_later_writes() {
+    fn copy(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let home = root.join("home");
+    let env = |name: &str| crate::Fixture::new(&root.join(name), &home, &root.join("config"));
+    let project = home.join(".claude/projects/-p");
+    std::fs::create_dir_all(&project).unwrap();
+    let shared = project.join("log.jsonl");
+    let prefix = line("base", "log", "common start");
+    std::fs::write(&shared, &prefix).unwrap();
+    let base = env("base");
+    let daemon = start_daemon(&base);
+    wait_status(&base, |s| s["store"]["messages"].as_u64() == Some(1));
+    drop(daemon);
+
+    let left = env("left");
+    let right = env("right");
+    let output = |env: &crate::Fixture, args: &[&str]| {
+        let out = cli(env, args);
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let branch = |env: &crate::Fixture, side: &str| {
+        copy(
+            &base.archive().join("archive"),
+            &env.archive().join("archive"),
+        );
+        std::fs::write(
+            &shared,
+            format!(
+                "{prefix}{}",
+                line(side, "log", &format!("continued {side}"))
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("both.jsonl"),
+            line(side, "both", &format!("new {side}")),
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("equal.jsonl"),
+            line("equal", "equal", "same words"),
+        )
+        .unwrap();
+        std::fs::write(
+            project.join(format!("{side}.jsonl")),
+            line(side, side, &format!("vanished {side}")),
+        )
+        .unwrap();
+        let daemon = start_daemon(env);
+        wait_status(env, |s| s["store"]["messages"].as_u64() == Some(5));
+        output(
+            env,
+            &["claude-code:log", "note", &format!("note from {side}")],
+        );
+        drop(daemon);
+        std::fs::remove_file(project.join(format!("{side}.jsonl"))).unwrap();
+        later_effects(env.archive(), side);
+        let pack = root.join(format!("{side}.pack"));
+        let daemon = serving(command(env), &["--no-sources"]);
+        wait_caught_up(env);
+        output(env, &["dev", "pack", pack.to_str().unwrap()]);
+        drop(daemon);
+        pack
+    };
+    let a = branch(&left, "left");
+    let b = branch(&right, "right");
+    std::fs::remove_dir_all(&project).unwrap();
+    let ab = env("ab");
+    let ba = env("ba");
+    for (receiver, packs) in [
+        (&left, vec![&b]),
+        (&right, vec![&a]),
+        (&ab, vec![&a, &b]),
+        (&ba, vec![&b, &a]),
+    ] {
+        let daemon = serving(command(receiver), &["--no-sources"]);
+        wait_caught_up(receiver);
+        for pack in &packs {
+            for repeat in [false, true] {
+                let report = json(&cli(
+                    receiver,
+                    &["--json", "import", pack.to_str().unwrap()],
+                ));
+                let imported = &report["packs"][0];
+                assert!(
+                    imported.is_object() && imported.get("conflicts").is_none(),
+                    "{report}"
+                );
+                if repeat {
+                    assert_eq!(report["already_stored"], serde_json::json!([pack]));
+                }
+            }
+        }
+        drop(daemon);
+        std::fs::remove_dir_all(receiver.archive().join("index")).unwrap();
+        let _daemon = start_daemon(receiver);
+        for (session, prompts) in [
+            (
+                "log",
+                vec!["common start", "continued left", "continued right"],
+            ),
+            ("both", vec!["new left", "new right"]),
+            ("left", vec!["vanished left"]),
+            ("right", vec!["vanished right"]),
+            ("equal", vec!["same words"]),
+        ] {
+            let page = read_page(json(&cli(
+                receiver,
+                &["--json", &format!("claude-code:{session}"), "read"],
+            )));
+            let text = read_text(&page.document.items);
+            for prompt in prompts {
+                assert_eq!(text.matches(prompt).count(), 1, "{session}: {text}");
+            }
+        }
+        let notes = output(receiver, &["annotations", "read"]);
+        for side in ["left", "right"] {
+            assert_eq!(
+                notes.matches(&format!("note from {side}")).count(),
+                1,
+                "{notes}"
+            );
+        }
+        let verified = json(&cli(receiver, &["status", "--verify", "--json"]));
+        let recovered = &verified["verification"]["recovery"];
+        assert_eq!(recovered["complete"], true, "{verified}");
+        assert_eq!(recovered["annotations"], 2);
+        assert_eq!(recovered["purchases"], 2);
+        assert_eq!(recovered["query_vectors"], 2);
+        assert_eq!(recovered["deliveries"], 4);
+    }
 }
