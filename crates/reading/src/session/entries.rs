@@ -5,7 +5,9 @@
 //! in, not the entries before it.
 use super::compose::{ComposedSession, Runs, SessionIndex};
 use crate::Error;
-use polylogue_model::read::{BranchState, IndexEntry, ItemCounts, ShowProfile};
+use polylogue_model::read::{
+    BranchState, EntryKey, IndexEntry, ItemCounts, PagePosition, ReadDirection, ShowProfile,
+};
 use polylogue_store::Reader;
 
 /// One shown entry: its part, its place in the part's session, and itself.
@@ -38,6 +40,8 @@ pub(crate) struct ShownEntries<'r, 'c> {
     spans: Vec<Span>,
     total: u64,
     physical: Vec<usize>,
+    #[cfg(test)]
+    windows: std::cell::Cell<(usize, usize)>,
 }
 
 /// Rows read per window at first; later windows of one page read more.
@@ -57,6 +61,8 @@ impl<'r, 'c> ShownEntries<'r, 'c> {
             spans: Vec::new(),
             total: 0,
             physical: Vec::new(),
+            #[cfg(test)]
+            windows: Default::default(),
         };
         for &(part, start, end) in &runs.spans {
             if start >= end {
@@ -165,83 +171,112 @@ impl<'r, 'c> ShownEntries<'r, 'c> {
         (part, seq + 1)
     }
 
-    /// Shown entries from a place on, in order, while `more` accepts them.
+    pub(super) fn cursor(&self, entry: &PageEntry) -> PagePosition {
+        let owner = &self.composed.parts[entry.part].session;
+        let occurrence = self.composed.parts[..entry.part]
+            .iter()
+            .filter(|part| &part.session == owner && (part.start..part.end).contains(&entry.seq))
+            .count() as u64;
+        PagePosition::Entry {
+            owner: owner.clone(),
+            occurrence,
+            key: entry.entry.key.clone(),
+            inside: None,
+        }
+    }
+
+    pub(super) fn locate(
+        &self,
+        owner: &polylogue_model::SessionId,
+        occurrence: u64,
+        key: &EntryKey,
+    ) -> Result<(usize, usize), Error> {
+        let mut remaining = occurrence;
+        for (at, part) in self.composed.parts.iter().enumerate() {
+            if &part.session == owner
+                && let Some(seq) = self.reader.item_place(self.composed.indexes[at].pk, key)?
+                && (part.start..part.end).contains(&(seq as usize))
+            {
+                if remaining == 0 {
+                    return Ok((at, seq as usize));
+                }
+                remaining -= 1;
+            }
+        }
+        Err(Error::stale_cursor(
+            "the entry's placement changed since this page was issued",
+        ))
+    }
+
+    /// The caller resolves a cursor to a physical place once. Traverse the
+    /// spans in presentation order, including that place going forward and
+    /// excluding it going back. Only the starting span can be clipped.
     pub(super) fn walk(
         &self,
         from: (usize, usize),
+        direction: ReadDirection,
         mut more: impl FnMut(&PageEntry) -> Result<bool, Error>,
     ) -> Result<(), Error> {
-        let Some(first) = self.span_at(from.0, from.1) else {
-            return Ok(());
+        let forward = direction != ReadDirection::Before;
+        let at = self.span_at(from.0, from.1);
+        let mut spans = if forward {
+            at.unwrap_or(self.spans.len())..self.spans.len()
+        } else {
+            0..at.map_or(self.spans.len(), |i| i + 1)
         };
         let mut window = FIRST_WINDOW;
         let mut previous = None;
-        for (n, span) in self.spans[first..].iter().enumerate() {
-            let index = &self.composed.indexes[span.part];
-            let profile = self.part_profile(span.part);
-            let mut seq = if n == 0 && span.part == from.0 {
-                from.1.max(span.start)
-            } else {
-                span.start
-            };
-            while seq < span.end {
-                let rows = self.reader.item_window(
-                    index.pk,
-                    seq as u64..span.end as u64,
-                    true,
-                    window,
-                    |class| profile.shows(class),
-                )?;
-                window = (window * 2).min(256);
-                let Some(last) = rows.last() else { break };
-                seq = last.seq as usize + 1;
-                for stored in rows {
-                    let mut entry = self.entry(span.part, stored.seq as usize, stored.entry);
-                    entry.previous = previous.replace(entry.place());
-                    if !more(&entry)? {
-                        return Ok(());
+        while let Some(i) = if forward {
+            spans.next()
+        } else {
+            spans.next_back()
+        } {
+            let span = &self.spans[i];
+            let mut range = span.start as u64..span.end as u64;
+            if at == Some(i) {
+                if span.part == from.0 {
+                    if forward {
+                        range.start = range.start.max(from.1 as u64);
+                    } else {
+                        range.end = range.end.min(from.1 as u64);
                     }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Shown entries before a place, nearest first, while `more` accepts them.
-    pub(super) fn walk_back(
-        &self,
-        before: (usize, usize),
-        mut more: impl FnMut(&PageEntry) -> Result<bool, Error>,
-    ) -> Result<(), Error> {
-        let at = self.span_at(before.0, before.1);
-        let last = at.map_or(self.spans.len(), |i| i + 1);
-        let mut window = FIRST_WINDOW;
-        for (i, span) in self.spans[..last].iter().enumerate().rev() {
-            let index = &self.composed.indexes[span.part];
-            let profile = self.part_profile(span.part);
-            let mut end = if at == Some(i) {
-                if span.part != before.0 {
+                } else if !forward {
                     continue;
                 }
-                before.1.min(span.end)
-            } else {
-                span.end
-            };
-            while end > span.start {
+            }
+            let profile = self.part_profile(span.part);
+            while !range.is_empty() {
                 let rows = self.reader.item_window(
-                    index.pk,
-                    span.start as u64..end as u64,
-                    false,
+                    self.composed.indexes[span.part].pk,
+                    range.clone(),
+                    forward,
                     window,
                     |class| profile.shows(class),
                 )?;
+                #[cfg(test)]
+                {
+                    let (calls, bytes) = self.windows.get();
+                    let size: usize = rows
+                        .iter()
+                        .map(|r| serde_json::to_vec(&r.entry).unwrap().len())
+                        .sum();
+                    self.windows.set((calls + 1, bytes + size));
+                }
                 window = (window * 2).min(256);
                 let Some(last) = rows.last() else { break };
-                end = last.seq as usize;
+                if forward {
+                    range.start = last.seq + 1;
+                } else {
+                    range.end = last.seq;
+                }
                 let mut rows = rows.into_iter().peekable();
                 while let Some(stored) = rows.next() {
                     let mut entry = self.entry(span.part, stored.seq as usize, stored.entry);
-                    entry.previous = rows.peek().map(|row| (span.part, row.seq as usize));
+                    entry.previous = if forward {
+                        previous.replace(entry.place())
+                    } else {
+                        rows.peek().map(|row| (span.part, row.seq as usize))
+                    };
                     if !more(&entry)? {
                         return Ok(());
                     }
@@ -258,7 +293,7 @@ impl<'r, 'c> ShownEntries<'r, 'c> {
     /// The first shown entry at or after a place.
     pub(super) fn first_at(&self, from: (usize, usize)) -> Result<Option<PageEntry>, Error> {
         let mut found = None;
-        self.walk(from, |entry| {
+        self.walk(from, ReadDirection::After, |entry| {
             found = Some(entry.clone());
             Ok(false)
         })?;
@@ -268,7 +303,7 @@ impl<'r, 'c> ShownEntries<'r, 'c> {
     /// The last shown entry before a place.
     pub(super) fn last_before(&self, before: (usize, usize)) -> Result<Option<PageEntry>, Error> {
         let mut found = None;
-        self.walk_back(before, |entry| {
+        self.walk(before, ReadDirection::Before, |entry| {
             found = Some(entry.clone());
             Ok(false)
         })?;
@@ -297,3 +332,6 @@ pub(super) fn counts_before(
         reader.item_counts_before(index.pk, seq as u64)?
     })
 }
+
+#[cfg(test)]
+mod tests;

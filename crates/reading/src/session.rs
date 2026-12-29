@@ -1053,7 +1053,7 @@ impl SessionReading {
             stream.item(self.opening_item(reader, index)?)?;
         }
         let mut cache = None;
-        shown.walk(shown.start(), |entry| {
+        shown.walk(shown.start(), ReadDirection::After, |entry| {
             check()?;
             let laid =
                 self.lay_out(reader, services, &shown, entry, operation, &mut cache, true)?;
