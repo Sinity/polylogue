@@ -14,7 +14,7 @@ impl Reader<'_> {
         if program.order.is_empty() {
             return Err(StoreError::selection(
                 polylogue_model::Code::StaleCursor,
-                "the selected row is no longer available; run the query again without its cursor",
+                "the selected row is no longer available",
             ));
         }
         if at.values.len() != program.order.len() {

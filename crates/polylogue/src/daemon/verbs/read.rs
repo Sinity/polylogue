@@ -411,11 +411,17 @@ pub(super) fn restarting<T>(
             if request.options.from.as_deref() == Some("seen") {
                 request.options.from = None;
             }
-            let mut restart = ready_read(request, None, context, context.deadline())?.request;
-            restart.request_id = polylogue_store::user_writes::new_request_id();
-            failure.error = failure
-                .error
-                .with_suggestion(command_surface::Suggestion::Request(restart));
+            failure.error = match ready_read(request, None, context, context.deadline()) {
+                Ok(ReadyCall { mut request }) => {
+                    request.request_id = polylogue_store::user_writes::new_request_id();
+                    failure
+                        .error
+                        .with_suggestion(command_surface::Suggestion::Request(request))
+                }
+                Err(error) => failure
+                    .error
+                    .with_hint(format!("could not prepare a fresh read: {error}")),
+            };
         }
         Err(failure)
     })

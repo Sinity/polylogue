@@ -95,6 +95,45 @@ fn distinct_removes_repeated_saved_sessions() {
     );
 }
 
+#[test]
+fn saving_only_part_of_a_group_key_keeps_both_rows_but_cannot_name_them() {
+    let d = two_sessions();
+    let groups = save(
+        &d,
+        "groups",
+        json!({
+            "selection":"sessions | group by origin, id | count", "all":true
+        }),
+    );
+    let keep = |id, fields: &[&str]| {
+        save(
+            &d,
+            id,
+            json!({
+                "selection":groups, "fields":fields, "all":true
+            }),
+        )
+    };
+    let complete = keep("complete", &["origin", "id", "count"]);
+    assert_no_changes(&d, &complete, &groups);
+    let partial = keep("partial", &["origin", "count"]);
+    let row = json!({"origin":"claude-code", "count":1});
+    assert_eq!(
+        listing_value(&d, &format!("{partial} | distinct"))["rows"],
+        json!([row, row])
+    );
+    let error = refusal(line(
+        &d,
+        "diff",
+        json!({"selection":format!("{partial} | diff ({partial})")}),
+    ));
+    assert_eq!(error.code.as_deref(), Some("invalid_query"));
+    assert!(
+        error.message.contains("nothing that names them"),
+        "{error:?}"
+    );
+}
+
 fn assert_no_changes(d: &TestDaemon, b: &str, a: &str) {
     let answer = line(
         d,
@@ -146,9 +185,9 @@ fn diff_pages_the_extra_occurrences_of_one_pair_in_both_directions() {
     let repeated = save(&d, "repeat", json!({"references":[SECOND, SECOND, SECOND]}));
     let single = save(&d, "single", json!({"references":[SECOND]}));
     let query = format!(
-        "sessions | join ({repeated}) on id = id | diff (sessions | join ({single}) on id = id)"
+        "sessions | join ({repeated}) on id = id | diff (sessions | join ({single}) on id = id) | fields change, new_rank"
     );
-    let page = |cursor: Option<&str>| one_row(&d, &query, &["change", "new_rank"], cursor);
+    let page = |cursor: Option<&str>| one_row(&d, &query, &[], cursor);
     let first = page(None);
     let second = page(Some(first["next"].as_str().unwrap()));
     assert_eq!(first["rows"][0]["change"], "joined");

@@ -306,6 +306,7 @@ fn joins_keep_both_sides_of_the_pair_when_cutting_and_comparing() {
         );
     }
     let native = "sessions | fields messages as n";
+    let grouped = "sessions | group by id | agg count() as n";
     let summary = "sessions where id = test:one | agg count() as n | sort by n";
     let sides = [
         Side {
@@ -313,6 +314,18 @@ fn joins_keep_both_sides_of_the_pair_when_cutting_and_comparing() {
             prior: native,
             rows: 3,
             entities: Some(3),
+        },
+        Side {
+            now: grouped,
+            prior: grouped,
+            rows: 3,
+            entities: Some(3),
+        },
+        Side {
+            now: "result:copies-a | join (result:groups-a) on n = n | fields n",
+            prior: "result:copies-b | join (result:groups-b) on n = n | fields n",
+            rows: 4,
+            entities: Some(2),
         },
         Side {
             now: "result:copies-a",
