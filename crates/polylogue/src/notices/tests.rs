@@ -742,7 +742,7 @@ fn a_watch_keeps_one_identity_across_held_and_confirmed_policy_changes() {
         ("4m", false, 2),
     ] {
         let request = Call::new("rows", json!({
-            "selection":"sessions", "steps":[{"verb":"save","name":"policy-change","watch":true,"hold":hold}]
+            "selection":"sessions", "all":true, "steps":[{"verb":"save","name":"policy-change","watch":true,"hold":hold}]
         })).by_operator();
         let request = if held {
             request.channel(command_surface::Via::Daemon)
