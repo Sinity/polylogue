@@ -7,6 +7,7 @@
 use super::forks::{Fact, ID, look};
 use super::*;
 use base64::Engine as _;
+use polylogue_model::BlobHash;
 use proptest::prelude::*;
 use std::collections::BTreeSet;
 use std::io::Read as _;

@@ -3,6 +3,7 @@
 use super::*;
 use crate::staging::{Op, Store};
 use base64::Engine as _;
+use polylogue_model::BlobHash;
 use std::io::Read as _;
 use std::sync::Arc;
 
