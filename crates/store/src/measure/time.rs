@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// `session_order` and ID.
 pub(crate) type OrderKey = (Vec<u8>, String);
 
-#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize)]
 pub struct Span {
     pub first_at: Option<i64>,
     pub last_at: Option<i64>,

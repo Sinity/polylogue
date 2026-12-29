@@ -7,7 +7,7 @@ fn claude_code_harness() -> crate::hook::Harness {
     crate::hook::Harness::ClaudeCode
 }
 
-#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Daemon {
     /// Stop once the loop has no work and print its summary. With --no-sources, accept no requests
@@ -21,7 +21,7 @@ pub struct Daemon {
     #[schemars(extend("unlisted" = true))]
     pub until_unused: bool,
 }
-#[derive(Serialize, Deserialize, JsonSchema)]
+#[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SchemaDiff {
     /// Earlier schema JSON file
@@ -31,7 +31,7 @@ pub struct SchemaDiff {
     #[schemars(extend("argument_form" = "positional"))]
     pub after: String,
 }
-#[derive(Serialize, Deserialize, JsonSchema)]
+#[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Discover {
     /// The directory to walk as if it were the home directory
@@ -45,7 +45,7 @@ pub struct Tour {
     #[schemars(extend("argument_form" = "positional"))]
     pub directory: String,
 }
-#[derive(Serialize, Deserialize, JsonSchema)]
+#[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Install {
     /// The harness, browser, shell or account to install into
@@ -78,14 +78,14 @@ pub struct Hook {
     #[serde(default = "claude_code_harness")]
     pub harness: crate::hook::Harness,
 }
-#[derive(Serialize, Deserialize, JsonSchema)]
+#[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum HostHarness {
     ClaudeCode,
     GeminiCli,
     Hermes,
 }
-#[derive(Serialize, Deserialize, JsonSchema)]
+#[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Host {
     /// The harness to run

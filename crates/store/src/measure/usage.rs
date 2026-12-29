@@ -499,14 +499,14 @@ pub fn unpriced_models_since(reader: &Reader<'_>, since: i64) -> Result<Vec<Unpr
 /// counts what the session shows, the responses it inherited through fork
 /// and resume included, so a resumed session's figures with parents repeat its
 /// parent's.
-#[derive(schemars::JsonSchema, Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SessionUsage {
     pub session: String,
     pub own: Totals,
     pub with_parents: Totals,
 }
 
-#[derive(schemars::JsonSchema, Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Totals {
     /// Response total, unknown when source items lack response boundaries.
     pub messages: Option<u64>,

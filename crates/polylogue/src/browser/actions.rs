@@ -102,7 +102,7 @@ pub struct ChatRequest {
 }
 
 /// A file attached to a turn, with its bytes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, schemars::JsonSchema)]
 pub struct ChatFile {
     pub name: String,
     pub media_type: String,

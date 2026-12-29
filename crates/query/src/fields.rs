@@ -71,6 +71,9 @@ pub struct Field {
     pub unit: Unit,
     pub name: &'static str,
     pub kind: Kind,
+    /// The field is a text value an expression can read, so a pattern can
+    /// test it. A special field is a condition unless it says otherwise.
+    pub scalar: bool,
     /// The closed set of values, when there is one.
     pub values: Option<&'static [&'static str]>,
     /// The closed values are the daemon's declared origins.
@@ -88,6 +91,11 @@ pub struct Field {
 }
 
 impl Field {
+    const fn scalar(mut self) -> Self {
+        self.scalar = true;
+        self
+    }
+
     const fn origins(mut self) -> Self {
         self.origin_values = true;
         self
@@ -150,6 +158,7 @@ const fn f(unit: Unit, name: &'static str, kind: Kind, help: &'static str) -> Fi
         unit,
         name,
         kind,
+        scalar: !matches!(kind, Kind::Special),
         values: None,
         origin_values: false,
         stored_unknown: None,

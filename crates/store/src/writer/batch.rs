@@ -5,7 +5,7 @@ use super::*;
 use crate::blobs::FileFacts;
 
 /// The input a batch belongs to, as `inputs.db` names it.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InputKey {
     /// `inputs.db` input id: a location's stable id, or the BLAKE3 of an
     /// imported file's bytes.
@@ -109,7 +109,7 @@ pub struct ContainerDirectory {
 }
 
 /// One parse step's rows and where they sit in the input's chain.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ParsePart {
     control: PartControl,
     pub(crate) output: Output,

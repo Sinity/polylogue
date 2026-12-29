@@ -266,8 +266,7 @@ row! {
 row! {
     /// What one model has been sent: since the archive began, and since the
     /// start of a month.
-    #[derive(Eq, Serialize, serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
+    #[derive(Eq)]
     pub struct ModelSent {
         pub provider: String,
         pub model: String,

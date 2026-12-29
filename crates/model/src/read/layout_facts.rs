@@ -37,21 +37,16 @@ impl Default for BranchState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ToolPair {
     /// Emit once at this selected position; the service resolves a call's row
     /// by ID even when it is outside the current page.
     pub emit_at: String,
     pub call: SourceBlock,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<SourceBlock>,
-    #[serde(default)]
     pub duration_ms: ValueState<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_line: Option<String>,
     /// Set when the result's output was read from its file.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_file: Option<super::OutputFileRead>,
 }
 impl ToolPair {
@@ -99,42 +94,27 @@ pub struct AuthoredSelection {
 
 /// Evidence is per record/page, never an entire session required to produce
 /// the next item. Alternates change layout, not the canonical source record.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct LayoutFacts {
-    #[serde(default)]
     pub lineage_complete: ValueState<bool>,
-    #[serde(default)]
     pub inherited: bool,
-    #[serde(default)]
     pub branch: BranchState,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authored: Option<AuthoredSelection>,
     /// Current observations keyed by the exact annotation revision.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub concurrent_roots: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub registrations: BTreeMap<String, crate::saved_queries::Registration>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub checks: BTreeMap<String, ClaimCheck>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub methods: BTreeMap<String, MethodAssessment>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub resolutions: BTreeMap<String, ForecastResolution>,
     /// Original ordinal -> prepared relationship. No stream-order pairing.
-    #[serde(default)]
     pub tool_pairs: BTreeMap<u64, ToolPair>,
-    #[serde(default)]
     pub annotations: Vec<AnnotationMark>,
-    #[serde(default)]
     pub alternates: PresentationMap,
-    #[serde(default)]
     pub cards: Vec<Card>,
-    #[serde(default)]
     pub raw: Vec<RawRecord>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum ClaimCheck {
     Unchecked,
@@ -150,7 +130,7 @@ pub enum ClaimCheck {
 
 /// Calibration excludes unknown clocks, competing outcomes and observations
 /// made at or before the forecast. A partial outcome stays partial.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum ForecastResolution {
     Unresolved,
@@ -164,7 +144,7 @@ pub enum ForecastResolution {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Applicability {
     Applicable,
@@ -172,7 +152,7 @@ pub enum Applicability {
     Unassessed,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct MethodAssessment {
     pub state: Applicability,
     pub conditions: BTreeMap<String, ClaimCheck>,

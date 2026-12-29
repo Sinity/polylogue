@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 /// A parser claim about a particular native field, before the receiving commit
 /// supplies and validates the owning input and chain. Imported claims confer no
 /// native authority.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ParsedHookField {
     pub block: u64,
@@ -42,7 +42,7 @@ pub struct InjectionEvidence {
 
 /// What a producer states it emitted after success. The invocation record is
 /// distinct from a reference into the source transcript; it attributes no Message.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HookContextEmission {
     pub invocation: String,

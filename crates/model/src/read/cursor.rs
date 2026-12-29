@@ -51,7 +51,7 @@ impl EntryKey {
 }
 
 /// The rewrite version a cursor saw for one session of its composition.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionVersion {
     pub session: SessionId,
@@ -335,8 +335,7 @@ impl PagePosition {
 }
 
 /// Fragments cite the reading that produced them.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadFraming {
     Query { query_id: QueryId },
     Object { run: crate::RunId },

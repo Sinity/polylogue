@@ -1,7 +1,7 @@
 //! The language vocabulary is projected from the product's execution registry.
 use crate::{ast::Unit, fields, units};
 use polylogue_model::{LockExt, ReferenceKind};
-use query_language::catalog::{Catalog, Field, FieldKind, ReferenceForm, UnknownRule};
+use query_language::catalog::{Catalog, Field, FieldKind, Pattern, ReferenceForm, UnknownRule};
 use std::sync::{Arc, Mutex};
 
 pub const MEASURE: &str = "measure";
@@ -19,6 +19,12 @@ fn field(value: &fields::Field, name: String, origins: &[String]) -> Field {
         FieldKind::Reference
     } else if value.unit == Unit::Sessions && value.name == "cwd" {
         FieldKind::Subtree
+    } else if matches!(
+        (value.unit, value.name),
+        (Unit::Sessions, "path") | (Unit::ToolCalls, "path" | "command")
+    ) {
+        // Their own rules look for the text anywhere in the value.
+        FieldKind::Substring
     } else {
         match value.kind {
             Kind::Match | Kind::Special => FieldKind::Exact,
@@ -34,9 +40,22 @@ fn field(value: &fields::Field, name: String, origins: &[String]) -> Field {
     };
     let reference = matches!(kind, FieldKind::Reference)
         || matches!(&kind, FieldKind::List(element) if **element == FieldKind::Reference);
+    let related = name
+        .split_once('.')
+        .is_some_and(|(prefix, _)| matches!(prefix, "call" | "child"));
+    let pattern = if value.scalar
+        && value.column_kind() == crate::ColKind::Text
+        && !value.origin_values
+        && !related
+    {
+        Pattern::Scalar
+    } else {
+        Pattern::LiteralOnly
+    };
     Field {
         name,
         kind,
+        pattern,
         values: if value.origin_values {
             origins.to_vec()
         } else {
@@ -143,6 +162,15 @@ fn build(origins: &[String]) -> Catalog {
                 .filter(|f| f.unit == unit)
                 .map(|f| field(f, f.name.into(), origins))
                 .collect();
+            // These two ask about the session's calls, whose own fields hold
+            // the text.
+            if unit == Unit::Sessions {
+                for field in &mut declarations {
+                    if matches!(field.name.as_str(), "tool" | "path") {
+                        field.pattern = Pattern::Exists(Unit::ToolCalls.name().into());
+                    }
+                }
+            }
             if fields::has_session(unit) {
                 if !declarations.iter().any(|field| field.name == "session") {
                     declarations.push(Field {

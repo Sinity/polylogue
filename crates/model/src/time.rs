@@ -9,6 +9,16 @@ pub use query_language::time::{Precision, TimeQuality};
 pub use query_language::time::TimeAccuracyError;
 pub type TimeAccuracy = query_language::time::TimeAccuracy<Timestamp>;
 
+impl crate::StoredName for Precision {
+    fn as_str(self) -> &'static str {
+        Precision::as_str(self)
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.as_str() == name)
+    }
+}
+
 pub(crate) const fn unknown_quality() -> TimeQuality {
     TimeQuality::Unknown
 }

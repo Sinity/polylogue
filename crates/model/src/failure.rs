@@ -113,7 +113,7 @@ macro_rules! reasons {
     )+) => {
         /// Why a request was refused, as a caller can act on it: the
         /// reason's name and fields are compared, its sentence is shown.
-        #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+        #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
         #[serde(tag = "name", content = "fields")]
         pub enum Reason {
             $(

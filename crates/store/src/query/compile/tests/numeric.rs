@@ -438,3 +438,243 @@ fn money_total_and_average_do_not_depend_on_input_order() {
     assert_eq!(no_rows["total"], 0);
     assert!(no_rows["mean"].is_null());
 }
+
+#[test]
+fn star_corrections_compile_and_select_the_intended_values() {
+    let fixture = fixture();
+    for (field, predicate) in [
+        ("repo:e*", r#"repo ^ "e""#),
+        ("cwd:/checkouts/e*", r#"glob(cwd, "/checkouts/e*") = true"#),
+        ("repo:e*t", r#"glob(repo, "e*t") = true"#),
+    ] {
+        let text = format!("sessions where {field} | sort by id");
+        let error = polylogue_query::parse(&text).unwrap_err();
+        let correction = error.suggestion().unwrap();
+        assert_eq!(
+            correction,
+            format!("sessions where {predicate} | sort by id")
+        );
+        assert_eq!(
+            rows(&fixture, correction)
+                .iter()
+                .map(|r| r["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["claude-code:a", "claude-code:b"]
+        );
+    }
+}
+
+#[test]
+fn star_corrections_find_what_the_natural_match_would() {
+    use crate::fixture::query_archives::call_block;
+    let mut fixture = WriterArchive::new();
+    for (name, title, command, path) in [
+        ("a", "Deploy the server", "Cargo test", "/src/Tide/a.rs"),
+        ("b", "Fix deploy", "just cargo", "/old/src/tide/b.rs"),
+        ("c", "Other work", "ls", "/tmp/c.rs"),
+    ] {
+        let id = format!("claude-code:{name}");
+        let mut session = session_of(&id);
+        session.title = Some(polylogue_model::Title {
+            text: title.into(),
+            source: polylogue_model::TitleSource::Generated,
+        });
+        let calls = message_in(
+            &id,
+            &format!("claude-code:message-{name}"),
+            Role::Assistant,
+            3000,
+            vec![
+                call_block(&format!("{name}-shell"), "Bash", Some(command), None),
+                call_block(&format!("{name}-edit"), "Edit", None, Some(path)),
+            ],
+        );
+        fixture.write_session(session, vec![calls]);
+    }
+    let ids = |text: &str| {
+        let mut ids: Vec<_> = rows(&fixture, text)
+            .iter()
+            .map(|row| row["id"].as_str().unwrap().to_owned())
+            .collect();
+        ids.sort();
+        ids
+    };
+    // One star at an end adds nothing to "contains", so the correction
+    // selects exactly the rows the field finds without the star.
+    for (star, plain, correction) in [
+        ("title:deploy*", "title:deploy", r#"title ~ "deploy""#),
+        ("title:*DEPLOY*", "title:DEPLOY", r#"title ~ "DEPLOY""#),
+        (
+            "path:/src/tide*",
+            "path:/src/tide",
+            r#"exists tool_calls(path ~ "/src/tide")"#,
+        ),
+    ] {
+        let error = polylogue_query::parse(&format!("sessions where {star}")).unwrap_err();
+        let query = format!("sessions where {correction}");
+        assert_eq!(error.suggestion(), Some(query.as_str()));
+        assert_eq!(ids(&query), ["claude-code:a", "claude-code:b"], "{query}");
+        assert_eq!(ids(&format!("sessions where {plain}")), ids(&query));
+    }
+    let error = polylogue_query::parse("sessions where tool:Ed*").unwrap_err();
+    let query = r#"sessions where exists tool_calls(tool ^ "Ed")"#;
+    assert_eq!(error.suggestion(), Some(query));
+    assert_eq!(
+        ids(query),
+        ["claude-code:a", "claude-code:b", "claude-code:c"]
+    );
+    let error = polylogue_query::parse("tool_calls where command:cargo*").unwrap_err();
+    let query = r#"tool_calls where command ~ "cargo""#;
+    assert_eq!(error.suggestion(), Some(query));
+    assert_eq!(rows(&fixture, query).len(), 2);
+}
+
+/// Conditions without a text value of their own, by the unit that declares
+/// them. A star in one is refused with the quoted literal and no query.
+const WITHOUT_A_VALUE: &[(&str, &str)] = &[
+    (
+        "sessions",
+        "action commit connected continued_by continues family issue link output parent pr root \
+         running seen_by similar since tag thinking until waiting",
+    ),
+    (
+        "messages",
+        "code_lang lang output seen_by similar since thinking until",
+    ),
+    ("blocks", "id seen_by since until"),
+    (
+        "tool_calls",
+        "child head_commit id input next output previous seen_by since until",
+    ),
+    ("events", "data seen_by since text until"),
+    (
+        "annotations",
+        "about applies basis_of links_to rests_on scope seen_by since until value",
+    ),
+    ("deliveries", "chat left_out recipient refs"),
+    ("session_links", "child parent"),
+    ("links", "page since until"),
+    ("pages", "shows since until"),
+    ("runs", "outcome since until"),
+    ("turns", "source_errors"),
+    ("intervals", "session"),
+    ("live_intervals", "session"),
+    ("processes", "session"),
+    ("feed", "after"),
+    ("alternates", "since until"),
+    ("queries", "since until"),
+    ("results", "since until"),
+    ("slots", "since until"),
+    ("import_jobs", "since until"),
+    ("documents", "since until"),
+];
+
+/// Units whose own field holds text where the session's is a condition.
+const OWN_VALUE: &[(&str, &str)] = &[
+    ("tool_calls", "path tool"),
+    ("files", "path"),
+    ("slots", "parent root"),
+    ("alternates", "root"),
+    ("pages", "root"),
+    ("annotations", "root"),
+];
+
+#[test]
+fn every_catalog_field_states_what_an_unquoted_star_does() {
+    use query_language::catalog::FieldKind as K;
+    let listed = |table: &[(&str, &str)], unit: &str, field: &str| {
+        table
+            .iter()
+            .any(|(name, fields)| *name == unit && fields.split_whitespace().any(|f| f == field))
+    };
+    let options = opts();
+    let catalog = polylogue_query::catalog::catalog(&options.bindings().origins);
+    let mut failures = Vec::new();
+    let mut corrected = 0;
+    for unit in &catalog.units {
+        for field in &unit.fields {
+            let name = field.name.as_str();
+            // The grammar reads these words as time bounds, a ranking or a
+            // reference before it looks for a field.
+            if matches!(name, "since" | "until" | "similar" | "query" | "answer") {
+                continue;
+            }
+            let (owner, own) = match name.split_once('.') {
+                Some(("session" | "parent" | "child" | "recipient", own)) => ("sessions", own),
+                Some(("message", own)) => ("messages", own),
+                Some(("call" | "next" | "previous", own)) => ("tool_calls", own),
+                _ => (unit.name.as_str(), name),
+            };
+            let related = matches!(name.split_once('.'), Some(("call" | "child", _)));
+            let of_session = !listed(OWN_VALUE, owner, own);
+            let through_calls = of_session && matches!(own, "tool" | "path");
+            let predicate = |star: &str| {
+                let inner = star.trim_matches('*');
+                match field.kind {
+                    _ if inner.contains('*') => format!("glob({name}, \"{star}\") = true"),
+                    K::Text | K::Substring | K::Words => format!("{name} ~ \"{inner}\""),
+                    K::Exact => format!("{name} ^ \"{inner}\""),
+                    _ => format!("glob({name}, \"{star}\") = true"),
+                }
+            };
+            for star in ["pre*", "pre*fix"] {
+                let input = format!("{} where {name}:{star}", unit.name);
+                let result = polylogue_query::parse::with_catalog(&input, &catalog);
+                let (ambiguous, suggestion) = match &result {
+                    Ok(_) => (false, None),
+                    Err(error) => (
+                        error.to_string().contains("is ambiguous"),
+                        error.suggestion(),
+                    ),
+                };
+                let text = field.values.is_empty()
+                    && matches!(
+                        field.kind,
+                        K::Text
+                            | K::Exact
+                            | K::Substring
+                            | K::Words
+                            | K::Subtree
+                            | K::Reference
+                            | K::Json
+                            | K::List(_)
+                    );
+                let expected = if !text {
+                    (false, None)
+                } else if unit.name == "sessions" && through_calls {
+                    let inner = predicate(star);
+                    (
+                        true,
+                        Some(format!("sessions where exists tool_calls({inner})")),
+                    )
+                } else if related
+                    || through_calls
+                    || matches!(field.kind, K::List(_))
+                    || listed(WITHOUT_A_VALUE, owner, own)
+                    || of_session && listed(WITHOUT_A_VALUE, "sessions", own)
+                {
+                    (true, None)
+                } else {
+                    (
+                        true,
+                        Some(format!("{} where {}", unit.name, predicate(star))),
+                    )
+                };
+                if text && (ambiguous, suggestion) != (expected.0, expected.1.as_deref())
+                    || !text && ambiguous
+                {
+                    failures.push(format!(
+                        "{input}: {ambiguous} {suggestion:?}, not {expected:?}"
+                    ));
+                } else if let Some(query) = &expected.1 {
+                    corrected += 1;
+                    if let Err(why) = compile(query, &options) {
+                        failures.push(format!("{input} -> {query}: {why}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert!(corrected > 0);
+}

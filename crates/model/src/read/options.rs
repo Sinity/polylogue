@@ -256,8 +256,7 @@ impl ShowKind {
 }
 
 /// How spawned sessions appear at their spawning call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpawnDisplay {
     Hidden,
     /// A delegation card with the call that reads the child.

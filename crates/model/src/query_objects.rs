@@ -261,7 +261,7 @@ pub struct QueryRunOutcome {
 
 /// The original beginning and any recorded completion of one execution.
 /// An absent completion is pending, not an empty successful result.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecordedRun {
     pub run: QueryRun,

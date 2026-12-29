@@ -861,6 +861,40 @@ fn json_mode_reports_a_failed_step_in_the_reply() {
 }
 
 #[test]
+fn read_tool_preserves_the_save_request_in_its_mcp_refusal() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut peer = Peer::initialized(&HomePaths::of(directory.path()));
+    let arguments = json!({"selection":"sessions", "steps":[{"verb":"save","name":"fixture"}]});
+    let reply = peer.request(json!({
+        "jsonrpc":"2.0", "id":2, "method":"tools/call",
+        "params":{"name":"polylogue_read", "arguments":{"arguments":arguments, "format":"json"}}
+    }));
+    let result = &reply["result"];
+    assert_eq!(result["isError"], true, "{reply}");
+    let answer = &result["structuredContent"];
+    assert_eq!(answer["outcome"], "error");
+    let error = &answer["error"];
+    assert_eq!(error["kind"], "refused");
+    assert_eq!(
+        error["message"],
+        "rows with these arguments needs polylogue_write"
+    );
+    assert_eq!(error["hint"], "call polylogue_write with the same request");
+    let corrected = &error["suggestion"]["request"];
+    assert_eq!(corrected["operation"], "rows");
+    assert_eq!(corrected["arguments"], arguments);
+    assert_eq!(corrected["format"], "json");
+    assert!(
+        corrected["request_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+    );
+    assert_eq!(answer["next"][0]["request"], *corrected);
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(text).unwrap(), *answer);
+}
+
+#[test]
 fn typed_acceptance_failure_answers_without_a_daemon() {
     let directory = tempfile::tempdir().unwrap();
     let archive = HomePaths::of(directory.path());

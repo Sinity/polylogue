@@ -118,6 +118,15 @@ pub(crate) struct TimeColumns {
 }
 
 impl TimeColumns {
+    pub(crate) fn read(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Self> {
+        use crate::row::Columns as _;
+        Ok(Self {
+            at: row.get(column)?,
+            until: row.get(column + 1)?,
+            precision: row.optional_name(column + 2)?,
+        })
+    }
+
     pub(crate) fn of(at: Option<Timestamp>, accuracy: polylogue_model::TimeAccuracy) -> Self {
         use polylogue_model::Precision;
         let Some(at) = at else {
