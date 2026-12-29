@@ -17,7 +17,7 @@ macro_rules! record {
         pub struct $name {$(pub $field: $ty),*}
     };
 }
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ClaimValue {
     Text(String),
@@ -264,7 +264,7 @@ pub enum Verdict {
     InsufficientEvidence,
 }
 record!(Ranking {ranking:Vec<Reference>});
-#[derive(Deserialize, schemars::JsonSchema)]
+#[derive(Deserialize)]
 #[serde(untagged)]
 enum VerdictWire {
     Name(String),
@@ -405,7 +405,7 @@ impl Setting {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum DecisionValue {
     Text(String),

@@ -203,7 +203,7 @@ impl<S> CopyRun<S> {
 
 /// Declarations and member observations can arrive in separate parse steps.
 /// For a native observation, the writer supplies the emitting reading.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CopyObservation {
     Source {
