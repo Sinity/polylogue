@@ -44,17 +44,17 @@ const DAY_MS: i64 = 86_400_000;
 /// The rows of one session.
 pub(crate) type Rows = Vec<Vec<Value>>;
 
-/// The rows of the session `?1`, from its messages.
+/// The rows of the session `?1`, from its messages. What a message counts
+/// for is computed before the rows are grouped: grouping them directly sorts
+/// each with its whole `attrs_json`, which in a long session writes megabytes
+/// of temporary file for every line added to it.
 pub(super) fn rows_sql() -> String {
     let band = PROMPT_BANDS.iter().rev().fold(String::new(), |sql, band| {
         format!("{sql} WHEN prompt > {band} THEN {band}")
     });
     let key = KEY.join(", ");
     format!(
-        "SELECT {key}, count(*), sum(input), sum(output), sum(cache_read), sum(cache_write),
-                sum(reasoning), sum(cache_write_long), sum(provider_cost_nusd), count(provider_cost_nusd)
-         FROM (SELECT *, CASE{band} ELSE 0 END AS prompt_band
-               FROM (SELECT CASE WHEN {boundary} THEN 2
+        "WITH response AS MATERIALIZED (SELECT CASE WHEN {boundary} THEN 2
                                  WHEN m.input_tokens IS NULL OR m.output_tokens IS NULL
                                    OR coalesce(m.cache_write_long_tokens, 0) > coalesce(m.cache_write_tokens, 0) THEN 1
                                  ELSE 0 END AS state,
@@ -72,7 +72,10 @@ pub(super) fn rows_sql() -> String {
                             m.provider_cost_nusd
                      FROM message m
                      WHERE m.session_pk = ?1 AND m.duplicate_of IS NULL
-                       AND m.role = 'assistant' AND m.written_by = 'model'))
+                       AND m.role = 'assistant' AND m.written_by = 'model')
+         SELECT {key}, count(*), sum(input), sum(output), sum(cache_read), sum(cache_write),
+                sum(reasoning), sum(cache_write_long), sum(provider_cost_nusd), count(provider_cost_nusd)
+         FROM (SELECT *, CASE{band} ELSE 0 END AS prompt_band FROM response)
          GROUP BY {key} ORDER BY {key}",
         boundary = session_sql::response_boundary_unknown("m"),
     )
