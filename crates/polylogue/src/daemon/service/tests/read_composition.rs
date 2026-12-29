@@ -9,6 +9,7 @@ use crate::operation::Caller;
 use crate::test_daemon::{Call, read_call};
 use polylogue_model::Reference;
 use polylogue_model::read::*;
+use polylogue_reading::ReadRequest;
 use polylogue_testkit::{ClaudeHome, Morrow, MorrowSet, read::Items, session};
 
 fn morrow() -> (Morrow, Runtime) {
@@ -28,13 +29,8 @@ fn captured(home: &ClaudeHome, chunk: u64) -> Runtime {
     crate::test_daemon::start_runtime(&home.root, config).unwrap()
 }
 
-fn request(
-    target: &str,
-    view: View,
-    delivery: ReadDelivery,
-    budget: ReadBudget,
-) -> polylogue_reading::ReadRequest {
-    polylogue_reading::ReadRequest {
+fn request(target: &str, view: View, delivery: ReadDelivery, budget: ReadBudget) -> ReadRequest {
+    ReadRequest {
         delivery,
         budget,
         format: if delivery == ReadDelivery::Page {
@@ -42,7 +38,7 @@ fn request(
         } else {
             Format::Jsonl
         },
-        ..polylogue_reading::ReadRequest::new(
+        ..ReadRequest::new(
             target,
             ReadOptions {
                 view,
@@ -125,28 +121,24 @@ fn delivered_records(
 }
 
 /// The items a stream of the reading sends, in order.
-fn streamed(d: &Daemon, target: &str, view: View) -> Vec<ReadItem> {
-    let records = stream_records(
-        d,
-        read_call(request(
-            target,
-            view,
-            ReadDelivery::Stream,
-            ReadBudget::Default,
-        )),
-    );
-    let mut items = Vec::new();
-    for record in records {
-        if let ReadRecord::Presentation { parts } = record {
-            for part in parts {
-                let ReadPart::Item(item) = part else {
-                    panic!("a streamed record holds an item")
-                };
-                items.push(item);
-            }
-        }
-    }
-    items
+fn stream_of(d: &Daemon, request: ReadRequest) -> Vec<ReadItem> {
+    let request = ReadRequest {
+        delivery: ReadDelivery::Stream,
+        format: Format::Jsonl,
+        ..request
+    };
+    stream_records(d, read_call(request))
+        .into_iter()
+        .filter_map(|record| match record {
+            ReadRecord::Presentation { parts } => Some(parts),
+            _ => None,
+        })
+        .flatten()
+        .map(|part| match part {
+            ReadPart::Item(item) => item,
+            other => panic!("a streamed record holds an item: {other:?}"),
+        })
+        .collect()
 }
 
 #[test]
@@ -156,7 +148,10 @@ fn stream_equals_concatenated_pages() {
     for n in 1..=8 {
         let target = Reference::Session(session(n)).to_string();
         for view in [View::Transcript, View::Dialogue, View::Context, View::Tree] {
-            let stream = streamed(d, &target, view);
+            let stream = stream_of(
+                d,
+                request(&target, view, ReadDelivery::Stream, ReadBudget::Default),
+            );
             assert!(!stream.is_empty(), "{target} {view}");
             // Small pages cut the reading in many places and items into
             // fragments; the default page is the common case.
@@ -561,12 +556,16 @@ fn zero_budget_splits_the_opening_card_and_can_resume_under_a_new_limit() {
     let (_archive, runtime) = morrow();
     let d = &runtime.daemon;
     let target = Reference::Session(session(1)).to_string();
-    let root = read_call(request(
+    let original = request(
         &target,
         View::Dialogue,
         ReadDelivery::Page,
-        ReadBudget::Tokens(0),
-    ));
+        ReadBudget::Default,
+    );
+    let root = read_call(ReadRequest {
+        budget: ReadBudget::Tokens(0),
+        ..original.clone()
+    });
     let caller = root.caller.clone();
     let first = page(d, root);
     assert!(first.document.footer.previous.is_none());
@@ -621,7 +620,7 @@ fn zero_budget_splits_the_opening_card_and_can_resume_under_a_new_limit() {
         );
         rest = page(d, Call::from_request(&next.request).caller(caller.clone()));
     }
-    assert_eq!(items.finish(), streamed(d, &target, View::Dialogue));
+    assert_eq!(items.finish(), stream_of(d, original));
 }
 
 /// Vectors belong to a directory's stored records. A stream, and a

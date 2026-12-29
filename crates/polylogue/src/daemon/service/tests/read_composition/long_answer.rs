@@ -1,5 +1,5 @@
 //! Native ChatGPT and Codex readings at the daemon's transfer and token bounds.
-use super::{captured, page, ready_page, request, stream_records, streamed};
+use super::{captured, page, ready_page, request, stream_of, stream_records};
 use crate::daemon::service::Daemon;
 use crate::test_daemon::{Call, read_call};
 use polylogue_model::read::*;
@@ -373,10 +373,14 @@ fn next_and_previous_pages_tile_a_text_of_any_length_under_any_limits() {
     for length in lengths {
         let conversation = format!("tile-{length}");
         let whole = dialogue(d, &conversation, ReadBudget::Unlimited);
-        let expected = streamed(
+        let expected = stream_of(
             d,
-            &format!("session:chatgpt:{conversation}"),
-            View::Dialogue,
+            request(
+                &format!("session:chatgpt:{conversation}"),
+                View::Dialogue,
+                ReadDelivery::Stream,
+                ReadBudget::Default,
+            ),
         );
         // A one-token page holds one word; it pages the short texts only.
         let budgets: &[ReadBudget] = if length <= 700 {
