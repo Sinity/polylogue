@@ -72,11 +72,9 @@ fn notice_rules_refuse_unsupported_fresh_within_instead_of_silently_interrupting
 fn signal_annotation_claims_never_supply_an_active_author_or_revision_epoch() {
     use polylogue_model::{Author, Origin};
     let config = signal_delivery::outlets::Outlets::default().configuration();
-    let expected = Definition {
-        family: "family".into(),
-        rule: serde_json::from_value(json!({"name":"waiting","query":"sessions","interrupt":true}))
-            .unwrap(),
-    };
+    let expected: shared_signals::Rule =
+        serde_json::from_value(json!({"name":"waiting","query":"sessions","interrupt":true}))
+            .unwrap();
     for author in [
         Author::Operator,
         Author::Script("unit".into()),
@@ -95,16 +93,6 @@ fn signal_annotation_claims_never_supply_an_active_author_or_revision_epoch() {
 fn signal_definition_uses_typed_fact_and_deployment_validation() {
     let config = signal_delivery::outlets::Outlets::default().configuration();
     let mut candidate = annotation(polylogue_model::Author::Operator);
-    assert_eq!(
-        definition(&candidate, &config).unwrap(),
-        Definition {
-            family: "family".into(),
-            rule: serde_json::from_value(
-                json!({"name":"waiting","query":"sessions","interrupt":true})
-            )
-            .unwrap(),
-        }
-    );
     candidate.fact.key = Some("different-name".into());
     assert_eq!(
         definition(&candidate, &config).unwrap_err(),
@@ -123,7 +111,6 @@ fn signal_definition_uses_typed_fact_and_deployment_validation() {
     assert_eq!(
         definition(&candidate, &with_command)
             .unwrap()
-            .rule
             .command
             .as_deref(),
         Some("unconfigured")
@@ -736,6 +723,71 @@ fn waiting_session_notifies_after_five_minutes_once() {
     );
     assert!(!fired[0].metadata.delivery.decision.interrupts());
     assert!(step(300_000).is_empty());
+}
+
+/// A held edit is visible under the same name but cannot replace the
+/// last confirmed policy, even when the evaluator starts again.
+#[test]
+fn a_watch_keeps_one_identity_across_held_and_confirmed_policy_changes() {
+    use crate::test_daemon::Call;
+    let mut fixture = crate::test_daemon::start("existing session");
+    fixture.pause_notices();
+    let d = &fixture.daemon;
+    let mut worker = evaluate::Worker::default();
+    let mut identity = None;
+    for (hold, held, revision) in [
+        ("1m", true, 0),
+        ("2m", false, 1),
+        ("3m", true, 1),
+        ("4m", false, 2),
+    ] {
+        let request = Call::new("rows", json!({
+            "selection":"sessions", "steps":[{"verb":"save","name":"policy-change","watch":true,"hold":hold}]
+        })).by_operator();
+        let request = if held {
+            request.channel(command_surface::Via::Daemon)
+        } else {
+            request
+        };
+        crate::test_answers::step(request.answer(d));
+        let before = load(d).unwrap().map(|c| c.identity().unwrap());
+        if hold == "3m" {
+            worker = evaluate::Worker::default();
+        }
+        let (_, deliveries) = worker.refresh(d, operation(d).unwrap()).unwrap();
+        assert!(deliveries.is_empty());
+        let status = d.notice_rules.lock().unwrap().clone();
+        let Some(NoticeRules::Observed {
+            rules,
+            held: separate,
+            unusable,
+        }) = status
+        else {
+            panic!("the evaluator did not report its rules")
+        };
+        let matching: Vec<_> = rules.iter().filter(|r| r.name == "policy-change").collect();
+        let [rule] = matching.as_slice() else {
+            panic!("{rules:?}")
+        };
+        let id = identity.get_or_insert_with(|| rule.id.clone());
+        assert_eq!(&rule.id, &*id);
+        assert_eq!(rule.held.is_some(), held, "{hold}: {rule:?}");
+        assert!(
+            !separate
+                .iter()
+                .any(|r| r.id.as_deref() == Some(id.as_str()))
+        );
+        assert!(!unusable.iter().any(|r| r.id == *id));
+        let after = load(d).unwrap();
+        if held {
+            assert_eq!(after.as_ref().map(|c| c.identity().unwrap()), before);
+        }
+        let active = after
+            .iter()
+            .flat_map(|c| &c.rules)
+            .find(|r| r.version.id == *id);
+        assert_eq!(active.map_or(0, |r| r.version.revision), revision, "{hold}");
+    }
 }
 
 #[test]

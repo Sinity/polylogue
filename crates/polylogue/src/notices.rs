@@ -19,16 +19,10 @@ use std::sync::Arc;
 /// A signal annotation validated into a rule for the evaluator. Validated
 /// content is distinct from an active evaluator revision: neither a stated
 /// historical author nor a local index counter grants activation.
-#[derive(Debug, Clone, PartialEq)]
-struct Definition {
-    family: String,
-    rule: shared_signals::Rule,
-}
-
 fn definition(
     annotation: &Annotation,
     configuration: &shared_signals::Configuration,
-) -> Result<Definition, String> {
+) -> Result<shared_signals::Rule, String> {
     if annotation.fact.kind != AnnotationKind::Signal {
         return Err("annotation is not a signal".into());
     }
@@ -37,10 +31,7 @@ fn definition(
         return Err("signal annotation has another value shape".into());
     };
     value.validate(configuration).map_err(|e| e.to_string())?;
-    Ok(Definition {
-        family: annotation.fact.root.clone(),
-        rule: *value,
-    })
+    Ok(*value)
 }
 
 pub fn duration(text: &str) -> Option<i64> {

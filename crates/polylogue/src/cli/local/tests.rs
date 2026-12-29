@@ -310,6 +310,42 @@ fn install_harness_dry_run_prints_every_file_and_writes_nothing() {
 }
 
 #[test]
+fn a_separately_managed_codex_server_does_not_hide_the_hooks_preview() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().join("home");
+    let startup = crate::config::Startup::for_test(
+        crate::test_daemon::engine_config(home.clone()),
+        &directory.path().join("archive"),
+    );
+    std::fs::create_dir_all(home.join(".codex")).unwrap();
+    std::fs::write(
+        home.join(".codex/config.toml"),
+        "[mcp_servers.polylogue]\ncommand = \"managed\"\n",
+    )
+    .unwrap();
+    let before = tree(&home);
+    let (exit, output) = run_install(&startup, &["codex", "--dry-run"]);
+    assert_ne!(exit, ExitCode::SUCCESS);
+    let preview: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    let files = preview["files"].as_array().unwrap();
+    let file = |role: &str| files.iter().find(|f| f["role"] == role).unwrap();
+    let hooks: serde_json::Value =
+        serde_json::from_str(file("hooks")["content"].as_str().unwrap()).unwrap();
+    assert!(hooks["hooks"]["SessionStart"].is_array());
+    assert!(
+        file("MCP server")["error"]
+            .as_str()
+            .unwrap()
+            .contains("outside Polylogue's block")
+    );
+    assert!(file("MCP server").get("content").is_none());
+    assert!(file("skill")["content"].is_string());
+    assert_eq!(tree(&home), before);
+    assert_ne!(run_install(&startup, &["codex"]).0, ExitCode::SUCCESS);
+    assert_eq!(tree(&home), before);
+}
+
+#[test]
 fn install_harness_writes_what_its_dry_run_printed_once_and_removes_it_exactly() {
     let directory = tempfile::tempdir().unwrap();
     let home = directory.path().join("home");
