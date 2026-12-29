@@ -137,6 +137,13 @@ fn a_pack_restores_later_writes_once_without_repeating_their_effects() {
     assert_eq!(paid, (140, vec![0, 0, 128, 63, 0, 0, 0, 0]));
     drop(db);
 
+    let db = polylogue_store::archive::open_write(&paths.authored_db(), 1).unwrap();
+    assert!(
+        db.execute("UPDATE line_step_receipt SET digest=zeroblob(32)", [])
+            .unwrap()
+            > 0
+    );
+    drop(db);
     // Every original blob is still readable. The pack cannot be called
     // complete once an outcome and its independent purchase are lost.
     for (path, table) in [
@@ -158,6 +165,11 @@ fn a_pack_restores_later_writes_once_without_repeating_their_effects() {
     assert_eq!(out.status.code(), Some(5), "{out:?}");
     let lost: polylogue_store::verify::Verification = serde_json::from_slice(&out.stdout).unwrap();
     assert!(!lost.recovery.unwrap().complete);
+    assert!(
+        lost.problems
+            .iter()
+            .any(|p| p.detail.contains("step receipt"))
+    );
     assert!(lost.problems.iter().any(|p| p.detail.contains("delivery")));
     assert!(lost.problems.iter().any(|p| p.subject == "provider_call"));
 }

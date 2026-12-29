@@ -87,12 +87,13 @@ pub fn restored(root: &Path, against: Option<&Path>) -> Result<Verification> {
                 schema.name(),
                 "missing archive file",
             );
+        } else if let Err(error) = crate::source::attach_readonly(&conn, &path, schema) {
+            found.problem(ProblemKind::Database, schema.name(), error.to_string());
         }
     }
     if !found.problems.is_empty() {
         return Ok(found);
     }
-    crate::source::attach(&conn, &paths, &ArchiveSchema::ALL)?;
     conn.execute_batch("BEGIN")?;
     let started = Instant::now();
     for file in crate::schema::ARCHIVE_FILES {
@@ -104,6 +105,9 @@ pub fn restored(root: &Path, against: Option<&Path>) -> Result<Verification> {
             file.schema.path(&paths).display().to_string(),
             &mut found,
         )?;
+        if found.databases.last().is_some_and(|db| db.result != ["ok"]) {
+            continue;
+        }
         schema_check(&conn, file, &mut found)?;
         if conn.scalar::<u32>(&format!("PRAGMA {name}.user_version"), [])? < file.version() {
             found.problem(
@@ -194,8 +198,18 @@ pub(super) fn records(
     paths: &HomePaths,
     found: &mut Verification,
 ) -> Result<BTreeMap<String, u64>> {
-    let metadata = crate::archive::metadata::read(paths)?
-        .ok_or_else(|| StoreError::stored_data("missing archive.json"))?;
+    let metadata = match crate::archive::metadata::read(paths) {
+        Ok(Some(metadata)) => metadata,
+        other => {
+            let reason = other.err().map_or_else(
+                || "missing archive identity".to_owned(),
+                |error| error.to_string(),
+            );
+            found.problem(ProblemKind::InvalidRecord, "archive.json", reason);
+            found.recovery = Some(Recovery::default());
+            return Ok(BTreeMap::new());
+        }
+    };
     if metadata.files.len() != ArchiveSchema::ALL.len()
         || metadata.mode != crate::archive::metadata::Mode::Standalone
     {
@@ -303,6 +317,26 @@ fn recorder_cut(
 fn authored(conn: &Connection, found: &mut Verification) {
     if let Err(error) = crate::authored_records::visit(conn, &mut |prepared| {
         crate::authored_records::validate(prepared)?;
+        if let Some(receipts) = &prepared.effect.line_receipts {
+            for &ordinal in receipts.steps.keys() {
+                let step = polylogue_model::authored::LineStep {
+                    line: prepared.request.id.clone(),
+                    ordinal,
+                };
+                if let Err(error) = crate::authored_records::lines::step(
+                    conn,
+                    &step,
+                    &prepared.request.machine,
+                    &prepared.request.authorship,
+                ) {
+                    found.problem(
+                        ProblemKind::InvalidRecord,
+                        step.request_id(),
+                        format!("invalid step receipt: {error}"),
+                    );
+                }
+            }
+        }
         for fact in &prepared.effect.annotations {
             if crate::annotations::get(conn, &fact.id)?.map(|a| a.fact)
                 != Some(crate::annotations::canonical_fact(fact)?)
@@ -449,12 +483,26 @@ fn kept_records(
             );
             continue;
         }
-        if row.get::<_, bool>(3)? && !crate::pack::resolved(conn, &record)? {
-            found.problem(
-                ProblemKind::InvalidRecord,
-                &id,
-                "conflicting pack record unavailable to readers",
-            );
+        if row.get::<_, bool>(3)? {
+            if !crate::pack::resolved(conn, &record)? {
+                found.problem(
+                    ProblemKind::InvalidRecord,
+                    &id,
+                    "conflicting pack record unavailable to readers",
+                );
+            }
+        } else if let Record::Entry(entry) = &record {
+            match crate::pack::readable(conn, blobs, entry) {
+                Ok(true) => {}
+                Ok(false) => found.problem(
+                    ProblemKind::Incomplete,
+                    &id,
+                    format!("input {} is retained only as a pack record", entry.input.id),
+                ),
+                Err(error) => {
+                    found.problem(ProblemKind::RevisionUnreadable, &id, error.to_string())
+                }
+            }
         }
         if matches!(record, Record::Body(_)) {
             recovery.bodies += 1;
@@ -601,6 +649,14 @@ fn compare(paths: &HomePaths, before: &HomePaths, found: &mut Verification) -> R
                 let equal = format!("n.\"{col}\" IS o.\"{col}\"");
                 same.push(match (table.as_str(), col.as_str()) {
                     ("notice_state", "body" | "commit_number") => continue,
+                    // Either half can arrive first. Never relax the shared
+                    // identity, binding or hash, or an already present half.
+                    ("query_run", "outcome" | "count" | "exact" | "finished_at" | "outcome_record") =>
+                        format!("(o.outcome_record IS NULL OR {equal})"),
+                    ("query_run", "query" | "query_reference" | "started_at" | "read_position" |
+                        "author" | "via" | "begin_record" | "commit_number") =>
+                        format!("(o.begin_record IS NULL OR {equal})"),
+                    ("container_member", "input") => format!("(o.input IS NULL OR {equal})"),
                     ("revision", "agreed") => format!("({equal} OR (o.agreed IS NULL AND n.agreed=1))"),
                     ("recorder", "sequence") | ("key_revision", "revision") | ("segment_file", "committed_length") => format!("n.{col} >= o.{col}"),
                     ("meta", "value") => format!("({equal} OR (o.key IN ('commit_number','capture_commit') AND CAST(n.value AS INTEGER)>=CAST(o.value AS INTEGER))

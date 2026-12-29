@@ -29,7 +29,7 @@ pub use records::{
     InputName, Made, Member, Order, PlaceSeen, ProviderCall, Query, QueryVector, Record, Request,
     Run, Step, StepBytes, Vector, VectorFailure,
 };
-pub(crate) use rows::{held_as_original, resolved};
+pub(crate) use rows::{held_as_original, readable, resolved};
 pub use writer::PackWriter;
 
 /// The manifest retained at admission, addressed by the pack ID.

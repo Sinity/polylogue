@@ -654,7 +654,25 @@ fn an_external_original_needs_its_whole_revision_even_when_split() {
 
 #[test]
 fn a_newer_cut_must_still_hold_the_earlier_values() {
+    use crate::query_objects::tests::{outcome, run, sample_object};
     let stored = two_inputs();
+    let object = sample_object("sessions");
+    let started = run(
+        &object,
+        "pending",
+        4,
+        polylogue_model::ReadPosition {
+            index_instance: "fixture".into(),
+            index: 1,
+            inputs: 1,
+            authored: 1,
+            queries: 1,
+        },
+    );
+    let writer = stored.writer.archive();
+    writer
+        .begin_query_run(vec![object], started.clone(), None)
+        .unwrap();
     stored.writer.flush().unwrap();
     let paths = stored.archive.paths();
     let before = tempfile::tempdir().unwrap();
@@ -667,6 +685,12 @@ fn a_newer_cut_must_still_hold_the_earlier_values() {
     }
     let check = || restored(paths.home(), Some(before.path())).unwrap();
     stored.store("later", 0, b"new evidence");
+    writer
+        .finish_query_run(outcome(&started, 3))
+        .unwrap()
+        .recv()
+        .unwrap()
+        .unwrap();
     let later = check();
     assert_eq!(later.problems, []);
     assert!(later.recovery.unwrap().complete);
@@ -676,4 +700,28 @@ fn a_newer_cut_must_still_hold_the_earlier_values() {
     assert!(!changed.recovery.as_ref().unwrap().complete);
     assert_eq!(kinds(&changed), [ProblemKind::Lost]);
     assert_eq!(changed.problems[0].subject, "inputs.input");
+}
+
+#[test]
+fn an_unreadable_catalogue_or_identity_is_an_incomplete_restore() {
+    for identity in [true, false] {
+        let home = tempfile::tempdir().unwrap();
+        let paths = crate::paths::HomePaths::of(home.path());
+        drop(Archive::open_or_create(home.path()).unwrap());
+        let target = if identity {
+            paths.archive_json()
+        } else {
+            paths.inputs_db()
+        };
+        std::fs::write(target, b"unreadable").unwrap();
+        let report = restored(home.path(), None).unwrap();
+        assert!(!report.recovery.as_ref().unwrap().complete);
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|problem| problem.subject == if identity { "archive.json" } else { "inputs" }),
+            "{report:?}"
+        );
+    }
 }

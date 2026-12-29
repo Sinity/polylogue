@@ -437,6 +437,45 @@ pub(super) fn basis_entry(
     }
 }
 
+/// A stored witness alone cannot substitute for the revision. The only
+/// bytes allowed without a revision are already covered by another reading.
+pub(crate) fn readable(conn: &Connection, blobs: &Blobs, entry: &Entry) -> Result<bool> {
+    entry.check("stored entry")?;
+    let input = &entry.input.id;
+    let Some(bytes) = entry.step.bytes() else {
+        let (Step::Seen { revision, .. } | Step::Gone { revision }) = &entry.step else {
+            unreachable!("a step without bytes is a look")
+        };
+        if revision_of(conn, input, revision)?.is_none() {
+            return Ok(kept(conn, revision)?.is_some());
+        }
+        return conn.exists("SELECT EXISTS(SELECT 1 FROM inputs.observation o
+            JOIN inputs.recorder r ON r.pk=o.recorder WHERE r.id=?1 AND o.sequence=?2 AND o.input=?3)",
+            params![entry.recorder,entry.sequence,input]);
+    };
+    let chain = if let Some(row) = revision_of(conn, input, &entry.id())? {
+        if row.length != number_in_range(bytes.length)? {
+            return Ok(false);
+        }
+        row.chain
+    } else {
+        let Some(start) = revision_of(conn, input, &bytes.chain)? else {
+            return Ok(false);
+        };
+        // A discarded tail can leave all its extents behind.
+        if !conn.exists(
+            "SELECT EXISTS(SELECT 1 FROM inputs.revision
+            WHERE input=?1 AND chain=?2 AND length>=?3)",
+            params![input, start.chain, number_in_range(bytes.length)?],
+        )? {
+            return Ok(false);
+        }
+        start.chain
+    };
+    let known = extents(conn, input, chain, bytes.offset, bytes.length)?;
+    same_bytes(blobs, &known, &bytes.extents)
+}
+
 /// Never erase the old pack's evidence. Its dispute ceases to be outstanding
 /// only when a witnessed version of precisely that statement was admitted.
 pub(crate) fn resolved(conn: &Connection, record: &Record) -> Result<bool> {

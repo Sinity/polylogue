@@ -274,3 +274,26 @@ fn repacking_from_the_original_makes_an_old_dispute_readable() {
         3
     );
 }
+
+#[test]
+fn the_pack_statement_cannot_replace_the_only_readable_continuation() {
+    let w = WriterArchive::new();
+    import(&w, "witnessed").unwrap();
+    let check = || crate::verify::restored(w.archive.paths().home(), None).unwrap();
+    assert!(check().recovery.unwrap().complete);
+    let db = crate::archive::open_write(&w.archive.paths().inputs_db(), 1).unwrap();
+    db.execute_batch(
+        "DELETE FROM observation WHERE sequence=2;
+                      DELETE FROM revision WHERE sequence=2",
+    )
+    .unwrap();
+    let broken = check();
+    assert!(!broken.recovery.as_ref().unwrap().complete);
+    assert!(
+        broken
+            .problems
+            .iter()
+            .any(|p| p.detail.contains("only as a pack record")),
+        "{broken:?}"
+    );
+}
