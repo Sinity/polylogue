@@ -74,7 +74,6 @@ const DEFERRED_INDEXES: &[&str] = &[
     "tool_call_failure_time",
     "tool_call_repo_command",
     "tool_call_result",
-    "tool_call_script",
     "tool_call_time",
 ];
 
