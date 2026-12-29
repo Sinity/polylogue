@@ -745,3 +745,54 @@ fn linked_session_under_readers() {
         ],
     );
 }
+
+/// Compare otherwise identical published appends with and without the
+/// admission index. The single-leaf tree moves only on a new minute.
+#[test]
+fn an_append_in_the_same_minute_writes_no_extra_index_pages() {
+    use crate::fixture::writer::{SourceStep, seen};
+    fn pages(index: bool, at: i64) -> (i64, i64) {
+        let w = WriterArchive::new();
+        let append = |from, time| {
+            w.store_step(SourceStep {
+                input: "busy",
+                format: "claude-code",
+                change: if from == 0 {
+                    Change::First
+                } else {
+                    Change::Appended { from }
+                },
+                observation: Some(seen("host", "/busy.jsonl", time)),
+                bytes: b"{}\n",
+                length: from + 3,
+            });
+        };
+        append(0, 60_001);
+        let db = rusqlite::Connection::open(w.archive.index_db()).unwrap();
+        if !index {
+            db.execute_batch("DROP INDEX capture_newest").unwrap();
+        }
+        let busy: i64 = db
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(busy, 0);
+        append(3, at);
+        let frames: i64 = db
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| r.get(1))
+            .unwrap();
+        assert!(frames > 0);
+        let minute = db
+            .query_row(
+                "SELECT seen_at FROM catch_up_order WHERE input='busy'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (frames, minute)
+    }
+    let baseline = pages(false, 119_999);
+    assert_eq!(pages(true, 119_999), baseline);
+    assert_eq!(baseline.1, 60_000);
+    let next = pages(false, 120_000);
+    assert_eq!(pages(true, 120_000), (next.0 + 1, 120_000));
+}

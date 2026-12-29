@@ -6,6 +6,7 @@
 //! [`parse_need`] judges each; nothing here decides by itself whether a chain
 //! is caught up.
 use super::*;
+use crate::stored_chains::DUE_SIDECAR;
 use polylogue_model::chain::{ChainFacts, ChainState, ParseNeed, parse_need};
 use std::os::unix::ffi::OsStringExt as _;
 use std::path::PathBuf;
@@ -86,17 +87,80 @@ impl Reader<'_> {
         Ok(inputs)
     }
 
-    /// The stored files of `origin` not parsed yet that name the session
-    /// `id`.
-    pub fn unparsed_naming(
+    /// The pending inputs of a session and of the sessions it inherits
+    /// from, each with whether the reading lacks bytes no parser has read. Only
+    /// an input that holds messages of a session identifies it: a catalog
+    /// (the Codex thread database) names sessions whose files are still
+    /// unread, and until one is read its name is the only hint. Attachment
+    /// metadata of the same import can still be due after the transcript.
+    pub fn pending_for_session(
         &self,
         contracts: &[ParserContract],
-        origin: &str,
-        id: &str,
-    ) -> Result<Vec<String>> {
-        let token = self.scope_token();
-        let files = crate::stored_chains::unparsed_naming(self.conn()?, contracts, origin, id)?;
-        token.check()?;
+        session: &SessionId,
+    ) -> Result<BTreeMap<String, bool>> {
+        let conn = self.conn()?;
+        let mut todo = vec![session.clone()];
+        let mut visited = HashSet::new();
+        let mut files = BTreeMap::new();
+        let lagging = crate::stored_chains::lagging(conn, contracts)?;
+        while let Some(id) = todo.pop() {
+            if !visited.insert(id.clone()) {
+                continue;
+            }
+            self.check()?;
+            let key = id.to_string();
+            let known: Vec<String> = conn.values(
+                "SELECT DISTINCT k.id FROM session_parse s JOIN input_key k ON k.pk = s.input_pk
+                 WHERE s.session_id = ?1 AND EXISTS (SELECT 1 FROM message_parse m
+                     WHERE m.session_id = s.session_id AND m.input_pk = s.input_pk)",
+                [&key],
+            )?;
+            if let Some(lagging) = &lagging {
+                let inputs = if known.is_empty() {
+                    crate::stored_chains::unparsed_naming(
+                        conn,
+                        lagging,
+                        id.origin().as_str(),
+                        id.native().as_str(),
+                    )?
+                } else {
+                    known.clone()
+                };
+                let mut pending = conn.prepare_cached(&format!(
+                    "SELECT c.input, max(c.grew OR NOT c.parsed) FROM json_each(?2) i
+                     CROSS JOIN stored_chain c ON c.input = i.value
+                     WHERE {} GROUP BY c.input",
+                    crate::stored_chains::ALIKE
+                ))?;
+                let rows = pending
+                    .query_map(params![lagging, serde_json::to_string(&inputs)?], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })?;
+                for row in rows {
+                    let (input, unread) = row?;
+                    // New lines of a parent follow what is inherited.
+                    files.insert(input, unread && (id == *session || known.is_empty()));
+                }
+            }
+            let assets: Vec<String> = conn.values(
+                &format!(
+                    "SELECT DISTINCT m.input FROM import_member m
+                     WHERE m.import_id IN (
+                        SELECT source.import_id FROM json_each(?1) i
+                        CROSS JOIN import_member source ON source.input = i.value)
+                       AND {DUE_SIDECAR}"
+                ),
+                params![serde_json::to_string(&known)?, crate::assets::RULES],
+            )?;
+            for asset in assets {
+                files.entry(asset).or_insert(false);
+            }
+            for (parent, _, _) in crate::lineage::inherited_prefixes(conn, &key)? {
+                if let Ok(parent) = SessionId::parse(&parent) {
+                    todo.push(parent);
+                }
+            }
+        }
         Ok(files)
     }
 
@@ -222,16 +286,14 @@ impl Reader<'_> {
             .collect::<Result<Vec<_>>>()?;
         // A later result can add a role to an input whose ordinary
         // interpretation is already complete. Seek only this page of inputs.
-        let mut roles = self.conn()?.prepare_cached(
+        let mut roles = self.conn()?.prepare_cached(&format!(
             "SELECT m.input,m.revision,m.sidecar,m.chain,m.length,w.observed_at,w.format
              FROM json_each(?1) ids CROSS JOIN import_member m ON m.input=ids.value
              JOIN catch_up_order w ON w.input=m.input
-             WHERE m.sidecar IS NOT NULL AND m.body_hash IS NOT NULL
-               AND NOT EXISTS(SELECT 1 FROM import_asset_sidecar s
-                  WHERE s.input=m.input AND s.revision=m.revision AND s.sidecar=m.sidecar AND s.version=?2)
+             WHERE {DUE_SIDECAR}
              GROUP BY m.input,m.revision,m.sidecar
              ORDER BY w.observed_at DESC,m.input DESC,m.revision DESC,m.sidecar"
-        )?;
+        ))?;
         let mut rows = roles.query(params![
             serde_json::to_string(selected)?,
             crate::assets::RULES

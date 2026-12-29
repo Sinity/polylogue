@@ -150,6 +150,12 @@ impl Engine {
         self.capture
             .retries
             .failures()
+            .chain(
+                self.capture
+                    .watcher
+                    .iter()
+                    .flat_map(|watch| watch.missing.failures()),
+            )
             .chain(self.catch_up.retries.failures())
             .chain(&self.loop_failure)
             .cloned()

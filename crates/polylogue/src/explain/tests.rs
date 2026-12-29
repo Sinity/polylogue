@@ -327,6 +327,22 @@ fn transforms_list_every_measure_with_its_help() {
 }
 
 #[test]
+fn help_for_a_unit_opens_its_field_catalog() {
+    let page = answer("tool_calls", None, Some(1000), None).unwrap();
+    assert_eq!(
+        page,
+        answer("fields", Some("tool_calls"), Some(1000), None).unwrap()
+    );
+    assert!(
+        page["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["name"] == "tool")
+    );
+}
+
+#[test]
 fn help_topics_print_declared_registries() {
     for (topic, expected) in [
         ("origins", "codex"),

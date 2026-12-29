@@ -57,6 +57,8 @@ pub struct Install {
     /// Print what would be written
     #[serde(default)]
     pub dry_run: bool,
+    /// Preview hooks for this harness version without running the harness (requires --dry-run)
+    pub harness_version: Option<String>,
     /// Add the MCP guidance to Claude Code, Codex or Gemini CLI global instructions
     #[serde(default)]
     pub instructions: bool,

@@ -72,7 +72,6 @@ impl Operation for Line {
         })
     }
     fn run(rows: Rows, call: &Call<'_>) -> Result<Answer<LineAnswer>, Failure> {
-        absent::await_named(&rows, call)?;
         let exact_send = rows
             .steps
             .iter()
@@ -138,6 +137,7 @@ impl Operation for Line {
             return Err(refused_pick());
         }
         check(&rows, &given)?;
+        absent::prioritize(&rows, &given, call)?;
         if picking(&rows) {
             match (&given, rows.steps.as_slice()) {
                 (LineSubject::None, [Step::Resume(step), Step::Pick(_)]) => {
@@ -1303,10 +1303,10 @@ fn not_indexed_yet(failure: Failure, named: &[Reference], call: &Call<'_>) -> Fa
     if !failure.is(Code::NotFound) || !named.iter().any(indexed) {
         return failure;
     }
-    let missing = call
-        .reader()
-        .and_then(|reader| Ok(call.daemon.missing(&reader)?));
-    let Ok(mut missing) = missing else {
+    let Ok(reader) = call.reader() else {
+        return failure;
+    };
+    let Ok(mut missing) = call.daemon.missing(&reader) else {
         return failure;
     };
     missing.retain(|item| {
@@ -1318,13 +1318,28 @@ fn not_indexed_yet(failure: Failure, named: &[Reference], call: &Call<'_>) -> Fa
                 | MissingKind::FoldersBeingChecked
         )
     });
-    if missing.is_empty() {
+    let mut reasons = Vec::new();
+    let sessions = named.iter().filter_map(Reference::session);
+    if let Ok(chains) = polylogue_engine::want::pending_ranges(&reader, sessions) {
+        for chain in chains {
+            let input = chain.path.as_deref().map_or_else(
+                || chain.input.to_owned(),
+                |path| path.to_string_lossy().into_owned(),
+            );
+            reasons.push(format!(
+                "pending candidate {input:?} chain {} bytes {}..{}",
+                chain.chain, chain.parse_from, chain.stored
+            ));
+        }
+    }
+    reasons.extend(sentences(&missing));
+    if reasons.is_empty() {
         return failure;
     }
     Failure::not_yet_available(format!(
         "{}: not in the index so far; {}",
         failure.error.message,
-        sentences(&missing).join("; ")
+        reasons.join("; ")
     ))
 }
 

@@ -56,7 +56,7 @@ struct Served {
     daemon: Option<daemon::Served>,
     _runtime: tempfile::TempDir,
     _copy: tempfile::TempDir,
-    _index: Option<tempfile::TempDir>,
+    index: Option<tempfile::TempDir>,
 }
 
 /// One call's answer and cost.
@@ -98,7 +98,7 @@ impl Served {
             daemon: None,
             _runtime: runtime,
             _copy: copy,
-            _index: index,
+            index,
         })
     }
 
@@ -143,6 +143,8 @@ impl Served {
     fn restart_cold(&mut self) -> Result<(), String> {
         self.stop()?;
         let mut pending = vec![self.client.archive.clone()];
+        // With --index-root the copy links to a directory of its own.
+        pending.extend(self.index.iter().map(|index| index.path().to_owned()));
         while let Some(directory) = pending.pop() {
             let entries =
                 fs::read_dir(&directory).map_err(|e| format!("{}: {e}", directory.display()))?;
@@ -295,10 +297,18 @@ fn status_content(status: &Value) -> Value {
             store.remove(process);
         }
     }
+    // Whether a source was walked or was quiet since belongs to the process.
+    let origins: Vec<_> = status["origins"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| row["sessions"] != 0)
+        .map(|row| json!([row["origin"], row["sessions"], row["newest_active"]]))
+        .collect();
     json!({
         "caught_up": status["caught_up"],
         "store": store,
-        "origins": status["origins"],
+        "origins": origins,
         "files": status["files"],
         "side_files": status["side_files"],
     })
@@ -465,6 +475,19 @@ fn fixed_probes() -> Vec<Probe> {
             "tool calls by tool",
             "search",
             &["tool_calls | group by tool | count"],
+        ),
+        // A rare tool over a long period and a common one over a short one.
+        same(
+            "calls by tool prefix in the last month",
+            "search",
+            &[
+                r#"tool_calls where glob(tool, "mcp__sinex*") = true since:30d | group by tool | count"#,
+            ],
+        ),
+        same(
+            "calls to a common tool in the last day",
+            "search",
+            &["tool_calls where tool:Bash since:1d | count"],
         ),
         same(
             "calls whose command holds a word",

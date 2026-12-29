@@ -233,6 +233,19 @@ pub fn discover(
 pub fn install(arguments: arguments::Install, call: &LocalCall<'_>) -> Result<ExitCode, ExitCode> {
     let json = call.parsed.json;
     let output = &mut std::io::stdout().lock();
+    if arguments.harness_version.is_some()
+        && (!arguments.dry_run
+            || arguments.remove
+            || arguments.instructions
+            || crate::hook::Harness::parse(&arguments.target).is_none())
+    {
+        return Ok(fail(
+            call.output,
+            json,
+            polylogue_model::Code::BadRequest,
+            "--harness-version requires install HARNESS --dry-run",
+        ));
+    }
     if arguments.target != "drive" || arguments.instructions {
         return Ok(install_with_output(
             &arguments,

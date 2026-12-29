@@ -494,6 +494,11 @@ fn an_index_from_before_the_status_totals_is_kept_and_counts_at_once() {
         crate::sql_functions::register(&conn).unwrap();
         conn.execute_batch("ALTER TABLE session RENAME COLUMN tool_counts TO tool_error_counts")
             .unwrap();
+        conn.execute_batch(
+            "DROP TRIGGER capture_minute; DROP INDEX capture_newest;
+            ALTER TABLE catch_up_order DROP COLUMN seen_at; DROP TRIGGER output_file_named;",
+        )
+        .unwrap();
         for (group, step) in [
             (
                 "capture_facts",
@@ -518,6 +523,20 @@ fn an_index_from_before_the_status_totals_is_kept_and_counts_at_once() {
 
     let index = archive.archive.paths().index_db();
     assert_eq!(Some(kept(&index)), before.take());
+    let started: (i64, bool) = crate::archive::open_read(&index)
+        .unwrap()
+        .query_row(
+            "SELECT count(seen_at), max(seen_at) = max(observed_at) / 60000 * 60000
+             FROM catch_up_order WHERE format='claude-code'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        started,
+        (1, true),
+        "only the newest input states an admission"
+    );
     let rows = kept(&index).0;
     assert!(rows[0] == 3 && rows[1..].iter().all(|n| *n > 0), "{rows:?}");
     let conn = crate::archive::open_read(&index).unwrap();

@@ -39,10 +39,10 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
     return { ...DEFAULT_SETTINGS, ...(await local.get({ settings: {} })).settings };
   }
 
-  // Recent problems, for the popup.
-  async function log(text) {
+  // The popup keeps the detail. Only the fixed summary goes to status.
+  async function log(text, summary) {
     const { problems } = await local.get({ problems: [] });
-    await local.set({ problems: [{ at: new Date().toISOString(), text }, ...problems].slice(0, PROBLEMS_KEPT) });
+    await local.set({ problems: [{ at: new Date().toISOString(), text, summary }, ...problems].slice(0, PROBLEMS_KEPT) });
   }
 
   let instancePromise = null;
@@ -121,7 +121,7 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
       const page = await askPage(chrome, tabId, { type: "page" }).catch(() => null);
       const text = error.status === 429 ? "the provider asked to wait" : String(error.code || error.message);
       await remember(provider, page?.info?.id, "failed", text, page?.info);
-      await log(`Capture on ${provider} failed: ${text}`);
+      await log(`Capture on ${provider} failed: ${text}`, "Capture failed");
       return null;
     } finally { capturing.delete(tabId); }
   }
@@ -327,15 +327,15 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
   }
 
   async function tick() {
-    const delivered = await capturer.deliver().catch((error) => { void log(`Captures could not be stored: ${error.message}`); });
-    await capturer.resumeFiles(delivered).catch((error) => log(`File retrieval: ${error.message}`));
+    const delivered = await capturer.deliver().catch((error) => { void log(`Captures could not be stored: ${error.message}`, "Captures could not be stored"); });
+    await capturer.resumeFiles(delivered).catch((error) => log(`File retrieval: ${error.message}`, "File retrieval failed"));
     if (await reloadForHostRevision().catch(async (error) => {
-      await log(`Extension could not reload: ${error.message}`);
+      await log(`Extension could not reload: ${error.message}`, "Extension could not reload");
       return false;
     })) return;
     await Promise.all([
-      importJob.step().catch((error) => log(`Provider import: ${error.message}`)),
-      chatActions.step().catch((error) => log(`Chat action: ${error.message}`)),
+      importJob.step().catch((error) => log(`Provider import: ${error.message}`, "Provider import failed")),
+      chatActions.step().catch((error) => log(`Chat action: ${error.message}`, "Chat action failed")),
     ]);
   }
 
@@ -465,7 +465,7 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
   });
   chrome.runtime.onInstalled.addListener(() => void wake("installed"));
   chrome.runtime.onStartup.addListener(() => void wake("started"));
-  if (revision) void refreshPageScripts().catch((error) => log(`Page scripts could not be refreshed: ${error.message}`));
+  if (revision) void refreshPageScripts().catch((error) => log(`Page scripts could not be refreshed: ${error.message}`, "Page scripts could not be refreshed"));
 
   return { capturer, outbox, tick, changed, captureTab, pageState, popup, pageHandlers, popupHandlers };
 }

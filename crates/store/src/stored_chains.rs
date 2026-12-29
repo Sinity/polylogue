@@ -253,7 +253,8 @@ pub(crate) fn file_counts(conn: &Connection, contracts: &[ParserContract]) -> Re
 }
 
 /// The rows of `stored_chain` alike with one of the totals that `?1` names.
-const ALIKE: &str = "(c.format, c.reads, c.refused, c.finished, c.parsed, c.parser_version,
+pub(crate) const ALIKE: &str =
+    "(c.format, c.reads, c.refused, c.finished, c.parsed, c.parser_version,
          c.failure, c.grew, c.waits) IN (
          SELECT value ->> 0, value ->> 1, value ->> 2, value ->> 3, value ->> 4,
              value ->> 5, value ->> 6, value ->> 7, value ->> 8 FROM json_each(?1))";
@@ -291,6 +292,13 @@ fn alike(
     })
 }
 
+/// The receiving role on import member m needs parsing under rules ?2.
+/// All three paths (startup, reader priority and dispatch) use this test.
+pub(crate) const DUE_SIDECAR: &str = "m.sidecar IS NOT NULL AND m.body_hash IS NOT NULL
+     AND NOT EXISTS (SELECT 1 FROM main.import_asset_sidecar s
+        WHERE s.input = m.input AND s.revision = m.revision
+          AND s.sidecar = m.sidecar AND s.version = ?2)";
+
 /// The inputs with a chain to parse under the parser `versions`, or with a
 /// role a later import declared for bytes already parsed, newest activity
 /// first. `None` while the table leaves chains out ([`unfollowed`]).
@@ -308,7 +316,7 @@ pub(crate) fn pending_inputs(
             version: version.clone(),
         })
         .collect();
-    let lagging = alike(conn, &contracts, |state| state.missing().is_some())?;
+    let lagging = lagging(conn, &contracts)?;
     let chains = if lagging.is_some() {
         format!("SELECT c.input FROM main.stored_chain c WHERE {ALIKE} UNION")
     } else {
@@ -318,10 +326,7 @@ pub(crate) fn pending_inputs(
         &format!(
             "SELECT p.input FROM ({chains}
                  SELECT m.input FROM main.import_member m
-                 WHERE m.sidecar IS NOT NULL AND m.body_hash IS NOT NULL
-                   AND NOT EXISTS (SELECT 1 FROM main.import_asset_sidecar s
-                       WHERE s.input = m.input AND s.revision = m.revision
-                         AND s.sidecar = m.sidecar AND s.version = ?2)) p
+                 WHERE {DUE_SIDECAR}) p
              LEFT JOIN main.catch_up_order w ON w.input = p.input
              ORDER BY w.observed_at DESC, p.input DESC"
         ),
@@ -330,35 +335,31 @@ pub(crate) fn pending_inputs(
     Ok(Some(inputs))
 }
 
-/// The files of `origin` still to parse under `contracts` whose name or path
-/// has the session's `id` in it. A file named after it goes before one that
-/// only lies in a directory of that name, as a subagent's does.
+/// The same pending states for the walk and for a foreground request.
+pub(crate) fn lagging(conn: &Connection, contracts: &[ParserContract]) -> Result<Option<String>> {
+    alike(conn, contracts, |state| state.missing().is_some())
+}
+
+/// Path hints for an identity with no parse yet. Prefer its own file
+/// to the files of subagents in the directory named after it.
 pub(crate) fn unparsed_naming(
     conn: &Connection,
-    contracts: &[ParserContract],
+    lagging: &str,
     origin: &str,
     id: &str,
 ) -> Result<Vec<String>> {
     use std::os::unix::ffi::OsStrExt as _;
-    let contracts: Vec<ParserContract> = contracts
-        .iter()
-        .filter(|contract| contract.origin() == origin)
-        .cloned()
-        .collect();
-    let Some(lagging) = alike(conn, &contracts, |state| state.missing().is_some())? else {
-        return Ok(Vec::new());
-    };
     let files = conn
         .prepare_cached(&format!(
             "SELECT input, path FROM (
                  SELECT c.input, (SELECT o.path_bytes FROM inputs.observation o
                      WHERE o.input = c.input AND o.path_bytes IS NOT NULL
                      ORDER BY o.number DESC LIMIT 1) AS path
-                 FROM (SELECT DISTINCT c.input FROM main.stored_chain c WHERE {ALIKE}) c)
+                 FROM (SELECT DISTINCT c.input FROM main.stored_chain c WHERE c.format = ?3 AND {ALIKE}) c)
              WHERE instr(input, ?2) > 0 OR instr(path, CAST(?2 AS BLOB)) > 0
              ORDER BY input"
         ))?
-        .query_map(rusqlite::params![lagging, id], |row| {
+        .query_map(rusqlite::params![lagging, id, origin], |row| {
             Ok((row.get(0)?, row.get(1)?))
         })?
         .collect::<rusqlite::Result<Vec<(String, Option<Vec<u8>>)>>>()?;

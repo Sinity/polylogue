@@ -39,7 +39,7 @@ pub(super) fn fused(brief: &BriefContext<'_, '_>, lists: &[List]) -> Vec<String>
     let mut query = lists[0].query().to_owned();
     for in_directory in [false, true] {
         for list in &lists[1..] {
-            if list.in_directory == in_directory {
+            if list.directory.is_some() == in_directory {
                 let stage = if in_directory { "fuse" } else { "union" };
                 query.push_str(&format!(" | {stage} ({})", list.query()));
             }
@@ -90,4 +90,130 @@ fn the_lists_of_the_example_rank_as_one_query_over_them() {
         }
     }
     assert!(found > 40, "{found} hits prove little");
+}
+
+/// Only the weaker message was written by a person or belongs here.
+/// It can fall outside the global prefix. Its directory was one of two
+/// recorded, and its neighbour's directory just shares a string prefix.
+#[test]
+fn the_human_and_local_lists_keep_hits_beyond_the_global_cut() {
+    let mut archive = WriterArchive::new();
+    let words = "wombat burrow lamp";
+    archive.write_session(
+        session_of("test:away", None, Some("/work/sunset"), Some(T0)),
+        (0..105)
+            .map(|i| {
+                said(
+                    "test:away",
+                    &format!("test:a{i:03}"),
+                    Role::Assistant,
+                    Some(T0 + i),
+                    vec![text(words)],
+                )
+            })
+            .collect(),
+    );
+    let mut local = session_of("test:near", None, Some("/work/sun/src"), Some(T0));
+    local.offer_cwd("/elsewhere");
+    archive.write_session(
+        local,
+        vec![said(
+            "test:near",
+            "test:prompt",
+            Role::User,
+            Some(T0 - 1),
+            vec![text("wombat burrow lamp and several extra words")],
+        )],
+    );
+    let pool = archive.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let context = fixture_context(Timestamp::from_unix_ms(T0).unwrap());
+    let brief = context_of(&reader, &context);
+    for directory in [None, Some("/work/sun")] {
+        // Global and one restriction, so the first place of each ties.
+        // The global winner is newer.
+        let lists = lists_of(words, directory);
+        let mut ranking = Ranking::default();
+        assert!(ranking.read(&brief, &lists[..2], None).unwrap().is_empty());
+        assert!(ranking.cut);
+        let ids: Vec<_> = ranking
+            .ranked()
+            .into_iter()
+            .map(|hit| hit.message)
+            .collect();
+        assert_eq!(ids.len(), 101);
+        assert_eq!(&ids[..2], ["test:a104", "test:prompt"]);
+    }
+}
+
+/// A cursor can end immediately after the human list of an omitted
+/// word. Every such prefix has the order of its own direct queries.
+#[test]
+fn complete_lists_keep_the_direct_order_and_spend_less_work() {
+    use polylogue_store::read::limit::ReadLimit;
+    let mut archive = WriterArchive::new();
+    for (name, dir, role, words) in [
+        (
+            "away",
+            "/work/sunset",
+            Role::Assistant,
+            "wombat burrow lamp den",
+        ),
+        ("human", "/work/sun", Role::User, "wombat burrow lamp"),
+        (
+            "other",
+            "/work/sun/src",
+            Role::Assistant,
+            "wombat burrow den",
+        ),
+    ] {
+        let session = format!("test:{name}");
+        archive.write_session(
+            session_of(&session, None, Some(dir), Some(T0)),
+            vec![said(
+                &session,
+                &format!("test:m-{name}"),
+                role,
+                Some(T0),
+                vec![text(words)],
+            )],
+        );
+    }
+    let pool = archive.reads().unwrap();
+    let context = fixture_context(Timestamp::from_unix_ms(T0).unwrap());
+    let lists = lists_of("wombat burrow lamp den", Some("/work/sun"));
+    let measure = |separate: bool| {
+        let limit = ReadLimit::without_deadline(Default::default()).with_statement_costs();
+        limit.scope(|| {
+            let reader = pool.reader().unwrap();
+            let brief = context_of(&reader, &context);
+            if separate {
+                for list in &lists {
+                    crate::daemon::query::recall_page(
+                        &reader,
+                        crate::daemon::query::QueryRequest {
+                            page_size: Some(super::super::search::lists::BEST_OF_EACH as u64),
+                            ..crate::daemon::query::QueryRequest::new(list.query(), context.clone())
+                        },
+                    )
+                    .unwrap();
+                }
+            } else {
+                assert_eq!(ranked(&brief, &lists).len(), 3);
+            }
+        });
+        limit.statement_steps()
+    };
+    let direct = measure(true);
+    let shared = measure(false);
+    assert!(
+        shared < direct,
+        "{shared} steps sharing rankings against {direct} independently"
+    );
+    let reader = pool.reader().unwrap();
+    let brief = context_of(&reader, &context);
+    for end in 1..=lists.len() {
+        let prefix = &lists[..end];
+        assert_eq!(ranked(&brief, prefix), fused(&brief, prefix), "{end} lists");
+    }
 }

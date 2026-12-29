@@ -441,3 +441,80 @@ fn repeating_a_prepared_page() {
         ],
     );
 }
+
+/// `size` answered calls of a common tool months ago, and one in the period.
+fn check_tool_period(size: u64, work: &mut Work, change: impl Fn(&mut String)) {
+    use crate::fixture::query_archives::call_block;
+    let session = |id: &str, calls: u64, from: i64| {
+        let said = |n: u64, role, block| {
+            let at = from + n as i64;
+            message_in(id, &format!("{id}-{n}"), role, at, vec![block])
+        };
+        let messages = (0..calls)
+            .flat_map(|n| {
+                let call = format!("{id}-call-{n}");
+                [
+                    said(
+                        2 * n,
+                        Role::Assistant,
+                        call_block(&call, "Bash", None, None),
+                    ),
+                    said(
+                        2 * n + 1,
+                        Role::User,
+                        result_block(&call, ToolOutcome::Ok, "ok"),
+                    ),
+                ]
+            })
+            .collect();
+        let id = polylogue_model::SessionId::parse(id).unwrap();
+        (
+            Session::new(id, polylogue_model::SessionKind::Main),
+            messages,
+        )
+    };
+    let mut fixture = WriterArchive::new();
+    fixture.write_many(vec![
+        session("test:old", size, LAST - 90 * 86_400_000),
+        session("test:new", 1, LAST - 1_000),
+    ]);
+    fixture.writer.summarize().unwrap();
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let selection = "tool_calls where tool:Bash since:2026-05-01 | count";
+    let mut program = crate::query::compile(selection, &options()).unwrap();
+    change(&mut program.statements.selected);
+    let (mut rows, steps) = work.measure(|| {
+        crate::fixture::steps(reader.conn().unwrap(), |_| {
+            reader.query_rows(&program).unwrap()
+        })
+    });
+    work.count(STEPS, steps);
+    for row in &mut rows {
+        present(&program, row).unwrap();
+    }
+    work.answer(&rows, &vec![serde_json::json!({"count": 1})]);
+}
+
+#[test]
+fn a_common_tool_over_a_short_period_leaves_its_history_alone() {
+    Family {
+        name: "query.tool_period",
+        size: "earlier calls of the tool",
+        costs: &[(STEPS, Growth::Constant)],
+    }
+    .check(
+        |size, work| check_tool_period(size, work, |_| {}),
+        &[Control {
+            name: "reads every session that ever used the tool",
+            fails: Fails::Grows(STEPS),
+            run: &|size, work| {
+                check_tool_period(size, work, |statement| {
+                    let condition = " AND NOT s.ended";
+                    assert!(statement.contains(condition));
+                    *statement = statement.replace(condition, "");
+                });
+            },
+        }],
+    );
+}

@@ -173,19 +173,20 @@ pub(crate) fn take_in_inputs(tx: &Connection, after: u64, through: u64) -> Resul
     // Aggregate repeated observations before looking up their input.
     // On the first pass there is no parsed export activity to rank.
     tx.prepare_cached(&format!(
-        "INSERT INTO catch_up_order(input, format, observed_at)
+        "INSERT INTO catch_up_order(input, format, observed_at, seen_at)
          SELECT t.input, i.origin,
-                coalesce(CASE WHEN EXISTS(SELECT 1 FROM parse_state) THEN {stated} END, t.at)
-         FROM (SELECT input, max(at) AS at FROM (
-                 SELECT input, {ACTIVITY_AT} AS at FROM inputs.observation
+                coalesce(CASE WHEN EXISTS(SELECT 1 FROM parse_state) THEN {stated} END, t.at), t.minute
+         FROM (SELECT input, max(at) AS at, max(seen) / 60000 * 60000 AS minute FROM (
+                 SELECT input, {ACTIVITY_AT} AS at, iif(kind = 'deleted', NULL, seen_at) AS seen
+                 FROM inputs.observation
                  WHERE commit_number > ?1 AND commit_number <= ?2
                  UNION ALL
-                 SELECT input, {ACTIVITY_AT} FROM inputs.revision
+                 SELECT input, {ACTIVITY_AT}, seen_at FROM inputs.revision
                  WHERE commit_number > ?1 AND commit_number <= ?2)
                GROUP BY input) t
          JOIN inputs.input i ON i.id = t.input
          WHERE true
-         ON CONFLICT(input) DO UPDATE SET format = excluded.format,
+         ON CONFLICT(input) DO UPDATE SET
              observed_at = CASE WHEN {stated_now} IS NOT NULL THEN excluded.observed_at
                                 WHEN excluded.observed_at IS NULL THEN observed_at
                                 WHEN observed_at IS NULL THEN excluded.observed_at

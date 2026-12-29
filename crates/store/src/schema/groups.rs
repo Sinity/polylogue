@@ -119,6 +119,7 @@ pub const GROUPS: &[Group] = &[
             include_str!("index/capture_facts/0001.sql"),
             include_str!("index/capture_facts/0002-side_file_totals.sql"),
             include_str!("index/capture_facts/0003-output_file_named.sql"),
+            include_str!("index/capture_facts/0004-admission.sql"),
         ],
         rule: CAPTURE_FACTS_VERSION,
         depends_on: &["parse"],

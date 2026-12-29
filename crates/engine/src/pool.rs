@@ -192,6 +192,11 @@ impl Pool {
         self.shared.submit(task);
     }
 
+    /// Work on `subject` that waits here goes at `rank` from now on.
+    pub(crate) fn raise(&self, subject: &str, rank: Rank) {
+        self.shared.raise(subject, rank);
+    }
+
     #[cfg(all(test, feature = "faults"))]
     pub(crate) fn idle(&self) -> bool {
         self.shared.idle()

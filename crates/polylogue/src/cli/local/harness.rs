@@ -197,6 +197,17 @@ pub(super) fn install(
     }
     // The harness runs at most once, and only for settings that are valid.
     let probed = std::cell::OnceCell::new();
+    if let Some(text) = &arguments.harness_version {
+        let version = crate::hook::HarnessVersion::parse(text)
+            .filter(|_| text.split_whitespace().count() == 1)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "expected a dotted harness version",
+                )
+            })?;
+        probed.set(Some(version)).expect("not probed yet");
+    }
     let version = || {
         probed
             .get_or_init(|| crate::hook::probe_version(harness, &client.programs))

@@ -1038,6 +1038,10 @@ fn pid_of(status: &Value) -> Option<u32> {
 pub fn product_counters(object: &Value) -> Vec<(String, f64)> {
     let mut counters = Vec::new();
     for (name, value) in object.as_object().into_iter().flatten() {
+        // An append run subtracts these counters at its two boundaries.
+        if name == "max_parse_wait_ms" {
+            continue;
+        }
         match value {
             Value::Number(n) => counters.extend(n.as_f64().map(|v| (name.clone(), v))),
             Value::Object(inner) => counters.extend(
@@ -1981,6 +1985,15 @@ pub fn run(
             restart["spent_getting_back"]["read_bytes"].as_f64(),
         );
     }
+    // The maximum across daemon lifetimes, including before a restart.
+    let max_wait = observations
+        .iter()
+        .filter_map(|o| o.status.as_ref()?["since_start"]["max_parse_wait_ms"].as_u64())
+        .max();
+    figures.time(
+        "max_parse_wait_seconds",
+        max_wait.map(|ms| ms as f64 / 1000.0),
+    );
     let reads = read_figures(&mut figures, &timings);
     let time_left = time_left_check(&observations, converged);
     for (point, check) in time_left["at"].as_object().into_iter().flatten() {

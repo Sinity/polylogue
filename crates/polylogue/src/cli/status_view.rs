@@ -1018,8 +1018,6 @@ fn pending(status: &Answer) -> Vec<String> {
 /// Observation time is on the capture clock. Indexed activity is a
 /// transcript time, not the commit time or a measure of processing delay.
 fn origin_activity(status: &Answer, view: &View<'_>) -> Vec<String> {
-    let observed = &status.loop_status.since_start.file_observations_ms;
-    let mut names: std::collections::BTreeSet<&str> = observed.keys().map(String::as_str).collect();
     let mut counts = std::collections::BTreeMap::<&str, Vec<String>>::new();
     if let Some(files) = &status.files {
         for row in &files.counts {
@@ -1035,40 +1033,30 @@ fn origin_activity(status: &Answer, view: &View<'_>) -> Vec<String> {
                 FileState::ReadAgain => "pending reparse",
                 FileState::NewLines => "pending new lines",
             };
-            if view.details || !matches!(row.state, FileState::Read | FileState::Side) {
-                names.insert(&row.origin);
-            }
             counts
                 .entry(&row.origin)
                 .or_default()
                 .push(format!("{} {label}", count_words(row.count)));
         }
     }
-    if view.details {
-        names.extend(status.origins.iter().map(|row| row.origin.as_str()));
-    }
-    if names.is_empty() {
+    if status.origins.is_empty() {
         return Vec::new();
     }
-    let mut lines = vec![
-        "File observations this run and indexed activity · provider history may be incomplete"
-            .into(),
-    ];
-    for name in names {
-        let seen = observed
-            .get(name)
-            .map(|ms| view.time(*ms))
-            .unwrap_or_else(|| "unknown".into());
-        let indexed = status
-            .origins
-            .iter()
-            .find(|row| row.origin == name)
-            .and_then(|row| row.newest_active)
-            .map(|at| view.time(at.unix_ms()))
-            .unwrap_or_else(|| "unknown".into());
+    let mut lines = vec!["Source coverage · provider history may be incomplete".into()];
+    for row in &status.origins {
+        let name = row.origin.as_str();
+        let time = |at: Option<polylogue_model::Timestamp>| {
+            at.map(|t| view.time(t.unix_ms()))
+                .unwrap_or_else(|| "unknown".into())
+        };
+        let reason = row
+            .reason
+            .as_deref()
+            .map(|r| format!(" ({})", clean(r)))
+            .unwrap_or_default();
         lines.push(format!(
-            "  {} · observed {seen} · indexed activity {indexed}",
-            clean(name)
+            "  {} · {}{reason} · observed {} · indexed activity {} · {} files · {} sessions · {} unrecognized",
+            clean(name), row.state, time(row.newest), time(row.newest_active), count_words(row.files), count_words(row.sessions), count_words(row.unrecognized)
         ));
         if let Some(parts) = counts.get(name) {
             lines.push(view.dim(&format!("    {}", parts.join(" · "))));
@@ -1123,10 +1111,30 @@ fn sources(status: &Answer, view: &View<'_>) -> Vec<String> {
                 line.push_str(" (differs from daemon)");
             }
         }
-        if let Some(count) = contact.problems {
-            line.push_str(&format!(" · recent problems: {count}"));
-        }
         lines.push(line);
+        if let Some(installed) = &contact.installed_version {
+            let comparison = format!(
+                "installed {} · latest capture {}",
+                clean(installed),
+                contact
+                    .capture_version
+                    .as_deref()
+                    .map(clean)
+                    .unwrap_or_else(|| "unknown".into())
+            );
+            lines.push(if contact.version_mismatch == Some(true) {
+                view.warning(&format!("  Extension version mismatch · {comparison}"))
+            } else {
+                format!("  {comparison}")
+            });
+        }
+        for problem in &contact.problems {
+            lines.push(format!(
+                "  {} · {}",
+                view.time(problem.at.unix_ms()),
+                clean(&problem.text)
+            ));
+        }
     }
     if let Some(source) = &status.sources {
         if !source.watching {
@@ -1240,7 +1248,15 @@ fn sources(status: &Answer, view: &View<'_>) -> Vec<String> {
                             clean(&entry.pattern),
                             clean(reason)
                         ),
-                        _ => format!("{} {}", count_words(entry.files), clean(&entry.pattern)),
+                        _ => {
+                            let example = entry.example.as_deref().filter(|e| *e != entry.pattern);
+                            format!(
+                                "{} {}{}",
+                                count_words(entry.files),
+                                clean(&entry.pattern),
+                                example.map_or(String::new(), |e| format!(" ({})", clean(e)))
+                            )
+                        }
                     })
                     .collect();
                 if !each.is_empty() {
@@ -1445,6 +1461,12 @@ fn counters(status: &Answer, now_ms: i64) -> Vec<String> {
     }
     if counters.writer.messages > 0 || counters.writer.statements > 0 {
         lines.push(format!("index writer {}", counters.writer));
+    }
+    if let Some(ms) = status.loop_status.since_start.max_parse_wait_ms {
+        lines.push(format!(
+            "longest completed parse wait {}",
+            duration(ms, polylogue_render::DurationUnit::Second)
+        ));
     }
     if let Some(wait) = &status.loop_status.parse_wait {
         let ms = u64::try_from(now_ms.saturating_sub(wait.since.unix_ms())).unwrap_or_default();

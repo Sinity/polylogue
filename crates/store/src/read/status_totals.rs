@@ -52,17 +52,6 @@ pub struct SideFiles {
     pub in_sessions: u64,
 }
 
-/// One origin's sessions and its newest activity, for status.
-#[derive(
-    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
-)]
-pub struct OriginSessions {
-    pub origin: String,
-    pub sessions: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub newest_active: Option<polylogue_model::Timestamp>,
-}
-
 impl Reader<'_> {
     /// Side files by origin and kind, with the count linked to sessions.
     pub fn side_files(&self) -> Result<Vec<SideFiles>> {
@@ -77,27 +66,6 @@ impl Reader<'_> {
                 kind: row.get(1)?,
                 count: u64::try_from(row.get::<_, i64>(2)?).unwrap_or(0),
                 in_sessions: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    /// Each origin's sessions with a transcript and its newest activity.
-    pub fn origin_sessions(&self) -> Result<Vec<OriginSessions>> {
-        let conn = self.conn()?;
-        let mut statement = conn.prepare_cached(
-            "SELECT t.origin, t.transcripts,
-                    (SELECT max(s.last_active_at) FROM main.session s INDEXED BY session_origin_activity
-                      WHERE s.origin = t.origin AND s.has_transcript = 1)
-               FROM main.session_totals t WHERE t.transcripts > 0 ORDER BY t.origin",
-        )?;
-        let rows = statement.query_map([], |row| {
-            Ok(OriginSessions {
-                origin: row.get(0)?,
-                sessions: row.get(1)?,
-                newest_active: row
-                    .get::<_, Option<i64>>(2)?
-                    .and_then(polylogue_model::Timestamp::from_unix_ms),
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)

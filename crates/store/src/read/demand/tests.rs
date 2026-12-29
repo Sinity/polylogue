@@ -1,0 +1,140 @@
+use super::*;
+use crate::fixture::options::query_options;
+use crate::fixture::writer::{SourceStep, WriterArchive, checkout, prompt_in, seen, sid};
+use polylogue_model::SessionKind;
+
+// 2026-01-01 at UTC midnight.
+const YEAR: i64 = 1_767_225_600_000;
+const DAY: i64 = 86_400_000;
+
+fn contract(version: &str) -> [ParserContract; 1] {
+    [ParserContract::Expected {
+        origin: "claude-code".into(),
+        version: version.into(),
+    }]
+}
+
+fn pending(reader: &Reader<'_>, query: &str, version: &str) -> Vec<String> {
+    let options = query_options("2026-01-20T12:00:00Z", "UTC", 0, &["claude-code"]);
+    let plan = reader.prepare_query_plan(query, &options).unwrap();
+    reader
+        .pending_for_query(&contract(version), &plan.bound(&options).unwrap())
+        .unwrap()
+}
+
+/// Codex's thread database names a session, its directory and nothing of
+/// what was said. It is read first, being the newest file.
+#[test]
+fn a_session_a_catalog_names_still_brings_its_own_file_forward() {
+    let mut archive = WriterArchive::new();
+    archive.directories.push(checkout(
+        "/tree/code",
+        Some("https://github.com/acme/morrow.git"),
+        &[],
+    ));
+    let mut session = Session::new(sid("old-thread"), SessionKind::Main);
+    session.offer_cwd("/tree/code");
+    archive.write_from("catalog", session, vec![]);
+    archive.store_steps(vec![SourceStep {
+        input: "codex:rollout:old-thread@host",
+        format: "claude-code",
+        change: crate::Change::First,
+        observation: Some(seen("host", "/rollouts/old-thread.jsonl", YEAR)),
+        bytes: b"{}\n",
+        length: 3,
+    }]);
+    let pool = archive.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let own = "codex:rollout:old-thread@host".to_owned();
+    assert_eq!(
+        reader
+            .pending_for_session(&contract("synthetic=1"), &sid("old-thread"))
+            .unwrap(),
+        BTreeMap::from([(own.clone(), true)])
+    );
+    assert_eq!(pending(&reader, "error repo:morrow", "synthetic=1"), [own]);
+}
+
+#[test]
+fn the_checkout_identifies_an_opaque_input_only_while_it_needs_work() {
+    let mut archive = WriterArchive::new();
+    archive.directories.push(checkout(
+        "/tree/code",
+        Some("https://github.com/acme/morrow.git"),
+        &[],
+    ));
+    let mut session = Session::new(sid("opaque"), SessionKind::Main);
+    session.offer_cwd("/tree/code");
+    archive.write_from(
+        "opaque-source",
+        session,
+        vec![prompt_in("claude-code:opaque", "claude-code:prompt", YEAR)],
+    );
+    let pool = archive.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    for query in ["error repo:morrow", "sessions where project:/tree/code"] {
+        assert_eq!(pending(&reader, query, "new-parser"), ["opaque-source"]);
+        assert!(pending(&reader, query, "synthetic=1").is_empty());
+    }
+    // Its rows can be read, so a reader has nothing to wait for.
+    assert_eq!(
+        reader
+            .pending_for_session(&contract("new-parser"), &sid("opaque"))
+            .unwrap(),
+        BTreeMap::from([("opaque-source".to_owned(), false)])
+    );
+    for query in [
+        "sessions where NOT repo:morrow",
+        "sessions where repo:morrow OR repo:other",
+        "sessions where repo:other",
+    ] {
+        assert!(pending(&reader, query, "new-parser").is_empty());
+    }
+}
+
+#[test]
+fn a_period_brings_forward_its_newest_unread_files_and_no_page_of_read_ones() {
+    let archive = WriterArchive::new();
+    let inputs: Vec<_> = (0..200).map(|day| format!("input-{day:03}")).collect();
+    archive.store_steps(
+        inputs
+            .iter()
+            .enumerate()
+            .map(|(day, input)| SourceStep {
+                input,
+                format: "claude-code",
+                change: crate::Change::First,
+                observation: Some(seen(
+                    "host",
+                    &format!("/projects/{day}/chat.jsonl"),
+                    YEAR + day as i64 * DAY / 100,
+                )),
+                bytes: b"{}\n",
+                length: 3,
+            })
+            .collect(),
+    );
+    let first_day = "error since:2026-01-01 until:2026-01-02";
+    let pool = archive.reads().unwrap();
+    assert_eq!(
+        pending(&pool.reader().unwrap(), first_day, "new-parser"),
+        (0..8)
+            .map(|n| format!("input-{:03}", 199 - n))
+            .collect::<Vec<_>>()
+    );
+    // Read all but the oldest of the period.
+    crate::archive::open_write(&archive.archive.index_db(), 1)
+        .unwrap()
+        .execute(
+            "UPDATE stored_chain SET parsed = 1, parser_version = 'new-parser', parsed_to = 3,
+             seen_to = 3 WHERE input > 'input-000'",
+            [],
+        )
+        .unwrap();
+    let reader = pool.reader().unwrap();
+    assert_eq!(pending(&reader, first_day, "new-parser"), ["input-000"]);
+    // Catch-up's own order serves these.
+    for query in ["sessions", "error since:2026-01-01", "sessions | count"] {
+        assert!(pending(&reader, query, "new-parser").is_empty());
+    }
+}

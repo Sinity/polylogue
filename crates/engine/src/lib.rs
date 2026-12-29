@@ -461,14 +461,16 @@ pub struct Report {
     /// Source files looked at.
     pub inputs_seen: u64,
     pub inputs_changed: u64,
-    /// Latest observation time of a file whose write the archive acknowledged
-    /// in this interval. Acknowledgement can cover just a prefix.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub file_observations_ms: std::collections::BTreeMap<String, i64>,
     /// Bytes read from input files and stored chains (captured bytes plus parsed bytes).
     pub bytes_read: u64,
     #[serde(default, skip_serializing_if = "CaptureTimes::is_empty")]
     pub file_capture: CaptureTimes,
+    /// Longest wait from discovery through successful parse publication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_parse_wait_ms: Option<u64>,
+    /// Prefix bytes compared on each source, including comparisons that failed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub prefix_bytes_by_origin: BTreeMap<String, u64>,
     /// Bytes added to the archive: a blob or chunk it already held counts
     /// nothing.
     pub bytes_stored: u64,
@@ -502,14 +504,6 @@ pub struct Report {
 }
 
 impl Report {
-    fn observed_file(&mut self, origin: &str, at: i64) {
-        let latest = self
-            .file_observations_ms
-            .entry(origin.to_owned())
-            .or_insert(at);
-        *latest = (*latest).max(at);
-    }
-
     /// Adds what was done later; unreadable roots and errors accumulate.
     /// Phases describe one report and are not added.
     pub fn add(&mut self, next: Report) {
@@ -518,11 +512,12 @@ impl Report {
         self.full_scans += next.full_scans;
         self.inputs_seen += next.inputs_seen;
         self.inputs_changed += next.inputs_changed;
-        for (origin, at) in next.file_observations_ms {
-            self.observed_file(&origin, at);
-        }
         self.bytes_read += next.bytes_read;
         self.file_capture.add(next.file_capture);
+        self.max_parse_wait_ms = self.max_parse_wait_ms.max(next.max_parse_wait_ms);
+        for (origin, bytes) in next.prefix_bytes_by_origin {
+            *self.prefix_bytes_by_origin.entry(origin).or_default() += bytes;
+        }
         self.bytes_stored += next.bytes_stored;
         self.segment_syncs += next.segment_syncs;
         self.segment_bytes_written += next.segment_bytes_written;

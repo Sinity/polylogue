@@ -1860,7 +1860,7 @@ fn later_checks_of_the_folders_are_not_missing_work_once_the_first_ended() {
 #[test]
 fn the_daemon_s_own_counters_are_flattened_into_figures() {
     let counters = cold::product_counters(
-        &json!({"bytes_stored": 10, "capture_pending": false, "archive_write": {"blob_append_seconds": 1.5, "x": "y"}}),
+        &json!({"bytes_stored": 10, "max_parse_wait_ms": 335, "capture_pending": false, "archive_write": {"blob_append_seconds": 1.5, "x": "y"}}),
     );
     assert_eq!(
         counters,

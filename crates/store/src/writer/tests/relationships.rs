@@ -334,7 +334,7 @@ fn status_totals_subtract_overlapping_hides_once_until_the_last_withdrawal() {
     let b = w.restore_note("hidden", None, None, target);
     let hidden = pool.reader().unwrap();
     assert_eq!(counts(&hidden), (1, 1, 1, 0));
-    assert_eq!(hidden.origin_sessions().unwrap()[0].sessions, 2);
+    assert_eq!(hidden.sources(&[], 0).unwrap()[0].sessions, 2);
     assert_eq!(counts(&before), (2, 2, 3, 1));
     drop(before);
     let withdraw = |id: String| {
@@ -376,7 +376,13 @@ fn status_totals_retraction_still_publishes_removed_sessions_in_the_feed() {
         .unwrap();
     let after = pool.reader().unwrap();
     assert_eq!(after.status().unwrap().sessions_physical, 0);
-    assert!(after.origin_sessions().unwrap().is_empty());
+    assert!(
+        after
+            .sources(&[], 0)
+            .unwrap()
+            .iter()
+            .all(|row| row.sessions == 0)
+    );
     let mut options =
         crate::fixture::options::query_options("2026-01-01T00:00:00Z", "UTC", 0, &["claude-code"]);
     options.fields = vec!["kind".into(), "ref".into()];

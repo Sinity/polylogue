@@ -133,6 +133,7 @@ fn readme_examples_run_against_morrow() {
             "polylogue chrono",
             "polylogue @1 read",
             "polylogue @1 note 'chrono parsing fixed' --as decision",
+            "polylogue sources",
         ]
     );
     let temp = tempfile::tempdir().unwrap();
@@ -206,6 +207,10 @@ fn readme_examples_run_against_morrow() {
 
     // The note lands on row 1 as the operator's decision.
     terminal.run(&env, &examples[6]);
+    let sources = terminal.run(&env, &examples[7]);
+    for origin in ["claude-code", "codex", "chatgpt", "claude-ai"] {
+        assert!(sources.contains(origin), "{sources}");
+    }
     // Beside the decision the tour recorded on session #2.
     let mut written: Vec<_> = super::cli::query_rows(&env, &["--json", "annotations"])["rows"]
         .as_array()

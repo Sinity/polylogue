@@ -414,6 +414,12 @@ fn a_new_archive_shows_files_newest_first_whatever_tool_wrote_them() {
             .unwrap()
             .root_pending
     );
+    assert_eq!(
+        polylogue_engine::want::missing(&reader, &codex_new)
+            .unwrap()
+            .len(),
+        1
+    );
     let position = reader.read_position().unwrap();
     drop(reader);
     let tree = crate::test_answers::read(

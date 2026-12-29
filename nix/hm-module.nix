@@ -58,7 +58,11 @@ let
   harnessFragments = lib.genAttrs deployment.harnessNames (
     harness:
     generated "polylogue-${harness}-fragment.json" ''
-      ${lib.escapeShellArg program} --json install ${harness} --dry-run \
+      ${lib.escapeShellArg program} --json install ${harness} ${
+        lib.optionalString (builtins.hasAttr harness cfg.harnessVersions) (
+          "--harness-version " + lib.escapeShellArg cfg.harnessVersions.${harness}
+        )
+      } --dry-run \
         | jq --arg home "$HOME/" '[.files[] | .path |= ltrimstr($home)]' > "$out"
     ''
   );
@@ -92,6 +96,15 @@ in
       defaultText = lib.literalMD "one compiled command per archive";
       description = "Each archive's command: one compiled exec of the package's binary with the archive's configuration.";
     };
+    harnessVersions = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.strMatching "[0-9]+([.][0-9]+)+");
+      default = { };
+      example = {
+        codex = "0.179.0";
+        claude-code = "2.1.355";
+      };
+      description = "Minimum installed versions for version-gated hook events in harnessFragments.";
+    };
     harnessFragments = lib.mkOption {
       type = lib.types.attrsOf lib.types.package;
       readOnly = true;
@@ -101,7 +114,7 @@ in
         Per harness, the files `polylogue install HARNESS --dry-run` prints for an empty home, as
         a JSON list of `path` (relative to the home), `role` and `content`. A host that manages the
         harness's files includes these bytes rather than writing its own. Version-gated hook events
-        need the harness's version, which the build does not have: running the installer adds them.
+        are included for the versions declared in harnessVersions.
       '';
     };
     skill = lib.mkOption {

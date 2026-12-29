@@ -161,6 +161,20 @@ fn a_daemon_over_an_index_from_another_format_says_it_rebuilds_until_it_has() {
         );
         assert!(failure.retryable, "{failure:?}");
         assert!(failure.message.ends_with(sentence), "{failure:?}");
+        if selection.ends_with("older-b") {
+            let bytes =
+                polylogue_testkit::claude_user("older-b-1", "older-b", "harbour lantern").len();
+            assert!(failure.message.contains("older-b.jsonl"), "{failure:?}");
+            assert!(
+                failure.message.contains(&format!("bytes 0..{bytes};")),
+                "{failure:?}"
+            );
+        } else {
+            assert!(
+                !failure.message.contains("pending candidate"),
+                "{failure:?}"
+            );
+        }
     }
     let absent = named("page:no-such-page", read.clone());
     assert_eq!(

@@ -902,7 +902,7 @@ impl Delivery<'_> {
             let id = polylogue_model::SessionId::parse(session).expect("a session ID");
             let files = home.read(|reader| polylogue_engine::want::missing(reader, &id));
             let wants = polylogue_engine::want::Wants::default();
-            let want = wants.ask(&id, files, |message| {
+            let want = wants.ask(files.into_keys().collect(), |message| {
                 inbox.send(message).expect("the loop runs");
             });
             soon(session, &|| shown(session) > 0);

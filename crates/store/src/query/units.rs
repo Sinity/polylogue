@@ -609,6 +609,22 @@ fn attachments_from(a: &Aliases) -> String {
     ))
 }
 
+fn sources_from(a: &Aliases) -> String {
+    format!(
+        "({}) {}",
+        crate::read::sources::rows("pl_source_roots()"),
+        a.row
+    )
+}
+
+pub(crate) fn source_state(a: &Aliases, now: i64) -> String {
+    a.expand(&crate::read::sources::state(&now.to_string()))
+}
+
+pub(crate) fn source_reason(a: &Aliases, now: i64) -> String {
+    a.expand(&crate::read::sources::reason(&now.to_string()))
+}
+
 fn intervals_from(a: &Aliases) -> String {
     format!(
         "session_interval {r} JOIN session {s} ON {s}.pk={r}.session_pk AND {}",

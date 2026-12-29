@@ -115,16 +115,15 @@ impl Location {
         }
     }
 
-    /// Whether the end of the stored bytes is enough to tell that a file of
-    /// `size` bytes, grown on its inode, was appended to. Reading a long
-    /// file whole for each line added to it costs the square of its length,
-    /// so that is done again only once it has grown by a share.
+    /// Whether a provisional append can wait for a whole comparison.
+    /// A matching end does not prove that earlier bytes stayed intact.
+    /// Round growth up to the first byte that reaches the threshold.
     fn compared_enough(&self, size: u64, growth: u64) -> bool {
         size > LONG_READ_BYTES
             && !self.due
             && self
                 .compared
-                .is_some_and(|compared| size - compared.min(size) < compared / growth)
+                .is_some_and(|compared| size.saturating_sub(compared) < compared.div_ceil(growth))
     }
 
     /// Whether the file found with the facts `now` is the one last seen, and
@@ -528,11 +527,12 @@ impl Capture {
             .map(|at| at + WALK_EVERY);
         let again = self.again.as_ref().map(|(at, _)| *at);
         let retries = self.retries.next();
+        let watch = self.watcher.as_ref().and_then(|roots| roots.missing.next());
         let to_compare = self.to_compare.values().min().copied();
         let databases = (!self.databases.is_empty())
             .then(|| self.capture_checked.map(|at| at + self.config.live_every))
             .flatten();
-        [walk, again, retries, to_compare, databases]
+        [walk, again, retries, watch, to_compare, databases]
             .into_iter()
             .flatten()
             .min()
@@ -698,7 +698,14 @@ impl Capture {
                 .iter()
                 .any(|path| self.unreadable.contains(path));
         let mut errors = changes.errors;
-        let refreshed = retry_watch || due || changes.full || !changes.paths.is_empty();
+        let refreshed = retry_watch
+            || due
+            || changes.full
+            || !changes.paths.is_empty()
+            || watcher
+                .missing
+                .next()
+                .is_some_and(|at| at <= Instant::now());
         if refreshed {
             match watcher.refresh(&self.config, self.archive.stop()) {
                 Ok(true) => {}
@@ -708,6 +715,29 @@ impl Capture {
                 Err(error) => {
                     errors.push(Failure::new("source watch", &EngineError::from(error)));
                 }
+            }
+        }
+        if let Some(failures) = watcher.watch_changes.take() {
+            report.errors.extend(failures);
+            // Clear stale failures on restart and publish changes without
+            // advancing the last discovery time. A first walk still in
+            // progress publishes the new state itself.
+            let update = self.archive.source_walks().and_then(|walks| {
+                if let Some(mut walk) = walks
+                    .into_iter()
+                    .find(|walk| walk.machine == self.config.machine)
+                    && watcher.coverage(&mut walk.roots)
+                {
+                    self.writer.coverage(walk)?;
+                }
+                Ok(())
+            });
+            if let Err(error) = update {
+                self.failed(
+                    "capture coverage",
+                    Failure::new("capture coverage", &error),
+                    report,
+                );
             }
         }
         if refreshed && errors.is_empty() {
@@ -862,7 +892,16 @@ impl Capture {
     }
 
     /// Takes the files a walk listed.
-    fn take_walk(&mut self, scan: Scan, report: &mut Report) -> Result<(), EngineError> {
+    fn take_walk(&mut self, mut scan: Scan, report: &mut Report) -> Result<(), EngineError> {
+        if let Some(watcher) = &self.watcher {
+            watcher.coverage(&mut scan.roots);
+        }
+        for root in &mut scan.roots {
+            let area = PathBuf::from(std::ffi::OsString::from_vec(root.path_bytes.clone()));
+            let below =
+                |about: &&About| matches!(about, About::File(path) if path.starts_with(&area));
+            root.unstored = self.retries.keys().filter(below).count() as u64;
+        }
         self.last_walk = Some(Instant::now());
         self.absent = scan
             .roots
@@ -1539,8 +1578,11 @@ impl Capture {
         report.bytes_read += read + times.prefix_bytes;
         report.bytes_stored += stored;
         report.file_capture.add(times);
-        if reached.is_some() {
-            report.observed_file(file.origin.name, file.observation.seen_at_ms);
+        if times.prefix_bytes != 0 {
+            *report
+                .prefix_bytes_by_origin
+                .entry(file.origin.name.to_owned())
+                .or_default() += times.prefix_bytes;
         }
         // A file named by its provider's ID is known at its place once the
         // archive holds it there.
