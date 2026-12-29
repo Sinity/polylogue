@@ -225,6 +225,23 @@ fn plain(status: &Answer, problems: &[&str]) -> String {
     render(status, &reasons, &view(TextStyle::Plain))
 }
 
+#[test]
+fn extension_versions_and_problems_are_visible_without_details() {
+    let mut status = answer();
+    status.extensions.insert(
+        "profile".into(),
+        serde_json::from_value(serde_json::json!({
+            "at_ms": NOW, "installed_version":"2.0", "capture_version":"1.2",
+            "version_mismatch": true,
+            "problems":[{"at":"2026-03-01T10:00:00Z","text":"File delivery interrupted"}]
+        }))
+        .unwrap(),
+    );
+    let text = plain(&status, &[]);
+    assert!(text.contains("Extension version mismatch · installed 2.0 · latest capture 1.2"));
+    assert!(text.contains("2026-03-01 10:00 · File delivery interrupted"));
+}
+
 /// The embedding fill: what it is doing, what the month has cost, and each
 /// model's free tokens with whether they are stated or only assumed.
 #[test]
@@ -345,6 +362,7 @@ fn catching_up_after_a_start() {
         origin: "codex".into(),
         sessions: 2_500,
         newest_active: Some(at(today(13, 50, 0))),
+        ..Default::default()
     }];
     status.files = Some(files(&[
         ("claude-code", FileState::Read, 100_000),
@@ -969,15 +987,18 @@ fn status_separates_file_observations_from_indexed_activity() {
         drive_authorization_needed: false,
         drive_revisions: DriveRevisions::NotObserved,
     });
-    status
-        .loop_status
-        .since_start
-        .file_observations_ms
-        .insert("codex".into(), today(13, 59, 1));
+    status.origins.push(polylogue_store::read::OriginSessions {
+        origin: "claude-code".into(),
+        state: "quiet".into(),
+        ..Default::default()
+    });
     status.origins.push(polylogue_store::read::OriginSessions {
         origin: "codex".into(),
         sessions: 1,
         newest_active: Some(at(today(13, 50, 2))),
+        newest: Some(at(today(13, 59, 0))),
+        state: "capturing".into(),
+        ..Default::default()
     });
     status.files = Some(files(&[
         ("codex", FileState::NewLines, 3),
@@ -985,9 +1006,9 @@ fn status_separates_file_observations_from_indexed_activity() {
     ]));
     let text = plain(&status, &[]);
     for expected in [
-        "codex · observed 13:59:01 · indexed activity 13:50:02",
+        "codex · capturing · observed 13:59:00 · indexed activity 13:50:02",
         "3 pending new lines",
-        "claude-code · observed unknown · indexed activity unknown",
+        "claude-code · quiet · observed unknown · indexed activity unknown",
         "1 partial",
         "No source walk recorded",
     ] {

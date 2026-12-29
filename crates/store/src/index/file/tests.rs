@@ -121,6 +121,8 @@ fn selecting_a_fresh_index_keeps_the_walks_of_run_state() {
         machine: "synthetic".into(),
         observed_at: polylogue_model::Timestamp::from_unix_ms(1_000).unwrap(),
         roots: vec![RootFileCounts {
+            origins: Vec::new(),
+            watch_errors: Vec::new(),
             path_bytes: b"/work/morrow".to_vec(),
             status: Accessibility::Accessible,
             entries: Vec::new(),

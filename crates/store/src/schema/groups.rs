@@ -119,6 +119,7 @@ pub const GROUPS: &[Group] = &[
             include_str!("index/capture_facts/0001.sql"),
             include_str!("index/capture_facts/0002-side_file_totals.sql"),
             include_str!("index/capture_facts/0003-output_file_named.sql"),
+            include_str!("index/capture_facts/0004-admission.sql"),
         ],
         rule: CAPTURE_FACTS_VERSION,
         depends_on: &["parse"],
@@ -298,6 +299,24 @@ pub fn check_groups(conn: &Connection) -> Result<GroupCheck> {
     }
     for group in GROUPS {
         group.run(&tx, kept.get(group.name).copied().unwrap_or(0))?;
+    }
+    // Backfill only rows this generation already covers. The group step,
+    // its data and the recorded version commit together.
+    if kept.get("capture_facts").is_some_and(|&n| n < 4)
+        && tx.query_row("SELECT EXISTS(SELECT 1 FROM catch_up_order)", [], |r| {
+            r.get::<_, bool>(0)
+        })?
+    {
+        let through = crate::index::file::index_position(&tx)?.inputs;
+        tx.execute(
+            "UPDATE catch_up_order SET seen_at = t.minute FROM (
+                SELECT input, max(seen_at) / 60000 * 60000 AS minute FROM (
+                  SELECT input, seen_at FROM inputs.observation WHERE kind <> 'deleted' AND commit_number <= ?1
+                  UNION ALL
+                  SELECT input, seen_at FROM inputs.revision WHERE commit_number <= ?1)
+                GROUP BY input) t WHERE catch_up_order.input = t.input",
+            [through],
+        )?;
     }
     drop_undeclared(&tx)?;
     if recompute.contains(&"search") {

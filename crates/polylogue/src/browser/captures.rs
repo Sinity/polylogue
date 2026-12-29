@@ -325,7 +325,12 @@ pub(super) fn store(
         digest: frame.digest,
         observation_id: id.into(),
     };
-    Ok(Answer::ok(json!({"receipt": receipt, "new":frame.new})))
+    // A queued observation can predate an extension upgrade. Its producer
+    // is the version on the accepted bytes, even on a retry.
+    Ok(Answer::ok(json!({
+        "receipt": receipt, "new": frame.new,
+        "capture_version": identity("/provenance/extension_version"),
+    })))
 }
 
 /// The files a stored capture names, each with the result the spool holds

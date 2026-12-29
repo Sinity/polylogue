@@ -109,6 +109,12 @@ impl<K: Ord + Clone> Retries<K> {
         self.failing.values().map(|retry| &retry.failure)
     }
 
+    pub(crate) fn keyed_failures(&self) -> impl Iterator<Item = (&K, &Failure)> {
+        self.failing
+            .iter()
+            .map(|(key, retry)| (key, &retry.failure))
+    }
+
     pub(crate) fn keys(&self) -> impl Iterator<Item = &K> {
         self.failing.keys()
     }

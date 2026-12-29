@@ -134,7 +134,11 @@ impl Snapshot {
         restart();
         let side_files = reader.side_files().map_err(text);
         restart();
-        let origins = reader.origin_sessions().map_err(text);
+        let source_walks = d.archive.source_walks().map_err(text);
+        let origins = source_walks
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|walks| reader.sources(walks, now).map_err(text));
         restart();
         Self {
             scope,
@@ -151,7 +155,7 @@ impl Snapshot {
             failed,
             side_files,
             origins,
-            source_walks: d.archive.source_walks().map_err(text),
+            source_walks,
             drive_token_missing: polylogue_engine::collectors::drive::needs_authorization(
                 &d.state_dir,
             ),
@@ -791,8 +795,24 @@ fn fill_from_snapshot(
         Err(error) => problems.push(format!("side files: {error}")),
     }
     match &snapshot.origins {
-        Ok(origins) => status.origins = origins.clone(),
-        Err(error) => problems.push(format!("sessions by origin: {error}")),
+        Ok(origins) => {
+            for origin in origins
+                .iter()
+                .filter(|o| matches!(o.state.as_str(), "degraded" | "stalled"))
+            {
+                problems.push(format!(
+                    "{} {} ({})",
+                    origin.origin,
+                    origin.state,
+                    origin.reason.as_deref().unwrap_or("unknown")
+                ));
+            }
+            status.origins = origins.clone();
+        }
+        Err(error) if snapshot.source_walks.is_ok() => {
+            problems.push(format!("source coverage: {error}"))
+        }
+        Err(_) => {}
     }
     match &snapshot.quota {
         Ok(windows) => {

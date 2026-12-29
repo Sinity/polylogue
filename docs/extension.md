@@ -32,7 +32,9 @@ The extension captures the provider's data, not its rendered page; a DOM route e
 
 ## Importing a provider
 
-A browser profile checks for jobs even when none are queued. The daemon keeps its most recent poll time, build revision if supplied and count of recent popup problems in memory until restart. `status` names a build that differs from the daemon. A provider import reports when no profile has polled since startup. A poll establishes contact only, not a signed-in account or a complete provider listing.
+A browser profile checks for jobs even when none are queued. The daemon keeps each profile's latest poll in memory until restart. A provider import reports when no profile has polled since startup. A poll establishes contact only. It cannot establish a signed-in account or a complete provider listing.
+
+`status` compares the installed manifest version with the version on the last capture the native host acknowledged for that profile. A queued capture can come from an older version. The host reads the version from the accepted bytes, including on a resend. The comparison stays unknown until both versions are available. The separate build comparison uses the profile's revision and the daemon's revision. Each poll also supplies times and summaries from the popup's recent problems. Full browser errors and conversation identifiers stay in the popup.
 
 `polylogue import PROVIDER` brings in a web chat's whole history in the background, independent of open tabs: every conversation the archive lacks or holds in an older form.
 - `PROVIDER` is `chatgpt`, `claude-ai`, `gemini` or `grok` ([interfaces.md#commands](interfaces.md#commands)); `--since TIME` takes only conversations changed since then (`polylogue import chatgpt --since 2026-01-01`). Each provider has one **import job** (an archive row): starting the import again while its job runs shows that job, and `polylogue import chatgpt --cancel` stops it. `polylogue import_jobs` lists the jobs with their progress (the unit `import_jobs`). A file literally named like a provider is written `./chatgpt`.

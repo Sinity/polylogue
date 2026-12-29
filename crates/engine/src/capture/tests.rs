@@ -953,17 +953,31 @@ fn an_append_stored_before_a_crash_adds_nothing_after_the_restart() {
 }
 
 #[test]
-fn source_observations_survive_idle_and_out_of_order_reports() {
+fn source_observations_survive_idle_and_reopen() {
     let home = polylogue_testkit::ClaudeHome::new();
     home.append(
         "observed.jsonl",
         &polylogue_testkit::claude_user("u", "observed", "hello"),
     );
+    let seen = || {
+        home.read(|r| {
+            Ok(r.sources(&[], 0)?
+                .into_iter()
+                .find(|r| r.origin == "claude-code")
+                .unwrap()
+                .newest
+                .unwrap())
+        })
+    };
+    let at = {
+        let (mut engine, _lock) = engine_of(&home);
+        engine.run_until_idle().unwrap();
+        let at = seen();
+        engine.run_until_idle().unwrap();
+        assert_eq!(at, seen());
+        at
+    };
     let (mut engine, _lock) = engine_of(&home);
-    let mut report = engine.run_until_idle().unwrap();
-    let seen = report.file_observations_ms["claude-code"];
-    let mut later = engine.run_until_idle().unwrap();
-    later.observed_file("claude-code", seen - 10);
-    report.add(later);
-    assert_eq!(report.file_observations_ms["claude-code"], seen);
+    engine.run_until_idle().unwrap();
+    assert_eq!(at, seen());
 }

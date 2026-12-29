@@ -32,7 +32,7 @@ function storingHost(files = []) {
       const text = new TextDecoder().decode(body);
       const known = stored.includes(text);
       if (!known) stored.push(text);
-      return { json: { new: !known } };
+      return { json: { new: !known, capture_version: JSON.parse(text).provenance?.extension_version } };
     },
     "internal conversations": () => ({ json: { daemon: "running", conversations: [{ id: "c1", state: "archived", messages: 1,
       downloading: false, files_missing: false,
@@ -143,7 +143,11 @@ describe("a capture", () => {
     await extension.tick();
     expect(chrome.runtime.reload).toHaveBeenCalledTimes(1);
     const poll = chrome.calls.find((call) => call.operation === "internal import claim");
-    expect(poll.arguments).toMatchObject({ revision: "extension-build", problems: expect.any(Number) });
+    expect(poll.arguments).toMatchObject({
+      revision: "extension-build", installed_version: manifest.version, capture_version: null,
+      problems: [{ at: expect.any(String), text: "Extension could not reload" }],
+    });
+    expect(JSON.stringify(poll.arguments)).not.toContain("reload refused");
   });
 
   it.each([0, 700001])("streams %i bytes to a separate result without changing the observation", async (size) => {
@@ -258,6 +262,26 @@ describe("a capture", () => {
     const waiting = await extension.outbox.oldest();
     expect(JSON.parse(new TextDecoder().decode(waiting.bytes)).raw_provider_payload).toEqual(CONVERSATION);
     expect(await new (extension.outbox.constructor)(indexedDB).count()).toBe(1);
+  });
+
+  it("reports the producer of a queued capture after upgrading, then the new version after a fresh receipt", async () => {
+    const host = storingHost();
+    const store = host.operations.capture;
+    host.operations.capture = () => ({ status: 503, json: { error: "offline" } });
+    const chrome = actionChrome(host);
+    const indexedDB = new IDBFactory();
+    const manifest = chrome.runtime.getManifest();
+    const before = start(chrome, { indexedDB });
+    expect((await before.captureTab(1, "changed")).outcome).toBe("waiting");
+    chrome.runtime.getManifest = () => ({ ...manifest, version: "10.0.0" });
+    host.operations.capture = store;
+    const after = start(chrome, { indexedDB });
+    const poll = () => chrome.calls.findLast((call) => call.operation === "internal import claim").arguments;
+    await after.tick();
+    expect(poll()).toMatchObject({ installed_version: "10.0.0", capture_version: manifest.version });
+    expect((await after.captureTab(1, "changed", true)).outcome).toBe("stored");
+    await after.tick();
+    expect(poll()).toMatchObject({ installed_version: "10.0.0", capture_version: "10.0.0" });
   });
 
   it("keeps a return to an archived version while a changed version waits in the outbox", async () => {

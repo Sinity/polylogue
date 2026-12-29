@@ -909,6 +909,8 @@ fn status_summarizes_twenty_roots_and_details_are_explicit() {
             observed_at: polylogue_model::Timestamp::from_unix_ms(1_700_000_000_000).unwrap(),
             roots: (0..20)
                 .map(|n| RootFileCounts {
+                    origins: Vec::new(),
+                    watch_errors: Vec::new(),
                     path_bytes: format!("/home/op/root-{n}").into_bytes(),
                     status: Accessibility::Accessible,
                     entries: (0..100)
@@ -1054,6 +1056,8 @@ fn status_names_update_errors_and_failed_snapshot_parts() {
             machine,
             observed_at: polylogue_model::Timestamp::from(d.clock.now()),
             roots: vec![polylogue_model::capture::RootFileCounts {
+                origins: Vec::new(),
+                watch_errors: Vec::new(),
                 path_bytes: b"/home/op/root".to_vec(),
                 status: polylogue_model::capture::Accessibility::Unavailable,
                 entries: Vec::new(),

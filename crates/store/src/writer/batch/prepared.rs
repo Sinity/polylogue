@@ -35,6 +35,9 @@ pub(crate) struct PreparedRows {
     pub background: Vec<BackgroundUpdate>,
     pub directories: Vec<polylogue_model::DirectoryStatement>,
     pub attachment_faults: BTreeMap<String, u64>,
+    /// Used records whose projected values cannot fit in a SQLite cell.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub refused: BTreeMap<String, u64>,
     // Already compressed. The spool writes each frame once, outside JSON.
     #[serde(skip)]
     pub texts: crate::text_rows::PreparedTexts,
@@ -128,6 +131,10 @@ impl PreparedRows {
 }
 
 impl ParsePart {
+    // The bundled SQLite's SQLITE_LIMIT_LENGTH, checked against a connection
+    // in the writer tests. Preparation runs before the writer takes the rows.
+    pub(in crate::writer) const CELL_BYTES: usize = 1_000_000_000;
+
     #[cfg(test)]
     pub(crate) fn prepare(self) -> Result<PreparedPart> {
         self.prepare_with_budget(crate::memory::PREPARED_VALUES)
@@ -136,12 +143,20 @@ impl ParsePart {
     /// `remaining` bounds the measured blocks the part keeps for
     /// composition. They are a stripped copy of parsed rows that the parse
     /// queue already bounds, so a part may keep as much as its batch can.
-    pub(in crate::writer) fn prepare_with_budget(
+    pub(in crate::writer) fn prepare_with_budget(self, remaining: usize) -> Result<PreparedPart> {
+        self.prepare_for_cells(remaining, Self::CELL_BYTES)
+    }
+
+    pub(in crate::writer) fn prepare_for_cells(
         self,
         mut remaining: usize,
+        cell_bytes: usize,
     ) -> Result<PreparedPart> {
         self.counts.check()?;
-        let Self { control, output } = self;
+        let Self {
+            control,
+            mut output,
+        } = self;
         if control.failure.is_some() && (output != Output::default() || control.resume.is_some()) {
             return Err(StoreError::internal(
                 "a failed parse cannot carry facts or a completion checkpoint",
@@ -152,6 +167,7 @@ impl ParsePart {
                 "decoded bytes must be stored before their chain parse",
             ));
         }
+        let mut oversized = BTreeMap::new();
         for row in &output.messages {
             if row
                 .attributes
@@ -161,6 +177,41 @@ impl ParsePart {
                 return Err(StoreError::Internal(
                     "invalid imported message order".into(),
                 ));
+            }
+            // A document can cite the same bytes for unrelated items. Only
+            // line records have a range identifying the record to leave out.
+            // Inspect the actual index values, never the size of an attachment
+            // or of the record as a whole.
+            if control.order_from.is_none()
+                && !control.repeats_whole_conversations
+                && row.end.saturating_sub(row.offset) > cell_bytes as u64
+                && let Some(size) = row
+                    .message
+                    .blocks
+                    .iter()
+                    .filter_map(block_text)
+                    .chain(row.response.as_deref())
+                    .map(str::len)
+                    .find(|&len| len > cell_bytes)
+            {
+                oversized.insert((row.offset, row.end), size);
+            }
+        }
+        let mut refused = BTreeMap::new();
+        if !oversized.is_empty() {
+            if oversized.len() as u64 > control.counts.used.values().sum::<u64>() {
+                return Err(StoreError::ValueTooLong);
+            }
+            let keep = |range| !oversized.contains_key(&range);
+            output.messages.retain(|row| keep((row.offset, row.end)));
+            output.aliases.retain(|row| keep((row.offset, row.end)));
+            output.documents.retain(|row| keep((row.offset, row.end)));
+            output.events.retain(|row| row.event.range.is_none_or(keep));
+            for size in oversized.into_values() {
+                let reason = format!(
+                    "message: {size}-byte value exceeds SQLite's {cell_bytes}-byte cell limit"
+                );
+                *refused.entry(reason).or_default() += 1;
             }
         }
         for row in &output.events {
@@ -324,6 +375,7 @@ impl ParsePart {
                 texts,
                 content: content.finish()?,
                 attachment_faults,
+                refused,
             },
         })
     }

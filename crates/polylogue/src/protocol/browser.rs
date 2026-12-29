@@ -73,9 +73,15 @@ pub struct ImportJobClaim {
     /// Build of the extension checking for work, when packaged.
     #[serde(default)]
     pub revision: Option<String>,
+    /// Version in this browser profile's installed extension manifest.
+    #[serde(default)]
+    pub installed_version: Option<String>,
+    /// Version on the last capture the host acknowledged for this profile.
+    #[serde(default)]
+    pub capture_version: Option<String>,
     /// Entries in the popup's recent problems list. No page text.
     #[serde(default)]
-    pub problems: Option<u64>,
+    pub problems: Vec<super::status::ExtensionProblem>,
     /// Providers whose request budget or cooldown prevents a request now.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deferred: Vec<String>,

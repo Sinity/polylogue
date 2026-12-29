@@ -229,9 +229,11 @@ fn an_empty_transfer_page_still_offers_the_accepted_calls() {
 #[test]
 fn sources_separate_activity_observations_and_extension_reports() {
     let html = home_over(&json!({
-        "origins":[{"origin":"external","sessions":2}],
-        "since_start":{"file_observations_ms":{"external":60000,"unparsed":120000}},
-        "extensions":{"preview <profile>":{"at_ms":180000,"problems":0}}
+        "origins":[
+            {"origin":"external","sessions":2,"newest":polylogue_model::Timestamp::from_unix_ms(60000),"state":"quiet","files":2,"bytes":42,"unrecognized":0},
+            {"origin":"unparsed","sessions":0,"newest":polylogue_model::Timestamp::from_unix_ms(120000),"state":"capturing","files":1,"bytes":21,"unrecognized":0}
+        ],
+        "extensions":{"preview <profile>":{"at_ms":180000,"problems":[],"installed_version":"2","capture_version":"1","version_mismatch":true}}
     }));
     assert!(
         html.contains("unknown</td><td class=\"time\">1970-01-01 00:01"),
@@ -239,7 +241,7 @@ fn sources_separate_activity_observations_and_extension_reports() {
     );
     assert!(html.contains("unparsed") && html.contains("1970-01-01 00:02"));
     assert!(html.contains("preview &lt;profile&gt;") && html.contains("1970-01-01 00:03"));
-    assert!(html.contains("<td>unknown</td><td>0</td>"));
+    assert!(html.contains("<td>2 / 1 (mismatch)</td><td>0</td>"));
     assert!(home_over(&json!({})).contains("Contact unknown"));
 }
 

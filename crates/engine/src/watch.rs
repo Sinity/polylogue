@@ -1,13 +1,15 @@
 //! Watch source directories and the nearest existing parents of missing ones.
 //! Parents are watched nonrecursively to exclude unrelated state writes.
+use crate::retry::{RETRY_AFTER, Retries};
 use crate::{Config, LoopMsg, collect};
 use crossbeam_channel::Sender;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
-use polylogue_model::LockExt;
+use polylogue_model::{Failure, LockExt};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 /// What the watcher saw since the last `take`.
 #[derive(Default)]
@@ -17,7 +19,7 @@ pub(super) struct Changes {
     /// A full scan of every source is needed.
     pub full: bool,
     /// Watcher errors, for the loop's report.
-    pub errors: Vec<polylogue_model::Failure>,
+    pub errors: Vec<Failure>,
 }
 
 impl Changes {
@@ -56,7 +58,10 @@ pub(super) struct Roots {
     retry: bool,
     /// Watches that could not be installed. Revisit their paths once
     /// after a successful watch to cover writes made in the gap.
-    missing: BTreeSet<PathBuf>,
+    pub(super) missing: Retries<PathBuf>,
+    /// Publish current watches at startup and when they change. Only new
+    /// failures belong in the pass report.
+    pub(super) watch_changes: Option<Vec<Failure>>,
     recovered: BTreeSet<PathBuf>,
     /// What a test does each time the watches have been made.
     #[cfg(test)]
@@ -111,7 +116,8 @@ impl Roots {
             changes,
             growth,
             retry: false,
-            missing: BTreeSet::new(),
+            missing: Retries::default(),
+            watch_changes: Some(Vec::new()),
             recovered: BTreeSet::new(),
             #[cfg(test)]
             watched: None,
@@ -218,16 +224,29 @@ impl Roots {
             if stop.is_cancelled() {
                 return Ok(false);
             }
-            let wanted: BTreeMap<_, _> = collect::roots(config)
+            let mut wanted: BTreeMap<_, _> = collect::roots(config)
                 .into_iter()
                 .map(|root| (root.path, root.recursive))
                 .collect();
+            // The nearest existing parent can change during backoff. Stop
+            // retrying a watch that no source still asks for.
+            let obsolete: Vec<_> = self
+                .missing
+                .keys()
+                .filter(|path| !wanted.contains_key(*path))
+                .cloned()
+                .collect();
+            for path in obsolete {
+                self.missing.ended(&path);
+                self.watch_changes.get_or_insert_default();
+            }
+            let now = Instant::now();
+            wanted.retain(|path, _| !self.missing.waits(path, now));
             if !self.retry && wanted == self.active {
-                self.missing.clear();
                 return Ok(true);
             }
             polylogue_store::fault::check("watch.roots", "").expect("watch root synchronization");
-            self.install(wanted)?;
+            self.install(wanted, config)?;
             #[cfg(test)]
             if let Some(watched) = &mut self.watched {
                 watched();
@@ -238,9 +257,7 @@ impl Roots {
     }
 
     /// Try every root even if an earlier watch failed.
-    fn install(&mut self, wanted: BTreeMap<PathBuf, bool>) -> notify::Result<()> {
-        let mut failed = BTreeSet::new();
-        let mut failure = None;
+    fn install(&mut self, wanted: BTreeMap<PathBuf, bool>, config: &Config) -> notify::Result<()> {
         for (path, recursive) in &wanted {
             if !self.retry && self.active.get(path) == Some(recursive) {
                 continue;
@@ -251,9 +268,21 @@ impl Roots {
                 RecursiveMode::NonRecursive
             };
             if let Err(error) = self.watcher.watch(path, mode) {
-                failed.insert(path.clone());
-                failure.get_or_insert_with(|| error.add_path(path.clone()));
-            } else if self.missing.contains(path) {
+                let retry = config.clock.now().saturating_add(RETRY_AFTER);
+                let failure = Failure::new(
+                    format!("source root {}", path.display()),
+                    &crate::EngineError::from(error),
+                )
+                .doing(&format!("installing watch (retry at {retry})"));
+                self.missing.failed(
+                    path.clone(),
+                    failure.clone(),
+                    Some(Instant::now() + RETRY_AFTER),
+                );
+                self.watch_changes.get_or_insert_default().push(failure);
+            } else if self.missing.times(path) > 0 {
+                self.missing.ended(path);
+                self.watch_changes.get_or_insert_default();
                 self.recovered.insert(path.clone());
             }
         }
@@ -267,16 +296,36 @@ impl Roots {
                 return Err(error);
             }
         }
-        self.missing = failed;
         self.active = wanted;
-        for path in &self.missing {
+        for path in self.missing.keys() {
             self.active.remove(path);
         }
         self.retry = false;
-        if let Some(error) = failure {
-            return Err(error);
-        }
         Ok(())
+    }
+
+    /// The watcher can cover a whole source area, a specific directory
+    /// inside it, or a parent while the source directory is absent.
+    pub(super) fn coverage(&self, roots: &mut [polylogue_model::capture::RootFileCounts]) -> bool {
+        use std::os::unix::ffi::OsStrExt as _;
+        let mut changed = false;
+        for root in roots {
+            let area = Path::new(std::ffi::OsStr::from_bytes(&root.path_bytes));
+            let errors: Vec<_> = self
+                .missing
+                .keyed_failures()
+                .filter(|(path, _)| {
+                    path.starts_with(area)
+                        || (area.starts_with(path) && !self.active.contains_key(area))
+                })
+                .map(|(_, failure)| failure.to_string())
+                .collect();
+            if root.watch_errors != errors {
+                root.watch_errors = errors;
+                changed = true;
+            }
+        }
+        changed
     }
 }
 

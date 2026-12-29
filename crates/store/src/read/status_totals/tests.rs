@@ -33,13 +33,13 @@ fn exercise(sessions: u32) -> u64 {
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
     let old = pool.reader().unwrap();
     let cold = old.running_candidates(now).unwrap().at(now);
-    let old_origins = old.origin_sessions().unwrap();
+    let old_origins = old.sources(&[], 0).unwrap();
     assert_eq!(
         old.visible_activity_counts().unwrap(),
         (sessions.into(), 0, sessions.into())
     );
     assert_eq!(old.running_candidates(now).unwrap().at(now), cold);
-    assert_eq!(old.origin_sessions().unwrap(), old_origins);
+    assert_eq!(old.sources(&[], 0).unwrap(), old_origins);
 
     // Use a new input for this session, as a separately observed `.jsonl` would.
     archive.write("status-0", bash("status-0", 1, now, "true", true, ""));
@@ -59,15 +59,15 @@ fn exercise(sessions: u32) -> u64 {
         assert!(observed.edited_files(now).is_empty());
         assert_eq!(observed.untils(now).len(), 1);
         let totals = new.visible_activity_counts().unwrap();
-        let origins = new.origin_sessions().unwrap();
+        let origins = new.sources(&[], 0).unwrap();
         let running = new.running_candidates(now).unwrap().at(now);
         // Status restarts after quota. A commit during that read makes the
         // origin counts the first consumer of a newer snapshot.
         archive.write("fresh", prose("fresh", 0, now + 10, "newest"));
         new.restart().unwrap();
-        (totals, origins, running, new.origin_sessions().unwrap())
+        (totals, origins, running, new.sources(&[], 0).unwrap())
     });
-    assert_eq!(old.origin_sessions().unwrap(), old_origins);
+    assert_eq!(old.sources(&[], 0).unwrap(), old_origins);
     assert_eq!(old.running_candidates(now).unwrap().at(now), cold);
     assert_eq!(origins.len(), 1);
     assert_eq!(origins[0].sessions, u64::from(sessions));
@@ -115,7 +115,7 @@ fn status_totals_track_replacement_stubs_rollbacks_and_pinned_reads() {
                ('codex:e','codex','e','main',1,1,NULL,NULL,NULL,NULL)");
     let origins = |reader: &Reader<'_>| {
         reader
-            .origin_sessions()
+            .sources(&[], 0)
             .unwrap()
             .into_iter()
             .map(|o| (o.origin, o.sessions, o.newest_active.map(|t| t.unix_ms())))
@@ -169,7 +169,7 @@ fn status_totals_track_replacement_stubs_rollbacks_and_pinned_reads() {
     assert_eq!(old.visible_activity_counts().unwrap(), (9, 4, 4));
     let instance = new.read_position().unwrap().index_instance;
     archive.archive.advance_index_instance_for_test().unwrap();
-    assert!(new.origin_sessions().is_err());
+    assert!(new.sources(&[], 0).is_err());
     assert!(old.visible_activity_counts().is_err());
     drop((new, old));
     let rotated = pool.reader().unwrap();

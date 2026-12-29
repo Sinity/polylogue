@@ -10,6 +10,8 @@ fn completed_walks_replace_all_roots_regardless_of_source_time() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("run-state.json");
     let root = |path: &[u8], status| RootFileCounts {
+        origins: Vec::new(),
+        watch_errors: Vec::new(),
         path_bytes: path.to_vec(),
         status,
         entries: Vec::new(),
@@ -57,6 +59,8 @@ fn a_damaged_run_state_reads_as_empty_and_the_next_write_replaces_it() {
         machine: "synthetic".into(),
         observed_at: Timestamp::from_unix_ms(2000).unwrap(),
         roots: vec![RootFileCounts {
+            origins: Vec::new(),
+            watch_errors: Vec::new(),
             path_bytes: b"/tool".to_vec(),
             status: Accessibility::Accessible,
             entries: Vec::new(),
@@ -91,6 +95,8 @@ fn a_kept_fill_and_the_walks_do_not_replace_each_other() {
         machine: "synthetic".into(),
         observed_at: Timestamp::from_unix_ms(2000).unwrap(),
         roots: vec![RootFileCounts {
+            origins: Vec::new(),
+            watch_errors: Vec::new(),
             path_bytes: b"/tool".to_vec(),
             status: Accessibility::Accessible,
             entries: Vec::new(),

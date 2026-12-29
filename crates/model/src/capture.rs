@@ -16,6 +16,12 @@ pub struct FileWalk {
 pub struct RootFileCounts {
     /// Native path bytes; displays are derived without replacing invalid bytes.
     pub path_bytes: Vec<u8>,
+    /// Origins configured here, even when no file could be discovered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub origins: Vec<String>,
+    /// Current failures installing watches below this root.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub watch_errors: Vec<String>,
     pub status: Accessibility,
     pub entries: Vec<PatternFileCount>,
     pub unavailable_paths: Vec<Vec<u8>>,

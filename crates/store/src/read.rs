@@ -64,9 +64,11 @@ pub(crate) mod outliers;
 mod rows;
 pub(crate) mod session_counts;
 mod snapshot_cache;
+pub(crate) mod sources;
 mod span;
 mod status_totals;
-pub use status_totals::{OriginSessions, SideFiles};
+pub use sources::OriginSessions;
+pub use status_totals::SideFiles;
 #[cfg(any(test, feature = "fixture"))]
 mod source_observation;
 use order::RecordOrder;
@@ -744,6 +746,7 @@ impl ReadPool {
         // The archive files, read-only, under their own names
         // (`inputs.observation`, `authored.annotation`, ...).
         crate::source::attach(&conn, &self.archive.paths, ARCHIVE_SCHEMAS)?;
+        sources::register(&conn, self.archive.paths.clone())?;
         // Each view is a write to the temporary schema: one transaction per
         // connection instead of one per view.
         conn.execute_batch("BEGIN")?;

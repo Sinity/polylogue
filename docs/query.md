@@ -72,6 +72,7 @@ Each unit declares, once, its rows, key and identity, default filters, default o
 | `links` | every reference a current annotation makes to a target, with its role |
 | `queries`, `runs`, `results` | queries and saved queries, runs and saved results ([saved-queries.md](saved-queries.md#query-objects)) |
 | `import_jobs` | the provider imports the browser extension was asked to do ([extension.md](extension.md)) |
+| `sources` | one row per configured or observed origin, with `name`, `state`, `reason`, `files`, `bytes`, `newest`, `sessions`, `newest_active`, `unrecognized` and `roots` ([coverage](operations.md#status)). Try `polylogue sources` or `polylogue 'sources where state:stalled'`. |
 | `prices` | model, effective date, rates and source for each price catalog row ([measures.md](measures.md#the-price-catalog)) |
 | `live_intervals` | the intervals of each session's activity, wait and stall, with the event that closed each ([live-sessions.md](live-sessions.md)) |
 | `processes` | harness processes |

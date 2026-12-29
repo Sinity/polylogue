@@ -155,31 +155,23 @@ pub fn overview(listed: &Listed<'_>, zone: &jiff::tz::TimeZone) -> String {
             )
     };
     let origins = status_part::<Vec<OriginSessions>>(status, "origins").unwrap_or_default();
-    let files = &status["since_start"]["file_observations_ms"];
-    let mut sources = std::collections::BTreeMap::new();
-    if let Some(files) = files.as_object() {
-        for origin in files.keys() {
-            sources.insert(origin.clone(), None);
-        }
-    }
-    for origin in origins {
-        sources.insert(origin.origin.clone(), Some(origin));
-    }
     let extensions = status["extensions"].as_object();
     body.push_str(&maud::html! {
-        @if !sources.is_empty() {
+        @if !origins.is_empty() {
             section class="home-section" {
                 h2 { "Sources" }
                 div class="table-scroll" {
                     table class="results" {
-                        thead { tr { th { "origin" } th { "sessions" } th { "latest activity" } th { "file observed since startup" } } }
+                        thead { tr { th { "origin" } th { "sessions" } th { "latest activity" } th { "last capture" } th { "state" } } }
                         tbody {
-                            @for (name, source) in sources {
+                            @for source in origins {
+                                @let name = &source.origin;
                                 tr {
                                     td { a href=(format!("/search?q={}",encode_id(&format!("origin:{name}")))) { (name) } }
-                                    td { (source.as_ref().map_or_else(|| "unknown".to_owned(), |o| o.sessions.to_string())) }
-                                    td class="time" { (source.and_then(|o| o.newest_active).map_or_else(|| "unknown".to_owned(),|at| polylogue_model::local_minute(at,zone))) }
-                                    td class="time" { (observed(&files[&name])) }
+                                    td { (source.sessions) }
+                                    td class="time" { (source.newest_active.map_or_else(|| "unknown".to_owned(),|at| polylogue_model::local_minute(at,zone))) }
+                                    td class="time" { (source.newest.map_or_else(|| "unknown".to_owned(),|at| polylogue_model::local_minute(at,zone))) }
+                                    td { (source.state) @if let Some(reason) = source.reason { " (" (reason) ")" } }
                                 }
                             }
                         }
@@ -193,13 +185,23 @@ pub fn overview(listed: &Listed<'_>, zone: &jiff::tz::TimeZone) -> String {
             @if let Some(contacts) = extensions.filter(|items| !items.is_empty()) {
                 div class="table-scroll" {
                     table class="results" {
-                        thead { tr { th { "profile" } th { "last contact since startup" } th { "revision" } th { "problems" } } }
+                        thead { tr { th { "profile" } th { "last contact since startup" } th { "revision" } th { "installed / captured" } th { "problems" } } }
                         tbody { @for (profile,contact) in contacts {
                             tr {
                                 td { (profile) }
                                 td class="time" { (observed(&contact["at_ms"])) }
                                 td { (contact["revision"].as_str().unwrap_or("unknown")) }
-                                td { (contact["problems"].as_u64().map_or_else(|| "unknown".to_owned(), |n| n.to_string())) }
+                                td {
+                                    (contact["installed_version"].as_str().unwrap_or("unknown")) " / "
+                                    (contact["capture_version"].as_str().unwrap_or("unknown"))
+                                    @if contact["version_mismatch"] == true { " (mismatch)" }
+                                }
+                                td {
+                                    @if let Some(items) = contact["problems"].as_array() {
+                                        (items.len())
+                                        @for item in items { div { (item["text"].as_str().unwrap_or("unknown")) } }
+                                    } @else { "unknown" }
+                                }
                             }
                         } }
                     }

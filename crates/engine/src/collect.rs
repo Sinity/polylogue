@@ -688,7 +688,22 @@ pub(crate) fn scan_with_known(
         } else {
             status
         };
+        let origins = sources
+            .origins
+            .iter()
+            .filter(|(base, spec)| {
+                base == root
+                    || root.strip_prefix(base).is_ok_and(|relative| {
+                        spec.locations
+                            .iter()
+                            .any(|pattern| reaches_into(pattern, relative))
+                    })
+            })
+            .map(|(_, spec)| spec.name.to_owned())
+            .collect();
         scan.roots.push(RootFileCounts {
+            origins,
+            watch_errors: Vec::new(),
             path_bytes: root.as_os_str().as_encoded_bytes().to_vec(),
             status,
             entries: rows.into_values().collect(),

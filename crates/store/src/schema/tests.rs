@@ -494,6 +494,11 @@ fn an_index_from_before_the_status_totals_is_kept_and_counts_at_once() {
         crate::sql_functions::register(&conn).unwrap();
         conn.execute_batch("ALTER TABLE session RENAME COLUMN tool_counts TO tool_error_counts")
             .unwrap();
+        conn.execute_batch(
+            "DROP TRIGGER capture_minute; DROP INDEX capture_newest;
+            ALTER TABLE catch_up_order DROP COLUMN seen_at; DROP TRIGGER output_file_named;",
+        )
+        .unwrap();
         for (group, step) in [
             (
                 "capture_facts",
@@ -518,6 +523,15 @@ fn an_index_from_before_the_status_totals_is_kept_and_counts_at_once() {
 
     let index = archive.archive.paths().index_db();
     assert_eq!(Some(kept(&index)), before.take());
+    let latest: i64 = crate::archive::open_read(&index)
+        .unwrap()
+        .query_row(
+            "SELECT max(seen_at) FROM catch_up_order WHERE format='claude-code'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(latest, 0, "the admitted fixture observation was backfilled");
     let rows = kept(&index).0;
     assert!(rows[0] == 3 && rows[1..].iter().all(|n| *n > 0), "{rows:?}");
     let conn = crate::archive::open_read(&index).unwrap();

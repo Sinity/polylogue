@@ -201,20 +201,59 @@ fn a_long_rollout_at_rest_is_compared_whole_without_an_event() {
 fn a_quarter_of_growth_compares_a_long_rollout_whole() {
     let mut long = Long::stored();
     let whole = long.length();
-    let mut n = 0;
-    loop {
-        let stored = long.length();
-        long.append(&answer(&format!("a{n}"), &format!("{n:x}").repeat(400_000)));
-        let compared = long.pass().file_capture.provider_prefix_bytes;
-        if (long.length() - whole) * 4 >= whole {
-            assert_eq!(compared, stored);
-            break;
-        }
-        assert_eq!(compared, END);
-        n += 1;
-    }
-    assert!(n > 1, "several appends together made the quarter");
+    long.append(&answer("a0", "first"));
+    assert_eq!(long.pass().file_capture.provider_prefix_bytes, END);
+
+    // Arrange for the closing newline to reach the quarter exactly.
+    let target = whole + whole.div_ceil(4);
+    let padding = (target - long.length()) as usize - answer("a1", "").len();
+    let last = answer("a1", &"x".repeat(padding));
+    long.append(last.strip_suffix('\n').unwrap());
+    assert_eq!(long.length(), target - 1);
+    assert_eq!(long.pass().file_capture.provider_prefix_bytes, END);
+    long.append("\n");
+    assert_eq!(long.pass().file_capture.provider_prefix_bytes, target - 1);
     assert!(!long.end_only());
+}
+
+/// Archiving before the deadline gives capture another copy to compare.
+/// Neither a turn boundary nor a matching tail settles the pending prefix.
+#[test]
+fn archiving_a_rollout_compares_its_provisional_prefix_before_the_deadline() {
+    for compressed in [false, true] {
+        let mut long = Long::stored();
+        if compressed {
+            long.edit('1', '9');
+        }
+        long.append("{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"}}\n");
+        long.pass();
+        assert!(long.end_only());
+        assert!(long.due_at().is_some());
+
+        let archive = long.home.home.join(".codex/archived_sessions");
+        std::fs::create_dir_all(&archive).unwrap();
+        let moved = archive.join("rollout-long.jsonl");
+        if compressed {
+            let bytes = zstd::stream::encode_all(long.bytes.as_bytes(), 1).unwrap();
+            std::fs::write(moved.with_extension("jsonl.zst"), bytes).unwrap();
+            std::fs::remove_file(&long.path).unwrap();
+        } else {
+            std::fs::rename(&long.path, moved).unwrap();
+        }
+        let work = long.pass().file_capture;
+        assert!(work.provider_prefix_bytes > 0);
+        assert!(long.holds_the_file());
+        assert!(!long.end_only());
+        if compressed {
+            assert_eq!(long.chains(), 2);
+            assert_eq!(long.marked(), 1, "the mixed revision stays provisional");
+        } else {
+            assert_eq!(work.provider_prefix_bytes, long.length());
+            assert!(work.prefix_encoded_bytes > 0);
+            assert_eq!(long.chains(), 1);
+            assert_eq!(long.marked(), 0);
+        }
+    }
 }
 
 /// An early edit that comes with an append is taken for an append at first.

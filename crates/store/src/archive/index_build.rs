@@ -479,7 +479,10 @@ pub(crate) fn prepare(archive: &Archive, mut step: impl FnMut(&'static str)) -> 
             step("checking the installed index groups");
             let schema = {
                 let _write = crate::snapshot_lock::hold(paths)?;
-                crate::schema::ensure_index(&index)
+                crate::source::attach(&index, paths, &[crate::source::ArchiveSchema::Inputs])?;
+                let result = crate::schema::ensure_index(&index);
+                index.execute_batch("DETACH inputs")?;
+                result
             };
             match schema {
                 Ok(_) => {
