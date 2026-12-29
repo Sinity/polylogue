@@ -25,9 +25,11 @@
 //! What the records retrieved of a cloud session repeat is found with the
 //! order of that session ([`super::assembly`]).
 
+mod responses;
+
 use super::assembly::Assembly;
-use crate::Result;
-use polylogue_model::Block;
+use crate::{ConnExt as _, Result};
+use polylogue_model::{Block, SessionId, cloud};
 use rusqlite::{Connection, params};
 use std::collections::HashMap;
 
@@ -129,6 +131,14 @@ impl Repeating {
     }
 }
 
+/// Whether the session can have several copies that name its records alike.
+fn is_claude_cloud_session(conn: &Connection, session_pk: i64) -> Result<bool> {
+    let id: String = conn.scalar("SELECT id FROM session WHERE pk = ?1", [session_pk])?;
+    let id = SessionId::parse(&id).ok();
+    let provider = id.as_ref().and_then(cloud::Provider::of);
+    Ok(provider.is_some_and(|(provider, _)| provider == cloud::Provider::Claude))
+}
+
 /// The session's messages whose repeat mark changes, each with its new one,
 /// and the order of a session whose records list its messages.
 pub(super) fn compute(
@@ -147,6 +157,9 @@ pub(super) fn compute(
     if formats.cloud_snapshot {
         assembly = Assembly::of(conn, session_pk)?;
         wanted.extend(assembly.iter_mut().flat_map(Assembly::take_marks));
+    }
+    if is_claude_cloud_session(conn, session_pk)? {
+        wanted.extend(responses::parts(conn, session_pk)?);
     }
     if formats.hermes_snapshot {
         let pairs = hermes(conn, session_pk)?.into_iter();

@@ -1,0 +1,82 @@
+about = "A copy that begins inside a response shows none of it a second time when an older copy holds the whole"
+
+[[file]]
+name = "whole copy"
+at = ".local/state/polylogue/cloud/snapshots/claude/session_01SyntheticTeleport015/20260304T090000Z-000000000001.jsonl"
+json_lines = [
+  { type = "user", uuid = "r1", sessionId = "77aa0000-0000-4000-8000-000000000015", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:00.000Z", remoteSourced = true, message = { role = "user", content = "Compare the two files." } },
+  { type = "attachment", uuid = "r0", parentUuid = "r1", sessionId = "77aa0000-0000-4000-8000-000000000015", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:00.100Z", remoteSourced = true, attachment = { type = "remote_session_change", url = "https://claude.ai/code/session_01SyntheticTeleport015" } },
+  { type = "assistant", uuid = "r2", parentUuid = "r1", sessionId = "77aa0000-0000-4000-8000-000000000015", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:02.000Z", remoteSourced = true, message = { id = "msg_r1", role = "assistant", model = "claude-opus-4-1", content = [{ type = "text", text = "I will look at both files." }], usage = { input_tokens = 10, output_tokens = 3 } } },
+  { type = "assistant", uuid = "r3", parentUuid = "r2", sessionId = "77aa0000-0000-4000-8000-000000000015", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:03.000Z", remoteSourced = true, message = { id = "msg_r1", role = "assistant", model = "claude-opus-4-1", content = [{ type = "tool_use", id = "toolu_r1", name = "Bash", input = { command = "cat a.rs" } }], usage = { input_tokens = 10, output_tokens = 3 } } },
+  { type = "assistant", uuid = "r4", parentUuid = "r3", sessionId = "77aa0000-0000-4000-8000-000000000015", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:04.000Z", remoteSourced = true, message = { id = "msg_r1", role = "assistant", model = "claude-opus-4-1", content = [{ type = "tool_use", id = "toolu_r2", name = "Bash", input = { command = "cat b.rs" } }], usage = { input_tokens = 10, output_tokens = 3 } } },
+  { type = "user", uuid = "r5", parentUuid = "r4", sessionId = "77aa0000-0000-4000-8000-000000000015", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:05.000Z", remoteSourced = true, message = { role = "user", content = [{ type = "tool_result", tool_use_id = "toolu_r1", content = "fn a()" }] } },
+  { type = "user", uuid = "r6", parentUuid = "r5", sessionId = "77aa0000-0000-4000-8000-000000000015", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:06.000Z", remoteSourced = true, message = { role = "user", content = [{ type = "tool_result", tool_use_id = "toolu_r2", content = "fn b()" }] } },
+  { type = "assistant", uuid = "r7", parentUuid = "r6", sessionId = "77aa0000-0000-4000-8000-000000000015", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:08.000Z", remoteSourced = true, message = { id = "msg_r2", role = "assistant", model = "claude-opus-4-1", content = [{ type = "text", text = "They agree." }], usage = { input_tokens = 10, output_tokens = 2 } } },
+]
+
+[[file]]
+name = "whole copy, described"
+describes = { record = "whole copy", retrieved_at = "2026-03-04T09:00:00Z" }
+
+[[file]]
+name = "copy from the second part"
+at = ".local/state/polylogue/cloud/snapshots/claude/session_01SyntheticTeleport015/20260304T100000Z-000000000002.jsonl"
+json_lines = [
+  { type = "assistant", uuid = "r3", parentUuid = "r2", sessionId = "22bb0000-0000-4000-8000-000000000015", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:03.000Z", remoteSourced = true, message = { id = "msg_r1", role = "assistant", model = "claude-opus-4-1", content = [{ type = "tool_use", id = "toolu_r1", name = "Bash", input = { command = "cat a.rs" } }], usage = { input_tokens = 10, output_tokens = 3 } } },
+  { type = "assistant", uuid = "r4", parentUuid = "r3", sessionId = "22bb0000-0000-4000-8000-000000000015", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:04.000Z", remoteSourced = true, message = { id = "msg_r1", role = "assistant", model = "claude-opus-4-1", content = [{ type = "tool_use", id = "toolu_r2", name = "Bash", input = { command = "cat b.rs" } }], usage = { input_tokens = 10, output_tokens = 3 } } },
+  { type = "user", uuid = "r5", parentUuid = "r4", sessionId = "22bb0000-0000-4000-8000-000000000015", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:05.000Z", remoteSourced = true, message = { role = "user", content = [{ type = "tool_result", tool_use_id = "toolu_r1", content = "fn a()" }] } },
+  { type = "user", uuid = "r6", parentUuid = "r5", sessionId = "22bb0000-0000-4000-8000-000000000015", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:06.000Z", remoteSourced = true, message = { role = "user", content = [{ type = "tool_result", tool_use_id = "toolu_r2", content = "fn b()" }] } },
+  { type = "assistant", uuid = "r7", parentUuid = "r6", sessionId = "22bb0000-0000-4000-8000-000000000015", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:08.000Z", remoteSourced = true, message = { id = "msg_r2", role = "assistant", model = "claude-opus-4-1", content = [{ type = "text", text = "They agree." }], usage = { input_tokens = 10, output_tokens = 2 } } },
+  { type = "attachment", uuid = "r8", parentUuid = "r7", sessionId = "22bb0000-0000-4000-8000-000000000015", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:09.000Z", remoteSourced = true, attachment = { type = "remote_session_change", url = "https://claude.ai/code/session_01SyntheticTeleport015" } },
+  { type = "user", uuid = "r9", parentUuid = "r8", sessionId = "22bb0000-0000-4000-8000-000000000015", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T09:30:00.000Z", remoteSourced = true, message = { role = "user", content = "Good." } },
+]
+
+[[file]]
+name = "copy from the second part, described"
+describes = { record = "copy from the second part", retrieved_at = "2026-03-04T10:00:00Z" }
+
+[[file]]
+name = "copy from the third part"
+at = ".local/state/polylogue/cloud/snapshots/claude/session_01SyntheticTeleport015/20260304T110000Z-000000000003.jsonl"
+json_lines = [
+  { type = "assistant", uuid = "r4", parentUuid = "r3", sessionId = "33cc0000-0000-4000-8000-000000000015", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:04.000Z", remoteSourced = true, message = { id = "msg_r1", role = "assistant", model = "claude-opus-4-1", content = [{ type = "tool_use", id = "toolu_r2", name = "Bash", input = { command = "cat b.rs" } }], usage = { input_tokens = 10, output_tokens = 3 } } },
+  { type = "user", uuid = "r5", parentUuid = "r4", sessionId = "33cc0000-0000-4000-8000-000000000015", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:05.000Z", remoteSourced = true, message = { role = "user", content = [{ type = "tool_result", tool_use_id = "toolu_r1", content = "fn a()" }] } },
+  { type = "user", uuid = "r6", parentUuid = "r5", sessionId = "33cc0000-0000-4000-8000-000000000015", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:06.000Z", remoteSourced = true, message = { role = "user", content = [{ type = "tool_result", tool_use_id = "toolu_r2", content = "fn b()" }] } },
+  { type = "assistant", uuid = "r7", parentUuid = "r6", sessionId = "33cc0000-0000-4000-8000-000000000015", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:08.000Z", remoteSourced = true, message = { id = "msg_r2", role = "assistant", model = "claude-opus-4-1", content = [{ type = "text", text = "They agree." }], usage = { input_tokens = 10, output_tokens = 2 } } },
+  { type = "attachment", uuid = "r8", parentUuid = "r7", sessionId = "33cc0000-0000-4000-8000-000000000015", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:09.000Z", remoteSourced = true, attachment = { type = "remote_session_change", url = "https://claude.ai/code/session_01SyntheticTeleport015" } },
+  { type = "user", uuid = "r9", parentUuid = "r8", sessionId = "33cc0000-0000-4000-8000-000000000015", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T09:30:00.000Z", remoteSourced = true, message = { role = "user", content = "Good." } },
+]
+
+[[file]]
+name = "copy from the third part, described"
+describes = { record = "copy from the third part", retrieved_at = "2026-03-04T11:00:00Z" }
+
+[[way]]
+name = "the whole copy last"
+steps = [
+  { write = { file = "copy from the third part" } }, { write = { file = "copy from the third part, described" } }, "store",
+  { write = { file = "copy from the second part" } }, { write = { file = "copy from the second part, described" } }, "store",
+  { write = { file = "whole copy" } }, { write = { file = "whole copy, described" } }, "store",
+]
+
+[facts]
+sessions = ["claude-code:session_01SyntheticTeleport015"]
+
+[[facts.session]]
+id = "claude-code:session_01SyntheticTeleport015"
+holds = [
+  "user: Compare the two files.",
+  "assistant: I will look at both files.",
+  "call Bash: cat a.rs",
+  "call Bash: cat b.rs",
+  "result: fn a()",
+  "result: fn b()",
+  "assistant: They agree.",
+  "user: Good.",
+]
+responses = 2
+
+[facts.usage]
+responses = 2
+input_tokens = 20
+output_tokens = 5
