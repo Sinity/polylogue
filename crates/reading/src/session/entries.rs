@@ -34,7 +34,7 @@ struct Span {
 }
 
 pub(crate) struct ShownEntries<'r, 'c> {
-    reader: &'r Reader<'r>,
+    pub(super) reader: &'r Reader<'r>,
     composed: &'c ComposedSession,
     profile: ShowProfile,
     spans: Vec<Span>,

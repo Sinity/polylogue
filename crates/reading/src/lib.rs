@@ -1474,11 +1474,9 @@ fn rows_page(
                 session_read: reading.accepted_start().cloned(),
                 versions: Some(versions),
             });
-            let shown = reading.shown(reader)?;
-            let from = (within, direction);
-            reading.place(
-                reader, services, operation, &shown, from, &mut pager, places,
-            )
+            reading
+                .cut(reader)?
+                .place(services, operation, (within, direction), &mut pager, places)
         }
     };
     rows::visit_rows(
