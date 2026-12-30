@@ -1942,23 +1942,25 @@ fn caught_while_written(partial: &[Block], whole: &[Block]) -> bool {
 /// sixteen hex digits of the BLAKE3 of the shown ID, a newline and the
 /// message's text blocks joined by blank lines. It depends on the source's
 /// ID and content alone, never on what arrived before.
-pub(crate) fn own_copy_name(shown: &str, conversation: &str, blocks: &[Block]) -> Result<String> {
-    let session = SessionId::parse(conversation).map_err(StoreError::internal)?;
-    let text = blocks
-        .iter()
-        .filter_map(|block| match block {
-            Block::Text { text } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    let hash = blake3::hash(format!("{shown}\n{text}").as_bytes()).to_hex();
-    Ok(format!(
+fn own_copy_name(shown: &str, session: &SessionId, blocks: &[Block]) -> String {
+    let mut digest = blake3::Hasher::new();
+    digest.update(shown.as_bytes());
+    digest.update(b"\n");
+    let mut separator: &[u8] = b"";
+    for block in blocks {
+        if let Block::Text { text } = block {
+            digest.update(separator);
+            digest.update(text.as_bytes());
+            separator = b"\n\n";
+        }
+    }
+    let hash = digest.finalize().to_hex();
+    format!(
         "{}:{}~{}",
         session.origin().as_str(),
         session.native().as_str(),
         &hash.as_str()[..16]
-    ))
+    )
 }
 
 /// One eligible statement and the evidence used to compare it. Its
@@ -2093,16 +2095,6 @@ struct Selected {
     place: Option<Vec<u8>>,
 }
 
-/// One conversation's row of a shown message ID: the origin's (`None`)
-/// or another conversation's own copy.
-struct ConversationRow<'s> {
-    conversation: Option<String>,
-    /// Its statements, as indexes into [`Selected::standing`].
-    members: Vec<usize>,
-    id: String,
-    reduced: ReducedMessage<'s>,
-}
-
 /// A statement and its link to one of the rows its ID is shown with.
 struct Member {
     pk: i64,
@@ -2136,21 +2128,30 @@ impl<'c> Reducer<'c> {
         let selected = self
             .select_statements(shown, None)?
             .expect("unrestricted selection");
-        self.resolve_selected(shown, &selected)
+        self.resolve_selected(shown, selected)
     }
 
-    fn resolve_selected(&mut self, shown: &str, selected: &Selected) -> Result<ResolvedMessage> {
-        let mut rows = Vec::with_capacity(1);
-        // Each row's statements, and what its selected one states.
-        let mut states = Vec::with_capacity(1);
-        for row in self.conversation_rows(shown, selected)? {
-            let ConversationRow {
-                conversation,
-                members,
-                id,
-                mut reduced,
-            } = row;
-            let message = self.bind_message(&id, &mut reduced)?;
+    fn resolve_selected(&mut self, shown: &str, selected: Selected) -> Result<ResolvedMessage> {
+        let Selected {
+            standing: statements,
+            candidates,
+            retracted,
+            mut place,
+        } = selected;
+        let conversations = self.conversations(&statements, candidates)?;
+        let versions = sparse_versions(&statements);
+        let mut rows = Vec::with_capacity(conversations.len());
+        let mut states = Vec::with_capacity(conversations.len());
+        // A superseded statement still belongs to the origin (row zero).
+        let mut membership = vec![0; statements.len()];
+        for (conversation, members) in conversations {
+            let copy = conversation.is_some();
+            let mut reduced =
+                self.reduce_message(shown, &statements, &members, &versions, conversation)?;
+            if !copy && let Some(place) = place.take() {
+                reduced.order = place;
+            }
+            let message = self.bind_message(&mut reduced)?;
             let mut groups: Vec<_> = reduced
                 .groups
                 .iter()
@@ -2161,38 +2162,33 @@ impl<'c> Reducer<'c> {
             // several local statements disagree. Only a change to this
             // message or its placement can take away that precedence.
             // A copy may have been placed again after selection.
-            let local_parent = selected.standing.len() > 1
-                && conversation.is_none()
-                && message.parent.is_some()
-                && {
-                    let donor = reduced
-                        .groups
-                        .iter()
-                        .find(|(group, _)| *group == FieldGroup::Parent)
-                        .map_or(reduced.content, |(_, source)| *source);
-                    self.ids.session(&donor.session)? == reduced.session
-                };
-            states.push((members, &reduced.content.hash, local_parent));
+            let local_parent = statements.len() > 1 && !copy && message.parent.is_some() && {
+                let donor = reduced
+                    .groups
+                    .iter()
+                    .find(|(group, _)| *group == FieldGroup::Parent)
+                    .map_or(reduced.content, |(_, source)| *source);
+                self.ids.session(&donor.session)? == reduced.session
+            };
+            for index in members {
+                membership[index] = rows.len();
+            }
+            states.push((&reduced.content.hash, local_parent));
             rows.push(ResolvedRow {
-                copy: conversation.is_some(),
+                copy,
                 session: reduced.session,
                 message,
                 groups,
             });
         }
-        let mut standing = Vec::with_capacity(selected.standing.len());
-        for (i, statement) in selected.standing.iter().enumerate() {
-            // The row its conversation shows, or the origin's: a statement
-            // an input's newer chain supersedes still belongs to that one.
-            // A retracted one belongs to none.
-            let row = (!selected.retracted[i] && !rows.is_empty())
-                .then(|| states.iter().position(|(members, ..)| members.contains(&i)))
-                .map(|row| row.unwrap_or(0));
+        let mut standing = Vec::with_capacity(statements.len());
+        for (i, statement) in statements.iter().enumerate() {
+            let row = (!retracted[i] && !rows.is_empty()).then_some(membership[i]);
             let apart = match row {
                 Some(row) if rows[row].session == self.ids.session(&statement.session)? => {
-                    (statement.hash != *states[row].1).then_some(1)
+                    (statement.hash != *states[row].0).then_some(1)
                 }
-                Some(row) if states[row].2 => Some(2),
+                Some(row) if states[row].1 => Some(2),
                 _ => Some(1),
             };
             standing.push(Member {
@@ -2232,7 +2228,7 @@ impl<'c> Reducer<'c> {
                 continue;
             }
             if let Some(selected) = self.select_statements(&shown, Some(pk))? {
-                resolved.push(self.resolve_selected(&shown, &selected)?);
+                resolved.push(self.resolve_selected(&shown, selected)?);
             }
             seen.insert(shown);
         }
@@ -2319,56 +2315,6 @@ impl<'c> Reducer<'c> {
         }))
     }
 
-    /// The row each conversation that recorded `shown` shows of it: the
-    /// origin's under `shown`, and each other's under its own copy's name
-    /// ([`own_copy_name`]).
-    fn conversation_rows<'s>(
-        &mut self,
-        shown: &str,
-        selected: &'s Selected,
-    ) -> Result<Vec<ConversationRow<'s>>> {
-        let Selected {
-            standing,
-            candidates,
-            place,
-            ..
-        } = selected;
-        let groups = if candidates.is_empty() {
-            Vec::new()
-        } else {
-            self.conversations(standing, candidates.clone())?
-        };
-        let mut rows = Vec::with_capacity(groups.len());
-        for (conversation, members) in groups {
-            let mut reduced = self.reduce_message(shown, standing, &members)?;
-            let id = match &conversation {
-                None => {
-                    if let Some(place) = place {
-                        reduced.order = place.clone();
-                    }
-                    shown.to_owned()
-                }
-                Some(conversation) => {
-                    let versions = sparse_versions(standing);
-                    let body = self.body(reduced.content, &versions)?;
-                    let id = own_copy_name(shown, conversation, &body.message.blocks)?;
-                    reduced.header.id = MessageId::parse(&id).map_err(StoreError::internal)?;
-                    reduced.header.session =
-                        SessionId::parse(conversation).map_err(StoreError::internal)?;
-                    reduced.session = conversation.clone();
-                    id
-                }
-            };
-            rows.push(ConversationRow {
-                conversation,
-                members,
-                id,
-                reduced,
-            });
-        }
-        Ok(rows)
-    }
-
     /// The statements of one shown ID by the conversation that recorded
     /// them, the origin's first (`None`). A statement in a copy run of its
     /// chain belongs to the run's child; any other to its shown session. A
@@ -2382,7 +2328,10 @@ impl<'c> Reducer<'c> {
         candidates: Vec<usize>,
     ) -> Result<Vec<(Option<String>, Vec<usize>)>> {
         let tx = self.conn;
-        let first = &standing[candidates[0]].blocks_hash;
+        let Some(&first) = candidates.first() else {
+            return Ok(Vec::new());
+        };
+        let first = &standing[first].blocks_hash;
         if candidates
             .iter()
             .all(|&i| standing[i].blocks_hash == *first)
@@ -2562,9 +2511,10 @@ impl<'c> Reducer<'c> {
         id: &str,
         standing: &'a [MessageStatement],
         members: &[usize],
+        versions: &SparseVersions<'_>,
+        copy: Option<String>,
     ) -> Result<ReducedMessage<'a>> {
         let tx = self.conn;
-        let versions = sparse_versions(standing);
         let (main, owner, groups, header) = if let [only] = members {
             (*only, None, Vec::new(), None)
         } else {
@@ -2592,7 +2542,7 @@ impl<'c> Reducer<'c> {
                             (message, blocks, None)
                         } else {
                             let (message, blocks, summary) =
-                                SparseSummary::of(self.body(existing, &versions)?)?;
+                                SparseSummary::of(self.body(existing, versions)?)?;
                             (message, blocks, Some(summary))
                         };
                         let session = self.ids.session(&existing.session)?;
@@ -2623,7 +2573,7 @@ impl<'c> Reducer<'c> {
                     fullness: None,
                 });
             }
-            self.measure_readings(&mut candidates, &versions)?;
+            self.measure_readings(&mut candidates, versions)?;
             let owner = if candidates
                 .iter()
                 .all(|claim| claim.header.session == candidates[0].header.session)
@@ -2723,53 +2673,27 @@ impl<'c> Reducer<'c> {
             (main, Some(session), groups, Some(composed.message))
         };
         let content = &standing[main];
-        // Selection already composed a header for multiple statements. A
-        // singleton takes the fields its parse prepared with its blocks.
-        let (mut message, value) = if let Some(mut value) = self.prepared.take(content) {
-            let prepared = value.measured.header.take();
-            let message = match (header, prepared) {
-                (Some(message), _) => message,
-                (None, Some(message)) => {
-                    #[cfg(debug_assertions)]
-                    {
-                        let stored = crate::encoding::read_message_fields(
-                            self.reader.bytes(tx, content.stored)?,
-                        )?
-                        .0;
-                        debug_assert_eq!(stored, *message, "a prepared header is its stored one");
-                    }
-                    *message
-                }
-                (None, None) => {
-                    header_decoded();
-                    let (message, count) = crate::encoding::read_message_fields(
-                        self.reader.bytes(tx, content.stored)?,
-                    )?;
-                    content.layout.check_count(count)?;
-                    message
-                }
-            };
-            (message, value)
-        } else {
-            let mut stored = self.body(content, &versions)?;
-            let value = ProjectedBlocks {
-                measured: MeasuredBlocks::of(std::mem::take(&mut stored.message.blocks)),
-                selection: stored.selection,
-                pieces: stored.pieces,
-                text_ids: stored.text_ids,
-            };
-            (header.unwrap_or(stored.message), value)
-        };
+        let destination = copy
+            .as_deref()
+            .map(SessionId::parse)
+            .transpose()
+            .map_err(StoreError::internal)?;
+        let (mut message, value) =
+            self.project_message(id, content, versions, header, destination.as_ref())?;
         let session = match owner {
             Some(owner) => owner,
             None => self.ids.session(&content.session)?,
         };
-        message.id = MessageId::parse(id).map_err(StoreError::internal)?;
-        message.session = SessionId::parse(&session).map_err(StoreError::internal)?;
+        message.session = match destination {
+            Some(destination) => destination,
+            None => SessionId::parse(&session).map_err(StoreError::internal)?,
+        };
         if let Some(parent) = &message.parent {
             let renamed = self.ids.named_in(&session, &parent.to_string())?;
             message.parent = Some(MessageId::parse(&renamed).map_err(StoreError::internal)?);
         }
+        // Parent names are resolved in the source session before placement.
+        let session = copy.unwrap_or(session);
         // Another statement can establish that this response finished
         // without contributing a stop reason to the shown content.
         let in_progress = content.completion == FinishState::InProgress
@@ -2793,9 +2717,70 @@ impl<'c> Reducer<'c> {
         })
     }
 
+    /// The chosen header and the blocks it displays. Prepared blocks have
+    /// already shed ordinary prose. A divergent copy needs the original
+    /// text for its name even when its measurements are ready.
+    fn project_message(
+        &mut self,
+        id: &str,
+        content: &MessageStatement,
+        versions: &SparseVersions<'_>,
+        header: Option<Message>,
+        destination: Option<&SessionId>,
+    ) -> Result<(Message, ProjectedBlocks)> {
+        let tx = self.conn;
+        let mut name = Cow::Borrowed(id);
+        let (mut message, value) = match (destination, self.prepared.take(content)) {
+            (None, Some(mut value)) => {
+                let prepared = value.measured.header.take();
+                let message = match (header, prepared) {
+                    (Some(message), _) => message,
+                    (None, Some(message)) => {
+                        #[cfg(debug_assertions)]
+                        {
+                            let stored = crate::encoding::read_message_fields(
+                                self.reader.bytes(tx, content.stored)?,
+                            )?
+                            .0;
+                            debug_assert_eq!(
+                                stored, *message,
+                                "a prepared header is its stored one"
+                            );
+                        }
+                        *message
+                    }
+                    (None, None) => {
+                        header_decoded();
+                        let (message, count) = crate::encoding::read_message_fields(
+                            self.reader.bytes(tx, content.stored)?,
+                        )?;
+                        content.layout.check_count(count)?;
+                        message
+                    }
+                };
+                (message, value)
+            }
+            (copy, prepared) => {
+                let mut stored = self.body(content, versions)?;
+                if let Some(session) = copy {
+                    name = Cow::Owned(own_copy_name(id, session, &stored.message.blocks));
+                }
+                let value = prepared.unwrap_or_else(|| ProjectedBlocks {
+                    measured: MeasuredBlocks::of(std::mem::take(&mut stored.message.blocks)),
+                    selection: stored.selection,
+                    pieces: stored.pieces,
+                    text_ids: stored.text_ids,
+                });
+                (header.unwrap_or(stored.message), value)
+            }
+        };
+        message.id = MessageId::parse(&name).map_err(StoreError::internal)?;
+        Ok((message, value))
+    }
+
     /// Resolve value, price, placement and block columns together for
     /// new and existing destinations under the same final identities.
-    fn bind_message(&mut self, id: &str, reduced: &mut ReducedMessage<'_>) -> Result<NewMessage> {
+    fn bind_message(&mut self, reduced: &mut ReducedMessage<'_>) -> Result<NewMessage> {
         let ReducedMessage {
             content,
             header: message,
@@ -2885,7 +2870,7 @@ impl<'c> Reducer<'c> {
                 .and_then(|v| v.as_str())
                 .map(str::to_owned),
             pk: None,
-            id: id.to_owned(),
+            id: message.id.to_string(),
             session_pk: 0,
             parent,
             at,

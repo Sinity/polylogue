@@ -19,6 +19,28 @@ fn decode(id: &str) -> Result<(Message, usize)> {
 }
 
 #[test]
+fn copy_names_keep_the_original_text_framing() {
+    let session = SessionId::parse("claude-code:copy").unwrap();
+    let text = |value: &str| Block::Text { text: value.into() };
+    let blocks = [
+        text(""),
+        Block::Thinking {
+            text: Some("private".into()),
+            summary: None,
+            signature: None,
+            redacted: false,
+        },
+        text("café"),
+        text(""),
+    ];
+    let hash = blake3::hash("claude-code:source\n\n\ncafé\n\n".as_bytes()).to_hex();
+    assert_eq!(
+        own_copy_name("claude-code:source", &session, &blocks),
+        format!("claude-code:copy~{}", &hash.as_str()[..16])
+    );
+}
+
+#[test]
 fn parent_selection_uses_structural_and_credit_order_after_withdrawal() {
     let source = |input: &str, hash: u8, start: i64| MessageStatement {
         pk: i64::from(hash),
