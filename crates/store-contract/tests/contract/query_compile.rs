@@ -228,9 +228,10 @@ fn fields_choose_the_columns() {
 #[test]
 fn a_feed_position_names_all_five_counters() {
     c("feed where after:generation:12:9:3:1");
+    c("feed where after:generation:12:9:3:1:1234567890ABCDEF1234567890ABCDEF");
     assert!(
         compile_err("feed where after:generation:12:3")
-            .contains("INDEX_INSTANCE:INDEX:INPUTS:AUTHORED:QUERIES")
+            .contains("position from a completed feed batch")
     );
 }
 

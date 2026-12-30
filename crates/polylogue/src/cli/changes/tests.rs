@@ -1,5 +1,5 @@
 use super::*;
-use polylogue_model::ReadPosition;
+use polylogue_model::FeedPosition;
 use serde_json::{Value, json};
 
 fn wire(lines: &[Value]) -> Vec<u8> {
@@ -16,7 +16,7 @@ fn wire(lines: &[Value]) -> Vec<u8> {
 
 fn example() -> Vec<Value> {
     vec![
-        json!({"type":"begin","position":"g:1:1:1:1","index_instance":"g","replacement":false,"index_instance_changed":false}),
+        json!({"type":"begin","position":"g:1:1:1:1","index_instance":"g","replacement":false,"index_instance_changed":false,"archive_replacement":false}),
         json!({"type":"change","position":"g:1:1:1:1","component":"archive","change":{"kind":"annotation","ref":"a","seq":2}}),
         json!({"type":"change","position":"g:1:1:1:1","component":"archive","change":{"kind":"annotation","ref":"b","seq":2}}),
         json!({"type":"change","position":"g:1:1:1:1","component":"index","change":{"kind":"session","ref":"test:a","seq":2}}),
@@ -166,7 +166,7 @@ fn a_receiver_stages_the_replacement_references_until_complete_after_a_rebuild()
     fn prepared(home: &ClaudeHome, since: Option<&str>) -> Vec<u8> {
         let pool = home.reads();
         let reader = pool.reader().unwrap();
-        let mut file = crate::daemon::query::feed::prepare_with(
+        let (mut file, _) = crate::daemon::query::feed::prepare_with(
             &reader,
             since,
             &query_language::time::Clock::new(
@@ -255,8 +255,11 @@ fn a_receiver_stages_the_replacement_references_until_complete_after_a_rebuild()
     );
     let next = current.last().unwrap()["position"].as_str().unwrap();
     assert_ne!(
-        ReadPosition::parse(next).unwrap().index_instance,
-        ReadPosition::parse(&checkpoint).unwrap().index_instance
+        FeedPosition::parse(next).unwrap().read.index_instance,
+        FeedPosition::parse(&checkpoint)
+            .unwrap()
+            .read
+            .index_instance
     );
 }
 

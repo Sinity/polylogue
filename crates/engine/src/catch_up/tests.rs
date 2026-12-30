@@ -541,8 +541,23 @@ fn a_wait_counts_from_its_beginning_until_the_rows_are_read() {
     let report = engine.run_until_idle().unwrap();
     let after = since.elapsed().as_millis();
     assert!((before..=after).contains(&u128::from(report.max_parse_wait_ms.unwrap())));
+    assert_eq!(report.max_parse_wait_reason.as_deref(), Some("reader"));
     assert_eq!(home.texts("waits"), ["once"]);
     assert_eq!(engine.catch_up.parse_wait(1_000_000_000_000), None);
+}
+
+#[test]
+fn the_longest_completed_wait_keeps_its_reason_across_idle_reports() {
+    let mut total = Report::default();
+    for (ms, reason) in [(0, "reader"), (8, "backlog"), (3, "new"), (8, "reader")] {
+        total.add(Report {
+            max_parse_wait_ms: Some(ms),
+            max_parse_wait_reason: Some(reason.into()),
+            ..Report::default()
+        });
+    }
+    assert_eq!(total.max_parse_wait_ms, Some(8));
+    assert_eq!(total.max_parse_wait_reason.as_deref(), Some("backlog"));
 }
 
 /// Of the list, an index that another one replaces parses only its share
