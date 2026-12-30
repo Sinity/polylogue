@@ -21,11 +21,13 @@ fn submit_body(env: &crate::Fixture, options: &[&str], body: &[u8]) -> Output {
     child.wait_with_output().unwrap()
 }
 
+pub(super) const REQUEST: &str = r#"{"version":1,"session":"shell-example","turn":"turn-1","attempt":"attempt-1","sequence":0,"event":{"kind":"request","prompt":"Synthetic question","provider":"example","raw_base64":"eA=="}}"#;
+
 #[test]
 fn assistant_event_requires_one_bounded_stdin_frame() {
     let dir = tempfile::tempdir().unwrap();
     let env = crate::Fixture::under(dir.path());
-    let frame = r#"{"version":1,"session":"shell-example","turn":"turn-1","attempt":"attempt-1","sequence":0,"event":{"kind":"request","prompt":"Synthetic question","provider":"example","raw_base64":"eA=="}}"#;
+    let frame = REQUEST;
     let argv = cli(&env, &["--json", "assistant-event", "--request", frame]);
     assert!(!argv.status.success(), "{argv:?}");
     let error = json(&argv);

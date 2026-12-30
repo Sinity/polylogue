@@ -162,6 +162,13 @@ Long groups continue on indented lines.
 - **`help --all`** is the full reference and the agents' skill file: every verb, command, option, unit and field, with each row's reason. `help capabilities` publishes every operation's argument and reply schemas, the arguments the MCP tool list leaves out included ([interfaces.md](interfaces.md#operation-table)).
 - `help` lists the first-word rule in one line: a word that is also a command runs the command, and inner quotes search for it.
 
+The command examples use `/home/op` for the operator’s home. Supply your own
+paths and choose fresh output files. The address in `dev import-status` and
+`dev input` names the Morrow ChatGPT export. On another archive, use the
+BLAKE3 address from your import report. Run `dev verify`, `dev pack-stopped`
+and `hold-writes` with the target daemon stopped. Once it starts, use
+`accept-writes` from the operator’s terminal to lift a write hold.
+
 ## Explain
 
 `--explain` on any line prints how it is read and what it would do, and runs nothing:

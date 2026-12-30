@@ -257,26 +257,6 @@ fn first_five_minutes_on_morrow() {
         vectors |= args.contains(&"--vectors");
     }
     assert!(vectors, "{status}");
-    // Run examples that need only this fixture. Use their shell quoting
-    // verbatim, including the SQL statement.
-    for name in ["help", "corpus", "install", "dev sql"] {
-        let topic = run(&["help", name]);
-        let mut ran = false;
-        for line in topic
-            .lines()
-            .filter_map(|line| line.strip_prefix("  "))
-            .filter(|line| line.starts_with("polylogue "))
-        {
-            if name == "install" {
-                assert!(line.ends_with(" --dry-run"), "{line}");
-            }
-            let answer = printed_cli(&env, line);
-            assert!(answer.status.success(), "{line}: {answer:?}");
-            assert!(!answer.stdout.is_empty(), "{line}");
-            ran = true;
-        }
-        assert!(ran, "{topic}");
-    }
     let list = run(&["sessions where origin:codex"]);
     assert!(list.contains("Review parser"), "{list}");
     let topic = run(&["help", "pick"]);
@@ -294,3 +274,5 @@ fn first_five_minutes_on_morrow() {
         assert!(review.contains("Review src/parse.rs"), "{review}");
     }
 }
+
+mod examples;

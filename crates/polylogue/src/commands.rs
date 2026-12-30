@@ -606,7 +606,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         name: "dev import-status",
         examples: &[
-            "polylogue dev import-status 0000000000000000000000000000000000000000000000000000000000000000",
+            "polylogue dev import-status 1eec57318b1dda1f1c2c9f0f1fd2cc9ae9bae7ba82f5ba21e7fcfee453f5eeea",
         ],
         help: "Check recorded inputs by their BLAKE3 addresses and report their parser and readability state from the serving index",
         reason: "Recover the current state of an import after a lost reply without importing its bytes again",
@@ -634,7 +634,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         name: "dev input",
         examples: &[
-            "polylogue dev input 0000000000000000000000000000000000000000000000000000000000000000 --to original.jsonl",
+            "polylogue dev input 1eec57318b1dda1f1c2c9f0f1fd2cc9ae9bae7ba82f5ba21e7fcfee453f5eeea --to original.json",
         ],
         help: "The stored bytes of one input, whether or not a parser reads it",
         reason: "Read an original no parser reads, or compare a parsed one with its source",
