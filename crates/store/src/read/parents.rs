@@ -332,7 +332,10 @@ fn parent_frame(
     };
     let child = &frame.session;
     let mut prefixes = BTreeMap::<SessionId, bool>::new();
-    let mut forks = BTreeSet::new();
+    let copies = copies::Copies::of(conn, child)?;
+    let listed = copies.listed();
+    let mut points = BTreeMap::<SessionId, String>::new();
+    let mut conflict = false;
     for (name, point, copies) in crate::lineage::inherited_prefixes(conn, &child.to_string())? {
         let Ok(parent) = SessionId::parse(&name) else {
             frame.issues.push(ParentIssue::InvalidParent {
@@ -342,28 +345,26 @@ fn parent_frame(
             continue;
         };
         *prefixes.entry(parent.clone()).or_default() |= copies;
-        if let Some(point) = point {
-            forks.insert((parent, point));
+        let Some(point) = point else { continue };
+        // A listed copy names each member of one prefix. Its points do
+        // not compete to cut the parent. Distinct parents still conflict.
+        if let Some(previous) = points.get(&parent)
+            && (listed.contains(&parent) || previous == &point)
+        {
+            continue;
         }
-    }
-
-    let conflict = forks.len() > 1;
-    if conflict {
-        let mut recorded = forks.iter();
-        let (first, first_branch_point) = recorded.next().expect("conflicting recorded forks");
-        for (second, second_branch_point) in recorded {
+        if let Some((first, first_branch_point)) = points.first_key_value() {
+            conflict = true;
             frame.issues.push(ParentIssue::ConflictingParents {
                 child: child.clone(),
                 first: first.clone(),
                 first_branch_point: first_branch_point.clone(),
-                second: second.clone(),
-                second_branch_point: second_branch_point.clone(),
+                second: parent.clone(),
+                second_branch_point: point.clone(),
             });
         }
+        points.entry(parent).or_insert(point);
     }
-    let copies = copies::Copies::of(conn, child)?;
-    let listed = copies.listed();
-    let points: BTreeMap<_, _> = forks.into_iter().collect();
     let mut members = HashSet::new();
     for (parent, copied) in prefixes {
         // A list (including a declared empty list) chooses members. Without

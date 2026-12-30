@@ -1966,6 +1966,34 @@ fn a_session_says_how_many_of_its_messages_another_session_shows() {
             assert!(!text.contains("of its messages"), "{session}: {text}");
         }
     }
+    let inherited = read(
+        &d,
+        "session:claude-code:fork",
+        ReadOptions {
+            show: vec!["inherited".into()],
+            ..Default::default()
+        },
+    );
+    assert!(
+        !inherited
+            .document
+            .items
+            .iter()
+            .any(|item| matches!(item.kind, ItemKind::LinkIssue { .. })),
+        "{:?}",
+        inherited.document.items
+    );
+    let inherited = texts(&inherited);
+    for said in same {
+        assert_eq!(
+            inherited
+                .iter()
+                .filter(|text| text.as_str() == said)
+                .count(),
+            1,
+            "{inherited:?}"
+        );
+    }
     let (_, reading, _) = shown("fork");
     assert!(
         reading.contains("continues claude-code:parent (3 earlier messages"),

@@ -2,18 +2,10 @@
 //! `author_of` decides from its evidence (docs/annotations.md#how-each-channel-decides).
 use super::*;
 
-/// A note posted to the real listener by a child process with `variables`
+/// A request posted to the real listener by a child process with `variables`
 /// as its whole environment beside `PATH`. It is not a browser: it sends no
 /// origin and, on loopback, no credential.
-fn post_note_from(server: &Server, id: &str, variables: &[(&str, &str)]) {
-    let body = serde_json::json!({
-        "operation": "rows",
-        "request_id": id,
-        "arguments": {
-            "references": ["repo:morrow"],
-            "steps": [{"verb": "note", "as": "note", "text": "written over http"}],
-        },
-    });
+pub(super) fn post_from(server: &Server, body: serde_json::Value, variables: &[(&str, &str)]) {
     let script = "import sys, urllib.request\n\
         request = urllib.request.Request(sys.argv[1], data=sys.argv[2].encode(), headers={\n\
             'Content-Type': 'application/json'})\n\
@@ -30,7 +22,19 @@ fn post_note_from(server: &Server, id: &str, variables: &[(&str, &str)]) {
         ])
         .status()
         .unwrap();
-    assert!(status.success(), "{id}: {status}");
+    assert!(status.success(), "{body}: {status}");
+}
+
+fn post_note_from(server: &Server, id: &str, variables: &[(&str, &str)]) {
+    let body = serde_json::json!({
+        "operation": "rows",
+        "request_id": id,
+        "arguments": {
+            "references": ["repo:morrow"],
+            "steps": [{"verb": "note", "as": "note", "text": "written over http"}],
+        },
+    });
+    post_from(server, body, variables);
 }
 
 /// The stored author and channel of the note request `id` wrote.

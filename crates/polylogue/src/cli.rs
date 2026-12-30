@@ -2,7 +2,6 @@
 //! its verbs, `cli/line.rs`) or a command, each a subcommand generated from
 //! its row. Every command takes `--json` for programs and agents.
 
-pub(crate) mod attachment;
 pub(crate) mod calling_process;
 pub mod changes;
 pub(crate) mod completion;

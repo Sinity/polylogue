@@ -1020,14 +1020,17 @@ fn portable_outputs_preserve_message_bytes_and_local_destinations() {
     with_source(
         &[source_record("u1", "user", json!("=1,\"λ\"\nsecond"))],
         |fixture, dir| {
-            let run = |args: &[&str]| {
-                let out = command(fixture)
+            let invoke = |args: &[&str]| {
+                command(fixture)
                     .args(args)
                     .env("PATH", dir)
                     .env("OUT", dir.join("received"))
                     .env("TMPDIR", dir)
                     .output()
-                    .unwrap();
+                    .unwrap()
+            };
+            let run = |args: &[&str]| {
+                let out = invoke(args);
                 assert!(out.status.success(), "{args:?} {out:?}");
                 String::from_utf8(out.stdout).unwrap()
             };
@@ -1051,6 +1054,12 @@ fn portable_outputs_preserve_message_bytes_and_local_destinations() {
                 citation.contains("<span:block:claude-code:u1#0#b=0-14> b3:"),
                 "{citation}"
             );
+            let failed = invoke(&[session, "read", "--to", "clipboard"]);
+            assert!(!failed.status.success());
+            let diagnostic = String::from_utf8(failed.stderr).unwrap();
+            for name in ["wl-copy", "xclip", "pbcopy"] {
+                assert!(diagnostic.contains(name), "{diagnostic}");
+            }
             for (helper, script) in [
                 (
                     "wl-copy",

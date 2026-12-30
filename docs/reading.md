@@ -180,7 +180,7 @@ A format encodes a reading or a row table. It never selects content, and it esca
 ```sh
 polylogue messages --format csv
 polylogue messages --fields role,id,at --to report.csv
-polylogue 'messages where "zone" repo:morrow' read --format citation
+polylogue 'messages where "chrono" repo:morrow' read --format citation
 ```
 
 Listing exports use the query's ordered columns, including `| fields role,id` or `--fields role,id`. The client follows the returned page calls in order and writes the header once. A failed continuation leaves an existing destination file intact. CSV timestamps use UTC, nested cells use compact JSON, negative numbers remain numeric, and missing and null cells are `\U` and `\N`. Empty text is `""`. A leading apostrophe protects text beginning with a backslash, apostrophe, spreadsheet formula operator (including after whitespace), tab or line break. Remove this one protective character when reading the original text. JSONL preserves the typed values directly.
@@ -199,7 +199,7 @@ Compaction indicators carry the event time and its recorded accuracy. Unknown cl
 Writing out a selection is reading it to a directory:
 
 ```sh
-polylogue 'repo:sinex since:30d' read --to ~/out/sinex/ --format json
+polylogue 'repo:morrow' read --to ~/out/morrow/ --format json
 ```
 
 A trailing slash or an existing directory selects a bundle. Other paths select a single document. The CLI makes this choice before sending the line and keeps it through retries. A conflicting change to the path can prevent publication. Annotations are written out the same way: `polylogue annotations read --to ~/out/notes`.
