@@ -488,3 +488,30 @@ fn a_call_site_is_the_innermost_product_function_without_its_place() {
     );
     assert_eq!(statements::call_site("   0: <unknown>\n   1: main\n"), None);
 }
+
+#[test]
+fn profiling_line_tables_name_the_store_caller_without_paths_or_arguments() {
+    let printed = "  0: started
+             at crates/store/src/activity/statements.rs:208:20
+  1: traced
+             at /local/checkout/crates/store/src/activity.rs:547:39
+  2: sqlite3_step
+  3: query_row<polylogue_store::writer::Row>
+             at /cache/rusqlite/src/statement.rs:231:4
+  4: {closure#1}
+             at crates/store/src/writer/statements.rs:84:8
+  5: append<private::Type>
+             at /local/checkout/crates/store/src/writer/statements.rs:12:8
+  6: write
+             at crates/store/src/writer.rs:102:3";
+    assert_eq!(
+        statements::call_site(printed).as_deref(),
+        Some("polylogue_store::writer::statements::append")
+    );
+    for location in ["other/src/writer.rs:2", "crates/store/src/../data.rs:4"] {
+        assert_eq!(
+            statements::call_site(&format!(" 0: write\n at {location}")),
+            None
+        );
+    }
+}

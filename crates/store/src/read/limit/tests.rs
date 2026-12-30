@@ -445,3 +445,36 @@ fn a_part_that_runs_out_of_its_time_leaves_the_request_its_own() {
     let over = ReadLimit::new(Duration::ZERO, Default::default());
     assert!(over.until(Instant::now(), || over.check()).is_err());
 }
+
+#[test]
+fn active_capture_limits_texts_and_bytes_but_keeps_counting_known_queries() {
+    let conn = Connection::open_in_memory().unwrap();
+    let limit = ReadLimit::tracing(true, || ReadLimit::without_deadline(Default::default()));
+    limit.scope(|| {
+        limit.install(&conn).unwrap();
+        let run = |sql: &str| {
+            assert_eq!(
+                conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap(),
+                1
+            );
+        };
+        run("SELECT 1");
+        run(&format!("SELECT 1 /*{}*/", "x".repeat(CAPTURE_BYTES)));
+        for i in 1..=CAPTURE_TEXTS {
+            run(&format!("SELECT 1 /* {i} */"));
+        }
+        run("SELECT 1");
+    });
+    let (costs, omitted) = limit.statement_profile();
+    assert_eq!(omitted, 2);
+    assert_eq!(costs.len(), CAPTURE_TEXTS);
+    assert_eq!(
+        costs.iter().map(|row| row.runs).sum::<u64>(),
+        CAPTURE_TEXTS as u64 + 1
+    );
+    assert!(costs.iter().map(|row| row.sql.len()).sum::<usize>() <= CAPTURE_BYTES);
+    assert_eq!(
+        costs.iter().find(|row| row.sql == "SELECT 1").unwrap().runs,
+        2
+    );
+}

@@ -1036,3 +1036,41 @@ fn coarse_clocks_do_not_create_precise_waits_or_tool_durations() {
     let time = times(&reader, &Selection::default()).unwrap().remove(0);
     assert_eq!(time.span.unwrap().tool_untimed, 1);
 }
+
+#[test]
+fn replayed_intervals_skip_equal_rows_and_still_apply_links_and_edits() {
+    let mut w = WriterArchive::new();
+    w.write(
+        "s",
+        (0..128)
+            .flat_map(|i| prose("s", i, 1000 + i64::from(i) * 100, "question"))
+            .collect(),
+    );
+    w.writer.summarize().unwrap();
+    w.writer.flush().unwrap();
+    let pk = w.session_pk("claude-code:s");
+    let conn = Connection::open(w.archive.index_db()).unwrap();
+    let facts = read_rows(&conn, pk).unwrap().facts;
+    assert_eq!(facts.len(), 127);
+    let (_, individual) =
+        crate::fixture::steps(&conn, |db| put_intervals(db, pk, 0, &facts, &[]).unwrap());
+    let (_, compared) =
+        crate::fixture::steps(&conn, |db| write_intervals(db, pk, 0, &facts, &[]).unwrap());
+    assert!(compared * 2 < individual, "{compared} vs {individual}");
+    let mut expected = facts[..115].to_vec();
+    expected[105].tokens = Some(42);
+    expected[106].mode = Some("background".into());
+    conn.execute(
+        "DELETE FROM session_interval WHERE session_pk=? AND ordinal=103",
+        [pk],
+    )
+    .unwrap();
+    write_intervals(&conn, pk, 5, &expected[5..], &[(7, Some("check".into()))]).unwrap();
+    expected[7].next_check = Some("check".into());
+    let pool = w.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    assert_eq!(
+        session_intervals(&reader, "claude-code:s").unwrap(),
+        expected
+    );
+}

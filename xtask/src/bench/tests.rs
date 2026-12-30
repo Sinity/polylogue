@@ -2535,6 +2535,51 @@ fn benchmark_scratch_publishes_only_requested_profiles() {
 }
 
 #[test]
+fn resource_samples_survive_profile_and_enclosing_unit_runs_without_an_archive() {
+    for inherited in [true, false] {
+        let reports = tempfile::tempdir().unwrap();
+        let mut run = scratch_run(reports.path(), false);
+        if inherited {
+            run.limits.inherited = true;
+        } else {
+            run.wrapper = unit::Wrapper::PerfRecord { blocked: true };
+        }
+        let target = reports.path().join(&run.id);
+        fs::write(run.dir.join("resources.jsonl"), "{\"segment\":1}\n").unwrap();
+        fs::write(run.dir.join("progress.jsonl"), "private").unwrap();
+        run.finish(None).unwrap();
+        assert_eq!(
+            fs::read_to_string(target.join("resources.jsonl")).unwrap(),
+            "{\"segment\":1}\n"
+        );
+        assert_eq!(fs::read_dir(target).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn device_times_are_host_totals_for_only_the_devices_in_the_unit() {
+    let sys = tempfile::tempdir().unwrap();
+    for device in ["8:1", "8:2"] {
+        let path = sys.path().join(device);
+        fs::create_dir(&path).unwrap();
+        fs::write(
+            path.join("stat"),
+            "10 0 2048 7 11 0 1024 22 2 37 44 0 0 0 0",
+        )
+        .unwrap();
+    }
+    let devices = profile::device_stats("8:1 rbytes=1024 wbytes=4096\n8:3 rios=1\n", sys.path());
+    assert_eq!(devices.len(), 2);
+    assert_eq!(
+        devices["8:1"],
+        serde_json::json!({
+            "reads":10,"read_ms":7,"writes":11,"write_ms":22,"busy_ms":37,"weighted_ms":44
+        })
+    );
+    assert!(devices["8:3"].is_null());
+}
+
+#[test]
 fn benchmark_scratch_keeps_base_paths_and_split_index_after_shutdown() {
     use std::os::unix::fs::MetadataExt;
     let reports = tempfile::tempdir().unwrap();

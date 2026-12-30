@@ -300,7 +300,11 @@ pub struct Capture {
     pub trigger: u64,
     /// Its statements, most SQLite steps first.
     pub statements: Vec<CapturedStatement>,
+    /// Distinct recorded texts outside the display limit.
     pub statements_left_out: u64,
+    /// Executions whose text did not fit in the active capture.
+    #[serde(default)]
+    pub omitted_runs: u64,
 }
 
 /// A statement without its literals and values.

@@ -176,7 +176,7 @@ fn captures_wait_their_turn_and_the_oldest_leave_first() {
     for trigger in 0..20 {
         retain(
             kept,
-            capture(&Sample::default(), trigger, Vec::new()),
+            capture(&Sample::default(), trigger, (Vec::new(), 0)),
             KEEP_CAPTURES,
         );
     }

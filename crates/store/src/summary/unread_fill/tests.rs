@@ -519,3 +519,35 @@ fn settlement_resumes_after_committed_links_documents_and_sessions() {
         );
     }
 }
+
+#[test]
+fn checking_deferred_indexes_visits_unrelated_schema_objects_once() {
+    fn check(extra: usize) -> u64 {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sample(n INTEGER); CREATE TEMP TABLE shadow(n INTEGER);
+                            CREATE INDEX temp.message_time ON shadow(n);",
+        )
+        .unwrap();
+        for n in 0..extra {
+            conn.execute_batch(&format!("CREATE INDEX unrelated_{n} ON sample(n)"))
+                .unwrap();
+        }
+        conn.execute_batch(
+            "CREATE INDEX event_time ON sample(n);
+                            CREATE INDEX event_period ON sample(n);",
+        )
+        .unwrap();
+        let (missing, steps) = crate::fixture::steps(&conn, |db| missing_indexes(db).unwrap());
+        assert!(missing.contains(&"message_time"));
+        assert!(missing.contains(&"message_period"));
+        assert!(!missing.contains(&"event_time"));
+        assert!(!missing.contains(&"event_period"));
+        steps
+    }
+    let base = check(0);
+    let more = check(100);
+    // One sequential schema pass costs a handful of VM steps per object.
+    // Repeating it for each missing index costs dozens per object.
+    assert!(more - base < 2_000, "{base} to {more}");
+}
