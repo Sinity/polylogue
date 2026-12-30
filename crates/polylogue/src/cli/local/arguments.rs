@@ -39,6 +39,24 @@ pub struct Verify {
     pub root: String,
     /// Earlier stopped home whose archive rows must still be present
     pub against: Option<String>,
+    /// Write every revision's length and digest to a new file
+    pub manifest: Option<std::path::PathBuf>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PackStopped {
+    /// Stopped home containing archive/
+    #[schemars(extend("argument_form" = "positional"))]
+    pub root: std::path::PathBuf,
+    /// New pack to write
+    #[schemars(extend("argument_form" = "positional"))]
+    pub file: std::path::PathBuf,
+    /// Earlier packs, including their dependencies
+    #[serde(default)]
+    pub since: Vec<std::path::PathBuf>,
+    /// A separate home populated from independently backed up ordinary files
+    pub external_from: Option<std::path::PathBuf>,
 }
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

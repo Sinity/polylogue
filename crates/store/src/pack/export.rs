@@ -91,60 +91,118 @@ impl Archive {
             self.stop().check()?;
             check()
         };
-        let archive = crate::archive::metadata::read(self.paths())?
-            .ok_or_else(|| StoreError::internal("the archive was opened without archive.json"))?
-            .archive_id;
-        let inputs = Connection::open_in_memory()?;
-        crate::source::attach(&inputs, self.paths(), &SNAPSHOTS)?;
-        inputs.execute_batch("BEGIN")?;
-        // A file's snapshot is taken by its first read.
-        for schema in SNAPSHOTS {
-            crate::source::commit_number(&inputs, schema)?;
-        }
-        let place = tempfile::Builder::new()
-            .prefix("pack-")
-            .tempfile_in(self.paths().scratch_dir())?
-            .into_temp_path();
-        let scratch = Connection::open(&place)?;
-        drop(place);
-        scratch.execute_batch(TABLES)?;
-        scratch.execute_batch("BEGIN")?;
-        let mut export = Export {
-            inputs: &inputs,
-            scratch,
-            writer: PackWriter::create(path, &self.paths().scratch_dir())?,
-        };
-        let (requires, after) = export.carried(&selection.since)?;
-        export.entries(&after, check)?;
-        export.others(check)?;
-        if let Some(home) = &selection.external_from {
-            export.external(self.paths(), &crate::paths::HomePaths::of(home), check)?;
-        }
-        export.bodies()?;
-        visit_queries(&inputs, |record| {
-            check()?;
-            export.put_new(&record)
-        })?;
-        export.authored(check)?;
-        export.vectors(check)?;
-        export.blobs(self.blobs()?.root(), check)?;
-        let omissions = export.omissions(&selection.omissions, &self.blobs()?)?;
-        let counts = export.writer.counts().clone();
-        let exporter = Exporter {
-            archive: archive.0,
-            build: build.to_owned(),
+        write_pack(
+            self.paths(),
+            &self.paths().scratch_dir(),
+            path,
+            selection,
+            build,
             at,
-        };
-        let (pack, bytes) = export
-            .writer
-            .finish(exporter, requires, omissions.clone())?;
-        Ok(Exported {
-            pack,
-            counts,
-            bytes,
-            omissions,
-        })
+            &check,
+        )
     }
+}
+
+/// Export the four durable files of a stopped home without opening a
+/// writer, initializing an index or clearing the home's scratch directory.
+pub fn export_stopped(
+    root: &Path,
+    path: &Path,
+    selection: &Selection,
+    build: &str,
+    at: i64,
+) -> Result<Exported> {
+    let paths = crate::paths::HomePaths::of(root);
+    let _guard: File = paths.stopped_guard()?;
+    let scratch = tempfile::tempdir()?;
+    write_pack(&paths, scratch.path(), path, selection, build, at, &|| {
+        Ok(())
+    })
+}
+
+fn write_pack(
+    paths: &crate::paths::HomePaths,
+    scratch_dir: &Path,
+    path: &Path,
+    selection: &Selection,
+    build: &str,
+    at: i64,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Exported> {
+    paths.check_output(path)?;
+    if let Some(home) = &selection.external_from {
+        crate::paths::HomePaths::of(home).check_output(path)?;
+    }
+    let metadata = crate::archive::metadata::read(paths)?
+        .ok_or_else(|| StoreError::stored_data("missing archive.json"))?;
+    let archive = metadata.archive_id;
+    let inputs = Connection::open_in_memory()?;
+    crate::source::attach(&inputs, paths, &SNAPSHOTS)?;
+    inputs.execute_batch("BEGIN")?;
+    // A file's snapshot is taken by its first read.
+    for schema in SNAPSHOTS {
+        crate::source::commit_number(&inputs, schema)?;
+    }
+    for file in crate::schema::ARCHIVE_FILES {
+        let name = file.schema.name();
+        if let Some(problem) = crate::schema::archive_file::check(&inputs, file)? {
+            return Err(StoreError::Conflict(problem));
+        }
+        if !metadata.files.contains(&file.schema)
+            || inputs.scalar::<u32>(&format!("PRAGMA {name}.user_version"), [])? != file.version()
+            || inputs.scalar::<String>(
+                &format!("SELECT value FROM {name}.meta WHERE key='archive_id'"),
+                [],
+            )? != archive.0
+        {
+            return Err(StoreError::Conflict(format!(
+                "{name}.db does not match this archive or release"
+            )));
+        }
+    }
+    let place = tempfile::Builder::new()
+        .prefix("pack-")
+        .tempfile_in(scratch_dir)?
+        .into_temp_path();
+    let scratch = Connection::open(&place)?;
+    drop(place);
+    scratch.execute_batch(TABLES)?;
+    scratch.execute_batch("BEGIN")?;
+    let mut export = Export {
+        inputs: &inputs,
+        scratch,
+        writer: PackWriter::create(path, scratch_dir)?,
+    };
+    let (requires, after) = export.carried(&selection.since)?;
+    export.entries(&after, check)?;
+    export.others(check)?;
+    if let Some(home) = &selection.external_from {
+        export.external(paths, &crate::paths::HomePaths::of(home), check)?;
+    }
+    export.bodies()?;
+    visit_queries(&inputs, |record| {
+        check()?;
+        export.put_new(&record)
+    })?;
+    export.authored(check)?;
+    export.vectors(check)?;
+    export.blobs(paths.blobs().root(), check)?;
+    let omissions = export.omissions(&selection.omissions, &paths.blobs())?;
+    let counts = export.writer.counts().clone();
+    let exporter = Exporter {
+        archive: archive.0,
+        build: build.to_owned(),
+        at,
+    };
+    let (pack, bytes) = export
+        .writer
+        .finish(exporter, requires, omissions.clone())?;
+    Ok(Exported {
+        pack,
+        counts,
+        bytes,
+        omissions,
+    })
 }
 
 impl Export<'_> {

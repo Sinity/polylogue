@@ -429,7 +429,7 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: "dev verify",
-        examples: &["polylogue dev verify /home/op/restored --json"],
+        examples: &["polylogue dev verify /home/op/restored --manifest revisions.tsv --json"],
         help: "Check a stopped archive without an index or daemon, optionally against an earlier copy",
         ..cli(CommandRunner::Local(&Local(local::verify)))
     },
@@ -611,6 +611,14 @@ pub static COMMANDS: &[Command] = &[
         help: "Check recorded inputs by their BLAKE3 addresses and report their parser and readability state from the serving index",
         reason: "Recover the current state of an import after a lost reply without importing its bytes again",
         ..cli(CommandRunner::Daemon(daemon::<H::ImportStatus>()))
+    },
+    Command {
+        name: "dev pack-stopped",
+        examples: &[
+            "polylogue dev pack-stopped /home/op/restored unique.pack --external-from /home/op/ordinary",
+        ],
+        help: "Write a recovery pack directly from a stopped home without opening an index or starting a daemon",
+        ..cli(CommandRunner::Local(&Local(local::pack_stopped)))
     },
     Command {
         name: "dev pack",

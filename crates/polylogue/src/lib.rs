@@ -28,6 +28,7 @@ mod invocation;
 mod live_acts;
 mod live_events;
 mod mailbox;
+mod manifest;
 mod mcp;
 mod notices;
 mod operation;

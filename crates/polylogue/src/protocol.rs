@@ -144,6 +144,18 @@ pub mod pack {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub omissions: Vec<String>,
     }
+
+    impl Written {
+        pub(crate) fn new(file: PathBuf, written: polylogue_store::pack::Exported) -> Self {
+            Self {
+                file,
+                pack: written.pack,
+                bytes: written.bytes,
+                records: written.counts,
+                omissions: written.omissions.iter().map(ToString::to_string).collect(),
+            }
+        }
+    }
 }
 
 pub mod import {

@@ -13,7 +13,7 @@
 //! from another copy of the same inputs can be compared byte for byte.
 
 mod recovery;
-pub use recovery::{Recovery, restored};
+pub use recovery::{Recovery, restored, restored_manifest};
 
 use crate::ConnExt as _;
 use crate::row::{Rows as _, Statement, row};
@@ -425,7 +425,13 @@ pub fn verify(
     );
     if let Some(out) = manifest {
         let started = Instant::now();
-        found.manifest = Some(write_manifest(pool, blobs, out, &mut found, pace)?);
+        found.manifest = Some(write_manifest(
+            &ManifestSource::Serving(pool),
+            blobs,
+            out,
+            &mut found,
+            pace,
+        )?);
         let ms = elapsed_ms(started);
         found.timings.manifest_ms = Some(ms);
         crate::log!(info, "hashed archive revision manifest in {ms} ms");
@@ -773,9 +779,31 @@ fn blob_bytes(
     }
 }
 
+/// Live checks release each reader before pacing. A stopped archive has
+/// one read-only transaction and needs no index or reader pool.
+enum ManifestSource<'a> {
+    Serving(&'a ReadPool),
+    Stopped(&'a rusqlite::Connection, &'a crate::paths::HomePaths),
+}
+
+impl ManifestSource<'_> {
+    fn read<T>(
+        &self,
+        read: impl FnOnce(&rusqlite::Connection, &crate::paths::HomePaths) -> Result<T>,
+    ) -> Result<T> {
+        match self {
+            Self::Serving(pool) => {
+                let reader = pool.reader()?;
+                read(reader.conn()?, reader.archive().paths())
+            }
+            Self::Stopped(conn, paths) => read(conn, paths),
+        }
+    }
+}
+
 /// Hashes every revision from its chain's bytes, each chain read once.
 fn write_manifest(
-    pool: &ReadPool,
+    source: &ManifestSource<'_>,
     blobs: &Arc<crate::blobs::Blobs>,
     out: &mut dyn Write,
     found: &mut Verification,
@@ -786,12 +814,8 @@ fn write_manifest(
     let mut summary = ManifestSummary::default();
     let mut after = String::new();
     loop {
-        let inputs = {
-            let reader = pool.reader()?;
-            reader
-                .conn()?
-                .all(&ManifestInput::BATCH, params![after, INPUT_BATCH])?
-        };
+        let inputs =
+            source.read(|conn, _| conn.all(&ManifestInput::BATCH, params![after, INPUT_BATCH]))?;
         let Some(last) = inputs.last() else {
             out.flush()?;
             return Ok(summary);
@@ -799,7 +823,7 @@ fn write_manifest(
         after = last.id.clone();
         for ManifestInput { id: input } in inputs {
             pace(&|| ())?;
-            let mut lines = input_revisions(pool, blobs, &input, &mut summary, found, pace)?;
+            let mut lines = input_revisions(source, blobs, &input, &mut summary, found, pace)?;
             lines.sort_by_key(|line| line.0);
             for (number, length, hash) in lines {
                 writeln!(out, "{input}\t{number}\t{length}\t{hash}")?;
@@ -816,7 +840,7 @@ type ChainRevisions = (i64, Vec<(i64, u64)>, Option<crate::blobs::StoredChain>);
 /// One input's revisions as `(number, length, blake3)`; revisions whose
 /// bytes cannot be read are reported as problems and left out.
 fn input_revisions(
-    pool: &ReadPool,
+    source: &ManifestSource<'_>,
     blobs: &Arc<crate::blobs::Blobs>,
     input: &str,
     summary: &mut ManifestSummary,
@@ -827,9 +851,7 @@ fn input_revisions(
     // under one read; the bytes are read after the reader is released, each
     // chain in its own read transaction that it ends before waiting.
     let mut chains: Vec<ChainRevisions> = Vec::new();
-    {
-        let reader = pool.reader()?;
-        let conn = reader.conn()?;
+    source.read(|conn, paths| {
         for ManifestRevision {
             chain,
             number,
@@ -844,7 +866,13 @@ fn input_revisions(
         }
         for (chain, members, stored) in &mut chains {
             let longest = members.last().map_or(0, |member| member.1);
-            match reader.stored_chain(input, *chain, longest) {
+            match crate::blobs::StoredChain::checked_on(
+                conn,
+                &paths.inputs_db(),
+                input,
+                *chain,
+                0..longest,
+            ) {
                 Ok(chain) => *stored = Some(chain),
                 Err(error) => {
                     for (number, _) in members.iter() {
@@ -857,7 +885,8 @@ fn input_revisions(
                 }
             }
         }
-    }
+        Ok(())
+    })?;
     let mut lines = Vec::new();
     for (chain, members, stored) in chains {
         let Some(stored) = stored else {

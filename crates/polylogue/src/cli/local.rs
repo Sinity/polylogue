@@ -166,13 +166,60 @@ pub fn browser_host(
     ))
 }
 
+pub fn pack_stopped(
+    arguments: arguments::PackStopped,
+    call: &LocalCall<'_>,
+) -> Result<ExitCode, ExitCode> {
+    let json = call.parsed.json;
+    let selection = polylogue_store::pack::Selection {
+        since: arguments.since,
+        external_from: arguments.external_from,
+        ..Default::default()
+    };
+    let written = polylogue_store::pack::export_stopped(
+        &arguments.root,
+        &arguments.file,
+        &selection,
+        crate::protocol::wire::revision().unwrap_or("not recorded"),
+        jiff::Timestamp::now().as_millisecond(),
+    )
+    .map_err(|error| {
+        crate::cli::fail_with(
+            call.output,
+            json,
+            &crate::protocol::store_failure(&error),
+            &[],
+        )
+    })?;
+    let result = crate::protocol::pack::Written::new(arguments.file, written);
+    let style = super::style(call.output);
+    if json {
+        print!("{}", crate::print::json(&result, style));
+    } else {
+        print!("{}", crate::print::pack(&result, style));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 pub fn verify(arguments: arguments::Verify, call: &LocalCall<'_>) -> Result<ExitCode, ExitCode> {
     use std::path::Path;
     let json = call.parsed.json;
-    let result = polylogue_store::verify::restored(
-        Path::new(&arguments.root),
-        arguments.against.as_deref().map(Path::new),
-    )
+    let root = Path::new(&arguments.root);
+    let against = arguments.against.as_deref().map(Path::new);
+    let result = match arguments.manifest {
+        None => polylogue_store::verify::restored(root, against),
+        Some(path) => std::path::absolute(path)
+            .map_err(polylogue_store::StoreError::from)
+            .and_then(|path| {
+                polylogue_store::paths::HomePaths::of(root).check_output(&path)?;
+                if let Some(before) = against {
+                    polylogue_store::paths::HomePaths::of(before).check_output(&path)?;
+                }
+                crate::manifest::write(&path, |out| {
+                    polylogue_store::verify::restored_manifest(root, against, out)
+                })
+            }),
+    }
     .map_err(|error| {
         crate::cli::fail_with(
             call.output,

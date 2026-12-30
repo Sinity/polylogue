@@ -727,8 +727,89 @@ fn an_offline_restore_uses_ordinary_backups_before_the_selective_pack() {
     let report: serde_json::Value = serde_json::from_str(&output).unwrap();
     assert_eq!(report["value"]["records"]["external"], 1, "{report}");
     assert_eq!(report["value"]["records"]["blob"], 1, "{report}");
+    let live_manifest = root.join("live.tsv");
+    run(
+        &old,
+        &[
+            "status",
+            "--verify",
+            "--manifest",
+            live_manifest.to_str().unwrap(),
+        ],
+    );
+    let portable = root.join("stopped.pack");
+    let pack = portable.to_str().unwrap();
+    let export = |source: &Path| {
+        cli(
+            &old,
+            &[
+                "dev",
+                "pack-stopped",
+                source.to_str().unwrap(),
+                pack,
+                "--external-from",
+                ordinary.archive().to_str().unwrap(),
+                "--json",
+            ],
+        )
+    };
+    let busy = export(old.archive());
+    assert!(!busy.status.success() && !portable.exists(), "{busy:?}");
     drop(old_daemon);
+    // A physical backup contains only archive/. No index, scratch or
+    // service files survive, and no daemon can be contacted.
+    let stopped = root.join("snapshot");
+    std::fs::create_dir(&stopped).unwrap();
+    std::fs::rename(old.archive().join("archive"), stopped.join("archive")).unwrap();
     std::fs::remove_dir_all(old.archive()).unwrap();
+    let durable = || {
+        [
+            "archive.json",
+            "inputs.db",
+            "queries.db",
+            "authored.db",
+            "vectors.db",
+        ]
+        .map(|file| std::fs::read(stopped.join("archive").join(file)).unwrap())
+    };
+    let before = durable();
+    let alias = root.join("alias");
+    std::os::unix::fs::symlink(stopped.join("archive"), &alias).unwrap();
+    let forbidden = alias.join("inside.pack");
+    let refused = cli(
+        &old,
+        &[
+            "dev",
+            "pack-stopped",
+            stopped.to_str().unwrap(),
+            forbidden.to_str().unwrap(),
+        ],
+    );
+    assert!(!refused.status.success() && !forbidden.exists());
+    let manifest = root.join("stopped.tsv");
+    let check = [
+        "dev",
+        "verify",
+        stopped.to_str().unwrap(),
+        "--manifest",
+        manifest.to_str().unwrap(),
+        "--json",
+    ];
+    run(&old, &check);
+    assert!(!cli(&old, &check).status.success());
+    assert_eq!(
+        std::fs::read(manifest).unwrap(),
+        std::fs::read(live_manifest).unwrap()
+    );
+    let output = export(&stopped);
+    assert!(output.status.success(), "{output:?}");
+    let written: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(written["records"], report["value"]["records"]);
+    assert!(!export(&stopped).status.success());
+    assert!(before == durable());
+    assert!(!stopped.join("scratch").exists() && !stopped.join("index").exists());
+    std::fs::remove_dir_all(&stopped).unwrap();
+    std::fs::remove_file(file).unwrap();
     std::fs::remove_dir_all(ordinary.archive()).unwrap();
 
     let daemon = offline(&recovered);
