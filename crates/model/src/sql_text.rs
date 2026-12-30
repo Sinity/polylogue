@@ -3,7 +3,8 @@
 /// SQL with every literal and parameter as `?`, a list of them as one, no
 /// comments and even spacing. Quoted names stay as they are.
 pub fn normalized(sql: &str) -> String {
-    let mut tokens: Vec<String> = Vec::new();
+    // Keep literal replacements static and borrow other tokens until rendering.
+    let mut tokens: Vec<&str> = Vec::new();
     let mut rest = sql;
     let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
     // The length of a quoted run, where a doubled quote stands for itself.
@@ -29,16 +30,13 @@ pub fn normalized(sql: &str) -> String {
             '/' if next == Some('*') => {
                 (None, rest[2..].find("*/").map_or(rest.len(), |at| at + 4))
             }
-            '\'' => (Some("?".to_owned()), quoted(rest, '\'')),
-            'x' | 'X' if next == Some('\'') => (Some("?".to_owned()), 1 + quoted(&rest[1..], '\'')),
+            '\'' => (Some("?"), quoted(rest, '\'')),
+            'x' | 'X' if next == Some('\'') => (Some("?"), 1 + quoted(&rest[1..], '\'')),
             '"' | '`' | '[' => {
                 let length = quoted(rest, if first == '[' { ']' } else { first });
-                (Some(rest[..length].to_owned()), length)
+                (Some(&rest[..length]), length)
             }
-            '?' | ':' | '@' | '$' => (
-                Some("?".to_owned()),
-                1 + span(&rest[1..], &|c| word(c) || c == ':'),
-            ),
+            '?' | ':' | '@' | '$' => (Some("?"), 1 + span(&rest[1..], &|c| word(c) || c == ':')),
             c if c.is_ascii_digit() || (c == '.' && next.is_some_and(|c| c.is_ascii_digit())) => {
                 let mut length = span(rest, &|c| word(c) || c == '.');
                 // A signed exponent; `0x1e` has none.
@@ -49,13 +47,13 @@ pub fn normalized(sql: &str) -> String {
                 {
                     length += 1 + span(&rest[length + 1..], &|c| c.is_ascii_digit());
                 }
-                (Some("?".to_owned()), length)
+                (Some("?"), length)
             }
             c if word(c) => {
                 let length = span(rest, &word);
-                (Some(rest[..length].to_owned()), length)
+                (Some(&rest[..length]), length)
             }
-            c => (Some(c.to_string()), c.len_utf8()),
+            c => (Some(&rest[..c.len_utf8()]), c.len_utf8()),
         };
         rest = &rest[length..];
         let Some(token) = token else { continue };
@@ -79,7 +77,7 @@ pub fn normalized(sql: &str) -> String {
         {
             text.push(' ');
         }
-        text.push_str(&token);
+        text.push_str(token);
     }
     text
 }

@@ -16,6 +16,10 @@ fn statements_that_differ_only_in_values_are_one() {
             "INSERT INTO t(a, b) VALUES(?),(?, NULL)",
         ),
         ("SELECT * FROM t LIMIT 10", "SELECT* FROM t LIMIT ?"),
+        (
+            "SELECT [café], 雪→'hidden', `x``y` WHERE n IN (:clé, '密', x'1234')",
+            "SELECT [café], 雪→?, `x``y` WHERE n IN(?)",
+        ),
         // Text SQLite would refuse ends with it.
         ("SELECT 'zażółć", "SELECT ?"),
     ] {
