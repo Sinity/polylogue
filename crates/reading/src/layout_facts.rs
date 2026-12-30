@@ -3,9 +3,12 @@
 use super::Error;
 use polylogue_model::annotation::AnnotationKind;
 use polylogue_model::cloud::Submission;
-use polylogue_model::{Block, MessageId, read::*};
+use polylogue_model::{Block, read::*};
 use polylogue_store::cloud::{DecodedCall, RetrievedRecord};
-use polylogue_store::{Reader, read::ToolPairSources};
+use polylogue_store::{
+    Reader,
+    read::{PairDetail, SelectedToolPair},
+};
 use std::ops::ControlFlow;
 
 /// Said by a reading that `--at` was asked of and whose transcript it does
@@ -167,26 +170,25 @@ fn session_changed(source: &Source) -> Error {
         None => Error::stale_cursor("a session changed since this page was issued"),
     }
 }
-struct Segment {
+struct Segment<'r, 'a> {
     item: ReadItem,
-    pair: Option<PairAt>,
+    pair: Option<PairAt<'r, 'a>>,
     start: u64,
     count: u64,
     attachment_index: Option<u64>,
 }
-struct PairAt {
-    message: MessageId,
-    block: u64,
+struct PairAt<'r, 'a> {
+    selected: SelectedToolPair<'r, 'a>,
     /// The indexed call falls outside the reading. Show the pair at its
     /// selected result, keeping the rest of that result at its own position.
     at_result: bool,
 }
 use crate::still_wanted;
-fn segments(
-    reader: &Reader<'_>,
+fn segments<'r, 'a>(
+    reader: &'r Reader<'a>,
     record: &ReadRecord,
     layout: &Layout<'_>,
-) -> Result<Vec<Segment>, Error> {
+) -> Result<Vec<Segment<'r, 'a>>, Error> {
     // These parts contain only the current source record's own fields.
     // Remote counterpart bodies are never collected here.
     let base = if let Some(record) = record.record() {
@@ -226,16 +228,10 @@ fn segments(
             && let (Some(message), Some(ordinal)) = (&item.source.message, item.source.block)
         {
             still_wanted(reader)?;
-            if let Some(ToolPairSources {
-                call,
-                result,
-                call_role,
-                call_prompt_kind,
-            }) = reader.message_tool_pair_sources(message, ordinal)?
+            if let Some(selected) = reader.select_tool_pair(message, ordinal)?
+                && let (call, role, kind) = selected.call()
                 && (call.reference == item.source.reference
-                    || layout
-                        .options
-                        .keeps_message_metadata(call_role, call_prompt_kind))
+                    || layout.options.keeps_message_metadata(role, kind))
             {
                 let other_call = call.reference != item.source.reference;
                 let at_result = layout.per_item_source && other_call;
@@ -254,18 +250,13 @@ fn segments(
                         continue;
                     }
                 }
-                pair_at = Some(PairAt {
-                    message: message.clone(),
-                    block: ordinal,
-                    at_result,
-                });
                 if !layout.per_item_source
                     && layout.options.tools() == Expansion::Full
-                    && let Some(result) = &result
-                    && (layout.options.view != View::Context || (layout.selected)(result)?)
+                    && let Some(result) = selected.result()
+                    && (layout.options.view != View::Context || (layout.selected)(&result)?)
                 {
-                    let (data, attachments) = reader
-                        .message_tool_pair_result_shape(message, ordinal)?
+                    let (data, attachments) = selected
+                        .result_shape()?
                         .ok_or_else(|| session_changed(&item.source))?;
                     count = count
                         .checked_add(u64::from(data))
@@ -274,6 +265,10 @@ fn segments(
                             Error::internal("a tool call has more than 2^64 layout items")
                         })?;
                 }
+                pair_at = Some(PairAt {
+                    selected,
+                    at_result,
+                });
             }
         }
         let attachment_index = if matches!(item.kind, ItemKind::Attachment { .. }) {
@@ -334,7 +329,7 @@ fn read_whole_output(
 }
 fn pair_parts(
     reader: &Reader<'_>,
-    segment: &Segment,
+    segment: &Segment<'_, '_>,
     layout: &Layout<'_>,
     mut visit: impl FnMut(ReadItem, Option<u64>) -> Result<bool, Error>,
 ) -> Result<bool, Error> {
@@ -342,12 +337,13 @@ fn pair_parts(
         return visit(segment.item.clone(), segment.attachment_index);
     };
     still_wanted(reader)?;
-    let pair = match (layout.options.tools() == Expansion::Full, at.at_result) {
-        (true, true) => reader.message_tool_pair_result(&at.message, at.block),
-        (true, false) => reader.message_tool_pair(&at.message, at.block),
-        (false, _) => reader.message_tool_pair_header(&at.message, at.block),
-    }?;
-    let mut pair = pair.ok_or_else(|| session_changed(&segment.item.source))?;
+    let mut pair = at.selected.read(
+        match (layout.options.tools() == Expansion::Full, at.at_result) {
+            (true, true) => PairDetail::Result,
+            (true, false) => PairDetail::Full,
+            (false, _) => PairDetail::Headers,
+        },
+    )?;
     if layout.options.view == View::Context {
         if let Some(result) = &pair.result
             && !(layout.selected)(&result.source)?

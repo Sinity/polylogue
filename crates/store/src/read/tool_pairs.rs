@@ -247,57 +247,55 @@ row! {
     }
 }
 
+/// Keep the coordinates without retaining the version and placement proof.
 struct BlockFact {
     pk: BlockPk,
-    index: usize,
     ordinal: u64,
     message: MessageId,
     session: SessionId,
     call_id: Option<String>,
-    version: Option<Vec<u8>>,
-    original_blocks: Option<String>,
 }
 impl BlockFact {
-    fn of(block: BlockAt) -> Result<Self> {
-        let ordinal = &block.ordinal;
-        Ok(Self {
+    fn visible(block: BlockAt) -> Result<Option<Self>> {
+        let ordinal = block.ordinal.parse::<u64>().map_err(|error| {
+            StoreError::stored_data(format!(
+                "block ordinal {:?} is not a number: {error}",
+                block.ordinal
+            ))
+        })?;
+        let Some(version) = block.version else {
+            return Ok(None);
+        };
+        crate::encoding::source_version(&version)?;
+        let shown = match block.original_blocks {
+            Some(count) => ordinal < crate::encoding::source_ordinal(&count)?,
+            None => ordinal == block.position as u64,
+        };
+        Ok(shown.then_some(Self {
             pk: block.pk,
-            index: block.position,
-            ordinal: ordinal.parse().map_err(|error| {
-                StoreError::stored_data(format!(
-                    "block ordinal {ordinal:?} is not a number: {error}"
-                ))
-            })?,
+            ordinal,
             message: block.message,
             session: block.session,
             call_id: block.call_id,
-            version: block.version,
-            original_blocks: block.original_blocks,
-        })
-    }
-    fn visible(&self) -> Result<bool> {
-        if let Some(version) = &self.version {
-            crate::encoding::source_version(version)?;
-        } else {
-            return Ok(false);
-        }
-        match &self.original_blocks {
-            Some(count) => Ok(self.ordinal < crate::encoding::source_ordinal(count)?),
-            None => Ok(self.ordinal == self.index as u64),
-        }
+        }))
     }
     fn source(&self) -> Source {
         Source::block(&self.message, &self.session, self.ordinal, false)
     }
 }
-/// A tool pair's coordinates and the metadata needed to decide whether
-/// its call belongs in a view, without reading either body.
-#[derive(Debug, PartialEq)]
-pub struct ToolPairSources {
-    pub call: Source,
-    pub result: Option<Source>,
-    pub call_role: Role,
-    pub call_prompt_kind: Option<PromptKind>,
+/// The indexed relationship in one pinned read. Keep only the facts
+/// needed to load one pair when its turn on the page arrives.
+pub struct SelectedToolPair<'r, 'a> {
+    reader: &'r Reader<'a>,
+    fact: PairFact,
+}
+
+/// Which payloads the selected position shows.
+#[derive(Clone, Copy)]
+pub enum PairDetail {
+    Headers,
+    Result,
+    Full,
 }
 
 struct PairFact {
@@ -309,7 +307,7 @@ struct PairFact {
     outcome: Option<ToolOutcome>,
     reported_duration_ms: Option<u64>,
 }
-impl Reader<'_> {
+impl<'a> Reader<'a> {
     /// The whole output a result names, from the file its tool keeps beside
     /// the session; `None` when no file of that name is stored for it.
     pub fn output_file(&self, file: &polylogue_model::OutputFile) -> Result<Option<Vec<u8>>> {
@@ -366,7 +364,9 @@ impl Reader<'_> {
         message: &MessageId,
         original_block_ordinal: u64,
     ) -> Result<Option<ToolPair>> {
-        self.message_tool_pair_detail(message, original_block_ordinal, true, true)
+        self.select_tool_pair(message, original_block_ordinal)?
+            .map(|pair| pair.read(PairDetail::Full))
+            .transpose()
     }
 
     /// A collapsed view restores the recorded block header only. Remote
@@ -376,34 +376,44 @@ impl Reader<'_> {
         message: &MessageId,
         original_block_ordinal: u64,
     ) -> Result<Option<ToolPair>> {
-        self.message_tool_pair_detail(message, original_block_ordinal, false, false)
+        self.select_tool_pair(message, original_block_ordinal)?
+            .map(|pair| pair.read(PairDetail::Headers))
+            .transpose()
     }
 
-    /// A selected result with its earlier call's header. The call's input
-    /// remains unread when the call is outside the selected transcript.
-    pub fn message_tool_pair_result(
+    pub fn select_tool_pair(
         &self,
         message: &MessageId,
-        original_block_ordinal: u64,
-    ) -> Result<Option<ToolPair>> {
-        self.message_tool_pair_detail(message, original_block_ordinal, false, true)
+        ordinal: u64,
+    ) -> Result<Option<SelectedToolPair<'_, 'a>>> {
+        let fact = tool_pair_fact(self.conn()?, message, ordinal)?;
+        self.check()?;
+        Ok(fact.map(|fact| SelectedToolPair { reader: self, fact }))
+    }
+}
+
+impl SelectedToolPair<'_, '_> {
+    pub fn call(&self) -> (Source, Role, Option<PromptKind>) {
+        (
+            self.fact.call.source(),
+            self.fact.call_role,
+            self.fact.call_prompt_kind,
+        )
+    }
+
+    pub fn result(&self) -> Option<Source> {
+        self.fact.result.as_ref().map(BlockFact::source)
     }
 
     /// The result's emitted shape, without restoring output or structured
     /// payloads. Data presence checks SQL nullness; attachments come only from
     /// the packed stored header before a collapsed view clears them.
-    pub fn message_tool_pair_result_shape(
-        &self,
-        message: &MessageId,
-        original_block_ordinal: u64,
-    ) -> Result<Option<(bool, u64)>> {
-        let Some(fact) = self.tool_pair_fact(message, original_block_ordinal)? else {
+    pub fn result_shape(&self) -> Result<Option<(bool, u64)>> {
+        self.reader.check()?;
+        let Some(result) = &self.fact.result else {
             return Ok(None);
         };
-        let Some(result) = fact.result else {
-            return Ok(None);
-        };
-        let conn = self.conn()?;
+        let conn = self.reader.conn()?;
         let piece = conn.one(&crate::content::ContentPiece::BLOCK, [result.pk])?;
         let data = piece.data_length.is_some();
         let block = crate::ordered_blocks::body(
@@ -412,50 +422,28 @@ impl Reader<'_> {
             piece,
             false,
         )?;
-        indexed_as(&block, &fact.call.call_id, true)?;
+        indexed_as(&block, &self.fact.call.call_id, true)?;
         let count = u64::try_from(block.attachments().len()).map_err(|error| {
             crate::StoreError::stored(
                 0,
                 format!("attachment count exceeds its address space: {error}"),
             )
         })?;
-        self.check()?;
+        self.reader.check()?;
         Ok(Some((data, count)))
     }
 
-    /// The indexed sources only, for the caller's existing selection-membership
-    /// check before any off-selected counterpart payload is read.
-    pub fn message_tool_pair_sources(
-        &self,
-        message: &MessageId,
-        original_block_ordinal: u64,
-    ) -> Result<Option<ToolPairSources>> {
-        Ok(self
-            .tool_pair_fact(message, original_block_ordinal)?
-            .map(|fact| ToolPairSources {
-                call: fact.call.source(),
-                result: fact.result.map(|result| result.source()),
-                call_role: fact.call_role,
-                call_prompt_kind: fact.call_prompt_kind,
-            }))
-    }
-
-    fn message_tool_pair_detail(
-        &self,
-        message: &MessageId,
-        ordinal: u64,
-        full_call: bool,
-        full_result: bool,
-    ) -> Result<Option<ToolPair>> {
-        let Some(fact) = self.tool_pair_fact(message, ordinal)? else {
-            return Ok(None);
-        };
-        let call = self.tool_pair_block(&fact.call, full_call)?;
+    pub fn read(&self, detail: PairDetail) -> Result<ToolPair> {
+        self.reader.check()?;
+        let fact = &self.fact;
+        let full_call = matches!(detail, PairDetail::Full);
+        let full_result = !matches!(detail, PairDetail::Headers);
+        let call = self.reader.tool_pair_block(&fact.call, full_call)?;
         indexed_as(&call.block, &fact.call.call_id, false)?;
         let result = fact
             .result
             .as_ref()
-            .map(|result| self.tool_pair_block(result, full_result))
+            .map(|result| self.reader.tool_pair_block(result, full_result))
             .transpose()?;
         if let Some(result) = &result {
             indexed_as(&result.block, &fact.call.call_id, true)?;
@@ -486,15 +474,16 @@ impl Reader<'_> {
                 Some(Block::ToolResult { output, .. }),
                 Some(ToolOutcome::Error { reason }),
             ) if *reason != Some(ErrorReason::ExitCode(0)) => {
-                let output = if full_result {
-                    output.clone()
+                if full_result {
+                    output.as_deref().and_then(failure_line)
                 } else {
-                    match crate::ordered_blocks::one(self.conn()?, result_fact.pk.0)? {
-                        Block::ToolResult { output, .. } => output,
+                    match crate::ordered_blocks::one(self.reader.conn()?, result_fact.pk.0)? {
+                        Block::ToolResult { output, .. } => {
+                            output.as_deref().and_then(failure_line)
+                        }
                         _ => None,
                     }
-                };
-                output.as_deref().and_then(failure_line)
+                }
             }
             _ => None,
         };
@@ -502,22 +491,18 @@ impl Reader<'_> {
             emit_at: call.source.reference.clone(),
             call,
             result,
-            outcome: fact.outcome,
+            outcome: fact.outcome.clone(),
             duration_ms,
             error_line,
             output_file: None,
         };
         pair.validate()
             .map_err(|error| crate::StoreError::stored(0, error.to_string()))?;
-        self.check()?;
-        Ok(Some(pair))
+        self.reader.check()?;
+        Ok(pair)
     }
-
-    fn tool_pair_fact(&self, message: &MessageId, ordinal: u64) -> Result<Option<PairFact>> {
-        let fact = tool_pair_fact(self.conn()?, message, ordinal)?;
-        self.check()?;
-        Ok(fact)
-    }
+}
+impl Reader<'_> {
     fn tool_pair_block(&self, fact: &BlockFact, full: bool) -> Result<SourceBlock> {
         let conn = self.conn()?;
         let mut block = if full {
@@ -589,16 +574,15 @@ fn tool_pair_fact(
     let Some(input) = blocks.next() else {
         return Ok(None);
     };
-    let input = BlockFact::of(input)?;
     if blocks.next().is_some() {
         return Err(crate::StoreError::stored(
             0,
             "one original block ordinal has conflicting current rows",
         ));
     }
-    if !input.visible()? {
+    let Some(input) = BlockFact::visible(input)? else {
         return Ok(None);
-    }
+    };
     let mut pairs = conn.all(&CallAndResult::OF_BLOCK, [input.pk])?.into_iter();
     let Some(pair) = pairs.next() else {
         return Ok(None);
@@ -616,8 +600,8 @@ fn tool_pair_fact(
         pair.result_message,
         pair.result_session,
     ) {
-        (Some(pk), Some(idx), Some(ordinal), Some(message), Some(session)) => {
-            Some(BlockFact::of(BlockAt {
+        (Some(pk), Some(idx), Some(ordinal), Some(message), Some(session)) if matched_row => {
+            BlockFact::visible(BlockAt {
                 pk,
                 position: idx,
                 ordinal,
@@ -626,11 +610,11 @@ fn tool_pair_fact(
                 call_id: pair.result_call_id,
                 version: pair.result_version,
                 original_blocks: pair.result_original_blocks,
-            })?)
+            })?
         }
         _ => None,
     };
-    let call = BlockFact::of(BlockAt {
+    let call = BlockFact::visible(BlockAt {
         pk: pair.pk,
         position: pair.position,
         ordinal: pair.ordinal,
@@ -640,26 +624,23 @@ fn tool_pair_fact(
         version: pair.version,
         original_blocks: pair.original_blocks,
     })?;
-    let matched = matched_row
-        && result
-            .as_ref()
-            .map(BlockFact::visible)
-            .transpose()?
-            .unwrap_or(false);
     if pairs.next().is_some() {
         return Err(crate::StoreError::stored(
             0,
             "one source block has conflicting current tool relations",
         ));
     }
-    if !call.visible()? || (input.pk != call.pk && !matched) {
+    let Some(call) = call else {
+        return Ok(None);
+    };
+    if input.pk != call.pk && result.is_none() {
         return Ok(None);
     }
     Ok(Some(PairFact {
         call_role: pair.call_role,
         call_prompt_kind: pair.call_prompt_kind,
         call,
-        result: result.filter(|_| matched),
+        result,
         outcome,
         reported_duration_ms: pair.reported_duration_ms,
     }))
