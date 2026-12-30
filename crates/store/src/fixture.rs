@@ -57,7 +57,7 @@ pub fn synthetic_contracts() -> Vec<crate::ParserContract> {
 /// parser's narrow change ([`polylogue_sources::origin::NarrowChange`]).
 pub fn parse_before_narrow_change(archive: &Archive, origin: &str) -> Result<()> {
     let (before, _) = polylogue_sources::origin::by_name(origin)
-        .and_then(|origin| origin.before_narrow_change())
+        .and_then(|origin| origin.narrow_predecessors().next())
         .ok_or_else(|| crate::StoreError::invalid("the origin declares no narrow change"))?;
     let conn = open_write(&archive.paths.index_db(), crate::archive::cache::SETUP)?;
     conn.execute(

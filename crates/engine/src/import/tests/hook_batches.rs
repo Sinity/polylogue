@@ -236,3 +236,67 @@ fn hook_spool_and_browser_captures_import_when_named() {
     assert!(again.imported.is_empty(), "{again:?}");
     assert_eq!(again.already_stored.len(), 2, "{again:?}");
 }
+
+#[test]
+fn copied_hook_spool_reads_legacy_and_current_records_without_a_carrier_directory() {
+    let home = polylogue_testkit::ClaudeHome::new();
+    let path = home.dir.path().join("copied.ndjson");
+    let records = concat!(
+        r#"{"event_id":"a","provider":"claude-code","session_id":"red","event_type":"PreToolUse","timestamp":"2026-02-01T00:00:00.123Z","observed_at_ms":9}"#,
+        "\n",
+        r#"{"event_id":"b","provider":"claude-code","event_type":"Stop","payload":{"session_id":"red"},"observed_at_ms":1769904001000}"#,
+        "\n",
+        r#"{"event_id":"c","provider":"claude-code","session_id":"red","event":"SessionEnd","event_type":"Stop","at_ns":"1769904002000000000","observed_at_ms":9}"#,
+        "\n"
+    );
+    std::fs::write(&path, records).unwrap();
+    let events = "SELECT count(*) AS n FROM event e JOIN session s ON s.pk=e.session_pk
+                  WHERE s.id='claude-code:red' AND (e.kind, e.at) IN
+                  (('hook_pre_tool_use',1769904000123), ('hook_stop',1769904001000),
+                   ('hook_session_end',1769904002000))";
+    {
+        let (mut e, _lock) = engine(&home, 64);
+        let paths = std::slice::from_ref(&path);
+        let unnamed = e.import(paths).unwrap();
+        assert_eq!(unnamed.refused.len(), 1);
+        let mut options = ImportOptions {
+            origin: Some("hook-spool".into()),
+            dry_run: true,
+            ..Default::default()
+        };
+        let plan = e.import_with_options(paths, &options).unwrap();
+        assert_eq!(plan.imported, paths);
+        assert_eq!(home.count("SELECT count(*) AS n FROM inputs.input"), 0);
+        options.dry_run = false;
+        let stored = e.import_with_options(paths, &options).unwrap();
+        assert_eq!(stored.imported, plan.imported);
+        assert!(stored.record_outcomes.is_empty(), "{stored:?}");
+        assert_eq!(home.count(events), 3);
+        assert_eq!(
+            e.import_with_options(paths, &options)
+                .unwrap()
+                .already_stored,
+            paths
+        );
+    }
+    // A previous parser counted the first two lines as unreadable. Reopen
+    // must read that chain again from its archive, even after the copy goes.
+    std::fs::remove_file(path).unwrap();
+    let origin = polylogue_sources::origin::by_name("hook-spool").unwrap();
+    let (version, _) = origin.narrow_predecessors().last().unwrap();
+    rusqlite::Connection::open(home.index_db())
+        .unwrap()
+        .execute(
+            "UPDATE parse_state SET parser_version=?1, unreadable=2, used=1",
+            [version],
+        )
+        .unwrap();
+    let (mut e, _lock) = engine(&home, 64);
+    let pass = e.run_until_idle().unwrap();
+    assert!(pass.errors.is_empty(), "{pass:?}");
+    assert_eq!(
+        home.count("SELECT sum(unreadable) AS n FROM parse_state"),
+        0
+    );
+    assert_eq!(home.count(events), 3);
+}

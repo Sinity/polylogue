@@ -7,7 +7,7 @@ fn session(id: &str) -> SessionId {
 
 fn parsed(path: &Path, bytes: &[u8]) -> ParseStep {
     let origin = crate::origin::by_name(crate::origin::TOOL_CONTEXT).unwrap();
-    let Some(Parse::Document(parser)) = origin.open_input(path, "input", 1) else {
+    let Some(Parse::Document(parser)) = origin.open_input(path, "input", 1, false) else {
         panic!("{} has a parse", path.display());
     };
     run_document(parser.as_ref(), bytes).unwrap()

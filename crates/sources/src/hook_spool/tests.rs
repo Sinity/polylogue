@@ -470,3 +470,21 @@ fn lines_without_head_logs_take_the_new_version_unread() {
     with_log[0].json_type = polylogue_model::JsonType::Object;
     assert_eq!(fields.restate(&version_3(&held), with_log), None);
 }
+
+#[test]
+fn imported_old_envelopes_do_not_relax_live_hooks_or_supply_a_provider() {
+    let bytes = lines(&[
+        json!({"event_id":"a","event_type":"Stop","session_id":"one","provider":"claude-code"}),
+        json!({"event_id":"b","event_type":"Stop","session_id":"two","at_ns":"10000000"}),
+        json!({"event_id":"c","event_type":"Stop","event":false,"session_id":"three","provider":"claude-code"}),
+    ]);
+    for (imported, expected) in [(false, 0), (true, 1)] {
+        let parser = open_spool(Path::new("copy.ndjson"), imported).unwrap();
+        let (steps, _) = parser.steps(None, &bytes, 0, false).unwrap();
+        let [step] = steps.as_slice() else {
+            panic!("one step")
+        };
+        assert_eq!(step.output.events.len(), expected);
+        assert_eq!(step.counts.unreadable["?: no event"], 3 - expected as u64);
+    }
+}
