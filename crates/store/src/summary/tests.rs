@@ -34,6 +34,90 @@ pub(crate) fn age_ordered_rule(conn: &rusqlite::Connection, name: &str, version:
 }
 
 #[test]
+fn one_write_refreshes_both_families_once_and_only_for_accepted_children() {
+    let mut w = WriterArchive::new();
+    for name in ["old", "new"] {
+        w.write(name, prose(name, 1, 1000, "root"));
+    }
+    for i in 0..33 {
+        let name = format!("child{i}");
+        w.write(&name, prose(&name, 1, 2000 + i, "child"));
+    }
+    w.writer.stop();
+    let db = crate::archive::open_write(&w.archive.index_db(), 64).unwrap();
+    let key = |name: &str| -> i64 {
+        db.query_row(
+            "SELECT pk FROM session WHERE id=?1",
+            [sid(name).to_string()],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let lineage = |name| polylogue_model::read::SessionLineage {
+        root: Some(sid(name)),
+        depth: Some(1),
+        root_pending: false,
+        issue: None,
+    };
+    let mut write = super::Write {
+        sessions: vec![],
+        claims: vec![],
+        finish: true,
+    };
+    for i in 0..33 {
+        let pk = key(&format!("child{i}"));
+        super::lineage::apply(&db, pk, &lineage("old")).unwrap();
+        super::mark(&db, pk, &super::Key::start(), None).unwrap();
+        write.sessions.push(super::SessionWrite {
+            pk,
+            token: super::Token::read(&db, pk).unwrap().unwrap().0,
+            stamps: vec![],
+            output: super::Output {
+                lineage: Some(lineage("new")),
+                ..Default::default()
+            },
+            restart: None,
+            folded: None,
+            transcript: None,
+        });
+    }
+    let stale = key("child0");
+    super::mark(&db, stale, &super::Key::start(), None).unwrap();
+    db.execute_batch(
+        "CREATE TEMP TABLE refreshed(pk INTEGER PRIMARY KEY);
+        CREATE TEMP TRIGGER count_refresh AFTER UPDATE OF logical_active_at ON session BEGIN
+            INSERT INTO refreshed VALUES (new.pk); END;
+        CREATE TEMP TRIGGER fail_refresh BEFORE UPDATE OF logical_active_at ON session BEGIN
+            SELECT RAISE(ABORT, 'fixture'); END;",
+    )
+    .unwrap();
+    let versions = super::builtin_versions();
+    assert!(super::apply(&db, &write, &versions).is_err());
+    assert_eq!(
+        crate::lineage::stored_root(&db, key("child32")).unwrap(),
+        Some(key("old"))
+    );
+    db.execute_batch("DROP TRIGGER fail_refresh").unwrap();
+    let applied = super::apply(&db, &write, &versions).unwrap();
+    assert!(!applied.accepted[0]);
+    assert_eq!(applied.accepted[1..], [true; 32]);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM refreshed", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        34
+    );
+    assert_eq!(
+        crate::lineage::stored_root(&db, stale).unwrap(),
+        Some(key("old"))
+    );
+    assert!(super::Token::read(&db, stale).unwrap().is_some());
+    for (root, latest) in [("old", "child0"), ("new", "child32")] {
+        assert!(db.query_row("SELECT r.logical_active_at = c.last_active_at FROM session r, session c WHERE r.pk=?1 AND c.pk=?2",
+            [key(root), key(latest)], |r| r.get::<_, bool>(0)).unwrap());
+    }
+}
+
+#[test]
 fn a_shell_call_s_command_is_normalized_by_the_derive_step() {
     let mut w = WriterArchive::new();
     w.write("a", bash("a", 1, 1_000, "cargo test -p x", true, "ok"));

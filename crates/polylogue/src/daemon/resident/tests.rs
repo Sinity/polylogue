@@ -1,6 +1,7 @@
 use super::*;
 use crate::test_daemon;
 use polylogue_model::read::{Format, ReadBudget, ReadDelivery, ReadOptions};
+use polylogue_store::read::limit::ReadLimit;
 
 const SESSION: &str = "claude-code:s1";
 
@@ -26,69 +27,37 @@ fn first_page(daemon: &Daemon) -> String {
 }
 
 fn resident(daemon: &Daemon) -> polylogue_store::ResidentSummary {
-    daemon.warm.summary().resident.expect("a preparation ran")
+    daemon
+        .warm
+        .summary()
+        .resident
+        .expect("a cache budget was applied")
 }
 
 #[test]
-fn a_prepared_session_reads_from_memory_as_it_reads_from_the_index() {
-    // The session was active in March and is not live, so nothing holds it
-    // until a read names it.
+fn repeated_reads_reuse_only_the_requested_content() {
     let test = test_daemon::start("a question to read twice");
     let daemon = &test.daemon;
-    let pk = daemon
-        .reads
-        .reader()
-        .unwrap()
-        .item_state(&polylogue_model::SessionId::parse(SESSION).unwrap())
-        .unwrap()
-        .unwrap()
-        .session_pk;
+    let configure_now = || configure(daemon, &daemon.reads.reader().unwrap(), false);
+    configure_now();
     let cold = first_page(daemon);
     assert!(cold.contains("a question to read twice"));
-
-    let order = order(daemon, false, None, false).unwrap();
-    assert!(!order.recent.contains(&pk) && !order.live.contains(&pk));
-    assert_eq!(order.named, vec![pk]);
-    assert_eq!(
-        prepare(daemon, &order, 64 << 20).unwrap(),
-        Prepared::Complete
-    );
-    let prepared = resident(daemon);
-    assert_eq!(prepared.sessions, 1);
-    assert!(prepared.session_bytes > 0 && prepared.session_bytes <= prepared.budget_bytes);
-
-    let warm = first_page(daemon);
-    assert_eq!(warm, cold);
-    let read = resident(daemon);
-    assert!(read.session_hits > prepared.session_hits, "{read:?}");
-    assert!(read.group_hits > prepared.group_hits, "{read:?}");
-}
-
-#[test]
-fn a_budget_of_nothing_gives_every_session_back() {
-    let test = test_daemon::start("a question to forget");
-    let daemon = &test.daemon;
-    first_page(daemon);
-    let order = order(daemon, false, None, false).unwrap();
-    prepare(daemon, &order, 64 << 20).unwrap();
-    assert_eq!(resident(daemon).sessions, 1);
+    let first = resident(daemon);
+    assert_eq!(first.sessions, 0);
+    assert!(first.groups > 0);
+    assert_eq!(first_page(daemon), cold);
+    assert!(resident(daemon).group_hits > first.group_hits);
     test.set("daemon.resident_memory", "0");
-    assert_eq!(budget(daemon, false), 0);
-    prepare(daemon, &order, budget(daemon, false)).unwrap();
+    configure_now();
     let emptied = resident(daemon);
     assert_eq!(
-        (
-            emptied.sessions,
-            emptied.session_bytes,
-            emptied.groups,
-            emptied.group_bytes
-        ),
-        (0, 0, 0, 0)
+        (emptied.budget_bytes, emptied.groups, emptied.group_bytes),
+        (0, 0, 0)
     );
+    assert_eq!(first_page(daemon), cold);
 }
 
-/// What following one commit costs the resident set and the status snapshot,
-/// in steps, on an archive with this many old query runs and side files.
+/// The status refresh must not read prior queries to choose what to retain.
 fn steps_after_a_commit(old: u32) -> u64 {
     let test = test_daemon::start("a question asked often");
     let daemon = &test.daemon;
@@ -131,18 +100,8 @@ fn steps_after_a_commit(old: u32) -> u64 {
         daemon.status_snapshot.refresh(daemon, &reader, commits);
     };
     snapshot();
-    let first = order(daemon, false, None, false).unwrap();
-    assert!(!first.named.is_empty());
     let limit = ReadLimit::without_deadline(Default::default()).with_statement_costs();
-    let (kept, unasked) = limit.scope(|| {
-        snapshot();
-        (
-            order(daemon, false, Some(&first), true).unwrap(),
-            order(daemon, false, Some(&first), false).unwrap(),
-        )
-    });
-    // No query ran in between, so the names stand however old they are.
-    assert_eq!((&kept, &unasked), (&first, &first));
+    limit.scope(snapshot);
     limit.statement_steps()
 }
 

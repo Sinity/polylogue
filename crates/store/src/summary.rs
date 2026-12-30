@@ -1328,6 +1328,7 @@ impl Applied {
 
 fn apply_in(tx: &Connection, write: &Write, versions: &Versions) -> Result<Applied> {
     let mut applied = Vec::with_capacity(write.sessions.len());
+    let mut activity = BTreeSet::new();
     let mut commit = None;
     let mut state = tx.prepare_cached(
         "INSERT INTO summary_state(name, session_pk, version) VALUES (?1, ?2, ?3)
@@ -1357,13 +1358,9 @@ fn apply_in(tx: &Connection, write: &Write, versions: &Versions) -> Result<Appli
         }
         apply_output(tx, session.pk, &session.output)?;
         if moves_activity {
-            let root_after = crate::lineage::stored_root(tx, session.pk)?;
-            let mut refreshed = BTreeSet::from([session.pk]);
-            refreshed.extend(root_before);
-            refreshed.extend(root_after);
-            for pk in refreshed {
-                crate::lineage::refresh_logical_activity(tx, pk)?;
-            }
+            activity.insert(session.pk);
+            activity.extend(root_before);
+            activity.extend(crate::lineage::stored_root(tx, session.pk)?);
         }
         if let Some(restart) = &session.restart {
             // A retry still has to reach these rows once their new values are stored.
@@ -1406,6 +1403,11 @@ fn apply_in(tx: &Connection, write: &Write, versions: &Versions) -> Result<Appli
                 .execute([session.pk])?;
         }
         applied.push(true);
+    }
+    // Tokens and folds never read logical activity. Refresh each affected
+    // family once, using the final lineage and timestamps in this transaction.
+    for pk in activity {
+        crate::lineage::refresh_logical_activity(tx, pk)?;
     }
     Ok(Applied {
         commit,

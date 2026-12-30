@@ -64,20 +64,8 @@ impl Default for ResidentGroups {
 }
 
 impl ResidentGroups {
-    pub(crate) fn prepare(&self, conn: &Connection, group: i64) -> Result<()> {
-        if self.cache.capacity() > 0 && !self.cache.contains_key(&group) {
-            let body: Option<Vec<u8>> = conn.value(
-                "SELECT pl_group_body(body,at,length) FROM content_group WHERE id=?1 AND length<=?2",
-                [group, KEPT_GROUP_BYTES as i64],
-            )?;
-            if let Some(body) = body
-                && let Ok(Some(length)) = zstd::zstd_safe::get_frame_content_size(&body)
-                && length <= KEPT_GROUP_BYTES as u64
-            {
-                self.cache.insert(group, Arc::new(decode(&body)?));
-            }
-        }
-        Ok(())
+    pub(crate) fn capacity(&self) -> u64 {
+        self.cache.capacity()
     }
 
     /// Evicts down to `bytes` at once when it is lower than what is held.
@@ -97,16 +85,20 @@ impl ResidentGroups {
         (self.hits.load(Relaxed), self.misses.load(Relaxed))
     }
 
-    fn get(&self, group: i64) -> Option<Arc<Vec<u8>>> {
+    fn demand(&self, conn: &Connection, group: i64) -> Result<Option<Arc<Vec<u8>>>> {
         if self.cache.capacity() == 0 {
-            return None;
+            return Ok(None);
         }
-        let found = self.cache.try_get(&group).ok().flatten();
-        match found {
-            Some(_) => self.hits.fetch_add(1, Relaxed),
-            None => self.misses.fetch_add(1, Relaxed),
-        };
-        found
+        if let Some(found) = self.cache.try_get(&group).ok().flatten() {
+            self.hits.fetch_add(1, Relaxed);
+            return Ok(Some(found));
+        }
+        self.misses.fetch_add(1, Relaxed);
+        let bytes = Arc::new(read_group(conn, group)?);
+        if bytes.capacity() <= KEPT_GROUP_BYTES {
+            self.cache.insert(group, Arc::clone(&bytes));
+        }
+        Ok(Some(bytes))
     }
 }
 
@@ -805,6 +797,13 @@ impl Reader {
     /// Keeps only the small groups packed from several pieces between messages.
     pub(crate) fn release_large_group(&mut self) {
         if self
+            .held
+            .as_ref()
+            .is_some_and(|(_, bytes)| bytes.capacity() > GROUP_BYTES)
+        {
+            self.held = None;
+        }
+        if self
             .last
             .as_ref()
             .is_some_and(|(_, bytes)| bytes.len() > GROUP_BYTES)
@@ -849,7 +848,9 @@ impl Reader {
         } else if let Some(bytes) = self
             .resident
             .as_ref()
-            .and_then(|groups| groups.get(stretch.group))
+            .map(|groups| groups.demand(conn, stretch.group))
+            .transpose()?
+            .flatten()
         {
             self.held.insert((stretch.group, bytes)).1.as_slice()
         } else {

@@ -267,6 +267,7 @@ impl StatusSnapshot {
             progress.record(std::time::Instant::now(), measured);
             *latest = LatestSnapshot::Read(snapshot);
         }
+        crate::daemon::resident::configure(d, reader, self.catching_up());
         let ended = std::time::Instant::now();
         *self.read_end.locked() = Some((ended, ended - started));
         d.status.changed();
@@ -1084,7 +1085,7 @@ fn newest_ended_of_each_name(
     shown
 }
 
-/// The archive's budgeted components with the daemon's prepared sessions,
+/// The archive's budgeted components with the daemon's decoded content groups,
 /// and the process's memory from the kernel's own files.
 fn memory(
     d: &Daemon,
@@ -1092,7 +1093,7 @@ fn memory(
 ) -> crate::protocol::status::Memory {
     let mut components = d.archive.memory();
     components.push(polylogue_store::memory::Component {
-        name: "prepared sessions".into(),
+        name: "decoded content groups".into(),
         limit_bytes: Some(polylogue_store::memory::RESIDENT),
         used_bytes: cache
             .resident

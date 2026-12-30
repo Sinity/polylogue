@@ -242,6 +242,7 @@ impl Requests {
         Ok(BackgroundTurn(&self.0))
     }
 
+    #[cfg(test)]
     pub(in crate::daemon) fn has_foreground(&self) -> bool {
         self.0.state.locked().foreground != 0
     }
