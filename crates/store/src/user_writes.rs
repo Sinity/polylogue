@@ -185,6 +185,12 @@ pub enum Mailbox {
     Transfer {
         id: String,
     },
+    /// Gives a held message its route, unless a hook took it meanwhile:
+    /// then nothing is changed.
+    Route {
+        id: String,
+        channel: polylogue_model::live::channel::Channel,
+    },
 }
 
 pub struct MailRequest {
@@ -214,15 +220,22 @@ pub struct TranscriptWatch {
 const AVAILABLE: &str = "d.execution='live' AND d.recipient_kind='session'
     AND NOT EXISTS (SELECT 1 FROM authored.delivery_event e WHERE e.delivery=d.id
                     AND e.outcome NOT IN ('used','routed'))";
-const QUEUED: &str = "d.channel='resume' AND d.event='message'
-    AND EXISTS (SELECT 1 FROM authored.delivery_event e WHERE e.delivery=d.id
-                AND e.outcome='routed' AND e.channel='resume')
-    AND NOT EXISTS (SELECT 1 FROM authored.delivery_event e WHERE e.delivery=d.id
-                AND e.outcome='routed' AND e.channel='hook')";
-const MAIL: &str = "d.event IN ('message','notice') AND
-    (d.channel='hook' OR (d.channel='resume' AND EXISTS (
-        SELECT 1 FROM authored.delivery_event e WHERE e.delivery=d.id
-        AND e.outcome='routed' AND e.channel='hook')))";
+/// Where a delivery was routed last after it was accepted: a channel, or
+/// `held` until its session's live state is settled.
+macro_rules! routed {
+    () => {
+        "(SELECT coalesce(e.channel,'held') FROM authored.delivery_event e WHERE e.delivery=d.id
+          AND e.outcome='routed' ORDER BY e.commit_number DESC LIMIT 1)"
+    };
+}
+const QUEUED: &str = concat!("d.event='message' AND ", routed!(), "='resume'");
+const HELD: &str = concat!("d.event='message' AND ", routed!(), "='held'");
+/// What the session's hook may take.
+const MAIL: &str = concat!(
+    "d.event IN ('message','notice') AND coalesce(",
+    routed!(),
+    ",d.channel) IN ('hook','held')"
+);
 
 /// Read only IDs for settlement. The writer rechecks eligibility under
 /// its write lock and never closes a newer commit.
@@ -348,11 +361,26 @@ impl MailRequest {
                     taken.changed.push(id);
                 }
             }
+            Mailbox::Route { id, .. } => {
+                if conn
+                    .prepare_cached(&format!(
+                        "SELECT 1 FROM authored.delivery d WHERE d.recipient_id=?1 AND d.id=?2
+                         AND {AVAILABLE} AND {HELD}"
+                    ))?
+                    .exists([&session, id])?
+                {
+                    taken.changed.push(id.clone());
+                }
+            }
             Mailbox::BeginInbox { id, .. }
             | Mailbox::BeginResume { id }
             | Mailbox::Transfer { id } => {
                 let route = if matches!(self.action, Mailbox::BeginInbox { .. }) {
-                    "d.channel='inbox' AND d.event='message'"
+                    concat!(
+                        "d.event='message' AND coalesce(",
+                        routed!(),
+                        ",d.channel)='inbox'"
+                    )
                 } else {
                     QUEUED
                 };
@@ -382,6 +410,13 @@ impl MailRequest {
                     DeliveryOutcome::Routed,
                     Some(Channel::Hook),
                     "unstarted resume transferred to the session hook",
+                )];
+            }
+            Mailbox::Route { channel, .. } => {
+                return vec![DeliveryFacts::new(
+                    DeliveryOutcome::Routed,
+                    Some(*channel),
+                    "the session's live state is settled",
                 )];
             }
             Mailbox::BeginResume { .. } => (Channel::Resume, "resume launch claimed", None),

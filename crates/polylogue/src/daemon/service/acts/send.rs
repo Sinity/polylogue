@@ -8,7 +8,7 @@ use super::recipients::{
     role_reference, role_text,
 };
 use super::record::{
-    accepted_act, accepted_send, act_report, author, now, record_outcome, refused,
+    accepted_act, accepted_send, act_report, author, consume, now, record_outcome, refused,
 };
 use super::resume::resume_send;
 use super::running::{may_wake, refuse_wake, session_state};
@@ -19,10 +19,13 @@ use command_surface::Answer;
 use polylogue_model::annotation::values::SentMessage;
 use polylogue_model::annotation::{AnnotationKind, LinkRole, NewAnnotation, NewAnnotationLink};
 use polylogue_model::authored::{DeliveryFacts, DeliveryRecord};
-use polylogue_model::live::channel::{Channel, SessionAct, channel};
+use polylogue_model::live::channel::{Channel, RefusalReason, SessionAct, channel};
 use polylogue_model::user::{Delivery, UserWrite};
-use polylogue_model::{DeliveryEvent, DeliverySender, Reason, Reference, SessionId};
+use polylogue_model::{
+    DeliveryEvent, DeliveryOutcome, DeliverySender, Reason, Reference, SessionId,
+};
 use polylogue_reading::operation::Invocation;
+use polylogue_store::user_writes::{Mailbox, new_request_id};
 use serde_json::json;
 
 /// What a message says and how far it may go to arrive.
@@ -202,8 +205,19 @@ pub(crate) fn send_message(
     let mut deliveries = Vec::with_capacity(sessions.len());
     for (n, session) in sessions.iter().enumerate() {
         let (cwd, way) = send_channel(d, invocation, session, live, hosted_before)?;
-        let direct =
-            hosted_before.is_some() || matches!(way, Ok(Channel::Protocol | Channel::Inbox));
+        let way = match way {
+            Err(NotSentReason::SessionUnsettled) if hosted_before.is_none() => {
+                Route::Held(may_wake(invocation).is_ok().then_some(if live {
+                    Channel::Inbox
+                } else {
+                    Channel::Resume
+                }))
+            }
+            Ok(channel) => Route::Now(channel),
+            Err(reason) => Route::Refused(reason),
+        };
+        let direct = hosted_before.is_some()
+            || matches!(way, Route::Now(Channel::Protocol | Channel::Inbox));
         deliveries.push(Delivery {
             recipient_kind: "session".into(),
             recipient_id: Some(session.to_string()),
@@ -225,7 +239,7 @@ pub(crate) fn send_message(
             refs: vec![annotation_reference(request_id)],
             left_out: Vec::new(),
             read_position: None,
-            channel: way.as_ref().ok().copied(),
+            channel: way.accepted(),
             control: None,
             chat: None,
         });
@@ -284,6 +298,88 @@ pub(crate) fn send_message(
     Ok(answer)
 }
 
+/// What becomes of a message to one session.
+pub(super) enum Route {
+    Now(Channel),
+    /// Whether the session runs is not settled: the message waits in its
+    /// mailbox, where its hook may take it, until it is ([`route_held`]).
+    /// The channel says how far it may go then ([`DeliveryRecord::was_held`]).
+    Held(Option<Channel>),
+    Refused(NotSentReason),
+}
+
+impl Route {
+    /// The channel its delivery is accepted for.
+    fn accepted(&self) -> Option<Channel> {
+        match self {
+            Self::Now(channel) => Some(*channel),
+            Self::Held(furthest) => *furthest,
+            Self::Refused(_) => None,
+        }
+    }
+}
+
+/// How long a message is held. A session whose state settles later is no
+/// longer the one its sender had in mind.
+pub(super) const HOLD_MS: i64 = 60 * 60 * 1000;
+
+/// Gives the held message `id` the route a send now would take, once its
+/// session's live state is settled, and answers whether it is still held.
+/// The hook may take it at any time before: a route is written only over a
+/// message nobody has taken.
+pub(super) fn route_held(
+    d: &Daemon,
+    invocation: &Invocation,
+    session: &SessionId,
+    id: &str,
+    now: i64,
+) -> Result<bool, Failure> {
+    let Some(record) = d
+        .writer()
+        .archive()
+        .delivery(id)?
+        .filter(DeliveryRecord::held)
+    else {
+        return Ok(false);
+    };
+    let refuse = |reason| {
+        let expected = vec![id.to_owned()];
+        let close = Mailbox::Close { expected, reason };
+        consume(d, invocation, &new_request_id(), session, close).map(|_| false)
+    };
+    if now.saturating_sub(record.at.unix_ms()) >= HOLD_MS {
+        return refuse(NotSentReason::SessionUnsettled);
+    }
+    let furthest = record.prepared.channel;
+    let reach = session_state(d, session, now)?;
+    let probe = reach.probe(&d.acts, session);
+    let live = furthest != Some(Channel::Resume);
+    let chosen = channel(SessionAct::Send { live }, reach.state, &probe);
+    polylogue_store::fault::check("held.route", id)?;
+    let channel = match chosen {
+        Ok(Channel::Inbox) if furthest.is_none() && probe.hooks => Channel::Hook,
+        Ok(Channel::Inbox) if furthest.is_none() => {
+            return refuse(NotSentReason::Unsupported {
+                message: "only its inbox reaches the session, and the sender may not wake it"
+                    .into(),
+            });
+        }
+        Ok(channel) => channel,
+        Err(refusal) if refusal.reason == RefusalReason::SessionUnsettled => return Ok(true),
+        Err(refusal) => return refuse(refused(&refusal, reach.state)),
+    };
+    let route = Mailbox::Route {
+        id: id.to_owned(),
+        channel,
+    };
+    let taken = consume(d, invocation, &new_request_id(), session, route)?;
+    if !taken.changed.is_empty() {
+        let text = &record.prepared.text;
+        hand_over(d, invocation, session, id, text, Route::Now(channel), None)?;
+    }
+    Ok(false)
+}
+
 /// Gives an accepted delivery to its channel. Answers whether its
 /// recipient's transcript is watched for it.
 fn hand_over(
@@ -292,28 +388,38 @@ fn hand_over(
     session: &SessionId,
     delivery: &str,
     pack: &str,
-    chosen: Result<Channel, NotSentReason>,
+    route: Route,
     hosted_before: Option<polylogue_model::Timestamp>,
 ) -> Result<bool, Failure> {
-    match chosen {
-        Err(reason) => {
+    let chosen = match route {
+        Route::Now(channel) => channel,
+        Route::Held(_) => {
+            let detail = "held until the session's live state is settled";
+            let facts = DeliveryFacts::new(DeliveryOutcome::Routed, None, detail);
+            record_outcome(d, invocation, delivery, facts)?;
+            Channel::Hook
+        }
+        Route::Refused(reason) => {
             let facts = DeliveryFacts::not_sent(reason, None);
             record_outcome(d, invocation, delivery, facts)?;
+            return Ok(false);
         }
-        Ok(Channel::Browser) => {
+    };
+    match chosen {
+        Channel::Browser => {
             return Err(Failure::internal(
                 "a message to a session never goes through the browser extension",
             ));
         }
-        Ok(Channel::Hook) => d.acts.hand_to_hook(session).map_err(Failure::io)?,
-        Ok(Channel::Resume) => resume_send(d, invocation, session, delivery, pack)?,
-        Ok(Channel::Protocol) => {
+        Channel::Hook => d.acts.hand_to_hook(session).map_err(Failure::io)?,
+        Channel::Resume => resume_send(d, invocation, session, delivery, pack)?,
+        Channel::Protocol => {
             protocol_send(d, invocation, session, delivery, pack, hosted_before)?;
         }
-        Ok(Channel::Inbox) if session.origin().as_str() == "codex" => {
+        Channel::Inbox if session.origin().as_str() == "codex" => {
             return codex_queue_send(d, invocation, session, delivery, pack);
         }
-        Ok(Channel::Inbox) => return inbox_send(d, invocation, session, delivery, pack),
+        Channel::Inbox => return inbox_send(d, invocation, session, delivery, pack),
     }
     Ok(false)
 }

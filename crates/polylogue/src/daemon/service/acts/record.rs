@@ -274,17 +274,13 @@ pub(super) fn report(
         .iter()
         .rev()
         .find_map(|event| event.facts.channel)
-        .or(prepared.channel);
+        .or_else(|| record.route());
     let routed = |to| {
         record.events.iter().any(|event| {
             event.facts.outcome == DeliveryOutcome::Routed && event.facts.channel == Some(to)
         })
     };
-    let mailed = match prepared.channel {
-        Some(Channel::Hook) => true,
-        Some(Channel::Resume) => routed(Channel::Hook),
-        _ => false,
-    };
+    let mailed = record.route() == Some(Channel::Hook);
     let resumed = channel == Some(Channel::Resume);
     let inbox = channel == Some(Channel::Inbox);
     let mut reason = None;
@@ -316,8 +312,8 @@ pub(super) fn report(
                     (ActOutcome::Cancelled, None)
                 }
                 Some(why) => {
-                    let note = (why == NotSentReason::SessionUnsettled && act == Act::Message && prepared.channel.is_none())
-                        .then(|| "Live state is incomplete. No eligible inbox, hosted connection or current hook was confirmed. Nothing was resumed.".to_owned());
+                    let note = (why == NotSentReason::SessionUnsettled && record.was_held())
+                        .then(|| "held for an hour without it being settled whether the session runs".to_owned());
                     reason = Some(why);
                     (ActOutcome::NotSent, note)
                 }
@@ -346,7 +342,18 @@ pub(super) fn report(
         // No other outcome decides a delivery. Only committed routing evidence
         // moves an unspent resume: a missing child or an empty queue does not
         // establish that it never ran.
-        _ => match prepared.channel {
+        _ if record.held() => (
+            ActOutcome::Prepared,
+            Some(
+                if prepared.channel == Some(Channel::Resume) {
+                    "held for up to an hour: whether the session runs is not settled yet; its next tool result or prompt takes the message, or once it is settled the session is reached as by a new send"
+                } else {
+                    "held for up to an hour: whether the session runs is not settled yet; its next tool result or prompt takes the message, and it is not sent if the session has stopped"
+                }
+                .into(),
+            ),
+        ),
+        _ => match record.route() {
             _ if mailed => (
                 ActOutcome::Prepared,
                 Some(
