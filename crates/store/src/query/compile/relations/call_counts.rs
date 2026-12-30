@@ -322,25 +322,3 @@ fn count_field(
     };
     compiler.expr(field, &context, at)
 }
-
-fn group_keys(transform: &Transform) -> Option<&[query_language::ast::Column]> {
-    match &transform.kind {
-        TransformKind::Group { keys } => Some(keys),
-        _ => None,
-    }
-}
-
-/// The aggregates of `transform` when each counts rows.
-fn counts(transform: &Transform) -> Option<&[Aggregate]> {
-    match &transform.kind {
-        TransformKind::Aggregate { aggregates }
-            if aggregates.iter().all(|aggregate| {
-                matches!(aggregate.function, AggregateFunction::Count)
-                    && aggregate.arguments.is_empty()
-            }) =>
-        {
-            Some(aggregates)
-        }
-        _ => None,
-    }
-}

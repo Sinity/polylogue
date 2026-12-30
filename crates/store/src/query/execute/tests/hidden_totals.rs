@@ -110,3 +110,88 @@ fn status_and_the_sessions_unit_agree() {
     f.note("hidden", None, None, "session:test:two");
     assert_eq!(figures(&f), ((1, (1, Some(1))), (2, (2, Some(2)))));
 }
+
+/// Only the messages in the requested period and visible sessions enter
+/// the groups, including the group with no known model.
+#[test]
+fn message_groups_count_visible_rows() {
+    use polylogue_model::{Reference, user::UserWrite};
+    let mut f = WriterArchive::new();
+    let mut batch = Vec::new();
+    for n in 0..32 {
+        let id = format!("test:s{n}");
+        let mut messages = vec![prompt(&id, &format!("{id}-user"), 1_000)];
+        for i in 0..32 {
+            let at = if i == 0 { 2_000 } else { 1_785_628_800_000 + i };
+            let mut answer = message_in(&id, &format!("{id}-{i}"), Role::Assistant, at, vec![]);
+            if i != 1 {
+                answer.model = Some("model-a".into());
+            }
+            messages.push(answer);
+        }
+        batch.push((
+            Session::new(SessionId::parse(&id).unwrap(), SessionKind::Main),
+            messages,
+        ));
+    }
+    f.write_many(batch);
+    let check = |sessions: u64| {
+        let pool = f.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let read = |q| crate::fixture::steps(reader.conn().unwrap(), |_| group_rows(&reader, q));
+        let (roles, role_steps) = read("messages | group by role | count");
+        let (models, model_steps) =
+            read("messages where role:assistant since:2026-08-01 | group by model | count");
+        println!("visible {sessions}, role steps {role_steps}, model steps {model_steps}");
+        // A per-message session and annotation lookup took over 37,000
+        // and 47,000 steps respectively on this same population.
+        assert!(role_steps < 33_000 && model_steps < 44_000);
+        // Asking for the origin requires the ordinary session join.
+        assert_eq!(
+            roles,
+            group_rows(&reader, "messages where origin:test | group by role")
+        );
+        assert_eq!(
+            models,
+            group_rows(
+                &reader,
+                "messages where origin:test role:assistant since:2026-08-01 | group by model | count"
+            )
+        );
+        assert_eq!(
+            roles,
+            [
+                serde_json::json!({"role":"assistant","count":32*sessions}),
+                serde_json::json!({"role":"user","count":sessions}),
+            ]
+        );
+        assert_eq!(
+            models,
+            [
+                serde_json::json!({"model":"model-a","count":30*sessions}),
+                serde_json::json!({"model":null,"count":sessions}),
+            ]
+        );
+        assert_eq!(
+            group_rows(&reader, "messages | group by role, written_by"),
+            group_rows(
+                &reader,
+                "messages where origin:test | group by role, written_by"
+            )
+        );
+        // A cut must still read the first three messages in transcript order.
+        assert_eq!(
+            group_rows(&reader, "messages | first 3 | group by role | count"),
+            [serde_json::json!({"role":"user","count":3})]
+        );
+    };
+    check(32);
+    let hidden = f.note("hidden", None, None, "session:test:s1");
+    check(31);
+    f.user(UserWrite::WithdrawAnnotations {
+        targets: vec![Reference::parse(&format!("annotation:{hidden}@{hidden}")).unwrap()],
+        reason: None,
+    })
+    .unwrap();
+    check(32);
+}

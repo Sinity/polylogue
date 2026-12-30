@@ -891,19 +891,29 @@ impl<'a> Compiler<'a> {
                     && keeps_rows_and_names(&query.transforms[stage.transforms.clone()])
             })
             .count();
-        let call_count = if purpose.answer
+        let count_stage = if purpose.answer
             && bound.source_condition.is_none()
             && selection.stages_from == source_end
             && read.window().is_none()
             && let Some(stage) = remaining.get(kept)
         {
-            self.call_count(selection, &query.transforms[stage.transforms.clone()])
+            Some(&query.transforms[stage.transforms.clone()])
         } else {
             None
         };
+        let call_count = count_stage.and_then(|stage| self.call_count(selection, stage));
+        let message_group = count_stage
+            .filter(|_| {
+                kept == 0
+                    && unit_stages.is_empty()
+                    && purpose.within.is_none()
+                    && !matches!(self.methods, Methods::Condition(_))
+            })
+            .and_then(|stage| message_group(selection, stage));
         // The stages read the selection's rows whole.
         let purpose = RowPurpose {
             answer: false,
+            message_group,
             ..purpose
         };
         let mut relation = self.unit_relation(selection, unit_stages, purpose)?;
@@ -2347,6 +2357,7 @@ impl Compiler<'_> {
                 answer: false,
                 within: Some(keys),
                 similar: false,
+                message_group: None,
             },
         )?;
         self.similar_text = compiler.similar_text.take();
@@ -2355,6 +2366,79 @@ impl Compiler<'_> {
         self.absorb_operand(compiler);
         Ok(())
     }
+}
+
+fn group_keys(transform: &Transform) -> Option<&[query_language::ast::Column]> {
+    match &transform.kind {
+        TransformKind::Group { keys } => Some(keys),
+        _ => None,
+    }
+}
+
+/// The aggregates of `transform` when each counts rows.
+fn counts(transform: &Transform) -> Option<&[Aggregate]> {
+    match &transform.kind {
+        TransformKind::Aggregate { aggregates }
+            if aggregates.iter().all(|aggregate| {
+                matches!(aggregate.function, AggregateFunction::Count)
+                    && aggregate.arguments.is_empty()
+            }) =>
+        {
+            Some(aggregates)
+        }
+        _ => None,
+    }
+}
+
+/// An immediate count by message fields needs neither transcript order
+/// nor a session row per message. Leave session conditions, ranking,
+/// windows and calculations on the ordinary path.
+fn message_group(selection: &Selection, transforms: &[Transform]) -> Option<Vec<String>> {
+    use polylogue_query::fields::FieldId;
+    if selection.unit != Unit::Messages
+        || !matches!(selection.field_selection, FieldSelection::Default)
+        || selection.measured
+        || selection.semantic.is_some()
+        || !selection.attach.is_empty()
+    {
+        return None;
+    }
+    let keys = match transforms {
+        [group] => group_keys(group)?,
+        [group, aggregate] if counts(aggregate).is_some() => group_keys(group)?,
+        _ => return None,
+    };
+    let local = |id| {
+        matches!(
+            id,
+            FieldId::MessagesRole
+                | FieldId::MessagesModel
+                | FieldId::MessagesWrittenBy
+                | FieldId::MessagesPromptKind
+                | FieldId::MessagesAt
+        )
+    };
+    if !selection.conjuncts().iter().all(|term| match term {
+        Filter::Field(f) => {
+            local(f.field) || matches!(f.field, FieldId::MessagesSince | FieldId::MessagesUntil)
+        }
+        _ => false,
+    }) {
+        return None;
+    }
+    let mut names = Vec::new();
+    for key in keys {
+        let Expression::Field { name } = &key.expression else {
+            return None;
+        };
+        if !local(fields::lookup(Unit::Messages, name)?) {
+            return None;
+        }
+        if !names.contains(name) {
+            names.push(name.clone());
+        }
+    }
+    Some(names)
 }
 
 /// Whether `transforms` keep every row they read and name each field as
