@@ -842,7 +842,7 @@ pub(super) fn decorate(
             .iter()
             .any(|item| matches!(item.kind, ItemKind::MessageHeader { .. }))
     {
-        let meter = context_meter(reader, composed, part, at, entry)?;
+        let meter = context_meter(reader, composed, part, at, entry, &cut.meter)?;
         for item in items.iter_mut() {
             if let ItemKind::MessageHeader { header } = &mut item.kind {
                 header.context = Some(match meter {
@@ -951,6 +951,16 @@ fn turn(
     Ok((number, calls))
 }
 
+/// Equal boundary counts in one part prove that two prefixes differ only
+/// by ordinary entries. The proof holds in either direction within this cut.
+#[derive(Clone, Copy)]
+pub(super) struct MeterPrefix {
+    part: usize,
+    boundaries: u64,
+    tokens: u64,
+    estimate: u64,
+}
+
 /// The context meter of a model message: the provider-reported input of its
 /// response, or else the estimate of every entry in context at it (since
 /// the newest compaction, less the results a later microcompaction
@@ -961,21 +971,50 @@ fn context_meter(
     part: usize,
     at: usize,
     entry: &IndexEntry,
+    previous: &std::cell::Cell<Option<MeterPrefix>>,
 ) -> Result<ContextMeter, Error> {
     if let Some(tokens) = entry.context_tokens {
         return Ok(ContextMeter::Reported(tokens));
     }
-    let suffix = composed.context_suffix(reader, CompositionPlace { part, entry: at })?;
-    let mut estimate: u64 = 0;
-    for &(index, start, end) in &suffix.spans {
-        estimate += composed
-            .counts_at(reader, index, end)?
-            .since(&composed.counts_at(reader, index, start)?)
-            .tokens_full;
-    }
-    for tokens in suffix.cleared_results(reader, composed)?.into_values() {
-        estimate = estimate.saturating_sub(tokens);
-    }
+    let counts = composed.counts_at(reader, part, at + 1)?;
+    let tokens = counts.tokens_full;
+    let boundaries = counts.count(|class| {
+        matches!(
+            class.kind(),
+            ClassKind::Compaction | ClassKind::Microcompaction
+        )
+    });
+    let estimate = if let Some(old) = previous.get()
+        && old.part == part
+        && old.boundaries == boundaries
+    {
+        if tokens >= old.tokens {
+            old.estimate + (tokens - old.tokens)
+        } else {
+            old.estimate.saturating_sub(old.tokens - tokens)
+        }
+    } else {
+        let suffix = composed.context_suffix(reader, CompositionPlace { part, entry: at })?;
+        let mut total = 0u64;
+        for &(index, start, end) in &suffix.spans {
+            let through = if index == part {
+                tokens
+            } else {
+                composed.counts_at(reader, index, end)?.tokens_full
+            };
+            total += through.saturating_sub(composed.counts_at(reader, index, start)?.tokens_full);
+        }
+        for removed in suffix.cleared_results(reader, composed)?.into_values() {
+            total = total.saturating_sub(removed);
+        }
+        previous.set(Some(MeterPrefix {
+            part,
+            boundaries,
+            tokens,
+            estimate: total,
+        }));
+        total
+    };
     Ok(if estimate == 0 {
         ContextMeter::Unknown
     } else {
