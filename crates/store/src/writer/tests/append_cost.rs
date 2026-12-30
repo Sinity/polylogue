@@ -515,3 +515,81 @@ fn a_dropped_index_leads_the_difference_of_two_profiles() {
     );
     assert!(with[statement].1, "{statement:?} did not search {INDEX}");
 }
+
+/// Check a multi-page fresh append with older rows already visible. Count
+/// statements by the indexes the planner uses, independently of SQL spelling.
+#[test]
+fn fresh_messages_probe_the_displayed_rows_in_pages() {
+    crate::activity::enable_writer_profile();
+    let mut w = WriterArchive::new();
+    w.write("s", prose("s", 0, 1000, "earlier"));
+    let counts = || {
+        let profile = crate::activity::writer_profile();
+        let mut probes = 0;
+        let mut steps = 0;
+        let mut statements = 0;
+        for row in &profile.statements {
+            statements += row.executions;
+            if row.plan.iter().flatten().any(|line| {
+                line.contains("INDEX message_id ") || line.contains("INDEX message_copy ")
+            }) {
+                probes += row.executions;
+                steps += row.vm_steps;
+            }
+        }
+        (probes, steps, statements, profile.vm_steps)
+    };
+    let before = counts();
+    let messages = (1..=513)
+        .flat_map(|n| prose("s", n, 1000 + i64::from(n), "one more"))
+        .collect();
+    w.write("s", messages);
+    let after = counts();
+    let work = (
+        after.0 - before.0,
+        after.1 - before.1,
+        after.2 - before.2,
+        after.3 - before.3,
+    );
+    assert_eq!(
+        w.rows(
+            "SELECT count(*) AS joined FROM message m JOIN message_parse p
+                ON p.pk=m.statement_pk AND p.message_pk=m.pk AND p.message_id=m.id"
+        )[0]["joined"],
+        514
+    );
+    assert!(
+        work.0 < 128,
+        "(probes, probe steps, statements, steps) {work:?}"
+    );
+    eprintln!("(probes, probe steps, statements, steps) {work:?}");
+}
+
+/// A second input states some old messages among new ones, crossing
+/// two page boundaries. Each old claim must join its own displayed row.
+#[test]
+fn repeated_messages_in_an_append_keep_both_statements() {
+    use crate::fixture::writer::sid;
+    use polylogue_model::{Session, SessionKind};
+
+    let mut w = WriterArchive::new();
+    let message = |n: u32| prose("s", n, 1000 + i64::from(n), "question");
+    let repeated = [0, 127, 255, 256, 511, 512];
+    w.write("s", repeated.into_iter().flat_map(message).collect());
+    w.restart();
+    w.write_from(
+        "other",
+        Session::new(sid("s"), SessionKind::Main),
+        (0..=512).flat_map(message).collect(),
+    );
+    let rows = w.rows(
+        "SELECT m.at,count(p.pk) AS claims FROM message m
+         LEFT JOIN message_parse p ON p.message_pk=m.pk AND p.message_id=m.id
+         GROUP BY m.pk ORDER BY m.at",
+    );
+    assert_eq!(rows.len(), 513);
+    for (n, row) in (0..=512).zip(rows) {
+        assert_eq!(row["at"], 1000 + n);
+        assert_eq!(row["claims"], if repeated.contains(&n) { 2 } else { 1 });
+    }
+}

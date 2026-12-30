@@ -21,9 +21,15 @@ impl CompositionWork<'_, '_> {
     pub(in crate::writer::session_rows) fn compose_message(
         &mut self,
         shown: &str,
+        unshown: bool,
         fresh: &mut Vec<NewMessage>,
     ) -> Result<Vec<String>> {
-        match self.shown_rows(shown)? {
+        let rows = if unshown {
+            Ok(ShownRows::default())
+        } else {
+            self.shown_rows(shown)?
+        };
+        match rows {
             Ok(rows) => {
                 let resolved = self.reducer.resolve(shown)?;
                 if self.parent_checks.contains(shown) && self.same_parent(&rows, &resolved)? {
@@ -32,7 +38,7 @@ impl CompositionWork<'_, '_> {
                 }
                 self.write_message(resolved, rows, fresh)
             }
-            Err(origin) => self.compose_message(&origin, fresh),
+            Err(origin) => self.compose_message(&origin, false, fresh),
         }
     }
 

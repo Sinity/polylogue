@@ -141,8 +141,37 @@ static BY_PK: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| format!("{STATEMENTS} WHERE p.pk=?1"));
 /// The shown row of a message ID, and the inputs of the statements other
 /// than the selected one that supply its field groups.
-const SHOWN_ROW: &str =
-    "SELECT pk,copy_of,statement_pk,session_order,session_pk FROM message WHERE id=?1";
+const SHOWN_ROWS: &str =
+    "SELECT m.id,m.pk,m.statement_pk,m.session_order,m.session_pk FROM json_each(?1)
+     CROSS JOIN message m ON m.id=json_each.value
+     WHERE m.copy_of IS NULL AND m.statement_pk IS NOT NULL";
+const HAS_ROW: &str = "SELECT 1 FROM json_each(?1)
+    CROSS JOIN message m ON m.id=json_each.value LIMIT 1";
+const HAS_COPY: &str = "SELECT 1 FROM json_each(?1)
+    CROSS JOIN message m ON m.copy_of=json_each.value LIMIT 1";
+
+/// A new page normally has no projections. This proof lasts only until
+/// publication mutates the displayed rows, including a conversation's copies.
+pub(super) fn unshown(tx: &Connection, ids: &[String]) -> Result<bool> {
+    if ids.len() <= 1 {
+        return Ok(false);
+    }
+    let ids = serde_json::to_string(ids)?;
+    for sql in [HAS_ROW, HAS_COPY] {
+        if tx.prepare_cached(sql)?.exists([&ids])? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+struct ShownStatement {
+    message_pk: i64,
+    statement_pk: i64,
+    order: Vec<u8>,
+    session_pk: i64,
+}
+
 const COPIED: &str = "SELECT 1 FROM message INDEXED BY message_copy WHERE copy_of=?1 LIMIT 1";
 /// Whether a statement of the ID holds a sparse view, which composition
 /// checks against every other statement.
@@ -225,7 +254,9 @@ pub(crate) fn statement_reads() -> Vec<String> {
         STATED_IN_RANGE,
         SHOWN_KEYS,
         BY_PK.as_str(),
-        SHOWN_ROW,
+        SHOWN_ROWS,
+        HAS_ROW,
+        HAS_COPY,
         COPIED,
         SPARSE_STATED,
         SUPPLIER_INPUTS,
@@ -2914,23 +2945,49 @@ impl CompositionWork<'_, '_> {
     /// `a`'s input states nothing else of the ID, so no input's newest
     /// chain changes and nothing is retracted.
     pub(super) fn screen_message_additions(&mut self, touched: &mut ChangedNames) -> Result<()> {
-        for (id, added) in std::mem::take(&mut touched.message_additions) {
-            if touched.messages.contains_key(&id) {
+        let mut additions = std::mem::take(&mut touched.message_additions).into_iter();
+        // Attaching equivalent statements changes membership only. The
+        // projected message rows stay fixed throughout this screening.
+        while additions.len() > 0 {
+            let page: Vec<_> = additions
+                .by_ref()
+                .take(256)
+                .filter(|(id, _)| !touched.messages.contains_key(id))
+                .collect();
+            if page.is_empty() {
                 continue;
             }
-            let pks: Vec<i64> = added.iter().map(|(pk, _)| *pk).collect();
-            match self.joins_shown(&id, &pks)? {
-                Some((shown, session_pk, key)) => {
-                    for pk in pks {
-                        set_membership(self.context.tx, pk, shown.message_pk, shown.apart)?;
+            let ids: Vec<_> = page.iter().map(|(id, _)| id).collect();
+            let mut shown: HashMap<String, ShownStatement> = self
+                .context
+                .tx
+                .prepare_cached(SHOWN_ROWS)?
+                .query_map([serde_json::to_string(&ids)?], |row| {
+                    Ok((
+                        row.get(0)?,
+                        ShownStatement {
+                            message_pk: row.get(1)?,
+                            statement_pk: row.get(2)?,
+                            order: row.get(3)?,
+                            session_pk: row.get(4)?,
+                        },
+                    ))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            for (id, added) in page {
+                if let Some(row) = shown.remove(&id) {
+                    let pks: Vec<i64> = added.iter().map(|(pk, _)| *pk).collect();
+                    if let Some((main, session_pk, key)) = self.joins_shown(&id, &pks, row)? {
+                        for pk in pks {
+                            set_membership(self.context.tx, pk, main.message_pk, main.apart)?;
+                        }
+                        self.context.changes.repeated_message(session_pk, key);
+                        continue;
                     }
-                    self.context.changes.repeated_message(session_pk, key);
                 }
-                None => {
-                    let change = touched.messages.entry(id).or_default();
-                    for (_, place) in added {
-                        change.merge(ChangedMessage { place: Some(place) });
-                    }
+                let change = touched.messages.entry(id).or_default();
+                for (_, place) in added {
+                    change.merge(ChangedMessage { place: Some(place) });
                 }
             }
         }
@@ -2943,18 +3000,15 @@ impl CompositionWork<'_, '_> {
         &mut self,
         id: &str,
         pks: &[i64],
+        row: ShownStatement,
     ) -> Result<Option<(MessageStatement, i64, crate::summary::Key)>> {
         let tx = self.context.tx;
-        let Some((message_pk, copy_of, shown, order, session_pk)) = tx
-            .prepare_cached(SHOWN_ROW)?
-            .query_row([id], |row| {
-                <(i64, Option<String>, Option<i64>, Vec<u8>, i64)>::try_from(row)
-            })
-            .optional()?
-        else {
-            return Ok(None);
-        };
-        let Some(shown) = shown else { return Ok(None) };
+        let ShownStatement {
+            message_pk,
+            statement_pk: shown,
+            order,
+            session_pk,
+        } = row;
         let found = |sql: &str| -> Result<bool> {
             Ok(tx
                 .prepare_cached(sql)?
@@ -2962,7 +3016,7 @@ impl CompositionWork<'_, '_> {
                 .optional()?
                 .is_some())
         };
-        if copy_of.is_some() || found(COPIED)? || found(SPARSE_STATED)? {
+        if found(COPIED)? || found(SPARSE_STATED)? {
             return Ok(None);
         }
         let Some(main) = statements(tx, &BY_PK, [shown])?.pop() else {
