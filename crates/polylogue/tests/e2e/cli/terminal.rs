@@ -6,20 +6,24 @@ use std::fs::File;
 const HOSTILE: &str = "\x1b]0;title\x07\x1b]2;title\x1b\\\x1b]52;c;YQ==\x07\x1b]8;;https://example.test\x1b\\link\x1b]8;;\x1b\\\x7f\x1b[2J\x1b\u{9b}2J\u{202e}";
 
 fn terminal(env: &crate::Fixture, args: &[&str], no_color: bool) -> String {
+    let mut command = env.command();
+    command.args(args);
+    on_terminal(command, no_color)
+}
+
+fn on_terminal(mut command: Command, no_color: bool) -> String {
     let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
     let master = openpt(flags).unwrap();
     grantpt(&master).unwrap();
     unlockpt(&master).unwrap();
-    let slave = ioctl_tiocgptpeer(&master, flags).unwrap();
-    let mut command = env.command();
+    let slave = File::from(ioctl_tiocgptpeer(&master, flags).unwrap());
     command.env_remove("NO_COLOR");
     if no_color {
         command.env("NO_COLOR", "");
     }
     let child = command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(File::from(slave))
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave)
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
@@ -241,6 +245,14 @@ fn first_five_minutes_on_morrow() {
         help.contains("read") && help.contains("brief") && help.contains("status"),
         "{help}"
     );
+    // Keep the listing and the reference on the same terminal. Both examples
+    // must fit on the printed row and work with the archive as supplied.
+    let examples = help.lines().find_map(|s| s.strip_prefix("try ")).unwrap();
+    let (list, read) = examples.trim().split_once(" · ").unwrap();
+    assert!(read.starts_with("polylogue @1 "), "{examples}");
+    let script = format!("{list} && {read}");
+    let dialogue = on_terminal(printed_command(&env, &script), true);
+    assert!(dialogue.contains("session:"), "{dialogue}");
     let status = run(&["help", "status"]);
     let mut vectors = false;
     for line in status

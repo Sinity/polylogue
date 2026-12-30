@@ -43,15 +43,9 @@ fn cli(env: &crate::Fixture, args: &[&str]) -> Output {
 }
 
 pub(super) fn printed_cli(env: &crate::Fixture, line: &str) -> Output {
-    let mut shell = Command::new("sh");
-    env.environment(&mut shell);
+    let mut shell = super::printed_command(env, line);
     as_agent(env, &mut shell);
-    let script = format!("polylogue() {{ \"$POLYLOGUE_TEST_BINARY\" \"$@\"; }}\n{line}");
-    shell
-        .env("POLYLOGUE_TEST_BINARY", crate::BIN)
-        .args(["-c", &script])
-        .output()
-        .unwrap()
+    shell.output().unwrap()
 }
 
 fn fake_harness(root: &Path, name: &str, script: &str) -> std::path::PathBuf {

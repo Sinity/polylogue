@@ -648,7 +648,7 @@ fn notes(notes: &[String], output: crate::config::OutputConfig) {
 }
 
 /// How text for standard output is styled under `output`.
-fn style(output: crate::config::OutputConfig) -> TextStyle {
+pub(super) fn style(output: crate::config::OutputConfig) -> TextStyle {
     if output.stdout_color() {
         TextStyle::Ansi
     } else {
