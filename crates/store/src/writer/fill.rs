@@ -238,9 +238,7 @@ impl IndexWriterThread {
             };
             match message {
                 Some(IndexWriterMessage::LogCopied(done)) => {
-                    self.copying = None;
-                    self.after_log_copy(done);
-                    if std::mem::take(&mut self.overtaken) {
+                    if self.after_log_copy(done) {
                         self.copy_overtaken_log();
                     }
                 }

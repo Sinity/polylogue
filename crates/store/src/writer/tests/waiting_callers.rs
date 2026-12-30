@@ -186,7 +186,7 @@ fn a_settle() -> IndexWriterMessage {
     )
 }
 
-/// While the index log is copied, rows nobody waits for are held. A request
+/// At the log limit a copy holds rows nobody waits for. A request
 /// about rows sent before it stays behind them; one with nothing held before
 /// it goes ahead, and so do rows a reader waits for.
 #[test]

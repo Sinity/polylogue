@@ -710,10 +710,12 @@ inside one transaction.
   (alternate text and its search entries, import membership, the inputs'
   activity order) is applied by the index writer from the commits after the
   positions it keeps.
-- **The log limit slows background writes.** After a large commit the write-ahead log is
-  copied into the index file and emptied while the writer holds back work
-  nobody waits for. The writer tries to truncate a fully copied log without
-  waiting for readers on its last frame. At the log limit the copy thread
+- **The log limit slows background writes.** Routine passive checkpoints
+  run alongside writes. SQLite reuses the copied log when readers allow.
+  At the pressure limit the writer holds background work and tries to
+  truncate a fully copied log without waiting for readers on its last
+  frame. This avoids overwriting a large cold file in place.
+  The copy thread
   spaces retries at least 50 ms apart so live writes can continue. Every copy ends with a
   sync of the index file, while writes go on, so the copy that holds them has
   only its own pages to write out. When a
@@ -736,8 +738,7 @@ inside one transaction.
   read ends. Ending it or silently advancing it would either interrupt the
   query or combine answers from different commits. A new read sees the
   later commits. The thresholds are in `crates/store/src/writer/log_copy.rs`.
-  During a fill nobody reads, batches go on beside the copy, up to a larger
-  log limit, since a long log slows only readers.
+  A fill nobody reads uses a larger limit.
 - **The parser for stored bytes** is selected from the archive's format and
   recorded path, never from what a source holds now.
 - **After a crash or a failed commit** the index is at its last committed

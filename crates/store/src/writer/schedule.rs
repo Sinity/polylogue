@@ -3,7 +3,7 @@
 //! sources and the bound of every wait are checked over schedules of times
 //! alone. The writer's loop ([`super::turn`]) carries the choice out.
 //!
-//! While the index log is copied, only what somebody waits for is taken from
+//! At the log limit during a copy, only waited work is taken from
 //! the queue; the rest is held back in its order. A copy that makes good one
 //! a commit overtook holds back everything for a moment. Otherwise what was held
 //! back goes first, then the queue. An open batch, the archive's commits and

@@ -225,12 +225,12 @@ fn an_open_write_allows_the_committed_prefix_to_be_copied() {
 fn the_warning_counts_each_reason_apart() {
     let mut kept = KeptCounts::default();
     assert_eq!(kept.to_string(), "0 copies");
-    for why in [Kept::Written, Kept::Reader, Kept::Written, Kept::Batch] {
+    for why in [Kept::Written, Kept::Short, Kept::Written, Kept::Batch] {
         kept.add(why);
     }
     assert_eq!(
         kept.to_string(),
-        "4 copies (1 stopped short by a reader, 2 overtaken by a commit, 1 ended with a batch open)"
+        "4 copies (1 stopped short, 2 overtaken by a commit, 1 ended with a batch open)"
     );
 }
 
@@ -273,16 +273,16 @@ fn a_reader_never_lengthens_a_hold() {
     while now < start + Duration::from_secs(60) {
         for (kept, waited, took) in [
             (Kept::Written, true, ms(1_900)),
-            (Kept::Reader, true, ms(2_000)),
-            (Kept::ReaderAtEnd, false, ms(700)),
+            (Kept::Short, true, ms(2_000)),
+            (Kept::TruncateBusy, false, ms(700)),
             (Kept::Batch, false, ms(100)),
-            (Kept::Reader, false, ms(20)),
+            (Kept::Short, false, ms(20)),
         ] {
             held.begin(now);
             assert_eq!(held.until, Some(now + ALL_HELD));
             now += took;
             held.copy_ended(Some(kept), waited, now);
-            if matches!(kept, Kept::Reader | Kept::ReaderAtEnd) {
+            if matches!(kept, Kept::Short | Kept::TruncateBusy) {
                 assert!(!held.holds(now), "{kept:?}");
             }
             held.end();
