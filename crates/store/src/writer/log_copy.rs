@@ -196,12 +196,17 @@ impl AllHeld {
     }
 
     /// A copy ended at `now` and `kept` kept the log, or nothing did.
-    pub(super) fn copy_ended(&mut self, kept: Option<Kept>, waited_for_reader: bool, now: Instant) {
+    pub(super) fn copy_ended(
+        &mut self,
+        kept: Option<Kept>,
+        waited_for_progress: bool,
+        now: Instant,
+    ) {
         let held_until = self.for_copy.take();
         match kept {
             None => self.next = ALL_HELD,
             Some(Kept::Written | Kept::Batch) => {
-                if !waited_for_reader && held_until.is_some_and(|until| until <= now) {
+                if !waited_for_progress && held_until.is_some_and(|until| until <= now) {
                     self.next = (self.next * 2).min(ALL_HELD_MOST);
                 }
             }
@@ -216,12 +221,10 @@ impl AllHeld {
 /// What one copy did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Copied {
-    /// A reader on an earlier state of the log was still there when the
-    /// wait ended: the log was copied only up to what that reader sees, and
-    /// it cannot start over until the reader has moved on.
+    /// The checkpoint returned busy or left uncopied frames.
     pub busy: bool,
-    /// It waited for such a reader, whether or not that one then moved on.
-    pub waited_for_reader: bool,
+    /// The copier paused before trying another passive checkpoint.
+    pub waited_for_progress: bool,
     /// Frames in the log.
     pub log: u64,
     /// Frames in the log now copied into the index.
@@ -291,7 +294,7 @@ pub(super) fn copy(conn: &Connection, wait: Duration) -> Result<Copied> {
     // PASSIVE can copy a committed prefix alongside an open write batch.
     // It reports success even when readers kept it short of the end.
     let started = Instant::now();
-    let mut waited_for_reader = false;
+    let mut waited_for_progress = false;
     loop {
         let (busy, log, frames) =
             conn.query_row("PRAGMA main.wal_checkpoint(PASSIVE)", [], |row| {
@@ -303,7 +306,7 @@ pub(super) fn copy(conn: &Connection, wait: Duration) -> Result<Copied> {
             })?;
         let copied = Copied {
             busy: busy != 0 || frames < log,
-            waited_for_reader,
+            waited_for_progress,
             log: u64::try_from(log).unwrap_or(0),
             frames: u64::try_from(frames).unwrap_or(0),
         };
@@ -311,7 +314,7 @@ pub(super) fn copy(conn: &Connection, wait: Duration) -> Result<Copied> {
         if !copied.busy || left.is_zero() {
             return Ok(copied);
         }
-        waited_for_reader = true;
+        waited_for_progress = true;
         std::thread::sleep(left.min(RETRY));
     }
 }

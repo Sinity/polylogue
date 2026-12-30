@@ -293,7 +293,11 @@ fn the_embedding_fill_shows_its_spending_and_what_it_assumes() {
 #[test]
 fn caught_up_and_idle() {
     let mut status = answer();
-    status.store = Some(store(18_204, 1_920_000, 412_330, 3_110));
+    let mut archive = store(18_204, 1_920_000, 412_330, 3_110);
+    archive.index_log.copies_stopped_short = 7;
+    archive.index_log.truncations_refused = 2;
+    archive.index_log.held_seconds = 3.5;
+    status.store = Some(archive);
     status.files = Some(files(&[
         ("claude-code", FileState::Read, 100_000),
         ("codex", FileState::Read, 12_592),
@@ -328,6 +332,9 @@ polylogue  ✓ up to date · checked 13:58, nothing new
 
 ARCHIVE    18,204 sessions · 1.92M messages · 412,330 tool calls · 3,110 documents
            search ready
+           index log: incomplete checkpoints 7
+           index log: busy truncation attempts 2
+           index log: background writes held for 3.5 s in total
 
 FILES      147,391 stored (41.2 GiB, 8.6 GiB on disk)
            112,592 of 112,592 files parsed
