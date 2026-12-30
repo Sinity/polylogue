@@ -1949,7 +1949,11 @@ fn a_message_two_conversations_state_differently_shows_each_its_own_source() {
         names.push(rows[0]["id"].clone());
     }
     assert_eq!(names[0], names[1], "the name does not depend on arrival");
-    assert!(names[0].as_str().unwrap().starts_with("claude-code:b~"));
+    let digest = blake3::hash(b"claude-code:h1\n[redacted]").to_hex();
+    assert_eq!(
+        names[0],
+        format!("claude-code:b~{}", &digest.as_str()[..16])
+    );
 }
 
 /// Two conversations state one message with different content, and a link
