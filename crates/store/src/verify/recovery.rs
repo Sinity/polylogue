@@ -665,7 +665,7 @@ fn kept_records(
         }
         if let Record::External(original) = &record {
             recovery.originals += 1;
-            match original_present(conn, paths, blobs, original) {
+            match original.present(conn, paths, blobs) {
                 Ok(true) => {}
                 Ok(false) => found.problem(
                     ProblemKind::Incomplete,
@@ -695,38 +695,6 @@ fn kept_records(
         }
     }
     Ok(())
-}
-
-/// A file can be split into many stored extents. A path or length match
-/// alone cannot identify the original revision.
-fn original_present(
-    conn: &Connection,
-    paths: &HomePaths,
-    blobs: &Arc<crate::blobs::Blobs>,
-    original: &crate::pack::External,
-) -> Result<bool> {
-    let Some(hash) = original.hash else {
-        return Ok(false);
-    };
-    let mut revisions = conn.prepare_cached(
-        "SELECT DISTINCT r.chain FROM inputs.revision r JOIN inputs.input i ON i.id=r.input
-         WHERE r.input=?1 AND i.origin=?2 AND r.length=?3",
-    )?;
-    let mut rows = revisions.query(params![original.input, original.origin, original.length])?;
-    while let Some(row) = rows.next()? {
-        let stored = crate::blobs::StoredChain::load_on(
-            conn,
-            &paths.inputs_db(),
-            &original.input,
-            row.get(0)?,
-            0..original.length,
-        )?;
-        let (actual, size) = BlobHash::of_reader(stored.reader(Arc::clone(blobs)))?;
-        if size == original.length && actual == hash {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 pub(super) fn vectors(conn: &Connection, found: &mut Verification) -> Result<()> {

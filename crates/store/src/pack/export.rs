@@ -18,6 +18,9 @@ pub struct Selection {
     /// Packs the reader already has. What they carry is left out, and the
     /// new pack builds on them. Each comes with the packs it builds on.
     pub since: Vec<PathBuf>,
+    /// A separate archive populated only from ordinary sources. Its checked
+    /// revisions can supply blobs at import time.
+    pub external_from: Option<PathBuf>,
     /// Evidence the caller knows of that is not in this archive. The pack
     /// states it, and so does every later pack of an archive that imports it.
     pub omissions: Vec<Omission>,
@@ -52,6 +55,7 @@ const TABLES: &str = "
     CREATE TABLE acquisitions(hash BLOB PRIMARY KEY) STRICT, WITHOUT ROWID;
     -- The blobs this pack's records name.
     CREATE TABLE named(hash BLOB PRIMARY KEY) STRICT, WITHOUT ROWID;
+    CREATE TABLE supplied(hash BLOB PRIMARY KEY) STRICT, WITHOUT ROWID;
     -- The annotations the requests here wrote.
     CREATE TABLE requested(id TEXT PRIMARY KEY) STRICT, WITHOUT ROWID;
     CREATE TABLE copied(
@@ -59,6 +63,8 @@ const TABLES: &str = "
         PRIMARY KEY(segment, start)
     ) STRICT, WITHOUT ROWID;
 ";
+
+mod external;
 
 struct Export<'a> {
     /// The archive's files, each as one read transaction found it.
@@ -111,6 +117,9 @@ impl Archive {
         let (requires, after) = export.carried(&selection.since)?;
         export.entries(&after, check)?;
         export.others(check)?;
+        if let Some(home) = &selection.external_from {
+            export.external(self.paths(), &crate::paths::HomePaths::of(home), check)?;
+        }
         export.bodies()?;
         visit_queries(&inputs, |record| {
             check()?;
@@ -301,7 +310,10 @@ impl Export<'_> {
         // A blob held for another reason is copied with the archive blobs.
         if !values.is_empty() {
             let blob = BlobHash::of(values);
-            if !self.holds("named", blob)? || self.holds("carried", blob)? {
+            if !self.holds("named", blob)?
+                || self.holds("carried", blob)?
+                || self.holds("supplied", blob)?
+            {
                 self.writer.blob(values)?;
             }
         }
@@ -418,7 +430,9 @@ impl Export<'_> {
                 self.put_new(&Record::Conflict(Conflict {
                     record: Box::new(record),
                 }))?;
-            } else {
+            } else if !matches!(&record, Record::External(original) if original.required) {
+                // Receipt of a previous pack's physical dependency. This
+                // export carries the blobs again or proves its own sources.
                 self.put_new(&record)?;
             }
         }
@@ -454,7 +468,8 @@ impl Export<'_> {
         {
             let mut named = self.scratch.prepare(
                 "SELECT hash FROM named n
-                 WHERE NOT EXISTS(SELECT 1 FROM carried c WHERE c.hash = n.hash)",
+                 WHERE NOT EXISTS(SELECT 1 FROM carried c WHERE c.hash = n.hash)
+                   AND NOT EXISTS(SELECT 1 FROM supplied s WHERE s.hash = n.hash)",
             )?;
             let mut named = named.query([])?;
             while let Some(row) = named.next()? {

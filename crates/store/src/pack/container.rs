@@ -207,7 +207,7 @@ impl Pack {
         if let Some(feature) = needs
             .features
             .iter()
-            .find(|f| f.as_str() != super::ENTRY_COMMIT)
+            .find(|f| !matches!(f.as_str(), super::ENTRY_COMMIT | super::EXTERNAL_REVISION))
         {
             return Err(malformed(
                 "manifest",

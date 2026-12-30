@@ -2,8 +2,11 @@
 
 use super::{GroupKind, malformed};
 use crate::Result;
+use crate::paths::HomePaths;
 use polylogue_model::BlobHash;
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// One record, as its line states it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -218,6 +221,10 @@ pub struct Body {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct External {
+    /// A required revision supplies bytes for this pack. Other external
+    /// records describe omissions which can be resolved after import.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub required: bool,
     pub input: String,
     pub origin: String,
     pub length: u64,
@@ -365,6 +372,12 @@ impl Record {
             Self::Container(container) => container.hash.to_string(),
             Self::Member(member) => format!("{}:{}", member.container, member.position),
             Self::Body(body) => body.hash.to_string(),
+            Self::External(External {
+                required: true,
+                input,
+                hash: Some(hash),
+                ..
+            }) => format!("{input} {hash}"),
             Self::External(external) => external.input.clone(),
             Self::Request(request) => request.id.clone(),
             Self::Annotation(annotation) => annotation.id.clone(),
@@ -651,4 +664,38 @@ pub(crate) fn bytes_of(text: &str, name: &str) -> Result<Vec<u8>> {
     base64::engine::general_purpose::STANDARD
         .decode(text)
         .map_err(|error| malformed(name, format!("a path is not base64: {error}")))
+}
+
+impl External {
+    /// A file can be split into many stored extents. A path or length match
+    /// alone cannot identify the original revision.
+    pub(crate) fn present(
+        &self,
+        conn: &Connection,
+        paths: &HomePaths,
+        blobs: &Arc<crate::blobs::Blobs>,
+    ) -> Result<bool> {
+        let Some(hash) = self.hash else {
+            return Ok(false);
+        };
+        let mut revisions = conn.prepare_cached(
+            "SELECT DISTINCT r.chain FROM inputs.revision r JOIN inputs.input i ON i.id=r.input
+         WHERE r.input=?1 AND i.origin=?2 AND r.length=?3",
+        )?;
+        let mut rows = revisions.query(params![self.input, self.origin, self.length])?;
+        while let Some(row) = rows.next()? {
+            let stored = crate::blobs::StoredChain::load_on(
+                conn,
+                &paths.inputs_db(),
+                &self.input,
+                row.get(0)?,
+                0..self.length,
+            )?;
+            let (actual, size) = BlobHash::of_reader(stored.reader(Arc::clone(blobs)))?;
+            if size == self.length && actual == hash {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
