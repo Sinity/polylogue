@@ -58,9 +58,7 @@ fn carry(
     if chains.is_empty() {
         return Ok(());
     }
-    let touched = chains_stating(&tx, origin, &chains, |text| {
-        changes.iter().any(|change| (change.prompt)(text))
-    })?;
+    let touched = chains_stating(&tx, origin, &chains, changes)?;
     let fields: Vec<_> = changes
         .iter()
         .flat_map(|change| change.fields.iter().copied())
@@ -83,15 +81,20 @@ fn carry(
     Ok(())
 }
 
-/// The `chains` that state a user message with a text `wanted` holds of.
+/// The `chains` that state a user message whose text a change may affect.
 /// Every statement of such a message is read, shown or not: a chain can
 /// state other content than the message shows.
 fn chains_stating(
     tx: &Connection,
     origin: &str,
     chains: &HashSet<Chain>,
-    wanted: impl Fn(&str) -> bool,
+    changes: &[&NarrowChange],
 ) -> Result<HashSet<Chain>> {
+    let prompts = changes.iter().filter_map(|change| change.prompt);
+    if prompts.clone().next().is_none() {
+        return Ok(HashSet::new());
+    }
+    let wanted = |text: &str| prompts.clone().any(|matches| matches(text));
     // `message_told` and `message_marked` hold the few user messages of a
     // session, so its other messages are not read.
     let mut statements: Vec<(i64, i64, Chain)> = tx
@@ -201,3 +204,6 @@ fn take_version(tx: &Connection, chain: Chain, before: &str, now: &str) -> Resul
     .execute(params![chain.0, chain.1, before, now])?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

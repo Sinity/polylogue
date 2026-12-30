@@ -25,7 +25,7 @@ pub(crate) const COPIED_OUT_CHANGE: crate::origin::NarrowChange = crate::origin:
     part: PART,
     from: &[14],
     retry_unreadable: false,
-    prompt: |_| false,
+    prompt: None,
     fields: &[
         ("user", &fields::MESSAGE_FIELDS),
         ("assistant", &fields::MESSAGE_FIELDS),

@@ -430,7 +430,8 @@ pub struct NarrowChange {
     pub retry_unreadable: bool,
     /// Whether a prompt of this text may be read otherwise. A chain that
     /// states such a prompt is read again.
-    pub prompt: fn(&str) -> bool,
+    /// With no predicate the upgrade needs no message bodies.
+    pub prompt: Option<fn(&str) -> bool>,
     /// The declarations that only read more than before, each with the kind
     /// of the records it is compared with. What a chain's records held is
     /// restated under them ([`crate::fields::Fields::restate`]).

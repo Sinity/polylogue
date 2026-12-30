@@ -43,7 +43,7 @@ pub(crate) const STREAM_CHANGE: crate::origin::NarrowChange = crate::origin::Nar
     part: ENVELOPE_PART,
     from: &[4],
     retry_unreadable: false,
-    prompt: |_| false,
+    prompt: None,
     fields: &[],
 };
 /// Version 4 added HEAD logs. Version 5 can recover records previously
@@ -52,7 +52,7 @@ pub(crate) const ENVELOPE_CHANGE: crate::origin::NarrowChange = crate::origin::N
     part: ENVELOPE_PART,
     retry_unreadable: true,
     from: &[3, 4],
-    prompt: |_| false,
+    prompt: None,
     fields: &[("record", &FIELDS)],
 };
 
