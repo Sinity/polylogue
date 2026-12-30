@@ -244,6 +244,7 @@ fn a_hold_doubles_when_its_copy_took_longer() {
     let mut held = AllHeld::default();
     let mut lengths = Vec::new();
     for _ in 0..5 {
+        assert!(held.can_retry());
         held.begin(now);
         let until = held.until.unwrap();
         lengths.push((until - now).as_millis());
@@ -251,6 +252,7 @@ fn a_hold_doubles_when_its_copy_took_longer() {
         held.begin(until + second);
         assert!(held.holds(now) && !held.holds(until));
         held.end();
+        assert!(!held.can_retry(), "the expired hold was already a retry");
         now = until + second;
         held.copy_ended(Some(Kept::Written), false, now);
     }

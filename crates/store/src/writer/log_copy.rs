@@ -25,7 +25,9 @@
 //! 1 GiB the writer keeps holding back unwaited work and copies again until
 //! the log is truncated, so beyond 1 GiB it takes in only the open batch,
 //! what somebody waits for and what following the archive writes; after a
-//! minute it goes on and logs why. A copy a commit overtook leaves only what
+//! minute it goes on and logs why. After that, each copy triggered by new
+//! growth still gets one retry if overtaken, without starting another minute
+//! of retries. A copy a commit overtook leaves only what
 //! that commit wrote: the next copy holds back every write for a moment, so that
 //! captures that never pause cannot overtake each copy. The moment is
 //! [`ALL_HELD`]. It doubles, up to [`ALL_HELD_MOST`], each time it ended before
@@ -194,6 +196,13 @@ impl AllHeld {
 
     pub(super) fn holds(&self, now: Instant) -> bool {
         self.until.is_some_and(|until| now < until)
+    }
+
+    /// Can an overtaken growth copy get one protected retry? Even if
+    /// its hold expired and the writes went on, a retry is not itself a
+    /// growth copy. Never catch a waiting write in a second hold either.
+    pub(super) fn can_retry(&self) -> bool {
+        self.for_copy.is_none() && self.until.is_none()
     }
 
     /// The writes it held have gone on.
