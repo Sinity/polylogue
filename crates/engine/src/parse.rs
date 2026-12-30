@@ -73,10 +73,9 @@ impl Pending {
     pub(crate) fn of(pending: PendingChain, found: Found, chunk: u64) -> Option<Self> {
         let origin = polylogue_sources::origin::by_name(&pending.format)
             .filter(|o| pending.sidecar.is_some() || has_parse(o))?;
-        let parser = pending
-            .path
-            .as_ref()
-            .and_then(|path| origin.open_input(path, &pending.input, pending.chain));
+        let parser = pending.path.as_ref().and_then(|path| {
+            origin.open_input(path, &pending.input, pending.chain, pending.imported)
+        });
         let from = if parser.as_ref().is_some_and(Parse::reads_in_order) {
             pending.parse_from
         } else {
@@ -203,7 +202,7 @@ impl Pending {
     fn parser(&self) -> Option<Parse> {
         let path = self.path();
         self.origin
-            .open_input(path, &self.input.id, self.chain)
+            .open_input(path, &self.input.id, self.chain, self.finished)
             .or_else(|| {
                 self.origin
                     .is_row_dump(path)

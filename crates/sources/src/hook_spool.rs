@@ -34,14 +34,24 @@ use polylogue_model::JsonExt;
 /// Shared kind-name normalization, also used by Codex's rollout reader.
 /// Keep the published part name so unchanged Codex readings stay current.
 pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("hook-spool", 3);
-/// Hook-file framing and envelope interpretation, used only by the spool reader.
+/// Hook-file framing and envelope interpretation, also used in harness streams.
 pub const ENVELOPE_PART: crate::origin::ParserPart =
-    crate::origin::ParserPart::new("hook-envelope", 4);
-/// Version 4 keeps the HEAD logs around a tool call, which no line written
-/// before it held.
+    crate::origin::ParserPart::new("hook-envelope", 5);
+/// Stream readers only consume current records, so the import change
+/// leaves their parses alone.
+pub(crate) const STREAM_CHANGE: crate::origin::NarrowChange = crate::origin::NarrowChange {
+    part: ENVELOPE_PART,
+    from: &[4],
+    retry_unreadable: false,
+    prompt: |_| false,
+    fields: &[],
+};
+/// Version 4 added HEAD logs. Version 5 can recover records previously
+/// counted as unreadable for lack of an event name.
 pub(crate) const ENVELOPE_CHANGE: crate::origin::NarrowChange = crate::origin::NarrowChange {
     part: ENVELOPE_PART,
-    from: 3,
+    retry_unreadable: true,
+    from: &[3, 4],
     prompt: |_| false,
     fields: &[("record", &FIELDS)],
 };
@@ -94,8 +104,15 @@ pub fn recognize(path: &Path, head: &crate::document::Head<'_>) -> bool {
 }
 
 pub fn open(path: &Path) -> Option<Parse> {
+    open_spool(path, false)
+}
+
+pub(crate) fn open_spool(path: &Path, imported: bool) -> Option<Parse> {
     let extension = path.extension()?.to_str()?;
-    let mut parser = HookSpool::default();
+    let mut parser = HookSpool {
+        imported,
+        ..Default::default()
+    };
     match extension {
         "json" | "jsonl" => parser.legacy = true,
         "ndjson" => {
@@ -139,6 +156,7 @@ fn legacy_provider(path: &Path) -> Option<&'static str> {
 
 #[derive(Default)]
 pub struct HookSpool {
+    imported: bool,
     legacy: bool,
     provider: Option<&'static str>,
 }
@@ -226,9 +244,19 @@ pub(crate) fn snake_case(name: &str) -> String {
 }
 
 impl HookSpool {
+    // Older files copied out of their carrier directory can name the
+    // provider themselves. Never infer one just because this is an import.
+    fn legacy_envelope(&self, value: &Json) -> bool {
+        self.legacy
+            || (self.imported
+                && value.get("event").is_none()
+                && value.text("event_type").is_some()
+                && value.text("provider").is_some_and(|s| !s.is_empty()))
+    }
+
     fn event_name<'a>(&self, value: &'a Json) -> Option<&'a str> {
         let event = value.text("event");
-        if self.legacy {
+        if self.legacy_envelope(value) {
             value.text("event_type").or(event)
         } else {
             event
@@ -237,7 +265,7 @@ impl HookSpool {
 
     fn time(&self, value: &Json) -> Option<crate::time::SourceTime> {
         let nanos = || value.get("at_ns").and_then(crate::time::epoch_nanos);
-        let time = if self.legacy {
+        let time = if self.legacy_envelope(value) {
             value
                 .get("timestamp")
                 .and_then(crate::time::rfc3339)
