@@ -60,16 +60,13 @@ impl Fixture {
     ) -> Vec<BlobHash> {
         let rows: Vec<_> = rows.into_iter().collect();
         let preparation = hashed_blobs::Preparation::new(self._dir.path().join("parts")).unwrap();
-        let prepared = rows
-            .iter()
-            .map(|(_, _, _, bytes)| {
-                preparation
-                    .plain_checked(*bytes, crate::blobs::LEVEL, || {
-                        Ok::<_, hashed_blobs::Error>(())
-                    })
-                    .unwrap()
+        // A prepared blob owns a file descriptor. Let the segment writer
+        // consume each one before preparing the next, even for long chains.
+        let prepared = rows.iter().map(|(_, _, _, bytes)| {
+            preparation.plain_checked(*bytes, crate::blobs::LEVEL, || {
+                Ok::<_, hashed_blobs::Error>(())
             })
-            .collect::<Vec<_>>();
+        });
         let end: i64 = self
             .conn
             .query_row(
@@ -87,7 +84,7 @@ impl Fixture {
         )
         .unwrap();
         let group = writer
-            .append_group(prepared.into_iter().map(Ok), |hash| {
+            .append_group(prepared, |hash| {
                 crate::blobs::load_extent(&self.conn, hash)
                     .map_err(|e| hashed_blobs::Error::Refused(e.to_string()))
             })
