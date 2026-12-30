@@ -34,8 +34,7 @@ struct Settles {
     w: TestArchive,
     /// The stand-in writer's connection to the index.
     index: rusqlite::Connection,
-    file: usize,
-    /// The texts queued for `file`, in key order.
+    /// The queued output texts, in key order.
     texts: Vec<i64>,
     steps: Option<Sender<Vec<SearchWait>>>,
     /// The thread's events; `None` when it did not wait for an answer
@@ -58,8 +57,7 @@ impl Settles {
         fault::clear();
         // The writer's own search threads write nothing.
         fault::arm("search.read_queue", "background", Action::Fail, 0, u32::MAX);
-        let files = crate::search::files::FILES;
-        for n in 0..(count + 1) * files {
+        for n in 0..count {
             let name = format!("text-{n}");
             w.store_reading(
                 output_batch(&name, &format!("walrus {n}")),
@@ -74,29 +72,18 @@ impl Settles {
         let index_db = w.archive.index_db().canonicalize().unwrap();
         let index = rusqlite::Connection::open(&index_db).unwrap();
         index.busy_timeout(Duration::from_secs(30)).unwrap();
-        let queued: Vec<i64> = index
+        let texts: Vec<i64> = index
             .prepare("SELECT text_id FROM output_pending ORDER BY text_id")
             .unwrap()
             .query_map([], |row| row.get(0))
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        let file_of = |text: i64| text.rem_euclid(files as i64) as usize;
-        let file = (0..files)
-            .max_by_key(|&file| queued.iter().filter(|&&t| file_of(t) == file).count())
-            .unwrap();
-        let mut in_file = queued.into_iter().filter(|&t| file_of(t) == file);
-        let texts: Vec<i64> = in_file.by_ref().take(count).collect();
         assert_eq!(texts.len(), count);
-        for extra in in_file {
-            index
-                .execute("DELETE FROM output_pending WHERE text_id = ?1", [extra])
-                .unwrap();
-        }
 
         let (queue, requests) = stand_in_queue(&w);
         let mut worker = Worker::new(
-            Part::Output(file),
+            Part::Output,
             index_db,
             queue,
             w.archive.stop().child(),
@@ -118,7 +105,6 @@ impl Settles {
         Self {
             w,
             index,
-            file,
             texts,
             steps: Some(steps),
             events,
@@ -226,10 +212,9 @@ impl Settles {
 
     /// Whether the thread's full-text file holds an entry for `text`.
     fn entry(&self, text: i64) -> bool {
-        let path = crate::search::files::paths(&self.index)
+        let path = crate::search::files::output_path(&self.index)
             .unwrap()
-            .unwrap()
-            .swap_remove(self.file);
+            .unwrap();
         has_entry(&path, text)
     }
 }
@@ -412,10 +397,9 @@ fn a_power_cut_after_a_settle_leaves_each_text_written_or_queued() {
     s.take_sent();
     assert_eq!(s.unanswered.len(), 1);
     let synced = !fault::recorded("search.sync").is_empty();
-    let path = crate::search::files::paths(&s.index)
+    let path = crate::search::files::output_path(&s.index)
         .unwrap()
-        .unwrap()
-        .swap_remove(s.file);
+        .unwrap();
     let after_cut = tempfile::tempdir().unwrap();
     let kept = after_cut.path().join("search.db");
     std::fs::copy(&path, &kept).unwrap();
@@ -727,15 +711,10 @@ fn prepare_written_entry(w: &TestArchive) -> (i64, crate::text_rows::WrittenEntr
         crate::text_rows::SEARCH_BYTES,
         crate::text_rows::FIRST_SEARCH_KEY,
         crate::text_rows::LAST_SEARCH_KEY,
-        None,
     )
     .unwrap();
     let text_id = entries.last_key().expect("at least one pending text");
-    let file = crate::search::files::file_of(text_id);
-    let path = crate::search::files::paths(&index)
-        .unwrap()
-        .unwrap()
-        .swap_remove(file);
+    let path = crate::search::files::output_path(&index).unwrap().unwrap();
     let fts = crate::archive::open_write(&path, 4).unwrap();
     let written =
         crate::text_rows::write_file_entries(&fts, &index, w.archive.paths(), entries).unwrap();

@@ -1,15 +1,9 @@
 //! The full-text files of an index (docs/search.md: Index maintenance).
-//! An index's entries are split among [`FILES`] SQLite files by text key.
-//! They live in `search/<id>/` beside the index database,
-//! named by the index's meta `search_files`: moving the index file never
-//! moves them, and the name commits with the index. Opening an index checks
-//! that each file has its search set's identity and the number matching its
-//! name. A set leaves after the index that named it; one left by a crash
-//! between the two is removed at the next open ([`sweep`]).
-//!
-//! Every connection opened on an index attaches its files as `search_0` …
-//! ([`attach`]). The set's directory also holds the prose index
-//! ([`super::prose`]); the files hold tool output.
+//! The tool output database and the prose index live together under
+//! `search/<id>/` beside the index database. The selected name commits
+//! with the index. Readers attach the output database and check its ID
+//! while pinning both publications. A set left by a crash is removed by
+//! [`sweep`] after the index that named it leaves.
 
 use super::prose::Prose;
 use crate::ConnExt as _;
@@ -17,10 +11,10 @@ use crate::paths::HomePaths;
 use crate::{Result, StoreError};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
-/// How many files hold an index's entries. Results do not depend on it.
-pub(crate) const FILES: usize = 4;
+/// The attached database containing tool output.
+pub(crate) const OUTPUT: &str = "output";
 
 /// The schema of one file.
 pub(crate) const SCHEMA: &str = crate::schema::SEARCH;
@@ -32,19 +26,6 @@ pub(super) const ID: &str = "search_set";
 /// How the value of [`META`] starts for an index held in memory: its files
 /// are in-memory databases attached to its one connection.
 const IN_MEMORY: &str = ":memory:";
-
-/// The file holding text `id`'s entries. A search thread selects its
-/// file's queue rows by the same rule in SQL
-/// ([`crate::text_rows::pending_entries`]).
-#[cfg(test)]
-pub(crate) fn file_of(id: i64) -> usize {
-    id.rem_euclid(FILES as i64) as usize
-}
-
-/// The schema name file `n` is attached under.
-pub(crate) fn schema(n: usize) -> String {
-    format!("search_{n}")
-}
 
 /// The path of the main database `conn` has open, or `None` in memory.
 fn main_path(conn: &Connection) -> Option<PathBuf> {
@@ -65,9 +46,8 @@ pub(crate) fn named(conn: &Connection) -> Result<Option<String>> {
     conn.scalar_optional("SELECT value FROM main.meta WHERE key=?1", [META])
 }
 
-/// The paths of the files of the index `conn` has open, or `None` when it
-/// has none or holds them in memory.
-pub(crate) fn paths(conn: &Connection) -> Result<Option<Vec<PathBuf>>> {
+/// The output database, if this index has one on disk.
+pub(crate) fn output_path(conn: &Connection) -> Result<Option<PathBuf>> {
     let Some(name) = named(conn)? else {
         return Ok(None);
     };
@@ -77,10 +57,10 @@ pub(crate) fn paths(conn: &Connection) -> Result<Option<Vec<PathBuf>>> {
     let index = main_path(conn).ok_or_else(|| {
         StoreError::Invalid("an index in memory names full-text files on disk".into())
     })?;
-    Ok(Some(paths_in(&index, &name)?))
+    Ok(Some(output_in(&index, &name)?))
 }
 
-fn paths_in(index: &Path, name: &str) -> Result<Vec<PathBuf>> {
+fn output_in(index: &Path, name: &str) -> Result<PathBuf> {
     if !valid_name(name) {
         return Err(StoreError::stored_data(
             "the index names an invalid full-text set",
@@ -89,9 +69,7 @@ fn paths_in(index: &Path, name: &str) -> Result<Vec<PathBuf>> {
     let directory = index
         .parent()
         .ok_or_else(|| StoreError::Invalid("an index file has no directory".into()))?;
-    Ok((0..FILES)
-        .map(|n| HomePaths::search_file(directory, name, n))
-        .collect())
+    Ok(HomePaths::search_file(directory, name))
 }
 
 /// A set's name: 32 hex digits.
@@ -108,20 +86,15 @@ pub(crate) fn create(conn: &Connection) -> Result<()> {
         return Ok(());
     };
     let id = uuid::Uuid::now_v7().simple().to_string();
-    let files = paths_in(&index, &id)?;
-    let dir = files[0].parent().expect("a file in the directory");
+    let path = output_in(&index, &id)?;
+    let dir = path.parent().expect("a file in the directory");
     std::fs::create_dir_all(dir)?;
-    for (number, path) in files.iter().enumerate() {
-        let file = Connection::open(path)?;
-        file.pragma_update(None, "journal_mode", "wal")?;
-        file.execute_batch(SCHEMA)?;
-        file.execute(
-            "INSERT INTO search_file(id, number) VALUES (?1, ?2)",
-            rusqlite::params![id, number],
-        )?;
-        drop(file);
-        std::fs::File::open(path)?.sync_all()?;
-    }
+    let file = Connection::open(&path)?;
+    file.pragma_update(None, "journal_mode", "wal")?;
+    file.execute_batch(SCHEMA)?;
+    file.execute("INSERT INTO search_file(id) VALUES (?1)", [&id])?;
+    drop(file);
+    std::fs::File::open(&path)?.sync_all()?;
     super::prose::create(&dir.join(super::prose::DIRECTORY))?;
     std::fs::File::open(dir)?.sync_all()?;
     if let Some(parent) = dir.parent() {
@@ -134,14 +107,8 @@ pub(crate) fn create(conn: &Connection) -> Result<()> {
 
 /// Release any files opened with the old index before selecting a new set.
 pub(crate) fn detach(conn: &Connection) -> Result<()> {
-    for n in 0..FILES {
-        let name = schema(n);
-        if conn.exists(
-            "SELECT EXISTS(SELECT 1 FROM pragma_database_list WHERE name=?1)",
-            [&name],
-        )? {
-            conn.execute("DETACH DATABASE ?1", [&name])?;
-        }
+    if attached(conn)? {
+        conn.execute("DETACH DATABASE ?1", [OUTPUT])?;
     }
     Ok(())
 }
@@ -172,32 +139,19 @@ pub(crate) fn verify_identity(conn: &Connection) -> Result<()> {
 
 /// Pins each attachment and verifies that the selected index names that set.
 pub(crate) fn matches_selected(conn: &Connection) -> Result<bool> {
-    static MATCHES: OnceLock<String> = OnceLock::new();
-    let sql = MATCHES.get_or_init(|| {
-        let checks = (0..FILES)
-            .map(|number| {
-                format!(
-                    "(SELECT count(*) = 1 AND coalesce(min(id = selected.id AND number = {number}), 0)
-                      FROM {}.search_file)",
-                    schema(number)
-                )
-            })
-            .collect::<Vec<_>>();
-        format!(
-            "SELECT EXISTS(SELECT 1 FROM main.meta WHERE key='{META}' AND value LIKE '{IN_MEMORY}%')
-                    OR (selected.id IS NOT NULL AND ({}))
-             FROM (SELECT (SELECT value FROM main.meta WHERE key='{ID}') AS id) selected",
-            checks.join(" AND ")
-        )
-    });
-    conn.scalar(sql, [])
+    conn.scalar(
+        "SELECT count(*) = 1 AND coalesce(min(id = (SELECT value FROM main.meta WHERE key=?1)
+           AND (id LIKE ':memory:%' OR id = (SELECT value FROM main.meta WHERE key=?2))), 0)
+           FROM output.search_file",
+        [META, ID],
+    )
 }
 
 /// Whether `conn` has its index's files attached.
 pub(crate) fn attached(conn: &Connection) -> Result<bool> {
     conn.exists(
         "SELECT EXISTS(SELECT 1 FROM pragma_database_list WHERE name=?1)",
-        [schema(0)],
+        [OUTPUT],
     )
 }
 
@@ -213,25 +167,23 @@ pub(crate) fn attach(conn: &Connection) -> Result<()> {
         return Ok(());
     }
     if name.starts_with(IN_MEMORY) {
-        for n in 0..FILES {
-            conn.execute("ATTACH DATABASE ':memory:' AS ?1", [schema(n)])?;
-            conn.execute_batch(&in_schema(SCHEMA, &schema(n)))?;
-        }
+        conn.execute("ATTACH DATABASE ':memory:' AS ?1", [OUTPUT])?;
+        conn.execute_batch(&in_schema(SCHEMA, OUTPUT))?;
+        conn.execute("INSERT INTO output.search_file(id) VALUES (?1)", [&name])?;
     } else {
         let index = main_path(conn)
             .ok_or_else(|| StoreError::Invalid("an index in memory names files on disk".into()))?;
-        for (n, path) in paths_in(&index, &name)?.into_iter().enumerate() {
-            if !std::fs::metadata(&path)?.is_file() {
-                return Err(StoreError::stored_data(format!(
-                    "the index's full-text path {} is not a file",
-                    path.display()
-                )));
-            }
-            conn.execute(
-                "ATTACH DATABASE ?1 AS ?2",
-                rusqlite::params![path.to_string_lossy(), schema(n)],
-            )?;
+        let path = output_in(&index, &name)?;
+        if !std::fs::metadata(&path)?.is_file() {
+            return Err(StoreError::stored_data(format!(
+                "the index's full-text path {} is not a file",
+                path.display()
+            )));
         }
+        conn.execute(
+            "ATTACH DATABASE ?1 AS ?2",
+            rusqlite::params![path.to_string_lossy(), OUTPUT],
+        )?;
     }
     super::rank::register(conn)?;
     match prose(conn)? {
@@ -245,9 +197,9 @@ pub(crate) fn prose(conn: &Connection) -> Result<Option<Arc<Prose>>> {
     let Some(name) = named(conn)? else {
         return Ok(None);
     };
-    let directory = match paths(conn)? {
-        Some(files) => {
-            let set = files[0].parent().expect("a file in the directory");
+    let directory = match output_path(conn)? {
+        Some(file) => {
+            let set = file.parent().expect("a file in the directory");
             Some(set.join(super::prose::DIRECTORY))
         }
         None => None,

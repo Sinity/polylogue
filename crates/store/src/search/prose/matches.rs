@@ -8,7 +8,7 @@
 //! not depend on what was removed or on how the entries lie in segments.
 
 use super::{Snapshot, failed, indexed};
-use crate::search::rank::{B, K1, idf};
+use crate::search::rank::{contribution, idf};
 use crate::{Result, StoreError};
 use polylogue_model::LockExt as _;
 use std::collections::HashMap;
@@ -369,9 +369,7 @@ pub(super) fn find(
                             Some((other, count)) if *other == doc => f64::from(*count),
                             _ => 0.0,
                         };
-                        score += idf
-                            * ((frequency * (K1 + 1.0))
-                                / (frequency + K1 * (1.0 - B + B * length / average)));
+                        score += contribution(*idf, frequency, length, *average);
                     }
                     -score
                 }

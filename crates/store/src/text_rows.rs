@@ -149,13 +149,11 @@ row! {
     statements {
         const NEXT = "SELECT text_id, wanted FROM output_pending
             WHERE text_id > ?1 AND text_id <= ?2
-              AND (?4 IS NULL OR ((text_id % ?5) + ?5) % ?5 = ?4)
             ORDER BY text_id LIMIT ?3";
     }
 }
 
-/// Reads the next queued changes to search entries (of full-text file
-/// `file` only, when given) and the folded text of those that enter, up to
+/// Reads the next queued changes to search entries and the folded text of those that enter, up to
 /// `byte_limit` of text, in one read transaction. Writes nothing. The file
 /// a result names is read from `archive`.
 pub(crate) fn pending_entries(
@@ -164,23 +162,13 @@ pub(crate) fn pending_entries(
     byte_limit: usize,
     after: SearchKey,
     through: SearchKey,
-    file: Option<usize>,
 ) -> Result<SearchEntries> {
     let tx = conn.unchecked_transaction()?;
     // Read the ordered queue first; a join can instead scan all historical
     // texts and sort on every batch. Finish the cursor before reading
     // bodies, which are fetched individually, so the row limit does not
     // multiply text held.
-    let pending = tx.all(
-        &PendingEntry::NEXT,
-        params![
-            after,
-            through,
-            SEARCH_ROWS,
-            file.map(|file| file as i64),
-            crate::search::files::FILES as i64
-        ],
-    )?;
+    let pending = tx.all(&PendingEntry::NEXT, params![after, through, SEARCH_ROWS])?;
     let mut entries = Vec::new();
     let mut bytes = 0;
     for PendingEntry { text_id, wanted } in pending {
@@ -404,14 +392,7 @@ pub(crate) fn index_pending(conn: &Connection) -> Result<u64> {
 
 #[cfg(test)]
 fn pending_batch(conn: &Connection, byte_limit: usize) -> Result<u64> {
-    let entries = pending_entries(
-        conn,
-        None,
-        byte_limit,
-        FIRST_SEARCH_KEY,
-        LAST_SEARCH_KEY,
-        None,
-    )?;
+    let entries = pending_entries(conn, None, byte_limit, FIRST_SEARCH_KEY, LAST_SEARCH_KEY)?;
     apply_entries(conn, entries)
 }
 
@@ -431,8 +412,7 @@ fn folded_text(text: String) -> (String, usize) {
 /// entry twice leaves one.
 #[cfg(test)]
 fn set_entry(conn: &Connection, id: i64, folded: Option<&str>) -> Result<()> {
-    let file = crate::search::files::schema(crate::search::files::file_of(id));
-    write_entries(conn, &file, [(id, folded)])
+    write_entries(conn, crate::search::files::OUTPUT, [(id, folded)])
 }
 
 /// Apply one file's changes in order, reading the actual FTS lengths
@@ -477,9 +457,9 @@ pub(crate) fn write_entries<'a>(
     }
     if count != 0 || tokens != 0 {
         conn.prepare_cached(&format!(
-            "UPDATE {file}.totals SET entries = entries + ?2, tokens = tokens + ?3 WHERE name = ?1"
+            "UPDATE {file}.search_file SET entries = entries + ?1, tokens = tokens + ?2"
         ))?
-        .execute(params![table, count, tokens])?;
+        .execute(params![count, tokens])?;
     }
     Ok(())
 }

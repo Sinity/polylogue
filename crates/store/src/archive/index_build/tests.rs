@@ -29,7 +29,7 @@ fn an_old_search_set_leaves_on_the_first_open_without_a_reader() {
 
     let pool = crate::ReadPool::observe(&paths).unwrap();
     let reader = pool.reader().unwrap();
-    let old = crate::search::files::paths(reader.conn().unwrap())
+    let old = crate::search::files::output_path(reader.conn().unwrap())
         .unwrap()
         .unwrap();
     Connection::open(paths.index_db())
@@ -43,17 +43,19 @@ fn an_old_search_set_leaves_on_the_first_open_without_a_reader() {
 
     let (archive, lock) = Archive::open_or_create(dir.path()).unwrap();
     let current = archive.open_index_read().unwrap();
-    let selected = crate::search::files::paths(&current).unwrap().unwrap();
+    let selected = crate::search::files::output_path(&current)
+        .unwrap()
+        .unwrap();
     assert_ne!(old, selected);
-    assert!(old.iter().all(|path| path.is_file()));
+    assert!(old.is_file());
     drop(reader);
     drop((pool, current, archive, lock));
 
     let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
     let writer = archive.index_files_at(&archive.index_db()).unwrap();
     sweep(&archive).unwrap();
-    assert!(old.iter().all(|path| !path.exists()));
-    assert!(selected.iter().all(|path| path.is_file()));
+    assert!(!old.exists());
+    assert!(selected.is_file());
     crate::search::files::verify_identity(&archive.open_index_writer_at(&writer, 8).unwrap())
         .unwrap();
 }

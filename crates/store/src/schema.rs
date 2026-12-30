@@ -79,6 +79,13 @@ pub const ARCHIVE_FILES: [&ArchiveFile; 4] = [&INPUTS, &AUTHORED, &QUERIES, &VEC
 /// changed `base` or `parse` group is [`StoreError::IndexStartsEmpty`]: the
 /// caller starts an empty index in its place.
 pub fn ensure_index(conn: &Connection) -> Result<GroupCheck> {
+    let check = ensure_groups(conn)?;
+    crate::search::files::attach(conn)?;
+    Ok(check)
+}
+
+/// Bring the catalog to this build's layout before opening search files.
+pub(crate) fn ensure_groups(conn: &Connection) -> Result<GroupCheck> {
     // ALTER TABLE validates views that read packed bodies through these functions.
     crate::sql_functions::register(conn)?;
     let empty = schema_rows(conn, "main")?.is_empty();
@@ -99,7 +106,6 @@ pub fn ensure_index(conn: &Connection) -> Result<GroupCheck> {
             check => check,
         }
     };
-    crate::search::files::attach(conn)?;
     Ok(check)
 }
 

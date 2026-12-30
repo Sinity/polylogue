@@ -1,7 +1,6 @@
-//! What the best hits of a search over several full-text files take as the
-//! hits grow (docs/testing.md). The answer follows from term frequency and text ID.
+//! What a page of output hits costs as the number of matches grows.
+//! The answer follows from term frequency and text ID.
 use super::*;
-use crate::search::files::{FILES, file_of};
 use polylogue_growth::{Control, Fails, Family, Growth, INSTRUCTIONS, Work};
 
 const STEPS: &str = "sqlite_steps";
@@ -20,16 +19,16 @@ fn hits(size: u64) -> Vec<String> {
 }
 
 /// All documents have four tokens. Two occurrences outrank one, and
-/// within either group the smaller text ID wins, regardless of the file.
+/// within either group the smaller text ID wins.
 fn ordered_ids(size: u64) -> impl Iterator<Item = i64> {
     let ids = 1..=size as i64;
     ids.clone().step_by(10).chain(ids.filter(|id| id % 10 != 1))
 }
 
-/// Searches the texts, spread over the files, with `search`.
+/// Searches the texts with `search`.
 fn check(size: u64, work: &mut Work, search: impl Fn(&Connection) -> Vec<(i64, f64)>) {
     let texts = hits(size);
-    let conn = index(&texts, &[], |n| file_of(n as i64 + 1));
+    let conn = index(&texts, &[]);
     let ((found, peak), steps) = work
         .measure(|| crate::fixture::steps(&conn, |conn| polylogue_growth::peak(|| search(conn))));
     work.count(PEAK, peak);
@@ -44,7 +43,7 @@ fn best(conn: &Connection) -> Vec<(i64, f64)> {
 }
 
 #[test]
-fn the_best_hits_over_several_files() {
+fn the_best_output_hits() {
     let family = Family {
         name: "search.best",
         size: "matching texts",
@@ -81,14 +80,12 @@ fn the_best_hits_over_several_files() {
                 },
             },
             Control {
-                name: "takes the first file's best before the next file's",
+                name: "reverses tied hits",
                 fails: Fails::Answers,
                 run: &|size, work| {
                     check(size, work, |conn| {
-                        let mut found = ranked(conn, "amber", None);
-                        found.sort_by_key(|(id, _)| file_of(*id));
-                        found.truncate(PAGE as usize);
-                        const { assert!(FILES > 1) };
+                        let mut found = best(conn);
+                        found.reverse();
                         found
                     });
                 },
@@ -101,7 +98,7 @@ fn the_best_hits_over_several_files() {
 fn a_deep_page_among_tied_hits() {
     let run = |size: u64, work: &mut Work, passes, shift: i64| {
         let texts = hits(size);
-        let conn = index(&texts, &[], |n| file_of(n as i64 + 1));
+        let conn = index(&texts, &[]);
         let offset = (size as i64 - PAGE) / 2;
         let end = offset + PAGE + shift;
         let (page, steps) = work.measure(|| {
@@ -146,17 +143,15 @@ fn a_deep_page_among_tied_hits() {
 }
 
 #[test]
-fn equal_hits_keep_their_order_across_shard_layouts_and_limits() {
+fn equal_hits_keep_their_order_across_limits() {
     let texts = hits(103);
     let order = ordered_ids(103).collect::<Vec<_>>();
-    for shards in [1, FILES] {
-        let conn = index(&texts, &[], |n| (n * 7 + 1) % shards);
-        for limit in [1, 10, 11, 12, 100, 104] {
-            let ids = ranked(&conn, "amber", Some(limit))
-                .into_iter()
-                .map(|row| row.0)
-                .collect::<Vec<_>>();
-            assert_eq!(ids, order[..order.len().min(limit as usize)]);
-        }
+    let conn = index(&texts, &[]);
+    for limit in [1, 10, 11, 12, 100, 104] {
+        let ids = ranked(&conn, "amber", Some(limit))
+            .into_iter()
+            .map(|row| row.0)
+            .collect::<Vec<_>>();
+        assert_eq!(ids, order[..order.len().min(limit as usize)]);
     }
 }

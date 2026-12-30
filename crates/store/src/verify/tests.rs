@@ -520,10 +520,9 @@ fn verifies_full_text_after_a_merge_and_reports_damage() {
     let pool = ReadPool::open(&stored.archive).unwrap();
     let path = {
         let reader = pool.reader().unwrap();
-        crate::search::files::paths(reader.conn().unwrap())
+        crate::search::files::output_path(reader.conn().unwrap())
             .unwrap()
             .unwrap()
-            .remove(0)
     };
     let mut writer = rusqlite::Connection::open(path).unwrap();
     // Each commit adds a segment to the same full-text file the reader checks.
@@ -573,9 +572,9 @@ fn verifies_the_prose_index_and_reports_damage() {
     assert_eq!(kinds(&verify_index(&pool, &mut |_| Ok(())).unwrap()), []);
     let directory = {
         let reader = pool.reader().unwrap();
-        crate::search::files::paths(reader.conn().unwrap())
+        crate::search::files::output_path(reader.conn().unwrap())
             .unwrap()
-            .unwrap()[0]
+            .unwrap()
             .with_file_name(crate::search::prose::DIRECTORY)
     };
     let terms = std::fs::read_dir(directory)

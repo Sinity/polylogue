@@ -363,7 +363,7 @@ fn invalid_search_files_queue_the_search_group_and_keep_the_index() {
         drop(index);
         drop(lock);
         let selected = archive.paths.index_db().canonicalize().unwrap();
-        let file = HomePaths::search_file(selected.parent().unwrap(), &set, 1);
+        let file = HomePaths::search_file(selected.parent().unwrap(), &set);
         match damage {
             "missing" => {
                 for suffix in ["", "-wal", "-shm"] {

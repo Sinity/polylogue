@@ -189,30 +189,19 @@ fn rows(w: &TestArchive, groups: &[&str]) -> Vec<String> {
             out.extend(live);
         }
         if *group == "search" {
-            for n in 0..crate::search::files::FILES {
-                let schema = crate::search::files::schema(n);
-                let mut ids: Vec<i64> = conn
-                    .prepare(&format!(
-                        "SELECT rowid FROM {schema}.output_fts WHERE rowid > 0"
-                    ))
-                    .unwrap()
-                    .query_map([], |r| r.get(0))
-                    .unwrap()
-                    .collect::<rusqlite::Result<_>>()
-                    .unwrap();
-                ids.sort_unstable();
-                out.push(format!("{schema}.output_fts {ids:?}"));
-                let totals: Vec<(String, i64, i64)> = conn
-                    .prepare(&format!(
-                        "SELECT name, entries, tokens FROM {schema}.totals ORDER BY name"
-                    ))
-                    .unwrap()
-                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                    .unwrap()
-                    .collect::<rusqlite::Result<_>>()
-                    .unwrap();
-                out.push(format!("{schema}.totals {totals:?}"));
-            }
+            let ids = conn
+                .prepare("SELECT rowid FROM output.output_fts ORDER BY rowid")
+                .unwrap()
+                .query_map([], |r| r.get::<_, i64>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            let totals: (i64, i64) = conn
+                .query_row("SELECT entries,tokens FROM output.search_file", [], |r| {
+                    r.try_into()
+                })
+                .unwrap();
+            out.push(format!("output entries {ids:?} totals {totals:?}"));
             let mut prose: Vec<String> = conn
                 .prepare(
                     "SELECT json_array(p.kind, m.id, d.id, p.at, p.at_until, p.own, p.eligible, p.length)
@@ -380,32 +369,41 @@ fn a_capture_facts_recompute_equals_a_fresh_fill() {
 #[test]
 fn an_older_search_rule_refolds_existing_output() {
     let w = filled();
-    let files = |w: &TestArchive| {
+    let output = |w: &TestArchive| {
         let conn = crate::archive::open_read(&w.archive.index_db()).unwrap();
-        crate::search::files::paths(&conn).unwrap().unwrap()
+        crate::search::files::output_path(&conn).unwrap().unwrap()
     };
-    let old = files(&w);
-    for path in &old {
-        let file = rusqlite::Connection::open(path).unwrap();
-        file.execute("DELETE FROM output_fts WHERE rowid > 0", [])
-            .unwrap();
-    }
-    let (w, groups) = recomputed(w, "search");
-    assert_eq!(groups, ["search"]);
-    let new = files(&w);
-    assert_ne!(old, new);
-    let matches: i64 = new
-        .iter()
-        .map(|path| {
-            let file = rusqlite::Connection::open(path).unwrap();
-            file.query_row(
-                "SELECT count(*) FROM output_fts WHERE output_fts MATCH 'strasse lodz'",
-                [],
-                |r| r.get::<_, i64>(0),
-            )
+    let old = output(&w);
+    // The previous release had numbered databases and no output.db.
+    // Leave their directory in place until the catalog selects a new set.
+    let w = w.reopen_after(|index| {
+        std::fs::rename(&old, old.with_file_name("0.db")).unwrap();
+        rusqlite::Connection::open(index)
             .unwrap()
-        })
-        .sum();
+            .execute(
+                "UPDATE meta SET value = json_set(value, '$.search.rule', 2)
+             WHERE key = 'group_versions'",
+                [],
+            )
+            .unwrap();
+    });
+    let selected = output(&w);
+    // A stop after selection, before any refill, keeps the pending work.
+    let w = w.reopen_after(|_| {});
+    assert_eq!(output(&w), selected);
+    assert_eq!(w.writer.recompute_step(1).unwrap().unwrap().group, "search");
+    assert!(w.writer.recompute_step(1).unwrap().is_none());
+    settled(&w);
+    let new = output(&w);
+    assert_ne!(old, new);
+    let file = rusqlite::Connection::open(new).unwrap();
+    let matches: i64 = file
+        .query_row(
+            "SELECT count(*) FROM output_fts WHERE output_fts MATCH 'strasse lodz'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
     assert_eq!(matches, 1);
 }
 
@@ -414,8 +412,8 @@ fn runtime_search_recompute_replaces_stale_files_and_refills_both_indexes() {
     let w = filled();
     let fresh = rows(&w, &["search"]);
     let conn = crate::archive::open_read(&w.archive.index_db()).unwrap();
-    let paths = crate::search::files::paths(&conn).unwrap().unwrap();
-    rusqlite::Connection::open(&paths[0])
+    let path = crate::search::files::output_path(&conn).unwrap().unwrap();
+    rusqlite::Connection::open(&path)
         .unwrap()
         .execute(
             "INSERT INTO output_fts(rowid,body) VALUES(999996,'orphan')",
@@ -424,7 +422,10 @@ fn runtime_search_recompute_replaces_stale_files_and_refills_both_indexes() {
         .unwrap();
     assert_ne!(rows(&w, &["search"]), fresh);
     w.writer.again(Again::Group("search".into())).unwrap();
-    assert_ne!(crate::search::files::paths(&conn).unwrap().unwrap(), paths);
+    assert_ne!(
+        crate::search::files::output_path(&conn).unwrap().unwrap(),
+        path
+    );
     assert_eq!(w.writer.recompute_step(1).unwrap().unwrap().group, "search");
     settled(&w);
     assert_eq!(rows(&w, &["search"]), fresh);
@@ -476,7 +477,7 @@ fn invalid_search_files_recompute_search_and_keep_the_index() {
     let w = fresh.reopen_after(|index| {
         let conn = rusqlite::Connection::open(index).unwrap();
         crate::search::files::attach(&conn).unwrap();
-        conn.execute("UPDATE search_0.search_file SET number = 7", [])
+        conn.execute("UPDATE output.search_file SET id = 'other'", [])
             .unwrap();
     });
     let mut queued = Vec::new();

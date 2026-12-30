@@ -265,7 +265,8 @@ ignored `a_prompt_at_the_limits_of_sharing` for 40 messages shared with
 3,400 sessions and 2,000 messages shared with 60 sessions.
 `tokens.reported` checks Claude Code usage, including unknown counters,
 separately from the `utf8-words-v1` presentation estimator.
-`search.deep` takes a page from the ranked prefix across files, while
+`search.best` checks bounded first-page allocation over matching tool outputs.
+`search.deep` takes a page across a ranked prefix of tied hits, while
 `query.repeat` reuses a listing cursor on one connection. `encode.jsonl`
 checks typed frames and `encode.pack` restores the exported binary body
 outside the timed region. `encode.capture` verifies streamed bodies against
