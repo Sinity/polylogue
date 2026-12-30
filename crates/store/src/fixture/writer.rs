@@ -31,7 +31,7 @@ pub struct WriterArchive {
     /// The last request time [`WriterArchive::user`] gave, in ms.
     requests: std::sync::atomic::AtomicI64,
     figures: FiguresChecked,
-    defer_index_checks: bool,
+    deferred_derive: Option<std::sync::atomic::AtomicBool>,
     /// The next write's parse stops short of its input's stored end, as a
     /// chain still being parsed does: its session waits for its summary.
     pub mid_parse: bool,
@@ -671,7 +671,7 @@ impl WriterArchive {
             directories: vec![],
             requests: Default::default(),
             figures: FiguresChecked::default(),
-            defer_index_checks: false,
+            deferred_derive: None,
         }
     }
 
@@ -1026,7 +1026,9 @@ impl WriterArchive {
         }
         .expect("flush");
         assert!(report.errors.is_empty(), "{report:?}");
-        if !self.defer_index_checks {
+        if let Some(last) = &self.deferred_derive {
+            last.store(derive, std::sync::atomic::Ordering::Relaxed);
+        } else {
             self.check_index(derive);
         }
     }
@@ -1035,11 +1037,13 @@ impl WriterArchive {
     /// statements, including those unrelated to the writer operation.
     #[cfg(test)]
     pub(crate) fn check_after(&mut self, batch: impl FnOnce(&mut Self)) {
-        assert!(!self.defer_index_checks);
-        self.defer_index_checks = true;
+        assert!(self.deferred_derive.is_none());
+        // A rows-only flush can leave figures unset. Check them only
+        // when the final flush requested derivation, just as above.
+        self.deferred_derive = Some(Default::default());
         batch(self);
-        self.defer_index_checks = false;
-        self.check_index(true);
+        let derive = self.deferred_derive.take().unwrap().into_inner();
+        self.check_index(derive);
     }
 
     fn check_index(&self, derive: bool) {
