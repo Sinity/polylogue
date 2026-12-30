@@ -766,66 +766,57 @@ impl SessionReading {
         self.layout.as_ref().unwrap_or(&self.request.options)
     }
 
-    /// The entries the reading shows, in order.
-    pub(super) fn shown<'r>(
-        &'r self,
-        reader: &'r Reader<'r>,
-    ) -> Result<ShownEntries<'r, 'r>, Error> {
-        ShownEntries::new(
+    pub(super) fn cut<'r>(&'r self, reader: &'r Reader<'r>) -> Result<SessionCut<'r>, Error> {
+        let shown = ShownEntries::new(
             reader,
             &self.composed,
             &self.runs,
             ShowProfile::of(self.layout_options()),
-        )
+        )?;
+        Ok(SessionCut {
+            reading: self,
+            shown,
+        })
     }
+}
 
-    /// The items of `entries`, laid out and decorated in reading order, one
-    /// list per entry; with `originals`, the source record each entry's
-    /// message or event comes from, beside its first entry.
-    #[allow(clippy::too_many_arguments)]
+/// A reading and the ordered entries visible in one snapshot. Pages,
+/// selected rows and streams use that same reader for every record.
+pub(super) struct SessionCut<'r> {
+    reading: &'r SessionReading,
+    shown: ShownEntries<'r, 'r>,
+}
+
+impl SessionCut<'_> {
+    /// Streams keep the source record beside the first entry that uses it.
     fn lay_out(
         &self,
-        reader: &Reader<'_>,
         services: &impl ReadServices,
-        shown: &ShownEntries<'_, '_>,
         entry: &entries::PageEntry,
         operation: &crate::operation::Context,
         cache: &mut Option<lay_out::PreparedRecord>,
         originals: bool,
     ) -> Result<lay_out::LaidOut, Error> {
         polylogue_store::read::limit::ReadLimit::set_stage("read page entries");
-        let options = self.layout_options();
-        let mut laid = lay_out::lay_out(
-            reader,
+        let reader = self.shown.reader;
+        let options = self.reading.layout_options();
+        let mut laid = lay_out::project(
+            self,
             services,
-            &self.composed,
-            &self.membership,
             entry,
-            options,
-            &self.request.alternates,
             operation.invocation().at,
             cache,
-            self.request.start.uses_seen(),
             originals,
         )?;
         still_wanted(reader)?;
-        lay_out::decorate(
-            services,
-            reader,
-            &self.composed,
-            shown,
-            entry,
-            &mut laid.items,
-            options,
-            operation,
-        )?;
+        lay_out::decorate(self, services, entry, &mut laid.items, operation)?;
         if options.view == View::Raw {
             laid.has_payload = laid
                 .items
                 .iter()
                 .any(|item| matches!(item.kind, ItemKind::Raw { .. }));
         }
-        for positioned in self.omission.iter().chain(&self.selection) {
+        for positioned in self.reading.omission.iter().chain(&self.reading.selection) {
             if entry.place() == positioned.place {
                 let items = &mut laid.items;
                 if positioned.after {
@@ -1007,7 +998,8 @@ impl SessionReading {
         shared: Option<&mut HashSet<String>>,
         mut blobs: Option<&mut super::blobs::Blobs<'_, '_>>,
     ) -> Result<(), Error> {
-        let shown = self.shown(reader)?;
+        let cut = self.cut(reader)?;
+        let shown = &cut.shown;
         let check = || still_wanted(reader);
         let message_row = shared.is_some()
             && self.scope.range.is_some()
@@ -1070,8 +1062,7 @@ impl SessionReading {
         let mut cache = None;
         shown.walk(shown.start(), ReadDirection::After, |entry| {
             check()?;
-            let laid =
-                self.lay_out(reader, services, &shown, entry, operation, &mut cache, true)?;
+            let laid = cut.lay_out(services, entry, operation, &mut cache, true)?;
             if let Some((record, attachments)) = laid.original {
                 let reference = record
                     .record()

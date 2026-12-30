@@ -3,7 +3,7 @@
 //! them (`continues` lines, cards, turn dividers, the context meter, stored
 //! bytes for the raw view).
 use super::compose::{ComposedSession, Runs};
-use super::entries::{PageEntry, ShownEntries};
+use super::entries::PageEntry;
 use super::still_wanted;
 use crate::{Error, ReadRequest, ReadServices};
 use crate::{layout_facts, output};
@@ -622,20 +622,20 @@ impl Membership {
 
 /// Lay out indexed entries in order through the same record projection. Streams
 /// retain original frames beside their first entry; pages transfer the items.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn lay_out(
-    reader: &Reader<'_>,
+pub(super) fn project(
+    cut: &super::SessionCut<'_>,
     services: &impl ReadServices,
-    composed: &ComposedSession,
-    reading: &Membership,
     entry: &PageEntry,
-    options: &ReadOptions,
-    alternates: &[String],
     at: polylogue_model::Timestamp,
     cache: &mut Option<PreparedRecord>,
-    bounded: bool,
     originals: bool,
 ) -> Result<LaidOut, Error> {
+    let reader = cut.shown.reader;
+    let composed = &cut.reading.composed;
+    let reading = &cut.reading.membership;
+    let options = cut.reading.layout_options();
+    let alternates = &cut.reading.request.alternates;
+    let bounded = cut.reading.request.start.uses_seen();
     let mut laid = LaidOut {
         items: Vec::new(),
         has_payload: false,
@@ -795,23 +795,22 @@ pub(super) fn lay_out(
 /// What a reading adds around laid-out entries: `continues` lines and
 /// cards from composition, turn dividers, the context meter on model
 /// headers, and for the raw view each record's stored bytes.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn decorate(
+    cut: &super::SessionCut<'_>,
     services: &impl ReadServices,
-    reader: &Reader<'_>,
-    composed: &ComposedSession,
-    shown: &ShownEntries,
     entry: &PageEntry,
     items: &mut Vec<ReadItem>,
-    options: &ReadOptions,
     operation: &Context,
 ) -> Result<(), Error> {
+    let reader = cut.shown.reader;
+    let composed = &cut.reading.composed;
+    let options = cut.reading.layout_options();
     let human_prompt = |entry: &IndexEntry| {
         entry.kind == EntryKind::Header
             && entry.written_by == polylogue_model::WrittenBy::Human
             && entry.prompt_kind == Some(polylogue_model::PromptKind::Prose)
     };
-    let (ahead, after) = place_cards(services, reader, composed, shown, entry, options, operation)?;
+    let (ahead, after) = place_cards(cut, services, entry, operation)?;
     let PageEntry {
         part,
         seq: at,
@@ -1038,14 +1037,15 @@ fn context_meter(
 
 /// A card on a hidden spawning call travels before the next visible entry.
 fn place_cards(
+    cut: &super::SessionCut<'_>,
     services: &impl ReadServices,
-    reader: &Reader<'_>,
-    composed: &ComposedSession,
-    shown: &ShownEntries,
     entry: &PageEntry,
-    options: &ReadOptions,
     operation: &Context,
 ) -> Result<(Vec<ReadItem>, Vec<ReadItem>), Error> {
+    let shown = &cut.shown;
+    let reader = shown.reader;
+    let composed = &cut.reading.composed;
+    let options = cut.reading.layout_options();
     let mut placed = (Vec::new(), Vec::new());
     if composed.after.is_empty() {
         return Ok(placed);

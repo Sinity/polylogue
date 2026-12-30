@@ -9,7 +9,6 @@ use crate::{
 };
 use polylogue_model::read::*;
 use polylogue_render::pager::{Frame, PageBuilder, PagerPush};
-use polylogue_store::Reader;
 use polylogue_store::read::limit::ReadLimit;
 use std::sync::Arc;
 
@@ -30,28 +29,27 @@ fn opening(index: usize) -> ReadRecordLocator {
     }
 }
 
-impl SessionReading {
+impl super::SessionCut<'_> {
     /// Offer the reading to a page in either direction, from `within` it
     /// when the page resumes there; false once the page is full. A reading
     /// of one session and each row of several are placed by this one walk.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn place(
         &self,
-        reader: &Reader<'_>,
         services: &impl ReadServices,
         operation: &crate::operation::Context,
-        shown: &super::ShownEntries<'_, '_>,
         (within, direction): (Option<&PagePosition>, ReadDirection),
         pager: &mut PageBuilder,
         places: &mut Places,
     ) -> Result<bool, Error> {
+        let shown = &self.shown;
+        let reader = shown.reader;
         let backwards = direction == ReadDirection::Before;
         let mut from = if backwards {
             (usize::MAX, usize::MAX)
         } else {
             shown.start()
         };
-        let mut lead = 0..self.opening_len();
+        let mut lead = 0..self.reading.opening_len();
         match within {
             None => (),
             Some(PagePosition::Opening { place }) => {
@@ -113,7 +111,7 @@ impl SessionReading {
                         place: ItemPlace::start(at),
                     },
                 });
-                if pager.push_entry(at, None, vec![self.opening_item(reader, i)?])?
+                if pager.push_entry(at, None, vec![self.reading.opening_item(reader, i)?])?
                     == PagerPush::Full
                 {
                     return Ok::<_, Error>(false);
@@ -138,8 +136,7 @@ impl SessionReading {
             let cost = shown.cost(&entry.entry);
             keep = pager.accepts_entry(at, cost);
             if keep {
-                let laid =
-                    self.lay_out(reader, services, shown, entry, operation, &mut cache, false)?;
+                let laid = self.lay_out(services, entry, operation, &mut cache, false)?;
                 if let Some(step) = places.steps.last_mut() {
                     step.payload = laid.has_payload;
                 }
@@ -179,7 +176,8 @@ pub(super) fn page(
         ));
     }
     still_wanted(reader)?;
-    let shown = reading.shown(reader)?;
+    let cut = reading.cut(reader)?;
+    let shown = &cut.shown;
     let direction = opened.map_or(ReadDirection::After, |cursor| cursor.direction);
     let backwards = direction == ReadDirection::Before;
     let snapshot = ReadPageSnapshot {
@@ -204,11 +202,9 @@ pub(super) fn page(
         },
     )?;
     let mut places = Places::default();
-    reading.place(
-        reader,
+    cut.place(
         services,
         operation,
-        &shown,
         (opened.map(|cursor| &cursor.position), direction),
         &mut pager,
         &mut places,
