@@ -5,7 +5,7 @@
 use crate::content::{ContentPiece, ContentRange, Reader};
 use crate::encoding::restore_text;
 use crate::row::{Row as _, Rows as _, row};
-use crate::{Result, StoreError};
+use crate::{ConnExt as _, Result, StoreError};
 use polylogue_model::Block;
 use rusqlite::Connection;
 use std::ops::ControlFlow;
@@ -66,6 +66,44 @@ macro_rules! block_ids_at_source_position {
     };
 }
 pub(crate) use block_ids_at_source_position;
+
+/// A cited block keeps its original coordinate and source count. Do not
+/// decode unrelated bodies, including structured tool results.
+pub(crate) fn selected_block(
+    conn: &Connection,
+    pk: i64,
+    version: &[u8],
+    original_blocks: Option<&str>,
+    n: u64,
+    reader: &mut Reader,
+) -> Result<(Option<Block>, polylogue_model::bundle::ShownBlocks)> {
+    let block_count = match original_blocks {
+        Some(count) => crate::encoding::source_ordinal(count)?,
+        None => conn.query_row(
+            "SELECT coalesce(max(position)+1,0) FROM block WHERE message_pk=?1",
+            [pk],
+            |row| row.get::<_, u64>(0),
+        )?,
+    };
+    let found: Option<i64> = conn.scalar_optional(
+        concat!(
+            "SELECT pk FROM block WHERE pk IN (",
+            block_ids_at_source_position!("?1"),
+            ")"
+        ),
+        rusqlite::params![pk, n.to_string(), i64::try_from(n).ok()],
+    )?;
+    let block = found
+        .map(|block| decode(conn, reader, conn.one(&BlockRow::ONE, [block])?, true))
+        .transpose()?;
+    let selection = polylogue_model::bundle::ShownBlocks {
+        source_version: crate::encoding::source_version(version)?,
+        block_count,
+        block_ordinals: block.iter().map(|_| n).collect(),
+    };
+    selection.validate(usize::from(block.is_some()))?;
+    Ok((block, selection))
+}
 
 /// The ordinals are the blocks' own positions. Only a partial occurrence
 /// needs an extra read to recover where its holes and source count were.
@@ -183,12 +221,19 @@ pub(crate) fn for_transcript(
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BLOCKS_DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn decode(
     connection: &Connection,
     reader: &mut Reader,
     row: BlockRow,
     data: bool,
 ) -> Result<Block> {
+    #[cfg(test)]
+    BLOCKS_DECODED.set(BLOCKS_DECODED.get() + 1);
     let piece = ContentPiece {
         group: row.content_group,
         start: row.content_start,

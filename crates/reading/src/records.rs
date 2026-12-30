@@ -56,18 +56,18 @@ pub(super) fn reference(
     match target {
         ReadTarget::Session(id) => session(reader, id, options, visit),
         ReadTarget::Message(id) => {
-            let (record, facts) = message(reader, id, None)?;
+            let (record, facts) = message(reader, id, None, None)?;
             visit(record.into(), facts)
         }
         ReadTarget::Block { message: id, n } => {
-            let (record, facts) = message(reader, id, Some(*n))?;
+            let (record, facts) = message(reader, id, Some(*n), None)?;
             visit(record.into(), facts)
         }
         ReadTarget::MessageRange { first, last } => {
             let mut result = Ok(true);
             reader
                 .visit_message_range(first, last, 0, |id| {
-                    let next = message(reader, &id, None)
+                    let next = message(reader, &id, None, None)
                         .and_then(|(record, facts)| visit(record.into(), facts));
                     Ok(stop(next, &mut result))
                 })
@@ -127,38 +127,19 @@ pub(super) fn message(
     reader: &Reader<'_>,
     id: &polylogue_model::MessageId,
     block: Option<u64>,
+    at: Option<polylogue_store::read::TranscriptPosition>,
 ) -> Result<(Record, LayoutFacts), Error> {
-    let (mut message, mut block_selection) = reader
-        .message_with_block_selection(id)
-        .map_err(Error::from)?
+    let (message, parse) = reader
+        .sourced_message(id, at, block)?
         .ok_or_else(|| Error::not_found(format!("no message {id}")))?;
-    let reference = polylogue_model::message_reference(&id.to_string());
-    let (commit, active_path) = reader.message_commit_and_path(id)?;
-    let commit = required_commit(commit, &reference)?;
-    let order = reader
-        .message_order(id)
-        .map_err(Error::from)?
-        .ok_or_else(|| Error::not_yet_available(format!("{reference} has no reading position")))?;
-    if let Some(n) = block {
-        let Some(position) = block_selection
-            .block_ordinals
-            .iter()
-            .position(|ordinal| *ordinal == n)
-        else {
-            return Err(Error::not_yet_available(format!(
-                "block:{id}#{n} is not recorded in the selected source version"
-            )));
-        };
-        message.blocks = vec![message.blocks.swap_remove(position)];
-        block_selection.block_ordinals = vec![n];
+    if let Some(n) = block
+        && message.blocks.is_empty()
+    {
+        return Err(Error::not_yet_available(format!(
+            "block:{id}#{n} is not recorded in the selected source version"
+        )));
     }
-    Ok((
-        message_record(reader, message, block_selection, commit, order)?,
-        LayoutFacts {
-            branch: active_path.into(),
-            ..Default::default()
-        },
-    ))
+    message_record(reader, message, parse)
 }
 
 fn link_record(
@@ -253,34 +234,12 @@ fn session(
     if transcript {
         ReadLimit::set_stage("read records: messages");
         selected
-            .visit_with_sources(
-                0,
-                |message,
-                 polylogue_store::read::MessageParse {
-                     blocks: block_selection,
-                     committed: commit,
-                     ordinal: order,
-                     inherited,
-                     on_active_path,
-                 }| {
-                    ReadLimit::set_stage("read records: messages");
-                    let reference = polylogue_model::message_reference(&message.id.to_string());
-                    let next = required_commit(commit, &reference).and_then(|commit| {
-                        // The view filter hides an abandoned branch unless
-                        // `--show branches`, as a session reading does.
-                        let facts = LayoutFacts {
-                            inherited,
-                            branch: BranchState::from(on_active_path),
-                            ..Default::default()
-                        };
-                        visit(
-                            message_record(reader, message, block_selection, commit, order)?.into(),
-                            facts,
-                        )
-                    });
-                    stop(next, &mut result)
-                },
-            )
+            .visit_with_sources(0, |message, parse| {
+                ReadLimit::set_stage("read records: messages");
+                let next = message_record(reader, message, parse)
+                    .and_then(|(record, facts)| visit(record.into(), facts));
+                stop(next, &mut result)
+            })
             .map_err(Error::from)?;
     }
     if transcript && matches!(result, Ok(true)) {
@@ -315,13 +274,19 @@ fn show_stored_sizes(reader: &Reader<'_>, blocks: &mut [Block]) -> Result<(), Er
 }
 
 /// Preserve sidecars independently of immutable message bytes and original ordinals.
-pub(super) fn message_record(
+fn message_record(
     reader: &Reader<'_>,
     mut message: polylogue_model::Message,
-    block_selection: ShownBlocks,
-    commit: u64,
-    order: u64,
-) -> Result<Record, Error> {
+    parse: polylogue_store::read::MessageParse,
+) -> Result<(Record, LayoutFacts), Error> {
+    let reference = polylogue_model::message_reference(&message.id.to_string());
+    let commit = required_commit(parse.committed, &reference)?;
+    let block_selection = parse.blocks;
+    let facts = LayoutFacts {
+        inherited: parse.inherited,
+        branch: BranchState::from(parse.on_active_path),
+        ..Default::default()
+    };
     show_stored_sizes(reader, &mut message.blocks)?;
     let mut injections = reader
         .injection_evidence(&message.id, block_selection.source_version)
@@ -332,13 +297,11 @@ pub(super) fn message_record(
             .binary_search(&facts.block)
             .is_ok()
     });
-    Ok(Record::Message(Box::new(MessageRecord {
-        reference: polylogue_model::message_reference(&message.id.to_string()),
+    let record = Record::Message(Box::new(MessageRecord {
+        reference,
         commit,
-        owner: reader.message_session(&message.id)?.ok_or_else(|| {
-            Error::not_yet_available(format!("message {} has no physical session", message.id))
-        })?,
-        order,
+        owner: parse.owner,
+        order: parse.ordinal,
         source_version: block_selection.source_version,
         block_count: block_selection.block_count,
         block_ordinals: block_selection.block_ordinals,
@@ -346,5 +309,6 @@ pub(super) fn message_record(
         bindings: Vec::new(),
         copied_for: reader.copied_for(&message.id).map_err(Error::from)?,
         message,
-    })))
+    }));
+    Ok((record, facts))
 }

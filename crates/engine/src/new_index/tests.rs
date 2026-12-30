@@ -50,7 +50,9 @@ fn a_same_cut_retry_due_during_settlement_runs_only_after_selection() {
             Ok(engine.new_index.is_none())
         })
         .unwrap();
-    let installed = answer.try_recv().unwrap().unwrap();
+    let selected = answer.try_recv().unwrap().unwrap();
+    selected.sync.unwrap();
+    let installed = selected.through;
     assert_eq!(
         (installed.inputs, installed.authored),
         (before.inputs, before.authored)
@@ -206,4 +208,53 @@ fn a_fill_in_two_stages_leaves_its_time_for_the_next() {
     assert!(kept.reached.is_sorted() && kept.reached[99] <= kept.seconds);
     assert_eq!(fill(), Some(kept), "a run with nothing to fill is no fill");
     assert_eq!(home.texts("old0").len(), 1);
+}
+
+#[test]
+fn sync_failure_after_selection_keeps_serving_the_new_index() {
+    fault::clear();
+    let home = ClaudeHome::new();
+    home.append("keep.jsonl", &claude_user("u1", "keep", "before selection"));
+    let (mut engine, _lock) = engine(&home, 4096);
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
+    let before = home.read(|r| r.read_position()).index_instance;
+    let through = engine.writer.archive_position();
+    fault::arm(
+        "index.install.after_rename",
+        &home.root.to_string_lossy(),
+        Action::Fail,
+        0,
+        1,
+    );
+    let (reply, answer) = mpsc::sync_channel(1);
+    engine.build_new_index(None, reply);
+    engine
+        .drive_catch_up(
+            &mut Report::default(),
+            Some(Instant::now() + Duration::from_secs(60)),
+            |engine| Ok(engine.new_index.is_none()),
+        )
+        .unwrap();
+    let selected = answer.try_recv().unwrap().unwrap();
+    assert!(selected.sync.is_err());
+    assert!(selected.through.index_covers(&through));
+    assert!(!engine.collect_indexes);
+    let current = home.read(|r| r.read_position()).index_instance;
+    assert_ne!(before, current);
+    assert_eq!(
+        engine
+            .reads
+            .reader()
+            .unwrap()
+            .read_position()
+            .unwrap()
+            .index_instance,
+        current
+    );
+
+    home.append("keep.jsonl", &claude_user("u2", "keep", "after selection"));
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
+    assert_eq!(home.read(|r| r.read_position()).index_instance, current);
+    assert_eq!(home.texts("keep"), ["before selection", "after selection"]);
+    fault::clear();
 }

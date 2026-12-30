@@ -27,26 +27,59 @@ impl Reader<'_> {
         )
     }
 
-    /// The export snapshot ordinal in the whole physical session that
-    /// holds this message. It is independent of query order and inherited parent prefixes.
-    /// The session's transcript lines hold one header per message in this
-    /// order, each with the counts of the lines before it, so the ordinal is
-    /// read at the message's header, after the session's pending summary as
-    /// a session read reads it.
+    #[cfg(any(test, feature = "fixture"))]
     pub fn message_order(&self, id: &MessageId) -> Result<Option<u64>> {
-        let Some(session) = self.message_session(id)? else {
+        let conn = self.conn()?;
+        let id = crate::chain_names::resolved_message(conn, id)?;
+        let Some((owner, session_pk, pk)) = conn
+            .query_row(
+                "SELECT s.id, s.pk, m.pk FROM message m JOIN session s ON s.pk=m.session_pk
+             WHERE m.id=?1 AND m.duplicate_of IS NULL",
+                [id.to_string()],
+                |row| Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?
+        else {
             return Ok(None);
         };
-        let Some(state) = self.item_state(&session)? else {
-            return Ok(None);
+        let owner = SessionId::parse(&owner).map_err(StoreError::stored_data)?;
+        self.source_ordinal(&owner, session_pk, MessagePk(pk), None)
+    }
+
+    /// Every unit starts with the counts preceding it. A selected block
+    /// has the same physical ordinal as its header, even after reordering.
+    pub(super) fn source_ordinal(
+        &self,
+        owner: &SessionId,
+        session_pk: i64,
+        pk: MessagePk,
+        at: Option<TranscriptPosition>,
+    ) -> Result<Option<u64>> {
+        let conn = self.conn()?;
+        let counts: Option<Vec<u8>> = if let Some(at) = at {
+            if at.session_pk != session_pk {
+                return Ok(None);
+            }
+            conn.value(
+                "SELECT counts FROM (SELECT message_pk, counts FROM transcript_line
+                 WHERE session_pk=?1 AND position<=?2 AND source_key IS NOT NULL
+                 ORDER BY position DESC LIMIT 1) WHERE message_pk=?3",
+                params![at.session_pk, at.seq, pk],
+            )?
+        } else {
+            if self.item_state(owner)?.is_none() {
+                return Ok(None);
+            }
+            conn.value(
+                "SELECT counts FROM transcript_line WHERE session_pk=?1 AND message_pk=?2",
+                params![session_pk, pk],
+            )?
         };
-        let id = crate::chain_names::resolved_message(self.conn()?, id)?;
-        let header = polylogue_model::read::EntryKey::header(&id);
-        let Some(place) = self.item_place(state.session_pk, &header)? else {
+        let Some(counts) = counts else {
             return Ok(None);
         };
         Ok(Some(
-            self.item_counts_before(state.session_pk, place)?
+            crate::items::decode_counts(&counts)?
                 .classes
                 .iter()
                 .filter(|(class, _)| class.is_header())

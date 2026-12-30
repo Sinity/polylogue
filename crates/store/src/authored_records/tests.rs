@@ -274,14 +274,21 @@ fn historical_import_receipt_preserves_the_original_request_and_cursor() {
     let report = &mut json["write"]["report"];
     report.as_object_mut().unwrap().remove("generation");
     report.as_object_mut().unwrap().remove("scope");
+    // An earlier host could accept a terminal report with three unaccounted
+    // listings. Replay preserves that evidence without admitting it anew.
+    report["kind"] = "finished".into();
     report["position"] = "0:28".into();
     old.request = serde_json::from_value(json.clone()).unwrap();
     let change = &mut old.effect.import_jobs[0];
+    change.added_events[0].kind = "finished".into();
     change.added_events[0].position = Some("0:28".into());
     // As stored when each report repeated its job's history.
     change.job.events = change.added_events.clone();
     let conn = restored(&[old]);
     let receipt = stored_request(&conn, &old.request.id).unwrap().unwrap();
+    let event = &receipt.effect.import_jobs[0].added_events[0];
+    assert_eq!(event.kind, "finished");
+    assert_eq!((event.counts.listed, event.counts.captured), (10, 7));
     assert_eq!(serde_json::to_value(receipt.request).unwrap(), json);
     assert_eq!(
         receipt.effect.import_jobs[0].added_events[0]

@@ -152,8 +152,9 @@ fn an_index_being_replaced_follows_the_archive_and_then_serves() {
         .drive(&mut pass, None, |engine| engine.new_index.is_none())
         .unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
-    let position = replaced.recv().unwrap().unwrap();
-    assert!(position.index_covers(&through));
+    let selected = replaced.recv().unwrap().unwrap();
+    selected.sync.unwrap();
+    assert!(selected.through.index_covers(&through));
     assert_blob(&serving, hash, &decoded);
     let session = polylogue_model::SessionId::parse("claude-code:archived-only").unwrap();
     let rebuilt = serving.reads.reader().unwrap();
@@ -280,7 +281,7 @@ fn chains_a_new_index_will_hold_are_not_parsed_again_into_the_serving_one() {
     serving
         .drive(&mut report, None, |engine| engine.new_index.is_none())
         .unwrap();
-    replaced.recv().unwrap().unwrap();
+    replaced.recv().unwrap().unwrap().sync.unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(
         report.bytes_read, 0,

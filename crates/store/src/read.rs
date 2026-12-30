@@ -91,6 +91,8 @@ pub enum VisitFrom<P> {
 
 /// What a sourced message visit adds to each message.
 pub struct MessageParse {
+    /// Physical owner, independent of the content statement and composed history.
+    pub owner: SessionId,
     pub blocks: ShownBlocks,
     pub committed: Option<u64>,
     pub ordinal: u64,
@@ -185,6 +187,9 @@ row! {
 row! {
     /// The shown message and the input and chain its parse came from.
     pub(crate) struct SessionMessageSource {
+        owner: SessionId,
+        session_pk: i64,
+        on_active_path: Option<bool>,
         pk: MessagePk,
         pub(crate) input_pk: i64,
         pub(crate) input: String,
@@ -198,25 +203,18 @@ row! {
         content_length: i64,
     }
     statements {
-        pub(crate) const OF_MESSAGE = "SELECT m.pk, p.input_pk, i.id AS input, p.chain AS source_chain,
+        pub(crate) const OF_MESSAGE = "SELECT s.id AS owner, m.session_pk, m.on_active_path, m.pk, p.input_pk, i.id AS input, p.chain AS source_chain,
             p.source_start, p.source_start+p.source_length AS source_end, p.hash AS version_hash,
             m.original_blocks, p.content_group, p.content_start, p.content_length
             FROM message m JOIN message_parse p ON p.pk=m.statement_pk JOIN input_key i ON i.pk=p.input_pk
-            WHERE m.id=?1";
+            JOIN session s ON s.pk=m.session_pk WHERE m.id=?1";
     }
 }
 
-row! {
-    /// A shown message's version.
-    struct MessageCommit {
-        pk: MessagePk,
-        version_hash: Vec<u8>,
-        on_active_path: Option<bool>,
-    }
-    statements {
-        const OF_MESSAGE = "SELECT m.pk, p.hash AS version_hash, m.on_active_path
-            FROM message m JOIN message_parse p ON p.pk=m.statement_pk WHERE m.id=?1";
-    }
+/// A line already selected in a physical transcript, before composition.
+pub struct TranscriptPosition {
+    pub session_pk: i64,
+    pub seq: u64,
 }
 
 row! {
@@ -1608,6 +1606,55 @@ impl Reader<'_> {
         let Some(source) = conn.maybe(&SessionMessageSource::OF_MESSAGE, [id.to_string()])? else {
             return Ok(None);
         };
+        self.read_source(&id, &source, None).map(Some)
+    }
+
+    /// Keep a selected transcript line on its physical session. Only an
+    /// external reference needs name resolution and pending-summary setup.
+    pub fn sourced_message(
+        &self,
+        id: &MessageId,
+        at: Option<TranscriptPosition>,
+        block: Option<u64>,
+    ) -> Result<Option<(Message, MessageParse)>> {
+        let conn = self.conn()?;
+        let resolved;
+        let id = if at.is_some() {
+            id
+        } else {
+            resolved = crate::chain_names::resolved_message(conn, id)?;
+            &resolved
+        };
+        let Some(source) = conn.maybe(&SessionMessageSource::OF_MESSAGE, [id.to_string()])? else {
+            return Ok(None);
+        };
+        let ordinal = self
+            .source_ordinal(&source.owner, source.session_pk, source.pk, at)?
+            .ok_or_else(|| StoreError::ReferenceUnavailable {
+                reference: polylogue_model::message_reference(&id.to_string()),
+                reason: "no reading position".into(),
+            })?;
+        let (message, blocks) = self.read_source(id, &source, block)?;
+        Ok(Some((
+            message,
+            MessageParse {
+                blocks,
+                committed: version_commit(conn, source.pk, &source.version_hash)?,
+                owner: source.owner,
+                ordinal,
+                on_active_path: source.on_active_path,
+                inherited: false,
+            },
+        )))
+    }
+
+    fn read_source(
+        &self,
+        id: &MessageId,
+        source: &SessionMessageSource,
+        block: Option<u64>,
+    ) -> Result<(Message, ShownBlocks)> {
+        let conn = self.conn()?;
         let mut content = crate::content::Reader::with_resident(Arc::clone(self.resident_groups()));
         let bytes = content.bytes(
             conn,
@@ -1618,15 +1665,28 @@ impl Reader<'_> {
             },
         )?;
         let (mut message, _) = crate::encoding::read_message_fields(bytes)?;
-        message.blocks = crate::ordered_blocks::message(conn, source.pk.0, true, &mut content)?;
-        let selection = crate::ordered_blocks::selection(
-            conn,
-            source.pk.0,
-            &source.version_hash,
-            source.original_blocks.as_deref(),
-            message.blocks.len(),
-            true,
-        )?;
+        let selection = if let Some(n) = block {
+            let (selected, selection) = crate::ordered_blocks::selected_block(
+                conn,
+                source.pk.0,
+                &source.version_hash,
+                source.original_blocks.as_deref(),
+                n,
+                &mut content,
+            )?;
+            message.blocks = selected.into_iter().collect();
+            selection
+        } else {
+            message.blocks = crate::ordered_blocks::message(conn, source.pk.0, true, &mut content)?;
+            crate::ordered_blocks::selection(
+                conn,
+                source.pk.0,
+                &source.version_hash,
+                source.original_blocks.as_deref(),
+                message.blocks.len(),
+                true,
+            )?
+        };
         // A message read whole shows what its parse left in the stored
         // bytes. Reading a message does not depend on those bytes being at
         // hand (docs/archive.md, text): without them the value keeps its
@@ -1639,7 +1699,7 @@ impl Reader<'_> {
                 "message {id}: a value left in the stored bytes is not shown: {error}"
             );
         }
-        Ok(Some((message, selection)))
+        Ok((message, selection))
     }
 
     /// Display time and model for the selected source version. A different
@@ -1667,23 +1727,12 @@ impl Reader<'_> {
 
     #[cfg(any(test, feature = "fixture"))]
     pub fn message_commit(&self, id: &MessageId) -> Result<Option<u64>> {
-        Ok(self.message_commit_and_path(id)?.0)
-    }
-
-    /// The physical message's standing and commit come from the same
-    /// selection, including all contributing sparse parses. A source file
-    /// contributes its extent commit. An older record without one stays
-    /// unknown. The transcript index marks only off-path entries.
-    pub fn message_commit_and_path(&self, id: &MessageId) -> Result<(Option<u64>, Option<bool>)> {
         let conn = self.conn()?;
         let id = crate::chain_names::resolved_message(conn, id)?;
-        match conn.maybe(&MessageCommit::OF_MESSAGE, [id.to_string()])? {
-            Some(commit) => Ok((
-                version_commit(conn, commit.pk, &commit.version_hash)?,
-                commit.on_active_path,
-            )),
-            None => Ok((None, None)),
-        }
+        let Some(source) = conn.maybe(&SessionMessageSource::OF_MESSAGE, [id.to_string()])? else {
+            return Ok(None);
+        };
+        version_commit(conn, source.pk, &source.version_hash)
     }
 
     /// Visit messages in reading order, decoding only the current message's
@@ -1781,6 +1830,7 @@ impl Reader<'_> {
             };
             original.blocks = blocks;
             let parse = MessageParse {
+                owner: session.clone(),
                 blocks: crate::ordered_blocks::selection(
                     self.conn()?,
                     pk.0,
@@ -2257,7 +2307,6 @@ impl StoredRecords {
 pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
     check.row::<ReadPosition>();
     check.row::<SessionMessageSource>();
-    check.row::<MessageCommit>();
     check.row::<ShownHeader>();
     check.row::<MessageRow>();
     check.row::<NamedCount>();

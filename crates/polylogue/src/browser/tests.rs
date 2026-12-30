@@ -599,6 +599,20 @@ fn a_import_job_runs_through_the_daemon_and_survives_an_extension_restart() {
         FailureKind::Conflict
     );
     import_job_report(&host, &id, "ext-1", verified(next, "workspace-a")).unwrap();
+    // A failed item, a missing item and a double count must all leave
+    // this same verified claim available for the corrected report.
+    for (unchanged, failed) in [(37, 1), (37, 0), (39, 0), (38, 1)] {
+        let mut partial = finished.clone();
+        partial["counts"]["unchanged"] = json!(unchanged);
+        partial["counts"]["failed"] = json!(failed);
+        assert_eq!(
+            import_job_report(&host, &id, "ext-1", partial)
+                .unwrap_err()
+                .kind,
+            FailureKind::BadRequest
+        );
+        check("ext-1", next).unwrap();
+    }
     let done = import_job_report(&host, &id, "ext-1", finished).unwrap();
     assert_eq!(done["job"]["status"], "finished");
     let listed = call(&host, "rows", json!({"selection":"import_jobs"})).unwrap();

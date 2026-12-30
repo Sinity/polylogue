@@ -775,6 +775,7 @@ impl SessionReading {
         )?;
         Ok(SessionCut {
             reading: self,
+            meter: Default::default(),
             shown,
         })
     }
@@ -784,6 +785,7 @@ impl SessionReading {
 /// selected rows and streams use that same reader for every record.
 pub(super) struct SessionCut<'r> {
     reading: &'r SessionReading,
+    meter: std::cell::Cell<Option<lay_out::MeterPrefix>>,
     shown: ShownEntries<'r, 'r>,
 }
 

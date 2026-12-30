@@ -627,6 +627,8 @@ fn a_new_index_serves_before_an_already_prepared_rollout_commits() {
     fault::release();
     served
         .expect("selection waited for the prepared rollout")
+        .unwrap()
+        .sync
         .unwrap();
     assert_ne!(selected, before);
     let session = polylogue_model::SessionId::parse("codex:race-native").unwrap();

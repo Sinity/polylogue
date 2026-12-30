@@ -102,9 +102,14 @@ fn sparse_clearings_leave_the_same_entries_and_token_sum_as_the_model() {
         .unwrap();
         world.events.push(clear);
     }
+    for i in 4..16 {
+        rows.extend(bash("clear", i, i64::from(i) * 4, "date", true, "today"));
+    }
     world.write("clear", rows);
     let pool = world.reads().unwrap();
-    let reader = pool.reader().unwrap();
+    use polylogue_store::read::limit::ReadLimit;
+    let limit = ReadLimit::without_deadline(world.archive.stop().child()).with_statement_costs();
+    let reader = limit.scope(|| pool.reader()).unwrap();
     let scope = Scope {
         session: sid("clear"),
         logical: false,
@@ -152,7 +157,72 @@ fn sparse_clearings_leave_the_same_entries_and_token_sum_as_the_model() {
         .map(|pos| entries[pos.entry].tokens_full)
         .sum();
     assert_eq!(
-        context_meter(&reader, &composed, 0, last, &entries[last]).unwrap(),
+        context_meter(
+            &reader,
+            &composed,
+            0,
+            last,
+            &entries[last],
+            &Default::default()
+        )
+        .unwrap(),
         ContextMeter::Estimated(total)
     );
+
+    let headers: Vec<_> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            entry.written_by == polylogue_model::WrittenBy::Model && entry.kind == EntryKind::Header
+        })
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(headers.len(), 14);
+    let statements = || limit.statement_costs().iter().map(|s| s.runs).sum::<u64>();
+    limit.scope(|| {
+        let measure = |reuse: bool| {
+            let previous = std::cell::Cell::new(None);
+            let start = statements();
+            for &at in headers.iter().chain(headers.iter().rev()) {
+                if !reuse {
+                    previous.set(None);
+                }
+                let expected = context_at(
+                    &composed.parts,
+                    |_| &entries,
+                    CompositionPlace { part: 0, entry: at },
+                );
+                let tokens: u64 = expected
+                    .members
+                    .iter()
+                    .map(|p| entries[p.entry].tokens_full)
+                    .sum();
+                let meter =
+                    context_meter(&reader, &composed, 0, at, &entries[at], &previous).unwrap();
+                assert_eq!(
+                    meter,
+                    if tokens == 0 {
+                        ContextMeter::Unknown
+                    } else {
+                        ContextMeter::Estimated(tokens)
+                    }
+                );
+            }
+            statements() - start
+        };
+        let independent = measure(false);
+        let shared = measure(true);
+        assert!(shared < independent / 2, "{shared} vs {independent}");
+        eprintln!(
+            "meter statements across both directions: {independent} independent, {shared} shared"
+        );
+        let mut reported = entries[last].clone();
+        reported.context_tokens = Some(42);
+        let before = statements();
+        assert_eq!(
+            context_meter(&reader, &composed, 0, last, &reported, &Default::default()).unwrap(),
+            ContextMeter::Reported(42)
+        );
+        assert_eq!(statements(), before);
+    });
 }
