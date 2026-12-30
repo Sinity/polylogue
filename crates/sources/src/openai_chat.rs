@@ -125,9 +125,11 @@ impl ExportParser for OpenAiChat {
             .metadata
             .take()
             .ok_or("chat metadata not scanned")?;
-        crate::parse::ParseStep::begin_with(Records::default(), length, |sink| {
+        crate::parse::ParseStep::read(0..length, Records::default(), |sink| {
             self.start_session(&doc, &fallback, sink);
+            Ok(())
         })
+        .map(Some)
     }
     fn item(
         &mut self,

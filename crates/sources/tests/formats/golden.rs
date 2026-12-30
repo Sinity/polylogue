@@ -341,6 +341,19 @@ fn empty_exports_account_for_their_header_once() {
         assert!(step.output.messages.is_empty());
         assert_eq!(step.counts.skipped.values().sum::<u64>(), skipped);
         assert_eq!(step.counts.unreadable.values().sum::<u64>(), unreadable);
+
+        // An empty staged item is different from an export with no items.
+        let mut state = polylogue_sources::export::MemoryState::default();
+        let error =
+            polylogue_sources::export::parse_item(&mut *parser, b"", 7..7, &mut state).unwrap_err();
+        assert_eq!(
+            error, "EOF while parsing a value at line 1 column 0",
+            "{origin}"
+        );
+        let refused = polylogue_sources::export::unreadable_item(error, 7..7);
+        assert_eq!((refused.start, refused.consumed), (7, 7));
+        assert_eq!(refused.output, polylogue_sources::Output::default());
+        assert_eq!(refused.counts.unreadable.values().sum::<u64>(), 1);
         assert_eq!(parser.begin(0, None).err().as_deref(), Some(missing));
     }
 }

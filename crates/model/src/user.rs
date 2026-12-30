@@ -4,6 +4,7 @@
 use crate::{DeliveryOutcome, Timestamp, authorship::Authorship};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Trusted host and wall-clock inputs captured by the binary. Authored writes
@@ -442,8 +443,18 @@ impl UserWrite {
     }
 
     /// The caller's content, without data resolved when the write runs.
-    pub fn intent(&self) -> Self {
-        let mut intent = match self {
+    /// Borrow unchanged writes and omit resolved query targets before copying.
+    pub fn intent(&self) -> Cow<'_, Self> {
+        Cow::Owned(match self {
+            Self::AssertQuery {
+                query,
+                annotation,
+                resolved,
+            } if !resolved.is_empty() => Self::AssertQuery {
+                query: query.clone(),
+                annotation: annotation.clone(),
+                resolved: Vec::new(),
+            },
             Self::ResolveLine {
                 request, session, ..
             } => Self::ResolveLine {
@@ -477,12 +488,8 @@ impl UserWrite {
                     Self::Delivered(delivery)
                 }
             }
-            _ => self.clone(),
-        };
-        if let Self::AssertQuery { resolved, .. } = &mut intent {
-            resolved.clear();
-        }
-        intent
+            _ => return Cow::Borrowed(self),
+        })
     }
 }
 

@@ -58,17 +58,19 @@ impl WriteResult {
         let UserWrite::ReviseAnnotations { bases, .. } = &request.write else {
             return None;
         };
+        let revised: std::collections::BTreeSet<_> = effect
+            .annotations
+            .iter()
+            .flat_map(|fact| &fact.links)
+            .filter(|link| link.role == polylogue_model::annotation::LinkRole::Revises)
+            .filter_map(|link| match &link.reference {
+                polylogue_model::Reference::Annotation(base) => Some(base),
+                _ => None,
+            })
+            .collect();
         let unrevised = bases
             .iter()
-            .filter(|base| {
-                let base = polylogue_model::Reference::Annotation((*base).clone());
-                !effect.annotations.iter().any(|fact| {
-                    fact.links.iter().any(|link| {
-                        link.role == polylogue_model::annotation::LinkRole::Revises
-                            && link.reference == base
-                    })
-                })
-            })
+            .filter(|base| !revised.contains(base))
             .cloned()
             .collect();
         Some(unrevised)

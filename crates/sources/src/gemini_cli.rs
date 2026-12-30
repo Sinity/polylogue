@@ -228,11 +228,13 @@ impl ExportParser for GeminiCli {
                 .ok_or("session metadata not scanned")?;
             (Some(doc), SessionFieldRanges::default(), Records::default())
         };
-        crate::parse::ParseStep::begin_with(records, length, |sink| {
+        crate::parse::ParseStep::read(0..length, records, |sink| {
             if let Some(doc) = doc {
                 self.start_session(&doc, stated, sink);
             }
+            Ok(())
         })
+        .map(Some)
     }
     fn item(
         &mut self,
