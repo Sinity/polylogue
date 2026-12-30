@@ -269,7 +269,9 @@ impl Family<'_> {
         }
         if let Some(out) = std::env::var_os(OUT) {
             let expected: Vec<_> = controls.iter().map(|control| control.name).collect();
-            report.write(&PathBuf::from(out), &expected, &rejected, &accepted);
+            report
+                .write(&PathBuf::from(out), &expected, &rejected, &accepted)
+                .unwrap_or_else(|e| panic!("cannot write growth figures for {}: {e}", self.name));
         }
         println!("{report}");
         for (name, reason) in &rejected {

@@ -227,6 +227,10 @@ the SQLite counters or the thread clocks.
 
 The control baseline and the requested series share one observation per
 size. A missing answer, cost or rejected control disqualifies a result.
+Each family writes one report per run. A duplicate family name fails the
+run and preserves the first report. For example, `the_files_of_one_session_or_directory`
+measures `session:`, `session.id:` and `path:` separately as `query.files-session`,
+`query.files-session-id` and `query.files-path`.
 Each result names the test executable and its BLAKE3 digest. Replicates
 on each side of a comparison must use one build. The requested sizes,
 answer counts, measured costs and named controls must agree across sides.

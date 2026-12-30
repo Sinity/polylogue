@@ -334,11 +334,6 @@ fn check_files(
 
 #[test]
 fn the_files_of_one_session_or_directory() {
-    let family = Family {
-        name: "query.files",
-        size: "sessions in the archive",
-        costs: &[(STEPS, Growth::Constant)],
-    };
     const ONE: &str = "files where session:test:many-3";
     // The condition stands on the rows as well, so the answer stays right
     // when every call of the archive is grouped first.
@@ -348,12 +343,20 @@ fn the_files_of_one_session_or_directory() {
         statement.replace_range(start..end, "");
     };
     // `session:` names the session, a related field its row, a path the calls.
-    for selection in [
-        ONE,
-        "files where session.id:test:many-3",
-        "files where path:\"/synthetic/3/\"",
+    for (name, selection) in [
+        ("query.files-session", ONE),
+        (
+            "query.files-session-id",
+            "files where session.id:test:many-3",
+        ),
+        ("query.files-path", "files where path:\"/synthetic/3/\""),
     ] {
-        family.check(
+        Family {
+            name,
+            size: "sessions in the archive",
+            costs: &[(STEPS, Growth::Constant)],
+        }
+        .check(
             |size, work| check_files(size, work, selection, |_| {}),
             &[
                 Control {
