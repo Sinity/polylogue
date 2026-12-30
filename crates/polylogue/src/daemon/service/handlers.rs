@@ -54,7 +54,11 @@ impl Operation for RebuildIndex {
             return Ok(loop_stopped());
         }
         match result.recv() {
-            Ok(Ok(position)) => Ok(Answer::ok(position)),
+            Ok(Ok(selected)) => Ok(match selected.sync {
+                Ok(()) => Answer::ok(selected.through),
+                Err(error) => Answer::error_after(selected.through, Failure::store(&error).error)
+                    .with_note("The new index is serving. Directory sync failed, so its selection may not survive a crash."),
+            }),
             Ok(Err(polylogue_engine::EngineError::Store(error))) => Ok(store_error(&error)),
             Ok(Err(failure)) => Ok(error(polylogue_model::Code::Io, failure)),
             Err(_) => Ok(loop_stopped()),

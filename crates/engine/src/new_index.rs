@@ -21,7 +21,15 @@ use std::sync::{
     mpsc::{self, SyncSender},
 };
 
-type Reply = SyncSender<Result<Position, EngineError>>;
+/// The pointer was replaced. A directory sync error affects crash
+/// durability, never which index the running service must use.
+#[derive(Debug)]
+pub struct SelectedIndex {
+    pub through: Position,
+    pub sync: polylogue_store::Result<()>,
+}
+
+type Reply = SyncSender<Result<SelectedIndex, EngineError>>;
 
 /// Of the bytes not parsed when a replacement is begun, the serving index
 /// parses one in this many itself.
@@ -100,7 +108,7 @@ impl NewIndex {
         }
     }
 
-    fn answer(&mut self, result: Result<Position, EngineError>) {
+    fn answer(&mut self, result: Result<SelectedIndex, EngineError>) {
         if let Some(reply) = self.reply.take() {
             // The requester can disconnect while the rebuild is settling.
             reply.send(result).ok();
@@ -109,7 +117,7 @@ impl NewIndex {
 
     /// A moved cut releases the dispatch freeze. The next step observes
     /// the delta through ordinary catch-up before choosing a fresh target.
-    fn step(&mut self, engine: &mut Engine) -> Result<Option<Position>, EngineError> {
+    fn step(&mut self, engine: &mut Engine) -> Result<Option<SelectedIndex>, EngineError> {
         if let Some(parent) = &self.parent {
             parent.check()?;
         }
@@ -188,8 +196,7 @@ impl NewIndex {
             .serve(engine.writer.sender(), Arc::clone(&engine.reads));
         engine.recompute_stage = None;
         engine.recomputing = false;
-        sync?;
-        Ok(Some(through))
+        Ok(Some(SelectedIndex { through, sync }))
     }
 }
 
@@ -320,7 +327,15 @@ impl Engine {
         };
         match index.step(self) {
             Ok(None) => self.new_index = Some(index),
-            Ok(Some(through)) => index.answer(Ok(through)),
+            Ok(Some(selected)) => {
+                if let Err(error) = &selected.sync {
+                    polylogue_store::log!(
+                        warning,
+                        "index: serving the new index, but directory sync failed: {error}"
+                    );
+                }
+                index.answer(Ok(selected));
+            }
             Err(error) => {
                 // A daemon's stop leaves the index to its next start; a
                 // request's own end or a failure gives it up.

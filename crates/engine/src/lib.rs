@@ -24,6 +24,7 @@ mod compressed;
 mod growth;
 mod local_files;
 mod new_index;
+pub use new_index::SelectedIndex;
 mod parse;
 pub use parse::replay_transcript;
 const DEFAULT_CHUNK: u64 = 16 << 20;
@@ -929,7 +930,7 @@ pub enum LoopMsg {
         /// The request that asked: when it is cancelled or its deadline
         /// passes, the build is given up.
         parent: Option<Arc<polylogue_store::writer::ParentLifetime>>,
-        reply: SyncSender<Result<polylogue_store::archive::writer::Position, EngineError>>,
+        reply: SyncSender<Result<SelectedIndex, EngineError>>,
     },
     /// A reader waits for a session that these stored inputs name and the
     /// serving index does not hold.
