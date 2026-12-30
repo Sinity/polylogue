@@ -1807,7 +1807,7 @@ macro_rules! polylogue_field_declarations {
             FeedAfter = sp(
                     Feed,
                     "after",
-                    "changes after the position on a completed feed batch",
+                    "changes after a query read_position.cursor or a completed feed position",
                 )
                 => Rule::NONE.custom(custom::changes_after),
             FeedSessions = sp(

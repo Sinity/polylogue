@@ -11,7 +11,7 @@ pub(crate) struct Changes;
 #[derive(serde::Serialize, serde::Deserialize, command_surface::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ChangesArguments {
-    /// The last fully applied feed position from a complete event
+    /// The position of a fully applied feed batch or the read_position.cursor of the initial query
     after: Option<String>,
 }
 

@@ -264,6 +264,7 @@ Every surface returns the shared typed reply: `outcome`, a `value` on success or
 }
 ```
 
+- `read_position.cursor` is the [change feed](operations.md#the-change-feed) position of the same snapshot as the numeric fields. Use it with `feed where after:POSITION` or `dev feed --after POSITION` to see later changes. It includes the authored commit identity when that counter is nonzero. A plain read position with a nonzero authored counter cannot establish the same history, so it replays the authored side.
 - The document carries no outcome of its own: the reply's outcome ([terminal.md](terminal.md#output)) says `ok`, `empty` or `degraded`, and a measurement is the document with `measure` and `data` in place of the row fields. Errors are `{"outcome":"error","error":{…}}`. `positions` is filled only for cross-system replies ([primary-mode.md](primary-mode.md#cross-system-queries)).
 - `origin:` takes the daemon's declared origins. An unknown value is refused with the known origins nearest first. The diagnostic for `near:` points to `similar:`; an unknown measurement is refused with the available measurements.
 - `empty` comes only from a read that succeeded and matched nothing; a failure never produces `empty`. A paged reading with no matching rows says "no rows matched" and exits 1, as a streaming reading does.

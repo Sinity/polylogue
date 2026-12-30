@@ -244,8 +244,19 @@ fn ordinary_session_reads_keep_message_and_span_revisions_at_two_positions() {
             "span-original",
             note("original span note", &[span]),
         );
-        let first = d.daemon.reads.reader().unwrap().read_position().unwrap();
-        let original_call = historical_call(target, &first, 100000, view);
+        let cursor = crate::daemon::query::read_position(&d.daemon.reads.reader().unwrap())
+            .unwrap()
+            .cursor;
+        let mut checkpoint = polylogue_model::FeedPosition::parse(&cursor).unwrap();
+        let first = checkpoint.read.clone();
+        let original_call = historical_call(target, &cursor, 100000, view);
+        let identity = checkpoint.authored_identity.as_mut().unwrap();
+        let replacement = if identity.starts_with('0') { "1" } else { "0" };
+        identity.replace_range(..1, replacement);
+        let mismatch = crate::test_answers::refusal(
+            historical_call(target, &checkpoint, 100000, view).answer(&d.daemon),
+        );
+        assert_eq!(mismatch.code.as_deref(), Some("bad_request"));
         let original = crate::test_answers::read(original_call.clone().answer(&d.daemon));
         let original_notes = annotations(&original, "claude-code:u1");
         assert_eq!(

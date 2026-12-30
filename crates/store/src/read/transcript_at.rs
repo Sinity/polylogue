@@ -57,6 +57,7 @@ impl Reader<'_> {
         let (time, commit) = match at {
             ReadAt::Time(at) => (Some(at.unix_ms()), None),
             ReadAt::Position(at) => (None, Some(at.inputs)),
+            ReadAt::Checkpoint(at) => (None, Some(at.read.inputs)),
             ReadAt::TimeExpression(_) => {
                 return Err(StoreError::internal("unresolved capture time"));
             }
