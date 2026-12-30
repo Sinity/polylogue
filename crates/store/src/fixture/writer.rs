@@ -1043,12 +1043,18 @@ impl WriterArchive {
             .prepare(
                 "SELECT p.session_id, p.message_id, p.apart, expected FROM (
                    SELECT p.pk,
-                     CASE WHEN m.pk IS NULL THEN 2
-                          WHEN m.session_pk IS NOT shown.pk THEN 2
+                     CASE WHEN m.pk IS NULL THEN 1
+                          WHEN m.session_pk IS NOT shown.pk THEN
+                            CASE WHEN m.parent_id IS NOT NULL AND m.copy_of IS NULL
+                              AND owner.id=coalesce(b.session_id,donor.session_id) THEN 2 ELSE 1 END
                           WHEN p.hash <> selected.hash THEN 1 END AS expected
                    FROM message_parse p
                    LEFT JOIN message m ON m.pk=p.message_pk
                    LEFT JOIN message_parse selected ON selected.pk=m.statement_pk
+                   LEFT JOIN session owner ON owner.pk=m.session_pk
+                   LEFT JOIN message_route r ON r.message_pk=m.pk AND r.field_group='parent'
+                   LEFT JOIN message_parse donor ON donor.pk=coalesce(r.statement_pk,m.statement_pk)
+                   LEFT JOIN session_binding b ON b.alias=donor.session_id
                    LEFT JOIN session shown ON shown.id=coalesce(
                      (SELECT b.session_id FROM session_binding b WHERE b.alias=p.session_id),
                      p.session_id)

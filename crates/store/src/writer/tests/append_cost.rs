@@ -6,6 +6,25 @@ use super::{Change, Route};
 use crate::fixture::writer::{WriterArchive, call, event, link, message, prose};
 use polylogue_model::{Block, LinkKind, Message, MessageId, Role};
 
+/// A new endpoint, without a parent edge, can unlock a foreign claim
+/// but cannot settle a disagreement between two local statements.
+#[test]
+fn a_parentless_append_leaves_local_disagreements_alone() {
+    use crate::fixture::writer::sid;
+    use polylogue_model::{Session, SessionKind};
+
+    let mut w = WriterArchive::new();
+    w.write("s", prose("s", 0, 1000, "first account"));
+    w.write_from(
+        "other",
+        Session::new(sid("s"), SessionKind::Main),
+        prose("s", 0, 1000, "second account"),
+    );
+    let before = crate::writer::facts().messages;
+    w.write("s", prose("s", 1, 2000, "one more"));
+    assert_eq!(crate::writer::facts().messages - before, 1);
+}
+
 /// Counts every row inserted, updated or deleted in index.db's regular
 /// tables from here on, through triggers on each table. The key tables of
 /// [`crate::row_keys`] are left out: they are merged in rounds between

@@ -559,3 +559,69 @@ fn an_index_from_before_the_status_totals_is_kept_and_counts_at_once() {
     archive.write("watched", prose("watched", 1, T0 + 1, "another"));
     assert_eq!(status(&archive), (vec![task(3, 2), plan], vec![30.0]));
 }
+
+/// A file that states two messages under the same foreign parent can lend
+/// it only to the message without a local parent. The endpoint arrives
+/// after the upgrade, then the owner drops its other claim.
+#[test]
+fn existing_shared_messages_keep_their_parent_dependencies_on_upgrade() {
+    use crate::fixture::writer::{WriterArchive, prose, sid};
+    use polylogue_model::{Session, SessionKind};
+
+    let mut w = WriterArchive::new();
+    let local = prose("s", 0, 1000, "local").remove(0);
+    let foreign = prose("r", 0, 1100, "foreign").remove(0);
+    let mut first = prose("s", 1, 1200, "first").remove(0);
+    first.parent = Some(local.id.clone());
+    let second = prose("s", 2, 1300, "second").remove(0);
+    w.write("s", vec![local, first.clone(), second.clone()]);
+    let other = || Session::new(sid("r"), SessionKind::Subagent);
+    let mut shared = vec![first.clone(), second];
+    for message in &mut shared {
+        message.session = sid("r");
+        message.parent = Some(foreign.id.clone());
+    }
+    w.write_session(other(), shared);
+    let claims = |w: &WriterArchive| {
+        w.rows(
+            "SELECT p.apart,m.parent_id FROM message_parse p JOIN message m ON m.pk=p.message_pk
+         WHERE p.session_id='claude-code:r' AND p.message_id GLOB 'claude-code:s-*' ORDER BY m.id",
+        )
+    };
+    let before = claims(&w);
+    assert_eq!(before[0]["apart"], 2);
+    assert_eq!(before[1]["apart"], 1);
+    assert!(before[1]["parent_id"].is_null());
+    let mut w = w.reopen_after(|path| {
+        let conn = crate::archive::open_write(path, 16).unwrap();
+        let stored = crate::meta_get(&conn, "group_versions").unwrap().unwrap();
+        let mut versions = serde_json::from_str(&stored).unwrap();
+        conn.execute(
+            "UPDATE message_parse SET apart=2 WHERE session_id='claude-code:r'",
+            [],
+        )
+        .unwrap();
+        take_back(
+            &conn,
+            &mut versions,
+            "parse",
+            include_str!("index/parse/0008-parent_readers.sql"),
+        );
+    });
+    assert_eq!(claims(&w), before);
+    let pool = w.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    assert_eq!(
+        reader.shown_elsewhere(&sid("r")).unwrap().0,
+        vec![(sid("s"), 2)]
+    );
+    drop(reader);
+    drop(pool);
+    w.write_session(other(), vec![foreign.clone()]);
+    let now = claims(&w);
+    assert_eq!(now[0], before[0]);
+    assert_eq!(now[1]["parent_id"], foreign.id.to_string());
+    first.parent = None;
+    w.write_snapshot_at("s", 1, vec![first]);
+    assert_eq!(claims(&w)[0], now[1]);
+}

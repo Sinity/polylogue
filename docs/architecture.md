@@ -480,7 +480,14 @@ store's module documentation, not of this page.
   follows the keys they affect and their dependencies, including alias and
   parent lookups and readers in other sessions, and reuses a result whose
   inputs and rules still agree. Where a smaller scope cannot be proved, it
-  composes the whole session.
+  composes the whole session. A shared message whose owner supplies a
+  parent cannot borrow one from another session. Appending a prompt in
+  that other session therefore leaves this message alone. The statement
+  still counts toward the messages shown elsewhere. A change to the
+  message itself, including removal of its local parent claim, chooses
+  its sources and records its dependencies again. When another message
+  could affect a borrowed parent, the writer checks the parent and its
+  credited source before restarting the owner's summaries.
 - **Every way of building uses the same rules.** The model chooses message
   placement, field sources and the selected document, event or link
   statement from the statements it is given; the store supplies the

@@ -26,10 +26,50 @@ impl CompositionWork<'_, '_> {
         match self.shown_rows(shown)? {
             Ok(rows) => {
                 let resolved = self.reducer.resolve(shown)?;
+                if self.parent_checks.contains(shown) && self.same_parent(&rows, &resolved)? {
+                    self.composed += 1;
+                    return Ok(Vec::new());
+                }
                 self.write_message(resolved, rows, fresh)
             }
             Err(origin) => self.compose_message(&origin, fresh),
         }
+    }
+
+    /// If only another message's membership or edges changed, the only
+    /// possible difference is this message's parent and its field credit.
+    /// Publishing an unchanged row would restart the owner's summaries
+    /// there. Keep moves and conversation copies on the full path.
+    fn same_parent(&self, rows: &ShownRows, resolved: &ResolvedMessage) -> Result<bool> {
+        let (Some((pk, _)), [row]) = (rows.row, resolved.rows.as_slice()) else {
+            return Ok(false);
+        };
+        if row.copy
+            || !rows.copies.is_empty()
+            || resolved
+                .standing
+                .iter()
+                .any(|member| member.row != Some(0) || member.was != (Some(pk), member.apart))
+        {
+            return Ok(false);
+        }
+        let donor = row
+            .groups
+            .iter()
+            .find(|(group, _)| *group == FieldGroup::Parent.as_str())
+            .map(|(_, pk)| *pk);
+        Ok(self
+            .context
+            .tx
+            .prepare_cached(
+                "SELECT m.parent_id IS ?2 AND r.statement_pk IS ?3 AND s.id=?4
+             FROM message m JOIN session s ON s.pk=m.session_pk
+             LEFT JOIN message_route r ON r.message_pk=m.pk AND r.field_group='parent'
+             WHERE m.pk=?1",
+            )?
+            .query_row(params![pk, row.message.parent, donor, row.session], |r| {
+                r.get(0)
+            })?)
     }
 
     /// The rows `shown` has now. A conversation's own message is composed

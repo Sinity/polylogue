@@ -462,6 +462,9 @@ struct CompositionWork<'a, 'c> {
     input_chains: HashMap<i64, Vec<i64>>,
     /// Texts a cleared block named; those nothing names any more leave.
     released_texts: BTreeSet<i64>,
+    /// IDs reached solely by another message's membership or parent edges.
+    /// Their own statements have not changed.
+    parent_checks: BTreeSet<String>,
     /// Shown IDs whose statement membership moved during composition.
     displaced: Vec<String>,
     /// Messages composed, and shown message rows changed.
@@ -592,6 +595,7 @@ impl<'a, 'c> CompositionWork<'a, 'c> {
             new_events: Vec::new(),
             input_chains: HashMap::new(),
             released_texts: BTreeSet::new(),
+            parent_checks: BTreeSet::new(),
             displaced: Vec::new(),
             composed: 0,
             written: 0,
@@ -736,12 +740,8 @@ impl<'c> CompositionWork<'_, 'c> {
             *work = (*work).max(scope);
         }
         for session in &whole_sessions {
-            scopes.insert(session.clone(), MessageScope::Whole);
-        }
-        for (session, scope) in scopes {
-            self.name_stated_messages(&session, scope, &mut message_ids)?;
-        }
-        for session in &whole_sessions {
+            scopes.remove(session);
+            self.name_stated_messages(session, MessageScope::Whole, &mut message_ids)?;
             if let Some(pk) = self.session_pk(session)? {
                 messages::visit_shown_keys(tx, pk, |shown, source| {
                     if let Some((id, stated)) = source {
@@ -753,6 +753,11 @@ impl<'c> CompositionWork<'_, 'c> {
                     Ok(())
                 })?;
             }
+        }
+        // Schedule parent readers last. A directly changed statement or a
+        // change to a whole session must always invalidate the summary.
+        for (session, scope) in scopes {
+            self.name_stated_messages(&session, scope, &mut message_ids)?;
         }
         let whole_sessions: Vec<String> = whole_sessions.into_iter().collect();
         let mut session_work: BTreeSet<String> = whole_sessions.iter().cloned().collect();
@@ -820,17 +825,29 @@ impl<'c> CompositionWork<'_, 'c> {
         scope: MessageScope,
         messages: &mut BTreeMap<String, ChangedMessage>,
     ) -> Result<()> {
+        let own = if scope == MessageScope::Membership {
+            self.session_pk(session)?
+        } else {
+            None
+        };
         let stated = self.reducer.ids.stated(session)?;
         let renamed = stated.iter().any(|name| name != session);
         for name in stated {
-            messages::visit_stated_keys(self.context.tx, &name, scope, |id, place| {
+            messages::visit_stated_keys(self.context.tx, &name, scope, own, |id, place| {
                 let change = ChangedMessage { place: Some(place) };
-                if renamed {
-                    let shown = self.reducer.ids.named_in(session, id)?;
-                    messages.entry(shown).or_default().merge(change);
-                } else if let Some(work) = messages.get_mut(id) {
+                let shown;
+                let id = if renamed {
+                    shown = self.reducer.ids.named_in(session, id)?;
+                    shown.as_str()
+                } else {
+                    id
+                };
+                if let Some(work) = messages.get_mut(id) {
                     work.merge(change);
                 } else {
+                    if scope != MessageScope::Whole {
+                        self.parent_checks.insert(id.to_owned());
+                    }
                     messages.insert(id.to_owned(), change);
                 }
                 Ok(())

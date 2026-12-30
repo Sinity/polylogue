@@ -461,29 +461,45 @@ fn chained(from: u64, to: u64) -> Vec<Message> {
 
 const SHARED: u64 = 5;
 
+// Keep one real cross-session parent lookup even in a long chain. The main
+// session wins placement but omits the second prompt's parent. Every other
+// session can supply it. The length and fan-out families therefore exercise
+// both a borrowed parent and the owner's unambiguous parents.
+fn origin(shared: u64) -> Vec<Message> {
+    let mut messages = chained(0, shared);
+    messages[1].parent = None;
+    messages
+}
+
+fn reply(n: u64) -> polylogue_model::Session {
+    polylogue_model::Session::new(
+        crate::fixture::writer::sid(&format!("r{n}")),
+        polylogue_model::SessionKind::Subagent,
+    )
+}
+
 /// The session `r{n}`, which goes on from the shared prompts: its file states
 /// them as its own, then one more.
-fn sharing(n: u64) -> (polylogue_model::Session, Vec<Message>) {
+fn sharing(n: u64, shared: u64) -> (polylogue_model::Session, Vec<Message>) {
     let name = format!("r{n}");
-    let id = crate::fixture::writer::sid(&name);
+    let session = reply(n);
     let mut own = prose(&name, 0, 500_000 + n as i64, "its own question");
-    own[0].parent = Some(MessageId::parse(&format!("claude-code:s-p{}", SHARED - 1)).unwrap());
-    let mut messages: Vec<_> = chained(0, SHARED).into_iter().chain(own).collect();
+    own[0].parent = Some(MessageId::parse(&format!("claude-code:s-p{}", shared - 1)).unwrap());
+    let mut messages: Vec<_> = chained(0, shared).into_iter().chain(own).collect();
     for message in &mut messages {
-        message.session = id.clone();
+        message.session = session.id.clone();
     }
-    let session = polylogue_model::Session::new(id, polylogue_model::SessionKind::Main);
     (session, messages)
 }
 
 /// An archive where `size` sessions state the prompts of `s`, read by a
 /// writer that has only just started.
-fn shared_by(size: u64) -> WriterArchive {
+fn shared_by(size: u64, shared: u64) -> WriterArchive {
     crate::activity::enable_writer_profile();
     let mut w = WriterArchive::new();
-    w.write("s", chained(0, SHARED));
+    w.write("s", origin(shared));
     // Together: the fixture checks the whole index after each write.
-    w.write_many((0..size).map(sharing).collect());
+    w.write_many((0..size).map(|n| sharing(n, shared)).collect());
     w.writer.summarize().unwrap();
     w.restart();
     w
@@ -496,46 +512,154 @@ const SHARED_COSTS: &[(&str, Growth)] = &[
 ];
 
 /// Many sessions state the same messages, and no file says where it has them
-/// from. One of the sessions goes on: its prompt composes them all again, and
-/// each asks which of those sessions state its parent. Each shared message is
-/// shown once, so the session reads only its own (docs/sessions.md).
+/// from. One shared prompt borrows a parent, so composition still has to
+/// ask which sessions state that parent. Each shared message is shown once
+/// (docs/sessions.md).
 #[test]
 fn a_prompt_after_messages_that_many_sessions_state() {
-    let run = |size: u64, work: &mut Work, prompts: u64| {
-        let mut w = shared_by(size);
-        let mut before = "claude-code:r0-p0".to_owned();
-        let mut said = vec![before.clone()];
+    let run = |size: u64, work: &mut Work, per_statement: bool| {
+        let mut w = shared_by(size, SHARED);
         count(&mut w, work, |w| {
-            for n in 1..=prompts {
-                let at = 600_000 + n as i64;
-                let mut next = prose("r0", u32::try_from(n).unwrap(), at, "one more question");
-                next[0].parent = Some(MessageId::parse(&before).unwrap());
-                before = next[0].id.to_string();
-                said.push(before.clone());
-                w.write_underived("r0", next);
-            }
+            w.write_from_underived("input-r0", reply(0), another_question())
         });
+        if per_statement {
+            // The former lookup, once for each session offering a parent
+            // instead of one set of sessions for the parent ID.
+            let conn = crate::archive::open_read(&w.archive.index_db()).unwrap();
+            let mut query = conn
+                .prepare(
+                    "SELECT EXISTS(SELECT 1 FROM message_parse
+                     WHERE message_id=?1 AND session_id=?2)",
+                )
+                .unwrap();
+            work.measure(|| {
+                for n in 0..size {
+                    let present: bool = query
+                        .query_row(["claude-code:s-p0", &format!("claude-code:r{n}")], |row| {
+                            row.get(0)
+                        })
+                        .unwrap();
+                    assert!(present);
+                }
+            });
+            work.count(
+                STEPS,
+                u64::try_from(query.get_status(rusqlite::StatementStatus::VmStep)).unwrap(),
+            );
+        }
         let read: Vec<_> = transcript(&w, "r0").into_iter().map(|(id, _)| id).collect();
-        work.answer(&read, &said);
+        work.answer(&read, &vec!["claude-code:r0-p0", "claude-code:r0-p1"]);
         let shared = w.rows("SELECT id FROM message WHERE id GLOB 'claude-code:s-p*' ORDER BY id");
         let once: Vec<_> = (0..SHARED)
             .map(|n| json!({"id": format!("claude-code:s-p{n}")}))
             .collect();
         work.answer(&shared, &once);
+        work.answer(
+            &w.rows("SELECT parent_id FROM message WHERE id='claude-code:s-p1'"),
+            &vec![json!({"parent_id": "claude-code:s-p0"})],
+        );
     };
-    Family {
-        name: "writer.shared-messages",
-        size: "sessions that state them",
-        costs: SHARED_COSTS,
-    }
-    .check(
-        |size, work| run(size, work, 1),
+    FAN_OUT.check(
+        |size, work| run(size, work, false),
         &[Control {
-            name: "one prompt for every tenth session",
+            name: "ask whether the parent is present once per statement",
             fails: Fails::Grows(STEPS),
-            run: &|size, work| run(size, work, size / 10),
+            run: &|size, work| run(size, work, true),
         }],
     );
+}
+
+const FAN_OUT: Family<'static> = Family {
+    name: "writer.shared-messages",
+    size: "sessions that state them",
+    costs: SHARED_COSTS,
+};
+
+fn another_question() -> Vec<Message> {
+    let mut next = prose("r0", 1, 600_001, "one more question");
+    next[0].parent = Some(MessageId::parse("claude-code:r0-p0").unwrap());
+    next
+}
+
+fn shared_append(sessions: u64, shared: u64, work: &mut Work, revisit: bool) {
+    let mut w = shared_by(sessions, shared);
+    if revisit {
+        rusqlite::Connection::open(w.archive.index_db())
+            .unwrap()
+            .execute(
+                "UPDATE message_parse SET apart=1 WHERE session_id='claude-code:r0' AND apart=2",
+                [],
+            )
+            .unwrap();
+    }
+    count(&mut w, work, |w| {
+        w.write_from_underived("input-r0", reply(0), another_question())
+    });
+    // Build the same transcripts without exposing any intermediate
+    // projections. Compare the full messages, including parent and order.
+    let mut fresh = WriterArchive::unread();
+    fresh.write("s", origin(shared));
+    fresh.write_many(
+        (0..sessions)
+            .map(|n| {
+                let (session, mut messages) = sharing(n, shared);
+                if n == 0 {
+                    messages.extend(another_question());
+                }
+                (session, messages)
+            })
+            .collect(),
+    );
+    fresh.writer.index_filled();
+    fresh.writer.summarize().unwrap();
+    let live = w.reads().unwrap();
+    let filled = fresh.reads().unwrap();
+    let a = live.reader().unwrap();
+    let b = filled.reader().unwrap();
+    for name in std::iter::once("s".to_owned()).chain((0..sessions).map(|n| format!("r{n}"))) {
+        let id = crate::fixture::writer::sid(&name);
+        work.answer(
+            &a.messages(&id, true).unwrap(),
+            &b.messages(&id, true).unwrap(),
+        );
+        work.answer(
+            &a.shown_elsewhere(&id).unwrap(),
+            &b.shown_elsewhere(&id).unwrap(),
+        );
+    }
+}
+
+const LENGTH: Family<'static> = Family {
+    name: "writer.shared-prefix-length",
+    size: "messages also stated by other sessions",
+    costs: COSTS,
+};
+
+#[test]
+fn a_prompt_after_a_long_shared_prefix() {
+    LENGTH.check(
+        |size, work| shared_append(6, size, work, false),
+        &[Control {
+            name: "recompose every shared message",
+            fails: Fails::Grows(STEPS),
+            run: &|size, work| shared_append(6, size, work, true),
+        }],
+    );
+}
+
+#[test]
+#[ignore = "large synthetic populations for both axes"]
+fn a_prompt_at_the_limits_of_sharing() {
+    let by_sessions = FAN_OUT.measure(&[10, 100, 1_000, 3_400], |size, work| {
+        shared_append(size, 40, work, false)
+    });
+    println!("{by_sessions}");
+    assert!(by_sessions.problems.is_empty(), "{by_sessions}");
+    let by_length = LENGTH.measure(&[40, 200, 2_000], |size, work| {
+        shared_append(60, size, work, false)
+    });
+    println!("{by_length}");
+    assert!(by_length.problems.is_empty(), "{by_length}");
 }
 
 #[test]

@@ -192,12 +192,16 @@ const SHARED_PIECES: &str = "SELECT content_group,content_start,content_length F
        AND typeof(block_shape)='integer' AND content_length=?3";
 const STATED_KEYS: &str =
     "SELECT message_id,content_group,content_start FROM message_parse WHERE session_id=?1";
-/// The statements of a session that read its parent facts: those whose
-/// message is shown elsewhere or nowhere (`apart` 2) and, for ancestry, those
-/// stating other content than their message's selected statement (1).
+/// Local disagreements can read raw ancestry. Another session's statement
+/// can lend a parent only while the owner supplies none (see resolve_selected).
+/// When only membership changes, local disagreements need no further work:
+/// their raw parent edges have not changed. The shown session can be an
+/// alias of the name on the statement.
 const PARENT_CONSUMERS: &str = "SELECT message_id,content_group,content_start
      FROM message_parse INDEXED BY message_parse_apart
-     WHERE session_id=?1 AND apart IS NOT NULL AND apart>=?2";
+     WHERE session_id=?1 AND apart=1
+       AND (?2 IS NULL OR (SELECT session_pk FROM message
+                            WHERE pk=message_parse.message_pk) IS NOT ?2)";
 /// The statements of a range of keys, as the end of a fill resolves them.
 const STATED_IN_RANGE: &str =
     "SELECT pk,message_id,session_id FROM message_parse WHERE pk BETWEEN ?1 AND ?2 ORDER BY pk";
@@ -298,16 +302,12 @@ pub(super) fn visit_stated_keys(
     conn: &Connection,
     session: &str,
     scope: MessageScope,
+    skip_owner: Option<i64>,
     mut visit: impl FnMut(&str, ContentPlace) -> Result<()>,
 ) -> Result<()> {
-    let reach = if scope == MessageScope::Ancestry {
-        1
-    } else {
-        2
-    };
     let (sql, args) = match scope {
         MessageScope::Whole => (STATED_KEYS, params![session]),
-        _ => (PARENT_CONSUMERS, params![session, reach]),
+        _ => (PARENT_CONSUMERS, params![session, skip_owner]),
     };
     let mut query = conn.prepare_cached(sql)?;
     let mut rows = query.query(args)?;
@@ -2126,7 +2126,22 @@ impl<'c> Reducer<'c> {
                 .map(|(group, source)| (group.as_str(), source.pk))
                 .collect();
             groups.sort_unstable();
-            states.push((members, &reduced.content.hash));
+            // The owner always wins over a borrowed parent, even when
+            // several local statements disagree. Only a change to this
+            // message or its placement can take away that precedence.
+            // A copy may have been placed again after selection.
+            let local_parent = selected.standing.len() > 1
+                && conversation.is_none()
+                && message.parent.is_some()
+                && {
+                    let donor = reduced
+                        .groups
+                        .iter()
+                        .find(|(group, _)| *group == FieldGroup::Parent)
+                        .map_or(reduced.content, |(_, source)| *source);
+                    self.ids.session(&donor.session)? == reduced.session
+                };
+            states.push((members, &reduced.content.hash, local_parent));
             rows.push(ResolvedRow {
                 copy: conversation.is_some(),
                 session: reduced.session,
@@ -2140,13 +2155,14 @@ impl<'c> Reducer<'c> {
             // an input's newer chain supersedes still belongs to that one.
             // A retracted one belongs to none.
             let row = (!selected.retracted[i] && !rows.is_empty())
-                .then(|| states.iter().position(|(members, _)| members.contains(&i)))
+                .then(|| states.iter().position(|(members, ..)| members.contains(&i)))
                 .map(|row| row.unwrap_or(0));
             let apart = match row {
                 Some(row) if rows[row].session == self.ids.session(&statement.session)? => {
                     (statement.hash != *states[row].1).then_some(1)
                 }
-                _ => Some(2),
+                Some(row) if states[row].2 => Some(2),
+                _ => Some(1),
             };
             standing.push(Member {
                 pk: statement.pk,

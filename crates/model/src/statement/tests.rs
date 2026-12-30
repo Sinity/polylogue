@@ -586,7 +586,7 @@ fn the_shown_sessions_statement_gives_the_parent_before_a_copys() {
     let mut copy = content.clone();
     copy.parent = Some(crate::MessageId::parse("claude-code:copy-parent").unwrap());
     let a: &[u8] = &[1; 32];
-    let parses = [
+    let mut parses = vec![
         parse(
             "capture",
             Route::Capture,
@@ -619,7 +619,7 @@ fn the_shown_sessions_statement_gives_the_parent_before_a_copys() {
         &parses,
         None,
         |_, _| Ok(false),
-        |_| Ok(true),
+        |_| panic!("a copy cannot overrule the local parent"),
         |_, _| Ok(false),
         |_, _| unreachable!(),
     )
@@ -627,6 +627,37 @@ fn the_shown_sessions_statement_gives_the_parent_before_a_copys() {
     .unwrap();
     assert_eq!(composed.main, 0);
     assert_eq!(composed.message.parent, own.parent);
+
+    // Even when two local claims compete, only local ancestry matters.
+    let mut earlier = content.clone();
+    earlier.parent = Some(crate::MessageId::parse("claude-code:earlier").unwrap());
+    parses.push(parse(
+        "other",
+        Route::Export,
+        "claude-code:s",
+        None,
+        FinishState::Finished,
+        Some(a),
+        &earlier,
+    ));
+    let mut walked = false;
+    let composed = message::<&str>(
+        &parses,
+        None,
+        |_, _| Ok(false),
+        |_| panic!("a copy cannot decide a local dispute"),
+        |_, _| Ok(false),
+        |session, id| {
+            assert_eq!(session, "claude-code:s");
+            walked = true;
+            graph(&[("claude-code:own-parent", "claude-code:earlier")])(id)
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert!(walked);
+    assert_eq!(composed.message.parent, own.parent);
+    assert!(composed.groups.contains(&(FieldGroup::Parent, 1)));
 }
 
 /// The parents each message states, as `parents_of` gives them.
