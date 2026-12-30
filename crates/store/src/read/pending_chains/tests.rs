@@ -386,7 +386,7 @@ fn pending_chains_preserve_revision_import_and_parser_choices() {
         assert_eq!(listed(&reader, &versions, per_page), all, "{per_page}");
     }
     // Waiting at its stored length, and parsed to its end: nothing pending.
-    let selected = reader.pending_chains_for(&["a"], &versions).unwrap();
+    let selected = reader.pending_chains_for(&["a", "a"], &versions).unwrap();
     assert_eq!(
         selected,
         all.into_iter()
@@ -400,7 +400,9 @@ fn history_work(revisions: usize) -> u64 {
     // step seen as another file at the one path.
     let fixture = WriterArchive::new();
     let chains = revisions / 4;
-    let path = b"/home/op/session.jsonl";
+    // Repeating a deep path at each observation would spill even though
+    // only one path is needed for all these chains.
+    let path = format!("/home/op/{}session.jsonl", "long-component/".repeat(220));
     for number in 1..=revisions as u64 {
         let within = (number - 1) % 4;
         let change = match (number, within) {
@@ -408,7 +410,7 @@ fn history_work(revisions: usize) -> u64 {
             (_, 0) => Change::Rewritten,
             _ => Change::Appended { from: within },
         };
-        let mut observation = at(path, 1, None);
+        let mut observation = at(path.as_bytes(), 1, None);
         if let Some(observation) = &mut observation {
             observation.facts = Some(crate::FileFacts {
                 device: 1,
@@ -437,11 +439,15 @@ fn history_work(revisions: usize) -> u64 {
     }
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
-    let (found, steps) = crate::fixture::steps(reader.conn().unwrap(), |_| {
+    let conn = reader.conn().unwrap();
+    conn.pragma_update(None, "cache_size", -1024).unwrap();
+    crate::memory::take_temp_writes(conn);
+    let (found, steps) = crate::fixture::steps(conn, |_| {
         reader
             .pending_chains_for(&["synthetic"], &versions(&["codex-rollout"]))
             .unwrap()
     });
+    assert_eq!(crate::memory::take_temp_writes(conn), 0);
     let rows: Vec<_> = (1..=chains)
         .rev()
         .map(|k| {
@@ -452,7 +458,7 @@ fn history_work(revisions: usize) -> u64 {
                 (1000 + 4 * (k - 1)) as i64,
                 4,
                 k == chains,
-                ("codex-rollout", Some("/home/op/session.jsonl")),
+                ("codex-rollout", Some(&path)),
                 false,
                 None,
             )

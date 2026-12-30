@@ -336,50 +336,44 @@ impl Reader<'_> {
         let token = self.scope_token();
         let state = crate::parse_state::PLANNED_COLUMNS;
         let sql = format!(
-            "WITH chosen AS MATERIALIZED (SELECT value AS input FROM json_each(?1)),
-             revisions AS MATERIALIZED (
-                 SELECT r.input, r.chain, r.number, r.length, r.kind, r.seen_at
-                 FROM chosen CROSS JOIN inputs.revision r ON r.input = chosen.input
+            "WITH chosen AS MATERIALIZED (
+                 SELECT min(key) AS slot, value AS input FROM json_each(?1) GROUP BY value
              ),
-             observations AS MATERIALIZED (
-                 SELECT o.input, o.path_bytes, o.id,
-                     o.seen_at
-                 FROM chosen CROSS JOIN inputs.observation o ON o.input = chosen.input
+             -- Sort narrow integers once per revision. Carry the input name
+             -- and its paths once per selected input, never once per append.
+             chains AS MATERIALIZED (
+                 SELECT x.slot, r.chain, max(r.length) AS length, max(r.number) AS number,
+                     max(r.kind = 'imported') AS imported, max(r.seen_at) AS seen_at
+                 FROM chosen x CROSS JOIN inputs.revision r ON r.input = x.input
+                 GROUP BY x.slot, r.chain
              ),
-             -- When the input was last read or looked at.
-             seen AS MATERIALIZED (
-                 SELECT input, max(seen_at) AS seen_at FROM (
-                     SELECT input, seen_at FROM revisions
-                     UNION ALL SELECT input, seen_at FROM observations
-                 ) GROUP BY input
+             latest AS (
+                 SELECT slot, max(number) AS number, max(imported) AS imported,
+                     max(seen_at) AS seen_at
+                 FROM chains GROUP BY slot
              ),
-             -- SQLite takes bare columns from the row holding the one max().
-             latest AS MATERIALIZED (
-                 SELECT input, chain AS current_chain, max(number) AS number,
-                     count(*) FILTER (WHERE kind = 'imported') > 0 AS imported
-                 FROM revisions GROUP BY input
-             ),
-             chains AS (
-                 SELECT input, chain, length, max(number) AS number
-                 FROM revisions GROUP BY input, chain
-             ),
-             first_paths AS MATERIALIZED (
-                 SELECT input, path_bytes, min(id) AS observation FROM observations GROUP BY input
+             facts AS MATERIALIZED (
+                 SELECT x.slot, x.input, s.number, s.imported, i.format,
+                     COALESCE(i.path_bytes, (SELECT o.path_bytes FROM inputs.observation o
+                         WHERE o.input = x.input ORDER BY o.id LIMIT 1)) AS path_bytes,
+                     (SELECT max(seen_at) FROM (
+                         SELECT s.seen_at AS seen_at
+                         UNION ALL SELECT max(o.seen_at) FROM inputs.observation o
+                             WHERE o.input = x.input
+                     )) AS seen_at
+                 FROM chosen x JOIN latest s ON s.slot = x.slot
+                 CROSS JOIN inputs.input_reading i ON i.id = x.input
              )
-             SELECT c.input, c.chain, c.length, s.current_chain = c.chain, s.imported,
-                 i.format,
-                 COALESCE(i.path_bytes, fp.path_bytes),
-                 CASE WHEN w.observed_at > se.seen_at THEN se.seen_at ELSE w.observed_at END,
+             SELECT f.input, c.chain, c.length, f.number = c.number, f.imported,
+                 f.format, f.path_bytes,
+                 CASE WHEN w.observed_at > f.seen_at THEN f.seen_at ELSE w.observed_at END,
                  {state}
-             FROM chains c JOIN inputs.input_reading i ON i.id = c.input
-             JOIN latest s ON s.input = c.input
-             LEFT JOIN catch_up_order w ON w.input = c.input
-             LEFT JOIN seen se ON se.input = c.input
-             LEFT JOIN first_paths fp ON fp.input = c.input
-             LEFT JOIN input_key ir ON ir.id = c.input
+             FROM chains c JOIN facts f ON f.slot = c.slot
+             LEFT JOIN catch_up_order w ON w.input = f.input
+             LEFT JOIN input_key ir ON ir.id = f.input
              LEFT JOIN parse_state p ON p.input_pk = ir.pk AND p.chain = c.chain
              WHERE c.length > 0
-             ORDER BY w.observed_at DESC, c.input DESC, s.current_chain = c.chain DESC, c.chain DESC"
+             ORDER BY w.observed_at DESC, f.input DESC, f.number = c.number DESC, c.chain DESC"
         );
         let conn = self.conn()?;
         let mut statement = conn.prepare_cached(&sql)?;

@@ -214,6 +214,13 @@ pub(crate) fn take_page_reads(conn: &Connection) -> Option<u64> {
     db_status(conn, rusqlite::ffi::SQLITE_DBSTATUS_CACHE_MISS, true)
 }
 
+/// Temporary tables and external sorts written to disk by this connection.
+#[cfg(test)]
+pub(crate) fn take_temp_writes(conn: &Connection) -> u64 {
+    db_status(conn, rusqlite::ffi::SQLITE_DBSTATUS_TEMPBUF_SPILL, true)
+        .expect("bundled SQLite counts temporary writes")
+}
+
 /// The pages read as [`take_page_reads`] counts them, without starting the
 /// count over.
 ///
