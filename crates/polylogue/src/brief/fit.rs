@@ -101,6 +101,12 @@ impl Entry for Item<'_> {
                 ..read()?
             };
         }
+        Ok(Some(self.shown(level)))
+    }
+}
+
+impl Item<'_> {
+    pub(super) fn shown(&self, level: usize) -> Shown {
         let limit = SHORT_QUOTE << (level - self.first).min(40);
         let mut shown = Shown {
             text: format!("- {}\n", one_line(&self.line)),
@@ -135,7 +141,7 @@ impl Entry for Item<'_> {
                 shown.refs.extend(quote.refs.iter().cloned());
             }
         }
-        Ok(Some(shown))
+        shown
     }
 }
 

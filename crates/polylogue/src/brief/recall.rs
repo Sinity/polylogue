@@ -13,6 +13,7 @@ use polylogue_model::Timestamp;
 use polylogue_model::text::{key, tokens};
 use polylogue_store::{Neighbour, Passage, Reader, StoreError};
 use std::fmt::Write as _;
+use std::rc::Rc;
 
 /// Bytes of a message's passage in an entry admitted on its short form.
 const SHORT_PASSAGE: usize = 480;
@@ -34,14 +35,14 @@ pub(super) const PROMPT_BEFORE_A_HIT: &str = "the prompt before a hit";
 
 /// One message the search found, with what the brief read of it.
 pub(super) struct Candidate {
-    pub passage: Passage,
+    pub passage: Rc<Passage>,
     /// The lists that rank it.
     pub found_in: Vec<&'static str>,
     /// The search's snippet, for a hit whose match is not in its prose.
     pub snippet: Option<String>,
     /// The turn before it and the turn after, as far as they were read.
-    pub before: Option<Passage>,
-    pub after: Option<Passage>,
+    pub before: Option<Rc<Passage>>,
+    pub after: Option<Rc<Passage>>,
 }
 
 /// A candidate placed in the brief.
@@ -306,6 +307,17 @@ enum Form {
     Whole,
 }
 
+/// A note can occur under several sessions. Its evidence is read once;
+/// each occurrence grows independently in the space available to it.
+#[derive(Clone)]
+pub(super) struct Note(pub Rc<fit::Item<'static>>);
+
+impl fit::Entry for Note {
+    fn form(&mut self, level: usize) -> Result<Option<Shown>, StoreError> {
+        Ok(Some(self.0.shown(level)))
+    }
+}
+
 /// Placement has already put people first. Fit that prefix, session notes,
 /// then the remaining hits. Only admitted hits can request neighbouring turns.
 pub(super) fn sections<'a>(
@@ -313,7 +325,7 @@ pub(super) fn sections<'a>(
     brief: &super::BriefContext<'a, '_>,
     words: usize,
     entries: Vec<Entry>,
-    notes: Vec<fit::Item<'static>>,
+    notes: Vec<Note>,
     pull: &str,
 ) {
     let people = entries.partition_point(Entry::by_a_person);

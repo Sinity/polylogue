@@ -9,6 +9,7 @@ use polylogue_model::Timestamp;
 
 use rusqlite::OptionalExtension;
 use serde::Serialize;
+use std::rc::{Rc, Weak};
 
 /// The bodies of a message's text blocks in order; `check` runs once per
 /// block so a caller can cancel a long read.
@@ -822,7 +823,7 @@ impl Reader<'_> {
     }
 
     /// The message with its prose; `None` for an unknown message.
-    pub fn passage(&self, message: &str) -> Result<Option<Passage>> {
+    pub fn passage(&self, message: &str) -> Result<Option<Rc<Passage>>> {
         self.passage_where("m.id = ?1", "", message)
     }
 
@@ -830,7 +831,11 @@ impl Reader<'_> {
     /// results, harness notices and commands between them are passed over.
     /// The walk follows the session's message order index and reads only
     /// the text of the message it stops at.
-    pub fn neighbouring_passage(&self, message: &str, which: Neighbour) -> Result<Option<Passage>> {
+    pub fn neighbouring_passage(
+        &self,
+        message: &str,
+        which: Neighbour,
+    ) -> Result<Option<Rc<Passage>>> {
         let (side, order, written) = match which {
             Neighbour::Before => (
                 "<",
@@ -865,7 +870,7 @@ impl Reader<'_> {
         condition: &str,
         order: &str,
         message: &str,
-    ) -> Result<Option<Passage>> {
+    ) -> Result<Option<Rc<Passage>>> {
         let conn = self.conn()?;
         let row = conn
             .prepare_cached(&format!(
@@ -893,15 +898,22 @@ impl Reader<'_> {
         let Some((pk, message, session, role, written_by, at)) = row else {
             return Ok(None);
         };
+        if let Some(passage) = self.live_passages.borrow().get(&pk).and_then(Weak::upgrade) {
+            return Ok(Some(passage));
+        }
         let text = message_text_parts(conn, pk, || self.check())?.join("\n");
-        Ok(Some(Passage {
+        let passage = Rc::new(Passage {
             message,
             session,
             role,
             written_by,
             at,
             text,
-        }))
+        });
+        self.live_passages
+            .borrow_mut()
+            .insert(pk, Rc::downgrade(&passage));
+        Ok(Some(passage))
     }
 
     /// The text of a message's text blocks, joined.

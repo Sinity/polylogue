@@ -87,7 +87,8 @@ fn row(
     };
     Ok(match reference {
         Reference::Message(id) => {
-            let passage = reader.passage(&id.to_string())?.ok_or_else(missing)?;
+            let passage =
+                std::rc::Rc::unwrap_or_clone(reader.passage(&id.to_string())?.ok_or_else(missing)?);
             quoted(
                 format!(
                     "{}  {name}  written by {}",

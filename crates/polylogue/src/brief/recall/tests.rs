@@ -18,7 +18,7 @@ fn passage(message: &str, written_by: &str, at: Option<i64>, text: &str) -> Pass
 
 fn candidate(passage: Passage) -> Candidate {
     Candidate {
-        passage,
+        passage: passage.into(),
         found_in: vec!["prose"],
         snippet: None,
         before: None,
@@ -229,7 +229,7 @@ fn a_preceding_prompt_needs_distinct_words_but_a_direct_hit_does_not() {
     assert_eq!(
         placed
             .into_iter()
-            .map(|e| e.candidate.passage.message)
+            .map(|e| e.candidate.passage.message.clone())
             .collect::<Vec<_>>(),
         ["two", "direct"]
     );

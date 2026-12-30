@@ -1267,7 +1267,11 @@ fn recall_lists_a_persons_statement_before_the_agents_discussion_of_it() {
             ),
         ],
     );
-    let p = recall_of(&f, "queue checkout", Default::default());
+    // Two replies share a prompt, and the same replies recur as neighbours.
+    // These are four distinct message bodies, however many times shown.
+    let p = recall_counting_lookup(&f, "queue checkout", Default::default(), 4, |reader| {
+        reader.message_text("test:statement").unwrap();
+    });
     assert_eq!(
         entries_of(&p.text),
         ["test:statement", "test:answer", "test:later"],
@@ -1396,14 +1400,28 @@ fn recall_finds_a_persons_message_beneath_a_page_of_agent_messages() {
     );
 }
 
-/// Measure the title statement by running a real lookup on the same
-/// snapshot, without depending on the spelling of the generated SQL.
 fn recall_counting_titles(
     f: &WriterArchive,
     words: &str,
     session: &str,
     expected: u64,
     budget: command_surface::TokenBudget,
+) -> PreparedBrief {
+    recall_counting_lookup(f, words, budget, expected, |reader| {
+        let _ = reader
+            .display_title(&SessionId::parse(session).unwrap())
+            .unwrap();
+    })
+}
+
+/// Identify a statement by a real lookup on the same snapshot, without
+/// depending on the spelling of the generated SQL.
+fn recall_counting_lookup(
+    f: &WriterArchive,
+    words: &str,
+    budget: command_surface::TokenBudget,
+    expected: u64,
+    probe: impl FnOnce(&Reader<'_>),
 ) -> PreparedBrief {
     let pool = f.reads().unwrap();
     let limit = polylogue_store::read::limit::ReadLimit::without_deadline(Default::default())
@@ -1416,18 +1434,16 @@ fn recall_counting_titles(
             .into_iter()
             .map(|cost| (cost.sql, cost.runs))
             .collect();
-        let _ = reader
-            .display_title(&SessionId::parse(session).unwrap())
-            .unwrap();
+        probe(&reader);
         let runs: Vec<_> = limit
             .statement_costs()
             .into_iter()
             .filter_map(|cost| {
                 let prior = before.get(&cost.sql).copied().unwrap_or_default();
-                (cost.runs > prior).then_some(prior)
+                (prior > 0 && cost.runs > prior).then_some(prior)
             })
             .collect();
-        assert_eq!(runs, [expected], "title lookups before the probe");
+        assert_eq!(runs, [expected], "lookups before the probe");
         p
     })
 }
@@ -3118,10 +3134,25 @@ fn recall_lists_notes_by_session_and_marks_the_unjudged() {
         &["session:test:other"],
     );
     // Session 0 holds every word and the others all but one.
-    let p = recall_of(
+    // Two distinct notes need two correction lookups, including the one
+    // displayed under both sessions.
+    let p = recall_counting_lookup(
         &f,
         "wombat burrow number 0",
         command_surface::TokenBudget::Unlimited,
+        2,
+        |reader| {
+            let _ = reader
+                .visit_annotation_references_linked(
+                    &Reference::parse("annotation:on-both@on-both-v1").unwrap(),
+                    &[
+                        polylogue_model::annotation::LinkRole::Challenges,
+                        polylogue_model::annotation::LinkRole::Corrects,
+                    ],
+                    |_| Ok(std::ops::ControlFlow::<()>::Continue(())),
+                )
+                .unwrap();
+        },
     );
     let notes: Vec<&str> = p
         .text

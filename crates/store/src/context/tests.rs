@@ -690,6 +690,7 @@ fn neighbouring_passages_pass_over_what_is_not_prose() {
         reader
             .neighbouring_passage(message, which)
             .unwrap()
+            .map(Rc::unwrap_or_clone)
             .map(|p| (p.message, p.written_by, p.text))
     };
     let found = |message: &str, written_by: &str, text: &str| {
@@ -719,6 +720,15 @@ fn neighbouring_passages_pass_over_what_is_not_prose() {
         ("test:s1", "assistant", "Building it now.")
     );
     assert_eq!(reader.passage("test:absent").unwrap(), None);
+    let same = reader
+        .neighbouring_passage("test:done", Neighbour::Before)
+        .unwrap()
+        .unwrap();
+    assert!(Rc::ptr_eq(&whole, &same));
+    reader.restart().unwrap();
+    let fresh = reader.passage("test:reply").unwrap().unwrap();
+    assert_eq!(whole, fresh);
+    assert!(!Rc::ptr_eq(&whole, &fresh));
 }
 
 /// The whole batch rolls back on failure. A later close covers only
