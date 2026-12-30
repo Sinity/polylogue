@@ -18,8 +18,14 @@ type Chain = (i64, i64);
 
 pub(super) fn carry_unchanged_parses(index: &mut Connection) -> Result<()> {
     for origin in ORIGINS {
-        for (before, change) in origin.narrow_predecessors() {
-            carry(index, origin.name, &before, &origin.parse_version(), change)?;
+        for (before, changes) in origin.narrow_predecessors() {
+            carry(
+                index,
+                origin.name,
+                &before,
+                &origin.parse_version(),
+                &changes,
+            )?;
         }
     }
     Ok(())
@@ -30,7 +36,7 @@ fn carry(
     origin: &str,
     before: &str,
     now: &str,
-    change: &NarrowChange,
+    changes: &[&NarrowChange],
 ) -> Result<()> {
     let started = std::time::Instant::now();
     let tx = index.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -40,17 +46,28 @@ fn carry(
              WHERE k.origin = ?1 AND p.parser_version = ?2 AND p.state = 'parsed'
                AND p.force_reparse = 0 AND (NOT ?3 OR p.unreadable = 0)",
         )?
-        .query_map(params![origin, before, change.retry_unreadable], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })?
+        .query_map(
+            params![
+                origin,
+                before,
+                changes.iter().any(|change| change.retry_unreadable)
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?
         .collect::<rusqlite::Result<_>>()?;
     if chains.is_empty() {
         return Ok(());
     }
-    let touched = chains_stating(&tx, origin, &chains, change.prompt)?;
+    let touched = chains_stating(&tx, origin, &chains, |text| {
+        changes.iter().any(|change| (change.prompt)(text))
+    })?;
+    let fields: Vec<_> = changes
+        .iter()
+        .flat_map(|change| change.fields.iter().copied())
+        .collect();
     let mut carried = 0_u64;
     for chain in chains.difference(&touched) {
-        if restate_fields(&tx, *chain, change.fields)? {
+        if restate_fields(&tx, *chain, &fields)? {
             take_version(&tx, *chain, before, now)?;
             carried += 1;
         }
@@ -73,7 +90,7 @@ fn chains_stating(
     tx: &Connection,
     origin: &str,
     chains: &HashSet<Chain>,
-    wanted: fn(&str) -> bool,
+    wanted: impl Fn(&str) -> bool,
 ) -> Result<HashSet<Chain>> {
     // `message_told` and `message_marked` hold the few user messages of a
     // session, so its other messages are not read.

@@ -23,7 +23,8 @@ pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("clau
 /// this version keeps the mark such a message has.
 pub(crate) const COPIED_OUT_CHANGE: crate::origin::NarrowChange = crate::origin::NarrowChange {
     part: PART,
-    from: 14,
+    from: &[14],
+    retry_unreadable: false,
     prompt: |_| false,
     fields: &[
         ("user", &fields::MESSAGE_FIELDS),
@@ -791,6 +792,9 @@ impl ClaudeCode {
         if let Some((prompt, prompt_kind)) = queued_prompt(v) {
             let blocks = blocks::blocks(v, prompt, &mut out.blobs);
             let mut attrs = message_attrs(v, &Json::Null, &blocks);
+            if cloud_copy::is_marked(v) {
+                attrs.insert("queued_command".into(), Json::Bool(true));
+            }
             if let Some(prompt) = parser_state.prompt(session.native().as_str(), v) {
                 attrs.insert("prompt_id".into(), Json::String(prompt));
             }
@@ -1252,6 +1256,21 @@ fn prompt_kind(
         return Some(PromptKind::CompactionSummary);
     }
     let kind = blocks::prompt_kind(v, content);
+    // A copied launch can contain a harness preamble and a prompt in
+    // one string. Keep both, without claiming who wrote the remainder.
+    if kind == PromptKind::InjectedContext
+        && cloud_copy::is_marked(v)
+        && let Some(rest) = content
+            .as_str()
+            .and_then(|s| s.trim_start().strip_prefix("<system-reminder>"))
+        && let Some((_, tail)) = rest.split_once("</system-reminder>")
+        && !tail.trim().is_empty()
+        && !tail.trim_start().starts_with('<')
+        && v.get("origin").is_none()
+        && v.bool("isMeta") != Some(true)
+    {
+        return None;
+    }
     let human = blocks::persons_turn(v);
     let written = matches!(kind, PromptKind::Prose | PromptKind::Command);
     let started_with = written && std::mem::take(queued);

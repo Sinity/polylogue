@@ -9,6 +9,8 @@ text = '''
  "items":[
   {"turn_id":"turn-1","item":{"type":"user","id":"item-1","content":[{"text":"Continue."}]}},
   {"turn_id":"turn-1","item":{"type":"user","id":"item-2","content":[{"text":"Another question."}]}},
+  {"turn_id":"turn-1","item":{"type":"command","id":"command-1","command":"pwd","cwd":"/work","duration_ms":40,"exit_code":0,"output":"/work","source":"Agent","status":"Completed"}},
+  {"turn_id":"turn-1","item":{"type":"command","id":"command-2","command":"ls","cwd":"/work","duration_ms":40,"exit_code":0,"output":"ok","source":"Agent","status":"Completed"}},
   {"turn_id":"turn-1","item":{"type":"assistant","id":"item-4","text":"Done again.","phase":"FinalAnswer"}}]}'''
 
 [[file]]
@@ -30,6 +32,9 @@ at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-00000
 json_lines = [
   { type = "thread.started", thread_id = "019b8d99-6900-7000-8000-0000000000a7" },
   { type = "turn.started" },
+  { type = "item.started", item = { type = "command_execution", id = "item_1", command = "pwd", aggregated_output = "", status = "in_progress" } },
+  { type = "item.completed", item = { type = "command_execution", id = "item_1", command = "pwd", aggregated_output = "/work", exit_code = 0, status = "completed" } },
+  { type = "item.completed", item = { type = "command_execution", id = "item_2", command = "ls", exit_code = 1, status = "failed" } },
   { type = "item.completed", item = { type = "agent_message", id = "item_0", text = "Done again." } },
   { type = "turn.completed" },
 ]
@@ -59,4 +64,4 @@ sessions = ["codex:019b8d99-6900-7000-8000-0000000000a7"]
 
 [[facts.session]]
 id = "codex:019b8d99-6900-7000-8000-0000000000a7"
-holds = ["user: Continue.", "user: Another question.", "assistant: Done again."]
+holds = ["user: Continue.", "user: Another question.", "call exec_command: pwd", "result: /work", "call exec_command: ls", "result", "missing: command output", "call exec_command: ls", "result: ok", "assistant: Done again."]

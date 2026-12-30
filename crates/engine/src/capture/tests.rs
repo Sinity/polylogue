@@ -42,6 +42,53 @@ fn engine_of(
     crate::import::tests::engine(home, 64 << 20)
 }
 
+/// A watcher names only the file that changed. Neither half of a replacement
+/// pair can be stored under the other's old description or digest.
+#[test]
+fn a_retrieved_record_and_its_description_must_agree_after_replacement() {
+    use polylogue_testkit::{ClaudeHome, cloud};
+
+    for description_first in [false, true] {
+        let home = ClaudeHome::new();
+        let directory = home.home.join(".local/state/polylogue/cloud/snapshots");
+        let place = "codex/019b8d99-6900-7000-8000-0000000000a1/export.md";
+        let record = directory.join(place);
+        let description = record.with_extension("md.json");
+        let first = b"# Codex conversation\n\n## User\n\nFirst question.\n";
+        let next = b"# Codex conversation\n\n## User\n\nA different question.\n";
+        let at = "2026-12-20T10:00:00Z";
+        cloud::deliver(&directory, place, at, first, &serde_json::Value::Null);
+        let (mut engine, _lock) = engine_of(&home);
+        let errors = engine.run_until_idle().unwrap().errors;
+        assert!(errors.is_empty(), "{errors:?}");
+        let capture = &mut engine.capture;
+        for path in [&record, &description] {
+            assert!(capture.locations[path].facts.is_some());
+        }
+        let mut replace = |describe: bool| {
+            let path = if describe {
+                let info = cloud::description(place, at, next, &serde_json::Value::Null);
+                cloud::describe(&record, &info);
+                &description
+            } else {
+                cloud::replace(&record, next);
+                &record
+            };
+            let mut report = Report::default();
+            let mut phases = Phases::unseen();
+            capture.changed.insert(path.clone());
+            capture.look(&mut report, &mut phases).unwrap();
+            capture
+                .compare_for(Duration::MAX, &mut report, &mut phases)
+                .unwrap();
+            assert!(report.errors.is_empty());
+            report.inputs_changed
+        };
+        assert_eq!(replace(description_first), 0);
+        assert_eq!(replace(!description_first), 2);
+    }
+}
+
 #[test]
 fn a_watched_side_recording_can_be_read_by_importing_its_exact_revision() {
     use std::{fs, io::Write as _};

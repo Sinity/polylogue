@@ -1,0 +1,52 @@
+about = "An hourly capture of the same run is replaced by its final result without any typed history"
+
+[[file]]
+name = "prefix"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000a7/prefix.jsonl"
+json_lines = [
+  { type = "thread.started", thread_id = "019b8d99-6900-7000-8000-0000000000a7" },
+  { type = "turn.started" },
+  { type = "item.started", item = { type = "command_execution", id = "item_1", command = "pwd", aggregated_output = "", status = "in_progress" } },
+]
+
+[[file]]
+name = "prefix description"
+describes = { record = "prefix", retrieved_at = "2026-03-04T08:01:00Z", with = { turn_id = "cloud-0000000000000000000000000001" } }
+
+
+[[file]]
+name = "exec"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000a7/exec.jsonl"
+json_lines = [
+  { type = "thread.started", thread_id = "019b8d99-6900-7000-8000-0000000000a7" },
+  { type = "turn.started" },
+  { type = "item.started", item = { type = "command_execution", id = "item_1", command = "pwd", aggregated_output = "", status = "in_progress" } },
+  { type = "item.completed", item = { type = "command_execution", id = "item_1", command = "pwd", aggregated_output = "/work", exit_code = 0, status = "completed" } },
+  { type = "item.completed", item = { type = "agent_message", id = "item_0", text = "Done again." } },
+  { type = "turn.completed" },
+]
+
+[[file]]
+name = "exec description"
+describes = { record = "exec", retrieved_at = "2026-03-04T08:02:00Z", with = { turn_id = "cloud-0000000000000000000000000001" } }
+
+[[way]]
+name = "prefix last"
+steps = [
+  { write = { file = "exec" } }, { write = { file = "exec description" } }, "store",
+  { write = { file = "prefix" } }, { write = { file = "prefix description" } }, "store",
+]
+
+[[way]]
+name = "prefix first"
+steps = [
+  { write = { file = "prefix" } }, { write = { file = "prefix description" } }, "store",
+  { write = { file = "exec" } }, { write = { file = "exec description" } }, "store",
+]
+
+[facts]
+sessions = ["codex:019b8d99-6900-7000-8000-0000000000a7"]
+
+[[facts.session]]
+id = "codex:019b8d99-6900-7000-8000-0000000000a7"
+holds = ["call exec_command: pwd", "result: /work", "assistant: Done again."]

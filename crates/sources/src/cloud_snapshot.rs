@@ -106,11 +106,14 @@ impl Place {
     }
 }
 
-/// The record a description at `path` is about: it is looked at again when
-/// its description arrives.
+/// The other half of a record and its description, whichever arrives last.
 pub(crate) fn described(path: &Path) -> Option<PathBuf> {
     let place = Place::of(path)?;
-    place.describes.then(|| path.with_file_name(place.name))
+    Some(if place.describes {
+        path.with_file_name(place.name)
+    } else {
+        path.with_file_name(format!("{}{DESCRIPTION}", place.name))
+    })
 }
 
 /// Why the record or the description at `path` is not read, or `None` when

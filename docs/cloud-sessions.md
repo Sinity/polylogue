@@ -47,9 +47,11 @@ under any file name. Origin `cloud-session`.
 - A `task_e_…` ID is a Codex cloud task from an account export or the
   extension, origin `codex-cloud`. No line connects the two, so neither does
   Polylogue.
-- No copy of a hosted Claude session's transcript has the ID of its page:
-  its records name a UUID, and a teleported copy has another. The transcripts
-  stay sessions of their own.
+- Claude records carry a UUID. A retrieved transcript binds its copied
+  records to the hosted session. In a local transcript a marked
+  `remote_session_change` attachment identifies the hosted session. A
+  page address in ordinary text supplies no link. A later turn by the
+  local client belongs to its own session.
 - `launched_by` names the local agent session that submitted a turn. It gives
   a `spawn` link for the task that started the session and a `send` reference
   for a later message ([sessions.md](sessions.md#session-links)).
@@ -80,6 +82,8 @@ keeping the IDs of its turns. The histories then join as those of two stores
 do: the revisions no longer collide, and a turn both have counts once.
 Raising the revision above any exported before works too.
 
+## Reading several captures together
+
 ### Rendered conversations
 
 A Markdown export gives no message IDs or timestamps. Its headings are
@@ -103,3 +107,24 @@ submission identifies a prompt in typed history, the reading shows an
 answer once when its text occurs once in each account of that turn. A
 repeated answer or one in a different turn stays distinct. The stream
 adds no second copy of the receipt’s usage.
+
+Commands match by exact command text and file changes by the ordered list
+of operations and paths. Each must be unique in both accounts of the
+confirmed turn. A reported final output and outcome must agree. Output
+from a still-running call may be a prefix of the later result. Stream
+items with no match follow their last shared item or the confirmed prompt.
+A run-local item number alone cannot link a call across files.
+
+Two captures of one launcher turn can overlap even when there is no
+typed history. A later capture replaces an earlier one only when the
+earlier sequence matches its opening items in order, by run-local ID and
+content. A running result may have grown. Ambiguous matches remain visible.
+
+### Claude prompts
+
+A Claude copy can contain a queued command and the user record that
+consumed it. The reading shows one prompt when a single direct user
+record has the same timestamp and identical plain text. A queued command
+without that record stays visible. When a copied launch includes a system
+reminder followed by prose, the full text stays available and the writer
+of that mixed record remains unknown.

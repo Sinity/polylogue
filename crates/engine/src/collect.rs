@@ -231,8 +231,8 @@ pub(crate) fn instruction_target(config: &Config, path: &Path) -> std::io::Resul
 
 /// Changed files and the contents of newly created or moved directories,
 /// each classified as the full walk classifies it. A directory is listed
-/// only where a location can name a file beneath it. A description that
-/// arrived brings the file it is about, which waited for it.
+/// only where a location can name a file beneath it. A record and its
+/// description wait for one another, so either arrival brings both.
 pub fn scan_paths(config: &Config, paths: &BTreeSet<PathBuf>) -> (Vec<FoundFile>, Vec<PathBuf>) {
     let mut scan = Scan::default();
     if paths.is_empty() {
@@ -413,8 +413,7 @@ impl<'c> Sources<'c> {
         }
     }
 
-    /// The file a description at `path` is about, at an origin whose files
-    /// are read only with one.
+    /// The other file to look at when a record or its description changes.
     fn described(&self, path: &Path) -> Option<PathBuf> {
         self.origins
             .iter()

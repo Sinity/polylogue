@@ -294,3 +294,18 @@ fn a_record_that_names_its_format_is_no_transcript() {
         assert!(counts.unreadable.is_empty(), "{:?}", counts.unreadable);
     }
 }
+
+#[test]
+fn a_local_branch_stamp_with_unchanged_uuids_adds_no_conversation() {
+    let mut branched = copy();
+    for row in &mut branched {
+        if super::cloud_copy::is_marked(row) {
+            row["forkedFrom"] = json!({"sessionId":"another-client","messageUuid":row["uuid"]});
+        }
+    }
+    let (output, _) = read(&branched);
+    let (plain, _) = read(&copy());
+    assert_eq!(sessions(&output), sessions(&plain));
+    assert_eq!(said(&output), said(&plain));
+    assert_eq!(claims(&output), claims(&plain));
+}

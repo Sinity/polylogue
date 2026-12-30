@@ -60,6 +60,48 @@ impl Prompt {
     }
 }
 
+/// A teleported transcript can state both the queued prompt and the
+/// ordinary user record that consumed it. Require a unique direct child,
+/// the same timestamp and identical plain text. Repeated sends stay apart.
+pub(super) fn queued(
+    conn: &Connection,
+    session_pk: i64,
+    rows: &HashMap<Item, Row>,
+    marks: &mut HashMap<i64, Mark>,
+) -> Result<()> {
+    let mut pairs = conn.prepare_cached(
+        "SELECT q.pk, min(m.pk) FROM message q JOIN message m
+           ON m.session_pk=q.session_pk AND m.parent_id=q.id AND m.at=q.at
+         WHERE q.session_pk=?1 AND q.role='user' AND m.role='user'
+           AND json_extract(q.attrs_json, '$.attrs.queued_command')=1
+           AND json_extract(m.attrs_json, '$.attrs.remoteSourced')=1
+           AND json_extract(m.attrs_json, '$.attrs.queued_command') IS NULL
+           AND m.written_by IN ('human','model','unknown')
+         GROUP BY q.pk HAVING count(*)=1",
+    )?;
+    for pair in pairs.query_map([session_pk], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+    })? {
+        let (queued, direct) = pair?;
+        if marks.contains_key(&queued) || marks.contains_key(&direct) {
+            continue;
+        }
+        let blocks = crate::ordered_blocks::of_message(conn, queued, false)?;
+        if matches!(blocks.as_slice(), [Block::Text{text}] if !text.is_empty())
+            && blocks == crate::ordered_blocks::of_message(conn, direct, false)?
+        {
+            marks.insert(
+                queued,
+                (
+                    rows[&Item::Message(direct)].id.clone(),
+                    "the following user record holds the queued prompt",
+                ),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// The submissions among the rows of a session, the earliest first.
 pub(super) fn of(rows: &HashMap<Item, Row>) -> Vec<i64> {
     let mut found: Vec<_> = rows

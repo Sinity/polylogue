@@ -4,11 +4,12 @@ about = "A message sent to a cloud session is shown once when a copy holds it, a
 name = "copy"
 at = ".local/state/polylogue/cloud/snapshots/claude/session_01SyntheticTeleport010/20260304T100000Z-000000000001.jsonl"
 json_lines = [
-  { type = "user", uuid = "h1", sessionId = "77aa0000-0000-4000-8000-000000000011", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:10.000Z", remoteSourced = true, message = { role = "user", content = "Find out why the build is slow." } },
+  { type = "user", uuid = "h1", sessionId = "77aa0000-0000-4000-8000-000000000011", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:10.000Z", remoteSourced = true, message = { role = "user", content = "<system-reminder>Directory</system-reminder>\nFind out why the build is slow." } },
   { type = "attachment", uuid = "h0", parentUuid = "h1", sessionId = "77aa0000-0000-4000-8000-000000000011", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:10.100Z", remoteSourced = true, attachment = { type = "remote_session_change", url = "https://claude.ai/code/session_01SyntheticTeleport010" } },
   { type = "assistant", uuid = "h2", parentUuid = "h0", sessionId = "77aa0000-0000-4000-8000-000000000011", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:30.000Z", remoteSourced = true, message = { id = "msg_h1", role = "assistant", model = "claude-opus-4-1", content = [{ type = "text", text = "The linker takes most of it." }], usage = { input_tokens = 10, output_tokens = 1 } } },
   { type = "attachment", uuid = "h3", parentUuid = "h2", sessionId = "77aa0000-0000-4000-8000-000000000011", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:10:20.000Z", remoteSourced = true, attachment = { type = "queued_command", commandMode = "prompt", prompt = "Try another linker." } },
-  { type = "assistant", uuid = "h4", parentUuid = "h3", sessionId = "77aa0000-0000-4000-8000-000000000011", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:11:00.000Z", remoteSourced = true, message = { id = "msg_h2", role = "assistant", model = "claude-opus-4-1", content = [{ type = "text", text = "Half the time now." }], usage = { input_tokens = 10, output_tokens = 1 } } },
+  { type = "user", uuid = "sent", parentUuid = "h3", sessionId = "77aa0000-0000-4000-8000-000000000011", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:10:20.000Z", remoteSourced = true, message = { role = "user", content = "Try another linker." } },
+  { type = "assistant", uuid = "h4", parentUuid = "sent", sessionId = "77aa0000-0000-4000-8000-000000000011", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:11:00.000Z", remoteSourced = true, message = { id = "msg_h2", role = "assistant", model = "claude-opus-4-1", content = [{ type = "text", text = "Half the time now." }], usage = { input_tokens = 10, output_tokens = 1 } } },
   { type = "user", uuid = "h5", parentUuid = "h4", sessionId = "77aa0000-0000-4000-8000-000000000011", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:30:05.000Z", remoteSourced = true, message = { role = "user", content = "A note from the build machine.\n\nMeasure it again, twice.\n\nWrite the numbers down." } },
   { type = "assistant", uuid = "h6", parentUuid = "h5", sessionId = "77aa0000-0000-4000-8000-000000000011", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:31:00.000Z", remoteSourced = true, message = { id = "msg_h3", role = "assistant", model = "claude-opus-4-1", content = [{ type = "text", text = "41 s and 40 s." }], usage = { input_tokens = 10, output_tokens = 1 } } },
 ]
@@ -93,7 +94,7 @@ sessions = ["claude-code:session_01SyntheticTeleport010"]
 [[facts.session]]
 id = "claude-code:session_01SyntheticTeleport010"
 holds = [
-  "user: Find out why the build is slow.",
+  "user: <system-reminder>Directory</system-reminder>\nFind out why the build is slow.",
   "assistant: The linker takes most of it.",
   "user: Try another linker.",
   "assistant: Half the time now.",

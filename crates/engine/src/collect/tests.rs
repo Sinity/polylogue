@@ -1302,6 +1302,7 @@ fn a_retrieved_record_waits_for_its_description() {
     cloud::describe(&record, &written);
     let both = [record.clone(), description.clone()];
     assert_eq!(changed(&description), both);
+    assert_eq!(changed(&record), both);
     let scan = scan_with_file_counts(&c);
     assert_eq!(paths(&scan.found), both);
     assert!(reasons(&scan).is_empty());

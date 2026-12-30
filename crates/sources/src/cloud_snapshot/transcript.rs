@@ -139,6 +139,23 @@ impl Parser for Transcript {
         if let Some(schema) = schema(v) {
             return self.described(schema, record, v, out, records);
         }
+        // Teleport can stamp an entire copy with a local branch even
+        // though it kept the remote UUIDs. That branch did not send or
+        // receive a turn. A fork that actually renamed the record still
+        // needs the normal Claude copy mapping.
+        if cloud_copy::is_marked(v)
+            && let Some(id) = v.text("uuid")
+            && v.pointer("/forkedFrom/messageUuid").and_then(Json::as_str) == Some(id)
+        {
+            let mut copied = v.clone();
+            copied
+                .as_object_mut()
+                .expect("a record with a UUID")
+                .remove("forkedFrom");
+            return self
+                .claude
+                .parse_record(&mut state.claude, record, &copied, out, records);
+        }
         if !cloud_copy::is_marked(v) {
             if cloud_copy::ran_remotely(v) {
                 state.continued = true;

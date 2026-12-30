@@ -48,7 +48,10 @@ impl Assembly {
     /// `None` when no record of the session is read.
     pub(super) fn of(conn: &Connection, session_pk: i64) -> Result<Option<Self>> {
         let records = cloud::retrieved(conn, session_pk)?;
-        if records.iter().all(|record| record.schema().is_none()) {
+        if records
+            .iter()
+            .all(|record| record.schema().is_none() && !record.is_history())
+        {
             return Ok(None);
         }
         let mut rows = HashMap::new();
@@ -80,12 +83,13 @@ impl Assembly {
         let submissions = submissions::of(&assembly.rows);
         assembly.order = lists.order(&entries, &submissions)?;
         assembly.marks = entries.marks(&assembly.rows);
+        submissions::queued(conn, session_pk, &assembly.rows, &mut assembly.marks)?;
         lists.rendered(&assembly.order, &mut assembly.marks)?;
         if !submissions.is_empty() {
             let held = submissions::marks(conn, &assembly, &submissions)?;
             assembly.marks.extend(held);
-            lists.streams(&assembly.order, &submissions, &mut assembly.marks)?;
         }
+        lists.streams(&mut assembly.order, &submissions, &mut assembly.marks)?;
         Ok(Some(assembly))
     }
 
