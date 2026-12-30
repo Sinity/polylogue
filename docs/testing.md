@@ -246,6 +246,13 @@ suffix and counts bytes compared separately from stored bytes decoded.
 `parse.zstd` measures concatenated frame decoding. `chain.shared` checks
 noncontiguous slices of one blob. `lineage.alias` measures global member
 resolution and `writer.occurrences` replays equal text under distinct IDs.
+`writer.shared-messages` increases the number of sessions that can supply
+one borrowed parent. `writer.shared-prefix-length` increases the number of
+messages they share, leaves one such parent in the chain, and checks each
+transcript and count of messages shown elsewhere against an unread fill.
+Its control makes the writer reconsider every shared message. Run the
+ignored `a_prompt_at_the_limits_of_sharing` for 40 messages shared with
+3,400 sessions and 2,000 messages shared with 60 sessions.
 `tokens.reported` checks Claude Code usage, including unknown counters,
 separately from the `utf8-words-v1` presentation estimator.
 `search.deep` takes a page from the ranked prefix across files, while

@@ -21,6 +21,12 @@ fail-fast = false
 filter = 'test(twenty_thousand_generated_worlds)'
 slow-timeout = { period = "5m", terminate-after = 6 }
 
+# This ignored test builds two indexes at each size and reads all sessions.
+# Just the first axis without the second index took 115 s in a debug build.
+[[profile.default.overrides]]
+filter = 'package(polylogue-store) & test(=writer::tests::append_cost::growth::a_prompt_at_the_limits_of_sharing)'
+slow-timeout = { period = "60s", terminate-after = 10 }
+
 # Full check 52017852218 measured 65.363 s for the slowest arrival order.
 [[profile.default.overrides]]
 filter = 'package(polylogue-store) & test(/^writer::tests::arrival_orders::/)'

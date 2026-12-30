@@ -243,7 +243,7 @@ pub fn message<E>(
     parses: &[StatedMessage<'_>],
     owner: Option<&str>,
     mut copy_extends: impl FnMut(usize, usize) -> Result<bool, E>,
-    mut parent_resolves: impl FnMut(usize) -> Result<bool, E>,
+    parent_resolves: impl FnMut(usize) -> Result<bool, E>,
     mut same_texts: impl FnMut(usize, usize) -> Result<bool, E>,
     parents_of: impl FnMut(&str, &str) -> Result<Vec<String>, E>,
 ) -> Result<Option<Composition>, E> {
@@ -306,23 +306,10 @@ pub fn message<E>(
     }
     let shown = &parses[main];
     let parent_session = owner.unwrap_or(original.session);
-    let mut eligible = Vec::with_capacity(parses.len());
-    let mut parent_eligible = Vec::with_capacity(parses.len());
-    for (n, parse) in parses.iter().enumerate() {
-        let agrees = parse.agrees_with(shown);
-        eligible.push(agrees);
-        // A parent names a message of the conversation the parse states:
-        // within the shown session any parse's parent is a parent there.
-        // Another session's parse lends it with the same content, and only
-        // when the parent resolves in a session that states the message, so
-        // a path that runs through this row from that session finds it.
-        parent_eligible.push(
-            parse.session == parent_session
-                || (parse.agrees_with(original)
-                    && FieldGroup::Parent.present(parse.message)
-                    && parent_resolves(n)?),
-        );
-    }
+    let eligible: Vec<_> = parses
+        .iter()
+        .map(|parse| parse.agrees_with(shown))
+        .collect();
     // The single exception to "other groups come from a parse of the same
     // content": the model and the stop reason may come from a finished parse
     // of the same message in the same session whose text blocks are the
@@ -350,7 +337,13 @@ pub fn message<E>(
             })
             .min_by_key(|&n| field_order(&parses[n], group))
     };
-    let parent_from = parent(parses, &parent_eligible, parent_session, parents_of)?;
+    let parent_from = parent(
+        parses,
+        original,
+        parent_session,
+        parent_resolves,
+        parents_of,
+    )?;
     let mut message = parses[main].message.clone();
     if owner.is_some() || main != placement {
         message.parent = None;
@@ -444,7 +437,7 @@ pub fn call_reading(mut readings: Vec<BackgroundUpdate>) -> Option<BackgroundUpd
     Some(together)
 }
 
-/// The parse whose parent is shown, among the `eligible` ones.
+/// The parse whose parent is shown.
 ///
 /// The shown session's own statements of the parent come first: a forked
 /// or resumed copy stating the same blocks under another parent never wins
@@ -461,18 +454,13 @@ pub fn call_reading(mut readings: Vec<BackgroundUpdate>) -> Option<BackgroundUpd
 /// one recorded as its source, which changes nothing shown.
 fn parent<E>(
     parses: &[StatedMessage<'_>],
-    eligible: &[bool],
+    original: &StatedMessage<'_>,
     session: &str,
+    mut parent_resolves: impl FnMut(usize) -> Result<bool, E>,
     mut parents_of: impl FnMut(&str, &str) -> Result<Vec<String>, E>,
 ) -> Result<Option<usize>, E> {
     let group = FieldGroup::Parent;
-    let credited = |n: usize| {
-        (
-            !group.present(parses[n].message),
-            parses[n].session != session,
-            field_order(&parses[n], group),
-        )
-    };
+    let credited = |n: usize| field_order(&parses[n], group);
     let structural = |n: usize| {
         let statement = &parses[n];
         (
@@ -489,7 +477,7 @@ fn parent<E>(
     // ranks it among other parents. Changing export dates can change the
     // former while the candidate graph and its structural order stay fixed.
     let mut stated: Vec<StatedParent<'_>> = Vec::new();
-    for n in (0..parses.len()).filter(|&n| eligible[n] && parses[n].session == session) {
+    for n in (0..parses.len()).filter(|&n| parses[n].session == session) {
         let Some(id) = &parses[n].message.parent else {
             continue;
         };
@@ -509,11 +497,25 @@ fn parent<E>(
             }),
         }
     }
-    // All agreeing is the common case, and costs no walk.
-    if stated.len() < 2 {
-        return Ok((0..parses.len())
-            .filter(|&n| eligible[n])
-            .min_by_key(|&n| credited(n)));
+    // Borrow only in the absence of a local claim. Even a dispute is
+    // resolved entirely within the owner. A foreign claim must agree with
+    // the original content and name a parent that resolves in its session.
+    if stated.is_empty() {
+        let mut borrowed = None;
+        for (n, parse) in parses.iter().enumerate() {
+            if parse.session != session
+                && group.present(parse.message)
+                && parse.agrees_with(original)
+                && parent_resolves(n)?
+                && borrowed.is_none_or(|prior| credited(n) < credited(prior))
+            {
+                borrowed = Some(n);
+            }
+        }
+        return Ok(borrowed);
+    }
+    if stated.len() == 1 {
+        return Ok(Some(stated[0].credited));
     }
     stated.sort_by_key(|parent| (structural(parent.structural), parent.id));
     let mut chosen = &stated[0];

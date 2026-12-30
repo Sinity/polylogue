@@ -224,7 +224,7 @@ impl<'a> Reader<'a> {
             " SELECT s.id, count(*) FROM (
                  SELECT DISTINCT p.message_pk AS pk
                  FROM names n JOIN message_parse p ON p.session_id = n.stated_id
-                 WHERE p.apart = 2 AND p.message_pk IS NOT NULL
+                 WHERE p.apart IS NOT NULL AND p.message_pk IS NOT NULL
                    AND p.message_pk NOT IN (SELECT value FROM json_each(?2))
                  UNION
                  SELECT p.message_pk FROM message_parse p
