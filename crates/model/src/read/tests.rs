@@ -675,6 +675,18 @@ fn read_at_is_a_time_or_a_position_in_one_string() {
         serde_json::to_value(&options).unwrap()["at"],
         "generation:2:3:4:5"
     );
+    let cursor = "generation:2:3:4:5:1234567890ABCDEF1234567890ABCDEF";
+    let checkpoint: ReadOptions = serde_json::from_value(serde_json::json!({"at":cursor})).unwrap();
+    assert_eq!(
+        checkpoint.annotation_position(),
+        options.annotation_position()
+    );
+    assert!(matches!(
+        checkpoint.annotation_at(),
+        Some(AnnotationAt::Position(4))
+    ));
+    assert_eq!(serde_json::to_value(checkpoint).unwrap()["at"], cursor);
+    assert!(crate::ReadPosition::parse(cursor).is_none());
     let schema = schemars::schema_for!(ReadOptions).to_value();
     assert_eq!(
         schema["properties"]["at"],

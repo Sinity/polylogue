@@ -48,7 +48,9 @@ pub(crate) fn prepare_with(
     let previous = after
         .map(|s| {
             polylogue_model::FeedPosition::parse(s).ok_or_else(|| {
-                Failure::bad_value("after takes the position from a completed feed batch")
+                Failure::bad_value(
+                    "after takes a query read_position.cursor or a completed feed position",
+                )
             })
         })
         .transpose()?;

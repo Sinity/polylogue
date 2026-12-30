@@ -88,6 +88,7 @@ impl fmt::Display for ReadPosition {
 /// A feed can resume authored changes only if the commit at the saved
 /// number still belongs to the same history. Plain read positions carry
 /// no such proof. Commit zero always names the empty prefix.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeedPosition {
     pub read: ReadPosition,
     pub authored_identity: Option<String>,

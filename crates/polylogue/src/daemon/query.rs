@@ -1197,7 +1197,11 @@ fn read_page(
 pub(crate) fn read_position(
     reader: &Reader<'_>,
 ) -> Result<crate::protocol::query::Position, Failure> {
-    let position = reader.read_position()?;
+    // Keep the numeric snapshot separate from the change cursor. Only
+    // the latter proves the authored prefix across a restore.
+    let checkpoint = reader.feed_position()?;
+    let cursor = checkpoint.to_string();
+    let position = checkpoint.read;
     let counter = |value: i64| {
         u64::try_from(value).map_err(|error| {
             Failure::new(
@@ -1207,7 +1211,7 @@ pub(crate) fn read_position(
         })
     };
     Ok(crate::protocol::query::Position {
-        cursor: position.to_string(),
+        cursor,
         index: counter(position.index)?,
         inputs: counter(position.inputs)?,
         authored: counter(position.authored)?,

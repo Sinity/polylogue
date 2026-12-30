@@ -369,10 +369,14 @@ fn deliveries_after_a_restored_backup_are_not_skipped() {
 
     let fixture = WriterArchive::at(&root);
     fixture.note("note", None, Some("discarded branch"), "session:test:a");
-    let passed = batch(&fixture, None).last().unwrap()["position"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let passed = {
+        let pool = fixture.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let position = crate::daemon::query::read_position(&reader).unwrap();
+        let stream = lines(prepare(&reader, None, 0, tempfile::tempfile().unwrap()).unwrap());
+        assert_eq!(stream.last().unwrap()["position"], position.cursor);
+        position.cursor
+    };
     drop(fixture);
 
     for path in [&wal, &shm] {

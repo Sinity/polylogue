@@ -1085,6 +1085,11 @@ fn check_position(reader: &Reader<'_>, options: &ReadOptions) -> Result<(), Erro
         {
             return Err(Reason::PositionAhead {}.into());
         }
+        if let Some(ReadAt::Checkpoint(checkpoint)) = &options.at
+            && !reader.can_resume_authored(checkpoint)?
+        {
+            return Err(Reason::PositionFromAnotherAuthoredHistory {}.into());
+        }
     }
     Ok(())
 }
