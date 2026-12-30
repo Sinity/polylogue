@@ -879,6 +879,73 @@ fn slot_links(conn: &Connection) -> Vec<(String, String, bool)> {
     .unwrap()
 }
 
+#[test]
+fn resolving_a_page_edit_only_reads_the_graph() {
+    let conn = db();
+    written(&conn, "first", &[page_record("work", "First", "linear")], 1).unwrap();
+    let context = WriteContext {
+        request: &request("edit"),
+        counter: 2,
+        hash: &|_| Ok(None),
+        pin: &|_, _| panic!("no quotation"),
+        quote: &|_| Ok(None),
+        reading: &|_| Ok(None),
+        facts: &mut Vec::new(),
+        reused_page: None,
+    };
+    let edit = page_record("work", "Second", "linear");
+    let value = shape(&edit).unwrap();
+    conn.pragma_update(None, "query_only", true).unwrap();
+    let resolved = context
+        .resolve(&conn, "edit".into(), edit, value, HashMap::new())
+        .unwrap();
+    let record = resolved.record.unwrap();
+    assert_eq!(record.body.root, "first");
+    assert_eq!(record.header.revises, header(&record.body).revises);
+    assert!(
+        record
+            .body
+            .links
+            .iter()
+            .any(|link| link.role == LinkRole::Revises
+                && link.reference == reference("annotation:first@first"))
+    );
+    assert_eq!(page_named(&conn, "work").record.fact.id, "first");
+}
+
+#[test]
+fn a_late_refusal_rolls_back_the_page_its_slot_and_the_receipt() {
+    let world = crate::fixture::writer::WriterArchive::new();
+    let accept = |annotations| {
+        world
+            .writer
+            .archive()
+            .user(crate::fixture::authored::operator_request(
+                "attempt".into(),
+                UserWrite::Assert { annotations },
+            ))
+    };
+    let statements = vec![
+        page_record("work", "Work", "linear"),
+        slot_on("page:attempt.1", "V"),
+    ];
+    let mut invalid = statements.clone();
+    invalid.push(slot_on("page:absent", "k"));
+    assert!(
+        matches!(accept(invalid), Err(StoreError::Refused(Reason::SlotOfNoPage { reference })) if reference == "page:absent")
+    );
+    let conn = crate::authored_records::test_db::writer(&world.archive.paths);
+    assert!(get(&conn, "attempt.1").unwrap().is_none());
+    assert!(get(&conn, "attempt.2").unwrap().is_none());
+    assert!(
+        crate::authored_records::stored_request(&conn, "attempt")
+            .unwrap()
+            .is_none()
+    );
+    assert!(!accept(statements).unwrap().repeat);
+    assert_eq!(slots_on(&conn, "attempt.1"), ["attempt.2"]);
+}
+
 /// Both callers saw an absent name. The creator whose write commits first supplies the actual
 /// title and layout, and the other creator reserves its skipped header ordinal.
 #[test]

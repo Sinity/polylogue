@@ -337,80 +337,37 @@ enum Stale {
     SkipRow,
 }
 
-/// The caller owns the transaction. Insert each fact before
-/// resolving the next statement, so skipped ordinals have no presence.
-fn accept(
-    conn: &Connection,
-    statements: &[NewAnnotation],
-    live_value: bool,
-    on_stale: Stale,
-    context: WriteContext<'_>,
-    saved: &mut SavedResolver<'_>,
-) -> Result<(UserOutcome, Vec<UserOutcome>)> {
-    let WriteContext {
-        request,
-        counter,
-        hash,
-        pin,
-        quote,
-        reading,
-        facts,
-        reused_page,
-    } = context;
-    if statements.is_empty() {
-        return Err(Reason::NoStatements {}.into());
+/// A statement can reuse a revision or propose a new one. The record's
+/// header names the exact bases checked against the writer's graph.
+struct Resolution {
+    part: UserOutcome,
+    record: Option<authored::Record<AnnotationFact>>,
+    affected: BTreeSet<String>,
+}
+
+impl Resolution {
+    fn reused(id: String) -> Self {
+        Self {
+            part: UserOutcome { id, repeat: true },
+            record: None,
+            affected: BTreeSet::new(),
+        }
     }
-    let arrival = Arrival {
-        author: request.authorship.author.to_string(),
-        via: request.authorship.via.as_str().into(),
-        at: request.at.unix_ms(),
-        on_stale: match request.authorship.via {
-            polylogue_model::authorship::Channel::Markup
-            | polylogue_model::authorship::Channel::Import => OnStale::Fork,
-            _ => OnStale::Refuse,
-        },
-    };
-    let mut store = StoredLinks::new(conn)?;
-    let mut parts = Vec::with_capacity(statements.len());
-    let mut affected = BTreeSet::new();
-    let mut dirty = BTreeSet::new();
-    let mut withdrew = false;
-    let mut revised = false;
-    let mut first_stale = None;
-    let mut answered = fields::Fields::default();
-    let mut wrote_field = false;
-    for (index, original) in statements.iter().enumerate() {
-        if index == 0
-            && let Some(id) = reused_page
-        {
-            parts.push(UserOutcome {
-                id: id.into(),
-                repeat: true,
-            });
-            continue;
-        }
-        let mut statement = original.clone();
-        let span_quotes = text_and_relations(&mut statement, pin)?;
-        // An answer reads its field by name.
-        let names_written = statement.kind == AnnotationKind::Value && wrote_field;
-        if !dirty.is_empty() && (names_written || needs_current(&statement)) {
-            current_revisions::recompute(conn, std::mem::take(&mut dirty))?;
-            wrote_field = false;
-        }
-        if statement.kind == AnnotationKind::Setting
-            && let Some(key) = statement.key.as_deref()
-        {
-            polylogue_model::settings::authorize_change(key, &request.authorship.author)?;
-        }
-        let value = validate_value(
-            conn,
-            request,
-            &mut statement,
-            live_value,
-            saved,
-            &mut answered,
-        )?;
-        pages::bind_links(conn, &mut statement, counter)?;
+}
+
+impl WriteContext<'_> {
+    /// Resolve against preceding statements in the same transaction. No
+    /// annotation, link, standing or receipt is written during this decision.
+    fn resolve(
+        &self,
+        conn: &Connection,
+        id: String,
+        mut statement: NewAnnotation,
+        value: values::Value,
+        span_quotes: HashMap<Reference, Vec<String>>,
+    ) -> Result<Resolution> {
+        let request = self.request;
+        pages::bind_links(conn, &mut statement, self.counter)?;
         let unique = statement
             .unique(&value, &request.authorship.author)
             .map_err(|error| Reason::BadAnnotation {
@@ -433,9 +390,18 @@ fn accept(
                 _ => {}
             }
         }
-        let id = authored::write_id(&request.id, index + 1, statements.len());
-        let mut plan = Plan::new(Entity::Annotation.key(&id), 1, arrival.clone(), &mut store);
-        let planned = plan
+        let arrival = Arrival {
+            author: request.authorship.author.to_string(),
+            via: request.authorship.via.as_str().into(),
+            at: request.at.unix_ms(),
+            on_stale: match request.authorship.via {
+                Channel::Markup | Channel::Import => OnStale::Fork,
+                _ => OnStale::Refuse,
+            },
+        };
+        let mut store = StoredLinks::new(conn)?;
+        let mut plan = Plan::new(Entity::Annotation.key(&id), 1, arrival, &mut store);
+        let (placed, mut planned) = plan
             .add(Write {
                 kind: statement.kind.as_str().into(),
                 key: statement.key.clone(),
@@ -446,48 +412,23 @@ fn accept(
                 unique,
             })
             .and_then(|placed| plan.finish().map(|planned| (placed, planned)))
-            .map_err(|error| refusal(&statement, error));
-        let (placed, mut planned) = match planned {
-            Err(error @ StoreError::Stale { .. }) if on_stale == Stale::SkipRow => {
-                first_stale.get_or_insert(error);
-                continue;
-            }
-            result => result?,
-        };
+            .map_err(|error| refusal(&statement, error))?;
         // A captured suggestion must never displace an explicit choice,
         // including a verb committed after the marker reader took its snapshot.
         if request.authorship.via == Channel::Markup
             && statement.kind.spec().single_valued_mark()
             && let Some(record) = planned.records.first()
         {
-            let mut chosen = None;
             for base in &record.header.revises {
                 let held = native(&base.rev);
                 if get(conn, &held)?.is_some_and(|row| row.fact.via != Channel::Markup) {
-                    chosen = Some(held.into_owned());
-                    break;
+                    return Ok(Resolution::reused(held.into_owned()));
                 }
             }
-            if let Some(id) = chosen {
-                parts.push(UserOutcome { id, repeat: true });
-                continue;
-            }
         }
-        match placed {
-            Placed::Already { heads } => {
-                let head = heads.first().expect("an occupied slot has a holder");
-                parts.push(UserOutcome {
-                    id: native(&head.rev).into(),
-                    repeat: true,
-                });
-                continue;
-            }
-            Placed::Written { revision, .. } => {
-                parts.push(UserOutcome {
-                    id: native(&revision.rev).into(),
-                    repeat: false,
-                });
-            }
+        if let Placed::Already { heads } = placed {
+            let head = heads.first().expect("an occupied slot has a holder");
+            return Ok(Resolution::reused(native(&head.rev).into()));
         }
         let record = planned.records.pop().expect("one placed record");
         let header = &record.header;
@@ -499,23 +440,46 @@ fn accept(
                 .map(|base| native(&base.rev))
                 .collect();
             fields::check_wording(conn, name, field, earlier.iter().map(AsRef::as_ref))?;
-            answered.wrote(Some(name));
-            wrote_field = true;
         }
-        withdrew |= !header.withdraws.is_empty();
-        revised |= !header.revises.is_empty();
         if conn
             .prepare_cached("SELECT 1 FROM authored.annotation WHERE id=?1")?
             .exists([&id])?
         {
-            return Err(StoreError::Conflict(id.clone()));
+            return Err(StoreError::Conflict(id));
         }
+        let links = self.resolve_links(&mut statement, header, &span_quotes)?;
+        let fact = canonical_fact(&AnnotationFact::from_request(
+            id,
+            native(&header.root).into(),
+            statement,
+            links,
+            request,
+        ))?;
+        Ok(Resolution {
+            part: UserOutcome {
+                id: fact.id.clone(),
+                repeat: false,
+            },
+            record: Some(authored::Record {
+                header: record.header,
+                body: fact,
+                slots: record.slots,
+            }),
+            affected: planned.affected_roots,
+        })
+    }
+
+    fn resolve_links(
+        &self,
+        statement: &mut NewAnnotation,
+        header: &authored::Header,
+        span_quotes: &HashMap<Reference, Vec<String>>,
+    ) -> Result<Vec<AnnotationLink>> {
         let mut links = Vec::with_capacity(statement.links.len() + header.revises.len());
-        for link in statement
-            .links
-            .iter()
+        for (role, reference) in std::mem::take(&mut statement.links)
+            .into_iter()
             .filter(|link| link.role != LinkRole::Revises)
-            .map(|link| (link.role, link.reference.clone()))
+            .map(|link| (link.role, link.reference))
             .chain(
                 header
                     .revises
@@ -523,13 +487,12 @@ fn accept(
                     .map(|base| (LinkRole::Revises, reference(base))),
             )
         {
-            let (role, reference) = link;
             // A sent message addresses a session identity. Its recipient's
             // changing transcript is not evidence for the message.
             let recipient = statement.kind == AnnotationKind::Message
                 && role == LinkRole::About
                 && matches!(reference, Reference::Session(_));
-            let source_quote = quote(&reference)?;
+            let source_quote = (self.quote)(&reference)?;
             if let LinkRole::Cites = role
                 && let Some(quotes) = span_quotes.get(&reference)
                 && source_quote
@@ -543,13 +506,13 @@ fn accept(
             }
             links.push(AnnotationLink {
                 seen_hash: if role.uses_text_hash() && !recipient {
-                    hash(&reference)?
+                    (self.hash)(&reference)?
                 } else {
                     None
                 },
                 quote: source_quote,
                 reading_version: if role == LinkRole::Cites {
-                    reading(&reference)?
+                    (self.reading)(&reference)?
                 } else {
                     None
                 },
@@ -557,17 +520,85 @@ fn accept(
                 reference,
             });
         }
-        let fact = canonical_fact(&AnnotationFact::from_request(
-            id,
-            native(&header.root).into(),
-            statement,
-            links,
+        Ok(links)
+    }
+}
+
+/// The caller owns the transaction. Insert each fact before
+/// resolving the next statement, so skipped ordinals have no presence.
+fn accept(
+    conn: &Connection,
+    statements: &[NewAnnotation],
+    live_value: bool,
+    on_stale: Stale,
+    context: WriteContext<'_>,
+    saved: &mut SavedResolver<'_>,
+) -> Result<(UserOutcome, Vec<UserOutcome>)> {
+    let request = context.request;
+    if statements.is_empty() {
+        return Err(Reason::NoStatements {}.into());
+    }
+    let mut parts = Vec::with_capacity(statements.len());
+    let mut affected = BTreeSet::new();
+    let mut dirty = BTreeSet::new();
+    let mut withdrew = false;
+    let mut revised = false;
+    let mut first_stale = None;
+    let mut answered = fields::Fields::default();
+    let mut wrote_field = false;
+    for (index, original) in statements.iter().enumerate() {
+        if index == 0
+            && let Some(id) = context.reused_page
+        {
+            parts.push(UserOutcome {
+                id: id.into(),
+                repeat: true,
+            });
+            continue;
+        }
+        let mut statement = original.clone();
+        let span_quotes = text_and_relations(&mut statement, context.pin)?;
+        // An answer reads its field by name.
+        let names_written = statement.kind == AnnotationKind::Value && wrote_field;
+        if !dirty.is_empty() && (names_written || needs_current(&statement)) {
+            current_revisions::recompute(conn, std::mem::take(&mut dirty))?;
+            wrote_field = false;
+        }
+        if statement.kind == AnnotationKind::Setting
+            && let Some(key) = statement.key.as_deref()
+        {
+            polylogue_model::settings::authorize_change(key, &request.authorship.author)?;
+        }
+        let value = validate_value(
+            conn,
             request,
-        ))?;
-        insert(conn, &fact, header, &record.slots, counter)?;
-        facts.push(fact);
-        dirty.extend(planned.affected_roots.iter().cloned());
-        affected.extend(planned.affected_roots);
+            &mut statement,
+            live_value,
+            saved,
+            &mut answered,
+        )?;
+        let id = authored::write_id(&request.id, index + 1, statements.len());
+        let resolved = match context.resolve(conn, id, statement, value, span_quotes) {
+            Err(error @ StoreError::Stale { .. }) if on_stale == Stale::SkipRow => {
+                first_stale.get_or_insert(error);
+                continue;
+            }
+            result => result?,
+        };
+        parts.push(resolved.part);
+        let Some(record) = resolved.record else {
+            continue;
+        };
+        insert(conn, &record, context.counter)?;
+        if record.body.kind == AnnotationKind::Field {
+            answered.wrote(record.body.key.as_deref());
+            wrote_field = true;
+        }
+        withdrew |= !record.header.withdraws.is_empty();
+        revised |= !record.header.revises.is_empty();
+        context.facts.push(record.body);
+        dirty.extend(resolved.affected.iter().cloned());
+        affected.extend(resolved.affected);
     }
     if parts.is_empty()
         && let Some(stale) = first_stale
