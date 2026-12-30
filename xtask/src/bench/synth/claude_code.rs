@@ -161,7 +161,11 @@ fn transcript(
                                 name: name.into(),
                                 input,
                             },
-                            None => ActivityPart::call(c, &text::command(&mut rng, bytes)),
+                            // Bash stores the command twice, in the input and as a separate field.
+                            None => ActivityPart::call(
+                                c,
+                                &text::command(&mut rng, bytes.saturating_sub(160) / 2),
+                            ),
                         }
                     })
                     .collect();

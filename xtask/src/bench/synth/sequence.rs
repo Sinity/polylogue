@@ -41,6 +41,7 @@ pub struct Sequence {
     lift: [[f64; 4]; 4],
     outcomes: BTreeMap<String, f64>,
     actions: BTreeMap<String, f64>,
+    short_share: f64,
     tables: BTreeMap<&'static str, Quantiles>,
 }
 
@@ -82,11 +83,27 @@ impl Sequence {
                 }
             }
         }
+        // The size table covers all actions. Reserve its lower end for
+        // records whose length the format already fixes. Otherwise each
+        // adjustable call draws short records a second time.
+        let actions = share("call.action").cloned().unwrap_or_default();
+        let short = |action: &str| match origin {
+            Origin::TraceLab => action != "shell",
+            Origin::ClaudeCode => matches!(action, "file_read" | "search"),
+            _ => false,
+        };
+        let total: f64 = actions.values().sum();
+        let fixed: f64 = actions
+            .iter()
+            .filter(|(k, _)| short(k))
+            .map(|(_, v)| v)
+            .sum();
         Some(Self {
             kinds,
             lift,
             outcomes: share("call.outcome").cloned().unwrap_or_default(),
-            actions: share("call.action").cloned().unwrap_or_default(),
+            actions,
+            short_share: if total > 0.0 { fixed / total } else { 0.0 },
             tables: TABLES
                 .into_iter()
                 .filter_map(|name| {
@@ -117,7 +134,7 @@ impl Sequence {
 }
 
 /// Bytes of a stored call without its text.
-const CALL_RECORD: u64 = 170;
+const CALL_RECORD: usize = 170;
 
 /// Draws of one origin's steps, from its sequence when the census has one.
 #[derive(Clone, Copy)]
@@ -204,11 +221,19 @@ impl<'a> Steps<'a> {
             .map_or_else(|| text::output_size(rng, mean), |bytes| bytes as usize)
     }
 
-    /// Bytes of a call's own text: what its stored record holds beyond the
-    /// tool's name, the call's ID and the field names.
+    /// Bytes of the indexed input as counted by the census.
     pub fn input_bytes(&self, rng: &mut Rng) -> usize {
-        self.draw(rng, "step.input_bytes")
-            .map_or(0, |bytes| bytes.saturating_sub(CALL_RECORD) as usize)
+        let Some(sequence) = self.0 else { return 0 };
+        let Some(table) = sequence.tables.get("step.input_bytes") else {
+            return 0;
+        };
+        let q = sequence.short_share + (1.0 - sequence.short_share) * rng.unit();
+        table.count_at(q) as usize
+    }
+
+    /// Bytes left for a command after the ID, tool and field names.
+    pub fn command_bytes(&self, rng: &mut Rng) -> usize {
+        self.input_bytes(rng).saturating_sub(CALL_RECORD)
     }
 
     /// What a call does; a shell command where the census does not say.

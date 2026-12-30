@@ -79,6 +79,9 @@ fn tracelab_rounds_preserve_sessions_messages_and_calls_through_import() {
         serde_json::from_str(&looping().to_string().replace("claude-code", "tracelab")).unwrap();
     profile["distributions"]["tracelab:step.calls"] =
         json!({"sum":2000,"count":1000,"quantiles":[[0,2],[1,2]]});
+    // Only the shell half of the population carries large command records.
+    profile["distributions"]["tracelab:step.input_bytes"] =
+        json!({"sum":310000,"count":1000,"quantiles":[[0,120],[0.499,120],[0.5,500],[1,500]]});
     let report = population(&profile, 12, 8, dir.path());
     let saved = census::Census::load(dir.path()).unwrap();
     let generated = &report["generated"]["tracelab"];
@@ -91,6 +94,20 @@ fn tracelab_rounds_preserve_sessions_messages_and_calls_through_import() {
     assert!(calls > 0);
     assert_eq!(generated["tool_calls"], calls);
     assert_eq!(generated["messages"], messages);
+    let large = saved
+        .sessions
+        .iter()
+        .flat_map(|s| &s.steps)
+        .filter(|&&(m, b, _)| {
+            super::super::steps::MEASURES[usize::from(m)].0 == "step.input_bytes"
+                && b >= super::super::steps::bucket(350)
+        })
+        .map(|&(_, _, n)| u64::from(n))
+        .sum::<u64>();
+    assert!(
+        (0.4..0.6).contains(&(large as f64 / calls as f64)),
+        "{large} of {calls}"
+    );
 }
 
 fn fit(census: &Path, out: &Path) -> Result<(Value, Vec<String>), String> {
@@ -149,8 +166,7 @@ fn fit_describes_unseen_sessions_and_regenerates_them_and_notices_another_worklo
     assert!((share("call.action", "file_edit") - 0.3).abs() < 0.05);
     let inputs = Quantiles::parse(&profile["distributions"]["claude-code:step.input_bytes"]);
     let half = inputs.unwrap().at(0.5);
-    // Below the table's own 550: a fifth of the calls are reads, whose one
-    // path makes them shorter. A short shell command would hold 200.
+    // The table's median is about 550. A short shell command would hold 200.
     assert!((350.0..600.0).contains(&half), "{half}");
     assert!(share("step.after_call", "call") > 0.65);
     // Steps in no order would follow a response as often as they occur.
@@ -212,6 +228,49 @@ fn synthetic_census(families: usize) -> Census {
         });
     }
     census
+}
+
+#[test]
+fn medians_give_each_observed_session_one_vote_even_with_a_long_tail() {
+    let mut census = synthetic_census(200);
+    let cells = super::super::steps::from_text;
+    for session in &mut census.sessions[..199] {
+        session.steps = cells(r#"[["step.input_bytes",30,1],["step.input_bytes",15,1]]"#).unwrap();
+    }
+    census.sessions[0].steps = cells(r#"[["step.input_bytes",30,100000]]"#).unwrap();
+    let units = Units::families(&census, super::super::DEFAULT_HUB);
+    let all = Selection::everything(&census, &units);
+    let measures =
+        draw::distributions(&census, &units, &all, &units.split).with_steps(&census, &units, &all);
+    let typical = &measures.numeric["claude-code:session.median.input_bytes"];
+    assert_eq!(typical.effective_size(), 199.0);
+    assert_eq!(
+        typical.quantile(0.5),
+        Some(super::super::steps::representative(15))
+    );
+    let all_calls = &measures.numeric["claude-code:step.input_bytes"];
+    assert_eq!(
+        all_calls.quantile(0.5),
+        Some(super::super::steps::representative(30))
+    );
+}
+
+#[test]
+fn a_constant_profile_still_detects_a_different_constant() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut census = synthetic_census(400);
+    let path = dir.path().join("profile.json");
+    census.write(&dir.path().join("before")).unwrap();
+    fit(&dir.path().join("before"), &path).unwrap();
+    for session in &mut census.sessions {
+        session.events = 10;
+    }
+    census.write(&dir.path().join("after")).unwrap();
+    let (report, _) = against(&dir.path().join("after"), &path);
+    assert_eq!(
+        report["verdicts"]["differs"]["claude-code:session.events"],
+        1.0
+    );
 }
 
 #[test]
