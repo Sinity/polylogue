@@ -12,6 +12,7 @@ publish.workspace = true
 "../../examples/cases/interrupted-stores.toml" = ["a_missed_kill_fails_the_delivery_that_requested_it"]
 
 [dependencies]
+hashlink = "0.12"
 hex.workspace = true
 crossbeam-channel.workspace = true
 libc.workspace = true

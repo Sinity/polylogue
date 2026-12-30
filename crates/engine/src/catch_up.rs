@@ -28,6 +28,7 @@ use crate::retry::Retries;
 use crate::run::Phases;
 use crate::want::Want;
 use crate::{EngineError, Report, parser_versions};
+use hashlink::LinkedHashSet;
 use polylogue_model::Failure;
 use polylogue_store::archive::writer::Position;
 use polylogue_store::writer::PublicationOutcome;
@@ -147,7 +148,7 @@ enum Walk {
     Wanted(Position),
     /// The listed inputs whose chains are not read yet, newest activity first.
     Listed {
-        left: VecDeque<String>,
+        left: LinkedHashSet<String>,
         /// When the list was read.
         since: Instant,
         stage: polylogue_store::activity::StageHandle,
@@ -155,6 +156,24 @@ enum Walk {
         reached: Option<polylogue_model::Timestamp>,
     },
     Done,
+}
+
+impl Walk {
+    /// A commit or a reader takes an input out of the walk exactly once.
+    /// Keep both ends in discovery order for the next ordinary turn.
+    fn take(&mut self, input: &str) -> Option<Instant> {
+        let Self::Listed {
+            left, since, stage, ..
+        } = self
+        else {
+            return None;
+        };
+        if !left.remove(input) {
+            return None;
+        }
+        stage.add(1);
+        Some(*since)
+    }
 }
 
 impl CatchUp {
@@ -215,36 +234,6 @@ impl CatchUp {
             self.read_later(input.clone(), Found::Wanted(self.wanted));
         }
         self.wants.push(Wanted { want, inputs });
-        self.take_requested();
-    }
-
-    /// The request and the list can arrive in either order. Transfer an
-    /// unplanned file to the reader once, preserving its earliest wait.
-    /// Leaving it on the list would report a wait even after publication.
-    fn take_requested(&mut self) {
-        let Walk::Listed {
-            left, since, stage, ..
-        } = &mut self.walk
-        else {
-            return;
-        };
-        if self.wants.is_empty() {
-            return;
-        }
-        let before = left.len();
-        left.retain(|input| {
-            let Some(work) = self.inputs.get_mut(input) else {
-                return true;
-            };
-            if !matches!(work.after, Some(Found::Wanted(_))) {
-                return true;
-            }
-            work.since = Some(work.since.map_or(*since, |at| at.min(*since)));
-            false
-        });
-        if left.len() < before {
-            stage.add((before - left.len()) as u64);
-        }
     }
 
     /// Answers the readers whose inputs are parsed. Inputs nobody waits for
@@ -299,10 +288,10 @@ impl CatchUp {
     fn read_later(&mut self, input: String, found: Found) {
         let since = match &self.walk {
             Walk::Listed { since, .. } if found.listed() => *since,
-            _ => Instant::now(),
+            _ => self.walk.take(&input).unwrap_or_else(Instant::now),
         };
         let work = self.inputs.entry(input).or_default();
-        work.since.get_or_insert(since);
+        work.since = Some(work.since.map_or(since, |at| at.min(since)));
         let mut found = work.after.map_or(found, |after| after.min(found));
         if let Some(front) = work.plan.front() {
             found = found.min(front.found);
@@ -492,14 +481,20 @@ impl CatchUp {
         )
         .unit(polylogue_store::activity::Unit::Files)
         .newest_first();
+        let left: LinkedHashSet<_> = left.into_iter().collect();
         stage.total(left.len() as u64);
         self.walk = Walk::Listed {
-            left: left.into(),
+            left,
             since: Instant::now(),
             stage,
             reached: None,
         };
-        self.take_requested();
+        // Requests already waiting for a fresh plan predate the list.
+        for (input, work) in &self.inputs {
+            if work.after.is_some() {
+                self.walk.take(input);
+            }
+        }
         Ok(())
     }
 
