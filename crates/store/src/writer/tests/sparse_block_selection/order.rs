@@ -19,6 +19,7 @@ fn records(
             start,
             |message,
              crate::read::MessageParse {
+                 owner: _,
                  blocks: _,
                  committed: _,
                  ordinal: order,

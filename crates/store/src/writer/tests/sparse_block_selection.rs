@@ -97,6 +97,42 @@ fn sparse_original_positions_survive_reopen_and_streaming_reads() {
             .unwrap()
             .is_some_and(|commit| commit > 0)
     );
+    let pk = reader.item_state(&sid("s")).unwrap().unwrap().session_pk;
+    let at = crate::read::TranscriptPosition {
+        session_pk: pk,
+        seq: 2,
+    };
+    reader
+        .conn()
+        .unwrap()
+        .authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Read {
+                table_name: "message_alias",
+                ..
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }))
+        .unwrap();
+    let before = crate::ordered_blocks::BLOCKS_DECODED.get();
+    let (one, parse) = reader
+        .sourced_message(&message.id, Some(at), Some(3))
+        .unwrap()
+        .unwrap();
+    assert_eq!(crate::ordered_blocks::BLOCKS_DECODED.get() - before, 1);
+    assert_eq!((one, parse.blocks), selected(&message, &[3]));
+    assert_eq!((parse.owner, parse.ordinal), (sid("s"), 0));
+    reader
+        .conn()
+        .unwrap()
+        .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+        .unwrap();
+    let (missing, parse) = reader
+        .sourced_message(&message.id, None, Some(2))
+        .unwrap()
+        .unwrap();
+    assert!(missing.blocks.is_empty());
+    assert_eq!(parse.blocks.block_count, 4);
+    assert_eq!(crate::ordered_blocks::BLOCKS_DECODED.get() - before, 1);
     let mut streamed = Vec::new();
     reader
         .select_messages(&sid("s"), false)
@@ -105,6 +141,7 @@ fn sparse_original_positions_survive_reopen_and_streaming_reads() {
             0,
             |message,
              crate::read::MessageParse {
+                 owner: _,
                  blocks: block_selection,
                  committed: _,
                  ordinal: _,

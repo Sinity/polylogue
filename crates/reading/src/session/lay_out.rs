@@ -698,7 +698,15 @@ pub(super) fn project(
         // previous record and any unshown items before loading it.
         *cache = None;
         let (record, mut facts) = match &key {
-            EntryKey::Message { message, .. } => crate::records::message(reader, message, None)?,
+            EntryKey::Message { message, .. } => crate::records::message(
+                reader,
+                message,
+                None,
+                Some(polylogue_store::read::TranscriptPosition {
+                    session_pk: composed.indexes[entry.part].pk,
+                    seq: entry.seq as u64,
+                }),
+            )?,
             EntryKey::Event { event } => (
                 Record::Event(reader.event_record(event)?.ok_or_else(|| {
                     Error::stale_cursor(format!("event {event} is no longer in this session"))
