@@ -1,7 +1,7 @@
 //! Parses a new parser version leaves as they are. An origin can declare
 //! what the latest change of a parser part reads otherwise
 //! ([`polylogue_sources::origin::NarrowChange`]). At the index's open, a
-//! chain parsed under the version before it that states nothing the change
+//! chain parsed under a covered version that states nothing the change
 //! touches takes the new version, with what its records held restated under
 //! the new declarations. It is then what parsing it again would give. Every
 //! other chain keeps its version, and catch-up reads it again.
@@ -18,10 +18,9 @@ type Chain = (i64, i64);
 
 pub(super) fn carry_unchanged_parses(index: &mut Connection) -> Result<()> {
     for origin in ORIGINS {
-        let Some((before, change)) = origin.before_narrow_change() else {
-            continue;
-        };
-        carry(index, origin.name, &before, &origin.parse_version(), change)?;
+        for (before, change) in origin.narrow_predecessors() {
+            carry(index, origin.name, &before, &origin.parse_version(), change)?;
+        }
     }
     Ok(())
 }
@@ -39,9 +38,11 @@ fn carry(
         .prepare(
             "SELECT p.input_pk, p.chain FROM parse_state p JOIN input_key k ON k.pk = p.input_pk
              WHERE k.origin = ?1 AND p.parser_version = ?2 AND p.state = 'parsed'
-               AND p.force_reparse = 0",
+               AND p.force_reparse = 0 AND (NOT ?3 OR p.unreadable = 0)",
         )?
-        .query_map([origin, before], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .query_map(params![origin, before, change.retry_unreadable], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?
         .collect::<rusqlite::Result<_>>()?;
     if chains.is_empty() {
         return Ok(());
@@ -58,10 +59,7 @@ fn carry(
     tx.commit()?;
     crate::log!(
         info,
-        "writer: {origin} parser {} {} -> {}: {carried} of {} files keep their parse, checked in {:.3} s; the others are read again",
-        change.part.name,
-        change.from,
-        change.part.version,
+        "writer: {origin} parser {before} -> {now}: {carried} of {} files keep their parse, checked in {:.3} s; the others are read again",
         chains.len(),
         started.elapsed().as_secs_f64()
     );

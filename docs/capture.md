@@ -315,6 +315,7 @@ A mistyped `--origin` gives one `bad_value` error listing the importable origins
 | aider | `.aider.llm.history` and `.aider.chat.history.md`, together or each on its own (by name and first line) | `aider`: the LLM history is the session, the Markdown a companion document |
 | Polylogue bundle | the bundle manifest ([reading.md](reading.md#writing-out)) | the bundle's own records |
 | Browser captures in the older envelope | only with `--origin browser-capture`: `browser_llm_session` v1 envelopes | the payload's origin |
+| Hook spool | `--origin hook-spool` reads copied `.ndjson` files beginning with `event_id` or `at_ns`. An older record without `event` can state its own `provider` and `event_type` anywhere. Its time comes from `timestamp`, then `observed_at_ms`, then `at_ns`. Keep the old carrier layout when it supplies a missing provider. | `hook-spool` |
 | A live-origin file outside its root | only with `--origin NAME`, or when the path keeps the harness's own layout; an origin with no parser yet is stored and waits for one | that origin |
 
 ### Earlier stores

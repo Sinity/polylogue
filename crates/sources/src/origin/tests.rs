@@ -142,9 +142,17 @@ fn parser_versions_are_declared_names_and_numbers() {
 #[test]
 fn a_narrow_change_is_the_latest_one_of_a_part_its_origin_reads_with() {
     for origin in ORIGINS {
-        if let Some((before, change)) = origin.before_narrow_change() {
+        if let Some(change) = &origin.narrow_change {
+            assert!(change.from.is_sorted(), "{}", origin.name);
+            assert_eq!(
+                change.from.last().unwrap() + 1,
+                change.part.version,
+                "{}",
+                origin.name
+            );
+        }
+        for (before, change) in origin.narrow_predecessors() {
             assert!(origin.parts.contains(&change.part), "{}", origin.name);
-            assert_eq!(change.from + 1, change.part.version, "{}", origin.name);
             assert_ne!(before, origin.parse_version(), "{}", origin.name);
         }
     }

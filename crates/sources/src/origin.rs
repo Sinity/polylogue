@@ -418,14 +418,16 @@ impl ParserPart {
     }
 }
 
-/// What a new version of one part reads otherwise than the version before
-/// it, where that is little: chains it does not touch keep their parse and
+/// What a new version of one part reads differently from the listed
+/// versions: chains it does not touch keep their parse and
 /// take the new version, and only the others are read again. It is declared
 /// beside the part and removed when the part changes again.
 pub struct NarrowChange {
     pub part: ParserPart,
-    /// The version before it.
-    pub from: u32,
+    /// Earlier versions covered by this change, oldest first.
+    pub from: &'static [u32],
+    /// Previously unreadable records can now yield rows.
+    pub retry_unreadable: bool,
     /// Whether a prompt of this text may be read otherwise. A chain that
     /// states such a prompt is read again.
     pub prompt: fn(&str) -> bool,
@@ -708,7 +710,16 @@ impl OriginSpec {
         crate::document::native::NativeDocument::at(path, self.side_file?(path)?)
     }
 
-    pub fn open_input(&self, path: &Path, input: &str, chain: i64) -> Option<Parse> {
+    pub fn open_input(
+        &self,
+        path: &Path,
+        input: &str,
+        chain: i64,
+        imported: bool,
+    ) -> Option<Parse> {
+        if imported && self.name == crate::hook_spool::ORIGIN {
+            return crate::hook_spool::open_spool(path, true);
+        }
         self.native_document(path)
             .map(|file| file.open(input, chain))
             .or_else(|| (self.open)(path))
@@ -733,18 +744,20 @@ impl OriginSpec {
         self.version_with(|part| part.version)
     }
 
-    /// The parser version before this origin's narrow change, with the
-    /// change: chains parsed under it need not all be read again.
-    pub fn before_narrow_change(&self) -> Option<(String, &NarrowChange)> {
-        let change = self.narrow_change.as_ref()?;
-        let before = self.version_with(|part| {
-            if part.name == change.part.name {
-                change.from
-            } else {
-                part.version
-            }
-        });
-        Some((before, change))
+    /// Older versions covered by the same narrow change, earliest first.
+    pub fn narrow_predecessors(&self) -> impl Iterator<Item = (String, &NarrowChange)> {
+        self.narrow_change.iter().flat_map(move |change| {
+            change.from.iter().map(move |&previous| {
+                let before = self.version_with(|part| {
+                    if part.name == change.part.name {
+                        previous
+                    } else {
+                        part.version
+                    }
+                });
+                (before, change)
+            })
+        })
     }
 
     fn version_with(&self, version: impl Fn(&ParserPart) -> u32) -> String {
@@ -1631,6 +1644,7 @@ pub static ORIGINS: &[OriginSpec] = &[
             holds_package: always,
         },
         name: crate::harness_stream::ORIGIN,
+        narrow_change: Some(crate::hook_spool::STREAM_CHANGE),
         parts: parts!(
             crate::harness_stream::PART,
             crate::claude_code::PART,
@@ -1646,6 +1660,7 @@ pub static ORIGINS: &[OriginSpec] = &[
     },
     OriginSpec {
         name: crate::harness_stream::HOSTED,
+        narrow_change: Some(crate::hook_spool::STREAM_CHANGE),
         parts: parts!(
             crate::harness_stream::PART,
             crate::claude_code::PART,
