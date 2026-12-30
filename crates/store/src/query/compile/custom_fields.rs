@@ -530,7 +530,8 @@ pub(crate) fn changes_after(
         .and_then(|text| polylogue_model::FeedPosition::parse(&text));
     let Some(position) = position else {
         return Err(QueryError::Invalid {
-            message: "after: takes the position from a completed feed batch".into(),
+            message: "after: takes a query read_position.cursor or a completed feed position"
+                .into(),
             position: x.span.start,
         });
     };

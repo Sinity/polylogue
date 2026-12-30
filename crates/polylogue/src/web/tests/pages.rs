@@ -491,12 +491,18 @@ fn live_initial_queries_page_through_the_real_http_api() {
             let (status, _, body) = send(&r, authed(get(&path)).body(Body::empty()).unwrap()).await;
             assert_eq!(status, StatusCode::OK, "{body}");
             let page: serde_json::Value = serde_json::from_str(&body).unwrap();
-            assert!(
-                page["read_position"]["cursor"]
-                    .as_str()
-                    .and_then(polylogue_model::ReadPosition::parse)
-                    .is_some(),
-                "{page}"
+            let position = &page["read_position"];
+            let checkpoint = position["cursor"]
+                .as_str()
+                .and_then(polylogue_model::FeedPosition::parse)
+                .unwrap();
+            assert_eq!(
+                checkpoint.read,
+                serde_json::from_value::<polylogue_model::ReadPosition>(position.clone()).unwrap()
+            );
+            assert_eq!(
+                checkpoint.authored_identity.is_some(),
+                checkpoint.read.authored > 0
             );
             for row in page["rows"].as_array().unwrap() {
                 assert_eq!(row["kind"], "session");

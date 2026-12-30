@@ -169,6 +169,17 @@ impl StoredChain {
 
     /// Checks the mapping on the caller's snapshot when it already has one.
     /// `conn` has `inputs.db` attached as `inputs`.
+    pub(crate) fn checked_on(
+        conn: &Connection,
+        catalog: &Path,
+        input: &str,
+        chain: i64,
+        range: Range<u64>,
+    ) -> Result<Self> {
+        crate::staging::require_range(conn, input, chain, range.clone())?;
+        Self::load_on(conn, catalog, input, chain, range)
+    }
+
     pub(crate) fn load_on(
         conn: &Connection,
         catalog: &Path,

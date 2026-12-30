@@ -2338,7 +2338,7 @@ fn grammar_and_feed_failures_show_the_correction_and_exit_two() {
     assert_eq!(failure.kind, command_surface::FailureKind::BadValue);
     assert_eq!(
         failure.message,
-        "after takes the position from a completed feed batch"
+        "after takes a query read_position.cursor or a completed feed position"
     );
 }
 

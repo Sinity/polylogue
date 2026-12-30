@@ -57,6 +57,46 @@ impl HomePaths {
         }
     }
 
+    /// Publishing an export or manifest must not add files to the archive.
+    pub fn check_output(&self, path: &Path) -> crate::Result<()> {
+        if Self::resolved_root(path).starts_with(Self::resolved_root(&self.archive_dir())) {
+            return Err(crate::StoreError::invalid(
+                "choose an output path outside archive/",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Exclude the writer for the duration of an offline operation.
+    /// A backup can contain only archive/, with no owner file yet.
+    pub(crate) fn stopped_guard(&self) -> crate::Result<std::fs::File> {
+        if !self.archive_json().is_file() {
+            return Err(crate::StoreError::invalid(
+                "expected a home containing archive/archive.json",
+            ));
+        }
+        let file = match std::fs::File::open(self.lock()) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .read(true)
+                    .write(true)
+                    .open(self.lock())?
+            }
+            Err(error) => return Err(error.into()),
+        };
+        match file.try_lock_shared() {
+            Ok(()) => Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => Err(crate::StoreError::Locked {
+                path: self.home.clone(),
+                holder: None,
+            }),
+            Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
     /// The latest recorded walk per machine, outside any index read.
     pub fn source_walks(&self) -> crate::Result<Vec<polylogue_model::capture::FileWalk>> {
         crate::run_state::walks(&self.run_state())

@@ -66,6 +66,24 @@ impl Verification {
 /// Check an existing, stopped archive without opening an index, migrating,
 /// collecting tails or looking for sources. The caller supplies its home.
 pub fn restored(root: &Path, against: Option<&Path>) -> Result<Verification> {
+    check_restored(root, against, None)
+}
+
+/// As for restored, also emit the same revision inventory as live verification.
+pub fn restored_manifest(
+    root: &Path,
+    against: Option<&Path>,
+    out: &mut dyn Write,
+) -> Result<Verification> {
+    let _guard: std::fs::File = HomePaths::of(root).stopped_guard()?;
+    check_restored(root, against, Some(out))
+}
+
+fn check_restored(
+    root: &Path,
+    against: Option<&Path>,
+    manifest: Option<&mut dyn Write>,
+) -> Result<Verification> {
     let paths = HomePaths::of(root);
     let mut found = Verification {
         recovery: Some(Recovery::default()),
@@ -137,6 +155,17 @@ pub fn restored(root: &Path, against: Option<&Path>) -> Result<Verification> {
         |first, last| conn.all(&BlobRow::BATCH, params![first, last, BLOB_BATCH]),
     )?;
     found.timings.blobs_ms = elapsed_ms(started);
+    if let Some(out) = manifest {
+        let started = Instant::now();
+        found.manifest = Some(write_manifest(
+            &ManifestSource::Stopped(&conn, &paths),
+            &Arc::new(paths.blobs()),
+            out,
+            &mut found,
+            &mut |_| Ok(()),
+        )?);
+        found.timings.manifest_ms = Some(elapsed_ms(started));
+    }
     found.finish(&required);
     Ok(found)
 }

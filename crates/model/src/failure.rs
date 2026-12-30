@@ -266,6 +266,8 @@ reasons! {
         "historical context does not accept around; select its context message";
     PositionFromAnotherIndexInstance "position_from_another_index_instance" => BadRequest {}
         "read --at position belongs to another index generation";
+    PositionFromAnotherAuthoredHistory "position_from_another_authored_history" => BadRequest {}
+        "read --at position belongs to another authored history";
     PositionAhead "position_ahead" => BadRequest {}
         "read --at position is ahead of this reader";
     HistoricalReadTarget "historical_read_target" => BadRequest {}

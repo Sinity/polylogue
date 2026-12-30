@@ -14,6 +14,7 @@ pub struct Position {
     pub queries: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search: Option<polylogue_store::read::SearchPosition>,
+    /// Opaque change position for feed after:, distinct from the page cursor.
     pub cursor: String,
 }
 

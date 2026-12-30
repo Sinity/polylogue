@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 #[serde(try_from = "String", into = "String")]
 pub enum ReadAt {
     Position(crate::ReadPosition),
+    /// A query's change cursor also names the authored commit at the cutoff.
+    Checkpoint(crate::FeedPosition),
     Time(crate::Timestamp),
     /// A time in the shared time grammar, resolved against the accepted
     /// read's clock.
@@ -26,8 +28,12 @@ impl TryFrom<String> for ReadAt {
                 None => Self::TimeExpression(text),
             });
         }
-        if let Some(position) = crate::ReadPosition::parse(&text) {
-            return Ok(Self::Position(position));
+        if let Some(position) = crate::FeedPosition::parse(&text) {
+            return Ok(if position.authored_identity.is_some() {
+                Self::Checkpoint(position)
+            } else {
+                Self::Position(position.read)
+            });
         }
         if text.trim().is_empty() {
             return Err("read --at requires a time or a local position".into());
@@ -44,6 +50,7 @@ impl std::fmt::Display for ReadAt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Position(position) => position.fmt(f),
+            Self::Checkpoint(position) => position.fmt(f),
             Self::Time(at) => at.fmt(f),
             Self::TimeExpression(text) => f.write_str(text),
         }
@@ -429,6 +436,7 @@ impl ReadOptions {
     pub fn annotation_position(&self) -> Option<&crate::ReadPosition> {
         match &self.at {
             Some(ReadAt::Position(position)) => Some(position),
+            Some(ReadAt::Checkpoint(position)) => Some(&position.read),
             _ => None,
         }
     }
@@ -436,6 +444,7 @@ impl ReadOptions {
     pub fn annotation_at(&self) -> Option<AnnotationAt> {
         match self.at.as_ref()? {
             ReadAt::Position(position) => Some(AnnotationAt::Position(position.authored)),
+            ReadAt::Checkpoint(position) => Some(AnnotationAt::Position(position.read.authored)),
             ReadAt::Time(at) => Some(AnnotationAt::Time(*at)),
             ReadAt::TimeExpression(_) => None,
         }

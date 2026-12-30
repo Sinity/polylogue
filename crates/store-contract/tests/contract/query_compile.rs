@@ -231,7 +231,7 @@ fn a_feed_position_names_all_five_counters() {
     c("feed where after:generation:12:9:3:1:1234567890ABCDEF1234567890ABCDEF");
     assert!(
         compile_err("feed where after:generation:12:3")
-            .contains("position from a completed feed batch")
+            .contains("a query read_position.cursor or a completed feed position")
     );
 }
 

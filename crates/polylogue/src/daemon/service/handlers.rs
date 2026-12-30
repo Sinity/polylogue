@@ -619,13 +619,7 @@ impl Operation for Pack {
             )
         });
         Ok(match written {
-            Ok(written) => Answer::ok(protocol::pack::Written {
-                file,
-                pack: written.pack,
-                bytes: written.bytes,
-                records: written.counts,
-                omissions: written.omissions.iter().map(ToString::to_string).collect(),
-            }),
+            Ok(written) => Answer::ok(protocol::pack::Written::new(file, written)),
             Err(error) => store_error(&error),
         })
     }
