@@ -760,11 +760,13 @@ fn pages(alias: &str) -> String {
 
 /// Whether another session states a page that the session whose key is
 /// `session_pk` states too: a cloud session copied out more than once, or a
-/// session and one resumed from its transcript.
+/// session and one resumed from its transcript. Seek that session's pages
+/// first. A repository comparison executes one statement per peer and
+/// would otherwise rebuild the entire list of shared pages for every one.
 fn page_is_shared(session_pk: &str) -> String {
     format!(
-        "({session_pk} IN (SELECT u.session_pk FROM {} WHERE EXISTS (
-            SELECT 1 FROM {} WHERE o.url=u.url AND o.session_pk<>u.session_pk)))",
+        "EXISTS (SELECT 1 FROM {} WHERE u.session_pk={session_pk} AND EXISTS (
+            SELECT 1 FROM {} WHERE o.url=u.url AND o.session_pk<>u.session_pk))",
         pages("u"),
         pages("o")
     )

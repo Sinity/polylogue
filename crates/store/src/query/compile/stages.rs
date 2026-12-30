@@ -3,6 +3,27 @@
 
 use super::*;
 
+/// A session price and its unpriced responses feed several aggregate
+/// columns. Read each once per input row, keeping only the scalar inputs
+/// needed by the grouping. Cheaper aggregates can stay in a single scan.
+pub(super) struct AggregateInputs<'a> {
+    pub count: &'a str,
+    pub projected: Option<Vec<String>>,
+}
+
+impl AggregateInputs<'_> {
+    pub fn value(&mut self, sql: String) -> String {
+        let Some(columns) = &mut self.projected else {
+            return sql;
+        };
+        let index = columns.iter().position(|v| v == &sql).unwrap_or_else(|| {
+            columns.push(sql);
+            columns.len() - 1
+        });
+        format!("v{index}")
+    }
+}
+
 impl<'a> Compiler<'a> {
     pub(super) fn note_field(&mut self, field: &str) {
         if field == "clustered_time" || field.ends_with(".clustered_time") {
@@ -80,6 +101,7 @@ impl<'a> Compiler<'a> {
         field: &str,
         argument: &str,
         expr: &str,
+        rows: &mut AggregateInputs<'_>,
     ) -> Vec<(String, String, ColKind)> {
         let mut out = vec![];
         let flat_field = column_name(argument);
@@ -90,7 +112,7 @@ impl<'a> Compiler<'a> {
                 format!("pending_{flat_field}"),
                 format!(
                     "coalesce(sum(NOT ({})),0)",
-                    crate::session_sql::current(&scope.a.s, name)
+                    rows.value(crate::session_sql::current(&scope.a.s, name))
                 ),
                 ColKind::Number,
             ));
@@ -100,7 +122,7 @@ impl<'a> Compiler<'a> {
                 format!("unmeasured_calls_{flat_field}"),
                 format!(
                     "CASE WHEN count(*)=0 THEN 0 ELSE sum({}) END",
-                    crate::session_sql::span(&scope.a.s, "tool_untimed")
+                    rows.value(crate::session_sql::span(&scope.a.s, "tool_untimed"))
                 ),
                 ColKind::Number,
             ));
@@ -110,30 +132,49 @@ impl<'a> Compiler<'a> {
         // partial when a spawning call names an unstored child.
         if matches!(function, AggregateFunction::Sum | AggregateFunction::Avg) {
             let s = &scope.a.s;
-            let unpriced = |sessions: &str| crate::measure::unpriced_in(sessions);
-            let partial = match (scope.unit, field) {
+            let (partial, responses) = match (scope.unit, field) {
                 (Unit::Turns, field) if scope.unit.response_token_total(field) => {
-                    Some(format!("{}.missing_{field}", scope.a.row))
+                    (Some(format!("{}.missing_{field}", scope.a.row)), None)
                 }
-                (Unit::Sessions, field) if scope.unit.response_token_total(field) => Some(format!(
-                    "EXISTS (SELECT 1 FROM message m WHERE m.session_pk={s}.pk AND {} AND m.{field} IS NULL)",
-                    crate::session_sql::own_responses()
-                )),
-                (Unit::Turns, "cost") => Some(scope.a.expand("NOT {r}.cost_complete")),
-                (Unit::Orders, "cost") => Some(format!(
-                    "NOT {}",
-                    crate::query::orders::cost_complete(&scope.a)
-                )),
-                (Unit::Sessions, "cost") => Some(format!("{} > 0", unpriced(&format!("{s}.pk")))),
+                (Unit::Sessions, field) if scope.unit.response_token_total(field) => {
+                    let missing = rows.value(format!(
+                        "EXISTS (SELECT 1 FROM message m WHERE m.session_pk={s}.pk AND {} AND m.{field} IS NULL)",
+                        crate::session_sql::own_responses()
+                    ));
+                    (Some(missing), None)
+                }
+                (Unit::Turns, "cost") => (
+                    Some(scope.a.expand("NOT {r}.cost_complete")),
+                    Some(scope.a.expand("{r}.unpriced_responses")),
+                ),
+                (Unit::Orders, "cost") => (
+                    Some(format!(
+                        "NOT {}",
+                        crate::query::orders::cost_complete(&scope.a)
+                    )),
+                    Some(crate::query::orders::unpriced_responses(&scope.a)),
+                ),
+                (Unit::Sessions, "cost") => {
+                    let count = rows.value(crate::measure::unpriced_in(&format!("{s}.pk")));
+                    (Some(format!("{count} > 0")), Some(count))
+                }
                 (Unit::Sessions, "tree_cost") => {
                     let tree = fields::spawn_tree(s);
-                    Some(format!(
-                        "({} > 0 OR EXISTS (SELECT 1 FROM session_link xl JOIN session xs ON xs.id = xl.parent_id \
-                     WHERE xl.kind = 'spawn' AND NOT EXISTS (SELECT 1 FROM session xc WHERE xc.id = xl.child_id) AND xs.pk IN ({tree})))",
-                        unpriced(&tree)
-                    ))
+                    let count = rows.value(crate::measure::unpriced_in(&tree));
+                    let missing = rows.value(format!(
+                        "EXISTS (SELECT 1 FROM session_link xl JOIN session xs ON xs.id = xl.parent_id \
+                         WHERE xl.kind = 'spawn' AND NOT EXISTS (SELECT 1 FROM session xc WHERE xc.id = xl.child_id) AND xs.pk IN ({tree}))"
+                    ));
+                    (Some(format!("({count} > 0 OR {missing})")), Some(count))
                 }
-                _ => None,
+                (Unit::Messages, "cost") => (
+                    None,
+                    Some(format!(
+                        "({} AND ({expr}) IS NULL)",
+                        crate::session_sql::own_response(&scope.a.m)
+                    )),
+                ),
+                _ => (None, None),
             };
             if let Some(partial) = partial {
                 out.push((
@@ -142,17 +183,6 @@ impl<'a> Compiler<'a> {
                     ColKind::Number,
                 ));
             }
-            let responses = match (scope.unit, field) {
-                (Unit::Turns, "cost") => Some(scope.a.expand("{r}.unpriced_responses")),
-                (Unit::Orders, "cost") => Some(crate::query::orders::unpriced_responses(&scope.a)),
-                (Unit::Sessions, "cost") => Some(unpriced(&format!("{s}.pk"))),
-                (Unit::Sessions, "tree_cost") => Some(unpriced(&fields::spawn_tree(s))),
-                (Unit::Messages, "cost") => Some(format!(
-                    "({} AND ({expr}) IS NULL)",
-                    crate::session_sql::own_response(&scope.a.m)
-                )),
-                _ => None,
-            };
             if let Some(responses) = responses {
                 out.push((
                     format!("unpriced_{flat_field}"),
@@ -165,7 +195,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// One aggregate's columns: its value, then what qualifies it.
-    /// `rows_count` counts the rows entering the grouping, and `only` is the
+    /// `rows.count` counts the rows entering the grouping, and `only` is the
     /// condition a row meets to enter this aggregate, when some do not.
     pub(super) fn agg_with<F>(
         &mut self,
@@ -173,7 +203,7 @@ impl<'a> Compiler<'a> {
         at: usize,
         field: &mut F,
         evidence: Option<(&RowContext, &str)>,
-        rows_count: &str,
+        rows: &mut AggregateInputs<'_>,
         only: Option<&str>,
     ) -> Result<Vec<(String, String, ColKind)>, QueryError>
     where
@@ -190,13 +220,16 @@ impl<'a> Compiler<'a> {
             });
         }
         if f.arguments.is_empty() {
-            return Ok(vec![(col, rows_count.into(), ColKind::Number)]);
+            return Ok(vec![(col, rows.count.into(), ColKind::Number)]);
         }
         let inputs = f
             .arguments
             .iter()
-            .map(|argument| self.sql_expression_with(argument, at, field))
-            .collect::<Result<Vec<_>, _>>()?;
+            .map(|argument| {
+                let (sql, kind) = self.sql_expression_with(argument, at, field)?;
+                Ok((rows.value(sql), kind))
+            })
+            .collect::<Result<Vec<_>, QueryError>>()?;
         let (expr, kind) = &inputs[0];
         let kind = *kind;
         if !matches!(
@@ -308,6 +341,7 @@ impl<'a> Compiler<'a> {
                 native,
                 name,
                 expr,
+                rows,
             ));
         }
         Ok(out)

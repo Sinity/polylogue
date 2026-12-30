@@ -1765,6 +1765,18 @@ impl Compiler<'_> {
         } else {
             rows_count
         };
+        let price = unit_rows
+            .as_ref()
+            .is_some_and(|rows| rows.unit == Unit::Sessions)
+            && aggregates.iter().any(|a| {
+                matches!(a.function, AggregateFunction::Sum | AggregateFunction::Avg)
+                    && matches!(a.arguments.first(), Some(Expression::Field { name })
+                        if matches!(input.measure_field(name), Some("cost" | "tree_cost")))
+            });
+        let mut rows = stages::AggregateInputs {
+            count: rows_count,
+            projected: price.then(Vec::new),
+        };
         let mut columns: Vec<RelationColumn> = vec![];
         let mut select = vec![];
         let mut keys = vec![];
@@ -1777,6 +1789,7 @@ impl Compiler<'_> {
             let (group_keys, join) = self.group_keys(input, group, at)?;
             input_from.push_str(&join);
             for (column, expression) in group_keys {
+                let expression = rows.value(expression);
                 select.push(format!("{expression} AS {}", column_sql(&column.slot)));
                 if columns.iter().any(|prior| prior.name == column.name) {
                     return Err(duplicate(&column.name));
@@ -1803,7 +1816,7 @@ impl Compiler<'_> {
         for (aggregate, test) in aggregates.iter().zip(&tests) {
             if let Some(test) = test {
                 values.extend(
-                    share_columns(&aggregate.column(), test)
+                    share_columns(&aggregate.column(), &rows.value(test.clone()))
                         .into_iter()
                         .enumerate()
                         .map(|(index, (name, sql))| (name, sql, ColKind::Number, None, index == 3)),
@@ -1867,7 +1880,7 @@ impl Compiler<'_> {
                     }
                 },
                 evidence,
-                rows_count,
+                &mut rows,
                 once.as_deref(),
             )?;
             for (index, (name, expression, kind)) in values_for_aggregate.into_iter().enumerate() {
@@ -1880,6 +1893,19 @@ impl Compiler<'_> {
                     evidence,
                 ));
             }
+        }
+        if let Some(inputs) = rows.projected {
+            let name = self.slot();
+            let projection = inputs
+                .iter()
+                .enumerate()
+                .map(|(i, sql)| format!("{sql} AS v{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.ctes.push(format!(
+                "{name} AS MATERIALIZED (SELECT {projection} FROM {input_from})"
+            ));
+            input_from = name;
         }
         let mut seen_evidence = std::collections::BTreeMap::new();
         for (name, expression, kind, reference, evidence) in values {

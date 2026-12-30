@@ -1936,6 +1936,17 @@ fn tree_cost_follows_spawn_links_only() {
         .push(link(LinkKind::Spawn, "test:grandchild", "test:missing"));
     f.write_session(session_of("test:grandchild"), vec![]);
     assert_eq!(costs(&f, "grandchild"), (usd(4), serde_json::Value::Null));
+    let pool = f.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let row = &group_rows(
+        &reader,
+        "sessions where id:test:parent | agg sum(cost), sum(tree_cost)",
+    )[0];
+    assert_eq!(row["sum_cost"], 1.0, "{row}");
+    assert_eq!(row["partial_cost"], 0);
+    assert_eq!(row["sum_tree_cost"], 7.0);
+    assert_eq!(row["partial_tree_cost"], 1);
+    assert_eq!(row["unpriced_tree_cost"], 0);
 }
 
 /// A page's short references: each session's origin and the shortest start
