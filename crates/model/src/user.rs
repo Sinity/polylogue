@@ -651,6 +651,8 @@ pub enum ImportBinding {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ImportJobReport {
     /// `verified`, `progress`, `paused`, `finished`, `incomplete` or `failed`.
+    /// A live `finished` report accounts for every listed conversation as
+    /// captured or unchanged and reports no failures.
     pub kind: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub generation: String,

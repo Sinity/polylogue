@@ -398,6 +398,18 @@ pub(crate) fn report(
         // the previous counts intact, even after checkpoint loss.
         return Err(refused("scope_changed"));
     }
+    // A restart can discover a different population. Reconcile this final
+    // listing, without comparing it to the previous worker's checkpoint.
+    let counts = report.counts;
+    if report.kind == "finished"
+        && (counts.failed != 0
+            || counts.captured.checked_add(counts.unchanged) != Some(counts.listed))
+    {
+        return Err(StoreError::Invalid(
+            "a finished import must capture or confirm every listed conversation without failures"
+                .into(),
+        ));
+    }
     let event = ImportJobEvent {
         request: request.into(),
         at,

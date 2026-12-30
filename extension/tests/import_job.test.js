@@ -15,6 +15,7 @@ function setup({
 }) {
   const reports = [];
   const checks = [];
+  const inspections = [];
   const problems = [];
   const stored = [];
   const operations = {
@@ -34,10 +35,13 @@ function setup({
       const { ids } = body;
       return { json: { daemon: "running", conversations: ids.map((id) => ({ id, ...(held[id] || { messages: null }) })) } };
     },
-    inspect: ({ receipt }) => ({ json: {
-      conversation: { provider: receipt.provider, id: receipt.conversation }, scope: binding.scope ?? (files.length ? "example" : null),
-      files: files.map((file) => ({ ...file, slot: { field: file.id }, result: archived.get(file.id) && { refusal: archived.get(file.id).refusal } })),
-    } }),
+    inspect: ({ receipt }) => {
+      inspections.push(receipt);
+      return { json: {
+        conversation: { provider: receipt.provider, id: receipt.conversation }, scope: binding.scope ?? (files.length ? "example" : null),
+        files: files.map((file) => ({ ...file, slot: { field: file.id }, result: archived.get(file.id) && { refusal: archived.get(file.id).refusal } })),
+      } };
+    },
     file: ({ result, bytes }) => {
       archived.set(result.slot.field, { bytes, refusal: result.refusal });
       return { json: {} };
@@ -74,7 +78,7 @@ function setup({
   const host = new Host(chrome.runtime);
   const capturer = new Capturer({ chrome, host, instance: async () => job.claimed_by, outbox: new Outbox(database), seen: chrome.storage.session, scheduler });
   const importJob = new ImportJob({ chrome, host, capturer, indexedDB: database, instance: async () => job.claimed_by, log: (text) => problems.push(text), sleep: async () => {} });
-  return { importJob, reports, checks, stored, lists, chrome, capturer, problems, database, archived };
+  return { importJob, reports, checks, inspections, stored, lists, chrome, capturer, problems, database, archived };
 }
 
 const local = { kind: "local", by: "ext-1" };
@@ -427,17 +431,51 @@ it("after cancellation no second file starts, and a new import can finish it", a
   expect(resumed.reports.at(-1).kind).toBe("finished");
 });
 
-it("a conversation with a terminally unavailable file leaves a visible incomplete outcome", async () => {
-  const run = setup({ job, files, held: {}, listing: () => listingPage(["c1"], null), fetchFile(id) {
-    return id === "first" ? fileResponse() : { status: 404, error: "expired" };
+it("rechecks a refused attachment on the same receipt while the conversation is still spooled", async () => {
+  const claimed = { ...job };
+  const held = {};
+  const requested = [];
+  let expired = true;
+  const run = setup({ job: claimed, files, held, listing: () => listingPage(["c1"], null), fetchFile(id) {
+    requested.push(id);
+    return id === "second" && expired ? { status: 404, error: "expired" } : fileResponse();
   } });
+  const incomplete = { kind: "incomplete", counts: { listed: 1, captured: 0, unchanged: 0, failed: 1 } };
   await run.importJob.step();
   expect(run.archived.get("second").refusal).toBe("expired");
+  expect(run.reports.at(-1)).toMatchObject(incomplete);
+  const [receipt] = run.inspections;
+
+  held.c1 = { spooled: true };
+  claimed.id = "still-expired";
+  await run.importJob.step();
+  expect(run.reports.at(-1)).toMatchObject(incomplete);
+
+  expired = false;
+  claimed.id = "available";
+  await run.importJob.step();
   expect(run.reports.at(-1)).toMatchObject({
-    kind: "incomplete", counts: { listed: 1, captured: 0, unchanged: 0, failed: 1 },
+    kind: "finished", counts: { listed: 1, captured: 1, unchanged: 0, failed: 0 },
   });
+  expect(run.stored).toHaveLength(1);
+  expect(run.inspections).toEqual([receipt, receipt, receipt]);
+  expect(requested).toEqual(["first", "second", "second", "second"]);
+  expect(run.archived.get("second").bytes.toString()).toBe("bytes");
 });
 
+it("counts a spooled capture without attachments as unchanged on a new import", async () => {
+  const claimed = { ...job };
+  const held = {};
+  const run = setup({ job: claimed, held, listing: () => listingPage(["c1"], null) });
+  await run.importJob.step();
+  held.c1 = { spooled: true };
+  claimed.id = "again";
+  await run.importJob.step();
+  expect(run.stored).toHaveLength(1);
+  expect(run.reports.at(-1)).toMatchObject({
+    kind: "finished", counts: { listed: 1, captured: 0, unchanged: 1, failed: 0 },
+  });
+});
 
 it("verifies the accepted scope before fetching on a replacement profile and counts again", async () => {
   const binding = { kind: "provider", scope: "workspace-a" };
