@@ -61,7 +61,8 @@ fn carry(
     let touched = chains_stating(&tx, origin, &chains, changes)?;
     let fields: Vec<_> = changes
         .iter()
-        .flat_map(|change| change.fields.iter().copied())
+        .flat_map(|change| change.fields)
+        .map(|&(counted, fields)| FieldChange::new(counted, fields))
         .collect();
     let mut carried = 0_u64;
     for chain in chains.difference(&touched) {
@@ -137,12 +138,63 @@ fn chains_stating(
     Ok(found)
 }
 
+/// The same declaration applies to every eligible chain. Compute the
+/// diagnostic names once, including the counted kind (which can differ
+/// from the declaration's record kind).
+struct FieldChange {
+    fields: &'static Fields,
+    kind: &'static str,
+    prefix: String,
+    read: HashSet<&'static str>,
+}
+
+impl FieldChange {
+    fn new(counted: &str, fields: &'static Fields) -> Self {
+        Self {
+            fields,
+            kind: fields.kind(counted),
+            prefix: format!("field:{counted}."),
+            read: fields.read_paths().collect(),
+        }
+    }
+
+    /// The primary key groups unread fields by chain and counted kind.
+    /// Seek to that prefix and stop at the first other kind. Finish
+    /// reading before deleting any row under the cursor.
+    fn clear_read(&self, tx: &Connection, chain: Chain) -> Result<()> {
+        let mut remove = Vec::new();
+        {
+            let mut query = tx.prepare_cached(
+                "SELECT item FROM parse_unused
+                 WHERE input_pk=?1 AND chain=?2 AND item>=?3 ORDER BY item",
+            )?;
+            let mut rows = query.query(params![chain.0, chain.1, self.prefix])?;
+            while let Some(row) = rows.next()? {
+                let item: String = row.get(0)?;
+                let Some(path) = item.strip_prefix(&self.prefix) else {
+                    break;
+                };
+                if self.read.contains(path) {
+                    remove.push(item);
+                }
+            }
+        }
+        for item in remove {
+            tx.prepare_cached(
+                "DELETE FROM parse_unused WHERE input_pk = ?1 AND chain = ?2 AND item = ?3",
+            )?
+            .execute(params![chain.0, chain.1, item])?;
+        }
+        Ok(())
+    }
+}
+
 /// Restates what a chain's records held under the changed declarations.
 /// False, with nothing written, when the stored facts do not say it.
-fn restate_fields(tx: &Connection, chain: Chain, changed: &[(&str, &Fields)]) -> Result<bool> {
+fn restate_fields(tx: &Connection, chain: Chain, changed: &[FieldChange]) -> Result<bool> {
     let mut restated = Vec::new();
-    for (counted, fields) in changed {
-        let kind = fields.kind(counted);
+    for change in changed {
+        let kind = change.kind;
         let held = crate::unexpected_fields::held(tx, chain, kind)?;
         let [held] = held.as_slice() else {
             if held.is_empty() {
@@ -151,19 +203,14 @@ fn restate_fields(tx: &Connection, chain: Chain, changed: &[(&str, &Fields)]) ->
             return Ok(false);
         };
         let unexpected = crate::unexpected_fields::unexpected(tx, chain, kind)?;
-        let Some(now) = fields.restate(held, unexpected) else {
+        let Some(now) = change.fields.restate(held, unexpected) else {
             return Ok(false);
         };
-        restated.push((counted, fields, now));
+        restated.push((change, now));
     }
-    for (counted, fields, (held, unexpected)) in restated {
+    for (change, (held, unexpected)) in restated {
         replace_fields(tx, chain, &held, &unexpected)?;
-        for path in fields.read_paths() {
-            tx.prepare_cached(
-                "DELETE FROM parse_unused WHERE input_pk = ?1 AND chain = ?2 AND item = ?3",
-            )?
-            .execute(params![chain.0, chain.1, format!("field:{counted}.{path}")])?;
-        }
+        change.clear_read(tx, chain)?;
     }
     Ok(true)
 }
