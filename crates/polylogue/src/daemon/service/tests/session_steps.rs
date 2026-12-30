@@ -19,6 +19,11 @@ fn explanations_agree_while_capture_is_held() {
 }
 
 #[test]
+fn explanations_agree_while_parsing_is_held() {
+    check("parsed");
+}
+
+#[test]
 fn explanations_agree_while_summaries_are_held() {
     check("summary");
 }
@@ -49,6 +54,10 @@ fn check(step: &str) {
         "summary" => Some(writer.pause_summary_for_test()),
         "stored" => {
             fault::arm("capture.writer_taken", "s1.jsonl", Action::Hold, 0, 1);
+            None
+        }
+        "parsed" => {
+            fault::arm("parse", "", Action::Hold, 0, 1);
             None
         }
         "search_text" => {
@@ -93,14 +102,17 @@ fn check(step: &str) {
             "{query}"
         );
     }
-    if step == "stored" {
-        let stored = before["stored"].as_u64().unwrap();
-        assert_eq!(session["files"][0]["stored"], stored, "{held}");
+    if matches!(step, "stored" | "parsed") {
+        let old = before["stored"].as_u64().unwrap();
+        let new = old + added.len() as u64;
+        let file = &session["files"][0];
+        assert_eq!(file["on_disk"], new, "{held}");
         assert_eq!(
-            session["files"][0]["on_disk"],
-            stored + added.len() as u64,
+            file["stored"],
+            if step == "stored" { old } else { new },
             "{held}"
         );
+        assert_eq!(file["parsed_to"], old, "{held}");
     }
     drop(pause);
     drop(release);

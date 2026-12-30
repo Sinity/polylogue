@@ -1075,6 +1075,113 @@ fn prepared_projection_follows_omissions_and_spooled_replacement() {
 }
 
 #[test]
+fn oversized_value_refuses_its_record_only() {
+    use rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH;
+    let w = test_archive();
+    let conn = Connection::open_in_memory().unwrap();
+    let bundled = conn.set_limit(SQLITE_LIMIT_LENGTH, 4096).unwrap();
+    assert_eq!(bundled as usize, ParsePart::CELL_BYTES);
+    let limit = conn.limit(SQLITE_LIMIT_LENGTH).unwrap() as usize;
+    let wide = "x".repeat(limit + 1);
+    let error = conn
+        .query_row("SELECT length(?1)", [&wide], |row| row.get::<_, i64>(0))
+        .unwrap_err();
+    assert!(matches!(StoreError::from(error), StoreError::ValueTooLong));
+
+    // Three records in one callback. The middle record states a second
+    // row as well. The last line is large but its two values each fit.
+    let last = "y".repeat(3000);
+    let bytes = format!("before\n{wide}\n{last} {last}\n");
+    let mut reading = stating(
+        "source",
+        Route::Live,
+        vec![
+            said("a", "before", 1_000),
+            said("b", &wide, 2_000),
+            said("c", &last, 3_000),
+        ],
+    );
+    reading.length = bytes.len() as u64;
+    let step = &mut reading.parse[0];
+    step.parsed_upto = reading.length;
+    let end = 7 + wide.len() as u64;
+    let messages = &mut step.output.messages;
+    for (row, (offset, end)) in
+        messages
+            .iter_mut()
+            .zip([(0, 6), (7, end), (end + 1, reading.length - 1)])
+    {
+        row.offset = offset;
+        row.end = end;
+    }
+    messages[2].response = Some(last.clone());
+    let mut sibling = row(7, said("d", "second row", 2_000));
+    sibling.end = end;
+    messages.push(sibling);
+
+    for shared in 0..3 {
+        let mut part = step.clone();
+        match shared {
+            0 => part.order_from = Some(0),
+            1 => part.delivery = Some(0),
+            _ => part.repeats_whole_conversations = true,
+        }
+        let part = part
+            .prepare_for_cells(crate::memory::PREPARED_VALUES, limit)
+            .unwrap();
+        assert_eq!(part.rows.messages.len(), 4);
+        assert!(part.rows.refused.is_empty());
+    }
+    let (stored, mut reading) = w.commit_reading(reading, bytes.as_bytes()).unwrap();
+    let part = reading
+        .parse
+        .pop()
+        .unwrap()
+        .prepare_for_cells(crate::memory::PREPARED_VALUES, limit)
+        .unwrap();
+    let (reply, received) = sync_channel(1);
+    w.writer
+        .sender()
+        .index
+        .send(IndexWriterMessage::Batch(capture::ParsedGroup {
+            batches: vec![ParsedBatch {
+                source: ParsedChain {
+                    input: reading.input,
+                    chain: stored.chain,
+                    length: stored.length,
+                },
+                parts: vec![part],
+                _release: InFlight::default(),
+            }],
+            atomic: false,
+            replay: true,
+            waits: Waits::Reader,
+            reply: capture::Reply::Stored {
+                stored: vec![Ok(stored)],
+                positions: vec![0],
+                reply,
+            },
+        }))
+        .unwrap();
+    received.recv().unwrap().pop().unwrap().unwrap();
+    assert_eq!(retained_bytes(&w, "source"), bytes.as_bytes());
+    assert_eq!(texts(&w), ["before", last.as_str()]);
+    assert_eq!(
+        rows(
+            &w,
+            "SELECT parsed_length, used, unreadable FROM parse_state"
+        ),
+        [json!({"parsed_length":bytes.len(),"used":2,"unreadable":1})]
+    );
+    assert_eq!(
+        rows(&w, "SELECT item, count FROM parse_unused"),
+        [
+            json!({"item":"unreadable:message: 4097-byte value exceeds SQLite's 4096-byte cell limit","count":1})
+        ]
+    );
+}
+
+#[test]
 fn oversized_projection_uses_the_stored_value_without_excluding_neighbours() {
     let w = test_archive();
     let mut wide = said("wide", "one two", 1_000);

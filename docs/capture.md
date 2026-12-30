@@ -13,7 +13,7 @@ Designs not built are in [unbuilt.md](unbuilt.md#capture).
 - **Live is the normal case.** A live origin needs no import step. When a file grows, capture checks its stored prefix before keeping its suffix ([archive](archive.md#stored-inputs)).
 - **Exports arrive by hand.** Provider exports are brought in with `polylogue import PATH`; nothing is picked up from a download or inbox directory.
 - **Databases are captured as rows, not images** ([Tool databases](#tool-databases)).
-- **No size limit on valid input.** Payloads, attachments and export members of any size stream through.
+- **No size limit on valid input.** Payloads, attachments and export members of any size stream through. A transcript line whose message text, response key or message ID exceeds SQLite's single-value limit stays in the archive. The index reports the offending line once as unreadable and keeps the neighbouring records. This check applies to individual values, not the combined size of a line. It cannot discard rows by range in a document, export delivery or repeated capture, where unrelated items can share a range.
 
 ## Locations
 

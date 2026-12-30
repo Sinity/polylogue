@@ -24,6 +24,42 @@ impl Drop for FaultGuard {
     }
 }
 
+/// A second append while the sampled range is in hand must not move its
+/// end or defer storing that range to the next walk.
+#[test]
+fn a_file_appended_to_while_its_range_is_read_stores_that_range() {
+    fault::clear();
+    let _guard = FaultGuard;
+    let home = ClaudeHome::new();
+    let name = "grows.jsonl";
+    home.append(name, &user("g1", "grows", "one"));
+    let (mut engine, _lock) = home.engine(1 << 20);
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
+
+    home.append(name, &user("g2", "grows", "two"));
+    let sampled = fs::metadata(home.file(name)).unwrap().len();
+    fault::arm("read.source_range", name, Action::Hold, 0, 1);
+    let pass = std::thread::scope(|scope| {
+        let run = scope.spawn(|| engine.run_until_idle());
+        let release = fault::ReleaseOnDrop;
+        wait_until("sampled range", fault::held);
+        home.append(name, &user("g3", "grows", "three"));
+        drop(release);
+        run.join().unwrap().unwrap()
+    });
+    assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+    // The watcher may already have scheduled the third line. The separate
+    // revision at the sampled end distinguishes a retry of the entire file.
+    assert_eq!(
+        home.count(&format!(
+            "SELECT count(*) AS n FROM inputs.revision WHERE length={sampled}"
+        )),
+        1
+    );
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
+    assert_eq!(home.texts("grows"), ["one", "two", "three"]);
+}
+
 /// Captures an input, stops after archive commit and before any parse,
 /// removes the original file, restarts, and compares reader replies against
 /// an uninterrupted run.
