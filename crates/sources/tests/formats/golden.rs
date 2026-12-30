@@ -325,7 +325,12 @@ fn empty_exports_account_for_their_header_once() {
         else {
             panic!("expected an item reader for {origin}")
         };
-        assert_eq!(parser.begin(0, None).err().as_deref(), Some(missing));
+        assert_eq!(
+            polylogue_sources::export::parse_header(&mut *parser, 0, None)
+                .err()
+                .as_deref(),
+            Some(missing)
+        );
         let mut sink = super::support::array_fixture::Counter::default();
         let stats = parser
             .scan(
@@ -335,7 +340,9 @@ fn empty_exports_account_for_their_header_once() {
             )
             .unwrap();
         assert_eq!((stats.elements, sink.accepted), (0, 0));
-        let step = parser.begin(input.len() as u64, None).unwrap().unwrap();
+        let step = polylogue_sources::export::parse_header(&mut *parser, input.len() as u64, None)
+            .unwrap()
+            .unwrap();
         assert_eq!((step.start, step.consumed), (0, input.len() as u64));
         assert_eq!(step.output.sessions.len(), sessions);
         assert!(step.output.messages.is_empty());
@@ -354,7 +361,43 @@ fn empty_exports_account_for_their_header_once() {
         assert_eq!((refused.start, refused.consumed), (7, 7));
         assert_eq!(refused.output, polylogue_sources::Output::default());
         assert_eq!(refused.counts.unreadable.values().sum::<u64>(), 1);
-        assert_eq!(parser.begin(0, None).err().as_deref(), Some(missing));
+        assert_eq!(
+            polylogue_sources::export::parse_header(&mut *parser, 0, None)
+                .err()
+                .as_deref(),
+            Some(missing)
+        );
+    }
+}
+
+/// A dump can have no header rows and still declare how later records
+/// compose. Hermes waits for a source row before enabling replacements.
+#[test]
+fn empty_dumps_keep_their_own_replacement_rules() {
+    for (origin, path, repeats) in [
+        ("llm", "logs.db", true),
+        ("hermes", "state.db.jsonl", false),
+    ] {
+        let spec = by_name(origin).unwrap();
+        let polylogue_sources::Parse::Export(mut parser) = (spec.open)(Path::new(path)).unwrap()
+        else {
+            panic!("expected an item reader for {origin}")
+        };
+        let mut sink = super::support::array_fixture::Counter::default();
+        parser
+            .scan(
+                "fixture",
+                &mut std::io::Cursor::new(b"" as &[u8]),
+                &mut sink,
+            )
+            .unwrap();
+        let header = polylogue_sources::export::parse_header(&mut *parser, 0, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!((header.start, header.consumed, sink.accepted), (0, 0, 0));
+        assert_eq!(header.output, polylogue_sources::Output::default());
+        assert_eq!(header.counts, polylogue_sources::RecordCounts::default());
+        assert_eq!(header.repeats_whole_conversations, repeats, "{origin}");
     }
 }
 

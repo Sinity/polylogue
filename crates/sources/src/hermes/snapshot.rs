@@ -5,10 +5,12 @@
 pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("hermes-snapshot", 2);
 
 use crate::document::{Sink, message_id, time_of};
-use crate::export::{self, ExportParser, ExportState, Input, ItemSink, ScanError, ScanStats};
+use crate::export::{
+    self, ExportParser, ExportState, Header, Input, ItemSink, ScanError, ScanStats,
+};
 use crate::fields::{ExpectedType as T, Fields, Rule};
-use crate::parse::{Output, Parse, ParseStep};
-use crate::{RecordOutcome, Records, content_ids};
+use crate::parse::Parse;
+use crate::{RecordOutcome, content_ids};
 use polylogue_model::{Event, IdKind, Json, JsonExt, Session, SessionId, SessionKind};
 use std::collections::HashMap;
 use std::path::Path;
@@ -139,14 +141,12 @@ impl ExportParser for Snapshot {
         Ok(stats)
     }
 
-    fn begin(&mut self, length: u64, _: Option<&[u8]>) -> Result<Option<ParseStep>, String> {
+    fn header(&mut self, _: Option<&[u8]>, sink: &mut Sink<'_>) -> Result<Header, String> {
         let metadata = self
             .metadata
             .take()
             .ok_or("Hermes snapshot was not scanned")?;
-        let mut records = Records::default();
-        records.fields("snapshot", &metadata, &ROOT);
-        let mut output = Output::default();
+        sink.records.fields("snapshot", &metadata, &ROOT);
         match metadata
             .text("session_id")
             .and_then(|id| super::session_key(id, &self.profile))
@@ -159,16 +159,16 @@ impl ExportParser for Snapshot {
 
                 session.set_time(metadata.get("session_start").and_then(time_of));
                 session.instructions = super::native(&metadata, "system_prompt");
-                output.sessions.push(session);
+                sink.out.sessions.push(session);
                 self.session = Some(id);
-                records.record("snapshot", &RecordOutcome::Used);
+                sink.records.record("snapshot", &RecordOutcome::Used);
             }
-            None => records.record(
+            None => sink.records.record(
                 "snapshot",
                 &RecordOutcome::unreadable("expected a Hermes session ID and messages array"),
             ),
         }
-        ParseStep::begin(output, records, length)
+        Ok(Header::Present)
     }
 
     fn item(

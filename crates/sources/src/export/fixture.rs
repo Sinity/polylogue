@@ -47,10 +47,10 @@ pub(crate) fn parse_input(
     let mut output = polylogue_sources::Output::default();
     let mut counts = polylogue_model::RecordCounts::default();
     let first = items.first().map(|(_, _, bytes)| bytes.as_slice());
-    let mut steps: Vec<_> = export
-        .begin(bytes.len() as u64, first)?
-        .into_iter()
-        .collect();
+    let mut steps: Vec<_> =
+        polylogue_sources::export::parse_header(&mut **export, bytes.len() as u64, first)?
+            .into_iter()
+            .collect();
     // As in the engine: an element the parser cannot read is that
     // element's outcome, and the export's other elements still parse.
     for (range, _, raw) in items {

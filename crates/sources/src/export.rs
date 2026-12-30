@@ -197,6 +197,15 @@ impl<R: Read + std::io::Seek> Input for BufReader<R> {
     }
 }
 
+/// What a scan contributes before the first staged item. An empty step
+/// can still tell the writer how to interpret the following items.
+pub enum Header {
+    Absent,
+    Present,
+    /// Each later item can replace an earlier version of a message.
+    RepeatedConversations,
+}
+
 /// Splits an export into records, then parses each in staged order.
 pub trait ExportParser: Send {
     fn scan(
@@ -206,16 +215,14 @@ pub trait ExportParser: Send {
         item: &mut dyn ItemSink,
     ) -> Result<ScanStats, ScanError>;
 
-    /// File-level output after validation and ordering, before its items. `first`
-    /// is the selected first record after any keyed replacements. A step with
-    /// `repeats_whole_conversations` set makes every later item repeat whole records; the owning
-    /// session's facts precede message-only items, whose ranges stay unchanged.
-    fn begin(
+    /// Emit file-level facts after validation and ordering. The sink
+    /// spans the whole input. `first` is the first surviving staged item.
+    fn header(
         &mut self,
-        _length: u64,
         _first: Option<&[u8]>,
-    ) -> Result<Option<crate::parse::ParseStep>, String> {
-        Ok(None)
+        _sink: &mut crate::document::Sink<'_>,
+    ) -> Result<Header, String> {
+        Ok(Header::Absent)
     }
     fn item(
         &mut self,
@@ -249,6 +256,23 @@ pub trait ExportState {
     ) -> Result<(), String>;
 }
 
+/// Session facts precede the items that need them. Only this step
+/// spans the entire export, irrespective of how its items were ordered.
+pub fn parse_header(
+    parser: &mut dyn ExportParser,
+    length: u64,
+    first: Option<&[u8]>,
+) -> Result<Option<crate::parse::ParseStep>, String> {
+    let (mut step, header) =
+        crate::parse::ParseStep::read(0..length, |sink| parser.header(first, sink))?;
+    match header {
+        Header::Absent => return Ok(None),
+        Header::Present => {}
+        Header::RepeatedConversations => step.repeats_whole_conversations = true,
+    }
+    Ok(Some(step))
+}
+
 /// Parses one staged item. `range` is the item's bytes in its input: its
 /// rows cite it, and so does the step. Items are delivered in their
 /// staged order, not their source order, so the step's end is never a
@@ -259,13 +283,14 @@ pub fn parse_item(
     range: Range<u64>,
     first_sessions: &mut dyn ExportState,
 ) -> Result<crate::parse::ParseStep, String> {
-    crate::parse::ParseStep::read(range, crate::Records::default(), |sink| {
+    let (step, ()) = crate::parse::ParseStep::read(range, |sink| {
         parser.item(bytes, sink, first_sessions)?;
         if let Some(path) = scan::first_repeated_key(bytes) {
             sink.records.repeated_key("export item", &path);
         }
         Ok(())
-    })
+    })?;
+    Ok(step)
 }
 
 /// One export element the parser could not read: counted as unreadable,

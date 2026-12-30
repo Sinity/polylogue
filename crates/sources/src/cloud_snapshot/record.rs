@@ -7,13 +7,12 @@
 use super::calls::{self, Calls};
 use super::history::{self, History};
 use super::{Format, Place, submission};
+use crate::RecordOutcome;
 use crate::document::Sink;
 use crate::export::{
-    ExportParser, ExportState, Input, ItemSink, ScanError, ScanStats, first_field,
+    ExportParser, ExportState, Header, Input, ItemSink, ScanError, ScanStats, first_field,
     scan_nested_unique,
 };
-use crate::parse::ParseStep;
-use crate::{RecordOutcome, Records};
 use polylogue_model::cloud::{CLOUD_RECORD_EVENT, Provider, RecordFile};
 use polylogue_model::{Event, IdKind, Json, JsonExt as _, MessageId, SessionId};
 
@@ -131,39 +130,36 @@ impl ExportParser for Record {
         Ok(stats)
     }
 
-    fn begin(&mut self, length: u64, _first: Option<&[u8]>) -> Result<Option<ParseStep>, String> {
-        ParseStep::read(0..length, Records::default(), |sink| {
-            let session = &self.place.session;
-            super::declare(session, sink.out);
-            match &mut self.body {
-                Body::Unread | Body::Markdown(_) | Body::Stream(_) => {}
-                Body::History(history) => {
-                    sink.records
-                        .fields(RECORD, &self.wrapper, &history::WRAPPER);
-                    self.file.open_turns = history.begin(sink);
-                }
-                Body::Calls(_) => sink.records.fields(RECORD, &self.wrapper, &calls::WRAPPER),
-                Body::Submission => {
-                    let outcome = submission::read(session, &self.wrapper, sink)?;
-                    sink.records.record(submission::SUBMISSION, &outcome);
-                }
+    fn header(&mut self, _: Option<&[u8]>, sink: &mut Sink<'_>) -> Result<Header, String> {
+        let session = &self.place.session;
+        super::declare(session, sink.out);
+        match &mut self.body {
+            Body::Unread | Body::Markdown(_) | Body::Stream(_) => {}
+            Body::History(history) => {
+                sink.records
+                    .fields(RECORD, &self.wrapper, &history::WRAPPER);
+                self.file.open_turns = history.begin(sink);
             }
-            sink.push_event(Event::new(
-                Some(session.clone()),
-                CLOUD_RECORD_EVENT,
-                None,
-                serde_json::to_value(&self.file).map_err(|error| error.to_string())?,
-            ));
-            sink.records.record(
-                RECORD,
-                &match &self.file.unread {
-                    Some(why) => RecordOutcome::skipped(why.as_str()),
-                    None => RecordOutcome::Used,
-                },
-            );
-            Ok(())
-        })
-        .map(Some)
+            Body::Calls(_) => sink.records.fields(RECORD, &self.wrapper, &calls::WRAPPER),
+            Body::Submission => {
+                let outcome = submission::read(session, &self.wrapper, sink)?;
+                sink.records.record(submission::SUBMISSION, &outcome);
+            }
+        }
+        sink.push_event(Event::new(
+            Some(session.clone()),
+            CLOUD_RECORD_EVENT,
+            None,
+            serde_json::to_value(&self.file).map_err(|error| error.to_string())?,
+        ));
+        sink.records.record(
+            RECORD,
+            &match &self.file.unread {
+                Some(why) => RecordOutcome::skipped(why.as_str()),
+                None => RecordOutcome::Used,
+            },
+        );
+        Ok(Header::Present)
     }
 
     fn item(

@@ -107,7 +107,11 @@ fn many_spans_scan_with_one_record_buffer() {
         MESSAGES as u64,
     );
     // A valid document must not produce a refused-line preamble.
-    assert!(parser.begin(0, None).unwrap().is_none());
+    assert!(
+        polylogue_sources::export::parse_header(&mut *parser, 0, None)
+            .unwrap()
+            .is_none()
+    );
 }
 
 /// The rows a chain's names keep (`ChainNames`, what a parse set aside

@@ -10,12 +10,12 @@ pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("grok
 
 mod identity;
 
+use crate::RecordOutcome;
 use crate::document::{Sink, message_id, session_id};
-use crate::export::{ExportParser, ExportState, ItemSink, ScanError, ScanStats};
+use crate::export::{ExportParser, ExportState, Header, ItemSink, ScanError, ScanStats};
 use crate::fields::ExpectedType as T;
 use crate::fields::{Fields, Rule};
-use crate::parse::{Output, Parse, ParseStep};
-use crate::{RecordOutcome, Records};
+use crate::parse::Parse;
 use polylogue_model::{
     Attachment, AttachmentDirection, Block, Event, Json, Message, PromptKind, Role, Session,
     SessionKind, TitleSource,
@@ -149,14 +149,13 @@ impl ExportParser for Export {
         Ok(stats)
     }
 
-    fn begin(&mut self, length: u64, _: Option<&[u8]>) -> Result<Option<ParseStep>, String> {
+    fn header(&mut self, _: Option<&[u8]>, sink: &mut Sink<'_>) -> Result<Header, String> {
         let metadata = self
             .metadata
             .take()
             .ok_or("Grok export metadata was not scanned")?;
-        let mut records = Records::default();
-        records.fields("export", &metadata, &EXPORT_FIELDS);
-        records.record(
+        sink.records.fields("export", &metadata, &EXPORT_FIELDS);
+        sink.records.record(
             "export",
             &if metadata.get("conversations").is_some_and(Json::is_array) {
                 RecordOutcome::Used
@@ -164,7 +163,7 @@ impl ExportParser for Export {
                 RecordOutcome::unreadable("Grok export has no conversations array")
             },
         );
-        ParseStep::begin(Output::default(), records, length)
+        Ok(Header::Present)
     }
 
     fn item(

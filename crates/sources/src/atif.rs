@@ -16,14 +16,16 @@
 
 pub(crate) mod step;
 
+use crate::RecordOutcome;
 use crate::content_ids;
 use crate::document::{Head, Kind, ShapeKey, Sink, first_key, session_id};
-use crate::export::{self, ExportParser, ExportState, Input, ItemSink, ScanError, ScanStats};
+use crate::export::{
+    self, ExportParser, ExportState, Header, Input, ItemSink, ScanError, ScanStats,
+};
 use crate::fields::ExpectedType as T;
 use crate::fields::{Fields, Rule, attributes};
-use crate::parse::{Output, Parse, ParseStep};
+use crate::parse::{Output, Parse};
 use crate::time::{SourceTime, rfc3339};
-use crate::{RecordOutcome, Records};
 use polylogue_model::{
     Block, Event, IdKind, Json, JsonExt, Link, LinkKind, Message, PromptKind, Role, Session,
     SessionId, SessionKind, ToolAction, Usage,
@@ -245,22 +247,22 @@ impl ExportParser for Atif {
         Ok(stats)
     }
 
-    fn begin(&mut self, length: u64, _: Option<&[u8]>) -> Result<Option<ParseStep>, String> {
-        let mut records = Records::default();
-        let mut output = Output::default();
+    fn header(&mut self, _: Option<&[u8]>, sink: &mut Sink<'_>) -> Result<Header, String> {
         for trajectory in self.trajectories.values() {
-            records.fields("trajectory", &trajectory.fields, &TRAJECTORY);
+            sink.records
+                .fields("trajectory", &trajectory.fields, &TRAJECTORY);
             let id = match &trajectory.session {
                 Ok(id) => id,
                 Err(reason) => {
-                    records.record("trajectory", &RecordOutcome::unreadable(*reason));
+                    sink.records
+                        .record("trajectory", &RecordOutcome::unreadable(*reason));
                     continue;
                 }
             };
-            self.state(trajectory, id, &mut output);
-            records.record("trajectory", &RecordOutcome::Used);
+            self.state(trajectory, id, sink.out);
+            sink.records.record("trajectory", &RecordOutcome::Used);
         }
-        ParseStep::begin(output, records, length)
+        Ok(Header::Present)
     }
 
     fn item(

@@ -1,4 +1,5 @@
 use super::*;
+use crate::ParseStep;
 fn parse(bytes: &[u8]) -> ParseStep {
     crate::export::fixture::parse(&mut open(Path::new("traces.json")).unwrap(), bytes).unwrap()
 }

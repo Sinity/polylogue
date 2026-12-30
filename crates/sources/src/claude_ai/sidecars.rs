@@ -1,12 +1,14 @@
 //! Account/project text is staged as documents, never conversation turns.
 
 use super::fields;
+use crate::RecordOutcome;
 use crate::document::Sink;
-use crate::export::{self, ExportParser, ExportState, Input, ItemSink, ScanError, ScanStats};
+use crate::export::{
+    self, ExportParser, ExportState, Header, Input, ItemSink, ScanError, ScanStats,
+};
 use crate::fields::ExpectedType as T;
 use crate::fields::{Fields, Rule};
-use crate::parse::{Output, Parse, ParseStep};
-use crate::{RecordOutcome, Records};
+use crate::parse::Parse;
 use polylogue_model::JsonExt;
 use polylogue_model::{Block, Document, DocumentId, DocumentPurpose, Json, NativeId, Origin};
 use serde_json::value::RawValue;
@@ -413,10 +415,9 @@ impl ExportParser for Sidecars {
             ..stats
         })
     }
-    fn begin(&mut self, length: u64, _: Option<&[u8]>) -> Result<Option<ParseStep>, String> {
-        let mut records = Records::default();
+    fn header(&mut self, _: Option<&[u8]>, sink: &mut Sink<'_>) -> Result<Header, String> {
         for metadata in std::mem::take(&mut self.metadata) {
-            records.fields(
+            sink.records.fields(
                 metadata.kind,
                 &metadata.keys,
                 if metadata.kind == "project" {
@@ -425,14 +426,14 @@ impl ExportParser for Sidecars {
                     &ACCOUNT
                 },
             );
-            records.record(
+            sink.records.record(
                 metadata.kind,
                 &metadata
                     .diagnostic
                     .map_or(RecordOutcome::Used, RecordOutcome::skipped),
             );
         }
-        ParseStep::begin(Output::default(), records, length)
+        Ok(Header::Present)
     }
     fn item(
         &mut self,

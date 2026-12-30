@@ -10,9 +10,10 @@ use polylogue_model::JsonExt;
 
 use super::{Event, Json, Parse, Sink, identity};
 use crate::RecordOutcome;
-use crate::export::{self, ExportParser, ExportState, Input, ItemSink, ScanError, ScanStats};
+use crate::export::{
+    self, ExportParser, ExportState, Header, Input, ItemSink, ScanError, ScanStats,
+};
 use crate::fields::{Fields, Rule};
-use crate::parse::{Output, ParseStep};
 use polylogue_model::{Document, DocumentId, DocumentPurpose, NativeId, Origin};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -200,11 +201,9 @@ impl ExportParser for Trajectory {
         Ok(stats)
     }
 
-    fn begin(&mut self, length: u64, _: Option<&[u8]>) -> Result<Option<ParseStep>, String> {
-        let mut records = crate::Records::default();
-        let mut output = Output::default();
+    fn header(&mut self, _: Option<&[u8]>, sink: &mut Sink<'_>) -> Result<Header, String> {
         for facts in self.objects.values() {
-            records.fields("atif_trajectory", &facts.fields, &ROOT);
+            sink.records.fields("atif_trajectory", &facts.fields, &ROOT);
             let data = descriptors(&facts.fields);
             if facts.valid {
                 let session = facts
@@ -216,19 +215,19 @@ impl ExportParser for Trajectory {
                 if let Some(metrics) = facts.fields.get("final_metrics") {
                     data["final_metrics"] = metrics.clone();
                 }
-                output.push_event(Event {
+                sink.out.push_event(Event {
                     range: Some((facts.start, facts.end)),
                     ..Event::new(session, "hermes_trajectory", None, data)
                 });
-                records.record("atif_trajectory", &RecordOutcome::Used);
+                sink.records.record("atif_trajectory", &RecordOutcome::Used);
             } else {
-                records.record(
+                sink.records.record(
                     "atif_trajectory",
                     &RecordOutcome::unreadable(unread_trajectory(facts.diagnostic)),
                 );
             }
         }
-        ParseStep::begin(output, records, length)
+        Ok(Header::Present)
     }
 
     fn item(
