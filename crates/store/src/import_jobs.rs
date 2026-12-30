@@ -56,6 +56,8 @@ row! {
         request: String,
     }
     statements {
+        const OF_REQUEST = "SELECT at, kind, by, provider_position, listed, captured, unchanged, failed, detail, request
+            FROM authored.import_job_event WHERE job = ?1 AND request = ?2";
         const OF_JOB = concat!("SELECT at, kind, by, provider_position, listed, captured, unchanged, failed, detail, request
             FROM authored.import_job_event ev WHERE job = ?1 ORDER BY ", crate::authored_records::event_order!("?2", "ev", ""));
         const LATEST_OF_JOB = concat!("SELECT at, kind, by, NULL AS provider_position, listed, captured, unchanged, failed, detail, request
@@ -169,6 +171,13 @@ impl From<ImportJobEventRow> for ImportJobEvent {
             detail: event.detail,
         }
     }
+}
+
+/// A receipt names its event directly, independent of later progress.
+pub(crate) fn event(conn: &Connection, job: &str, request: &str) -> Result<Option<ImportJobEvent>> {
+    Ok(conn
+        .maybe(&ImportJobEventRow::OF_REQUEST, [job, request])?
+        .map(ImportJobEvent::from))
 }
 
 /// One import job as it was started, without its events.

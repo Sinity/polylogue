@@ -60,7 +60,23 @@ fn every_origin_s_golden_input_is_recognized_as_that_origin() {
             let file = |path: &Path| vec![(path.to_path_buf(), bytes.clone())];
             let (files, entry, named, expected) = match &origin.import.alone {
                 _ if origin.name == polylogue_sources::polylogue_bundle::ORIGIN => {
-                    // The bundle golden starts with the current manifest.
+                    // Archived annotations replay from committed bytes. A new
+                    // import must recognize their origin and refuse the old version.
+                    let header: serde_json::Value =
+                        serde_json::from_slice(bytes.split(|b| *b == b'\n').next().unwrap())
+                            .unwrap();
+                    if header["data"]["version"] == 2 {
+                        let error = routes(&file(recorded), recorded, None).unwrap_err();
+                        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+                        assert!(
+                            error
+                                .to_string()
+                                .contains("Polylogue bundle version 2 is unsupported"),
+                            "{error}"
+                        );
+                        checked += 1;
+                        continue;
+                    }
                     (
                         file(recorded),
                         recorded.to_path_buf(),

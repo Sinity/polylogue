@@ -274,6 +274,13 @@ pub(super) fn records(
         found.problem(ProblemKind::InvalidRecord, "queries", error.to_string());
     }
     authored(conn, found);
+    if let Err(error) = checkpoints(conn, found) {
+        found.problem(
+            ProblemKind::InvalidRecord,
+            "authored.notice_state",
+            error.to_string(),
+        );
+    }
     let required = packs(conn, paths, &mut recovery, found)?;
     found.recovery = Some(recovery);
     Ok(required)
@@ -338,6 +345,78 @@ fn recorder_cut(
     Ok(())
 }
 
+/// The request retains the reply from which the reader's rows were
+/// stored. Check both row sets in ordinal order, one stored row at a time.
+fn saved_rows_match(
+    conn: &Connection,
+    saved: &polylogue_model::authored::SavedResult,
+) -> Result<bool> {
+    let parts = crate::selection::decode_saved_result_body(&saved.id, &saved.rows_json)?;
+    if !conn.exists(
+        "SELECT EXISTS(SELECT 1 FROM authored.saved_result WHERE id=?1 AND name IS ?2 AND query=?3 AND ran_at=?4 AND read_position=?5 AND row_count=?6)",
+        params![saved.id, saved.name, saved.query, saved.ran_at.unix_ms(), saved.read_position, parts.rows.len()],
+    )? {
+        return Ok(false);
+    }
+    let mut statement = conn.prepare_cached(
+        "SELECT part,ordinal,identity_json,values_json FROM authored.saved_result_row WHERE result=?1 ORDER BY part,ordinal",
+    )?;
+    let mut rows = statement.query([&saved.id])?;
+    for (part, expected, identities) in [
+        ("matches", parts.matches, None),
+        ("rows", parts.rows, parts.identities),
+    ] {
+        for (ordinal, value) in expected.iter().enumerate() {
+            let Some(row) = rows.next()? else {
+                return Ok(false);
+            };
+            if row.get::<_, String>(0)? != part
+                || row.get::<_, usize>(1)? != ordinal
+                || row.get::<_, Option<String>>(2)?.as_deref()
+                    != identities.as_ref().map(|all| all[ordinal].get())
+                || row.get::<_, String>(3)? != value.get()
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(rows.next()?.is_none())
+}
+
+/// Only a local notice commit installs an active checkpoint. Imported
+/// requests preserve the evaluator's history without arming it here.
+fn checkpoints(conn: &Connection, found: &mut Verification) -> Result<()> {
+    let mut statement =
+        conn.prepare("SELECT evaluator, body, commit_number FROM authored.notice_state")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let owner: String = row.get(0)?;
+        let state: polylogue_model::notice::Checkpoint =
+            crate::encoding::unpack_json(&row.get::<_, Vec<u8>>(1)?)?;
+        let ids: Vec<String> = conn.values(
+            "SELECT id FROM authored.request WHERE commit_number=?1",
+            [row.get::<_, i64>(2)?],
+        )?;
+        let mut known = false;
+        for id in ids {
+            if crate::authored_records::stored_request(conn, &id)?
+                .is_some_and(|request| request.effect.notice_checkpoints.contains(&state))
+            {
+                known = true;
+                break;
+            }
+        }
+        if state.owner != owner || !known {
+            found.problem(
+                ProblemKind::InvalidRecord,
+                "authored.notice_state",
+                "checkpoint differs from its authored commit",
+            );
+        }
+    }
+    Ok(())
+}
+
 fn authored(conn: &Connection, found: &mut Verification) {
     if let Err(error) = crate::authored_records::visit(conn, &mut |prepared| {
         crate::authored_records::validate(prepared)?;
@@ -372,13 +451,66 @@ fn authored(conn: &Connection, found: &mut Verification) {
                 );
             }
         }
+        for saved in &prepared.effect.saved_rows {
+            if !saved_rows_match(conn, saved)? {
+                found.problem(
+                    ProblemKind::Incomplete,
+                    &prepared.request.id,
+                    format!("missing or changed saved result {}", saved.id),
+                );
+            }
+        }
+        for change in &prepared.effect.import_jobs {
+            let job = &change.job;
+            // A pack keeps the job's history but intentionally changes
+            // execution eligibility. Later events can extend that history.
+            if !crate::import_jobs::header(conn, &job.id)?.is_some_and(|stored| {
+                stored.provider == job.provider
+                    && stored.since == job.since
+                    && stored.created_at == job.created_at
+            }) {
+                found.problem(
+                    ProblemKind::Incomplete,
+                    &prepared.request.id,
+                    format!("missing or changed import job {}", job.id),
+                );
+            }
+            for event in job.events.iter().chain(&change.added_events) {
+                if crate::import_jobs::event(conn, &job.id, &event.request)?.as_ref() != Some(event)
+                {
+                    found.problem(
+                        ProblemKind::Incomplete,
+                        &prepared.request.id,
+                        format!("missing or changed import event {}", event.request),
+                    );
+                }
+            }
+        }
+        for event in &prepared.effect.notice_events {
+            let body: Option<Vec<u8>> = conn.scalar_optional(
+                "SELECT body FROM authored.notice_event WHERE request=?1 AND request_position=?2 AND delivery=?3 AND at=?4",
+                params![event.request, event.request_position, event.event.delivery_id(), event.at.unix_ms()],
+            )?;
+            let stored = body
+                .as_deref()
+                .map(crate::encoding::unpack_json::<polylogue_model::notice::EventRecord>)
+                .transpose()?;
+            if stored.as_ref() != Some(event) {
+                found.problem(
+                    ProblemKind::Incomplete,
+                    &prepared.request.id,
+                    format!("missing or changed notice receipt {}", event.request),
+                );
+            }
+        }
         for change in &prepared.effect.deliveries {
             let delivery = &change.delivery;
             let stored = crate::authored_records::delivery_events(conn, &delivery.id)?;
             if !crate::authored_records::delivery_stored(conn, delivery)?
-                || !change
-                    .added_events
+                || !delivery
+                    .events
                     .iter()
+                    .chain(&change.added_events)
                     .all(|event| stored.contains(event))
             {
                 found.problem(
@@ -672,7 +804,8 @@ fn compare(paths: &HomePaths, before: &HomePaths, found: &mut Verification) -> R
                 let col: String = row.get(1)?;
                 let equal = format!("n.\"{col}\" IS o.\"{col}\"");
                 same.push(match (table.as_str(), col.as_str()) {
-                    ("notice_state", "body" | "commit_number") => continue,
+                    ("notice_state", "body") => format!("({equal} OR n.commit_number > o.commit_number)"),
+                    ("notice_state", "commit_number") => "n.commit_number >= o.commit_number".into(),
                     ("pack_record","conflict") => format!("({equal} OR (o.kind='entry' AND o.conflict=1 AND n.conflict=0))"),
                     // Either half can arrive first. Never relax the shared
                     // identity, binding or hash, or an already present half.

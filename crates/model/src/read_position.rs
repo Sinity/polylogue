@@ -85,5 +85,43 @@ impl fmt::Display for ReadPosition {
     }
 }
 
+/// A feed can resume authored changes only if the commit at the saved
+/// number still belongs to the same history. Plain read positions carry
+/// no such proof. Commit zero always names the empty prefix.
+pub struct FeedPosition {
+    pub read: ReadPosition,
+    pub authored_identity: Option<String>,
+}
+
+impl FeedPosition {
+    pub fn parse(text: &str) -> Option<Self> {
+        if let Some(read) = ReadPosition::parse(text) {
+            return Some(Self {
+                read,
+                authored_identity: None,
+            });
+        }
+        let (prefix, identity) = text.rsplit_once(':')?;
+        let read = ReadPosition::parse(prefix)?;
+        (read.authored > 0
+            && identity.len() == 32
+            && identity.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| Self {
+            read,
+            authored_identity: Some(identity.to_ascii_uppercase()),
+        })
+    }
+}
+
+impl fmt::Display for FeedPosition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.read.fmt(f)?;
+        if let Some(identity) = &self.authored_identity {
+            write!(f, ":{identity}")?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests;
