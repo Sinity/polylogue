@@ -20,6 +20,10 @@ fn statements_that_differ_only_in_values_are_one() {
             "SELECT [café], 雪→'hidden', `x``y` WHERE n IN (:clé, '密', x'1234')",
             "SELECT [café], 雪→?, `x``y` WHERE n IN(?)",
         ),
+        (
+            "SELECT 'two  words -- here', \"a\"\"--b\" /* skip */ WHERE title = 'a''b'",
+            "SELECT ?, \"a\"\"--b\" WHERE title=?",
+        ),
         // Text SQLite would refuse ends with it.
         ("SELECT 'zażółć", "SELECT ?"),
     ] {

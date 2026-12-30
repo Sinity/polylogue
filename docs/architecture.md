@@ -637,7 +637,10 @@ rules for what is pending and how sources are read.
   Its batches store statements only: they compose no session rows, publish
   no transcript lines and defer most read indexes. The message and event
   period indexes stay in place. Only times with an end enter them, saving
-  a scan of each table for those few rows. The end of the fill composes
+  a scan of each table for those few rows. To restore deferred indexes
+  and triggers, the writer applies this build's ordered schema steps in an
+  empty in-memory database and reads the resulting definitions from SQLite.
+  The end of the fill composes
   everything once. Workers resolve ranges of messages
   and events from the stored statements with the code an update uses.
   They close the range cursor before resolving message bodies so the

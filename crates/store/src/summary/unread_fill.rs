@@ -149,10 +149,11 @@ pub(crate) fn begin(index: &Connection) -> Result<()> {
 
 /// Ends the fill, in the caller's transaction.
 pub(crate) fn finish(tx: &Connection) -> Result<()> {
-    build_indexes(tx)?;
     if !running(tx)? {
-        return Ok(());
+        return build_indexes(tx);
     }
+    let declared = declared_index()?;
+    restore_indexes(tx, &declared, &missing_indexes(tx)?)?;
     let started = std::time::Instant::now();
     // Publishing marks changes messages and events, never the session keys.
     let mut sessions = 0u64;
@@ -174,7 +175,7 @@ pub(crate) fn finish(tx: &Connection) -> Result<()> {
     for name in PROSE_TRIGGERS {
         // A build that made the search group anew during the fill has them.
         tx.execute_batch(&format!("DROP TRIGGER IF EXISTS main.{name}"))?;
-        tx.execute_batch(declaration("TRIGGER", name, "\nEND;"))?;
+        restore(tx, &declared, "trigger", name)?;
     }
     crate::search::prose::queue::refill(tx)?;
     for key in COMPOSED
@@ -199,9 +200,13 @@ pub(crate) fn build_indexes(index: &Connection) -> Result<()> {
     if missing.is_empty() {
         return Ok(());
     }
+    restore_indexes(index, &declared_index()?, &missing)
+}
+
+fn restore_indexes(index: &Connection, declared: &Connection, missing: &[&str]) -> Result<()> {
     let started = std::time::Instant::now();
-    for name in &missing {
-        index.execute_batch(declaration("INDEX", name, ";"))?;
+    for name in missing {
+        restore(index, declared, "index", name)?;
     }
     crate::log!(
         info,
@@ -279,21 +284,20 @@ fn missing_indexes(index: &Connection) -> Result<Vec<&'static str>> {
     Ok(missing)
 }
 
-/// The statement that creates the index or trigger `name`, from the table
-/// groups' SQL.
-fn declaration(what: &str, name: &str, end: &str) -> &'static str {
-    let start = format!("CREATE {what} {name}");
-    crate::schema::groups::GROUPS
-        .iter()
-        .flat_map(|group| group.steps)
-        .find_map(|sql| {
-            let (at, _) = sql
-                .match_indices(&start)
-                .find(|(at, _)| sql[at + start.len()..].starts_with(char::is_whitespace))?;
-            let sql = &sql[at..];
-            Some(&sql[..sql.find(end)? + end.len()])
-        })
-        .expect("a table group declares everything a fill leaves out")
+/// A later step can replace a definition or rename a column it uses.
+/// Read the resulting SQL from an empty index at this build's layout.
+fn declared_index() -> Result<Connection> {
+    use crate::schema::{GROUPS, groups, laid_out};
+    laid_out(&groups::sql(GROUPS))
+}
+
+fn restore(index: &Connection, declared: &Connection, kind: &str, name: &str) -> Result<()> {
+    let sql = declared.scalar::<String>(
+        "SELECT sql FROM main.sqlite_schema WHERE type = ?1 AND name = ?2",
+        [kind, name],
+    )?;
+    index.execute_batch(&sql)?;
+    Ok(())
 }
 
 #[cfg(test)]
