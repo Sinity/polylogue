@@ -1462,9 +1462,15 @@ fn counters(status: &Answer, now_ms: i64) -> Vec<String> {
     if counters.writer.messages > 0 || counters.writer.statements > 0 {
         lines.push(format!("index writer {}", counters.writer));
     }
-    if let Some(ms) = status.loop_status.since_start.max_parse_wait_ms {
+    let report = &status.loop_status.since_start;
+    if let Some(ms) = report.max_parse_wait_ms {
+        let reason = report
+            .max_parse_wait_reason
+            .as_deref()
+            .map(|reason| format!(" ({reason})"))
+            .unwrap_or_default();
         lines.push(format!(
-            "longest completed parse wait {}",
+            "longest completed parse wait {}{reason}",
             duration(ms, polylogue_render::DurationUnit::Second)
         ));
     }

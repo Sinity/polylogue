@@ -474,6 +474,9 @@ pub struct Report {
     /// Longest wait from discovery through successful parse publication.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_parse_wait_ms: Option<u64>,
+    /// What scheduled that parse: reader, new commit or backlog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_parse_wait_reason: Option<String>,
     /// Prefix bytes compared on each source, including comparisons that failed.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub prefix_bytes_by_origin: BTreeMap<String, u64>,
@@ -510,6 +513,14 @@ pub struct Report {
 }
 
 impl Report {
+    /// Keep the first winner on a tie, including across idle reports.
+    fn record_parse_wait(&mut self, ms: u64, reason: Option<&str>) {
+        if self.max_parse_wait_ms.is_none_or(|old| ms > old) {
+            self.max_parse_wait_ms = Some(ms);
+            self.max_parse_wait_reason = reason.map(str::to_owned);
+        }
+    }
+
     /// Adds what was done later; unreadable roots and errors accumulate.
     /// Phases describe one report and are not added.
     pub fn add(&mut self, next: Report) {
@@ -520,7 +531,9 @@ impl Report {
         self.inputs_changed += next.inputs_changed;
         self.bytes_read += next.bytes_read;
         self.file_capture.add(next.file_capture);
-        self.max_parse_wait_ms = self.max_parse_wait_ms.max(next.max_parse_wait_ms);
+        if let Some(ms) = next.max_parse_wait_ms {
+            self.record_parse_wait(ms, next.max_parse_wait_reason.as_deref());
+        }
         for (origin, bytes) in next.prefix_bytes_by_origin {
             *self.prefix_bytes_by_origin.entry(origin).or_default() += bytes;
         }

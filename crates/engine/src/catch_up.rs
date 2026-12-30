@@ -37,6 +37,14 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
+fn wait_reason(found: Found) -> &'static str {
+    match found {
+        Found::Wanted(_) => "reader",
+        Found::Committed(_) => "new",
+        Found::Listed(_) => "backlog",
+    }
+}
+
 /// Listed inputs whose chains are read ahead of the workers, per worker.
 const READ_AHEAD_PER_WORKER: usize = 4;
 /// Of this many listed inputs taken, one is the last of the list and not the
@@ -296,14 +304,7 @@ impl CatchUp {
             .flat_map(|work| [work.parsing, work.since.zip(work.requested())])
             .flatten()
             .min()
-            .map(|(since, found)| {
-                let reason = match found {
-                    Found::Wanted(_) => "reader",
-                    Found::Committed(_) => "new",
-                    Found::Listed(_) => "backlog",
-                };
-                (since, reason)
-            })
+            .map(|(since, found)| (since, wait_reason(found)))
             .into_iter()
             .chain(listed)
             .min_by_key(|(since, _)| *since)
@@ -773,9 +774,10 @@ impl CatchUp {
         );
         match done.end {
             End::Done => {
-                if let Some((since, _)) = self.inputs[input].parsing {
-                    let ms = u64::try_from(since.elapsed().as_millis()).ok();
-                    report.max_parse_wait_ms = report.max_parse_wait_ms.max(ms);
+                if let Some((since, found)) = self.inputs[input].parsing
+                    && let Ok(ms) = u64::try_from(since.elapsed().as_millis())
+                {
+                    report.record_parse_wait(ms, Some(wait_reason(found)));
                 }
                 self.retries.ended(&failing);
             }
