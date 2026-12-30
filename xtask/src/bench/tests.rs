@@ -1,4 +1,5 @@
-use super::cold::{Observation, StopAt};
+use super::cold::StopAt;
+use super::cold::measurement::{self, Observation};
 use super::inventory::{self, Row};
 use super::sample::{self, Part};
 use super::*;
@@ -1052,7 +1053,7 @@ fn milestones_wait_for_the_imports_and_convergence_for_caught_up() {
             &[("codex", "2026-01-02"), ("chatgpt", "2025-05-05")],
         ),
     ];
-    let found = cold::milestones(&observations, Some(25.0));
+    let found = measurement::milestones(&observations, Some(25.0));
     assert_eq!(found.parsed, Some(30.0));
     assert_eq!(found.search_complete, Some(40.0));
     assert_eq!(found.summaries_complete, Some(50.0));
@@ -1065,7 +1066,7 @@ fn milestones_wait_for_the_imports_and_convergence_for_caught_up() {
         found.newest_session_complete,
         [("chatgpt".to_owned(), 30.0), ("codex".to_owned(), 20.0)].into()
     );
-    let never = cold::milestones(&observations, None);
+    let never = measurement::milestones(&observations, None);
     assert_eq!((never.parsed, never.converged), (None, None));
     assert_eq!(never.first_session.len(), 2);
 }
@@ -1816,7 +1817,7 @@ fn stored_replay_reports_search_before_the_last_summary_without_a_folder_walk() 
             json!({"search_pending":0, "summaries_pending":0, "messages":2}),
         ),
     ];
-    let times = cold::milestones(&observations, Some(0.0));
+    let times = measurement::milestones(&observations, Some(0.0));
     assert_eq!(times.parsed, Some(20.0));
     assert_eq!(times.search_complete, Some(20.0));
     assert_eq!(times.summaries_complete, Some(30.0));
@@ -1831,30 +1832,31 @@ fn later_checks_of_the_folders_are_not_missing_work_once_the_first_ended() {
     // Status leaves `work` out when there is none.
     done.as_object_mut().unwrap().remove("work");
     assert!(
-        cold::Judged {
+        measurement::Judged {
             status: &checking,
             walked: true
         }
         .parsed()
     );
     assert!(
-        !cold::Judged {
+        !measurement::Judged {
             status: &checking,
             walked: false
         }
         .parsed()
     );
-    assert!(!cold::walked([&checking]));
-    assert!(cold::walked([&checking, &done]));
     let observations: Vec<Observation> = [&checking, &done, &checking, &done]
         .iter()
         .enumerate()
         .map(|(i, s)| observation(10.0 * (i + 1) as f64, (*s).clone(), &[], &[]))
         .collect();
     assert_eq!(
-        cold::milestones(&observations, Some(0.0)).converged,
+        measurement::milestones(&observations, Some(0.0)).converged,
         Some(20.0)
     );
+    let after_import = measurement::milestones(&observations, Some(25.0));
+    assert_eq!(after_import.parsed, Some(30.0));
+    assert_eq!(after_import.converged, Some(40.0));
 }
 
 #[test]
@@ -1934,7 +1936,7 @@ fn the_time_left_estimate_is_checked_against_the_time_actually_left() {
         poll(90.0, Some([15, 20]), 100, 900),
         poll(100.0, None, 0, 1000),
     ];
-    let check = cold::time_left_check(&observations, Some(100.0));
+    let check = measurement::time_left_check(&observations, Some(100.0));
     assert_eq!(check["at"]["10"]["actual_left"], 90.0);
     assert_eq!(check["at"]["10"]["inside"], true);
     assert_eq!(check["at"]["50"]["actual_over_midpoint"], 1.0);
@@ -1945,15 +1947,15 @@ fn the_time_left_estimate_is_checked_against_the_time_actually_left() {
     );
     assert_eq!(check["first_number_seconds"], 10.0);
     assert_eq!(check["polls"], 5);
-    assert!(cold::time_left_check(&observations, None).is_null());
+    assert!(measurement::time_left_check(&observations, None).is_null());
     let mut restarted = observations;
     restarted[4].status.as_mut().unwrap()["pid"] = json!(17);
-    let check = cold::time_left_check(&restarted, Some(100.0));
+    let check = measurement::time_left_check(&restarted, Some(100.0));
     assert!(check["at"]["50"]["messages"]["written_until_converged"].is_null());
     let mut pending = status(true, "complete", "complete", "complete", 0);
     pending["store"]["summaries_pending"] = json!(3);
     assert!(
-        !cold::Judged {
+        !measurement::Judged {
             status: &pending,
             walked: true
         }
@@ -2250,7 +2252,7 @@ fn pending_summaries_keep_a_run_from_counting_as_summarized() {
     let mut current = status(true, "complete", "complete", "complete", 0);
     current["store"]["summaries_pending"] = json!(2);
     assert!(
-        !cold::Judged {
+        !measurement::Judged {
             status: &current,
             walked: true
         }
