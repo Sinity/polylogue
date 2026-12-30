@@ -83,6 +83,8 @@ pub const DECLARED_POINTS: &[&str] = &[
     "write.batch_commit",
     "write.catch_up_rows",
     "write.fill_step",
+    "write.fill_name",
+    "write.fill_settled",
     "write.user",
     "write.user_owned",
     "write.user_queued",

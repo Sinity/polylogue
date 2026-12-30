@@ -283,48 +283,67 @@ fn repeated_sources_in_a_fill_share_their_rows_and_keep_their_order() {
 /// are one event however the index was made.
 #[test]
 fn a_fill_shows_an_event_two_recorders_wrote_once() {
-    let write = |archive: &mut WriterArchive| {
-        for (source, id) in [("without", None), ("with", Some("a"))] {
-            archive.events = ["again", "other"]
-                .map(|prompt| {
-                    let mut line = crate::fixture::writer::event(
-                        "claude-code:s",
-                        "hook_user_prompt_submit",
-                        1_000,
-                        None,
-                    );
-                    line.data = serde_json::json!({ "prompt": prompt });
-                    if let Some(id) = id {
-                        line.data["event_id"] = format!("{id}-{prompt}").into();
-                    }
-                    line
-                })
-                .into();
-            let session = polylogue_model::Session::new(
-                crate::fixture::writer::sid("s"),
-                polylogue_model::SessionKind::Main,
-            );
-            archive.write_from_underived(source, session, vec![said("s", "one", 500)]);
-        }
+    let write = |archive: &mut WriterArchive, source: &str, id: Option<&str>| {
+        archive.events = ["again", "other"]
+            .map(|prompt| {
+                let mut line = crate::fixture::writer::event(
+                    "claude-code:s",
+                    "hook_user_prompt_submit",
+                    1_000,
+                    None,
+                );
+                line.data = serde_json::json!({ "prompt": prompt });
+                if let Some(id) = id {
+                    line.data["event_id"] = format!("{id}-{prompt}").into();
+                }
+                line
+            })
+            .into();
+        let session = polylogue_model::Session::new(
+            crate::fixture::writer::sid("s"),
+            polylogue_model::SessionKind::Main,
+        );
+        archive.write_from_underived(source, session, vec![said("s", "one", 500)]);
         archive.writer.flush().unwrap();
     };
-    let mut filled = WriterArchive::unread();
-    write(&mut filled);
-    filled.writer.index_filled();
-    filled.writer.summarize().unwrap();
-    assert_eq!(count(&filled, "SELECT count(*) FROM event_parse"), 4);
-    assert_eq!(count(&filled, "SELECT count(*) FROM event"), 2);
+    crate::writer::session_rows::set_events_per_page(1);
     let mut served = WriterArchive::new();
-    write(&mut served);
+    write(&mut served, "with", Some("a"));
+    write(&mut served, "without", None);
     served.writer.summarize().unwrap();
-    let compared =
-        crate::index_rows::compare(&served.archive.index_db(), &filled.archive.index_db(), 5)
-            .unwrap();
-    assert!(
-        compared.differences.is_empty(),
-        "{:?}",
-        compared.differences
-    );
+    // Two pages of hook names. Stop before committing the second. If a
+    // recorder adds a line matching the first page, reconsider that page.
+    for late in [false, true] {
+        let mut filled = WriterArchive::unread();
+        write(&mut filled, "with", Some("a"));
+        if !late {
+            write(&mut filled, "without", None);
+        }
+        crate::fault::arm("write.fill_step", "", crate::fault::Action::Fail, 1, 1);
+        filled.writer.index_filled();
+        assert!(!filled.writer.flush().unwrap().errors.is_empty());
+        crate::fault::clear();
+        filled.restart_unread();
+        let db = crate::archive::open_read(&filled.archive.index_db()).unwrap();
+        assert!(matches!(naming_after(&db).unwrap(), Some(n) if n > 0));
+        if late {
+            write(&mut filled, "without", None);
+            assert_eq!(naming_after(&db).unwrap(), Some(0));
+        }
+        drop(db);
+        filled.writer.index_filled();
+        filled.writer.summarize().unwrap();
+        assert_eq!(count(&filled, "SELECT count(*) FROM event_parse"), 4);
+        assert_eq!(count(&filled, "SELECT count(*) FROM event"), 2);
+        let compared =
+            crate::index_rows::compare(&served.archive.index_db(), &filled.archive.index_db(), 5)
+                .unwrap();
+        assert!(
+            compared.differences.is_empty(),
+            "{:?}",
+            compared.differences
+        );
+    }
 }
 
 /// Whichever range owns an event, it must see both the direct statement
@@ -416,4 +435,87 @@ fn the_first_transcript_shares_the_fold_across_pages() {
         "{:?}",
         compared.differences
     );
+}
+
+/// Check work, not just row equality. A stopped transaction may repeat,
+/// but a restart before publication must not revisit settled names.
+#[test]
+fn settlement_resumes_after_committed_links_documents_and_sessions() {
+    use crate::fault::{self, Action};
+    use polylogue_model::{Document, DocumentId, DocumentPurpose, DocumentRow, LinkKind, Output};
+
+    fn populate(w: &mut WriterArchive) {
+        let mut output = Output::default();
+        for (i, id) in ["a", "b", "c", "d", "e"].into_iter().enumerate() {
+            if id != "a" {
+                w.links.push(crate::fixture::writer::link(
+                    LinkKind::Spawn,
+                    "claude-code:a",
+                    &format!("claude-code:{id}"),
+                ));
+            }
+            w.write(id, vec![said(id, id, 1000)]);
+            let mut document = Document::new(
+                DocumentId::parse(&format!("claude-ai:{id}")).unwrap(),
+                DocumentPurpose::Context,
+            );
+            document.blocks.push(Block::Text { text: id.into() });
+            output.documents.push(DocumentRow {
+                document,
+                offset: i as u64,
+                end: i as u64 + 1,
+            });
+        }
+        w.write_output("docs", "claude-ai", "docs", output, 5);
+        w.writer.flush().unwrap();
+    }
+
+    // Four links, five documents, five sessions. Interrupt in each kind
+    // (three names per test transaction), then after the final commit.
+    for (point, skip, remaining) in [
+        ("write.fill_name", 3, 11),
+        ("write.fill_name", 7, 8),
+        ("write.fill_name", 13, 2),
+        ("write.fill_settled", 0, 0),
+    ] {
+        let mut filled = WriterArchive::unread();
+        populate(&mut filled);
+        fault::arm(point, "", Action::Fail, skip, 1);
+        filled.writer.index_filled();
+        assert!(!filled.writer.flush().unwrap().errors.is_empty());
+        fault::clear();
+        let db = crate::archive::open_read(&filled.archive.index_db()).unwrap();
+        assert!(!finished(&db).unwrap());
+        drop(db);
+        filled.restart_unread();
+        let mut served = WriterArchive::new();
+        populate(&mut served);
+        // Insert before the checkpoint. The ordinary update composes both
+        // new names. Resuming by row count would shift the remaining range.
+        if remaining == 2 {
+            for w in [&mut served, &mut filled] {
+                w.links.push(crate::fixture::writer::link(
+                    LinkKind::Spawn,
+                    "claude-code:0",
+                    "claude-code:a",
+                ));
+                w.write("0", vec![said("0", "new", 2000)]);
+            }
+        }
+        served.writer.summarize().unwrap();
+        // Count visits even when reapplying a key would write nothing.
+        fault::arm("write.fill_name", "", Action::Record, 0, u32::MAX);
+        filled.writer.index_filled();
+        filled.writer.summarize().unwrap();
+        assert_eq!(fault::recorded("write.fill_name").len(), remaining);
+        fault::clear();
+        let compared =
+            crate::index_rows::compare(&served.archive.index_db(), &filled.archive.index_db(), 5)
+                .unwrap();
+        assert!(
+            compared.differences.is_empty(),
+            "{:?}",
+            compared.differences
+        );
+    }
 }

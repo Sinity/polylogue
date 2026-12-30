@@ -118,36 +118,34 @@ impl<'a, 'c> FillStep<'a, 'c> {
         Ok(work.written)
     }
 
-    /// Composes every link and document and settles every session, once
-    /// all messages and events are composed.
-    pub(in crate::writer) fn sessions(&mut self) -> Result<()> {
-        // A binding with competing claims names the original ID on
-        // every row. Deduplicate after binding, as for an incremental edit.
-        self.each(
-            "SELECT DISTINCT
-                 coalesce((SELECT session_id FROM session_binding WHERE alias=l.parent_id LIMIT 1), l.parent_id),
-                 coalesce((SELECT session_id FROM session_binding WHERE alias=l.child_id LIMIT 1), l.child_id),
-                 l.kind, l.reason
-             FROM link_parse l ORDER BY 1,2,3,4",
-            |work, row| work.compose_relation(links::RelationKey::try_from(row)?),
+    /// One page of the frozen names, with the last key recorded alongside
+    /// its effects. Later batches already compose their own changes, so a
+    /// restart can rebuild the remaining list even if names have gone.
+    pub(in crate::writer) fn settle(&mut self, after: &str) -> Result<Option<String>> {
+        let work = &mut self.0;
+        let tx = work.tx();
+        let mut keys = tx.prepare_cached(
+            "SELECT name FROM temp.fill_names WHERE name>?1 ORDER BY name LIMIT ?2",
         )?;
-        self.each(
-            "SELECT DISTINCT document_id FROM document_parse",
-            |work, row| work.compose_document(&row.get::<_, String>(0)?),
-        )?;
-        // Settlement can insert and remove sessions. Freeze the population
-        // before writing, including unbound names whose old rows may go.
-        self.each(
-            "WITH stated(id) AS MATERIALIZED (
-                 SELECT session_id FROM session_parse UNION SELECT session_id FROM message_parse
-                 UNION SELECT session_id FROM event_parse WHERE session_id IS NOT NULL
-                 UNION SELECT id FROM session
-             )
-             SELECT id FROM stated
-             UNION SELECT b.session_id FROM session_binding b JOIN stated s ON s.id=b.alias
-             ORDER BY 1",
-            |work, row| work.settle_session(&row.get::<_, String>(0)?),
-        )
+        let mut rows = keys.query(params![after, RANGE + 1])?;
+        let mut last = String::new();
+        for _ in 0..RANGE {
+            let Some(row) = rows.next()? else {
+                return Ok(None);
+            };
+            last = row.get(0)?;
+            crate::fault::check("write.fill_name", &last)?;
+            if let Some(key) = last.strip_prefix(LINK) {
+                work.compose_relation(serde_json::from_str(key)?)?;
+            } else if let Some(id) = last.strip_prefix(DOCUMENT) {
+                work.compose_document(id)?;
+            } else if let Some(id) = last.strip_prefix(SESSION) {
+                work.settle_session(id)?;
+            } else {
+                return Err(StoreError::Internal("unexpected fill key".into()));
+            }
+        }
+        Ok(rows.next()?.map(|_| last))
     }
 
     /// The distinct keys can spill to SQLite's temporary files. Keep only
@@ -173,4 +171,47 @@ impl<'a, 'c> FillStep<'a, 'c> {
         }
         Ok(())
     }
+}
+
+// The prefixes set the phase order. Link identity includes the nullable
+// reason, so use the complete tuple rather than a separator inside a name.
+const LINK: &str = "1:";
+const DOCUMENT: &str = "2:";
+const SESSION: &str = "3:";
+
+/// Settlement can insert and remove sessions. Freeze the same population
+/// as a single pass, including unbound names whose old rows may go. Keep
+/// it in SQLite's temporary files, never a cursor across writer commits.
+pub(in crate::writer) fn freeze_names(index: &Connection) -> Result<()> {
+    index.execute_batch(
+        "DROP TABLE IF EXISTS temp.fill_names;
+         CREATE TEMP TABLE fill_names(name TEXT PRIMARY KEY) WITHOUT ROWID, STRICT;",
+    )?;
+    // Deduplicate after binding, as for an incremental edit.
+    index.execute(
+        "INSERT INTO temp.fill_names
+         SELECT ?1 || json_array(
+             coalesce((SELECT session_id FROM session_binding WHERE alias=l.parent_id LIMIT 1), l.parent_id),
+             coalesce((SELECT session_id FROM session_binding WHERE alias=l.child_id LIMIT 1), l.child_id),
+             l.kind, l.reason)
+         FROM link_parse l WHERE true ON CONFLICT DO NOTHING",
+        [LINK],
+    )?;
+    index.execute(
+        "INSERT INTO temp.fill_names SELECT ?1 || document_id FROM document_parse
+         WHERE true ON CONFLICT DO NOTHING",
+        [DOCUMENT],
+    )?;
+    index.execute(
+        "WITH stated(id) AS MATERIALIZED (
+             SELECT session_id FROM session_parse UNION SELECT session_id FROM message_parse
+             UNION SELECT session_id FROM event_parse WHERE session_id IS NOT NULL
+             UNION SELECT id FROM session
+         )
+         INSERT INTO temp.fill_names
+         SELECT ?1 || id FROM stated
+         UNION SELECT ?1 || b.session_id FROM session_binding b JOIN stated s ON s.id=b.alias",
+        [SESSION],
+    )?;
+    Ok(())
 }
