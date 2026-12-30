@@ -238,7 +238,20 @@ impl<'a> Compiler<'a> {
             .defaults
             .get(measured)
             .iter()
-            .map(|&id| (id, units::default_sql(id, &scope.a)))
+            .map(|&id| {
+                let sql = if purpose.message_group.is_some() && id == units::DefaultId::Visible {
+                    // Start with the hidden notes. Resolve and verify those few targets
+                    // once, including the exact reference test used by listings.
+                    format!(
+                        "m.session_pk NOT IN (SELECT hs.pk FROM session hs WHERE hs.id IN ({}) AND {})",
+                        fields::hidden_session_ids(),
+                        fields::hidden("hs")
+                    )
+                } else {
+                    units::default_sql(id, &scope.a)
+                };
+                (id, sql)
+            })
             .collect();
         let mut where_sql: Vec<String> = applied.iter().map(|(_, sql)| sql.clone()).collect();
         if let Methods::Condition(target) = self.methods {
@@ -593,6 +606,30 @@ impl<'a> Compiler<'a> {
             result.open_fields = true;
             result.order = rel.order;
             return Ok(result);
+        }
+        if let Some(fields) = &parts.purpose.message_group {
+            let mut select = vec!["m.pk AS _pk".to_owned()];
+            let mut columns = vec![];
+            for field in fields {
+                let row = self.output_field(scope, field)?;
+                select.push(format!("{} AS {}", row.sql, column_sql(&row.column.name)));
+                columns.push(RelationColumn::native(row.column, scope.unit, field));
+            }
+            let sql = format!(
+                "{ctes}SELECT {} FROM message m WHERE {wh}",
+                select.join(", ")
+            );
+            let mut input = Relation::new(
+                RowSql::Derived(sql),
+                scope.unit,
+                Shape::Rows,
+                RowKind::UnitRows {
+                    unit: scope.unit,
+                    columns: vec!["_pk".into()],
+                },
+            );
+            input.columns = columns;
+            return Ok(input);
         }
         let order = parts
             .explicit_order

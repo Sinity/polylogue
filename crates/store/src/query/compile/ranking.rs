@@ -18,6 +18,8 @@ pub(super) struct RowPurpose {
     pub within: Option<String>,
     /// A `similar:` term may rank this selection.
     pub similar: bool,
+    /// Only these fields feed an immediate grouping that counts messages.
+    pub message_group: Option<Vec<String>>,
 }
 
 impl RowPurpose {
@@ -26,6 +28,7 @@ impl RowPurpose {
             answer: true,
             within: None,
             similar: true,
+            message_group: None,
         }
     }
 
@@ -35,6 +38,7 @@ impl RowPurpose {
             answer: false,
             within: None,
             similar: true,
+            message_group: None,
         }
     }
 }
