@@ -78,3 +78,18 @@ fn landing_sessions_keep_observations_distinct_and_never_fill_gaps() {
         assert!(calls(&sha('f'), |_| Ok(bad.clone())).is_err());
     }
 }
+
+#[test]
+fn incomplete_answers_identify_the_gap_without_printing_observations() {
+    let mut reply = page("test:private", "reported");
+    reply["outcome"] = json!("degraded");
+    reply["missing"] = json!([{"kind":"session_details","count":10000}]);
+    let reason = calls(&sha('f'), |_| Ok(reply.clone())).unwrap_err();
+    assert!(reason.ends_with(": session_details"));
+    assert!(!reason.contains("private"));
+
+    let mut reply = page("test:private", "reported");
+    reply["value"]["reply"]["incomplete"] = json!(["pending"]);
+    let reason = calls(&sha('f'), |_| Ok(reply.clone())).unwrap_err();
+    assert!(reason.ends_with(": pending"));
+}
