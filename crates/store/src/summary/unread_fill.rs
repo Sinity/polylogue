@@ -25,6 +25,29 @@ const STORING: &str = "storing";
 /// one ([`composed_through`]).
 const COMPOSING: &str = "composing";
 
+/// Until composition begins a later batch only stores its statements. It
+/// may change a match on an earlier hook page, so resume only on the same
+/// index commit. A completed scan has no next page.
+const NAMING: &str = "unread_fill_naming";
+
+pub(crate) fn naming_after(index: &Connection) -> Result<Option<i64>> {
+    if let Some(value) = crate::meta_get(index, NAMING)? {
+        let (counter, last): (i64, Option<i64>) = serde_json::from_str(&value)?;
+        if crate::meta_get(index, "commit_number")? == Some(counter.to_string()) {
+            return Ok(last);
+        }
+    }
+    Ok(Some(0))
+}
+
+pub(crate) fn named(tx: &Connection, counter: i64, last: Option<i64>) -> Result<()> {
+    crate::meta_set(tx, NAMING, serde_json::to_string(&(counter, last))?)
+}
+
+/// Last settled logical key in the private index. An empty value marks
+/// the end, including a stop before the publication transaction commits.
+pub(crate) const SETTLED: &str = "unread_fill_settled";
+
 /// The statement tables composed range by range. The index's meta names
 /// for each the last key whose range is composed.
 const COMPOSED: [(&str, &str); 2] = [
@@ -157,7 +180,7 @@ pub(crate) fn finish(tx: &Connection) -> Result<()> {
     for key in COMPOSED
         .map(|(_, key)| key)
         .into_iter()
-        .chain([UNREAD_FILL])
+        .chain([NAMING, SETTLED, UNREAD_FILL])
     {
         tx.execute("DELETE FROM main.meta WHERE key = ?1", [key])?;
     }

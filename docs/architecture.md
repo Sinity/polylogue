@@ -640,7 +640,14 @@ rules for what is pending and how sources are read.
   displayed ID. The earliest statement owns the displayed event. If the
   event table starts empty, the writer can insert these events without
   probing it for each ID. On resumption it compares any existing rows.
-  The writer writes the resulting rows in several transactions. It then
+  The writer commits each statement range with its last key. It freezes
+  link, document and session names in SQLite temporary storage and settles
+  them in key order. Each transaction records its last settled name. A
+  restart rebuilds the temporary list and continues after that name, even
+  if an intervening update removed earlier names. New statements already
+  compose their own changes. Before composition starts, hook naming can
+  resume only at the same index commit, because a new statement can change
+  an earlier match. The index stays private until the writer
   builds the remaining indexes and marks every session, and each session's
   fold publishes its transcript once. For this first publication the fold
   reads messages and events in bounded pages from the start. It uses each

@@ -73,10 +73,11 @@ impl IndexWriterThread {
             return Ok(());
         }
         if steps.step("fill", unread_fill::storing(&self.index))? {
-            let mut after = Some(0);
+            let mut after = steps.step("names", unread_fill::naming_after(&self.index))?;
             while let Some(last) = after {
                 self.fill_step(|context| {
                     after = fill::name_events_without_id(context, last)?;
+                    unread_fill::named(context.tx, context.counter, after)?;
                     Ok(0)
                 })?;
                 self.between_fill_steps(rx, held_back);
@@ -87,31 +88,62 @@ impl IndexWriterThread {
                 Ok(0)
             })?;
         }
-        self.compose_ranges(
-            "message_parse",
-            workers,
-            (rx, held_back),
-            fill::resolve_messages,
-            |step, range| step.messages(range),
+        let mut after = Steps::new(&self.index, INDEX_WRITER, "index start").step(
+            "settlement",
+            crate::meta_get(&self.index, unread_fill::SETTLED),
         )?;
-        // Each shown ID belongs to exactly one range. Only a resumed
-        // composition can have projections to compare before this pass.
-        let existing = Steps::new(&self.index, INDEX_WRITER, "index start").step(
-            "event rows",
-            self.index.exists("SELECT EXISTS(SELECT 1 FROM event)", []),
-        )?;
-        self.compose_ranges(
-            "event_parse",
-            workers,
-            (rx, held_back),
-            fill::resolve_events,
-            |step, range| step.events(range, existing),
-        )?;
-        self.fill_step(|context| {
-            let mut step = fill::FillStep::new(context);
-            step.sessions()?;
-            step.finish()
-        })?;
+        // A settlement key is written only after both statement passes.
+        // Changes since then have already composed their own statements.
+        if after.is_none() {
+            self.compose_ranges(
+                "message_parse",
+                workers,
+                (rx, held_back),
+                fill::resolve_messages,
+                |step, range| step.messages(range),
+            )?;
+            // Each shown ID belongs to exactly one range. Only a resumed
+            // composition can have projections to compare before this pass.
+            let existing = Steps::new(&self.index, INDEX_WRITER, "index start").step(
+                "event rows",
+                self.index.exists("SELECT EXISTS(SELECT 1 FROM event)", []),
+            )?;
+            self.compose_ranges(
+                "event_parse",
+                workers,
+                (rx, held_back),
+                fill::resolve_events,
+                |step, range| step.events(range, existing),
+            )?;
+        }
+        if after.as_deref() != Some("") {
+            Steps::new(&self.index, INDEX_WRITER, "index start")
+                .step("composition", fill::freeze_names(&self.index))?;
+            loop {
+                self.fill_step(|context| {
+                    let mut step = fill::FillStep::new(context);
+                    after = step.settle(after.as_deref().unwrap_or_default())?;
+                    crate::meta_set(
+                        context.tx,
+                        unread_fill::SETTLED,
+                        after.as_deref().unwrap_or_default(),
+                    )?;
+                    step.finish()
+                })?;
+                if after.is_none() {
+                    break;
+                }
+                self.between_fill_steps(rx, held_back);
+            }
+            Steps::new(&self.index, INDEX_WRITER, "index start").step(
+                "composition",
+                self.index
+                    .execute_batch("DROP TABLE temp.fill_names")
+                    .map_err(StoreError::from),
+            )?;
+        }
+        Steps::new(&self.index, INDEX_WRITER, "index start")
+            .step("settlement", crate::fault::check("write.fill_settled", ""))?;
         crate::log!(
             info,
             "writer: composed the filled index in {:.3} s",
