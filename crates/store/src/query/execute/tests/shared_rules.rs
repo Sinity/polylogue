@@ -1129,3 +1129,64 @@ fn grouped_calls_match_the_rows_through_visibility_replacement_and_pending_work(
         ]
     );
 }
+
+/// Price and unpriced response count each consult the catalog once per
+/// session, even when both aggregates and their evidence read these facts.
+#[test]
+fn session_aggregates_share_prices_and_preserve_missing_evidence() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut f = WriterArchive::new();
+    for (id, models) in [
+        (
+            "codex:partial",
+            &["claude-3-haiku-20240307", "test-unknown"][..],
+        ),
+        ("codex:unknown", &["test-unknown"][..]),
+    ] {
+        let start = format!("{id}-prompt");
+        let mut messages = vec![prompt(id, &start, 1_000)];
+        for (n, model) in models.iter().enumerate() {
+            let mut answer = response(&format!("{id}-{n}"), &start, model, 4, 0);
+            answer.session = SessionId::parse(id).unwrap();
+            messages.push(answer);
+        }
+        f.write_session(
+            Session::new(SessionId::parse(id).unwrap(), SessionKind::Main),
+            messages,
+        );
+    }
+    f.writer.summarize().unwrap();
+    let pool = f.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    // Omit SQLITE_DETERMINISTIC to count each visit to the pricing branch.
+    let visits = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&visits);
+    reader
+        .conn()
+        .unwrap()
+        .create_scalar_function(
+            "pl_prices_fit",
+            0,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+            move |_| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Ok(true)
+            },
+        )
+        .unwrap();
+    let rows = group_rows(
+        &reader,
+        "sessions | group by kind | agg sum(cost), avg(cost), share(kind = main) as mains",
+    );
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row["count"], 2, "{row}");
+    assert_eq!(row["mains"], 1.0, "{row}");
+    assert_eq!(row["sum_cost"], 0.000_001, "{row}");
+    assert_eq!(row["avg_cost"], row["sum_cost"]);
+    assert_eq!(row["unknown_cost"], 1);
+    assert_eq!(row["partial_cost"], 1);
+    assert_eq!(row["unpriced_cost"], 2);
+    assert_eq!(visits.load(Ordering::Relaxed), 4);
+}

@@ -578,3 +578,73 @@ fn interrupted_comparisons_reuse_only_finished_pending_members() {
     assert!(read(&cache).0.is_empty());
     assert!(read(&Cache::default()).0.is_empty());
 }
+
+/// Peer pricing runs once per repository member. Adding unrelated cloud
+/// pages must not multiply that work or change the dated aggregate.
+#[test]
+fn pricing_does_not_rescan_unrelated_cloud_pages() {
+    use crate::read::outliers::Cache;
+    let mut f = WriterArchive::new();
+    let mut batch = Vec::new();
+    for n in 0..64 {
+        let id = format!("test:s{n:02}");
+        let at = 1_785_542_400_000 + n * 60_000;
+        let mut session = session_of(&id);
+        session.offer_cwd(&checkout_of("r"));
+        let cost = if n == 63 { 3 * DOLLAR } else { DOLLAR };
+        batch.push((session, vec![priced(&id, &format!("{id}-m"), at, cost)]));
+    }
+    batch.push((
+        session_of("test:unrelated"),
+        vec![priced("test:unrelated", "test:earlier", DAY, DOLLAR)],
+    ));
+    f.write_many(batch);
+    f.writer.summarize().unwrap();
+    let measure = || {
+        let pool = f.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let conn = reader.conn().unwrap();
+        let (found, peer_steps) = crate::fixture::steps(conn, |_| {
+            Cache::default()
+                .compare(conn, &reader.scope_token())
+                .unwrap()
+        });
+        let (rows, cost_steps) = crate::fixture::steps(conn, |_| {
+            group_rows(
+                &reader,
+                "sessions where since:2026-08-01 | agg count(), sum(cost)",
+            )
+        });
+        assert_eq!(found.len(), 1);
+        assert_eq!(rows[0]["count"], 64, "{rows:?}");
+        assert_eq!(rows[0]["sum_cost"], 66.0, "{rows:?}");
+        ((found, rows), [peer_steps, cost_steps])
+    };
+    let db = crate::archive::open_write(&f.archive.index_db(), 64).unwrap();
+    let (before, base) = measure();
+    // Read every other session from the messages during a rebuild.
+    db.execute_batch(
+        "INSERT INTO summary_pending(session_pk,from_order)
+            SELECT pk,X'' FROM session WHERE pk%2=0;",
+    )
+    .unwrap();
+    let (pending, rebuilding) = measure();
+    assert_eq!(before, pending);
+    db.execute_batch(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<256)
+         INSERT INTO session_url(session_pk,url,row_key)
+         SELECT pk,'https://example.test/chat/'||i,X'01' FROM session,n WHERE id='test:unrelated';",
+    )
+    .unwrap();
+    let (pending, rebuilding_extra) = measure();
+    assert_eq!(before, pending);
+    db.execute("DELETE FROM summary_pending", []).unwrap();
+    let (after, extra) = measure();
+    assert_eq!(before, after);
+    for (small, large) in [(base, extra), (rebuilding, rebuilding_extra)] {
+        println!("peer, cost steps without and with unrelated pages: {small:?} {large:?}");
+        for (n, m) in small.into_iter().zip(large) {
+            assert!(m <= n + n / 10, "{small:?} became {large:?}");
+        }
+    }
+}
