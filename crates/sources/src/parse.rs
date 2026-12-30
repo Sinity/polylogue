@@ -84,33 +84,21 @@ impl ParseStep {
         Ok(Self::over(Output::default(), records.finish()?, range))
     }
 
-    /// What an item reader's `begin` gives for its whole input: the rows the
-    /// input states outside its items and the counts of its records, once
-    /// they add up.
-    pub(crate) fn begin(
-        output: Output,
-        records: Records,
-        length: u64,
-    ) -> Result<Option<Self>, String> {
-        let counts = records.finish().map_err(|error| error.to_string())?;
-        Ok(Some(Self::whole(output, counts, length)))
-    }
-
     /// The rows and the step cite the same range, including for a staged
     /// export item read out of source order.
-    pub(crate) fn read(
+    pub(crate) fn read<T>(
         range: Range<u64>,
-        mut records: Records,
-        read: impl FnOnce(&mut crate::document::Sink<'_>) -> Result<(), String>,
-    ) -> Result<Self, String> {
+        read: impl FnOnce(&mut crate::document::Sink<'_>) -> Result<T, String>,
+    ) -> Result<(Self, T), String> {
         let mut output = Output::default();
-        read(&mut crate::document::Sink::new(
+        let mut records = Records::default();
+        let result = read(&mut crate::document::Sink::new(
             &mut output,
             &mut records,
             range.clone(),
         ))?;
         let counts = records.finish().map_err(|error| error.to_string())?;
-        Ok(Self::over(output, counts, range))
+        Ok((Self::over(output, counts, range), result))
     }
 }
 

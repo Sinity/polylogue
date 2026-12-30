@@ -15,12 +15,12 @@ pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("gemi
 mod jsonl;
 mod tool_output;
 
+use crate::RecordOutcome;
 use crate::document::{Kind, ShapeKey, Sink, message_id, session_id, time_of};
-use crate::export::{ExportParser, ExportState, ItemSink, ScanError, ScanStats};
+use crate::export::{ExportParser, ExportState, Header, ItemSink, ScanError, ScanStats};
 use crate::fields::ExpectedType as T;
 use crate::fields::{Fields, Rule};
 use crate::parse::Parse;
-use crate::{RecordOutcome, Records};
 use polylogue_model::{
     Block, Event, Json, Message, PromptKind, Role, Session, SessionKind, TitleSource, ToolAction,
     Usage,
@@ -209,32 +209,26 @@ impl ExportParser for GeminiCli {
         self.state.metadata = Some(metadata);
         Ok(stats)
     }
-    fn begin(
-        &mut self,
-        length: u64,
-        _first: Option<&[u8]>,
-    ) -> Result<Option<crate::parse::ParseStep>, String> {
-        let (doc, stated, records) = if let Some(recording) = self.recording.take() {
+    fn header(&mut self, _: Option<&[u8]>, sink: &mut Sink<'_>) -> Result<Header, String> {
+        let (doc, stated) = if let Some(recording) = self.recording.take() {
             let stated = SessionFieldRanges {
                 kind: recording.kind_range,
                 project: recording.project_range,
             };
-            (recording.metadata, stated, recording.records)
+            *sink.records = recording.records;
+            (recording.metadata, stated)
         } else {
             let doc = self
                 .state
                 .metadata
                 .take()
                 .ok_or("session metadata not scanned")?;
-            (Some(doc), SessionFieldRanges::default(), Records::default())
+            (Some(doc), SessionFieldRanges::default())
         };
-        crate::parse::ParseStep::read(0..length, records, |sink| {
-            if let Some(doc) = doc {
-                self.start_session(&doc, stated, sink);
-            }
-            Ok(())
-        })
-        .map(Some)
+        if let Some(doc) = doc {
+            self.start_session(&doc, stated, sink);
+        }
+        Ok(Header::Present)
     }
     fn item(
         &mut self,

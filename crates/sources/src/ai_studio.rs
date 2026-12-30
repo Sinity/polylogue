@@ -17,13 +17,13 @@ use polylogue_model::JsonExt;
 /// change here changes the rows a parser yields.
 pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("ai-studio", 5);
 
+use crate::RecordOutcome;
 use crate::document::first_byte;
 use crate::document::{Sink, first_key, message_id, session_id, time_of};
-use crate::export::{ExportParser, ExportState, ItemSink, ScanError, ScanStats};
+use crate::export::{ExportParser, ExportState, Header, ItemSink, ScanError, ScanStats};
 use crate::fields::ExpectedType as T;
 use crate::fields::{Fields, Rule};
-use crate::parse::{Output, Parse};
-use crate::{RecordOutcome, Records};
+use crate::parse::Parse;
 use polylogue_model::{
     Attachment, AttachmentDirection, Block, ErrorReason, Event, IdKind, Json, Link, LinkKind,
     Message, PromptKind, Role, Session, SessionKind, TitleSource, ToolAction, ToolOutcome,
@@ -327,37 +327,34 @@ impl ExportParser for AiStudio {
         Ok(stats)
     }
 
-    fn begin(
-        &mut self,
-        length: u64,
-        _first: Option<&[u8]>,
-    ) -> Result<Option<crate::parse::ParseStep>, String> {
+    fn header(&mut self, _: Option<&[u8]>, sink: &mut Sink<'_>) -> Result<Header, String> {
         let doc = self
             .state
             .metadata
             .as_ref()
             .ok_or("prompt metadata not scanned")?;
-        self.state.length = length;
-        let out = Output::default();
-        let mut records = Records::default();
+        self.state.length = sink.source().end;
         if !doc.is_object() {
-            records.record("prompt", &RecordOutcome::unreadable("not an object"));
+            sink.records
+                .record("prompt", &RecordOutcome::unreadable("not an object"));
         } else {
-            records.fields("prompt", doc, &DOCUMENT_FIELDS);
+            sink.records.fields("prompt", doc, &DOCUMENT_FIELDS);
             if !doc
                 .pointer("/chunkedPrompt/chunks")
                 .is_some_and(Json::is_array)
             {
-                records.record("prompt", &RecordOutcome::unreadable("no chunks array"));
+                sink.records
+                    .record("prompt", &RecordOutcome::unreadable("no chunks array"));
             } else if self.state.chunks == 0 {
-                records.record("prompt", &RecordOutcome::skipped("empty chunks array"));
+                sink.records
+                    .record("prompt", &RecordOutcome::skipped("empty chunks array"));
             }
             self.state.model = doc
                 .get("runSettings")
                 .and_then(|v| v.text("model"))
                 .map(|m| m.strip_prefix("models/").unwrap_or(m).to_owned());
         }
-        crate::parse::ParseStep::begin(out, records, length)
+        Ok(Header::Present)
     }
 
     fn item(
@@ -935,17 +932,13 @@ impl ExportParser for Listing {
         self.files_array = metadata.get("files").is_some_and(Json::is_array);
         Ok(stats)
     }
-    fn begin(
-        &mut self,
-        length: u64,
-        _first: Option<&[u8]>,
-    ) -> Result<Option<crate::parse::ParseStep>, String> {
+    fn header(&mut self, _: Option<&[u8]>, sink: &mut Sink<'_>) -> Result<Header, String> {
         if self.files_array {
-            return Ok(None);
+            return Ok(Header::Absent);
         }
-        let mut records = Records::default();
-        records.record("listing", &RecordOutcome::unreadable("no files array"));
-        crate::parse::ParseStep::begin(Output::default(), records, length)
+        sink.records
+            .record("listing", &RecordOutcome::unreadable("no files array"));
+        Ok(Header::Present)
     }
     fn item(
         &mut self,

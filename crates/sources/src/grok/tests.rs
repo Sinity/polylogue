@@ -1,4 +1,5 @@
 use super::*;
+use crate::ParseStep;
 use serde_json::json;
 
 /// The rule as a file found at a location meets it: its first bytes alone.

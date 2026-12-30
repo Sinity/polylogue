@@ -19,11 +19,11 @@ use crate::fields::ExpectedType as T;
 use crate::RecordOutcome;
 use crate::document::{Sink, message_id, session_id};
 use crate::export::{
-    ExportParser, ExportState, Input, ItemOrder, ItemSink, ScanError, ScanStats,
+    ExportParser, ExportState, Header, Input, ItemOrder, ItemSink, ScanError, ScanStats,
     decode_row_dump_line, scan_row_dump,
 };
 use crate::fields::{Fields, Rule};
-use crate::parse::{Parse, ParseStep};
+use crate::parse::Parse;
 use crate::row_dump::{GONE_SKIPPED, Line, key, superseded};
 use polylogue_model::{
     DirectoryStatement, Event, Json, Link, LinkKind, MessageId, RepositoryIdentity, Session,
@@ -205,7 +205,7 @@ impl Database {
     fn mid(&self, session: &str, native: &str) -> Option<MessageId> {
         message_id(ORIGIN, &format!("{}:{native}", self.sid(session)?.native()))
     }
-    fn header(&mut self, value: &Json) {
+    fn bind_profile(&mut self, value: &Json) {
         match identity::profile(value.get("source")) {
             Ok(Some(profile))
                 if !self.unbound && self.profile.as_ref().is_none_or(|old| old == &profile) =>
@@ -319,7 +319,7 @@ impl ExportParser for Database {
             self.rows_seen = true;
             let (table, row) = match Line::of(&value) {
                 Ok(Line::Schema { .. }) => {
-                    self.header(&value);
+                    self.bind_profile(&value);
                     return Ok(());
                 }
                 Ok(Line::Row {
@@ -474,16 +474,19 @@ impl ExportParser for Database {
         })?;
         Ok(stats)
     }
-    fn begin(&mut self, length: u64, _: Option<&[u8]>) -> Result<Option<ParseStep>, String> {
-        let rows = self.superseded.iter();
-        // Rows restate their whole record: a later row replaces an earlier one.
-        let repeats = self.refusal.is_none() && self.rows_seen;
+    fn header(&mut self, _: Option<&[u8]>, sink: &mut Sink<'_>) -> Result<Header, String> {
         superseded(
-            rows.map(|(table, count)| (table.as_str(), *count)),
-            length,
-            repeats,
-        )
-        .map(Some)
+            sink.records,
+            self.superseded
+                .iter()
+                .map(|(table, count)| (table.as_str(), *count)),
+        );
+        // A refused dump has no rows that replace earlier versions.
+        Ok(if self.refusal.is_none() && self.rows_seen {
+            Header::RepeatedConversations
+        } else {
+            Header::Present
+        })
     }
     fn item(
         &mut self,

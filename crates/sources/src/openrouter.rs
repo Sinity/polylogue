@@ -13,13 +13,13 @@ use polylogue_model::JsonExt;
 /// change here changes the rows a parser yields.
 pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("openrouter", 3);
 
+use crate::RecordOutcome;
 use crate::document::first_byte;
 use crate::document::{Sink, first_key, message_id, session_id, text_of, time_of};
-use crate::export::{ExportParser, ExportState, ItemSink, ScanError, ScanStats};
+use crate::export::{ExportParser, ExportState, Header, ItemSink, ScanError, ScanStats};
 use crate::fields::ExpectedType as T;
 use crate::fields::{Fields, Rule};
-use crate::parse::{ExtractedBlob, Parse, ParseStep};
-use crate::{RecordOutcome, Records};
+use crate::parse::{ExtractedBlob, Parse};
 use polylogue_model::{
     Attachment, AttachmentDirection, BlobHash, Block, Event, Json, Message, PromptKind, Role,
     Session, SessionKind, TitleSource, Usage,
@@ -205,17 +205,14 @@ impl ExportParser for OpenRouter {
         Ok(stats)
     }
 
-    fn begin(&mut self, length: u64, first: Option<&[u8]>) -> Result<Option<ParseStep>, String> {
+    fn header(&mut self, first: Option<&[u8]>, sink: &mut Sink<'_>) -> Result<Header, String> {
         let doc = self.metadata.take().ok_or("room metadata not scanned")?;
         let first = first
             .map(serde_json::from_slice::<Json>)
             .transpose()
             .map_err(|e| e.to_string())?;
-        ParseStep::read(0..length, Records::default(), |sink| {
-            self.start(&doc, first.as_ref(), sink);
-            Ok(())
-        })
-        .map(Some)
+        self.start(&doc, first.as_ref(), sink);
+        Ok(Header::Present)
     }
 
     fn item(

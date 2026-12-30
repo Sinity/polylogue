@@ -2,11 +2,11 @@
 
 use crate::document::{Sink, message_id, session_id};
 use crate::export::{
-    ExportParser, ExportState, Input, ItemSink, ScanError, ScanStats, decode_row_dump_line,
+    ExportParser, ExportState, Header, Input, ItemSink, ScanError, ScanStats, decode_row_dump_line,
     scan_row_dump,
 };
 use crate::fields::{ExpectedType as T, Fields, Rule};
-use crate::parse::{Parse, ParseStep};
+use crate::parse::Parse;
 use crate::row_dump::{self, GONE_SKIPPED, Line};
 use crate::{RecordOutcome, time};
 use polylogue_model::{
@@ -146,12 +146,13 @@ impl ExportParser for Database {
         })
     }
 
-    fn begin(&mut self, length: u64, _: Option<&[u8]>) -> Result<Option<ParseStep>, String> {
+    fn header(&mut self, _: Option<&[u8]>, sink: &mut Sink<'_>) -> Result<Header, String> {
         let rows = self
             .superseded
             .iter()
             .map(|(table, count)| (*table, *count));
-        row_dump::superseded(rows, length, true).map(Some)
+        row_dump::superseded(sink.records, rows);
+        Ok(Header::RepeatedConversations)
     }
 
     fn item(

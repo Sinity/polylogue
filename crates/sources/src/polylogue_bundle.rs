@@ -11,7 +11,7 @@ mod archived;
 use crate::RecordOutcome;
 use crate::document::Sink;
 use crate::export::{ExportParser, ExportState, ItemSink, ScanError, ScanStats};
-use crate::parse::{Parse, ParseStep};
+use crate::parse::Parse;
 use polylogue_model::{
     CopyObservation,
     bundle::{Manifest, Record},
@@ -227,9 +227,6 @@ impl ExportParser for Bundle {
             return Err(ScanError::malformed("archived annotation count mismatch"));
         }
         Ok(stats)
-    }
-    fn begin(&mut self, _: u64, _: Option<&[u8]>) -> Result<Option<ParseStep>, String> {
-        Ok(None)
     }
     fn item(
         &mut self,

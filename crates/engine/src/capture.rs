@@ -318,7 +318,7 @@ pub(crate) struct Capture {
     last_walk: Option<Instant>,
     /// When each long file with bytes appended after a look at its end alone
     /// is compared whole.
-    pub(crate) to_compare: BTreeMap<PathBuf, Instant>,
+    to_compare: BTreeMap<PathBuf, Instant>,
     /// Files found and not yet compared with the archive.
     found: VecDeque<Found>,
     walk: Walk,
@@ -616,7 +616,7 @@ impl Capture {
         {
             self.again_now();
         }
-        self.compare_whole_at(Instant::now());
+        self.compare_due_files();
         self.collect(report);
         self.look(report, phases)?;
         self.compare(report, phases)?;
@@ -624,8 +624,9 @@ impl Capture {
         Ok(!self.found.is_empty() || self.walk.compares())
     }
 
-    /// Names the files whose whole comparison is due by `now` for a look.
-    pub(crate) fn compare_whole_at(&mut self, now: Instant) {
+    /// Queue files whose whole comparison is due, even without a watch event.
+    fn compare_due_files(&mut self) {
+        let now = Instant::now();
         for (path, _) in self.to_compare.extract_if(.., |_, at| *at <= now) {
             if let Some(known) = self.locations.get_mut(&path) {
                 known.due = true;

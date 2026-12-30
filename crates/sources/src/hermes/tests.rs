@@ -1,4 +1,5 @@
 use super::*;
+use crate::ParseStep;
 use polylogue_model::{Block, ErrorReason, PromptKind, Role, ToolOutcome, UnknownReason};
 use serde_json::json;
 use std::ops::Range;
@@ -578,8 +579,7 @@ fn later_rows_replace_earlier_rows_and_keep_message_ranges() {
         )
         .unwrap();
     assert!(
-        parser
-            .begin(raw.len() as u64, None)
+        crate::export::parse_header(&mut parser, raw.len() as u64, None)
             .unwrap()
             .unwrap()
             .repeats_whole_conversations

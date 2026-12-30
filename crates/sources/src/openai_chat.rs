@@ -11,13 +11,13 @@ use polylogue_model::JsonExt;
 /// change here changes the rows a parser yields.
 pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("openai-chat", 4);
 
+use crate::RecordOutcome;
 use crate::document::first_byte;
 use crate::document::{Sink, first_key, message_id, session_id};
-use crate::export::{ExportParser, ExportState, ItemSink, ScanError, ScanStats};
+use crate::export::{ExportParser, ExportState, Header, ItemSink, ScanError, ScanStats};
 use crate::fields::ExpectedType as T;
 use crate::fields::{Fields, Rule};
 use crate::parse::Parse;
-use crate::{RecordOutcome, Records};
 use polylogue_model::{
     Attachment, AttachmentDirection, Block, Json, Message, PromptKind, Role, Session, SessionKind,
     TitleSource, ToolAction, ToolOutcome,
@@ -115,21 +115,14 @@ impl ExportParser for OpenAiChat {
         self.state.metadata = Some((format!("~{input}"), metadata));
         Ok(stats)
     }
-    fn begin(
-        &mut self,
-        length: u64,
-        _first: Option<&[u8]>,
-    ) -> Result<Option<crate::parse::ParseStep>, String> {
+    fn header(&mut self, _: Option<&[u8]>, sink: &mut Sink<'_>) -> Result<Header, String> {
         let (fallback, doc) = self
             .state
             .metadata
             .take()
             .ok_or("chat metadata not scanned")?;
-        crate::parse::ParseStep::read(0..length, Records::default(), |sink| {
-            self.start_session(&doc, &fallback, sink);
-            Ok(())
-        })
-        .map(Some)
+        self.start_session(&doc, &fallback, sink);
+        Ok(Header::Present)
     }
     fn item(
         &mut self,

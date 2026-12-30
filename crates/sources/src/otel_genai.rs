@@ -15,12 +15,12 @@ pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("otel
 mod spans;
 mod stream;
 
+use crate::RecordOutcome;
 use crate::document::first_byte;
 use crate::document::{Sink, first_key, message_id, session_id};
-use crate::export::{ExportParser, ExportState};
+use crate::export::{ExportParser, ExportState, Header};
 use crate::fields::{ExpectedType as T, Fields, Rule};
-use crate::parse::{Parse, ParseStep};
-use crate::{RecordOutcome, Records};
+use crate::parse::Parse;
 use polylogue_model::{
     Block, Event, Json, Message, PromptKind, Role, Session, SessionKind, ToolAction, ToolOutcome,
     Usage,
@@ -163,15 +163,15 @@ impl ExportParser for OtelGenAi {
         self.refused_lines = refused;
         Ok(stats)
     }
-    fn begin(&mut self, length: u64, _: Option<&[u8]>) -> Result<Option<ParseStep>, String> {
+    fn header(&mut self, _: Option<&[u8]>, sink: &mut Sink<'_>) -> Result<Header, String> {
         if self.refused_lines == 0 {
-            return Ok(None);
+            return Ok(Header::Absent);
         }
-        let mut records = Records::default();
         for _ in 0..self.refused_lines {
-            records.record("line", &RecordOutcome::unreadable("malformed JSON line"));
+            sink.records
+                .record("line", &RecordOutcome::unreadable("malformed JSON line"));
         }
-        ParseStep::begin(Default::default(), records, length)
+        Ok(Header::Present)
     }
     fn item(
         &mut self,

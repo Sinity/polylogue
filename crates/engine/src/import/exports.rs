@@ -303,12 +303,12 @@ impl ExportScan {
         }
         if !self.began {
             self.began = true;
-            if let Some(mut step) = parser
-                .begin(
-                    self.size,
-                    self.next.as_ref().map(|record| record.bytes.as_slice()),
-                )
-                .map_err(polylogue_model::ChainFailure::malformed)?
+            if let Some(mut step) = export::parse_header(
+                parser,
+                self.size,
+                self.next.as_ref().map(|record| record.bytes.as_slice()),
+            )
+            .map_err(polylogue_model::ChainFailure::malformed)?
             {
                 self.repeats_whole_conversations = step.repeats_whole_conversations;
                 self.settle(&mut step.output)?;

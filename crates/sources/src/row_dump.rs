@@ -5,7 +5,7 @@
 //! original rows.
 use crate::fields::{ExpectedType as T, Fields, Rule};
 use crate::lines::NoState;
-use crate::parse::{Parse, ParseStep, Parser};
+use crate::parse::{Parse, Parser};
 use crate::{Record, RecordOutcome, Records};
 use polylogue_model::Json;
 use polylogue_model::JsonExt;
@@ -29,25 +29,18 @@ pub(crate) fn key(value: &Json) -> Option<String> {
     Some(format!("{}\0{}", value.str("t")?, value.get("k")?))
 }
 
-/// The first step of a dump whose rows are read in another order than they
-/// were written: it counts the rows a later line of the same key replaced.
+/// Count the rows a later line of the same key replaced. They are
+/// absent from the staged items but still belong to the input.
 pub(crate) fn superseded<'a>(
+    records: &mut Records,
     rows: impl IntoIterator<Item = (&'a str, u64)>,
-    length: u64,
-    repeats_whole_conversations: bool,
-) -> Result<ParseStep, String> {
-    let mut records = Records::default();
+) {
     let outcome = RecordOutcome::skipped("superseded row stays in the stored input");
     for (table, count) in rows {
         for _ in 0..count {
             records.record(table, &outcome);
         }
     }
-    let counts = records.finish().map_err(|error| error.to_string())?;
-    Ok(ParseStep {
-        repeats_whole_conversations,
-        ..ParseStep::whole(Default::default(), counts, length)
-    })
 }
 
 /// Observes the tables a schema line describes.
