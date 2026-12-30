@@ -4,6 +4,7 @@ use super::{ALLOWANCE, Fails, Family, Growth, INSTRUCTIONS, MORE};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fmt::Display;
+use std::io::Write;
 use std::path::Path;
 
 /// One size's figures.
@@ -225,15 +226,15 @@ impl Report {
         })
     }
 
-    /// Writes `<dir>/<family>.json` whole or not at all: a run that is
-    /// killed leaves none.
+    /// Publish a complete series once. Reusing a family name must fail
+    /// even when the two measurements come from different test processes.
     pub(crate) fn write(
         &self,
         dir: &Path,
         expected: &[&str],
         rejected: &[(String, String)],
         accepted: &[String],
-    ) {
+    ) -> std::io::Result<()> {
         let mut value = self.to_json();
         value["executable"] = json!(std::env::current_exe().expect("growth test executable"));
         value["controls"] = json!({
@@ -242,9 +243,10 @@ impl Report {
             "accepted": accepted,
         });
         let path = dir.join(format!("{}.json", self.family));
-        let partial = dir.join(format!("{}.partial", self.family));
-        std::fs::write(&partial, value.to_string()).expect("write the figures");
-        std::fs::rename(partial, path).expect("name the figures");
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        file.write_all(value.to_string().as_bytes())?;
+        file.persist_noclobber(path).map_err(|e| e.error)?;
+        Ok(())
     }
 }
 

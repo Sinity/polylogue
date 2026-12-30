@@ -12,8 +12,9 @@ The program behind that command reads the case files when it runs, so a change
 here needs no build. It lies in the checkout's Cargo target directory as
 `debug/polylogue-case` and also runs by itself: `polylogue-case NAME`. It
 refuses to run when the code has changed since it was built (`--as-built`
-runs it still) and hides the engine's log (`--log` shows it). The test
-`every_case_file_gives_its_facts` runs every case in the ordinary suite.
+runs it still) and hides the engine's log (`--log` shows it). The ordinary suite
+splits the sorted case files across four tests. Select
+`every_case_file_gives_its_facts` to run all four.
 
 A case is always delivered with each file whole, in pieces with the last file
 first and a restart (unless `pieces = false`), in each of its own `way`s, and
