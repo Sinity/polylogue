@@ -613,10 +613,18 @@ fn annotations_are_filtered_by_the_channel_they_were_written_through() {
 #[test]
 fn a_feed_after_a_position_holds_exactly_the_changes_beyond_it() {
     let fixture = archive_of(vec![one_prompt("test:a")]);
+    let before = fixture
+        .reads()
+        .unwrap()
+        .reader()
+        .unwrap()
+        .feed_position()
+        .unwrap();
     fixture.note("note", None, Some("synthetic note"), "session:test:a");
     fixture.writer.summarize().unwrap();
     let pool = fixture.reads().unwrap();
-    let position = pool.reader().unwrap().read_position().unwrap();
+    let after = pool.reader().unwrap().feed_position().unwrap();
+    let position = &after.read;
     // A removal numbered after everything the position names.
     let removed = position.index + 1;
     let index = rusqlite::Connection::open(fixture.archive.index_db()).unwrap();
@@ -657,8 +665,15 @@ fn a_feed_after_a_position_holds_exactly_the_changes_beyond_it() {
             })
             .collect()
     };
-    let at =
-        |index: i64, authored: i64| format!("{}:{index}:0:{authored}:0", position.index_instance);
+    let at = |index: i64, saved: &polylogue_model::FeedPosition| {
+        let mut read = saved.read.clone();
+        read.index = index;
+        polylogue_model::FeedPosition {
+            read,
+            authored_identity: saved.authored_identity.clone(),
+        }
+        .to_string()
+    };
     let kinds = |rows: Vec<(String, String)>| -> Vec<String> {
         rows.into_iter().map(|(kind, _)| kind).collect()
     };
@@ -666,23 +681,20 @@ fn a_feed_after_a_position_holds_exactly_the_changes_beyond_it() {
     // Everything numbered at or before the position is delivered; only the
     // later removal is news.
     assert_eq!(
-        rows(at(position.index, position.authored)),
+        rows(at(position.index, &after)),
         [("removed".to_owned(), "test:gone".to_owned())]
     );
+    // A legacy cursor proves no authored prefix. Re-deliver the note even
+    // when its counter happens to equal the current one.
+    assert_eq!(kinds(rows(position.to_string())), ["annotation", "removed"]);
     // One step earlier on each counter returns what it numbers.
+    assert_eq!(kinds(rows(at(removed, &before))), ["annotation"]);
     assert_eq!(
-        kinds(rows(at(removed, position.authored - 1))),
-        ["annotation"]
-    );
-    assert_eq!(
-        kinds(rows(at(session_seq - 1, position.authored))),
+        kinds(rows(at(session_seq - 1, &after))),
         ["removed", "session"]
     );
-    assert_eq!(kinds(rows(at(session_seq, position.authored))), ["removed"]);
-    assert_eq!(
-        kinds(rows(at(removed, position.authored))),
-        Vec::<String>::new()
-    );
+    assert_eq!(kinds(rows(at(session_seq, &after))), ["removed"]);
+    assert_eq!(kinds(rows(at(removed, &after))), Vec::<String>::new());
 }
 
 /// A delivery's outcome is the event that went furthest in the hand-over
