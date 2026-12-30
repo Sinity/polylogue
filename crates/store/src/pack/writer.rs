@@ -30,6 +30,7 @@ pub struct PackWriter {
     counts: BTreeMap<String, u64>,
     cut: BTreeMap<String, (i64, i64)>,
     witnessed: bool,
+    external: bool,
 }
 
 impl PackWriter {
@@ -52,6 +53,7 @@ impl PackWriter {
             counts: BTreeMap::new(),
             cut: BTreeMap::new(),
             witnessed: false,
+            external: false,
         })
     }
 
@@ -63,6 +65,7 @@ impl PackWriter {
     /// Adds one record. A record's blobs can be added before or after it.
     pub fn record(&mut self, record: &Record) -> Result<()> {
         let kind = record.group();
+        self.external |= matches!(record, Record::External(original) if original.required);
         let entry = match record {
             Record::Entry(entry) => Some(entry),
             Record::Conflict(conflict) => match &*conflict.record {
@@ -210,11 +213,14 @@ impl PackWriter {
         let manifest = Manifest {
             format: "polylogue-pack".into(),
             version: 1,
-            features: if self.witnessed {
-                vec![super::ENTRY_COMMIT.into()]
-            } else {
-                Vec::new()
-            },
+            features: [
+                (self.witnessed, super::ENTRY_COMMIT),
+                (self.external, super::EXTERNAL_REVISION),
+            ]
+            .into_iter()
+            .filter(|(needed, _)| *needed)
+            .map(|(_, feature)| feature.to_owned())
+            .collect(),
             exporter,
             cut: if cut.is_empty() {
                 Cut::new()

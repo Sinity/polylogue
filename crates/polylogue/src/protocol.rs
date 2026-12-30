@@ -127,6 +127,9 @@ pub mod pack {
         /// Leave out what these packs carry; the new one then builds on them. Name each with the packs it builds on
         #[serde(default)]
         pub since: Vec<PathBuf>,
+        /// Omit matching blobs checked in a separate home populated from ordinary backups. Restore those files before importing the pack
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub external_from: Option<PathBuf>,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

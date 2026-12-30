@@ -598,6 +598,11 @@ impl Operation for Pack {
                 .iter()
                 .map(|path| call.path(path, "pack path"))
                 .collect::<Result<_, _>>()?,
+            external_from: arguments
+                .external_from
+                .as_ref()
+                .map(|path| call.path(path, "ordinary source home"))
+                .transpose()?,
             ..polylogue_store::pack::Selection::default()
         };
         let d = call.daemon;
