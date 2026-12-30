@@ -16,12 +16,16 @@ pub(crate) trait LineVerb: DeserializeOwned + JsonSchema {
     const EXAMPLES: &'static [&'static str];
     /// It needs a person at a terminal, so no MCP tool offers it.
     const NEEDS_A_PERSON: bool = false;
+    /// It only sets a state, so a call repeated after a lost answer ends in
+    /// the same one. Without a request ID each call is then a new one: a
+    /// tag withdrawn in between is put back.
+    const SETS_STATE: bool = false;
 }
 
 /// Declares the line's [`Step`] and its verbs, in the order help lists them.
 /// A boxed step is marked `boxed`.
 macro_rules! verbs {
-    ($($variant:ident($step:ty $(, $boxed:ident)?) => $name:literal, $access:ident $([$person:ident])?, $examples:expr;)+) => {
+    ($($variant:ident($step:ty $(, $boxed:ident)?) => $name:literal, $access:ident $([$mark:ident])?, $examples:expr;)+) => {
         /// One verb of a line with its options.
         #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
         #[serde(tag = "verb", rename_all = "kebab-case")]
@@ -33,7 +37,7 @@ macro_rules! verbs {
             const NAME: &'static str = $name;
             const ACCESS: ToolAccess = ToolAccess::$access;
             const EXAMPLES: &'static [&'static str] = $examples;
-            $(const NEEDS_A_PERSON: bool = verbs!(@$person);)?
+            $(verbs! { @$mark })?
         })+
 
         impl Step {
@@ -82,10 +86,12 @@ macro_rules! verbs {
                     })
                     .and_then(|()| {
                         if A::NEEDS_A_PERSON {
-                            steps.person_only(A::NAME)
-                        } else {
-                            Ok(())
+                            steps.person_only(A::NAME)?;
                         }
+                        if A::SETS_STATE {
+                            steps.sets_state(A::NAME)?;
+                        }
+                        Ok(())
                     })
                     .unwrap_or_else(|failure| panic!("{}: {}", A::NAME, failure.message));
             }
@@ -103,7 +109,8 @@ macro_rules! verbs {
     };
     (@type $step:ty, boxed) => { Box<$step> };
     (@type $step:ty) => { $step };
-    (@needs_a_person) => { true };
+    (@needs_a_person) => { const NEEDS_A_PERSON: bool = true; };
+    (@sets_state) => { const SETS_STATE: bool = true; };
 }
 
 verbs! {
@@ -124,24 +131,24 @@ verbs! {
     ImportLines(ImportLinesStep) => "import-lines", Write, &[
         r#"polylogue import-lines '{"kind":"note","value":"Check the totals","links":[{"role":"about","reference":"session:codex:01a20000-0005-7000-8000-000000000005"}]}'"#,
     ];
-    Tag(TagStep) => "tag", Write, &["polylogue 'sessions where repo:morrow' tag reviewed --all"];
+    Tag(TagStep) => "tag", Write [sets_state], &["polylogue 'sessions where repo:morrow' tag reviewed --all"];
     Field(FieldStep, boxed) => "field", Write, &[
         "polylogue field prompt/task 'What is being requested?' --type enum --values review,change,note --on messages",
         "polylogue field prompt/task 'What does the user ask for?' --meaning same",
     ];
-    Set(SetStep) => "set", Write, &[
+    Set(SetStep) => "set", Write [sets_state], &[
         "polylogue message:codex:msg_01a20000u2 set prompt/task=review --why 'asks for edge cases'",
         "polylogue message:codex:msg_01a20006u2 set prompt/task --cannot-say 'unclear whether to implement or discuss'",
     ];
     Sheet(SheetStep) => "sheet", Read, &[
         "polylogue 'messages where origin:codex written_by:human' sheet --fields prompt/task",
     ];
-    Fill(FillStep) => "fill", Write, &[
+    Fill(FillStep) => "fill", Write [sets_state], &[
         r#"polylogue fill '{"target":"message:codex:msg_01a20000u17","field":"prompt/task","value":"note"}'"#,
     ];
     Edit(EditStep) => "edit", Write, &["polylogue 'annotations where kind:note about:session:codex:01a20000-0005-7000-8000-000000000005' edit 'Check the Friday totals'"];
-    Withdraw(WithdrawStep) => "withdraw", Write, &["polylogue 'annotations where kind:note about:session:codex:01a20000-0005-7000-8000-000000000005' withdraw --reason superseded"];
-    Judge(JudgeStep) => "judge", Write, &["polylogue 'annotations where kind:finding about:session:codex:01a20000-0005-7000-8000-000000000005' judge accept"];
+    Withdraw(WithdrawStep) => "withdraw", Write [sets_state], &["polylogue 'annotations where kind:note about:session:codex:01a20000-0005-7000-8000-000000000005' withdraw --reason superseded"];
+    Judge(JudgeStep) => "judge", Write [sets_state], &["polylogue 'annotations where kind:finding about:session:codex:01a20000-0005-7000-8000-000000000005' judge accept"];
     Save(SaveStep, boxed) => "save", Write, &[
         "polylogue 'tool_calls where outcome:error' save failing-calls --all",
         "polylogue 'sessions where outlier:true' save outliers --watch --hold 20m --notify --all --dry-run",
