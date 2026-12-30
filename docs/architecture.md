@@ -728,7 +728,10 @@ inside one transaction.
   is their row in the index. On a drive that needs more than 4 seconds even
   for so short a copy, the log grows until a copy is faster or writes pause.
   The limit is a threshold, not a disk quota. After a minute the writer
-  resumes background work too. A read with no deadline can pin its snapshot
+  resumes background work too. Each later copy triggered by log growth
+  still gets one brief hold on all writes if a commit overtakes it. If that
+  retry also falls behind, the writer waits for the next interval of log
+  growth before copying again. A read with no deadline can pin its snapshot
   indefinitely, so the log can grow by every subsequent commit until that
   read ends. Ending it or silently advancing it would either interrupt the
   query or combine answers from different commits. A new read sees the

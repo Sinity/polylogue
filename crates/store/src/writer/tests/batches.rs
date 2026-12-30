@@ -923,7 +923,19 @@ fn report_overtaken_copy(w: &TestArchive) {
 /// same.
 #[test]
 fn a_copy_after_an_overtaken_one_holds_waited_rows_for_a_moment() {
-    let w = archive_with_log_limit(LIMIT, Duration::from_secs(120));
+    waited_write_during_retry(Duration::from_secs(120));
+}
+
+/// Expiring the background hold must not let waited writes overtake
+/// every subsequent copy. Even with no budget for holding background
+/// work the writer gives a copy that was overtaken one protected retry.
+#[test]
+fn a_copy_overtaken_after_the_background_hold_still_gets_one_retry() {
+    waited_write_during_retry(Duration::ZERO);
+}
+
+fn waited_write_during_retry(hold: Duration) {
+    let w = archive_with_log_limit(LIMIT, hold);
     let _release = fault::ReleaseOnDrop;
     let stored = grow_past_the_limit(&w);
     let overtaken = std::time::Instant::now();

@@ -1113,8 +1113,8 @@ struct IndexWriterThread {
     log_held: Option<std::time::Instant>,
     /// What kept the log after each copy since it was last truncated.
     log_kept: log_copy::KeptCounts,
-    /// The hold ran out with the log still past its limit: the writer does
-    /// not hold again until the log has been truncated.
+    /// The hold ran out with the log still past its limit. Resume background
+    /// work between copies, even if the last retry could not empty the log.
     log_hold_spent: bool,
     /// Since when every copy has stopped short of the log's end, and when
     /// that was last logged.
@@ -1578,6 +1578,8 @@ impl IndexWriterThread {
             }
         };
         let truncated = kept.is_none();
+        let overtaken = matches!(kept, Some(log_copy::Kept::Written | log_copy::Kept::Batch));
+        let can_retry = self.all_held.can_retry();
         self.all_held
             .copy_ended(kept, done.waited_for_reader, std::time::Instant::now());
         match kept {
@@ -1595,19 +1597,14 @@ impl IndexWriterThread {
         if truncated {
             self.log_hold_spent = false;
         }
-        if !truncated
-            && !self.log_hold_spent
-            && log >= self.log_limit.bytes
-            && !self.stop.is_cancelled()
-        {
+        let past_limit = !truncated && log >= self.log_limit.bytes && !self.stop.is_cancelled();
+        if past_limit && !self.log_hold_spent {
             let since = *self.log_held.get_or_insert_with(std::time::Instant::now);
             if since.elapsed() < self.log_limit.hold {
-                if matches!(kept, Some(log_copy::Kept::Written | log_copy::Kept::Batch)) {
+                if overtaken {
                     self.overtaken = true;
-                    return;
-                }
-                if self.log_copier.copy(true) {
-                    self.copying = Some(std::time::Instant::now());
+                } else {
+                    self.start_log_copy(true);
                 }
                 return;
             }
@@ -1620,6 +1617,12 @@ impl IndexWriterThread {
                 self.log_kept,
                 oldest_read_named()
             );
+        }
+        // A stream of waited writes can still overtake every growth copy
+        // after the background hold expires. Protect one retry, then let
+        // background work go on until the next interval of growth.
+        if past_limit && overtaken && can_retry {
+            self.overtaken = true;
         }
         if let Some(since) = self.log_held.take() {
             facts::log_held(since.elapsed());
@@ -1645,7 +1648,9 @@ impl IndexWriterThread {
     /// Copies what overtook the last copy, with nothing written meanwhile.
     fn copy_overtaken_log(&mut self) {
         self.commit_batch();
-        self.copy_index_log();
+        // A retry is due even if this turn added no new frames. Committing
+        // the batch may already have started the copy.
+        self.start_log_copy(true);
         if self.copying.is_some() {
             self.all_held.begin(std::time::Instant::now());
         }
@@ -1665,9 +1670,17 @@ impl IndexWriterThread {
             self.copied_bytes = 0;
         }
         let past_limit = log >= self.log_limit.bytes;
-        if (log - self.copied_bytes >= self.log_limit.copy_after
-            || (past_limit && !self.log_hold_spent))
-            && self.log_copier.copy(past_limit)
+        if log - self.copied_bytes >= self.log_limit.copy_after
+            || (past_limit && !self.log_hold_spent)
+        {
+            self.start_log_copy(past_limit);
+        }
+    }
+
+    fn start_log_copy(&mut self, wait_for_readers: bool) {
+        if self.copying.is_none()
+            && !self.stop.is_cancelled()
+            && self.log_copier.copy(wait_for_readers)
         {
             self.copying = Some(std::time::Instant::now());
         }
