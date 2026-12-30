@@ -616,6 +616,7 @@ pub static COMMANDS: &[Command] = &[
         name: "dev pack",
         examples: &[
             "polylogue dev pack archive.pack",
+            "polylogue dev pack unique.pack --external-from /home/op/ordinary",
             "polylogue dev pack later.pack --since archive.pack",
         ],
         help: "Write the archive's evidence as one pack: every stored input with its history, notes, queries and paid vectors. `polylogue import` reads it into another archive",

@@ -677,3 +677,89 @@ fn an_archive_comes_back_into_an_empty_home_that_captures_without_a_network() {
         .unwrap();
     assert_eq!(foreign, 0);
 }
+
+#[test]
+fn an_offline_restore_uses_ordinary_backups_before_the_selective_pack() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let old = crate::Fixture::under(&root.join("old"));
+    let ordinary = crate::Fixture::under(&root.join("ordinary"));
+    let recovered = crate::Fixture::under(&root.join("recovered"));
+    let offline = |env: &crate::Fixture| {
+        let mut cmd = without_network(command(env));
+        cmd.env("POLYLOGUE_LISTEN", "off");
+        serving(cmd, &["--no-sources"])
+    };
+    let run = |env: &crate::Fixture, args: &[&str]| {
+        let output = cli(env, args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let project = root.join("source/.claude/projects/-p");
+    std::fs::create_dir_all(&project).unwrap();
+    let common = project.join("ordinary.jsonl");
+    let unique = project.join("vanished.jsonl");
+    std::fs::write(&common, line("m1", "ordinary", "from ordinary backup")).unwrap();
+    std::fs::write(&unique, line("m2", "vanished", "only the pack knows")).unwrap();
+    let file = root.join("unique.pack");
+    let pack = file.to_str().unwrap();
+    let old_daemon = offline(&old);
+    run(
+        &old,
+        &["import", common.to_str().unwrap(), unique.to_str().unwrap()],
+    );
+    run(&old, &["claude-code:vanished", "note", "a retained note"]);
+    std::fs::remove_file(unique).unwrap();
+    let backup = offline(&ordinary);
+    run(&ordinary, &["import", common.to_str().unwrap()]);
+    drop(backup);
+    let output = run(
+        &old,
+        &[
+            "--json",
+            "dev",
+            "pack",
+            pack,
+            "--external-from",
+            ordinary.archive().to_str().unwrap(),
+        ],
+    );
+    let report: serde_json::Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(report["value"]["records"]["external"], 1, "{report}");
+    assert_eq!(report["value"]["records"]["blob"], 1, "{report}");
+    drop(old_daemon);
+    std::fs::remove_dir_all(old.archive()).unwrap();
+    std::fs::remove_dir_all(ordinary.archive()).unwrap();
+
+    let daemon = offline(&recovered);
+    let absent = cli(&recovered, &["import", pack]);
+    assert!(!absent.status.success(), "{absent:?}");
+    run(&recovered, &["import", common.to_str().unwrap()]);
+    std::fs::remove_file(common).unwrap();
+    for _ in 0..2 {
+        let report = json(&cli(&recovered, &["--json", "import", pack]));
+        assert!(report["packs"][0].is_object(), "{report}");
+        assert!(report["packs"][0].get("conflicts").is_none(), "{report}");
+        wait_caught_up(&recovered);
+    }
+    drop(daemon);
+    let checked = polylogue_store::verify::restored(recovered.archive(), None).unwrap();
+    assert!(checked.problems.is_empty(), "{:?}", checked.problems);
+    let _daemon: Daemon = offline(&recovered);
+    wait_caught_up(&recovered);
+    for (session, message) in [("ordinary", "m1"), ("vanished", "m2")] {
+        let text = run(&recovered, &[&format!("claude-code:{session}"), "read"]);
+        assert_eq!(
+            text.matches(&format!("message:claude-code:{message}"))
+                .count(),
+            1,
+            "{text}"
+        );
+    }
+    assert_eq!(
+        run(&recovered, &["annotations", "read"])
+            .matches("a retained note")
+            .count(),
+        1
+    );
+}

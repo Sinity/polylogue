@@ -551,3 +551,146 @@ fn an_import_stopped_anywhere_is_completed_by_the_next() {
         assert_eq!(held(&w), held(&whole), "{point}");
     }
 }
+
+#[test]
+fn an_external_revision_supplies_only_verified_blobs_and_keeps_history() {
+    use crate::Change::{Appended, First, Rewritten};
+    let w = WriterArchive::new();
+    see(&w, "shared", ("/a", 1), First, b"old");
+    see(&w, "shared", ("/a", 2), Rewritten, b"one");
+    see(&w, "shared", ("/a", 3), Appended { from: 3 }, b"two");
+    see(&w, "changed", ("/b", 4), First, b"left");
+    see(&w, "changed", ("/b", 5), Appended { from: 4 }, b"end");
+    see(&w, "unique", ("/c", 6), First, b"only here");
+    let ordinary = WriterArchive::new();
+    see(&ordinary, "shared", ("/a", 6), First, b"one");
+    see(&ordinary, "shared", ("/a", 7), Appended { from: 3 }, b"two");
+    // Even the shared prefix must stay when this whole revision differs.
+    see(&ordinary, "changed", ("/b", 8), First, b"left");
+    see(
+        &ordinary,
+        "changed",
+        ("/b", 9),
+        Appended { from: 4 },
+        b"off",
+    );
+    let path = w.archive.paths().home().join("unique.pack");
+    let write = |other: &WriterArchive| {
+        w.archive.export_pack(
+            &path,
+            &Selection {
+                external_from: Some(other.archive.paths().home().into()),
+                ..Selection::default()
+            },
+            "test",
+            9,
+            &|| Ok(()),
+        )
+    };
+    assert!(write(&w).is_err());
+    assert!(!path.exists());
+    let report = write(&ordinary).unwrap();
+    assert_eq!(report.counts["entry"], 6);
+    assert_eq!(report.counts["external"], 1);
+    assert_eq!(report.counts["blob"], 4);
+    let pack = Pack::open(&path).unwrap();
+    assert!(
+        pack.manifest
+            .features
+            .iter()
+            .any(|f| f == "external-revision")
+    );
+    let wrong = WriterArchive::new();
+    see(&wrong, "shared", ("/a", 10), First, b"twoone");
+    // All omitted blobs happen to be present under other names.
+    see(&wrong, "other", ("/d", 11), First, b"one");
+    see(&wrong, "another", ("/e", 12), First, b"two");
+    let before = held(&wrong);
+    let missing = import_at(&wrong, &path).unwrap_err();
+    assert!(
+        matches!(&missing, StoreError::Pack(error) if error.outcome==Outcome::Missing),
+        "{missing}"
+    );
+    assert!(missing.to_string().contains("shared"));
+    assert_eq!(held(&wrong), before);
+
+    let restored = WriterArchive::new();
+    see(&restored, "shared", ("/a", 13), First, b"one");
+    see(
+        &restored,
+        "shared",
+        ("/a", 14),
+        Appended { from: 3 },
+        b"two",
+    );
+    import_at(&restored, &path).unwrap();
+    import_at(&restored, &path).unwrap();
+    let result = crate::verify::restored(restored.archive.paths().home(), None).unwrap();
+    assert!(result.problems.is_empty(), "{:?}", result.problems);
+    assert_eq!(result.recovery.unwrap().originals, 1);
+    let all = export(&restored, "all.pack", &[]);
+    let empty = WriterArchive::new();
+    import_at(&empty, &all).unwrap();
+    assert_eq!(Pack::open(&all).unwrap().manifest.counts["blob"], 6);
+}
+
+#[test]
+fn an_external_revision_cannot_rely_on_a_damaged_backup() {
+    let source = WriterArchive::new();
+    let ordinary = WriterArchive::new();
+    for home in [&source, &ordinary] {
+        see(home, "a", ("/a", 1), crate::Change::First, b"concrete");
+    }
+    ordinary.writer.flush().unwrap();
+    let blobs = ordinary.archive.blobs().unwrap();
+    let hash = hashed_blobs::Hash(*blake3::hash(b"concrete").as_bytes());
+    let extent = blobs.extent(&hash).unwrap();
+    let segment = blobs.root().join(extent.segment);
+    let mut bytes = std::fs::read(&segment).unwrap();
+    bytes[usize::try_from(extent.offset + extent.len / 2).unwrap()] ^= 0xff;
+    std::fs::write(&segment, &bytes).unwrap();
+    let path = source.archive.paths().home().join("bad.pack");
+    let selection = Selection {
+        external_from: Some(ordinary.archive.paths().home().into()),
+        ..Selection::default()
+    };
+    assert!(
+        source
+            .archive
+            .export_pack(&path, &selection, "test", 2, &|| Ok(()))
+            .is_err()
+    );
+    assert!(!path.exists());
+    assert_eq!(std::fs::read(&segment).unwrap(), bytes);
+}
+
+#[test]
+fn later_packs_can_require_a_different_revision_of_an_ordinary_input() {
+    use crate::Change::{First, Rewritten};
+    let source = WriterArchive::new();
+    let ordinary = WriterArchive::new();
+    let receiver = WriterArchive::new();
+    let mut selection = Selection {
+        external_from: Some(ordinary.archive.paths().home().into()),
+        ..Selection::default()
+    };
+    for (at, change, bytes) in [(1, First, b"abc"), (2, Rewritten, b"def")] {
+        for home in [&source, &ordinary] {
+            see(home, "a", ("/a", at), change.clone(), bytes);
+        }
+        let path = source.archive.paths().home().join(format!("{at}.pack"));
+        let report = source
+            .archive
+            .export_pack(&path, &selection, "test", at, &|| Ok(()))
+            .unwrap();
+        assert_eq!(report.counts["external"], 1);
+        assert!(!report.counts.contains_key("blob"));
+        assert!(import_at(&receiver, &path).is_err());
+        see(&receiver, "a", ("/a", at), change, bytes);
+        import_at(&receiver, &path).unwrap();
+        selection.since.push(path);
+    }
+    let verified = crate::verify::restored(receiver.archive.paths().home(), None).unwrap();
+    assert!(verified.problems.is_empty(), "{:?}", verified.problems);
+    assert_eq!(verified.recovery.unwrap().originals, 2);
+}

@@ -60,13 +60,17 @@ impl Contents {
     pub fn check(archive: &crate::Archive, path: &Path) -> Result<Self> {
         let held = crate::index::file::archive_sources(archive.paths())?;
         super::rows::only_own_entries(&held, &archive.blobs()?)?;
-        Self::read(Pack::open(path)?, &held, &archive.paths().scratch_dir())
+        Self::read(Pack::open(path)?, &held, archive.paths())
     }
 
     /// Reads every record of the pack. `archive` has `inputs.db` attached:
     /// what this pack builds on must already be there. The blobs themselves
     /// are checked when they are copied.
-    pub(super) fn read(pack: Pack, archive: &Connection, scratch: &Path) -> Result<Self> {
+    pub(super) fn read(
+        pack: Pack,
+        archive: &Connection,
+        paths: &crate::paths::HomePaths,
+    ) -> Result<Self> {
         for id in &pack.manifest.requires {
             if !archive.exists(
                 "SELECT EXISTS(SELECT 1 FROM inputs.pack WHERE id = ?1 AND complete = 1)",
@@ -82,7 +86,7 @@ impl Contents {
         // Deleted by SQLite when the connection closes.
         let place = tempfile::Builder::new()
             .prefix("pack-")
-            .tempfile_in(scratch)?
+            .tempfile_in(paths.scratch_dir())?
             .into_temp_path();
         let found = Connection::open(&place)?;
         drop(place);
@@ -91,6 +95,15 @@ impl Contents {
         let this = Self { pack, found };
         let mut reading = Reading {
             found: &this.found,
+            archive,
+            paths,
+            blobs: std::sync::Arc::new(paths.blobs()),
+            external: this
+                .pack
+                .manifest
+                .features
+                .iter()
+                .any(|f| f == super::EXTERNAL_REVISION),
             witnessed: this
                 .pack
                 .manifest
@@ -587,6 +600,10 @@ fn catalog_blob(row: &rusqlite::Row<'_>) -> rusqlite::Result<CatalogBlob> {
 }
 
 struct Reading<'a> {
+    archive: &'a Connection,
+    paths: &'a crate::paths::HomePaths,
+    blobs: std::sync::Arc<crate::blobs::Blobs>,
+    external: bool,
     witnessed: bool,
     found: &'a Connection,
     recorders: HashMap<String, i64>,
@@ -645,8 +662,26 @@ impl Reading<'_> {
                         )?;
                     }
                 }
-                Record::External(external) => {
-                    self.other("external", external.input.as_bytes(), line, &name)?;
+                Record::External(ref external) => {
+                    if external.required {
+                        if !self.external || external.hash.is_none() {
+                            return Err(malformed(
+                                name,
+                                "required original needs external-revision and a hash",
+                            ));
+                        }
+                        if !external.present(self.archive, self.paths, &self.blobs)? {
+                            return Err(refuse(
+                                Outcome::Missing,
+                                &name,
+                                format!(
+                                    "import the exact ordinary original for {} first",
+                                    external.input
+                                ),
+                            ));
+                        }
+                    }
+                    self.other("external", record.identity().as_bytes(), line, &name)?;
                 }
                 record @ (Record::Request(_)
                 | Record::Annotation(_)

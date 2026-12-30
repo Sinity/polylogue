@@ -611,6 +611,7 @@ fn an_external_original_needs_its_whole_revision_even_when_split() {
     let mut writer = PackWriter::create(&pack, &paths.scratch_dir()).unwrap();
     writer
         .record(&Record::External(External {
+            required: false,
             input: "outside".into(),
             origin: "test-bytes".into(),
             hash: Some(BlobHash::of(b"first and second")),

@@ -126,7 +126,7 @@ A pack is one file that carries an archive's evidence to another archive: the in
 
 `zstd -dc FILE` prints all of it, so a pack can be read without Polylogue. The BLAKE3 hash of the manifest is the pack's ID. The manifest names the format and version, the `features` a reader must know, the exporter, the `cut` (the first and last sequence number carried of each recorder), the packs it `requires`, its groups, the number of records of each kind, and its `omissions`, each with a count and a reason. A `catalog` group says where each blob is.
 
-**Records** are canonical JSON, one per line. Every field is written; an absent fact is `null`. Bytes that may not be UTF-8 are base64 in a field whose name ends in `_b64`.
+**Records** are canonical JSON, one per line. An absent fact is `null`. Fields introduced by a feature are absent when it does not apply. Bytes that may not be UTF-8 are base64 in a field whose name ends in `_b64`.
 
 | Record | What it states |
 |---|---|
@@ -167,7 +167,15 @@ Nothing imported acts. A delivery or import job another archive accepted is hist
 
 **Export** reads each archive file as it was at one moment, and `authored.db` first, so that whatever an authored record names is in the pack. It writes everything committed by then, or what is new since the packs it is given. Bodies nothing names are written as `body` records, so leaving evidence out always shows as an omission or a difference in the counts. What the archive never held but an earlier pack, or whoever exported, said was left out is stated in every later pack. The file takes its name only when it is whole and synced.
 
-`polylogue dev pack FILE [--since PACK…]` has the daemon write a pack, at idle priority, while it goes on capturing. `polylogue import FILE` reads one, alone or among other files; `--dry-run` checks the whole pack against this archive and admits nothing. The report gives the pack's ID, its records by kind and by outcome, the first conflicts and what the exporter left out. Conflicting or unresolved records make the outcome `degraded`. Inputs a pack brought are parsed by the ordinary catch-up.
+`polylogue dev pack FILE [--since PACK…] [--external-from HOME]` has the daemon write a pack, at idle priority, while it goes on capturing. `polylogue import FILE` reads one, alone or among other files; `--dry-run` checks the whole pack against this archive and admits nothing. The report gives the pack's ID, its records by kind and by outcome, the first conflicts and what the exporter left out. Conflicting or unresolved records make the outcome `degraded`. Inputs a pack brought are parsed by the ordinary catch-up.
+
+### Ordinary backups alongside a pack
+
+Use `polylogue dev pack unique.pack --external-from HOME` to avoid carrying original bytes twice. First restore the ordinary files from their independent backup and capture or import them into a fresh Polylogue home. Stop its daemon. Give that home as `HOME`, keeping the ordinary backup. The exporter reads its inputs only. It refuses its own archive, copies with the same archive identity and homes that have imported packs.
+
+Every acquisition and its observations stay in the pack. For each current ordinary input the exporter checks the stored blobs and compares the complete revision's input ID, origin, length and BLAKE3 with the exporting archive. Only whole blobs available in that revision can be omitted. Other encodings or chunk boundaries can reduce the saving. Missing or changed originals stay in the pack unless their bytes are independently covered by another checked revision. A damaged blob encountered during the check stops export. Paid vectors always carry their values.
+
+Each dependency is an `external` record with `required: true`, identified by input and revision hash. The manifest declares `external-revision` so older readers refuse the pack. To restore, capture or import the same ordinary files first, then import the packs in dependency order. A missing or changed required revision, or a missing blob, refuses the pack before admission. A receiver must reproduce the omitted blobs as well as the revision bytes. Check `polylogue dev verify HOME --json` on the stopped receiver. A later full export carries those bytes again. It does not impose the earlier pack's requirements on a new receiver.
 
 ## Parses
 

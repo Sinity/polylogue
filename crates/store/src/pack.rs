@@ -7,6 +7,7 @@
 //! packs changes what an archive holds afterwards.
 
 const ENTRY_COMMIT: &str = "entry-commit";
+const EXTERNAL_REVISION: &str = "external-revision";
 
 mod authored;
 mod container;
