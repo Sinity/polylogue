@@ -45,12 +45,38 @@ const LATEST_KEPT: i64 = 4;
 /// before the window, which is rare, reads at most half the rows before it.
 const DENSE_ROWS: i64 = 4_096;
 
-/// A run's end state larger than this is not stored: every append to a
-/// long session would write a state of a megabyte. The summary thread keeps
+/// Limit end states to this size. Once periodic checkpoints exist, apply
+/// the limit before compression too: otherwise every append to a
+/// long session could compress megabytes of state. The summary thread keeps
 /// each session's latest end state in memory instead ([`EndStates`]), so the
 /// next run resumes from it; only after a restart does a run resume from the
 /// last stored state and read up to [`EVERY`] rows again.
 const END_STATE_LIMIT: usize = 64 << 10;
+
+/// Before the first periodic checkpoint, even a few shared prompts can
+/// carry thousands of input spans. Keep a compact encoding if it fits so
+/// a restart need not read all the statements of those prompts again.
+fn pack_end(rows: u64, state: &[u8]) -> Result<Option<Vec<u8>>> {
+    if rows >= EVERY && state.len() > END_STATE_LIMIT {
+        return Ok(None);
+    }
+    let packed = crate::encoding::pack_bytes(state)?;
+    Ok((packed.len() <= END_STATE_LIMIT).then_some(packed))
+}
+
+#[test]
+fn short_transcripts_can_keep_a_compressible_end_without_relaxing_the_byte_limit() {
+    let repeated = vec![b'0'; END_STATE_LIMIT * 2];
+    let packed = pack_end(EVERY - 1, &repeated).unwrap().unwrap();
+    assert_eq!(crate::encoding::unpack_bytes(&packed).unwrap(), repeated);
+    assert!(pack_end(EVERY, &repeated).unwrap().is_none());
+
+    let mut distinct = Vec::new();
+    for n in 0..4096_u32 {
+        distinct.extend_from_slice(blake3::hash(&n.to_le_bytes()).as_bytes());
+    }
+    assert!(pack_end(3, &distinct).unwrap().is_none());
+}
 
 /// Bytes of end states the summary thread keeps in memory at most, oldest
 /// out first: the end states of every session a pass is folding, a
@@ -753,26 +779,28 @@ impl OrderedSummaryDriver<'_> {
         let mut end = None;
         if let Some(last) = last {
             let state = rest(&mut states)?;
-            if state.len() <= END_STATE_LIMIT && kept.last().is_none_or(|k| k.after != last) {
+            if kept.last().is_none_or(|k| k.after != last)
+                && let Some(packed) = pack_end(rows, &state)?
+            {
                 kept.push(ResumeState {
                     after: last.clone(),
                     rows,
-                    state: crate::encoding::pack_bytes(&state)?,
+                    state: packed,
                 });
             }
             // A lineage-only publication can supersede the in-memory
             // state without reading any more rows. Keep a small tail
             // checkpoint under the same retention rule as the last row.
             if let Some(tail) = &inactive
-                && tail.state.len() <= END_STATE_LIMIT
                 && let Err(at) = kept.binary_search_by(|k| k.after.cmp(&tail.after))
+                && let Some(packed) = pack_end(tail.rows, &tail.state)?
             {
                 kept.insert(
                     at,
                     ResumeState {
                         after: tail.after.clone(),
                         rows: tail.rows,
-                        state: crate::encoding::pack_bytes(&tail.state)?,
+                        state: packed,
                     },
                 );
             }
