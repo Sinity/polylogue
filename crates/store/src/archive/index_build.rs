@@ -111,13 +111,13 @@ impl IndexFiles {
     /// changing the selector. A SQLite checkpoint may be copying a WAL into
     /// its database, so sync both files and let SQLite order that copy.
     fn sync(&self, index: &Connection) -> Result<()> {
-        let search = crate::search::files::paths(index)?
+        let search = crate::search::files::output_path(index)?
             .ok_or_else(|| StoreError::internal("the replacement has no full-text files"))?;
-        for path in std::iter::once(&self.path).chain(search.iter()) {
+        for path in [&self.path, &search] {
             sync_if_present(&file::with_suffix(path, "-wal"))?;
             File::open(path)?.sync_all()?;
         }
-        if let Some(child) = search.first().and_then(|path| path.parent()) {
+        if let Some(child) = search.parent() {
             file::sync_directory(child)?;
             if let Some(parent) = child.parent() {
                 file::sync_directory(parent)?;
@@ -474,27 +474,29 @@ pub(crate) fn prepare(archive: &Archive, mut step: impl FnMut(&'static str)) -> 
     } = IndexState::inspect(paths, &id, &mut step)?;
     let start = match &files.installed {
         InstalledIndex::Current { .. } => {
-            if search_files_invalid {
-                // The writer's connection attaches the full-text files, so
-                // the new set is named first, on a connection without them.
-                step("replacing the invalid full-text files");
-                let index = Connection::open(paths.index_db())?;
-                index.busy_timeout(super::BUSY_TIMEOUT)?;
-                crate::search::files::replace(&index)?;
-            }
             step("opening the installed index writer");
             let selected = paths.index_db().canonicalize()?;
             // A stop right after its selection leaves the mark.
             forget_unfinished(directory_of(&selected))?;
-            let index = crate::archive::open_runtime_writer(&selected, super::cache::SETUP)?;
+            let index = super::runtime_catalog(&selected, super::cache::SETUP)?;
             drop(inspected);
             step("checking the installed index groups");
             let schema = {
                 let _write = crate::snapshot_lock::hold(paths)?;
-                crate::schema::ensure_index(&index)
+                crate::schema::ensure_groups(&index)
             };
             match schema {
-                Ok(_) => {
+                Ok(check) => {
+                    // A change of search rule already selected a new set.
+                    // Only damage to a current set needs a separate replacement.
+                    if search_files_invalid
+                        && !matches!(check, crate::schema::GroupCheck::Recompute(groups) if groups.contains(&"search"))
+                    {
+                        step("replacing the invalid full-text files");
+                        crate::search::files::replace(&index)?;
+                    } else {
+                        crate::search::files::attach(&index)?;
+                    }
                     crate::fault::check("index.after_creation", "")?;
                     step("checking the index read generation");
                     crate::archive::index_instance::open(&index, Some(&archive.state.scope))?;

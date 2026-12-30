@@ -18,7 +18,7 @@
 use crate::ConnExt as _;
 use crate::Result;
 use rusqlite::Connection;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::Path;
 
 /// Tables left out whole, because their rows follow the run rather than the
@@ -367,8 +367,7 @@ impl Opened {
         Ok(())
     }
 
-    /// The entries of one full-text index over all its files, each as its
-    /// text's hash, token counts and positional postings; or the files' totals added up.
+    /// Compare postings by text hash, independent of physical row IDs.
     fn search_rows(&self, table: &str, mut each: impl FnMut(&str)) -> Result<()> {
         if !crate::search::files::attached(&self.conn)? {
             return Ok(());
@@ -376,25 +375,16 @@ impl Opened {
         if table == "search prose" {
             return self.prose_rows(each);
         }
-        let schemas: Vec<String> = (0..crate::search::files::FILES)
-            .map(crate::search::files::schema)
-            .collect();
+        let schema = crate::search::files::OUTPUT;
         if table == "search totals" {
-            let mut totals = BTreeMap::<String, (i64, i64)>::new();
-            for schema in &schemas {
-                let mut statement = self.conn.prepare(&format!(
-                    "SELECT name, entries, tokens FROM {schema}.totals"
-                ))?;
-                let mut rows = statement.query([])?;
-                while let Some(row) = rows.next()? {
-                    let total = totals.entry(row.get(0)?).or_default();
-                    total.0 += row.get::<_, i64>(1)?;
-                    total.1 += row.get::<_, i64>(2)?;
-                }
-            }
-            for (name, (entries, tokens)) in totals {
-                each(&format!("name={name} entries={entries} tokens={tokens}"));
-            }
+            let (entries, tokens): (i64, i64) = self.conn.query_row(
+                "SELECT entries,tokens FROM output.search_file",
+                [],
+                |row| row.try_into(),
+            )?;
+            each(&format!(
+                "name=output_fts entries={entries} tokens={tokens}"
+            ));
             return Ok(());
         }
         let fts = table.trim_start_matches("search ");
@@ -406,7 +396,7 @@ impl Opened {
                 hashes.insert(row.get(0)?, row.get(1)?);
             }
         }
-        for schema in &schemas {
+        {
             // FTS5 streams instances in term, document, offset order. Keep
             // only a digest per document in this file, never all instances.
             self.conn.execute_batch(&format!(
@@ -441,13 +431,9 @@ impl Opened {
             let mut rows = statement.query([])?;
             while let Some(row) = rows.next()? {
                 let id: i64 = row.get(0)?;
-                let text = if id == 0 {
-                    "statistics".to_owned()
-                } else {
-                    hashes
-                        .get(&id)
-                        .map_or_else(|| format!("no text row {id}"), Clone::clone)
-                };
+                let text = hashes
+                    .get(&id)
+                    .map_or_else(|| format!("no text row {id}"), Clone::clone);
                 let words = postings.remove(&id).unwrap_or_default();
                 each(&format!(
                     "text={text} tokens={} postings={words}",

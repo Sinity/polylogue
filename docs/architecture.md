@@ -229,7 +229,7 @@ the session rows composed from them, the texts they name and the chain's
 state commit in one transaction. Its tables are in groups, each with its own
 version, so a release that changes one group recomputes that group alone
 ([index groups](#the-indexs-table-groups)). The search files beside it (the
-prose index and the full-text files of tool output, [search](search.md#index-maintenance))
+prose index and the tool output database, [search](search.md#index-maintenance))
 are named by the index and replaced with it.
 
 For each message or event the index keeps every statement a parse made
@@ -780,7 +780,7 @@ needs, and the open path does only that work:
 | `work_indexes` | indexes for session tool counts and repository comparisons covering calls that worked, spans that used the start, wall time and pricing inputs | `summary` |
 | `places` | what each directory was over time, composed from the statements about it | `parse` |
 | `live` | live intervals, processes and their resource counters | `parse` |
-| `search` | text folding and tokenization, search membership, the tool-call trigram index, alternate text, the prose index and the full-text files | `parse` |
+| `search` | text folding and tokenization, search membership, the tool-call trigram index, alternate text, the prose index and the tool output database | `parse` |
 | `capture_facts` | inputs' activity order, each archived chain beside how far it is parsed with totals of those rows, side files and the sessions they belong to with their totals, import members | `parse` |
 
 What a change costs:

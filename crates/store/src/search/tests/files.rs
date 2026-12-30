@@ -1,5 +1,4 @@
-//! Search over several full-text files ranks as search over one
-//! (docs/search.md: Index maintenance).
+//! Output search after mutations against a clean index of the surviving texts.
 use super::*;
 use proptest::prelude::*;
 use rusqlite::Connection;
@@ -11,16 +10,14 @@ const WORDS: &[&str] = &[
     "ambient", "cedars",
 ];
 
-/// An index in memory whose texts' entries are placed in the files `place`
-/// names, with the entries of `removed` written after them and removed
-/// again; nothing else is in it.
-fn index(texts: &[String], removed: &[String], place: impl Fn(usize) -> usize) -> Connection {
+/// Index all texts, then remove the suffix to exercise live BM25 totals.
+fn index(texts: &[String], removed: &[String]) -> Connection {
     let conn = Connection::open_in_memory().unwrap();
     crate::schema::create_index(&conn).unwrap();
     let write = |n: usize, text: Option<&String>| {
         crate::text_rows::write_entries(
             &conn,
-            &crate::search::files::schema(place(n)),
+            crate::search::files::OUTPUT,
             [(
                 n as i64 + 1,
                 text.map(|text| polylogue_model::text::fold(text))
@@ -40,11 +37,11 @@ fn index(texts: &[String], removed: &[String], place: impl Fn(usize) -> usize) -
 
 #[test]
 fn publishing_mixed_output_changes_counts_only_the_final_entries() {
-    let conn = index(&["amber birch".into(), "cedar".into()], &[], |_| 0);
-    let file = crate::search::files::schema(0);
+    let conn = index(&["amber birch".into(), "cedar".into()], &[]);
+    let file = crate::search::files::OUTPUT;
     crate::text_rows::write_entries(
         &conn,
-        &file,
+        file,
         [
             (1, Some("delta")),
             (2, None),
@@ -55,7 +52,7 @@ fn publishing_mixed_output_changes_counts_only_the_final_entries() {
     .unwrap();
     let totals: (i64, i64) = conn
         .query_row(
-            &format!("SELECT entries,tokens FROM {file}.totals"),
+            &format!("SELECT entries,tokens FROM {file}.search_file"),
             [],
             |r| <(_, _)>::try_from(r),
         )
@@ -73,6 +70,21 @@ fn ranked(conn: &Connection, expression: &str, limit: Option<i64>) -> Vec<(i64, 
     ))
     .unwrap()
     .query_map([expression], |row| Ok((row.get(0)?, row.get(1)?)))
+    .unwrap()
+    .collect::<rusqlite::Result<_>>()
+    .unwrap()
+}
+
+/// Probe every other text by key. The scope limits membership, while
+/// phrase weights and average length still refer to the full population.
+fn scoped(conn: &Connection, expression: &str) -> Vec<(i64, f64)> {
+    let hits = ranked_texts("?1", expression, Some("eligible"), None);
+    conn.prepare(&format!(
+        "WITH eligible AS (SELECT rowid AS text_id FROM output.output_fts WHERE rowid % 2 = 1)
+         SELECT * FROM ({hits}) ORDER BY rank, text_id"
+    ))
+    .unwrap()
+    .query_map([expression], |r| Ok((r.get(0)?, r.get(1)?)))
     .unwrap()
     .collect::<rusqlite::Result<_>>()
     .unwrap()
@@ -135,24 +147,21 @@ proptest! {
     #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
 
     #[test]
-    fn ranked_list_over_n_files_equals_one_file(
+    fn ranks_after_deletion_equal_a_clean_index(
         texts in texts(),
         removed in prop::collection::vec(
             prop::collection::vec(prop::sample::select(WORDS), 0..12).prop_map(|words| words.join(" ")),
             0..8,
         ),
         expression in expression(),
-        spread in prop::collection::vec(0..crate::search::files::FILES, 48),
         limit in 1i64..8,
     ) {
-        let one = index(&texts, &removed, |_| 0);
-        let by_key = index(&texts, &removed, |n| crate::search::files::file_of(n as i64 + 1));
-        let spread = index(&texts, &removed, |n| spread[n]);
-        let expected = ranked(&one, &expression, None);
-        prop_assert_eq!(&ranked(&by_key, &expression, None), &expected);
-        prop_assert_eq!(&ranked(&spread, &expression, None), &expected);
-        let best = ranked(&one, &expression, Some(limit));
-        prop_assert_eq!(&ranked(&spread, &expression, Some(limit)), &best);
+        let conn = index(&texts, &removed);
+        let expected = ranked(&conn, &expression, None);
+        let best = ranked(&conn, &expression, Some(limit));
+        let scoped = scoped(&conn, &expression);
+        let odd = expected.iter().copied().filter(|(id, _)| id % 2 == 1).collect::<Vec<_>>();
+        prop_assert_eq!(scoped, odd);
         prop_assert_eq!(&best[..], &expected[..best.len()]);
         // Equal to FTS5's own ranking over one table of the texts that
         // remain, written once.

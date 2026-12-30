@@ -1902,19 +1902,15 @@ impl IndexWriterThread {
             (step, result)
         };
         let mut results = vec![checkpoint("index", "main", &self.files.path)];
-        // The full-text files the writer has attached.
-        if crate::search::files::attached(index).unwrap_or(false)
-            && let Ok(Some(files)) = crate::search::files::paths(index)
+        if !self.stop.is_cancelled()
+            && crate::search::files::attached(index).unwrap_or(false)
+            && let Ok(Some(path)) = crate::search::files::output_path(index)
         {
-            for (n, path) in files.iter().enumerate() {
-                if !self.stop.is_cancelled() {
-                    results.push(checkpoint(
-                        "search file",
-                        &crate::search::files::schema(n),
-                        path,
-                    ));
-                }
-            }
+            results.push(checkpoint(
+                "search file",
+                crate::search::files::OUTPUT,
+                &path,
+            ));
         }
         // A failed checkpoint loses nothing: the log stays and is copied by
         // a later one.

@@ -1,6 +1,5 @@
-//! The search threads (docs/search.md, Index maintenance): one per full-text file
-//! of tool output ([`crate::search::files::FILES`]) and one for the prose
-//! index ([`crate::search::prose`]). Shortly after rows commit, each reads
+//! The search threads (docs/search.md, Index maintenance): one for tool
+//! output and one for [prose](crate::search::prose). After rows commit, each reads
 //! the queued changes to its entries (`output_pending`, `prose_pending`) on its own
 //! read connection of the index, folds their text, and writes them into its
 //! file or index itself, so full-text writes leave the writer thread and
@@ -165,15 +164,15 @@ pub(super) const SETTLES_IN_FLIGHT: usize = 4;
 /// What a search thread writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Part {
-    /// The tool output entries of one full-text file.
-    Output(usize),
+    /// One entry per distinct tool output.
+    Output,
     Prose,
 }
 
 impl std::fmt::Display for Part {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Output(file) => write!(f, "{file}"),
+            Self::Output => f.write_str("output"),
             Self::Prose => f.write_str("prose"),
         }
     }
@@ -202,11 +201,8 @@ impl Search {
         stop: crate::cancellation::Cancellation,
         cache_mib: i64,
     ) -> Result<Self> {
-        let mut threads = Vec::with_capacity(crate::search::files::FILES + 1);
-        let parts = (0..crate::search::files::FILES)
-            .map(Part::Output)
-            .chain([Part::Prose]);
-        for part in parts {
+        let mut threads = Vec::new();
+        for part in [Part::Output, Part::Prose] {
             let (wake, rx) = sync_channel::<()>(1);
             let (waits, requests) = channel();
             let worker = Worker::new(
@@ -255,7 +251,7 @@ impl Search {
             .threads
             .iter()
             .map(|thread| match thread.part {
-                Part::Output(_) => through.output,
+                Part::Output => through.output,
                 Part::Prose => through.prose,
             })
             .collect();
@@ -306,8 +302,8 @@ const PROSE_COMMIT_ROWS: usize = 64_000;
 
 /// Where a thread writes its entries.
 enum Target {
-    /// The write connection of a full-text file and its page size.
-    File(Connection, u64),
+    /// The output database and its page size.
+    Output(Connection, u64),
     /// The writer of the prose index, and what it has not committed.
     Prose(
         Box<crate::search::prose::Writer>,
@@ -364,7 +360,7 @@ impl Worker {
             if !more {
                 if was_busy && let Some((index, target)) = self.opened.as_ref() {
                     crate::archive::shrink_memory(index);
-                    if let Target::File(file, _) = target {
+                    if let Target::Output(file, _) = target {
                         crate::archive::shrink_memory(file);
                     }
                     was_busy = false;
@@ -459,30 +455,25 @@ impl Worker {
         let snapshot = index.unchecked_transaction()?;
         self.set = crate::search::files::named(&snapshot)?
             .ok_or_else(|| StoreError::internal("the index names no search set"))?;
-        let number = match self.part {
-            Part::Output(number) => number,
-            Part::Prose => {
-                let prose = crate::search::files::prose(&index)?
-                    .ok_or_else(|| StoreError::internal("the index names no prose index"))?;
-                let writer = Box::new(crate::search::prose::Writer::new(prose)?);
-                snapshot.finish()?;
-                self.opened = Some((index, Target::Prose(writer, Default::default())));
-                return Ok(());
-            }
-        };
-        let path = crate::search::files::paths(&index)?
-            .and_then(|paths| paths.into_iter().nth(number))
+        if let Part::Prose = self.part {
+            let prose = crate::search::files::prose(&index)?
+                .ok_or_else(|| StoreError::internal("the index names no prose index"))?;
+            let writer = Box::new(crate::search::prose::Writer::new(prose)?);
+            snapshot.finish()?;
+            self.opened = Some((index, Target::Prose(writer, Default::default())));
+            return Ok(());
+        }
+        let path = crate::search::files::output_path(&index)?
             .ok_or_else(|| StoreError::internal("the index names no full-text file on disk"))?;
         snapshot.finish()?;
         let file = crate::archive::open_write(&path, self.cache_mib)?;
         file.busy_timeout(crate::archive::BUSY_TIMEOUT)?;
-        crate::search::publication::prepare(&file, self.queue.location.paths())?;
         // This thread copies its file's log itself, between two of its
         // transactions ([`crate::archive::copy_and_truncate_log`]).
         file.pragma_update(None, "wal_autocheckpoint", 0)?;
         let page: u64 = file.query_row("PRAGMA main.page_size", [], |row| row.get(0))?;
         crate::archive::count_log_frames(&file);
-        self.opened = Some((index, Target::File(file, page)));
+        self.opened = Some((index, Target::Output(file, page)));
         Ok(())
     }
 
@@ -560,7 +551,7 @@ impl Worker {
             self.settle_unfinished()?;
         }
         let written = match self.part {
-            Part::Output(number) => self.output_batch(number, after, through, kind),
+            Part::Output => self.output_batch(after, through, kind),
             Part::Prose => {
                 let written = self.prose_batch(after, through, kind);
                 if written.is_err() {
@@ -614,12 +605,11 @@ impl Worker {
 
     fn output_batch(
         &mut self,
-        number: usize,
         after: SearchKey,
         through: SearchKey,
         kind: &str,
     ) -> Result<Option<(SearchKey, crate::text_rows::WrittenEntries)>> {
-        let Some((index, Target::File(file, page))) = self.opened.as_ref() else {
+        let Some((index, Target::Output(file, page))) = self.opened.as_ref() else {
             return Err(StoreError::internal("a search file was not opened"));
         };
         let entries = crate::text_rows::pending_entries(
@@ -628,7 +618,6 @@ impl Worker {
             self.batch_bytes,
             after,
             through,
-            Some(number),
         )?;
         let Some(last) = entries.last_key() else {
             return Ok(None);
@@ -649,7 +638,7 @@ impl Worker {
             )
         {
             // A failed copy loses nothing: the log stays for the next one.
-            crate::log!(warning, "search thread {number}: copying its log: {error}");
+            crate::log!(warning, "output search: copying its log: {error}");
         }
         Ok(Some((last, written)))
     }

@@ -204,7 +204,7 @@ fn main_and_attached_cache_targets_leave_room_for_the_optional_vectors_share() {
     let readers: Vec<_> = (0..3).map(|_| pool.reader().unwrap()).collect();
     let mut total = 0;
     for reader in &readers {
-        for schema in ["main", "inputs", "authored", "queries"] {
+        for schema in ["main", "inputs", "authored", "queries", "output"] {
             let cache: i64 = reader
                 .conn()
                 .unwrap()
@@ -221,9 +221,8 @@ fn main_and_attached_cache_targets_leave_room_for_the_optional_vectors_share() {
             assert_eq!(mmap, 0);
         }
     }
-    // Four of each slot's six shares are these files; the full-text files
-    // and the vectors take the other two.
-    assert_eq!(total, 3 * 4 * 455 * 1024);
+    // The remaining share belongs to vectors.
+    assert_eq!(total, 3 * 5 * 455 * 1024);
     assert!(ReadPool::with_budget(&fixture.archive, 0, 8 << 20).is_err());
     assert!(ReadPool::with_budget(&fixture.archive, 3, 3 * 6 * 1024 - 1).is_err());
 }

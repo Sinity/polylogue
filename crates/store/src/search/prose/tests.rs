@@ -745,12 +745,7 @@ fn posting_owners_and_positions_survive_incremental_delivery_and_rebuild() {
             let mut entry = queue::block(&conn, block).unwrap().unwrap();
             entry.folded = prose.into();
             writer.replace(Owner::Block(block), &[entry]).unwrap();
-            crate::text_rows::write_entries(
-                &conn,
-                &files::schema(files::file_of(text)),
-                [(text, Some(output))],
-            )
-            .unwrap();
+            crate::text_rows::write_entries(&conn, files::OUTPUT, [(text, Some(output))]).unwrap();
         }
         writer.commit(0, None).unwrap();
         drop(writer);

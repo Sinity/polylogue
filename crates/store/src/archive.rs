@@ -768,6 +768,12 @@ const WRITER_STATEMENTS: usize = 512;
 /// thread, so SQLite's own mutexes are off (they cost about 3% of the
 /// writer's time).
 pub fn open_write(path: &Path, cache_mib: i64) -> Result<Connection> {
+    let conn = write_connection(path, cache_mib)?;
+    crate::search::files::attach(&conn)?;
+    Ok(conn)
+}
+
+fn write_connection(path: &Path, cache_mib: i64) -> Result<Connection> {
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -782,7 +788,6 @@ pub fn open_write(path: &Path, cache_mib: i64) -> Result<Connection> {
     crate::row_keys::watch_inserts(&conn)?;
     writer_settings(&conn, cache_mib)?;
     conn.pragma_update(None, "wal_autocheckpoint", WAL_AUTOCHECKPOINT)?;
-    crate::search::files::attach(&conn)?;
     Ok(conn)
 }
 
@@ -811,7 +816,15 @@ pub(crate) fn writer_settings(conn: &Connection, cache_mib: i64) -> Result<()> {
 /// potentially large WAL copy. Committed frames remain readable.
 /// Offline setup connections keep the usual checkpoint-on-close behavior.
 pub(crate) fn open_runtime_writer(path: &Path, cache_mib: i64) -> Result<Connection> {
-    let conn = open_write(path, cache_mib)?;
+    let conn = runtime_catalog(path, cache_mib)?;
+    crate::search::files::attach(&conn)?;
+    Ok(conn)
+}
+
+/// At startup the selected search set can belong to an older rule.
+/// Open the catalog first so the schema transaction can replace it.
+fn runtime_catalog(path: &Path, cache_mib: i64) -> Result<Connection> {
+    let conn = write_connection(path, cache_mib)?;
     conn.set_db_config(
         rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
         true,

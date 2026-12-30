@@ -162,11 +162,8 @@ impl HomePaths {
     }
 
     /// One full-text file beside the index that names its set.
-    pub(crate) fn search_file(index_dir: &Path, set: &str, number: usize) -> PathBuf {
-        index_dir
-            .join("search")
-            .join(set)
-            .join(format!("{number}.db"))
+    pub(crate) fn search_file(index_dir: &Path, set: &str) -> PathBuf {
+        index_dir.join("search").join(set).join("output.db")
     }
 
     /// What the daemon saw of the files in its runs that the archive does
@@ -232,7 +229,7 @@ mod tests {
         let paths = HomePaths::of(Path::new("/synthetic/home"));
         assert!(paths.inputs_db().starts_with(paths.archive_dir()));
         assert!(paths.segment(1).starts_with(paths.archive_dir()));
-        assert!(HomePaths::search_file(&paths.index_dir(), "s", 3).starts_with(paths.index_dir()));
+        assert!(HomePaths::search_file(&paths.index_dir(), "s").starts_with(paths.index_dir()));
         assert_eq!(paths.index_db().parent(), Some(paths.index_dir().as_path()));
         assert_eq!(paths.lock().parent(), Some(paths.home()));
     }
