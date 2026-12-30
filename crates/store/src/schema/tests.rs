@@ -117,16 +117,17 @@ fn check_constraints(sql: &str) -> Vec<&str> {
 fn every_table_is_strict_and_no_check_lists_enum_values() {
     let mut sql = groups::sql(GROUPS);
     for file in ARCHIVE_FILES {
-        let rows = declared_rows(file.steps).unwrap();
+        let conn = laid_out(file.steps).unwrap();
+        let loose: Option<String> = conn
+            .query_row(
+                "SELECT group_concat(name) FROM pragma_table_list
+                 WHERE schema='main' AND type='table' AND name NOT GLOB 'sqlite_*' AND NOT strict",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(loose, None, "{}", file.schema.name());
         sql.extend(file.steps);
-        for (kind, name, text) in rows {
-            if kind == "table" {
-                assert!(
-                    text.ends_with("STRICT") || text.contains("STRICT,"),
-                    "{name}"
-                );
-            }
-        }
     }
     sql.push(SEARCH);
     // Row codecs check the closed sets; a CHECK holds ranges, JSON validity
@@ -155,6 +156,46 @@ const TWO: ArchiveFile = ArchiveFile {
     ],
     ..ONE
 };
+
+#[test]
+fn a_quoted_column_cannot_stand_in_for_two_declared_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("queries.db");
+    let declared = ArchiveFile {
+        steps: &[
+            "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+                 CREATE TABLE kept (a INTEGER, b TEXT) STRICT;",
+        ],
+        ..ONE
+    };
+    let conn = open(&path, &declared, false).unwrap();
+    conn.execute_batch(
+        r#"DROP TABLE kept;
+           CREATE TABLE kept ("a INTEGER,b" TEXT) STRICT;
+           INSERT INTO kept VALUES ('still here');"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        inspect(&path, &declared, true, &id()),
+        Err(StoreError::SchemaDiffers { .. })
+    ));
+    assert_eq!(
+        conn.query_row("SELECT * FROM kept", [], |row| row.get::<_, String>(0))
+            .unwrap(),
+        "still here"
+    );
+}
+
+#[test]
+fn sqlite_quoting_a_renamed_table_does_not_change_its_layout() {
+    let conn =
+        laid_out(&["CREATE TABLE first(a INTEGER) STRICT; ALTER TABLE first RENAME TO kept;"])
+            .unwrap();
+    assert_eq!(
+        schema_rows(&conn, "main").unwrap(),
+        declared_rows(&["CREATE TABLE kept(a INTEGER) STRICT;"]).unwrap()
+    );
+}
 
 /// A new version's step keeps the rows, a stop inside it leaves the version
 /// before it, and the version before refuses the file it advanced.

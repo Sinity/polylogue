@@ -173,67 +173,26 @@ fn schema_rows(conn: &Connection, schema: &str) -> Result<Vec<(String, String, S
         .collect::<rusqlite::Result<_>>()?)
 }
 
-/// A statement without its comments, and with space only where it separates
-/// two words. Quoted text is kept as written; quoted names lose their quotes.
+/// SQLite may quote a renamed table. Only remove the quotes from a
+/// single ordinary identifier. A column named "a INTEGER,b" must never
+/// compare equal to two column declarations.
 fn statement(sql: &str) -> String {
-    let mut out = String::with_capacity(sql.len());
-    let mut chars = sql.chars().peekable();
-    let mut space = false;
-    let word = |c: char| c.is_alphanumeric() || c == '_';
-    while let Some(c) = chars.next() {
-        match c {
-            '-' if chars.peek() == Some(&'-') => {
-                for c in chars.by_ref() {
-                    if c == '\n' {
-                        break;
-                    }
-                }
-                space = true;
+    polylogue_model::sql_text::schema_tokens(sql)
+        .map(|token| {
+            let name = match token.as_bytes()[0] {
+                b'"' | b'`' | b'[' => token.get(1..token.len() - 1).unwrap_or(token),
+                _ => return token,
+            };
+            if name.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic())
+                && name.bytes().all(|c| c == b'_' || c.is_ascii_alphanumeric())
+            {
+                name
+            } else {
+                token
             }
-            '/' if chars.peek() == Some(&'*') => {
-                chars.next();
-                let mut star = false;
-                for c in chars.by_ref() {
-                    if star && c == '/' {
-                        break;
-                    }
-                    star = c == '*';
-                }
-                space = true;
-            }
-            c if c.is_whitespace() => space = true,
-            '\'' | '"' | '`' | '[' => {
-                if space && out.chars().last().is_some_and(word) {
-                    out.push(' ');
-                }
-                space = false;
-                // Text keeps its quotes; a quoted name (SQLite quotes a
-                // renamed table's) compares as the bare name.
-                let text = c == '\'';
-                let close = if c == '[' { ']' } else { c };
-                if text {
-                    out.push(c);
-                }
-                for c in chars.by_ref() {
-                    if c == close {
-                        if text {
-                            out.push(c);
-                        }
-                        break;
-                    }
-                    out.push(c);
-                }
-            }
-            c => {
-                if space && word(c) && out.chars().last().is_some_and(word) {
-                    out.push(' ');
-                }
-                space = false;
-                out.push(c);
-            }
-        }
-    }
-    out
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Tables in the index and their column names.

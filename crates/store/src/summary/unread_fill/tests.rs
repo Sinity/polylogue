@@ -521,6 +521,35 @@ fn settlement_resumes_after_committed_links_documents_and_sessions() {
 }
 
 #[test]
+fn restored_objects_use_the_last_step_and_the_whole_trigger() {
+    let tables = "CREATE TABLE rows(k INTEGER, v TEXT); CREATE TABLE seen(v TEXT);";
+    let declared = crate::schema::laid_out(&[
+        tables,
+        "CREATE INDEX by_value ON rows(k);
+         CREATE TRIGGER remember AFTER INSERT ON rows BEGIN INSERT INTO seen VALUES ('old'); END;",
+        "DROP INDEX by_value; DROP TRIGGER remember;
+         CREATE INDEX by_value ON rows(v) WHERE v <> ';';
+         CREATE TRIGGER remember AFTER INSERT ON rows BEGIN
+           INSERT INTO seen VALUES ('before;'); INSERT INTO seen VALUES (new.v); END;",
+    ])
+    .unwrap();
+    let resumed = crate::schema::laid_out(&[tables]).unwrap();
+    restore_indexes(&resumed, &declared, &["by_value"]).unwrap();
+    restore(&resumed, &declared, "trigger", "remember").unwrap();
+    resumed
+        .execute_batch("INSERT INTO rows VALUES (1, 'kept')")
+        .unwrap();
+    let column: String = resumed
+        .scalar("SELECT name FROM pragma_index_info('by_value')", [])
+        .unwrap();
+    assert_eq!(column, "v");
+    let values: String = resumed
+        .scalar("SELECT group_concat(v, ' ' ORDER BY rowid) FROM seen", [])
+        .unwrap();
+    assert_eq!(values, "before; kept");
+}
+
+#[test]
 fn checking_deferred_indexes_visits_unrelated_schema_objects_once() {
     fn check(extra: usize) -> u64 {
         let conn = Connection::open_in_memory().unwrap();

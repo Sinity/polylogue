@@ -70,6 +70,24 @@ fn a_later_file_a_raised_rule_and_another_comment_go_forward() {
     assert!(steps_back(&Layouts::default(), &head).is_empty());
 }
 
+#[test]
+fn comments_and_spacing_are_ignored_only_outside_quoted_values() {
+    let layout = |sql: &str| layouts(&[("inputs/0001.sql", sql)], &[]);
+    let base = layout("CREATE TABLE a(b TEXT DEFAULT 'it''s --  held');");
+    let formatted = layout("/* note */ CREATE TABLE a ( b TEXT DEFAULT 'it''s --  held' ); -- why");
+    assert!(steps_back(&base, &formatted).is_empty());
+    for sql in [
+        "CREATE TABLE a(b TEXT DEFAULT 'it''s -- held');",
+        "CREATE TABLE a(b TEXT DEFAULT 'it''s --  gone');",
+        "CREATE TABLE a(b TEXT DEFAULT 'it''s --  held' NOT NULL);",
+    ] {
+        assert_eq!(
+            steps_back(&base, &layout(sql)),
+            ["inputs/0001.sql was edited: add the next numbered file"]
+        );
+    }
+}
+
 const PERSON: &str = "Example <example@example.invalid>";
 const MADE: &str = "CREATE TABLE a (b INTEGER);";
 

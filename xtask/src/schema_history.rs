@@ -21,11 +21,9 @@ pub(crate) struct Layouts {
     pub rules: BTreeMap<String, u64>,
 }
 
-/// SQL without its comments, words separated by one space.
+/// Keep quoted names and literal values exactly as the release wrote them.
 fn words(sql: &str) -> String {
-    sql.lines()
-        .map(|line| line.split("--").next().unwrap_or(""))
-        .flat_map(str::split_whitespace)
+    polylogue_model::sql_text::schema_tokens(sql)
         .collect::<Vec<_>>()
         .join(" ")
 }
