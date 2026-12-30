@@ -514,7 +514,61 @@ fn ranked_kinds(stacks: &BTreeMap<String, u64>, top: usize, unit: &str) -> Vec<V
         .collect()
 }
 
-pub(super) fn profile_process(status: &Value, dir: &Path, seconds: f64) -> Result<f64, String> {
+/// Whole-device counters for devices charged to this unit. Differences in
+/// read/write milliseconds divided by completed requests give host latency
+/// over the sample interval. The unit's own bytes remain in io.stat.
+pub(super) fn device_stats(io: &str, sys: &Path) -> BTreeMap<String, Value> {
+    io.lines()
+        .filter_map(|row| {
+            let device = row.split_whitespace().next()?;
+            let (major, minor) = device.split_once(':')?;
+            let device = format!(
+                "{}:{}",
+                major.parse::<u32>().ok()?,
+                minor.parse::<u32>().ok()?
+            );
+            // A device can disappear, or not be exposed in this namespace.
+            let stats = fs::read_to_string(sys.join(&device).join("stat"))
+                .ok()
+                .and_then(|line| {
+                    let fields = line
+                        .split_whitespace()
+                        .map(str::parse::<u64>)
+                        .collect::<Result<Vec<_>, _>>()
+                        .ok()?;
+                    let [
+                        reads,
+                        _,
+                        _,
+                        read_ms,
+                        writes,
+                        _,
+                        _,
+                        write_ms,
+                        _,
+                        busy_ms,
+                        weighted_ms,
+                        ..,
+                    ] = fields.as_slice()
+                    else {
+                        return None;
+                    };
+                    Some(json!({
+                        "reads": reads, "read_ms": read_ms, "writes": writes,
+                        "write_ms": write_ms, "busy_ms": busy_ms, "weighted_ms": weighted_ms
+                    }))
+                });
+            Some((device, stats.unwrap_or(Value::Null)))
+        })
+        .collect()
+}
+
+pub(super) fn profile_process(
+    status: &Value,
+    dir: &Path,
+    seconds: f64,
+    segment: usize,
+) -> Result<f64, String> {
     let pid = status["pid"].as_u64().ok_or("status without daemon pid")?;
     let root = PathBuf::from(format!("/proc/{pid}"));
     let stat = |name: &str| fs::read_to_string(root.join(name)).map_err(|e| format!("{name}: {e}"));
@@ -562,9 +616,12 @@ pub(super) fn profile_process(status: &Value, dir: &Path, seconds: f64) -> Resul
         .ok_or("missing process cgroup")?;
     let cg = Path::new("/sys/fs/cgroup").join(group);
     let read_stat = |key: &str| fs::read_to_string(cg.join(key)).map_err(|e| format!("{key}: {e}"));
+    let io = read_stat("io.stat")?;
+    let devices = device_stats(&io, Path::new("/sys/dev/block"));
     let sample = json!({"seconds":seconds,"threads":tasks,"peak_rss":peak,
+        "pid":pid,"segment":segment,"host_devices":devices,
         "unit_memory":read_stat("memory.stat")?,"unit_peak":read_stat("memory.peak")?,
-        "unit_io":read_stat("io.stat")?,"unit_cpu":read_stat("cpu.stat")?,
+        "unit_io":io,"unit_cpu":read_stat("cpu.stat")?,
         "memory":stat("smaps_rollup")?,"io":stat("io")?,"cpu":stat("stat")?});
     let mut file = fs::OpenOptions::new()
         .create(true)

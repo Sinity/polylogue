@@ -210,7 +210,11 @@ to a fresh private directory. A missing `flight` in detailed status can mean the
 Each lane holds a request with up to 32 recent read intervals. Inspect its arguments for stage totals,
 CPU, time off CPU and SQLite waits. `latency.json` contains all outcome
 histograms, and `captures.json` the detailed captures of a daemon that runs
-with `POLYLOGUE_FLIGHT=triggered`, if it made any. The source status also contains private material. Keep it local.
+with `POLYLOGUE_FLIGHT=triggered`, if it made any. A triggered read retains at most 256 distinct SQL texts and 256 KiB of SQL while it runs.
+Further executions of a retained text still count. `omitted_runs` counts executions
+that did not fit. Of the retained texts, the 32 with most VM steps are shown
+without literals and `statements_left_out` counts the others.
+The source status also contains private material. Keep it local.
 
 `bench pair` uses the ordinary differential figures for CPU, peak memory,
 reads, writes and time. When the paired interval lies above one with at
@@ -326,14 +330,27 @@ common reads before adopting the index. An interval cannot establish
 convergence.
 
 During the run the temporary progress file tracks visible messages and pending work. Three missing
-status replies end a run. In the enclosing service, `resources.jsonl`
-records scheduler time and wait channels by thread, memory, CPU and I/O.
+status replies end a run. With `--within-unit` or under a profiler, each successful poll writes
+`resources.jsonl` beside the profile, even without `--keep-archive`. Match
+`segment` to the profiler's file suffix, then use the PID, thread IDs and
+elapsed seconds for scheduler time, wait channels and peak RSS. `unit_io`
+gives cumulative device bytes and requests for the cgroup, which also
+includes the driver and clients under `--within-unit`. `host_devices` gives
+whole-device counters for those devices, or null when unavailable. Within
+one segment, divide changes in read or write milliseconds by the corresponding
+change in completed requests for the host mean. Other workloads contribute
+to these times. Neither these counters nor a wait channel identifies a lock owner.
 With `--writer-profile`, instrumented daemons write `writer.json` from the writer's SQLite trace,
 including execution counts, VM and full-scan steps, busy waits, log frames
 and query plans. The `sqlite.*` figures cover the entire writer connection, with rates per visible message on a completed rebuild. The `writer.*` figures still cover the work of the writer per message it processed. Earlier builds lack the SQLite profile. A complete profiled
 run with an expected count requires writer measurements.
 
-**SQL cost over time.** `writer.json` counts each statement apart for each thing the writer was doing, with its calls, the rows it returned and changed, SQLite steps, pages read, time, plan and the function that ran it first (named in a build that keeps its symbols, such as the `profiling` profile). The results file of a `--writer-profile` run holds the same table without literals, comments or list lengths, with the index's schema and row counts. A run whose statements do not add up to the writer connection's own step count is refused.
+**SQL cost over time.** `writer.json` counts each statement apart for each thing the writer was doing, with its calls, the rows it returned and changed, SQLite steps, pages read, time, plan and the function that ran it first (named in a build that keeps its symbols, such as the `profiling` profile).
+When line tables give only a short function name, the writer reconstructs
+its store module from the source location. The build directory, line number
+and generic arguments of such a frame stay out of the report.
+A missing call site means the trace did not identify a product function.
+The results file of a `--writer-profile` run holds the same table without literals, comments or list lengths, with the index's schema and row counts. A run whose statements do not add up to the writer connection's own step count is refused.
 
 ```sh
 cargo xtask bench sql keep --history DIR RESULTS.json...

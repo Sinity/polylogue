@@ -55,6 +55,20 @@ pub struct StatementCost {
     pub elapsed: Duration,
 }
 
+// Limit the working set during a triggered request, before ranking the
+// statements for display. One SQL generator can produce many texts or a
+// single very long one. Fixture measurements still count every statement.
+const CAPTURE_TEXTS: usize = 256;
+const CAPTURE_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Default)]
+struct Statements {
+    costs: Vec<StatementCost>,
+    bounded: bool,
+    bytes: usize,
+    omitted_runs: u64,
+}
+
 /// Records each finished statement's counters on the request it ran for.
 /// SQLite's counters accumulate over a prepared statement's life, so a run's
 /// share is the difference from when it began.
@@ -151,7 +165,7 @@ pub struct ReadLimit {
     stages: Arc<Mutex<ReadStages>>,
     /// Notified on every stage change, so a test can wait for a stage.
     stage_changed: Arc<Condvar>,
-    statements: Option<Arc<Mutex<Vec<StatementCost>>>>,
+    statements: Option<Arc<Mutex<Statements>>>,
     scopes: Arc<Mutex<Vec<super::scope::ReadScopeToken>>>,
     /// The programs the request ran: none yet, none that ranks its rows,
     /// or one that does.
@@ -201,7 +215,12 @@ impl ReadLimit {
             step_stop: Arc::new(AtomicU64::new(u64::MAX)),
             stages: Default::default(),
             stage_changed: Default::default(),
-            statements: (TRACING.get() || crate::log::performance_enabled()).then(Default::default),
+            statements: (TRACING.get() || crate::log::performance_enabled()).then(|| {
+                Arc::new(Mutex::new(Statements {
+                    bounded: TRACING.get(),
+                    ..Default::default()
+                }))
+            }),
             scopes: Default::default(),
             programs: Default::default(),
         }
@@ -417,20 +436,28 @@ impl ReadLimit {
             .as_ref()
             .expect("enable statement costs before reading")
             .locked()
+            .costs
             .iter()
             .map(|cost| cost.counters.steps)
             .sum()
     }
 
-    /// The statements this request ran while tracing was enabled,
-    /// most steps first, each statement text once.
+    /// Recorded statements, most steps first, each statement text once.
     pub fn statement_costs(&self) -> Vec<StatementCost> {
+        self.statement_profile().0
+    }
+
+    /// Recorded costs and how many executions the capture could not retain.
+    pub fn statement_profile(&self) -> (Vec<StatementCost>, u64) {
         let Some(statements) = &self.statements else {
-            return Vec::new();
+            return (Vec::new(), 0);
         };
-        let mut costs = statements.locked().clone();
+        let (mut costs, omitted) = {
+            let statements = statements.locked();
+            (statements.costs.clone(), statements.omitted_runs)
+        };
         costs.sort_by_key(|cost| std::cmp::Reverse(cost.counters.steps));
-        costs
+        (costs, omitted)
     }
 
     fn add_statement(&self, sql: &str, counters: StatementCounters, elapsed: Duration) {
@@ -438,7 +465,7 @@ impl ReadLimit {
             return;
         };
         let mut statements = statements.locked();
-        match statements.iter_mut().find(|cost| cost.sql == sql) {
+        match statements.costs.iter_mut().find(|cost| cost.sql == sql) {
             Some(cost) => {
                 cost.runs += 1;
                 cost.counters.steps += counters.steps;
@@ -446,12 +473,22 @@ impl ReadLimit {
                 cost.counters.sorts += counters.sorts;
                 cost.elapsed += elapsed;
             }
-            None => statements.push(StatementCost {
-                sql: sql.to_owned(),
-                runs: 1,
-                counters,
-                elapsed,
-            }),
+            None => {
+                if statements.bounded
+                    && (statements.costs.len() >= CAPTURE_TEXTS
+                        || sql.len() > CAPTURE_BYTES - statements.bytes)
+                {
+                    statements.omitted_runs += 1;
+                    return;
+                }
+                statements.bytes += sql.len();
+                statements.costs.push(StatementCost {
+                    sql: sql.to_owned(),
+                    runs: 1,
+                    counters,
+                    elapsed,
+                });
+            }
         }
     }
 

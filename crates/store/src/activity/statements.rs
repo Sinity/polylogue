@@ -220,20 +220,52 @@ pub(super) fn started(
 /// this module and its trace hook. Only its name: a path or line would name
 /// the build's directory and change with every edit.
 pub(super) fn call_site(backtrace: &str) -> Option<String> {
-    backtrace.lines().find_map(|line| {
-        let (number, name) = line.trim_start().split_once(": ")?;
-        number.parse::<u32>().ok()?;
-        let path = name.trim_start_matches(['<', '&']);
-        if !path.starts_with("polylogue") || path.starts_with("polylogue_store::activity::") {
-            return None;
-        }
-        // The compiler ends a name with a hash of its own.
-        let name = match name.rsplit_once("::h") {
-            Some((name, hash)) if hash.len() == 16 => name,
-            _ => name,
+    let mut lines = backtrace.lines().peekable();
+    while let Some(line) = lines.next() {
+        let Some((number, name)) = line.trim_start().split_once(": ") else {
+            continue;
         };
-        Some(name.to_owned())
-    })
+        if number.parse::<u32>().is_err() {
+            continue;
+        }
+        let path = name.trim_start_matches(['<', '&']);
+        if path.starts_with("polylogue") && !path.starts_with("polylogue_store::activity::") {
+            // The compiler ends a name with a hash of its own.
+            let name = match name.rsplit_once("::h") {
+                Some((name, hash)) if hash.len() == 16 => name,
+                _ => name,
+            };
+            return Some(name.to_owned());
+        }
+        if let Some(site) = lines.peek().and_then(|location| store_site(name, location)) {
+            return Some(site);
+        }
+    }
+    None
+}
+
+/// Line tables can give just a short function name and a separate source
+/// location. Use only the store module's identifiers, never the build root,
+/// line number, compiler-generated closures or generic arguments.
+fn store_site(name: &str, location: &str) -> Option<String> {
+    let name = name.split('<').next()?;
+    let path = location.trim_start().strip_prefix("at ")?;
+    let relative = path
+        .strip_prefix("crates/store/src/")
+        .or_else(|| path.rsplit_once("/crates/store/src/").map(|(_, tail)| tail))?;
+    let (module, _) = relative.split_once(".rs:")?;
+    let identifier = |part: &str| {
+        !part.is_empty() && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    };
+    if module == "activity"
+        || module.starts_with("activity/")
+        || !identifier(name)
+        || !module.split('/').all(identifier)
+    {
+        return None;
+    }
+    let module = module.replace('/', "::");
+    Some(format!("polylogue_store::{module}::{name}"))
 }
 impl WriterStatements {
     pub(super) fn record(

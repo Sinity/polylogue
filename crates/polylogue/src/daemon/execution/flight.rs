@@ -178,7 +178,7 @@ impl Request {
         let captured = self
             .captures
             .zip(timed)
-            .map(|(trigger, (limit, _))| capture(&sample, trigger, limit.statement_costs()));
+            .map(|(trigger, (limit, _))| capture(&sample, trigger, limit.statement_profile()));
         let mut recorder = RECORDER.locked();
         retain(&mut recorder.flight.samples, sample, KEEP);
         if let Some(captured) = captured {
@@ -206,10 +206,15 @@ impl Recorder {
 }
 
 /// A sample with its costliest statements, which hold no literal.
-fn capture(sample: &Sample, trigger: u64, costs: Vec<StatementCost>) -> Capture {
+fn capture(
+    sample: &Sample,
+    trigger: u64,
+    (costs, omitted_runs): (Vec<StatementCost>, u64),
+) -> Capture {
     Capture {
         sample: sample.clone(),
         trigger,
+        omitted_runs,
         statements_left_out: costs.len().saturating_sub(KEEP_STATEMENTS) as u64,
         statements: costs
             .into_iter()

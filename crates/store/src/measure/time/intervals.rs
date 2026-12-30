@@ -215,6 +215,52 @@ pub(crate) fn derive(conn: &Connection, pk: i64, gap_ms: i64) -> Result<Derived>
     Ok(((span, parties), rows.facts))
 }
 
+const COLUMNS: &str = "message,position,call,party,activity,started_at,ended_at,evidence,cause,tokens,coverage='censored',next_check,mode";
+
+fn stored_interval(r: &rusqlite::Row<'_>) -> rusqlite::Result<Interval> {
+    Ok(Interval {
+        message: r.get(0)?,
+        position: r.get(1)?,
+        call: r.get(2)?,
+        party: r.name(3)?,
+        activity: r.get(4)?,
+        start: r.get(5)?,
+        end: r.get(6)?,
+        evidence: r.get(7)?,
+        cause: r.get(8)?,
+        tokens: r.get(9)?,
+        censored: r.get(10)?,
+        next_check: r.get(11)?,
+        mode: r.get(12)?,
+    })
+}
+
+/// A resumed fold starts at a checkpoint that can precede the change by
+/// hundreds of intervals. Walk the matching prefix once instead of running
+/// a conflicting insert for every row. Ordinals can have gaps during a fill.
+fn unchanged(conn: &Connection, pk: i64, first: usize, facts: &[Interval]) -> Result<usize> {
+    if facts.len() < 2 {
+        return Ok(0);
+    }
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT {COLUMNS},ordinal,coverage FROM session_interval
+         WHERE session_pk=? AND ordinal>=? ORDER BY ordinal"
+    ))?;
+    let mut rows = statement.query(params![pk, first])?;
+    let mut same = 0;
+    for fact in facts {
+        let Some(row) = rows.next()? else { break };
+        if row.get::<_, usize>(13)? != first + same
+            || stored_interval(row)? != *fact
+            || row.get_ref(14)? != rusqlite::types::ValueRef::from(fact.coverage())
+        {
+            break;
+        }
+        same += 1;
+    }
+    Ok(same)
+}
+
 /// Replaces the session's intervals from ordinal `first` on.
 pub(crate) fn write_intervals(
     conn: &Connection,
@@ -225,7 +271,9 @@ pub(crate) fn write_intervals(
 ) -> Result<()> {
     conn.prepare_cached("DELETE FROM session_interval WHERE session_pk=?1 AND ordinal>=?2")?
         .execute(params![pk, first + facts.len()])?;
-    put_intervals(conn, pk, first, facts, links)
+    let same = unchanged(conn, pk, first, facts)?;
+    // A check can still resolve an earlier edit in the matching prefix.
+    put_intervals(conn, pk, first + same, &facts[same..], links)
 }
 
 /// Writes these intervals and leaves the session's others as they are.
@@ -301,27 +349,13 @@ pub(super) fn load(
     } else {
         "ORDER BY ordinal"
     };
-    let mut query=conn.prepare_cached(&format!("SELECT message,position,call,party,activity,started_at,ended_at,evidence,cause,tokens,coverage='censored',next_check,mode FROM session_interval WHERE session_pk=? {order} LIMIT ?"))?;
+    let mut query = conn.prepare_cached(&format!(
+        "SELECT {COLUMNS} FROM session_interval WHERE session_pk=? {order} LIMIT ?"
+    ))?;
     Ok(query
         .query_map(
             [pk, latest.and_then(|n| i64::try_from(n).ok()).unwrap_or(-1)],
-            |r| {
-                Ok(Interval {
-                    message: r.get(0)?,
-                    position: r.get(1)?,
-                    call: r.get(2)?,
-                    party: r.name(3)?,
-                    activity: r.get(4)?,
-                    start: r.get(5)?,
-                    end: r.get(6)?,
-                    evidence: r.get(7)?,
-                    cause: r.get(8)?,
-                    tokens: r.get(9)?,
-                    censored: r.get(10)?,
-                    next_check: r.get(11)?,
-                    mode: r.get(12)?,
-                })
-            },
+            stored_interval,
         )?
         .collect::<rusqlite::Result<_>>()?)
 }

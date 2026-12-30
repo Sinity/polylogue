@@ -395,7 +395,10 @@ impl Unit {
             }
             // Successful transient units disappear on stop. Failed ones must be reset.
             if let Err(error) = systemctl(&["reset-failed", &self.name])
-                && !self.show().is_empty()
+                // A missing unit can still have SubState and zeroed
+                // counters. Only a confirmed absence makes this harmless.
+                && !systemctl(&["show", &self.name, "-p", "LoadState", "--value"])
+                    .is_ok_and(|state| state.trim() == "not-found")
             {
                 eprintln!("cannot unload test unit: {error}");
             }

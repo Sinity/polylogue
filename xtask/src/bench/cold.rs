@@ -970,8 +970,17 @@ impl Run {
         self.retained.as_ref().map(|d| d.path())
     }
 
+    fn record_resources(&self) -> bool {
+        self.limits.inherited
+            || matches!(
+                self.wrapper,
+                Wrapper::PerfRecord { .. } | Wrapper::Heaptrack | Wrapper::Samply
+            )
+    }
+
     /// Publish only requested artifacts, after the daemon and profiler stop.
     pub fn finish(self, external_index: Option<tempfile::TempDir>) -> Result<(), String> {
+        let resources = self.record_resources();
         let keep_archive = self.retained.is_some();
         let mut artifacts = self.retained;
         for entry in fs::read_dir(&self.dir).map_err(|e| e.to_string())? {
@@ -979,6 +988,7 @@ impl Run {
             let name = entry.file_name();
             let text = name.to_string_lossy();
             if text == "writer.json"
+                || (resources && text == "resources.jsonl")
                 || text.starts_with("perf.data-")
                 || text.starts_with("heaptrack.data-")
                 || text.starts_with("profile.json.gz-")
@@ -1723,8 +1733,9 @@ pub fn run(
             status["store"]["search_pending"],
             status["store"]["summaries_pending"]
         );
-        if args.within_unit
-            && let Err(error) = super::profile::profile_process(&status, &run.dir, seconds)
+        if run.record_resources()
+            && let Err(error) =
+                super::profile::profile_process(&status, &run.dir, seconds, run.segments - 1)
         {
             failure = Some(error);
             break "aborted";

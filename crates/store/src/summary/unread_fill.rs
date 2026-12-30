@@ -259,13 +259,21 @@ fn key_ranges(conn: &Connection, table: &str) -> Result<Vec<(i64, i64)>> {
 }
 
 fn missing_indexes(index: &Connection) -> Result<Vec<&'static str>> {
-    let mut missing = Vec::new();
-    for name in DEFERRED_INDEXES.iter().chain(PERIOD_INDEXES) {
-        if !index.exists(
-            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type = 'index' AND name = ?1)",
-            [name],
-        )? {
-            missing.push(*name);
+    // sqlite_schema has no index on name. Read it once, retaining the
+    // declaration order needed to build the missing indexes.
+    let mut missing: Vec<_> = DEFERRED_INDEXES
+        .iter()
+        .chain(PERIOD_INDEXES)
+        .copied()
+        .collect();
+    let mut present =
+        index.prepare_cached("SELECT name FROM main.sqlite_schema WHERE type = 'index'")?;
+    let mut rows = present.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(0)?;
+        missing.retain(|candidate| *candidate != name);
+        if missing.is_empty() {
+            break;
         }
     }
     Ok(missing)
