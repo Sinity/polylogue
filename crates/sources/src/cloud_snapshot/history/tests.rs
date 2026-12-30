@@ -64,9 +64,11 @@ fn read(history: &Json) -> Output {
     parse(history.to_string().as_bytes()).0
 }
 
+type ThreadMessage<'a> = (u64, String, Option<i64>, WrittenBy, &'a [Block]);
+
 /// The messages by their names in the thread, each with its place, its time
 /// after `START`, who wrote it and its blocks.
-fn messages(output: &Output) -> Vec<(u64, String, Option<i64>, WrittenBy, &[Block])> {
+fn messages(output: &Output) -> Vec<ThreadMessage<'_>> {
     let session = format!("{}:{THREAD}#", THREAD.len());
     let messages = output.messages.iter().map(|row| {
         let message = &row.message;

@@ -88,7 +88,8 @@ impl Markdown {
         bytes: &[u8],
         sink: &mut Sink<'_>,
     ) -> Result<(), String> {
-        let section = std::str::from_utf8(bytes).map_err(|_| "invalid UTF-8 in Codex export")?;
+        let section = std::str::from_utf8(bytes)
+            .map_err(|error| format!("invalid UTF-8 in Codex export: {error}"))?;
         let (heading, body) = section.split_once('\n').unwrap_or((section, ""));
         let kind = label(heading).ok_or("missing Codex export heading")?;
         let text = body.trim_matches(['\r', '\n']).to_owned();
