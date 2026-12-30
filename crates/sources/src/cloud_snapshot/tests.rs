@@ -180,3 +180,31 @@ fn a_description_is_kept_as_written_under_the_name_of_its_record() {
     assert_eq!(step.counts.unreadable.values().sum::<u64>(), 1);
     assert!(step.output.events.is_empty() && step.output.sessions.is_empty());
 }
+
+#[test]
+fn markdown_keeps_repeated_sections_and_never_treats_code_as_a_prompt() {
+    let parse = |text: &str| {
+        let path = PathBuf::from(format!("/d/codex/{THREAD}/{NAME}"));
+        let mut parser = open(&path).unwrap();
+        crate::export::fixture::parse(&mut parser, text.as_bytes())
+            .unwrap()
+            .output
+            .messages
+    };
+    let first = "# Codex conversation\n\n## User\n\nAgain\n\n## User\n\nAgain\n";
+    let rows = parse(first);
+    assert_eq!(rows.len(), 2);
+    assert_ne!(rows[0].message.id, rows[1].message.id);
+    let more = parse(&format!(
+        "{first}\n## Assistant\n\n~~~text\n## User\n~~~\n\n## Activity\n\nRead a file\n"
+    ));
+    assert_eq!(more.len(), 4);
+    assert_eq!(more[1].message.id, rows[1].message.id);
+    assert_eq!(more[2].message.role, polylogue_model::Role::Assistant);
+    assert_eq!(more[3].message.role, polylogue_model::Role::System);
+    assert!(
+        more.iter()
+            .all(|row| row.message.at.is_none() && row.message.attrs["inferred_boundary"] == true)
+    );
+    assert!(parse("## User\n\nNot a Codex export").is_empty());
+}

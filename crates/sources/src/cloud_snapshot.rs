@@ -17,6 +17,7 @@
 
 mod calls;
 mod history;
+mod markdown;
 mod record;
 mod submission;
 mod transcript;

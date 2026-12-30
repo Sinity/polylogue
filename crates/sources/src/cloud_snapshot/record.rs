@@ -32,6 +32,7 @@ enum Body {
     /// Nothing of the file is read ([`RecordFile::unread`]).
     Unread,
     History(History),
+    Markdown(Box<super::markdown::Markdown>),
     Calls(Calls),
     /// The wrapper is all of it.
     Submission,
@@ -65,6 +66,15 @@ impl ExportParser for Record {
         items: &mut dyn ItemSink,
     ) -> Result<ScanStats, ScanError> {
         *self = Self::new(self.place.clone());
+        if self.place.format == Format::Export {
+            let stats = super::markdown::scan(reader, items)?;
+            if stats.elements == 0 {
+                self.leave("no Codex conversation sections".to_owned());
+            } else {
+                self.body = Body::Markdown(Box::default());
+            }
+            return Ok(stats);
+        }
         if self.place.format != Format::Record {
             self.leave("a kind of record this build does not read".to_owned());
             return pass_over(reader);
@@ -112,7 +122,7 @@ impl ExportParser for Record {
         let session = &self.place.session;
         super::declare(session, sink.out);
         match &mut self.body {
-            Body::Unread => {}
+            Body::Unread | Body::Markdown(_) => {}
             Body::History(history) => {
                 sink.records
                     .fields(RECORD, &self.wrapper, &history::WRAPPER);
@@ -147,6 +157,7 @@ impl ExportParser for Record {
         state: &mut dyn ExportState,
     ) -> Result<(), String> {
         match &mut self.body {
+            Body::Markdown(export) => export.section(&self.place.session, bytes, sink),
             Body::History(history) => history.entry(bytes, sink, state),
             Body::Calls(calls) => calls.call(bytes, sink, state),
             Body::Unread | Body::Submission => {
