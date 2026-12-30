@@ -1,0 +1,22 @@
+{
+  "sessions": [
+    {
+      "id": "codex:019b8d99-6900-7000-8000-0000000000a1",
+      "kind": "main",
+      "messages": []
+    }
+  ],
+  "events": [
+    {
+      "session": "codex:019b8d99-6900-7000-8000-0000000000a1",
+      "kind": "cloud_snapshot",
+      "at": "2026-12-20T10:00:00Z"
+    }
+  ],
+  "counts": {
+    "records": 1,
+    "used": {
+      "cloud_snapshot": 1
+    }
+  }
+}
