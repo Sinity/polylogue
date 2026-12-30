@@ -645,11 +645,13 @@ fn continuous_foreground_bounds_history_and_every_other_wait() {
     let mut longest = [0; 6];
     let mut history = 0;
     let mut gap = 0;
+    let mut trace = Vec::new();
     for part in 1..=500 {
         let Ask::Run(held) = policy.ask() else {
             panic!("a free worker could take any task");
         };
         let id = policy.ended(held);
+        trace.push(id);
         if id >= 4 {
             gap = gap.max(part - history);
             history = part;
@@ -662,6 +664,31 @@ fn continuous_foreground_bounds_history_and_every_other_wait() {
     }
     eprintln!("500 dispatches, longest history gap {gap}, longest waits by task {longest:?}");
     assert!(gap <= 5 && 500 - history < 5);
+    // With both queues continuously eligible, count actual choices and
+    // verify FIFO across the two different history reservations.
+    for (cycle, choices) in trace.chunks_exact(5).enumerate() {
+        assert!(choices[..4].iter().all(|id| *id < 4), "{choices:?}");
+        assert_eq!(choices[4], 4 + cycle % 2, "{choices:?}");
+    }
+    // Stop supplying foreground work. History gets every free turn,
+    // including the ones that were spent on foreground work above.
+    let mut drained = 0;
+    let mut history_only = 0;
+    for _ in 0..20 {
+        let Ask::Run(held) = policy.ask() else {
+            panic!("work still available")
+        };
+        let id = policy.ended(held);
+        if id < 4 {
+            drained += 1;
+        } else {
+            policy.arrive(id, shapes[id]).unwrap();
+            if drained == 4 {
+                history_only += 1;
+            }
+        }
+    }
+    assert!(history_only >= 15);
     for (id, wait) in longest.into_iter().enumerate() {
         let bound = if id >= 4 { 10 } else { 20 };
         assert!(wait <= bound && 500 - last[id] < bound, "{id}: {wait}");

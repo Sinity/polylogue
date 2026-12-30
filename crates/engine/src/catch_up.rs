@@ -215,6 +215,36 @@ impl CatchUp {
             self.read_later(input.clone(), Found::Wanted(self.wanted));
         }
         self.wants.push(Wanted { want, inputs });
+        self.take_requested();
+    }
+
+    /// The request and the list can arrive in either order. Transfer an
+    /// unplanned file to the reader once, preserving its earliest wait.
+    /// Leaving it on the list would report a wait even after publication.
+    fn take_requested(&mut self) {
+        let Walk::Listed {
+            left, since, stage, ..
+        } = &mut self.walk
+        else {
+            return;
+        };
+        if self.wants.is_empty() {
+            return;
+        }
+        let before = left.len();
+        left.retain(|input| {
+            let Some(work) = self.inputs.get_mut(input) else {
+                return true;
+            };
+            if !matches!(work.after, Some(Found::Wanted(_))) {
+                return true;
+            }
+            work.since = Some(work.since.map_or(*since, |at| at.min(*since)));
+            false
+        });
+        if left.len() < before {
+            stage.add((before - left.len()) as u64);
+        }
     }
 
     /// Answers the readers whose inputs are parsed. Inputs nobody waits for
@@ -469,6 +499,7 @@ impl CatchUp {
             stage,
             reached: None,
         };
+        self.take_requested();
         Ok(())
     }
 

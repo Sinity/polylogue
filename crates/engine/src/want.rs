@@ -49,14 +49,14 @@ impl Want {
     }
 }
 
-/// The pending inputs of `session` and its parents, each with whether it
+/// The pending inputs of the named sessions and their parents, each with whether it
 /// holds bytes never read. A just-read child may identify a parent that was
 /// not known at the previous snapshot, so ask again after a publication.
-pub fn missing(
+pub fn missing<'a>(
     reader: &Reader<'_>,
-    session: &SessionId,
+    sessions: impl IntoIterator<Item = &'a SessionId>,
 ) -> polylogue_store::Result<BTreeMap<String, bool>> {
-    reader.pending_for_session(&crate::parser_contracts(), session)
+    reader.pending_for_sessions(&crate::parser_contracts(), sessions)
 }
 
 /// On a failed read, give the caller the same ranges the parser would
@@ -65,10 +65,7 @@ pub fn pending_ranges<'a>(
     reader: &Reader<'_>,
     sessions: impl Iterator<Item = &'a SessionId>,
 ) -> polylogue_store::Result<Vec<polylogue_store::PendingChain>> {
-    let mut files = BTreeMap::new();
-    for session in sessions {
-        files.extend(missing(reader, session)?);
-    }
+    let files = missing(reader, sessions)?;
     let inputs: Vec<_> = files.keys().map(String::as_str).collect();
     reader.pending_chains_for(&inputs, crate::parser_versions())
 }
