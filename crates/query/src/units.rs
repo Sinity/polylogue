@@ -126,38 +126,17 @@ macro_rules! words {
     };
 }
 
-macro_rules! unit_specs {
-    ($(
-        $unit:ident $name:literal {
-            in_session: $in_session:literal,
-            main_time: $main_time:expr,
-            identity: [$(($term:literal, $identity:literal),)*],
-            tie_breakers: [$($tie:literal),*],
-            order_by_identity: $by_identity:literal,
-            columns: [$(($column:literal, $kind:ident, $expression:expr $(,)?),)*],
-            words: $words:ident $(($($search:tt)*))?,
-            relations: [$(($prefix:literal, $target:ident, $via:expr $(,)?),)*],
-            store: { $($member:ident : $value:expr,)* },
-        },
-    )*) => {
+macro_rules! query_units {
+    ($($unit:ident $query:tt $store:tt)*) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
         #[serde(rename_all = "snake_case")]
         pub enum Unit { $($unit,)* }
 
-        pub static UNITS: &[UnitSpec] = &[$(UnitSpec {
-            unit: Unit::$unit,
-            name: $name,
-            in_session: $in_session,
-            main_time: $main_time,
-            identity: &[$($term,)*],
-            columns: &[$(ColumnSpec { name: $column, kind: ColKind::$kind },)*],
-            words: words!($words $(($($search)*))?),
-            relations: &[$(Relation { prefix: $prefix, target: Unit::$target },)*],
-        },)*];
+        pub static UNITS: &[UnitSpec] = &[$(UnitSpec $query,)*];
     };
 }
 
-crate::polylogue_unit_declarations!(unit_specs);
+crate::polylogue_unit_declarations!(query_units);
 
 pub fn spec(unit: Unit) -> &'static UnitSpec {
     &UNITS[unit as usize]

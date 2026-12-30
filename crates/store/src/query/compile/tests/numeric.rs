@@ -573,6 +573,7 @@ const WITHOUT_A_VALUE: &[(&str, &str)] = &[
 const OWN_VALUE: &[(&str, &str)] = &[
     ("tool_calls", "path tool"),
     ("files", "path"),
+    ("drift", "path"),
     ("slots", "parent root"),
     ("alternates", "root"),
     ("pages", "root"),
