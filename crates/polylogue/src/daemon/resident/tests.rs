@@ -102,6 +102,7 @@ fn steps_after_a_commit(old: u32) -> u64 {
     snapshot();
     let limit = ReadLimit::without_deadline(Default::default()).with_statement_costs();
     limit.scope(snapshot);
+    assert!(resident(daemon).budget_bytes > 0);
     limit.statement_steps()
 }
 
