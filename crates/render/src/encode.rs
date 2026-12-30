@@ -24,6 +24,8 @@ pub struct EncodeOptions<'a> {
     /// Structured JSON needs no transport rendering.
     pub commands: Option<&'a command_surface::OperationDeclarations>,
     pub via: command_surface::Via,
+    /// The other files of the export this one belongs to.
+    pub files: Option<&'a html::SessionFiles>,
 }
 impl std::fmt::Debug for EncodeOptions<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -33,6 +35,7 @@ impl std::fmt::Debug for EncodeOptions<'_> {
             .field("model_facing", &self.model_facing)
             .field("commands", &self.commands.is_some())
             .field("via", &self.via)
+            .field("files", &self.files.map(std::collections::BTreeMap::len))
             .finish()
     }
 }
@@ -44,6 +47,7 @@ impl Default for EncodeOptions<'_> {
             model_facing: false,
             commands: None,
             via: command_surface::Via::Cli,
+            files: None,
         }
     }
 }
@@ -55,9 +59,11 @@ pub struct Encoder<'a, W: Write> {
     options: EncodeOptions<'a>,
     first: bool,
     messages: crate::csv::Messages,
-    export: html::Export,
+    export: html::Export<'a>,
     citations: u64,
     cited_message: Option<polylogue_model::MessageId>,
+    /// The block the reading marked last: what a search matched.
+    marked: Option<Source>,
     /// Clock times print in this zone; UTC when the header names none.
     zone: jiff::tz::TimeZone,
     days: Days,
@@ -65,13 +71,20 @@ pub struct Encoder<'a, W: Write> {
     working_copy: bool,
 }
 impl<'a, W: Write> Encoder<'a, W> {
-    /// A ready call as the command the reader runs.
+    /// A ready call as the command the reader runs, linked to the file of a
+    /// Markdown export that holds what it reads.
     fn call_text(&self, call: &ReadyCall) -> io::Result<String> {
         let commands = self.options.commands.ok_or_else(|| {
             io::Error::other("rendering a ready call requires operation declarations")
         })?;
-        crate::commands::follow_up(commands, self.options.via, &call.request)
-            .map_err(io::Error::other)
+        let command = crate::commands::follow_up(commands, self.options.via, &call.request)
+            .map_err(io::Error::other)?;
+        Ok(match self.export.link(call) {
+            Some(url) if self.format == Format::Markdown && !command.contains(['`', '\n']) => {
+                format!("[`{command}`]({url})")
+            }
+            _ => command,
+        })
     }
 
     fn fragment(
@@ -89,6 +102,7 @@ impl<'a, W: Write> Encoder<'a, W> {
             export: Default::default(),
             citations: 0,
             cited_message: None,
+            marked: None,
             zone,
             days: Days::default(),
             working_copy: false,
@@ -105,6 +119,7 @@ impl<'a, W: Write> Encoder<'a, W> {
         if format == Format::Html && options.standalone_html {
             encoder.export = html::Export::from_header(header);
         }
+        encoder.export.files = options.files;
         // Model-facing reads keep the archive notice and the reading
         // form; a working copy is the file and nothing else.
         encoder.working_copy = format == Format::Markdown
@@ -241,6 +256,12 @@ impl<'a, W: Write> Encoder<'a, W> {
                 // a new occurrence even when the previous ID is identical.
                 if matches!(item.kind, ItemKind::MessageHeader { .. }) {
                     self.cited_message = None;
+                } else if let ItemKind::Indicator {
+                    indicator: IndicatorKind::Selected,
+                    ..
+                } = item.kind
+                {
+                    self.marked = Some(item.source.clone());
                 } else if let ItemKind::Text { text } = &item.kind
                     && !text.is_empty()
                     && let Some(start) = item.source.text_start
@@ -261,6 +282,11 @@ impl<'a, W: Write> Encoder<'a, W> {
                         start + text.len() as u64,
                         polylogue_model::BlobHash::of(text.as_bytes())
                     )?;
+                    if self.marked.as_ref().is_some_and(|marked| {
+                        (marked.message.as_ref(), marked.block) == (Some(message), Some(block))
+                    }) {
+                        write!(self.out, " (selected)")?;
+                    }
                 }
             }
             Format::Jsonl => {

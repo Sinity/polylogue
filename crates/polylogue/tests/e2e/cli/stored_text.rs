@@ -985,18 +985,27 @@ fn citations_keep_each_hits_spans_together_and_leave_out_unmatched_messages() {
             source_record("u3", "user", json!("thimble")),
         ],
         |fixture, _| {
-            let cite = |selection| {
+            let cite = |selection: &str| {
                 let out = cli(fixture, &[selection, "read", "--format", "citation"]);
                 assert!(out.status.success(), "{out:?}");
                 String::from_utf8(out.stdout).unwrap()
             };
-            let expected = format!(
-                "[^1]: \"needle λ\" <span:block:claude-code:u1#0#b=0-9> b3:{} \"second\\nline\" <span:block:claude-code:u1#1#b=0-11> b3:{}\n",
-                polylogue_model::BlobHash::of("needle λ".as_bytes()),
-                polylogue_model::BlobHash::of(b"second\nline"),
-            );
-            assert_eq!(cite("needle"), expected);
-            assert_eq!(cite("messages where needle"), expected);
+            // The quotation of the block that matched says so.
+            let expected = |first: &str, second: &str| {
+                format!(
+                    "[^1]: \"needle λ\" <span:block:claude-code:u1#0#b=0-9> b3:{}{first} \"second\\nline\" <span:block:claude-code:u1#1#b=0-11> b3:{}{second}\n",
+                    polylogue_model::BlobHash::of("needle λ".as_bytes()),
+                    polylogue_model::BlobHash::of(b"second\nline"),
+                )
+            };
+            for (word, first, second) in
+                [("needle", " (selected)", ""), ("second", "", " (selected)")]
+            {
+                let expected = expected(first, second);
+                assert_eq!(cite(word), expected);
+                assert_eq!(cite(&format!("messages where {word}")), expected);
+            }
+            let expected = expected("", "");
             let all = cite("session:claude-code:stored");
             assert!(all.starts_with(&expected), "{all}");
             assert_eq!(all.lines().count(), 3);

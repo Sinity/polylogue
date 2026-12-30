@@ -511,13 +511,37 @@ impl<'a, 'pool> Walk<'a, 'pool, '_, '_> {
         };
         let options = &mut request.options;
         let mut from_hit = false;
-        if let Some(Reference::Message(hit)) = &row.hit
-            && let hit = self.reader.canonical_message_id(hit)?
+        // Saved selections name the message of a hit without its block.
+        let (hit, block) = match &row.hit {
+            Some(Reference::Message(hit)) => (Some(hit), None),
+            Some(Reference::Block { message, n }) => (Some(message), Some(*n)),
+            _ => (None, None),
+        };
+        let hit = match hit {
+            Some(hit) if options.view != View::Context => {
+                let hit = self.reader.canonical_message_id(hit)?;
+                (self.reader.message_session(&hit)?.as_ref() == Some(&scope.session)).then_some(hit)
+            }
+            _ => None,
+        };
+        // The reading marks the block that matched, as one selected by name.
+        if let (Some(hit), Some(n)) = (&hit, block)
+            && scope.selected.is_empty()
+            && scope
+                .range
+                .as_ref()
+                .is_none_or(|(first, last)| first == hit && last == hit)
+        {
+            let block = Reference::Block {
+                message: hit.clone(),
+                n,
+            };
+            scope.selected.extend(self.reader.reading_item(&block)?);
+        }
+        if let Some(hit) = hit
             && scope.range.is_none()
             && options.first.is_none()
             && options.last.is_none()
-            && options.view != View::Context
-            && self.reader.message_session(&hit)?.as_ref() == Some(&scope.session)
         {
             // A transcript continues from the listed hit. A citation of it
             // names just that message, unless the caller asked for a range.

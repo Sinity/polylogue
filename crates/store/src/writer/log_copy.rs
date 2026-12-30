@@ -136,7 +136,7 @@ fn run(conn: &Connection, started: &Receiver<bool>, queue: &WriterQueue) {
         };
         crate::fault::check("index.log_copy", "").ok();
         last_copy = Some(Instant::now());
-        match copy(conn, wait) {
+        match copy(conn, wait).and_then(|copied| sync(conn).map(|()| copied)) {
             Ok(copied) => done.copied = Some(copied),
             // A failed copy loses nothing: the log stays for the next one.
             Err(error) => {
@@ -156,7 +156,7 @@ pub(super) const ALL_HELD: Duration = Duration::from_millis(500);
 
 /// The longest a write somebody waits for is held for the log at a time. The
 /// copy it is held for has little to write: what came in during the copy
-/// before. A drive that needs longer than this for that lets the log grow
+/// before, since that one was synced ([`sync`]). A drive that needs longer than this for that lets the log grow
 /// until a copy is faster or the writes pause, which is better than an answer
 /// that takes longer still.
 pub(super) const ALL_HELD_MOST: Duration = Duration::from_secs(4);
@@ -319,6 +319,40 @@ pub(super) fn copy(conn: &Connection, wait: Duration) -> Result<Copied> {
         }
         waited_for_reader = true;
         std::thread::sleep(left.min(RETRY));
+    }
+}
+
+/// Writes what copies left in the page cache to the drive. SQLite does that
+/// at the end of a copy, but only if nothing was committed since it began:
+/// the first copy that no commit overtook would otherwise have to write out
+/// everything that all the overtaken ones before it copied, and it is the one
+/// that holds every write.
+#[allow(unsafe_code)]
+fn sync(conn: &Connection) -> Result<()> {
+    use rusqlite::ffi;
+    let mut file: *mut ffi::sqlite3_file = std::ptr::null_mut();
+    // SAFETY: the handle is this live connection's, which only this thread
+    // uses. The file control stores one pointer, to the open database file
+    // the connection keeps, and that file's methods live as long as it. A
+    // descriptor of our own would drop SQLite's locks when it is closed.
+    let rc = unsafe {
+        let rc = ffi::sqlite3_file_control(
+            conn.handle(),
+            c"main".as_ptr(),
+            ffi::SQLITE_FCNTL_FILE_POINTER,
+            (&raw mut file).cast(),
+        );
+        match file.as_ref().and_then(|file| file.pMethods.as_ref()) {
+            Some(methods) if rc == ffi::SQLITE_OK => methods
+                .xSync
+                .map_or(ffi::SQLITE_OK, |sync| sync(file, ffi::SQLITE_SYNC_NORMAL)),
+            _ => rc,
+        }
+    };
+    if rc == ffi::SQLITE_OK {
+        Ok(())
+    } else {
+        Err(rusqlite::Error::SqliteFailure(ffi::Error::new(rc), None).into())
     }
 }
 

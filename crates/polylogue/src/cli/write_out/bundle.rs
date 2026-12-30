@@ -35,6 +35,8 @@ pub struct Bundle {
     header: ReadHeader,
     manifest: Manifest,
     items: ExportItems,
+    /// Where a rendered bundle writes each of its sessions.
+    session_files: polylogue_render::html::SessionFiles,
     received: Counts,
     failed: bool,
     frames: u64,
@@ -93,6 +95,7 @@ impl Bundle {
             header,
             manifest,
             items,
+            session_files: Default::default(),
             received: Counts::default(),
             failed: false,
             frames: 0,
@@ -276,7 +279,7 @@ impl Bundle {
     /// `records.jsonl` is written in the same pass.
     fn write_blob_members(&mut self, inventory: &mut File) -> Staged<Counts> {
         let mut counts = Counts::default();
-        let mut records = if matches!(self.manifest.flags.format, Format::Markdown | Format::Html) {
+        let mut records = if rendered_as(self.manifest.flags.format).is_some() {
             Some(File::create(self.staging.join("records.jsonl"))?)
         } else {
             None
@@ -285,6 +288,14 @@ impl Bundle {
         while let Some(item) = self.next()? {
             if let Some(record) = item.record() {
                 counts.count_output(record)?;
+                if let (Record::Session(_), Some(id)) = (record, session_id(record))
+                    && let Some(extension) = rendered_as(self.manifest.flags.format)
+                {
+                    // Each file is in the folder of its origin.
+                    let url = file_url(&format!("{}.{extension}", session_path(id)));
+                    self.session_files
+                        .insert(format!("session:{id}"), format!("../{url}"));
+                }
                 if let Some(records) = &mut records {
                     line(records, record)?;
                 }
@@ -351,6 +362,7 @@ impl Bundle {
         } else {
             None
         };
+        let files = std::mem::take(&mut self.session_files);
         let mut pending = self.next()?;
         while let Some(first) = pending {
             if format == Format::Json && first.record().is_none() {
@@ -375,6 +387,7 @@ impl Bundle {
                     polylogue_render::EncodeOptions {
                         commands: Some(crate::commands::declarations()),
                         standalone_html: true,
+                        files: Some(&files),
                         ..Default::default()
                     },
                     &mut file,
@@ -391,10 +404,11 @@ impl Bundle {
                     counts: Default::default(),
                     ..footer.clone()
                 })?;
+                let url = file_url(&path);
                 if html {
-                    writeln!(index, "<li><a href=\"{path}\">{path}</a></li>")?;
+                    writeln!(index, "<li><a href=\"{url}\">{path}</a></li>")?;
                 } else {
-                    writeln!(index, "- [{path}]({path})")?;
+                    writeln!(index, "- [{path}]({url})")?;
                 }
                 (MemberKind::Rendered, Some(header.target))
             } else {
@@ -623,6 +637,22 @@ fn session_path(id: &SessionId) -> String {
         origin.to_owned()
     };
     format!("{origin}/{name}")
+}
+/// The extension of a rendered bundle's files.
+fn rendered_as(format: Format) -> Option<&'static str> {
+    match format {
+        Format::Markdown => Some("md"),
+        Format::Html => Some("html"),
+        Format::Json | Format::Jsonl => None,
+    }
+}
+/// A member's path as a URL: a file name can itself hold escapes.
+fn file_url(path: &str) -> String {
+    let names: Vec<_> = path
+        .split('/')
+        .map(web_shell::encode_url_component)
+        .collect();
+    names.join("/")
 }
 fn describe(root: &Path, path: &str) -> Staged<FileDescriptor> {
     let (hash, size) = BlobHash::of_reader(File::open(root.join(path))?)?;

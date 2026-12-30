@@ -91,6 +91,30 @@ fn the_copy_takes_what_no_reader_holds_and_never_holds_the_writer() {
     assert_eq!(log_size(&dir), 0);
 }
 
+/// The sync goes through SQLite's own open file. It needs no lock, so an open
+/// write and a reader go on, and neither loses the locks it holds.
+#[test]
+fn a_sync_leaves_the_locks_of_a_writer_and_a_reader_alone() {
+    let (dir, writer, reader, copier) = connections();
+    write(&writer, 50);
+    reader
+        .execute_batch("BEGIN; SELECT count(*) FROM t;")
+        .unwrap();
+    writer
+        .execute_batch("BEGIN IMMEDIATE; INSERT INTO t VALUES (zeroblob(100));")
+        .unwrap();
+    copy(&copier, Duration::ZERO).unwrap();
+    super::sync(&copier).unwrap();
+    let other = Connection::open(dir.path().join("index.db")).unwrap();
+    other.busy_timeout(Duration::ZERO).unwrap();
+    assert!(other.execute_batch("BEGIN IMMEDIATE").is_err());
+    writer.execute_batch("COMMIT").unwrap();
+    assert!(!super::truncate_copied(&other).unwrap());
+    reader.execute_batch("COMMIT").unwrap();
+    copy(&copier, Duration::ZERO).unwrap();
+    assert!(super::truncate_copied(&writer).unwrap());
+}
+
 /// A reader on the latest state of the log lets the copy take the whole log
 /// but keeps the writer from truncating it; the log stays in place,
 /// readable, and is truncated once that reader has gone.

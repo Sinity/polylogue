@@ -1202,7 +1202,8 @@ pub fn snippets(
     });
     let mut supply = |row: &mut Value, index: usize, snippet: crate::search::Snippet| {
         if let Ok(message) = polylogue_model::MessageId::parse(&snippet.message) {
-            hits.insert(index, polylogue_model::Reference::Message(message));
+            let n = snippet.block;
+            hits.insert(index, polylogue_model::Reference::Block { message, n });
         }
         row["snippet"] = serde_json::to_value(snippet).unwrap_or(Value::Null);
     };
