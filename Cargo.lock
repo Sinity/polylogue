@@ -2359,6 +2359,7 @@ dependencies = [
  "flate2",
  "git-identity",
  "hashed-blobs",
+ "hashlink",
  "hex",
  "jiff",
  "libc",

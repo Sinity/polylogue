@@ -225,7 +225,9 @@ impl Engine {
             return Ok(());
         }
         let writer = self.writer.sender();
-        if !writer.has_unfinished_replacement()? {
+        let unparsed = if writer.has_unfinished_replacement()? {
+            self.unparsed_for_share()
+        } else {
             if self.catch_up.walked() {
                 self.backlog_judged = true;
                 return Ok(());
@@ -250,9 +252,10 @@ impl Engine {
                 );
                 return Ok(());
             }
-        }
+            unparsed
+        };
         self.backlog_judged = true;
-        self.start_new_index(None, None);
+        self.start_new_index(None, None, unparsed);
         Ok(())
     }
 
@@ -267,18 +270,20 @@ impl Engine {
                 .ok();
             return;
         }
-        self.start_new_index(parent, Some(reply));
+        self.start_new_index(parent, Some(reply), self.unparsed_for_share());
     }
 
-    fn start_new_index(&mut self, parent: Parent, reply: Option<Reply>) {
-        let sender = self.writer.sender();
-        let root = self.archive.root.clone();
+    fn unparsed_for_share(&self) -> u64 {
         // Unknown totals give the serving index no share; the list waits.
-        let unparsed = self
-            .reads
+        self.reads
             .reader()
             .and_then(|reader| reader.unparsed_bytes())
-            .map_or(0, |(_, unparsed)| unparsed);
+            .map_or(0, |(_, unparsed)| unparsed)
+    }
+
+    fn start_new_index(&mut self, parent: Parent, reply: Option<Reply>, unparsed: u64) {
+        let sender = self.writer.sender();
+        let root = self.archive.root.clone();
         let started = background(self.catch_up.wake.clone(), move || {
             let writer = sender.start_replacement()?;
             polylogue_store::fault::check("index.new.before_reading", &root.to_string_lossy())?;

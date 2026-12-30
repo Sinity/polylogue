@@ -583,6 +583,34 @@ fn open_old_session(request_first: bool) {
     assert_eq!(engine.catch_up.waits_longest(), None);
 }
 
+#[test]
+fn a_commit_takes_its_place_out_of_a_held_list_in_either_order() {
+    for commit_first in [false, true] {
+        let home = ClaudeHome::new();
+        let (mut engine, _lock) = crate::import::tests::engine_with_workers(&home, 1 << 20, 1);
+        engine.capture_line(&home, "changed", "once", 1);
+        let input = engine.capture.locations[&home.file("changed.jsonl")]
+            .input_id
+            .clone();
+        let catch = &mut engine.catch_up;
+        catch.walk_again();
+        catch.share_list(Some(0));
+        if !commit_first {
+            catch.begin_walk().unwrap();
+        }
+        let first = catch.waits_longest();
+        catch.judge([input.clone()]);
+        let since = first.unwrap_or_else(|| catch.waits_longest().unwrap()).0;
+        catch.begin_walk().unwrap();
+        catch.judge([input]);
+        assert_eq!(catch.waits_longest(), Some((since, "new")));
+        assert!(matches!(&catch.walk, Walk::Listed { left, .. } if left.is_empty()));
+        engine.run_until_idle().unwrap();
+        assert_eq!(home.texts("changed"), ["once"]);
+        assert_eq!(engine.catch_up.waits_longest(), None);
+    }
+}
+
 /// A wait counts from the list or the first request, whatever becomes of the
 /// input's place, and is over once its rows are read.
 #[test]
