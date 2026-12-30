@@ -404,5 +404,27 @@ fn of_two_edits_to_one_page_revision_the_first_is_kept_and_restored() {
     let (root, current, _) = page(&conn);
     assert_eq!(root, "page");
     assert_eq!(current.key.as_deref(), Some(winner.as_str()));
-    assert_eq!(page(&copy), page(&conn));
+    assert_eq!(current.author, Author::Operator);
+    assert_eq!(current.via, Channel::Cli);
+    assert_eq!(current.machine, "synthetic-machine");
+    let before = page(&conn);
+    assert_eq!(page(&copy), before);
+    drop(conn);
+
+    let instance = |world: &WriterArchive| {
+        let index = crate::archive::open_read(&world.archive.paths.index_db()).unwrap();
+        crate::meta_get(&index, "index_instance").unwrap().unwrap()
+    };
+    let original = instance(&world);
+    let reopened = crate::fixture::arrivals::reopen_with_changed_rule(world, "parse");
+    assert_ne!(instance(&reopened), original);
+    let again = reopened
+        .writer
+        .archive()
+        .user(operator_request(winner.clone(), rename("page", &winner)))
+        .unwrap();
+    assert!(again.repeat);
+    assert_eq!(again.id, winner);
+    let fresh = crate::authored_records::test_db::writer(&reopened.archive.paths);
+    assert_eq!(page(&fresh), before);
 }

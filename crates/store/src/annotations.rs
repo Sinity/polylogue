@@ -376,10 +376,13 @@ pub(crate) fn apply_revisions(
             }
             continue;
         }
-        let record = header(&annotation);
-        let slots = slots_of(&annotation)?;
-        insert(conn, &annotation, &record, &slots, counter)?;
-        written.push(record);
+        let record = authored::Record {
+            header: header(&annotation),
+            slots: slots_of(&annotation)?,
+            body: annotation,
+        };
+        insert(conn, &record, counter)?;
+        written.push(record.header);
     }
     let mut stored = StoredLinks::new(conn)?;
     for record in &written {
@@ -468,12 +471,11 @@ fn check_revision_links(conn: &Connection, record: &authored::Header) -> Result<
 /// Inserts one fact, its links and its slots; the caller recomputes current revisions.
 fn insert(
     conn: &Connection,
-    annotation: &AnnotationFact,
-    record: &authored::Header,
-    slots: &[UniqueSlot],
+    record: &authored::Record<AnnotationFact>,
     counter: i64,
 ) -> Result<()> {
-    check_revision_links(conn, record)?;
+    let annotation = &record.body;
+    check_revision_links(conn, &record.header)?;
     pages::check_arriving(conn, annotation)?;
     conn.execute("INSERT INTO authored.annotation(id,root,kind,key,value,author,via,machine,created_at,valid_until,commit_number) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)", params![
         annotation.id, annotation.root, annotation.kind.as_str(), annotation.key,
@@ -494,7 +496,7 @@ fn insert(
             ],
         )?;
     }
-    for slot in slots {
+    for slot in &record.slots {
         conn.execute(
             "INSERT OR IGNORE INTO authored.annotation_key(key_hash,id) VALUES(?1,?2)",
             params![slot.digest().as_slice(), annotation.id],
