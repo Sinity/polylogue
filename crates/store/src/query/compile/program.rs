@@ -654,11 +654,11 @@ impl<'a> Compiler<'a> {
         {
             self.current_fields = Some(cols.iter().map(|row| row.field.clone()).collect());
         }
-        // An attachment slot exists only while its block is expanded.
-        // Project it then. Hydrating by its composite key would have to
-        // resolve unrelated files again for each selected slot.
-        let keyed =
-            parts.purpose.answer && parts.measure.is_none() && scope.unit != Unit::Attachments;
+        // Project expanded rows once. Hydrating each key separately would
+        // expand unrelated slots or re-read the entire drift report.
+        let keyed = parts.purpose.answer
+            && parts.measure.is_none()
+            && !matches!(scope.unit, Unit::Attachments | Unit::Pastes | Unit::Drift);
         if ranking.is_some() {
             columns.push(RelationColumn::plain("rank", ColKind::Number, "_rank"));
         }

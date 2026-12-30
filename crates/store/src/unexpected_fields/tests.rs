@@ -425,3 +425,38 @@ fn held_fields_without_their_declaration_are_stored_data_damage() {
         ))
     });
 }
+
+#[test]
+fn drift_unit_matches_schema_unread() {
+    let archive = WriterArchive::new();
+    for input in ["a", "other"] {
+        let mut seen = records(input, 0, 1);
+        seen.fields = vec![field("/new", JsonType::Object, 1)];
+        write(&archive, seen);
+    }
+    with_reader(&archive, |reader| {
+        let opts = crate::fixture::options::query_options(
+            "2026-10-29T12:00:00Z",
+            "Etc/UTC",
+            0,
+            &["claude-code", "codex"],
+        );
+        let report = reader.unexpected_fields(None).unwrap();
+        let query = crate::query::compile("drift", &opts).unwrap();
+        let rows = reader.query_rows(&query).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), report.drift.len());
+        for item in report.drift {
+            let row = rows
+                .iter()
+                .find(|r| r["origin"] == item.field.format)
+                .unwrap();
+            assert_eq!(row["path"], item.field.path);
+            assert_eq!(row["kind"], serde_json::json!(item.kind));
+            assert_eq!(row["coverage"], serde_json::json!(item.coverage));
+            assert_eq!(row["reason"], serde_json::json!(item.reason));
+        }
+        let query = crate::query::compile("drift where origin:codex kind:new_path", &opts).unwrap();
+        assert_eq!(reader.query_rows(&query).unwrap().len(), 1);
+    });
+}

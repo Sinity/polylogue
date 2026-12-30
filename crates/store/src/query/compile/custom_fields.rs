@@ -489,7 +489,7 @@ pub(crate) fn seen_by(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<Stri
         Unit::Messages | Unit::Blocks | Unit::Attachments | Unit::ToolCalls => {
             format!("{} < {end}", fields::first_seen_of(&a.m))
         }
-        Unit::Events => format!("{} < {end}", fields::event_first_seen(a)),
+        Unit::Events | Unit::Pastes => format!("{} < {end}", fields::event_first_seen(a)),
         Unit::Annotations => {
             if !c.annotation_cutoffs.contains(&end) {
                 c.annotation_cutoffs.push(end);

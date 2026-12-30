@@ -881,7 +881,6 @@ Each law is a property with a test on the Morrow archive through the real daemon
 
 | Unit | Rows |
 |---|---|
-| `pastes` | paste spans: content hash, source of the span, state, message and session; `group by hash` gives repeats |
 | `commits` | commit and pull-request links |
 
 - **Counts and content fields** include `since_session:<ref>`.
@@ -1034,7 +1033,7 @@ Deliveries and delegations together are the context-transfer edges between sessi
 
 ### Pastes
 
-- Paste spans come from transcript markers, `history.jsonl` `pastedContents` (exact text or a hash only), `UserPromptSubmit` hook payloads, and `paste-cache/*.txt` bodies for hash-only references. They are never found by pattern-matching text.
+- The [pastes query](query.md#units-and-fields) lists recorded prompt history entries. Linking a slot to a message span would require evidence from transcript markers, `UserPromptSubmit` hook payloads or `paste-cache/*.txt` bodies for hash-only references. Matching text alone does not establish that link.
 - Each span has a boundary state: `exact`, `projected`, `whole_message_fallback` or `hash_only`.
 - Polylogue owns the span; in primary mode Sinex owns the join between a clipboard event and a paste.
 

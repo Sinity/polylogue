@@ -563,16 +563,18 @@ fn stage_counts_are_refused_with_the_reason() {
 fn an_unbuilt_unit_name_is_refused_instead_of_searched() {
     assert_eq!(parsed(&["prices"]).first, FirstWord::Unit);
     assert_eq!(parsed(&["attachments"]).first, FirstWord::Unit);
-    for unit in ["pastes", "commits"] {
-        let error = refused(&[unit]);
-        assert_eq!(error.code, Code::NotBuilt, "{unit}");
-        assert!(error.candidates.iter().any(|name| name == "sessions"));
-        assert_eq!(
-            error.message,
-            polylogue_query::parse(unit).unwrap_err().to_string()
-        );
-        assert_eq!(error.try_line, Some(format!("polylogue '\"{unit}\"'")));
+    for unit in ["pastes", "drift"] {
+        assert_eq!(parsed(&[unit]).first, FirstWord::Unit);
     }
+    let unit = "commits";
+    let error = refused(&[unit]);
+    assert_eq!(error.code, Code::NotBuilt, "{unit}");
+    assert!(error.candidates.iter().any(|name| name == "sessions"));
+    assert_eq!(
+        error.message,
+        polylogue_query::parse(unit).unwrap_err().to_string()
+    );
+    assert_eq!(error.try_line, Some(format!("polylogue '\"{unit}\"'")));
     assert_eq!(parsed(&["\"pastes\""]).first, FirstWord::QueryText);
 }
 

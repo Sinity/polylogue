@@ -226,7 +226,7 @@ impl crate::Reader<'_> {
     }
 }
 
-fn read(conn: &Connection, origin: Option<&str>) -> Result<Report> {
+pub(crate) fn read(conn: &Connection, origin: Option<&str>) -> Result<Report> {
     let (groups, chains) = chains(conn, origin)?;
     let latest = |chain: &ChainRead| chain.parsed.commit == groups[chain.group].last.commit;
     let mut unexpected = unexpected(conn, origin, &chains)?;

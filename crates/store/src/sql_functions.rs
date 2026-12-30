@@ -10,6 +10,8 @@
 //! - `pl_content(group_body, start, length)`: the same piece as bytes;
 //! - `pl_has_attachments(block_body)`: whether the stored block carries
 //!   any [attachments](polylogue_model::Block::attachments);
+//! - `pl_pastes(data)`: text entries in a recorded prompt history event;
+//! - `pl_drift()`: format changes from the current parse report;
 //! - `pl_attachments(message, position)`: the current file slots in one original block;
 //! - `pl_group_body(body, at, length)`: a content group's bytes, from its
 //!   row or from the index's content file
@@ -130,6 +132,46 @@ fn composed_keys(ctx: &Context<'_>) -> rusqlite::Result<Option<String>> {
     }
 }
 
+/// Keep the provider's entry keys, even when two slots have the same
+/// bytes. A cache key alone cannot attest to the bytes of a known paste.
+fn pastes(ctx: &Context<'_>) -> rusqlite::Result<Option<String>> {
+    let Some(data) = ctx.get::<Option<String>>(0)? else {
+        return Ok(None);
+    };
+    let value: serde_json::Value = serde_json::from_str(&data)
+        .map_err(|error| rusqlite::Error::UserFunctionError(Box::new(error)))?;
+    let Some(entries) = value["pastedContents"].as_object() else {
+        return Ok(None);
+    };
+    let mut rows = serde_json::Map::new();
+    for (slot, entry) in entries {
+        if entry["type"] != "text" || slot.is_empty() {
+            continue;
+        }
+        let row = if let Some(text) = entry["content"].as_str() {
+            let hash = polylogue_model::BlobHash::of(text.as_bytes());
+            serde_json::json!({"state": "exact", "hash": format!("blake3:{hash}"), "text": text})
+        } else if let Some(key) = entry["contentHash"].as_str().filter(|s| !s.is_empty()) {
+            serde_json::json!({"state": "hash_only", "hash": format!("claude-code:{key}")})
+        } else {
+            continue;
+        };
+        rows.insert(slot.clone(), row);
+    }
+    Ok(Some(serde_json::Value::Object(rows).to_string()))
+}
+
+#[allow(unsafe_code)]
+fn drift(ctx: &Context<'_>) -> rusqlite::Result<String> {
+    // SAFETY: only synchronous SELECTs on the calling thread, confined to
+    // this callback so the report reads the query's pinned transaction.
+    let conn = unsafe { ctx.get_connection()? };
+    let report =
+        crate::unexpected_fields::read(&conn, None).map_err(crate::cancellation::function_error)?;
+    serde_json::to_string(&report.drift)
+        .map_err(|error| rusqlite::Error::UserFunctionError(Box::new(error)))
+}
+
 pub fn register(conn: &Connection) -> rusqlite::Result<()> {
     register_with_prices(conn, std::sync::Arc::new(crate::archive::Prices::builtin()))
 }
@@ -140,6 +182,8 @@ pub(crate) fn register_with_prices(
 ) -> rusqlite::Result<()> {
     temporal::register(conn)?;
     register_index(conn)?;
+    conn.create_scalar_function("pl_pastes", 1, FLAGS, pastes)?;
+    conn.create_scalar_function("pl_drift", 0, FunctionFlags::SQLITE_UTF8, drift)?;
     crate::cost::register(conn, std::sync::Arc::clone(&prices.catalog))?;
     crate::row_keys::register_rows_found(conn)?;
     crate::places::attribution::register(conn)?;

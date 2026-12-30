@@ -2057,3 +2057,56 @@ fn issue_filter_selects_linked_sessions() {
         assert_eq!(got[0]["id"], "claude-code:morrow");
     }
 }
+
+#[test]
+fn pastes_unit_groups_repeats_by_hash() {
+    use serde_json::json;
+    let mut archive = WriterArchive::new();
+    let history = |id, kind, at, contents| {
+        let mut row = event(id, kind, at, None);
+        row.data = json!({"pastedContents": contents});
+        row
+    };
+    let id = "claude-code:pastings";
+    let content = json!({"type": "text", "content": "blue fern"});
+    let digest = polylogue_model::BlobHash::of(b"blue fern").to_string();
+    let entries = json!({
+        "1":content, "2":content, "3":{"type":"text","contentHash":digest},
+        "4":{"type":"image","content":"blue fern"}, "5":{"type":"text"}
+    });
+    archive.write_sessions_with_events([(
+        Session::new(SessionId::parse(id).unwrap(), SessionKind::Main),
+        vec![prompt(id, "claude-code:spoken", 1)],
+        vec![
+            history(id, "prompt_history", 10, entries.clone()),
+            history(id, "other", 11, entries),
+            history(id, "prompt_history", 12, json!({"1":content})),
+        ],
+    )]);
+    let pool = archive.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    assert_eq!(
+        group_rows(&reader, "pastes | group by hash"),
+        [
+            json!({"hash":format!("blake3:{digest}"),"count":3}),
+            json!({"hash":format!("claude-code:{digest}"),"count":1}),
+        ]
+    );
+    let mut opts = all_columns_options();
+    opts.page_size = Some(1);
+    let query = crate::query::compile("pastes where state:exact fern", &opts).unwrap();
+    let first = reader.query_page(&query, None).unwrap();
+    assert!(first.more);
+    let after = query
+        .order
+        .iter()
+        .map(|k| first.rows[0][&k.column].clone())
+        .collect::<Vec<_>>();
+    let second = reader.query_page(&query, Some(&after)).unwrap();
+    let a = &first.rows[0];
+    let b = &second.rows[0];
+    assert_eq!(a["session"], id);
+    assert_eq!(a["event"], b["event"]);
+    assert_eq!(a["slot"], "1");
+    assert_eq!(b["slot"], "2");
+}
