@@ -75,6 +75,11 @@ impl Verb for Brief {
                 "brief mentions and a separate selection cannot be combined",
             ));
         }
+        let unpaged =
+            || Failure::bad_request("a brief cursor requires a search or query that returns pages");
+        if call.cursor.is_some() && matches!(selection.given, LineSubject::None) {
+            return Err(unpaged());
+        }
         let mut resolved = None;
         let answer = if matches!(selection.given, LineSubject::None) && step.mentions.is_empty() {
             let cwd = call.directory(step.cwd.as_deref())?;
@@ -119,6 +124,9 @@ impl Verb for Brief {
                     resolved = rows;
                     subject_form(&subject)
                 };
+                if call.cursor.is_some() && !matches!(form, Form::Query(_) | Form::Words(_)) {
+                    return Err(unpaged());
+                }
                 match form {
                     Form::Session(session) => named(vec![session], Vec::new(), None),
                     Form::SessionWord(text) => {

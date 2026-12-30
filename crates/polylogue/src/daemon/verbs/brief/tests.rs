@@ -404,3 +404,133 @@ fn page_brief_is_a_context_bundle() {
         "{text}"
     );
 }
+
+#[test]
+fn expanding_recall_reopens_the_same_page_instead_of_the_first_or_next() {
+    let d = test_daemon::start_with_sources_and_workers(
+        "unrelated",
+        &|home| {
+            let messages: String = (0..45)
+                .map(|n| {
+                    polylogue_testkit::claude_user(
+                        &format!("book-{n}"),
+                        "book",
+                        &format!("wombat burrow {n}"),
+                    )
+                })
+                .collect();
+            std::fs::write(home.join(".claude/projects/-p/book.jsonl"), messages).unwrap();
+        },
+        45,
+        2,
+    );
+    let read = |request: &RunnableRequest| {
+        let StepAnswer::Brief(reply) =
+            crate::test_answers::step(Call::from_request(request).answer(&d.daemon))
+        else {
+            panic!("expected a search brief")
+        };
+        reply.prepared
+    };
+    let request = |id, cursor, budget| {
+        brief_request(
+            id,
+            Some("wombat burrow"),
+            BriefStep {
+                cwd: Some(d.home.clone()),
+                for_session: Some("claude-code:s1".into()),
+                cursor,
+                budget,
+                ..Default::default()
+            },
+        )
+    };
+    let first = read(&request("first", None, ReadBudget::Unlimited));
+    let cursor = first.next.clone().unwrap();
+    let small = read(&request(
+        "second",
+        Some(cursor.clone()),
+        ReadBudget::Tokens(768),
+    ));
+    assert!(small.text.len() <= 768 * 4);
+    assert!(small.next.is_some() && small.next.as_ref() != Some(&cursor));
+    let expand = small
+        .left_out
+        .iter()
+        .find_map(|left| left.reason.split_once("expand: ").map(|(_, cmd)| cmd))
+        .expect("omitted hits");
+    assert!(small.text.contains(&format!("expand: `{expand}`")));
+    let (words, _) = crate::cli::line::tests::shell_arguments(expand);
+    let shown = crate::cli::line::parse(&words, false)
+        .unwrap()
+        .sent()
+        .unwrap();
+    let expected = request("expected", Some(cursor), ReadBudget::Unlimited);
+    let rows = |r: &RunnableRequest| serde_json::from_value::<Rows>(r.arguments.clone()).unwrap();
+    assert_eq!(rows(&shown), rows(&expected));
+    let full = read(&shown);
+    assert_eq!(full.next, small.next);
+    assert_ne!(full.refs, first.refs);
+    assert!(full.refs.len() > small.refs.len());
+    assert_eq!(full.refs, read(&expected).refs);
+}
+
+/// A receiving session may not have had its first capture yet. A partial
+/// spelling of an existing ID is a different exact recipient too.
+#[test]
+fn recall_for_a_new_recipient_neither_requires_it_nor_excludes_its_namesake() {
+    let d = test_daemon::start("a clock discussion");
+    for id in ["claude-code:newcomer", "claude-code:s"] {
+        let request = brief_request(
+            id,
+            Some("clock"),
+            BriefStep {
+                for_session: Some(id.into()),
+                ..Default::default()
+            },
+        );
+        let StepAnswer::Brief(reply) =
+            crate::test_answers::step(Call::from_request(&request).answer(&d.daemon))
+        else {
+            panic!("expected recall")
+        };
+        assert!(
+            reply.prepared.text.contains("a clock discussion"),
+            "{id}: {:?}",
+            reply.prepared
+        );
+    }
+}
+
+#[test]
+fn unpaged_briefs_refuse_a_cursor_instead_of_starting_over() {
+    let d = test_daemon::start("a clock discussion");
+    for (id, selection, mentions) in [
+        ("directory", None, vec![]),
+        ("mentions", None, vec!["session:claude-code:s1".to_owned()]),
+        ("session", Some("session:claude-code:s1"), vec![]),
+        ("row", Some("message:claude-code:u1"), vec![]),
+        ("alias", Some("latest"), vec![]),
+    ] {
+        let request = brief_request(
+            id,
+            selection,
+            BriefStep {
+                cwd: Some(d.home.clone()),
+                cursor: Some("other-page".into()),
+                mentions,
+                ..Default::default()
+            },
+        );
+        let failure = crate::test_answers::refusal(Call::from_request(&request).answer(&d.daemon));
+        assert_eq!(
+            failure.code.as_deref(),
+            Some("bad_request"),
+            "{id}: {failure:?}"
+        );
+        assert!(
+            failure.message.contains("brief cursor"),
+            "{id}: {failure:?}"
+        );
+    }
+}

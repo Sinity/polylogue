@@ -2,7 +2,7 @@
 
 use super::fit::{Fitter, Item, Quote, prefix};
 use super::notes::{day, eligible_revision, note_item, operator_notes, unjudged_other_annotations};
-use super::{BriefContext, PreparedBrief, brief_command, budget_arg, first_line, pages};
+use super::{BriefContext, PreparedBrief, brief_command, first_line, page_command, pages};
 use polylogue_model::{DeliveryEvent, Reference, SessionId};
 use polylogue_store::{Reader, StoreError};
 use std::fmt::Write as _;
@@ -55,9 +55,8 @@ pub(super) fn rows(
     if let Some((query, cursor)) = continuation {
         write!(
             closing,
-            "\nMore rows: `{} --cursor {cursor} --budget {}`",
-            brief_command(query, cwd, recipient),
-            budget_arg(budget)
+            "\nMore rows: `{}`",
+            page_command(&brief_command(query, cwd, recipient), Some(cursor), budget)
         )
         .expect("writing to a String");
     }
