@@ -80,9 +80,11 @@ fn done(w: &WriterArchive) -> [u64; 6] {
 fn count(w: &mut WriterArchive, work: &mut Work, step: impl FnOnce(&mut WriterArchive)) {
     w.writer.summarize().unwrap();
     let before = done(w);
-    work.measure(|| {
-        step(w);
-        w.writer.summarize().unwrap();
+    w.check_after(|w| {
+        work.measure(|| {
+            step(w);
+            w.writer.summarize().unwrap();
+        });
     });
     record(work, before, done(w));
 }

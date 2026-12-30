@@ -31,6 +31,7 @@ pub struct WriterArchive {
     /// The last request time [`WriterArchive::user`] gave, in ms.
     requests: std::sync::atomic::AtomicI64,
     figures: FiguresChecked,
+    defer_index_checks: bool,
     /// The next write's parse stops short of its input's stored end, as a
     /// chain still being parsed does: its session waits for its summary.
     pub mid_parse: bool,
@@ -670,6 +671,7 @@ impl WriterArchive {
             directories: vec![],
             requests: Default::default(),
             figures: FiguresChecked::default(),
+            defer_index_checks: false,
         }
     }
 
@@ -1024,6 +1026,23 @@ impl WriterArchive {
         }
         .expect("flush");
         assert!(report.errors.is_empty(), "{report:?}");
+        if !self.defer_index_checks {
+            self.check_index(derive);
+        }
+    }
+
+    /// Check the final index after a measured batch. The fixture scans all
+    /// statements, including those unrelated to the writer operation.
+    #[cfg(test)]
+    pub(crate) fn check_after(&mut self, batch: impl FnOnce(&mut Self)) {
+        assert!(!self.defer_index_checks);
+        self.defer_index_checks = true;
+        batch(self);
+        self.defer_index_checks = false;
+        self.check_index(true);
+    }
+
+    fn check_index(&self, derive: bool) {
         self.assert_statements_apart();
         if derive {
             let index = self.archive.paths.index_db();
