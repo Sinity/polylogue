@@ -341,9 +341,7 @@ fn assert_same_as_uninterrupted(paths: &crate::paths::HomePaths) {
 }
 
 #[test]
-#[allow(unsafe_code)]
 fn a_kill_after_inputs_commit_resumes_before_converting_note_sources() {
-    use std::os::unix::process::ExitStatusExt;
     const CHILD: &str = "POLYLOGUE_UPGRADE_CHILD";
     if let Some(root) = std::env::var_os(CHILD) {
         crate::fault::arm(
@@ -354,29 +352,16 @@ fn a_kill_after_inputs_commit_resumes_before_converting_note_sources() {
             1,
         );
         drop(crate::Archive::open_or_create(Path::new(&root)).unwrap());
-        panic!("missed the commit");
+        crate::fault::missed_stop();
     }
     let dir = tempfile::tempdir().unwrap();
     let paths = previous_home(dir.path());
-    let mut child = polylogue_sandbox::die_with_parent(
+    let child = polylogue_sandbox::die_with_parent(
         std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "schema::tests::earlier::a_kill_after_inputs_commit_resumes_before_converting_note_sources"])
             .env(CHILD, dir.path()),
     ).spawn().unwrap();
-    let mut status = 0;
-    let pid = child.id() as libc::pid_t;
-    // SAFETY: this test is the child's only waiter and owns the status slot.
-    assert_eq!(
-        unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED) },
-        pid
-    );
-    assert!(
-        libc::WIFSTOPPED(status),
-        "child exited before the commit: {status}"
-    );
-    child.kill().unwrap();
-    assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
-    assert_eq!(libc::WSTOPSIG(status), libc::SIGSTOP);
+    crate::fault::kill_at(child, "archive.file_ready");
     assert!(
         !inspect(&paths.inputs_db(), &INPUTS, true, &id())
             .unwrap()
