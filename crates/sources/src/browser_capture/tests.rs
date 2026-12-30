@@ -57,6 +57,10 @@ fn a_chatgpt_capture_reads_the_provider_json_under_the_export_ids() {
                                 "name": "pic.png", "content_base64": "aGVsbG8="}]}),
     );
     let step = run_document(&Capture, &bytes).unwrap();
+    assert_eq!(
+        step.output.sessions[0].title_observed_at,
+        polylogue_model::Timestamp::parse_rfc3339("2026-02-01T00:00:00Z")
+    );
     let msg = &step.output.messages[0].message;
     assert_eq!(msg.id.to_string(), "chatgpt:m1");
     assert_eq!(msg.session.to_string(), "chatgpt:c1");

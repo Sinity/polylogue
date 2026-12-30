@@ -15,7 +15,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("browser-capture", 9);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("browser-capture", 10);
 
 mod files;
 
@@ -529,6 +529,12 @@ fn project(capture: &Json, bytes: &[u8], sink: &mut Sink<'_>) {
         let native = capture.pointer("/session/provider_session_id")?.as_str()?;
         session_id(origin, native)
     });
+    let captured_at = capture.pointer("/provenance/captured_at").and_then(time_of);
+    for row in &mut sink.out.sessions[first_session..] {
+        if row.title.is_some() {
+            row.title_observed_at = captured_at.map(|at| at.timestamp());
+        }
+    }
     // A temporary chat is one the provider does not keep.
     if capture
         .pointer("/session/session_kind")
@@ -565,10 +571,7 @@ fn project(capture: &Json, bytes: &[u8], sink: &mut Sink<'_>) {
         sink.push_event(Event::new(
             Some(session),
             "browser_capture",
-            provenance
-                .get("captured_at")
-                .and_then(time_of)
-                .map(crate::time::SourceTime::captured),
+            captured_at.map(crate::time::SourceTime::captured),
             data,
         ));
     }
