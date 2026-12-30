@@ -6,7 +6,7 @@
 //! first entry, the counts per class of every entry before it and the
 //! running sum of their full-form token estimates; a reading combines them
 //! with [`ShowProfile::shows`].
-use super::{EntryKind, IndexEntry, ShowProfile, View};
+use super::{EntryKind, Expansion, HARNESS_LINE, IndexEntry, ShowProfile, View};
 use crate::{PromptKind, ToolAction, WrittenBy};
 use std::collections::BTreeMap;
 
@@ -140,53 +140,19 @@ impl EntryClass {
     pub fn is_header(self) -> bool {
         self.kind() == ClassKind::Header
     }
-    /// An entry with what decides how a reading shows this class.
-    fn sample(self, kind: ClassKind) -> IndexEntry {
-        let (entry_kind, action, boundary) = match kind {
-            ClassKind::Header => (EntryKind::Header, None, None),
-            ClassKind::Text => (EntryKind::Text, None, None),
-            ClassKind::Thinking => (EntryKind::Thinking, None, None),
-            ClassKind::ThinkingEncrypted => (EntryKind::ThinkingEncrypted, None, None),
-            ClassKind::ChangeCall => (EntryKind::Call, Some(ToolAction::Shell), None),
-            ClassKind::Call => (EntryKind::Call, Some(ToolAction::Other), None),
-            ClassKind::Result => (EntryKind::Result, None, None),
-            ClassKind::Attachment => (EntryKind::Attachment, None, None),
-            ClassKind::Other => (EntryKind::Other, None, None),
-            ClassKind::Compaction => (EntryKind::Event, None, Some(super::Boundary::Compaction)),
-            ClassKind::Microcompaction => (
-                EntryKind::Event,
-                None,
-                Some(super::Boundary::Microcompaction),
-            ),
-            ClassKind::Event => (EntryKind::Event, None, None),
-        };
-        let event = entry_kind == EntryKind::Event;
-        let (written_by, prompt_kind) = if event {
-            (WrittenBy::Harness, None)
-        } else {
-            match self.author() {
-                ClassAuthor::Harness => (WrittenBy::Harness, Some(PromptKind::Harness)),
-                ClassAuthor::Prompt => (WrittenBy::Human, Some(PromptKind::Prose)),
-                ClassAuthor::Other => (WrittenBy::Model, None),
-                ClassAuthor::Tool => (WrittenBy::Tool, Some(PromptKind::Harness)),
-            }
-        };
-        let mut entry = super::event_entry(
-            "class",
-            "class",
-            None,
-            0,
-            crate::BlobHash::of(b""),
-            Vec::new(),
-        );
-        entry.kind = entry_kind;
-        entry.written_by = written_by;
-        entry.prompt_kind = prompt_kind;
-        entry.active_path = self.off_path().then_some(false);
-        entry.action = action;
-        entry.boundary = boundary;
-        entry.event_kind = None;
-        entry
+}
+
+fn class_author(entry: &IndexEntry) -> ClassAuthor {
+    if entry.kind == EntryKind::Event {
+        ClassAuthor::Other
+    } else if entry.written_by == WrittenBy::Tool {
+        ClassAuthor::Tool
+    } else if entry.written_by == WrittenBy::Harness {
+        ClassAuthor::Harness
+    } else if entry.written_by == WrittenBy::Human && entry.prompt_kind == Some(PromptKind::Prose) {
+        ClassAuthor::Prompt
+    } else {
+        ClassAuthor::Other
     }
 }
 
@@ -197,19 +163,7 @@ pub fn entry_classes(entries: &[IndexEntry]) -> Vec<EntryClass> {
     let mut at = 0;
     while at < entries.len() {
         let entry = &entries[at];
-        let author = if entry.kind == EntryKind::Event {
-            ClassAuthor::Other
-        } else if entry.written_by == WrittenBy::Tool {
-            ClassAuthor::Tool
-        } else if entry.written_by == WrittenBy::Harness {
-            ClassAuthor::Harness
-        } else if entry.written_by == WrittenBy::Human
-            && entry.prompt_kind == Some(PromptKind::Prose)
-        {
-            ClassAuthor::Prompt
-        } else {
-            ClassAuthor::Other
-        };
+        let author = class_author(entry);
         let off_path = entry.active_path == Some(false);
         if entry.kind != EntryKind::Header {
             out.push(EntryClass::new(class_kind(entry), author, off_path, 0));
@@ -236,12 +190,92 @@ pub fn entry_classes(entries: &[IndexEntry]) -> Vec<EntryClass> {
     out
 }
 
+/// The visibility decision also tells the token estimator what to count.
+/// A collapsed result still has a place even when its own cost is zero.
+enum Cost {
+    Line,
+    Full,
+    Output,
+    HarnessLine,
+    Zero,
+}
+
 impl ShowProfile {
+    fn cost_basis(&self, kind: ClassKind, author: ClassAuthor, off_path: bool) -> Option<Cost> {
+        use ClassKind::*;
+        if !self.view.takes_message_range() || (off_path && !self.branches) {
+            return None;
+        }
+        let event = matches!(kind, Event | Compaction | Microcompaction);
+        if event || author == ClassAuthor::Tool {
+            if self.view == View::Dialogue {
+                return None;
+            }
+        } else if author == ClassAuthor::Harness && !self.view.shows_harness(self.harness) {
+            return None;
+        }
+        // Layout inspects the actual event for repository observations.
+        if self.view == View::Changes {
+            return (event || matches!(kind, Header | ChangeCall)).then_some(Cost::Line);
+        }
+        if self.view == View::Raw {
+            return (event || kind == Header).then_some(Cost::Line);
+        }
+        if !event && author == ClassAuthor::Harness && self.harness == Expansion::Collapsed {
+            return Some(match kind {
+                Header => Cost::Line,
+                Text => Cost::HarnessLine,
+                _ => Cost::Zero,
+            });
+        }
+        Some(match kind {
+            Header | Event | Compaction | Microcompaction => Cost::Line,
+            Text => Cost::Full,
+            ThinkingEncrypted => return None,
+            Thinking => match self.thinking {
+                _ if self.view == View::Dialogue => return None,
+                Expansion::None => return None,
+                Expansion::Full => Cost::Full,
+                _ => Cost::Line,
+            },
+            Call | ChangeCall | Result if !self.shows_calls() => return None,
+            Call | ChangeCall if self.tools == Expansion::Full => Cost::Full,
+            Call | ChangeCall => Cost::Line,
+            Result if self.tools == Expansion::Full => Cost::Output,
+            Result => Cost::Zero,
+            Attachment if self.view == View::Dialogue => return None,
+            // Other can carry prose citations. Layout checks their fields.
+            Attachment | Other => Cost::Line,
+        })
+    }
+
+    /// The estimated tokens of an entry, before a header is checked
+    /// against its message's block kinds by [Self::shows].
+    pub fn cost(&self, entry: &IndexEntry) -> Option<u64> {
+        Some(
+            match self.cost_basis(
+                class_kind(entry),
+                class_author(entry),
+                entry.active_path == Some(false),
+            )? {
+                Cost::Line => entry.tokens_line,
+                Cost::Full => entry.tokens_full,
+                Cost::Output => self.output_cost(entry),
+                Cost::HarnessLine => entry.tokens_full.min(HARNESS_LINE),
+                Cost::Zero => 0,
+            },
+        )
+    }
+
     /// Whether this reading shows entries of `class`, decided from the class
     /// alone: a header counts only when the view shows headers alone or one
     /// of its message's block kinds is shown.
     pub fn shows(&self, class: EntryClass) -> bool {
-        if self.cost(&class.sample(class.kind())).is_none() {
+        let shown = |kind| {
+            self.cost_basis(kind, class.author(), class.off_path())
+                .is_some()
+        };
+        if !shown(class.kind()) {
             return false;
         }
         if class.kind() != ClassKind::Header
@@ -249,9 +283,10 @@ impl ShowProfile {
         {
             return true;
         }
-        BLOCK_KINDS.iter().enumerate().any(|(bit, kind)| {
-            class.blocks() & (1 << bit) != 0 && self.cost(&class.sample(*kind)).is_some()
-        })
+        BLOCK_KINDS
+            .iter()
+            .enumerate()
+            .any(|(bit, kind)| class.blocks() & (1 << bit) != 0 && shown(*kind))
     }
 }
 

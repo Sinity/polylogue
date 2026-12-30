@@ -31,6 +31,7 @@ struct Span {
     end: usize,
     /// Shown entries before the span.
     before: u64,
+    shown: u64,
 }
 
 pub(crate) struct ShownEntries<'r, 'c> {
@@ -80,6 +81,7 @@ impl<'r, 'c> ShownEntries<'r, 'c> {
                 start,
                 end,
                 before: out.total,
+                shown,
             });
             out.total += shown;
         }
@@ -126,7 +128,7 @@ impl<'r, 'c> ShownEntries<'r, 'c> {
             return Ok(self.total);
         };
         let span = &self.spans[at];
-        if (part, seq) <= (span.part, span.start) {
+        if span.shown == 0 || (part, seq) <= (span.part, span.start) {
             return Ok(span.before);
         }
         let shown = self
@@ -228,6 +230,11 @@ impl<'r, 'c> ShownEntries<'r, 'c> {
             spans.next_back()
         } {
             let span = &self.spans[i];
+            // Keep empty spans in the cursor map, including reordered
+            // context ranges, but never scan their hidden rows.
+            if span.shown == 0 {
+                continue;
+            }
             let mut range = span.start as u64..span.end as u64;
             if at == Some(i) {
                 if span.part == from.0 {
@@ -249,6 +256,9 @@ impl<'r, 'c> ShownEntries<'r, 'c> {
                     window,
                     |class| profile.shows(class),
                 )?;
+                // A short window scanned through the end of the range,
+                // even if its final visible entry was far from that end.
+                let exhausted = rows.len() < window;
                 window = (window * 2).min(256);
                 let Some(last) = rows.last() else { break };
                 if forward {
@@ -267,6 +277,9 @@ impl<'r, 'c> ShownEntries<'r, 'c> {
                     if !more(&entry)? {
                         return Ok(());
                     }
+                }
+                if exhausted {
+                    break;
                 }
             }
         }

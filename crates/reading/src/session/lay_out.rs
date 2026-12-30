@@ -591,32 +591,50 @@ impl Membership {
             .is_some_and(|&(owner, start, _)| owner == pk && start <= seq)
     }
 
-    fn selected(&self, reader: &Reader<'_>, key: &EntryKey) -> Result<bool, Error> {
-        for spans in self.0.chunk_by(|a, b| a.0 == b.0) {
-            let pk = spans[0].0;
-            if let Some(seq) = reader.item_place(pk, key)?
-                && self.contains(pk, seq)
-            {
-                return Ok(true);
+    /// One projected record may pair many tool results with blocks of
+    /// the same other message. Resolve those ordinals in one pass, and
+    /// release the sets with the projection rather than the whole reading.
+    fn selection<'a>(
+        &'a self,
+        reader: &'a Reader<'_>,
+        local: Option<(&'a polylogue_model::MessageId, i64)>,
+    ) -> impl Fn(&Source) -> Result<bool, Error> + 'a {
+        let messages = std::cell::RefCell::new(std::collections::HashMap::new());
+        move |source| {
+            let Some(message) = &source.message else {
+                return Ok(false);
+            };
+            let owners = || self.0.chunk_by(|a, b| a.0 == b.0).map(|spans| spans[0].0);
+            let Some(ordinal) = source.block else {
+                for pk in owners() {
+                    if let Some(seq) = reader.item_place(pk, &EntryKey::header(message))?
+                        && self.contains(pk, seq)
+                    {
+                        return Ok(true);
+                    }
+                }
+                return Ok(false);
+            };
+            let mut messages = messages.borrow_mut();
+            if let Some(blocks) = messages.get(message) {
+                return Ok(HashSet::contains(blocks, &ordinal));
             }
+            let mut blocks = HashSet::new();
+            for pk in owners() {
+                if local.is_some_and(|(id, owner)| id == message && owner != pk) {
+                    continue;
+                }
+                reader.visit_message_blocks(pk, message, |seq, block| {
+                    if self.contains(pk, seq) {
+                        blocks.insert(block);
+                    }
+                    std::ops::ControlFlow::<()>::Continue(())
+                })?;
+            }
+            let selected = blocks.contains(&ordinal);
+            messages.insert(message.clone(), blocks);
+            Ok(selected)
         }
-        Ok(false)
-    }
-
-    fn blocks(
-        &self,
-        reader: &Reader<'_>,
-        pk: i64,
-        message: &polylogue_model::MessageId,
-    ) -> Result<HashSet<u64>, Error> {
-        let mut blocks = HashSet::new();
-        reader.visit_message_blocks(pk, message, |seq, ordinal| {
-            if self.contains(pk, seq) {
-                blocks.insert(ordinal);
-            }
-            std::ops::ControlFlow::<()>::Continue(())
-        })?;
-        Ok(blocks)
     }
 }
 
@@ -729,31 +747,10 @@ pub(super) fn project(
                 }
             }
             layout_facts::present(reader, &record, &mut facts, options, alternates)?;
-            let membership = match &key {
-                EntryKey::Message { message, .. } if options.view == View::Context || bounded => {
-                    Some((
-                        message,
-                        reading.blocks(reader, composed.indexes[entry.part].pk, message)?,
-                    ))
-                }
-                _ => None,
-            };
-            let selected = |source: &Source| -> Result<bool, Error> {
-                let Some(message) = &source.message else {
-                    return Ok(false);
-                };
-                if let Some((owner, blocks)) = &membership
-                    && *owner == message
-                    && let Some(block) = source.block
-                {
-                    return Ok(blocks.contains(&block));
-                }
-                let key = EntryKey::Message {
-                    message: message.clone(),
-                    block: source.block,
-                };
-                reading.selected(reader, &key)
-            };
+            let local = key
+                .message()
+                .map(|message| (message, composed.indexes[entry.part].pk));
+            let selected = reading.selection(reader, local);
             project_layout(
                 reader,
                 record,
@@ -960,73 +957,16 @@ fn context_meter(
     if let Some(tokens) = entry.context_tokens {
         return Ok(ContextMeter::Reported(tokens));
     }
-    let same = composed.same_context(part);
-    let mut ranges: Vec<(usize, usize, usize)> = composed
-        .parts
-        .iter()
-        .enumerate()
-        .take(part + 1)
-        .filter(|(_, other)| same(other))
-        .map(|(index, other)| {
-            let end = if index == part {
-                (at + 1).min(other.end)
-            } else {
-                other.end
-            };
-            (index, other.start, end)
-        })
-        .filter(|(_, start, end)| start < end)
-        .collect();
-    for which in (0..ranges.len()).rev() {
-        let (index, start, end) = ranges[which];
-        if let Some(boundary) = reader.item_find(
-            composed.indexes[index].pk,
-            ItemLookup::Compaction,
-            start as u64..end as u64,
-            false,
-        )? {
-            ranges.drain(..which);
-            ranges[0].1 = boundary as usize + 1;
-            break;
-        }
-    }
+    let suffix = composed.context_suffix(reader, CompositionPlace { part, entry: at })?;
     let mut estimate: u64 = 0;
-    for &(index, start, end) in &ranges {
-        if start < end {
-            estimate += composed
-                .counts_at(reader, index, end)?
-                .since(&composed.counts_at(reader, index, start)?)
-                .tokens_full;
-        }
+    for &(index, start, end) in &suffix.spans {
+        estimate += composed
+            .counts_at(reader, index, end)?
+            .since(&composed.counts_at(reader, index, start)?)
+            .tokens_full;
     }
-    // A microcompaction removes the results it names that came before it.
-    let mut removed: HashSet<(usize, u64)> = HashSet::new();
-    for &(index, start, end) in &ranges {
-        if start >= end {
-            continue;
-        }
-        let pk = composed.indexes[index].pk;
-        for micro in
-            reader.item_find_all(pk, ItemLookup::Microcompaction, start as u64..end as u64)?
-        {
-            let Some(cleared) = composed.entry(reader, index, micro as usize)? else {
-                continue;
-            };
-            for call in &cleared.cleared {
-                for &(other, other_start, other_end) in &ranges {
-                    for stored in reader.item_calls(composed.indexes[other].pk, call)? {
-                        let place = (other, stored.seq as usize);
-                        if stored.entry.kind == EntryKind::Result
-                            && (other_start..other_end).contains(&place.1)
-                            && place < (index, micro as usize)
-                            && removed.insert((other, stored.seq))
-                        {
-                            estimate = estimate.saturating_sub(stored.entry.tokens_full);
-                        }
-                    }
-                }
-            }
-        }
+    for tokens in suffix.cleared_results(reader, composed)?.into_values() {
+        estimate = estimate.saturating_sub(tokens);
     }
     Ok(if estimate == 0 {
         ContextMeter::Unknown

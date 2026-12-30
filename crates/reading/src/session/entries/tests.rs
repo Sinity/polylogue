@@ -106,4 +106,19 @@ fn a_short_read_across_a_fork_leaves_the_child_tail_unread() {
     };
     assert_eq!(owner, sid("parent"));
     assert_eq!(shown.locate(&owner, occurrence, &key).unwrap(), (0, 1));
+
+    // Both spans contain only prose. A Changes cut retains the physical
+    // positions for cursors but can skip all rows in both directions.
+    let mut profile = ShowProfile::of(options);
+    profile.view = polylogue_model::read::View::Changes;
+    let hidden = ShownEntries::new(&reader, &composed, &runs, profile).unwrap();
+    let before = calls();
+    limit.scope(|| {
+        assert_eq!(hidden.len(), 0);
+        assert_eq!(hidden.position((1, 200)).unwrap(), 0);
+        assert_eq!(hidden.past((0, 1)), (1, 0));
+        assert!(hidden.first_at((0, 1)).unwrap().is_none());
+        assert!(hidden.last_before((1, 200)).unwrap().is_none());
+    });
+    assert_eq!(calls(), before);
 }
