@@ -11,8 +11,8 @@
 //! - kind: the earliest input's (a resumed or copied session's later files
 //!   restate the kind the first one recorded); Hermes' state database states
 //!   the kind where a snapshot does not;
-//! - title: the highest-precedence source; among equals, the latest
-//!   input's; then the greater text;
+//! - title: the highest-precedence source, then the latest observation
+//!   (last message when no observation time is recorded), then the greater text;
 //! - working directories: each input's in its own order, inputs by their
 //!   earliest time, each directory once where first used; `cwd` is the
 //!   last;
@@ -304,14 +304,21 @@ fn merge(inputs: &[Input]) -> Session {
         .find(|input| !input.hermes_snapshot)
         .map_or(first.kind, |input| input.facts.kind);
     let mut s = Session::new(first.id.clone(), kind);
-    // Title: precedence, then the latest input, then the greater text.
+    // A rename can happen without any new messages.
     s.title = inputs
         .iter()
-        .filter_map(|i| i.facts.title.as_ref().map(|t| (t, i.last)))
+        .filter_map(|i| {
+            let title = i.facts.title.as_ref()?;
+            let at = i
+                .facts
+                .title_observed_at
+                .or_else(|| i.last.and_then(polylogue_model::Timestamp::from_unix_ms));
+            Some((title, at))
+        })
         .max_by(|(a, at), (b, bt)| {
             b.source
                 .cmp(&a.source)
-                .then_with(|| later(*at, *bt))
+                .then_with(|| at.cmp(bt))
                 .then_with(|| a.text.cmp(&b.text))
         })
         .map(|(t, _)| t.clone());

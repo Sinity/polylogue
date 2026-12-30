@@ -52,6 +52,9 @@ pub struct Session {
     pub kind: SessionKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<Title>,
+    /// When a capture observed this title, independent of message activity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_observed_at: Option<Timestamp>,
     /// Working directories in the order the session used them. A later
     /// correction from the tool (Claude Code `relocated`) is appended.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -107,6 +110,7 @@ impl Session {
             id,
             kind,
             title: None,
+            title_observed_at: None,
             cwd: Vec::new(),
             git_branch: None,
             git_commit: None,
@@ -126,10 +130,17 @@ impl Session {
     /// Keeps the title with the highest-precedence source; ties go to the
     /// later one.
     pub fn offer_title(&mut self, text: &str, source: TitleSource) {
+        self.offer_title_at(text, source, None);
+    }
+
+    fn offer_title_at(&mut self, text: &str, source: TitleSource, observed_at: Option<Timestamp>) {
         if text.trim().is_empty() {
             return;
         }
-        if self.title.as_ref().is_none_or(|t| source <= t.source) {
+        if self.title.as_ref().is_none_or(|t| {
+            source < t.source || (source == t.source && observed_at >= self.title_observed_at)
+        }) {
+            self.title_observed_at = observed_at;
             self.title = Some(Title {
                 text: text.to_owned(),
                 source,
@@ -163,7 +174,7 @@ impl Session {
     /// with its complete time accuracy. Equal starts keep the first one.
     pub fn merge(&mut self, other: &Session) {
         if let Some(t) = &other.title {
-            self.offer_title(&t.text, t.source);
+            self.offer_title_at(&t.text, t.source, other.title_observed_at);
         }
         if other.cwd.starts_with(&self.cwd) {
             self.cwd.clone_from(&other.cwd);

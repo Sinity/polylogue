@@ -407,3 +407,43 @@ fn the_two_files_of_a_paginated_thread_only_grow_and_read_as_one_session() {
         assert_eq!(texts, ["one", "two", "three", "four"]);
     }
 }
+
+#[test]
+fn a_browser_rename_without_new_messages_follows_capture_time() {
+    let titled = |title: &str, at: &str| {
+        let mut item = capture(&["same question"]);
+        item["session"]["title"] = serde_json::json!(title);
+        item["provenance"]["captured_at"] = serde_json::json!(at);
+        item
+    };
+    let old = titled("Z old", "2026-09-01T00:00:00Z");
+    let new = titled("A current", "2026-10-01T00:00:00Z");
+    for separate in [false, true] {
+        for order in [[&old, &new], [&new, &old]] {
+            let w = ClaudeHome::new();
+            let dir = w.config(256).spool_dir("browser-capture").join("gemini");
+            fs::create_dir_all(&dir).unwrap();
+            let mut log = capture_log::MAGIC.to_vec();
+            for (n, item) in order.into_iter().enumerate() {
+                if separate {
+                    fs::write(
+                        dir.join(format!("{n}.json")),
+                        serde_json::to_vec(item).unwrap(),
+                    )
+                    .unwrap();
+                } else {
+                    log.extend(frame(item));
+                    fs::write(dir.join("growing.json"), &log).unwrap();
+                }
+                let (mut engine, _lock) = w.engine(256);
+                let pass = engine.run_until_idle().unwrap();
+                assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+            }
+            assert_eq!(
+                w.count("SELECT count(*) AS n FROM session WHERE id='gemini-app:growing' AND title='A current' AND last_active_at IS NULL"),
+                1,
+                "separate={separate}"
+            );
+        }
+    }
+}
