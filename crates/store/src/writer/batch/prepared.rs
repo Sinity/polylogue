@@ -35,6 +35,9 @@ pub(crate) struct PreparedRows {
     pub background: Vec<BackgroundUpdate>,
     pub directories: Vec<polylogue_model::DirectoryStatement>,
     pub attachment_faults: BTreeMap<String, u64>,
+    /// Used records whose projected values cannot fit in a SQLite cell.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub refused: BTreeMap<String, u64>,
     // Already compressed. The spool writes each frame once, outside JSON.
     #[serde(skip)]
     pub texts: crate::text_rows::PreparedTexts,
@@ -139,7 +142,70 @@ impl PreparedRows {
     }
 }
 
+/// A document, an export delivery and a capture can cite the same bytes
+/// for unrelated items. Only a line's range identifies a record to leave
+/// out. Keep the original in the archive and count the line once even if
+/// several messages in it cannot be projected.
+fn refuse_wide_lines(
+    control: &PartControl,
+    output: &mut Output,
+    limit: usize,
+) -> Result<BTreeMap<String, u64>> {
+    let mut refused = BTreeMap::new();
+    if control.order_from.is_some()
+        || control.delivery.is_some()
+        || control.repeats_whole_conversations
+        || control.parsed_upto.saturating_sub(control.start) <= limit as u64
+    {
+        return Ok(refused);
+    }
+    let mut oversized = BTreeMap::new();
+    for row in &output.messages {
+        // A large attachment or a line of many small values is still valid.
+        let id = &row.message.id;
+        let id_bytes = id.origin().as_str().len() + 1 + id.native().as_str().len();
+        if let Some(size) = row
+            .message
+            .blocks
+            .iter()
+            .filter_map(block_text)
+            .chain(row.response.as_deref())
+            .map(str::len)
+            .chain([id_bytes])
+            .find(|&n| n > limit)
+        {
+            // A continuation can also restate a message from an earlier step.
+            // Its earlier record cannot be charged to this step.
+            if row.offset < control.start || row.end > control.parsed_upto || row.offset >= row.end
+            {
+                return Err(StoreError::ValueTooLong);
+            }
+            oversized.insert((row.offset, row.end), size);
+        }
+    }
+    if oversized.is_empty() {
+        return Ok(refused);
+    }
+    if oversized.len() as u64 > control.counts.used.values().sum::<u64>() {
+        return Err(StoreError::ValueTooLong);
+    }
+    let keep = |range| !oversized.contains_key(&range);
+    output.messages.retain(|row| keep((row.offset, row.end)));
+    output.aliases.retain(|row| keep((row.offset, row.end)));
+    output.documents.retain(|row| keep((row.offset, row.end)));
+    output.events.retain(|row| row.event.range.is_none_or(keep));
+    for size in oversized.into_values() {
+        let reason = format!("message: {size}-byte value exceeds SQLite's {limit}-byte cell limit");
+        *refused.entry(reason).or_default() += 1;
+    }
+    Ok(refused)
+}
+
 impl ParsePart {
+    // The bundled SQLite's SQLITE_LIMIT_LENGTH, checked against a connection
+    // in the writer tests. Preparation runs before the writer takes the rows.
+    pub(in crate::writer) const CELL_BYTES: usize = 1_000_000_000;
+
     #[cfg(test)]
     pub(crate) fn prepare(self) -> Result<PreparedPart> {
         self.prepare_with_budget(crate::memory::PREPARED_VALUES)
@@ -148,12 +214,20 @@ impl ParsePart {
     /// `remaining` bounds the measured blocks the part keeps for
     /// composition. They are a stripped copy of parsed rows that the parse
     /// queue already bounds, so a part may keep as much as its batch can.
-    pub(in crate::writer) fn prepare_with_budget(
+    pub(in crate::writer) fn prepare_with_budget(self, remaining: usize) -> Result<PreparedPart> {
+        self.prepare_for_cells(remaining, Self::CELL_BYTES)
+    }
+
+    pub(in crate::writer) fn prepare_for_cells(
         self,
         mut remaining: usize,
+        cell_bytes: usize,
     ) -> Result<PreparedPart> {
         self.counts.check()?;
-        let Self { control, output } = self;
+        let Self {
+            control,
+            mut output,
+        } = self;
         if control.failure.is_some() && (output != Output::default() || control.resume.is_some()) {
             return Err(StoreError::internal(
                 "a failed parse cannot carry facts or a completion checkpoint",
@@ -175,6 +249,7 @@ impl ParsePart {
                 ));
             }
         }
+        let refused = refuse_wide_lines(&control, &mut output, cell_bytes)?;
         for row in &output.events {
             if let Some(identity) = &row.imported {
                 if row.event.session.is_none() && row.event.after.is_some() {
@@ -336,6 +411,7 @@ impl ParsePart {
                 texts,
                 content: content.finish()?,
                 attachment_faults,
+                refused,
             },
         })
     }
