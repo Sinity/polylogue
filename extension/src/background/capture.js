@@ -166,13 +166,12 @@ export class Capturer {
     const known = await this.seen.get({ [`covered page ${key}`]: null });
     if (known[`covered page ${key}`] !== shown.digest || (await this.outbox.pending(provider, shown.conversation)).length) return false;
     const held = await this.held(provider, shown.conversation).catch(() => null);
-    return held !== null && captureState.holdsCapture(held)
-      && ![captureState.IN_ARCHIVE_FILES_DOWNLOADING, captureState.IN_ARCHIVE_FILES_MISSING].includes(held);
+    return captureState.holdsCapture(held) && !captureState.needsFiles(held);
   }
 
   /** The capture state of a conversation, as the host answers it. */
   async held(provider, conversation) {
-    return captureState.ofArchiveAnswer(provider, await captureState.conversations(this.host, provider, [conversation]))[0];
+    return (await captureState.conversations(this.host, provider, [conversation]))[0];
   }
 
   async conversation(tabId, provider, id, scope, before, background) {
@@ -281,10 +280,10 @@ export class Capturer {
     let outcome = "unchanged";
     if (force || !item) {
       if (!force && prior?.fingerprint === fingerprint) {
-        const state = await this.held(provider, conversation);
-        if (captureState.holdsCapture(state)) {
+        const held = await this.held(provider, conversation);
+        if (captureState.holdsCapture(held)) {
           const settled = replyTo ? { settled: replySettled(snapshot, replyTo) } : {};
-          if ((work.background || replyTo || reason === "sweep") && prior.receipt && [captureState.IN_ARCHIVE_FILES_DOWNLOADING, captureState.IN_ARCHIVE_FILES_MISSING].includes(state)) {
+          if ((work.background || replyTo || reason === "sweep") && prior.receipt && captureState.needsFiles(held)) {
             return { outcome, provider, conversation, observed, files: this.retrieve(prior, { ...work, retry: true }), ...settled };
           }
           return { outcome, provider, conversation, observed, confirmedTurn: null, ...settled };

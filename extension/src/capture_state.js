@@ -22,6 +22,8 @@
     // As above, and that capture names files whose bytes are not in yet.
     IN_ARCHIVE_FILES_DOWNLOADING: "in_archive_files_downloading",
     IN_ARCHIVE_FILES_MISSING: "in_archive_files_missing",
+    // The archive holds the text shown on the page, without provider structure.
+    IN_ARCHIVE_RENDERED: "in_archive_rendered",
     // A capture is in the spool and the daemon, which answers, has not read it.
     STORED_BEING_READ: "stored_being_read",
     // A capture is in the spool and the daemon does not answer.
@@ -56,7 +58,8 @@
     if (page.state === "archived") {
       if (page.messages === 0) return states.IN_ARCHIVE_EMPTY;
       if (page.downloading) return states.IN_ARCHIVE_FILES_DOWNLOADING;
-      return page.files_missing ? states.IN_ARCHIVE_FILES_MISSING : states.IN_ARCHIVE;
+      if (page.files_missing) return states.IN_ARCHIVE_FILES_MISSING;
+      return page.rendered_turns ? states.IN_ARCHIVE_RENDERED : states.IN_ARCHIVE;
     }
     if (page.rejected) return states.STORED_REJECTED;
     if (page.state === "spooled") return page.daemon === "running" ? states.STORED_BEING_READ : states.STORED_DAEMON_NOT_ANSWERING;
@@ -66,11 +69,17 @@
     return states.DAEMON_DID_NOT_ANSWER;
   }
 
-  /** The capture state of each conversation in the host's answer about some conversations of `provider`. */
-  function ofArchiveAnswer(provider, answer) {
-    return answer.conversations.map((row) => of({
-      ...row, provider, conversation: row.id, host: "ok", daemon: answer.daemon,
-    }));
+  // The label may give precedence to an empty conversation. Its files
+  // still need retrieval even if no message was read.
+  function needsFiles(page) {
+    return page.state === "archived" && (page.downloading === true || page.files_missing === true);
+  }
+
+  function hostFailure(error) {
+    return {
+      host: error.code === "host_missing" ? "missing" : "failed", daemon: "unknown",
+      host_reason: error.message !== error.code ? error.message : null,
+    };
   }
 
   /** The host could not use the daemon: it is down, opening, stopping or
@@ -87,34 +96,40 @@
     let archive = null;
     try { archive = await host.call("internal conversations", { provider, ids }); }
     catch (error) { if (!daemonUnreachable(error)) throw error; }
-    return {
-      daemon: archive ? "running" : "no_answer",
-      conversations: ids.map((id, i) => {
-        const row = archive?.conversations[i];
-        return { ...row, id, state: row?.messages != null ? "archived" : spool.spooled[i] ? "spooled" : archive ? "missing" : "unknown" };
-      }),
-    };
+    return ids.map((conversation, i) => {
+      const row = archive?.conversations?.[i];
+      if (archive && (row?.id !== conversation || (archive.provider && archive.provider !== provider))) {
+        throw new Error("Polylogue returned a different conversation.");
+      }
+      const state = row?.messages != null ? "archived" : spool.spooled[i] ? "spooled" : archive ? "missing" : "unknown";
+      return {
+        provider, conversation, host: "ok", daemon: archive ? "running" : "no_answer", state,
+        session: row?.session, messages: row?.messages, last_captured_at: row?.last_captured_at,
+        downloading: row?.downloading, files_missing: row?.files_missing, rendered_turns: row?.rendered_turns,
+      };
+    });
   }
 
   /** A cheap setting read shows whether the daemon answers and actions are on. */
   async function status(host) {
     try {
       const setting = await host.call("set", { key: "browser.actions" });
-      return { daemon: "running", chat_actions: setting.value?.type === "boolean" && setting.value.value === true };
+      return { host: "ok", daemon: "running", chat_actions: setting.value?.type === "boolean" && setting.value.value === true };
     } catch (error) {
-      if (!daemonUnreachable(error)) throw error;
-      return { daemon: "no_answer", daemon_reason: error.message, chat_actions: false };
+      if (!daemonUnreachable(error)) return hostFailure(error);
+      return { host: "ok", daemon: "no_answer", daemon_reason: error.message, chat_actions: false };
     }
   }
 
   /** Whether the daemon has read a capture of the conversation. */
   function inArchive(state) {
-    return state === states.IN_ARCHIVE || state === states.IN_ARCHIVE_EMPTY
+    return state === states.IN_ARCHIVE || state === states.IN_ARCHIVE_EMPTY || state === states.IN_ARCHIVE_RENDERED
       || state === states.IN_ARCHIVE_FILES_DOWNLOADING || state === states.IN_ARCHIVE_FILES_MISSING;
   }
 
   /** Whether a capture of the conversation is in the archive or the spool. */
-  function holdsCapture(state) {
+  function holdsCapture(page) {
+    const state = of(page);
     return inArchive(state) || state === states.STORED_BEING_READ || state === states.STORED_DAEMON_NOT_ANSWERING;
   }
 
@@ -125,6 +140,6 @@
 
   root.polylogueCaptureState = Object.freeze({
     ...states, STATES: Object.freeze(Object.values(states)),
-    of, ofArchiveAnswer, inArchive, holdsCapture, canCapture, conversations, status,
+    of, inArchive, holdsCapture, needsFiles, canCapture, conversations, status, hostFailure,
   });
 })(globalThis);

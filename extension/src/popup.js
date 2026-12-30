@@ -75,6 +75,7 @@
     } else if (status.host !== "ok") {
       tone = "bad";
       label = "Polylogue did not answer";
+      detail = status.host_reason || "";
     } else if (status.daemon !== "running") {
       tone = "warn";
       label = "The daemon did not answer";
@@ -151,7 +152,7 @@
     draw("recent", entries, null, () => entries.map(({ row, ago, said }) => {
       const site = globalThis.polylogueProviders[row.provider];
       const li = item(row.title || row.conversation, `${site.label} · ${ago} · ${said.label}`);
-      if (row.error || row.rejected || ["failed", "refused"].includes(row.last?.outcome)) {
+      if (said.detail && ["bad", "warn"].includes(said.tone)) {
         const failure = statusLine();
         failure.textContent = said.detail;
         li.append(failure);

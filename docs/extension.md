@@ -92,7 +92,9 @@ The panel, the popup and the toolbar badge show one state, computed in one place
 | *The daemon did not answer* | nothing is in the spool, and the archive could not be asked | `…` |
 | *Polylogue did not answer*, *Polylogue is not installed for this browser* | the messaging host failed, or is missing | `!` |
 
-A view of a conversation that has not been captured says "Not captured yet". For a conversation in the archive or spool, the panel and popup keep the stored state visible. They show a later failed attempt and its retry count alongside any parser rejection. A refresh started before a capture finishes cannot replace its result. A messaging host that is installed and fails to answer is reported as Polylogue not answering, in the panel and the popup alike.
+A view of a conversation that has not been captured says "Not captured yet". For a conversation in the archive or spool, the panel and popup keep the stored state visible. They show a later failed attempt and its retry count alongside any parser rejection. A refresh started before a capture finishes cannot replace its result. The panel and popup distinguish a missing messaging host from one that failed to answer. If the host refuses a status or conversation lookup, the popup shows its explanation alongside the affected lists or conversation. A lookup for a different conversation cannot supply the reader link.
+
+The sweep retries missing attachments even when the archive found no messages. An import can skip an up-to-date conversation only when the archive holds the provider record with messages and all its files. Rendered turns alone still need the provider record.
 
 ## Provider URLs
 

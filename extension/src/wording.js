@@ -26,8 +26,9 @@
     const lastLine = last ? `Last capture ${ago(last.at)}: ${last.text}${tries}` : "";
     const lastOrFailureLine = failed ? `The last capture ${last.outcome === "refused" ? "was refused" : "failed"} ${ago(last.at)}: ${last.text}${tries}` : lastLine;
     const rejection = page?.rejected && [page.rejected, failed && lastOrFailureLine].filter(Boolean).join(" · ");
-    const said = (tone, label, detail) => rejection && states.inArchive(state)
-      ? { state, tone: "warn", label, detail: `Latest stored capture rejected by the parser: ${rejection}` }
+    const rejectedLine = rejection && `Latest stored capture rejected by the parser: ${rejection}`;
+    const said = (tone, label, detail) => rejectedLine && states.inArchive(state)
+      ? { state, tone: "warn", label, detail: rejectedLine }
       : { state, tone, label, detail };
     switch (state) {
       case states.COULD_NOT_CHECK:
@@ -41,9 +42,12 @@
       case states.HOST_NOT_INSTALLED:
         return said("bad", "Polylogue is not installed for this browser", "Run `polylogue install chrome`.");
       case states.HOST_DID_NOT_ANSWER:
-        return said("bad", "Polylogue did not answer", lastOrFailureLine);
+        return said("bad", "Polylogue did not answer", [
+          page.host_reason, rejectedLine || lastOrFailureLine,
+        ].filter(Boolean).join(" · "));
+      case states.IN_ARCHIVE_RENDERED:
+        return said("warn", "Rendered turns archived", lastOrFailureLine);
       case states.IN_ARCHIVE:
-        if (page.rendered_turns) return said("warn", "Rendered turns archived", lastOrFailureLine);
         return said(failed ? "warn" : "ok", `In the archive: ${page.messages} message${page.messages === 1 ? "" : "s"}`, lastOrFailureLine);
       case states.IN_ARCHIVE_EMPTY:
         return said("warn", "In the archive, but without any message", lastOrFailureLine);
