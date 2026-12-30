@@ -404,9 +404,8 @@ impl AssetRead<'_> {
         chain: i64,
         range: std::ops::Range<u64>,
     ) -> Result<crate::blobs::StoredChain> {
-        crate::staging::require_range(self.conn, input, chain, range.clone())?;
         let catalog = self.archive.paths.inputs_db();
-        crate::blobs::StoredChain::load_on(self.conn, &catalog, input, chain, range)
+        crate::blobs::StoredChain::checked_on(self.conn, &catalog, input, chain, range)
     }
 
     pub(crate) fn stored_body(&self, hash: &BlobHash) -> Result<Option<u64>> {

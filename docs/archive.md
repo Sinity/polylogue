@@ -171,6 +171,10 @@ Nothing imported acts. A delivery or import job another archive accepted is hist
 
 ### Ordinary backups alongside a pack
 
+A restored backup needs only `HOME/archive/`. To export it offline, run `polylogue dev pack-stopped HOME FILE [--since PACK…] [--external-from OTHER_HOME]`. This uses the same pack writer, takes a shared lock in the home to exclude a daemon, attaches the current archive files read-only, and puts temporary work in the process temporary directory. It does not open an index, upgrade the archive or clear its scratch space. Use a private working home for restored databases and their SQLite sidecars. Keep the original backup separate.
+
+Use `polylogue dev verify HOME --manifest FILE` to produce the same revision inventory as `status --verify --manifest FILE` without building an index. Both commands require a new destination. A manifest is withheld if a revision cannot be read. Check the verification result for other problems.
+
 Use `polylogue dev pack unique.pack --external-from HOME` to avoid carrying original bytes twice. First restore the ordinary files from their independent backup and capture or import them into a fresh Polylogue home. Stop its daemon. Give that home as `HOME`, keeping the ordinary backup. The exporter reads its inputs only. It refuses its own archive, copies with the same archive identity and homes that have imported packs.
 
 Every acquisition and its observations stay in the pack. For each current ordinary input the exporter checks the stored blobs and compares the complete revision's input ID, origin, length and BLAKE3 with the exporting archive. Only whole blobs available in that revision can be omitted. Other encodings or chunk boundaries can reduce the saving. Missing or changed originals stay in the pack unless their bytes are independently covered by another checked revision. A damaged blob encountered during the check stops export. Paid vectors always carry their values.
