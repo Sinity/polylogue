@@ -51,6 +51,8 @@ describe("the popup", () => {
     expect((await open(() => state())).text("polylogue-state")).toBe("Running");
     const stopped = await open(() => state({ status: { host: "ok", daemon: "stopped" } }));
     expect(stopped.text("polylogue-state")).toBe("The daemon did not answer");
+    const refused = await open(() => state({ status: { host: "failed", host_reason: "Index opening" } }));
+    expect(refused.text("polylogue-detail")).toBe("Index opening");
     const missing = await open(() => state({ status: { host: "missing", daemon: "unknown" } }));
     expect(missing.text("polylogue-detail")).toBe("Run: polylogue install chrome");
   });

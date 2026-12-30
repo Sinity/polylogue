@@ -174,6 +174,18 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
     return page;
   }
 
+  // An active page and its recent row use the same host answer and local
+  // receipt. A refused lookup cannot erase the parser's earlier verdict.
+  async function conversationFacts(provider, ids, status) {
+    const rows = status && status.host !== "ok"
+      ? ids.map(() => status)
+      : await captureState.conversations(host, provider, ids)
+        .catch((error) => ids.map(() => captureState.hostFailure(error)));
+    return Promise.all(rows.map(async (row, i) => ({
+      ...row, rejected: await capturer.rejection(provider, ids[i]),
+    })));
+  }
+
   async function readPage(tab) {
     const provider = providerOf(tab.url || "");
     const shown = await settings();
@@ -183,28 +195,13 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
     if (!provider) return { provider: null, panel };
     const page = await askPage(chrome, tab.id, { type: "page" }).catch(() => null);
     const conversation = page?.info?.id || null;
-    let held = null;
-    let hostState = "ok";
-    if (conversation) {
-      try {
-        const answer = await captureState.conversations(host, provider, [conversation]);
-        held = { ...answer.conversations[0], daemon: answer.daemon };
-      } catch (error) {
-        hostState = error.code === "host_missing" ? "missing" : "failed";
-      }
-    }
+    const [held] = conversation ? await conversationFacts(provider, [conversation]) : [];
     // Read after the answers above, so a capture that ended meanwhile counts.
     const { results } = await session.get({ results: {} });
     return {
-      provider, conversation, title: tab.title, panel, hidden_site: hidden ? site : null, host: hostState,
+      ...held, provider, conversation, title: tab.title, panel, hidden_site: hidden ? site : null,
       temporary: page?.info?.temporary === true, capturing: capturing.has(tab.id),
-      rejected: conversation ? await capturer.rejection(provider, conversation) : null,
       last: conversation ? results[`${provider}:${conversation}`] || null : null,
-      session: held?.session || null,
-      state: held?.state || "unknown", messages: held?.messages ?? null, daemon: held?.daemon || "no_answer",
-      downloading: held?.downloading === true,
-      files_missing: held?.files_missing === true,
-      rendered_turns: held?.rendered_turns === true,
     };
   }
 
@@ -225,7 +222,7 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
     const { results } = await session.get({ results: {} });
     const recent = Object.values(results).filter((last) => last.stored)
       .sort((a, b) => b.stored.at.localeCompare(a.stored.at)).slice(0, 5)
-      .map((last) => ({ ...last.stored, temporary: last.temporary, last, host: status.host }));
+      .map((last) => ({ ...last.stored, temporary: last.temporary, last }));
     const current = recent.find((row) => row.provider === page?.provider && row.conversation === page.conversation);
     if (current) Object.assign(current, page, {
       title: current.title || page.title, temporary: current.temporary || page.temporary,
@@ -241,15 +238,9 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
       const last = latest.get(provider);
       providers.push({ provider, last, deferred: deferred.includes(provider), job: jobs.find((job) => job.provider === provider) });
       const rows = recent.filter((row) => row !== current && row.provider === provider);
-      if (rows.length && status.host === "ok") {
-        try {
-          const answer = await captureState.conversations(host, provider, rows.map((row) => row.conversation));
-          await Promise.all(rows.map(async (row, i) => Object.assign(row, answer.conversations[i], {
-            daemon: answer.daemon, rejected: await capturer.rejection(provider, row.conversation),
-          })));
-        } catch (error) {
-          for (const row of rows) row.error = error.message;
-        }
+      if (rows.length) {
+        const facts = await conversationFacts(provider, rows.map((row) => row.conversation), status);
+        rows.forEach((row, i) => Object.assign(row, facts[i]));
       }
     }
     return { recent, providers };
@@ -257,14 +248,11 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
 
   async function popup(tabId) {
     const tab = tabId ? await chrome.tabs.get(tabId).catch(() => null) : null;
-    let status;
-    try {
-      status = { ...(await captureState.status(host)), host: "ok" };
-    } catch (error) {
-      status = { host: error.code === "host_missing" ? "missing" : "failed", daemon: "unknown" };
-    }
+    const status = await captureState.status(host);
     // The footer explains a lost connection even if there are no rows.
-    const list = status.daemon === "running" ? listed : async () => ({ rows: [], error: status.daemon_reason || "Check the Polylogue connection below." });
+    const list = status.daemon === "running" ? listed : async () => ({
+      rows: [], error: status.daemon_reason || status.host_reason || "Check the Polylogue connection below.",
+    });
     const { rows: jobs, error: importError } = await list("import_jobs");
     // Held turns, and turns a provider refused before submission: neither is
     // sent until the operator answers.

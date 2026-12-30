@@ -196,16 +196,14 @@ export class ImportJob {
       while (state.next < state.pending.length || state.retry.length) {
         const primary = state.next < state.pending.length;
         const batch = primary ? state.pending.slice(state.next, state.next + BATCH_SIZE) : state.retry.slice(0, BATCH_SIZE);
-        const answer = await captureState.conversations(this.host, job.provider, batch.map(([id]) => id));
-        if (answer.daemon !== "running") throw new ImportPaused("The archive did not answer. Start the import again when it is available.");
-        const held = captureState.ofArchiveAnswer(job.provider, answer);
+        const held = await captureState.conversations(this.host, job.provider, batch.map(([id]) => id));
+        if (held[0].daemon !== "running") throw new ImportPaused("The archive did not answer. Start the import again when it is available.");
         for (const [i, [id, updated]] of batch.entries()) {
           let outcome;
           // Turns read from the rendered page are kept as evidence, but only
           // the provider's own record of the conversation makes it current.
-          if (held[i] === captureState.IN_ARCHIVE
-            && !answer.conversations[i].files_missing && !answer.conversations[i].rendered_turns && updated
-            && answer.conversations[i].last_captured_at >= Date.parse(updated)) {
+          if (captureState.of(held[i]) === captureState.IN_ARCHIVE && updated
+            && held[i].last_captured_at >= Date.parse(updated)) {
             outcome = "unchanged";
             if (i % CHECK_EVERY === 0) await before();
           } else {

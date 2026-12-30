@@ -741,6 +741,41 @@ describe("the background worker's own messages", () => {
     expect(await extension.popup(null)).toMatchObject({ importError: "Index opening", approvalsError: "Index opening" });
   });
 
+  it("keeps a status refusal with each unavailable list, and recovers on refresh", async () => {
+    const { host, extension } = worker();
+    const setting = host.operations.set;
+    host.operations.set = () => ({ status: 503, json: { error: "busy", message: "Index opening" } });
+    expect(await extension.popup(null)).toMatchObject({
+      status: { host: "failed", host_reason: "Index opening" },
+      importError: "Index opening", approvalsError: "Index opening", actionsError: "Index opening",
+    });
+    host.operations.set = setting;
+    expect(await extension.popup(null)).toMatchObject({
+      status: { host: "ok" }, importError: null, approvalsError: null, actionsError: null,
+    });
+  });
+
+  it("keeps the active and recent conversation in agreement when lookup fails", async () => {
+    const { host, extension } = worker();
+    await extension.captureTab(1, "asked");
+    host.operations["internal conversations"] = () => ({ status: 503, json: { error: "busy", message: "Index opening" } });
+    const { page, recent } = await extension.popup(1);
+    const inactive = await extension.popup(null);
+    const wording = globalThis.polylogueWording.conversation;
+    expect(wording(page)).toMatchObject({ state: "host_did_not_answer", detail: expect.stringContaining("Index opening") });
+    expect(wording(recent[0])).toEqual(wording(page));
+    expect(wording(inactive.recent[0])).toEqual(wording(page));
+  });
+
+  it.each([["chatgpt", "different"], ["grok", "c1"]])("refuses a session for the wrong conversation (%s, %s)", async (provider, id) => {
+    const { extension } = worker({
+      "internal conversations": () => ({ json: { provider, conversations: [{ id, session: `${provider}:${id}`, messages: 1 }] } }),
+    });
+    const { page } = await extension.popup(1);
+    expect(page.session).toBeUndefined();
+    expect(page.host_reason).toMatch(/different conversation/);
+  });
+
   it("shows on each tab's badge what is wrong with its conversation, and nothing while all is well", async () => {
     let messages = 2;
     const { chrome, extension } = worker({
@@ -817,7 +852,7 @@ it.each(["this", "an earlier"])("asks only for the files the host holds no resul
   expect(await second.outbox.pending()).toEqual([]);
 });
 
-it.each(["import_job", "sweep"])("asks again only for refused files on %s", async (reason) => {
+it.each([["import_job", 1], ["sweep", 1], ["sweep", 0]])("asks again only for refused files on %s with %i messages", async (reason, messages) => {
   const host = storingHost([{ id: "body", message: "m1" }, { id: "refused", message: "m1" }]);
   const page = chatgptPage();
   let available = false;
@@ -834,7 +869,7 @@ it.each(["import_job", "sweep"])("asks again only for refused files on %s", asyn
   };
   const { inspect } = host.operations;
   host.operations.inspect = (message) => { const { json: listed } = inspect(message); return { json: { ...listed, scope: "account" } }; };
-  host.operations["internal conversations"] = () => ({ json: { conversations: [{ id: "c1", messages: 1, files_missing: true }] } });
+  host.operations["internal conversations"] = () => ({ json: { conversations: [{ id: "c1", messages, files_missing: true }] } });
   const chrome = fakeChrome({ operations: host.operations, pages: { 1: answer }, tabs: [{ id: 1, url: "https://chatgpt.com/c/c1" }] });
   const { capturer } = start(chrome, { indexedDB: new IDBFactory() });
   const capture = async () => {
@@ -1126,12 +1161,12 @@ it("keeps other recent captures readable when one provider lookup fails", async 
     ? { status: 503, json: { error: "busy", message: "Lookup unavailable" } }
     : { json: { conversations: [{ id: "c1", session: "chatgpt:c1", messages: 3 }] } };
   const chrome = fakeChrome({ operations: host.operations });
-  const stored = (provider, at) => ({ at, outcome: "stored", temporary: false, stored: { provider, conversation: "c1", at } });
+  const stored = (provider, at) => ({ at, outcome: "stored", text: "stored", temporary: false, stored: { provider, conversation: "c1", at } });
   await chrome.storage.session.set({ results: {
     "grok:c1": stored("grok", "2026-01-02T00:00:00Z"),
     "chatgpt:c1": stored("chatgpt", "2026-01-01T00:00:00Z"),
   } });
   const { recent } = await start(chrome, { indexedDB: new IDBFactory() }).popup(null);
-  expect(recent[0]).toMatchObject({ provider: "grok", error: "Lookup unavailable" });
+  expect(recent[0]).toMatchObject({ provider: "grok", host: "failed", host_reason: "Lookup unavailable" });
   expect(recent[1]).toMatchObject({ session: "chatgpt:c1", messages: 3, state: "archived" });
 });

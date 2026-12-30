@@ -106,6 +106,7 @@ describe("a conversation's capture state", () => {
       [{ ...page, host: "failed", state: "unknown", last: failed }, "host_did_not_answer"],
       [{ ...page, state: "archived" }, "in_archive"],
       [{ ...page, state: "archived", messages: 0 }, "in_archive_empty"],
+      [{ ...page, state: "archived", rendered_turns: true }, "in_archive_rendered"],
       [{ ...page, state: "archived", last: failed }, "in_archive"],
       [{ ...page, state: "archived", downloading: true }, "in_archive_files_downloading"],
       [{ ...page, state: "archived", files_missing: true }, "in_archive_files_missing"],
@@ -138,18 +139,20 @@ describe("a conversation's capture state", () => {
     }
   });
 
-  it("reads the host's answer about several conversations, one state each", () => {
-    const answer = { daemon: "running", conversations: [
-      { id: "a", state: "archived", messages: 2, downloading: false },
-      { id: "b", state: "archived", messages: 2, downloading: true },
-      { id: "c", state: "spooled", messages: null, downloading: null },
-      { id: "d", state: "missing" },
-    ] };
-    const read = states.ofArchiveAnswer("chatgpt", answer);
+  it("reads the host's answer about several conversations, one state each", async () => {
+    const host = {
+      spooled: async () => ({ spooled: [false, false, true, false] }),
+      call: async () => ({ conversations: [
+        { id: "a", messages: 2 },
+        { id: "b", messages: 2, downloading: true },
+        { id: "c", messages: null },
+        { id: "d", messages: null },
+      ] }),
+    };
+    const rows = await states.conversations(host, "chatgpt", ["a", "b", "c", "d"]);
+    const read = rows.map(states.of);
     expect(read).toEqual(["in_archive", "in_archive_files_downloading", "stored_being_read", "not_captured"]);
     expect(read.map(states.inArchive)).toEqual([true, true, false, false]);
-    expect(read.map(states.holdsCapture)).toEqual([true, true, true, false]);
-    expect(states.ofArchiveAnswer("chatgpt", { daemon: "no_answer", conversations: [{ id: "a", state: "spooled" }, { id: "b", state: "unknown" }] }))
-      .toEqual(["stored_daemon_not_answering", "daemon_did_not_answer"]);
+    expect(rows.map(states.holdsCapture)).toEqual([true, true, true, false]);
   });
 });
