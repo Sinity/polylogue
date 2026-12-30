@@ -485,11 +485,32 @@ impl crate::read::Reader<'_> {
     /// session whose stored root that is, the same membership listings,
     /// counts, measures and logical activity use; `session` itself always.
     pub fn logical_sessions(&self, session: &SessionId) -> Result<Vec<SessionId>> {
+        self.logical_session_ids(session, false)
+    }
+
+    /// Recorded members only. An absent recipient or missing root must not
+    /// be resolved as a reference (possibly a prefix of an unrelated ID).
+    pub fn recorded_logical_sessions(&self, session: &SessionId) -> Result<Vec<SessionId>> {
+        self.logical_session_ids(session, true)
+    }
+
+    fn logical_session_ids(
+        &self,
+        session: &SessionId,
+        recorded_only: bool,
+    ) -> Result<Vec<SessionId>> {
         let root = self.logical_root(session)?;
+        let direct = if recorded_only {
+            "SELECT id FROM session WHERE id IN (?1, ?2)"
+        } else {
+            "SELECT ?1 UNION SELECT ?2"
+        };
         let ids: Vec<String> = self.conn()?.values(
-            "SELECT ?1 UNION SELECT ?2 UNION
+            &format!(
+                "{direct} UNION
              SELECT s.id FROM session_lineage v JOIN session s ON s.pk=v.session_pk
-             WHERE v.root=?1 ORDER BY 1",
+             WHERE v.root=?1 ORDER BY 1"
+            ),
             [root.to_string(), session.to_string()],
         )?;
         ids.into_iter()
