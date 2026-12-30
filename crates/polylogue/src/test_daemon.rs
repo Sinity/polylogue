@@ -13,6 +13,40 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// HTTP and MCP derive request IDs separately. The same sequence without an
+/// explicit ID must reapply state changes and deduplicate additions on both.
+pub(crate) fn check_state_retries(
+    write: impl Fn(&str, serde_json::Value),
+    rows: impl Fn(&str) -> Vec<serde_json::Value>,
+) {
+    use serde_json::json;
+
+    let session = "session:claude-code:s1";
+    let tagged = "annotations where kind:tag";
+    let tag = || write(session, json!([{"verb":"tag","name":"reviewed"}]));
+    tag();
+    let first = rows(tagged);
+    assert_eq!(first.len(), 1);
+    tag();
+    assert_eq!(rows(tagged), first, "a repeat adds no tag");
+    let withdrawn = first[0].as_str().unwrap().to_owned();
+    for _ in 0..2 {
+        write(&withdrawn, json!([{"verb":"withdraw"}]));
+        assert!(rows(tagged).is_empty());
+    }
+    tag();
+    assert_eq!(rows(tagged).len(), 1);
+
+    // One added note gives the whole line the identity of its content.
+    for _ in 0..2 {
+        write(
+            session,
+            json!([{"verb":"tag","name":"read"},{"verb":"note","text":"Once."}]),
+        );
+    }
+    assert_eq!(rows("annotations where kind:note").len(), 1);
+}
+
 /// Loop and request workers of a test daemon unless a test asks for others.
 const DEFAULT_WORKERS: usize = 2;
 

@@ -89,6 +89,97 @@ fn the_rows_api_pages_back_with_the_previous_cursor_of_its_reply() {
     assert!(back["previous"].is_null(), "{back}");
 }
 
+fn write_without_id(r: &Reader, body: Value) {
+    let request = own_origin(authed(post("/api/v1/rows")))
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let (status, _, raw) = rt().block_on(send(r, request));
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    let result: Value = serde_json::from_str(&raw).unwrap();
+    assert!(result.get("error").is_none(), "{result}");
+}
+
+fn references(r: &Reader, selection: &str) -> Vec<Value> {
+    let path = format!("/api/v1/rows?selection={}", enc(selection));
+    let request = authed(get(&path)).body(Body::empty()).unwrap();
+    let (status, _, raw) = rt().block_on(send(r, request));
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    serde_json::from_str::<Value>(&raw).unwrap()["references"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+#[test]
+fn http_reapplies_a_withdrawn_tag_but_retries_a_mixed_write_once() {
+    let r = reader();
+    test_daemon::check_state_retries(
+        |selection, steps| write_without_id(&r, json!({"selection":selection,"steps":steps})),
+        |selection| references(&r, selection),
+    );
+}
+
+#[test]
+fn http_reapplies_field_answers_and_verdicts_without_a_request_id() {
+    let r = reader();
+    let session = "session:claude-code:s1";
+    write_without_id(
+        &r,
+        json!({"steps":[{"verb":"field","name":"work/done","instruction":"Is the work finished?","type":"enum","values":["yes","no"],"on":["sessions"]}]}),
+    );
+    let yes = json!({"selection":session,"steps":[{"verb":"set","answer":"work/done=yes"}]});
+    let line = json!({"target":session,"field":"work/done","value":"no"}).to_string();
+    let no = json!({"steps":[{"verb":"fill","lines":line}]});
+    for _ in 0..2 {
+        for (request, answer) in [(&yes, "yes"), (&no, "no")] {
+            for _ in 0..2 {
+                write_without_id(&r, request.clone());
+                assert_eq!(
+                    references(&r, &format!("sessions where work/done:{answer}")).len(),
+                    1
+                );
+            }
+        }
+    }
+
+    use polylogue_model::{
+        Author, Origin,
+        authorship::{Authorship, Channel},
+    };
+    let proposal = test_daemon::Call::new(
+        "rows",
+        json!({"selection":session,"steps":[{"verb":"note","text":"proposal"}]}),
+    )
+    .id("proposal")
+    .authorship(Authorship {
+        author: Author::AgentOrigin(Origin::new("codex").unwrap()),
+        via: Channel::Mcp,
+    })
+    .answer(&r.web.daemon);
+    crate::test_answers::step(proposal);
+    let note = &references(&r, "annotations where kind:note")[0];
+    // Only the operator's judgment counts. An in-process request has no peer.
+    let mut server = start_on(Arc::clone(&r.web.daemon), 0).unwrap();
+    for (verdict, state) in [
+        ("accept", "accepted"),
+        ("reject", "rejected"),
+        ("accept", "accepted"),
+    ] {
+        for _ in 0..2 {
+            super::authorship::post_from(
+                &server,
+                json!({"selection":note,"steps":[{"verb":"judge","verdict":verdict}]}),
+                &[],
+            );
+            assert_eq!(
+                references(&r, &format!("annotations where kind:note judged:{state}")).len(),
+                1
+            );
+        }
+    }
+    server.shutdown().unwrap();
+}
+
 #[test]
 fn search_writes_are_available_through_the_command_table() {
     let r = reader();

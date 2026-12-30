@@ -1,5 +1,6 @@
 //! Client output of the same finite reading. Files and directories publish
 //! only after a validated completion; staged failures keep their diagnosis.
+pub(super) mod attachment;
 pub(crate) mod bundle;
 
 #[cfg(test)]

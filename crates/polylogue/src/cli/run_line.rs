@@ -751,13 +751,16 @@ fn deliver(
     let request = delivery.request;
     if !delivery.explained_locally()
         && !delivery.rows.dry_run
-        && super::attachment::reads_attachment(delivery.rows)
+        && matches!(delivery.rows.steps.as_slice(), [Step::Read(_)])
+        && crate::protocol::selects_attachment(&request.arguments)
         && let Some(destination) = delivery
             .destination(0)
             .filter(|destination| **destination != Destination::Stdout)
     {
         return match destination {
-            Destination::File(path) => super::attachment::write_to(client, request, path, json),
+            Destination::File(path) => {
+                super::write_out::attachment::write_to(client, request, path, json)
+            }
             _ => super::fail(
                 client.output,
                 json,

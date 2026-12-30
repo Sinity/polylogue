@@ -800,19 +800,23 @@ fn retrying_a_role_send_repeats_the_instance_it_started() {
     d.daemon
         .acts
         .release_host(&SessionId::parse("codex:t1").unwrap());
-    let request = new_request_id();
     let send = || {
-        let answer = crate::test_daemon::Call::new(
-            "rows",
-            json!({
-                "references": ["role:reviewer"],
-                "steps": [{"verb": "send", "text": "review my diff"}]
-            }),
-        )
-        .id(&request)
-        .authorship(invocation(&d).authorship)
-        .wake(polylogue_reading::operation::Wake::Operator)
-        .answer(&d.daemon);
+        // Parse each retry independently, as a client supplying no request ID.
+        let authorship = invocation(&d).authorship;
+        let author = command_surface::Author::parse(&authorship.author.to_string()).unwrap();
+        let request = crate::commands::declarations()
+            .parse_http_call(
+                json!({"operation":"rows","arguments":{
+                    "references": ["role:reviewer"],
+                    "steps": [{"verb": "send", "text": "review my diff"}]
+                }}),
+                &author,
+            )
+            .unwrap();
+        let answer = crate::test_daemon::Call::from_request(&request)
+            .authorship(authorship)
+            .wake(polylogue_reading::operation::Wake::Operator)
+            .answer(&d.daemon);
         let crate::protocol::line::StepAnswer::Sent(sent) = crate::test_answers::step(answer)
         else {
             panic!("expected a send report");

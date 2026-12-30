@@ -180,7 +180,7 @@ fn a_state_is_set_again_without_a_request_id() {
         let call = json!({"arguments":{"selection":selection,"steps":steps}});
         let (text, answer, failed) = invoke(paths, ToolAccess::Write, call);
         assert!(!failed, "{text}");
-        answer.value().unwrap().clone()
+        answer.value().unwrap();
     };
     let rows = |selection: &str| {
         let call = json!({"arguments":{"selection":selection}});
@@ -191,30 +191,7 @@ fn a_state_is_set_again_without_a_request_id() {
             .unwrap()
             .clone()
     };
-    let session = "session:claude-code:s1";
-    let tagged = "annotations where kind:tag";
-    let tag = || write(session, json!([{"verb":"tag","name":"reviewed"}]));
-    tag();
-    let first = rows(tagged);
-    assert_eq!(first.len(), 1);
-    tag();
-    assert_eq!(rows(tagged), first, "a repeat adds no tag");
-    let withdrawn = first[0].as_str().unwrap().to_owned();
-    for _ in 0..2 {
-        write(&withdrawn, json!([{"verb":"withdraw"}]));
-        assert!(rows(tagged).is_empty());
-    }
-    tag();
-    assert_eq!(rows(tagged).len(), 1);
-
-    // One added note gives the whole line the identity of its content.
-    for _ in 0..2 {
-        write(
-            session,
-            json!([{"verb":"tag","name":"read"},{"verb":"note","text":"Once."}]),
-        );
-    }
-    assert_eq!(rows("annotations where kind:note").len(), 1);
+    test_daemon::check_state_retries(write, rows);
 }
 
 #[test]
