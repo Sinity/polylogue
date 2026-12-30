@@ -15,6 +15,7 @@ use polylogue_model::Json;
 pub use polylogue_model::{BackgroundUpdate, DocumentRow, ExtractedBlob, MessageRow, Output};
 use polylogue_model::{CountMismatch, RecordCounts, RecordOutcome};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::ops::Range;
 
 pub trait Parser {
     /// The parser state: what a parser carries from one record to the next
@@ -60,13 +61,27 @@ impl ParseStep {
     /// A step covering the whole of a `length`-byte input from its start,
     /// whose records do not repeat whole conversations.
     pub fn whole(output: Output, counts: RecordCounts, length: u64) -> Self {
+        Self::over(output, counts, 0..length)
+    }
+
+    fn over(output: Output, counts: RecordCounts, range: Range<u64>) -> Self {
         Self {
             output,
             counts,
-            consumed: length,
-            start: 0,
+            consumed: range.end,
+            start: range.start,
             repeats_whole_conversations: false,
         }
+    }
+
+    pub(crate) fn unreadable(
+        kind: &str,
+        error: String,
+        range: Range<u64>,
+    ) -> Result<Self, CountMismatch> {
+        let mut records = Records::default();
+        records.record(kind, &RecordOutcome::unreadable(error));
+        Ok(Self::over(Output::default(), records.finish()?, range))
     }
 
     /// What an item reader's `begin` gives for its whole input: the rows the
@@ -81,20 +96,21 @@ impl ParseStep {
         Ok(Some(Self::whole(output, counts, length)))
     }
 
-    /// As [`Self::begin`], from what `state` puts in a sink whose rows cite
-    /// the whole input. `records` holds what the scan counted already.
-    pub(crate) fn begin_with(
+    /// The rows and the step cite the same range, including for a staged
+    /// export item read out of source order.
+    pub(crate) fn read(
+        range: Range<u64>,
         mut records: Records,
-        length: u64,
-        state: impl FnOnce(&mut crate::document::Sink<'_>),
-    ) -> Result<Option<Self>, String> {
+        read: impl FnOnce(&mut crate::document::Sink<'_>) -> Result<(), String>,
+    ) -> Result<Self, String> {
         let mut output = Output::default();
-        state(&mut crate::document::Sink::new(
+        read(&mut crate::document::Sink::new(
             &mut output,
             &mut records,
-            0..length,
-        ));
-        Self::begin(output, records, length)
+            range.clone(),
+        ))?;
+        let counts = records.finish().map_err(|error| error.to_string())?;
+        Ok(Self::over(output, counts, range))
     }
 }
 
@@ -278,8 +294,8 @@ pub(crate) fn run_document<D: DocumentParser + ?Sized>(
 fn run_capture(
     parser: &dyn DocumentParser,
     body: &[u8],
-    cited: std::ops::Range<u64>,
-    covered: std::ops::Range<u64>,
+    cited: Range<u64>,
+    covered: Range<u64>,
 ) -> Result<ParseStep, ParseError> {
     let mut output = Output::default();
     let mut records = Records::default();
@@ -288,11 +304,8 @@ fn run_capture(
         &mut crate::document::Sink::capture(&mut output, &mut records, cited),
     );
     Ok(ParseStep {
-        output,
-        counts: records.finish()?,
-        consumed: covered.end,
-        start: covered.start,
         repeats_whole_conversations: true,
+        ..ParseStep::over(output, records.finish()?, covered)
     })
 }
 
@@ -569,18 +582,11 @@ fn after_capture(bytes: &[u8]) -> Result<(usize, Option<ParseStep>), ParseError>
 /// A step over capture-log bytes that hold no readable capture: one record,
 /// counted unreadable with its reason, and no rows.
 fn unreadable_capture(reason: &str, start: u64, end: usize) -> Result<ParseStep, ParseError> {
-    let mut records = Records::default();
-    records.record(
+    Ok(ParseStep::unreadable(
         "capture",
-        &RecordOutcome::unreadable(format!("invalid capture log: {reason}")),
-    );
-    Ok(ParseStep {
-        output: Output::default(),
-        counts: records.finish()?,
-        consumed: end as u64,
-        start,
-        repeats_whole_conversations: false,
-    })
+        format!("invalid capture log: {reason}"),
+        start..end as u64,
+    )?)
 }
 
 fn empty_steps() -> Result<Vec<ParseStep>, ParseError> {

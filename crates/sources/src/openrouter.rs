@@ -211,9 +211,11 @@ impl ExportParser for OpenRouter {
             .map(serde_json::from_slice::<Json>)
             .transpose()
             .map_err(|e| e.to_string())?;
-        ParseStep::begin_with(Records::default(), length, |sink| {
+        ParseStep::read(0..length, Records::default(), |sink| {
             self.start(&doc, first.as_ref(), sink);
+            Ok(())
         })
+        .map(Some)
     }
 
     fn item(
