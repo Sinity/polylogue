@@ -193,8 +193,8 @@ pub(crate) struct MessageRow {
     /// Its blocks in order.
     pub blocks: Vec<BlockRow>,
     pub calls: Vec<CallRow>,
-    /// The inputs whose parses state the message.
-    pub inputs: Vec<i64>,
+    /// For a timed message stated just once, the input of that statement.
+    pub sole_input: Option<i64>,
 }
 
 pub(crate) struct BlockRow {
@@ -917,31 +917,26 @@ impl Rows {
             return Ok(());
         }
         let laying_out = self.transcript.is_some();
-        let (columns, join) = if laying_out {
-            (
-                // The chosen statement already supplies the input when it
-                // is the only one. The covering index can prove that
-                // without fetching any statement payload a second time.
-                format!(
-                    ", CASE WHEN m.at IS NOT NULL AND NOT EXISTS (
-                         SELECT 1 FROM message_parse p WHERE p.message_pk = m.pk
-                         LIMIT 1 OFFSET 1
-                     ) THEN s.input_pk END, {}",
-                    lines::Header::COLUMNS
-                ),
-                "JOIN message_parse s ON s.pk=m.statement_pk",
-            )
+        let columns = if laying_out {
+            format!(", {}", lines::Header::COLUMNS)
         } else {
-            (String::new(), "")
+            String::new()
         };
+        // One statement is enough for the usual input span. Test for a
+        // second via the covering index in both initial and resumed folds.
         self.messages.fill(
             conn,
             &format!(
                 "SELECT m.pk, m.id, m.session_order, m.written_by, m.prompt_kind, m.model,
                             m.at, m.words, m.stop_reason, m.duplicate_of IS NOT NULL,
                             {},
-                            m.at_until, m.at_precision, m.output_tokens{columns}
-                     FROM message m INDEXED BY message_session {join}
+                            m.at_until, m.at_precision, m.output_tokens,
+                            CASE WHEN m.at IS NOT NULL AND NOT EXISTS (
+                                SELECT 1 FROM message_parse p WHERE p.message_pk = m.pk
+                                LIMIT 1 OFFSET 1
+                            ) THEN s.input_pk END{columns}
+                     FROM message m INDEXED BY message_session
+                     JOIN message_parse s ON s.pk=m.statement_pk
                      WHERE m.session_pk = ?1",
                 crate::session_sql::own_messages("m", None)
             ),
@@ -974,11 +969,7 @@ impl Rows {
                         at_precision: r.get(12)?,
                         blocks: Vec::new(),
                         calls: Vec::new(),
-                        inputs: if laying_out {
-                            r.get::<_, Option<i64>>(INPUT_PK)?.into_iter().collect()
-                        } else {
-                            Vec::new()
-                        },
+                        sole_input: r.get(INPUT_PK)?,
                     },
                     header,
                 ))
@@ -1096,14 +1087,6 @@ impl Rows {
                         },
                     })
                 })?
-                .collect::<rusqlite::Result<_>>()?;
-        }
-        if m.at.is_some() && m.inputs.is_empty() {
-            m.inputs = conn
-                .prepare_cached(
-                    "SELECT DISTINCT input_pk FROM message_parse WHERE message_pk = ?1 ORDER BY input_pk",
-                )?
-                .query_map([m.pk], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
         }
         Ok(())

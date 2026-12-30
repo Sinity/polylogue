@@ -150,7 +150,7 @@ fn rows(generated: &[Generated]) -> Vec<MessageRow> {
                 own: true,
                 blocks,
                 calls,
-                inputs: Vec::new(),
+                sole_input: None,
             }
         })
         .collect()

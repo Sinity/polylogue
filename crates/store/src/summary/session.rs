@@ -121,20 +121,31 @@ impl LatestPeriod {
 }
 
 impl Spans {
-    pub(super) fn add(&mut self, m: &MessageRow) {
+    pub(super) fn add(&mut self, conn: &Connection, m: &MessageRow) -> Result<()> {
         let Some(at) = m.at else {
-            return;
+            return Ok(());
         };
         self.latest.add(
             at,
             m.at_until,
             m.at_precision.as_deref().unwrap_or("instant"),
         );
-        for input in &m.inputs {
-            let span = self.inputs.entry(*input).or_insert((at, at));
+        let mut include = |input| {
+            let span = self.inputs.entry(input).or_insert((at, at));
             span.0 = span.0.min(at);
             span.1 = span.1.max(at);
+        };
+        if let Some(input) = m.sole_input {
+            include(input);
+        } else {
+            // Extrema do not depend on statement order or repetitions.
+            let mut sources =
+                conn.prepare_cached("SELECT input_pk FROM message_parse WHERE message_pk = ?1")?;
+            for input in sources.query_map([m.pk], |r| r.get(0))? {
+                include(input?);
+            }
         }
+        Ok(())
     }
 }
 
@@ -146,11 +157,11 @@ impl OrderedSummary for Inputs {
     fn step(
         state: &mut Spans,
         row: &SessionRow,
-        _: &Context<'_>,
+        cx: &Context<'_>,
         _: &mut Output,
     ) -> Result<ResumeCheck> {
         if let SessionRow::Message(m) = row {
-            state.add(m);
+            state.add(cx.conn, m)?;
         }
         Ok(ResumeCheck::Continue)
     }

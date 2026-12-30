@@ -185,7 +185,7 @@ pub(crate) fn figures(conn: &Connection, pk: i64) -> Result<Figures> {
         counts.add(&m);
         values.add(&m);
         title.add(conn, &m)?;
-        inputs.add(&m);
+        inputs.add(conn, &m)?;
         work.add(&m, &mut found);
         if !m.own {
             continue;
