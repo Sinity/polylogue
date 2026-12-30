@@ -799,6 +799,12 @@ a transaction commits, the chosen statement and the statements supplying
 other fields all belong to that message. Changing which statement is shown
 leaves the original evidence in place.
 
+The writer checks a page of incoming IDs together for existing messages.
+If neither those IDs nor copies of them are displayed, it can defer the
+single-statement inserts without reading each displayed row. Any immediate
+publication ends that shortcut, because a conversation may have gained a
+copy under another ID. Selection still considers all source statements.
+
 During an explicit reread the visible rows keep the old parser's version
 until their replacement commits. A parser change can change which
 conversation owns a shared node even when the statements compare equal.

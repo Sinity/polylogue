@@ -804,15 +804,27 @@ impl<'c> CompositionWork<'_, 'c> {
         let mut composed = BTreeSet::new();
         while !pending.is_empty() {
             let mut fresh = Vec::new();
-            for message in pending.drain(..) {
-                if !composed.contains(&message) {
-                    sessions.extend(self.compose_message(&message, &mut fresh)?);
-                    if fresh.len() == 256 {
-                        self.insert_page(&mut fresh)?;
+            let mut ids = pending.drain(..);
+            while ids.len() != 0 {
+                // Publication can create a copy under another ID. Never
+                // carry evidence of absence across an insert or update.
+                let count = ids.len().min(256 - fresh.len());
+                let mut unshown = messages::unshown(self.context.tx, &ids.as_slice()[..count])?;
+                for message in ids.by_ref().take(count) {
+                    if composed.contains(&message) {
+                        continue;
                     }
+                    let queued = fresh.len();
+                    sessions.extend(self.compose_message(&message, unshown, &mut fresh)?);
                     composed.insert(message);
+                    // Only a deferred direct insert leaves the page untouched.
+                    unshown &= fresh.len() > queued;
+                }
+                if fresh.len() == 256 {
+                    self.insert_page(&mut fresh)?;
                 }
             }
+            drop(ids);
             self.insert_page(&mut fresh)?;
             std::mem::swap(&mut pending, &mut self.displaced);
         }
