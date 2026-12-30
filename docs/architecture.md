@@ -770,7 +770,7 @@ needs, and the open path does only that work:
 | `parse` | each chain's state and what its parse states, texts and content groups, unexpected fields, and the sessions, messages, blocks, tool calls, events, documents and links composed from the parses, including duplicate marks, active paths and their cross-session dependencies, transcript lines and cursor state | `base` |
 | `summary` | delayed session summaries and fold checkpoints | `parse` |
 | `spawn_cards` | first call position of each spawn, including links with no known call | `parse` |
-| `work_indexes` | indexes for repository comparisons covering calls that worked, spans that used the start, wall time and pricing inputs | `summary` |
+| `work_indexes` | indexes for session tool counts and repository comparisons covering calls that worked, spans that used the start, wall time and pricing inputs | `summary` |
 | `places` | what each directory was over time, composed from the statements about it | `parse` |
 | `live` | live intervals, processes and their resource counters | `parse` |
 | `search` | text folding and tokenization, search membership, the tool-call trigram index, alternate text, the prose index and the full-text files | `parse` |
