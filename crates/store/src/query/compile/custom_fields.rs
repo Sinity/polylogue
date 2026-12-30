@@ -747,10 +747,18 @@ pub(crate) fn head_commit(
     let v = commit_prefix(x)?;
     let from = c.text_param(&v);
     let to = c.text_param(&format!("{v}g"));
+    // Invert hook_rows_of: start from the matching log entries and carry
+    // each call ID down spawn edges only. Intermediate sessions need not
+    // have a transcript. UNION deduplicates paths and terminates on cycles.
     Ok(format!(
-        "EXISTS (SELECT 1 FROM live_head_move h WHERE h.after_id >= {from} AND h.after_id < {to} \
-         AND h.creates AND {})",
-        super::super::fields::hook_rows_of("h", &x.scope.a.t)
+        "{t}.pk IN (WITH RECURSIVE observed(session_id, call_id) AS (\
+            SELECT owner.id, h.call_id FROM live_head_move h JOIN session owner ON owner.pk=h.session_pk \
+            WHERE h.after_id >= {from} AND h.after_id < {to} AND h.creates \
+            UNION SELECT l.child_id, o.call_id FROM observed o JOIN session_link l \
+            ON l.parent_id=o.session_id AND l.kind='spawn') \
+         SELECT tc.pk FROM observed o CROSS JOIN session s ON s.id=o.session_id \
+         CROSS JOIN tool_call tc ON tc.session_pk=s.pk AND tc.call_id=o.call_id)",
+        t = x.scope.a.t
     ))
 }
 

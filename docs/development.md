@@ -56,6 +56,23 @@ A Nix-only diff under either option skips Clippy and Rust tests.
 
 Shared [devkit run history](https://github.com/Sinity/polylogue-sinex-common/blob/master/crates/devkit/README.md#runs) distinguishes stalled builds from test failures. Check the last Cargo event before retrying.
 
+### Sessions that observed a landing
+
+Run `cargo xtask landing-sessions OWNER/REPO FULL_SHA` with the published squash ID.
+The command reads the local devkit landing history and asks the running
+Polylogue service through the installed read-only client. It accepts a single
+merged receipt for that repository and commit. Missing, ambiguous or
+inconsistent evidence fails the command, as does an incomplete query.
+
+The JSON result names the queue controller and check job and lists the source
+commits in the queue's recorded order. Each observation identifies a session,
+its tool call and the call's [HEAD evidence](live-sessions.md#live-state).
+Only a full commit ID in a recorded HEAD move qualifies. An empty list means
+no recorded match. The call's `head_attribution` is the weakest evidence
+across its moves. A commit appearing during a call can have another maker.
+The queue publishes the squash. Neither these observations nor the Git
+author field establish who wrote surviving content.
+
 ## Repository security
 
 GitHub lists dependency alerts under Security → Dependabot and secret
