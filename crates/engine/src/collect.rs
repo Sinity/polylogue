@@ -8,7 +8,7 @@
 use crate::Config;
 use polylogue_model::Failure;
 use polylogue_sources::locations::{Matched, OWN_STATE, TOOLS, Tool, unrecognized_pattern};
-use polylogue_sources::{Arrival, ORIGINS, OriginSpec, Root};
+use polylogue_sources::{Arrival, Claim, ORIGINS, OriginSpec, Root};
 use polylogue_store::activity;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -231,7 +231,8 @@ pub(crate) fn instruction_target(config: &Config, path: &Path) -> std::io::Resul
 
 /// Changed files and the contents of newly created or moved directories,
 /// each classified as the full walk classifies it. A directory is listed
-/// only where a location can name a file beneath it.
+/// only where a location can name a file beneath it. A description that
+/// arrived brings the file it is about, which waited for it.
 pub fn scan_paths(config: &Config, paths: &BTreeSet<PathBuf>) -> (Vec<FoundFile>, Vec<PathBuf>) {
     let mut scan = Scan::default();
     if paths.is_empty() {
@@ -239,6 +240,8 @@ pub fn scan_paths(config: &Config, paths: &BTreeSet<PathBuf>) -> (Vec<FoundFile>
     }
     let running = AtomicBool::new(false);
     let sources = Sources::of(config, &running);
+    let described = paths.iter().filter_map(|path| sources.described(path));
+    let paths: &BTreeSet<PathBuf> = &described.chain(paths.iter().cloned()).collect();
     for path in paths {
         if path.parent().is_some_and(|parent| under(paths, parent)) {
             continue;
@@ -391,7 +394,10 @@ impl<'c> Sources<'c> {
                 } else {
                     base
                 };
-                if !areas.keys().any(|area| root.starts_with(area)) {
+                // A directory a setting names has coverage of its own, so
+                // that it shows when it is not there.
+                let covered = areas.keys().any(|area| root.starts_with(area));
+                if !covered || config.roots.named.contains(&root) {
                     let own = (root == config.state_dir()).then_some(&OWN_STATE);
                     areas.entry(root).or_insert(own);
                 }
@@ -405,6 +411,15 @@ impl<'c> Sources<'c> {
                 .map(|origin| (config.root(origin.root), origin))
                 .collect(),
         }
+    }
+
+    /// The file a description at `path` is about, at an origin whose files
+    /// are read only with one.
+    fn described(&self, path: &Path) -> Option<PathBuf> {
+        self.origins
+            .iter()
+            .filter(|(root, _)| path.starts_with(root))
+            .find_map(|(_, origin)| (origin.described_files.as_ref()?.described)(path))
     }
 
     /// The one rule for whose a file is, used for a changed file and by the
@@ -579,7 +594,15 @@ pub(crate) fn scan_with_known(
         let mut unchecked = Vec::new();
         let status = match fs::metadata(root) {
             Ok(_) => Accessibility::Accessible,
-            Err(error) if error.kind() == ErrorKind::NotFound => Accessibility::Absent,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                if config.roots.named.contains(root) {
+                    let missing = "a setting names this directory and it does not exist";
+                    scan.unread(root, root, std::io::Error::new(error.kind(), missing));
+                    Accessibility::Unavailable
+                } else {
+                    Accessibility::Absent
+                }
+            }
             Err(_) => Accessibility::Unavailable,
         };
         sources.files(root, root, &mut files, &mut scan, &|_| true);
@@ -626,22 +649,23 @@ pub(crate) fn scan_with_known(
                         *known == (origin.name, polylogue_store::FileFacts::of(&meta))
                     });
                     let claim = if alias || unchanged_known {
-                        Ok(true)
+                        Ok(Claim::Taken)
                     } else {
                         origin.claims(&path)
                     };
                     let (class, reason) = match claim {
-                        Ok(true) => {
+                        Ok(Claim::Taken) => {
                             scan.found.push(FoundFile {
                                 path: path.clone(),
                                 origin,
                             });
                             (Class::Collected, None)
                         }
-                        Ok(false) => (
+                        Ok(Claim::OtherFormat) => (
                             Class::Declined,
                             Some(format!("content does not match the {} format", origin.name)),
                         ),
+                        Ok(Claim::Withheld(reason)) => (Class::Declined, Some(reason.to_owned())),
                         Err(error) if error.kind() == ErrorKind::NotFound => continue,
                         Err(error) => {
                             // A candidate whose format we cannot establish is
@@ -763,7 +787,7 @@ fn context_origin(tool: &Tool, path: &Path) -> &'static OriginSpec {
 
 /// Whether `found.origin` claims the file, from its path and first bytes.
 pub fn recognize(found: &FoundFile) -> bool {
-    found.origin.claims(&found.path).unwrap_or(false)
+    matches!(found.origin.claims(&found.path), Ok(Claim::Taken))
 }
 
 /// An existing input directory is watched recursively. Until it exists,

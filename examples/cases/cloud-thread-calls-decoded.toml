@@ -1,0 +1,120 @@
+about = "MCP calls decoded from what a thread's history left unread take the place of those entries, also when a later history has them elsewhere"
+
+[[file]]
+name = "history"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000a2/20260304T080500Z-000000000001.jsonl"
+text = '''
+{"schema":"codex-typed-history/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000a2","version":"rust-v0.180.0",
+ "turns":[{"id":"turn-1","status":"Completed","started_at":1772611200,"completed_at":1772611260,"duration_ms":60000,"error":null}],
+ "items":[
+  {"turn_id":"turn-1","started_at_ms":1772611200100,"completed_at_ms":1772611200100,"item":{"type":"user","id":"item-1","client_id":null,"content":[{"text":"Which issue names the export?"}]}},
+  {"turn_id":"turn-1","started_at_ms":1772611201000,"completed_at_ms":1772611201500,"unsupported_category":"mcp","item":{"type":"unsupported"}},
+  {"turn_id":"turn-1","started_at_ms":1772611201000,"completed_at_ms":1772611201500,"unsupported_category":"mcp","item":{"type":"unsupported"}},
+  {"turn_id":"turn-1","started_at_ms":1772611259000,"completed_at_ms":1772611260000,"item":{"type":"assistant","id":"item-2","text":"Issue 41 names it.","phase":"FinalAnswer"}}]}'''
+
+[[file]]
+name = "history, described"
+describes = { record = "history", retrieved_at = "2026-03-04T08:05:00Z" }
+
+# Two calls made at one moment: only their places tell them apart.
+[[file]]
+name = "calls"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000a2/20260304T080600Z-000000000002.jsonl"
+text = '''
+{"schema":"codex-mcp-observed/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000a2","status":"inferred_fields",
+ "items":[
+  {"ordinal":1,"turn_id":"turn-1","started_at_ms":1772611201000,"completed_at_ms":1772611201500,"category":"mcp","bytes":180,"tool_sha256":"aa","server":"tracker","tool":"search","tool_label":"tracker.search","candidate_id":"call-1","arguments":{"query":"export"},"content":[{"type":"text","text":"41 The export fails"}],"structured":null},
+  {"ordinal":2,"turn_id":"turn-1","started_at_ms":1772611201000,"completed_at_ms":1772611201500,"category":"mcp","bytes":170,"tool_sha256":"aa","server":"tracker","tool":"search","tool_label":"tracker.search","candidate_id":"call-2","arguments":{"query":"import"},"content":[{"type":"text","text":""}],"structured":null}]}'''
+
+[[file]]
+name = "calls, described"
+describes = { record = "calls", retrieved_at = "2026-03-04T08:06:00Z", base = "history" }
+
+# The later history has one entry more before the calls, and a third call.
+[[file]]
+name = "later history"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000a2/20260304T083000Z-000000000003.jsonl"
+text = '''
+{"schema":"codex-typed-history/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000a2","version":"rust-v0.180.0",
+ "turns":[
+  {"id":"turn-1","status":"Completed","started_at":1772611200,"completed_at":1772611260,"duration_ms":60000,"error":null},
+  {"id":"turn-2","status":"Completed","started_at":1772612000,"completed_at":1772612030,"duration_ms":30000,"error":null}],
+ "items":[
+  {"turn_id":"turn-1","started_at_ms":1772611200100,"completed_at_ms":1772611200100,"item":{"type":"user","id":"item-1","client_id":null,"content":[{"text":"Which issue names the export?"}]}},
+  {"turn_id":"turn-1","started_at_ms":1772611200500,"completed_at_ms":1772611200900,"item":{"type":"not_exported","id":"item-1b"}},
+  {"turn_id":"turn-1","started_at_ms":1772611201000,"completed_at_ms":1772611201500,"unsupported_category":"mcp","item":{"type":"unsupported"}},
+  {"turn_id":"turn-1","started_at_ms":1772611201000,"completed_at_ms":1772611201500,"unsupported_category":"mcp","item":{"type":"unsupported"}},
+  {"turn_id":"turn-1","started_at_ms":1772611259000,"completed_at_ms":1772611260000,"item":{"type":"assistant","id":"item-2","text":"Issue 41 names it.","phase":"FinalAnswer"}},
+  {"turn_id":"turn-2","started_at_ms":1772612000100,"completed_at_ms":1772612000100,"item":{"type":"user","id":"item-3","client_id":null,"content":[{"text":"Who reported it?"}]}},
+  {"turn_id":"turn-2","started_at_ms":1772612001000,"completed_at_ms":1772612001800,"unsupported_category":"mcp","item":{"type":"unsupported"}},
+  {"turn_id":"turn-2","started_at_ms":1772612029000,"completed_at_ms":1772612030000,"item":{"type":"assistant","id":"item-4","text":"The importer's owner.","phase":"FinalAnswer"}}]}'''
+
+[[file]]
+name = "later history, described"
+describes = { record = "later history", retrieved_at = "2026-03-04T08:30:00Z" }
+
+[[file]]
+name = "later calls"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000a2/20260304T083100Z-000000000004.jsonl"
+text = '''
+{"schema":"codex-mcp-observed/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000a2","status":"inferred_fields",
+ "items":[
+  {"ordinal":2,"turn_id":"turn-1","started_at_ms":1772611201000,"completed_at_ms":1772611201500,"category":"mcp","bytes":180,"tool_sha256":"aa","server":"tracker","tool":"search","tool_label":"tracker.search","candidate_id":"call-1","arguments":{"query":"export"},"content":[{"type":"text","text":"41 The export fails"}],"structured":null},
+  {"ordinal":3,"turn_id":"turn-1","started_at_ms":1772611201000,"completed_at_ms":1772611201500,"category":"mcp","bytes":170,"tool_sha256":"aa","server":"tracker","tool":"search","tool_label":"tracker.search","candidate_id":"call-2","arguments":{"query":"import"},"content":[{"type":"text","text":""}],"structured":null},
+  {"ordinal":6,"turn_id":"turn-2","started_at_ms":1772612001000,"completed_at_ms":1772612001800,"category":"mcp","bytes":140,"tool_sha256":"bb","server":"tracker","tool":"show","tool_label":"tracker.show","candidate_id":"call-3","arguments":{"issue":41},"content":[],"structured":{"reporter":"owner"}}]}
+'''
+
+[[file]]
+name = "later calls, described"
+describes = { record = "later calls", retrieved_at = "2026-03-04T08:31:00Z", base = "later history" }
+
+[[way]]
+name = "calls before the histories they were decoded from"
+steps = [
+  { write = { file = "later calls" } }, { write = { file = "later calls, described" } }, "store",
+  { write = { file = "calls" } }, { write = { file = "calls, described" } }, "store",
+  { write = { file = "later history" } }, { write = { file = "later history, described" } }, "store",
+  { write = { file = "history" } }, { write = { file = "history, described" } }, "store",
+]
+
+[[way]]
+name = "as they were retrieved"
+steps = [
+  { write = { file = "history" } }, { write = { file = "history, described" } }, "store",
+  { write = { file = "calls" } }, { write = { file = "calls, described" } }, "store",
+  { write = { file = "later history" } }, { write = { file = "later history, described" } }, "store",
+  { write = { file = "later calls" } }, { write = { file = "later calls, described" } }, "store",
+]
+
+[[way]]
+name = "the later pair first"
+steps = [
+  { write = { file = "later history" } }, { write = { file = "later history, described" } }, "store",
+  { write = { file = "later calls" } }, { write = { file = "later calls, described" } }, "store",
+  { write = { file = "calls" } }, { write = { file = "calls, described" } }, "store",
+  { write = { file = "history" } }, { write = { file = "history, described" } }, "store",
+]
+
+[facts]
+sessions = ["codex:019b8d99-6900-7000-8000-0000000000a2"]
+
+[[facts.session]]
+id = "codex:019b8d99-6900-7000-8000-0000000000a2"
+holds = [
+  "user: Which issue names the export?",
+  "thought: not given",
+  'call mcp__tracker__search: {"query":"export"}',
+  "result: 41 The export fails",
+  'call mcp__tracker__search: {"query":"import"}',
+  "result: ",
+  "assistant: Issue 41 names it.",
+  "user: Who reported it?",
+  'call mcp__tracker__show: {"issue":41}',
+  'result: {"reporter":"owner"}',
+  "assistant: The importer's owner.",
+]
+calls = [
+  "mcp__tracker__search: unknown status_field_unreadable",
+  "mcp__tracker__search: unknown status_field_unreadable",
+  "mcp__tracker__show: unknown status_field_unreadable",
+]

@@ -67,6 +67,70 @@ fn a_configured_state_home_follows_its_archive_unless_the_caller_selects_a_state
     );
 }
 
+/// Where another program leaves records of cloud sessions: `polylogue.toml`
+/// first, then the variable, then below this archive's state directory. Only
+/// a directory a setting names is expected to be there.
+#[test]
+fn cloud_directories_come_from_the_file_then_the_variable_then_the_state_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let mut process = process(root.path());
+    let sessions = polylogue_sources::cloud_session::ROOT;
+    let snapshots = polylogue_sources::cloud_snapshot::ROOT;
+    let state = root.path().join("state");
+    let found = |process: &ProcessInputs| {
+        let client = Client::load(
+            process,
+            Overrides {
+                state_home: Some(state.clone()),
+                ..Overrides::default()
+            },
+        )
+        .unwrap();
+        let roots = client.roots;
+        (roots.root(sessions), roots.root(snapshots), roots.named)
+    };
+    let default = |name: &str| state.join("polylogue/cloud").join(name);
+    let config = root.path().join("config/polylogue");
+    assert_eq!(
+        found(&process),
+        (default("sessions"), default("snapshots"), [].into())
+    );
+
+    process.environment = EnvSnapshot::from_values([
+        ("HOME".into(), root.path().join("home").into_os_string()),
+        (
+            "XDG_CONFIG_HOME".into(),
+            root.path().join("config").into_os_string(),
+        ),
+        (
+            sessions.env.unwrap().into(),
+            root.path().join("variable").into_os_string(),
+        ),
+    ]);
+    let variable = root.path().join("variable");
+    assert_eq!(
+        found(&process),
+        (variable.clone(), default("snapshots"), [variable].into())
+    );
+
+    deployment(
+        root.path(),
+        "[cloud]\nsessions = 'delivered/sessions'\nsnapshots = '/delivered/snapshots'\n",
+    );
+    let (sessions, snapshots) = (
+        config.join("delivered/sessions"),
+        PathBuf::from("/delivered/snapshots"),
+    );
+    assert_eq!(
+        found(&process),
+        (
+            sessions.clone(),
+            snapshots.clone(),
+            [sessions, snapshots].into()
+        )
+    );
+}
+
 #[test]
 fn explicit_configuration_selects_its_auxiliary_files_without_changing_xdg_paths() {
     let root = tempfile::tempdir().unwrap();

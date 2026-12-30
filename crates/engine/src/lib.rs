@@ -38,7 +38,7 @@ use polylogue_model::LockExt;
 use polylogue_sources::{ORIGINS, OriginSpec, Support};
 use polylogue_store::{Archive, FileFacts, InputKey, Observation, ReadPool, WriteReport, Writer};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -210,6 +210,9 @@ pub struct Roots {
     /// as the running user set them. An origin whose root names one of
     /// these reads from it instead of its default under `home`.
     pub tool_dirs: BTreeMap<String, PathBuf>,
+    /// The directories Polylogue's own settings name. A tool that was never
+    /// used has no directory; one of these that is not there is a fault.
+    pub named: BTreeSet<PathBuf>,
 }
 
 impl Roots {
@@ -217,6 +220,7 @@ impl Roots {
         Self {
             home,
             tool_dirs: BTreeMap::new(),
+            named: BTreeSet::new(),
         }
     }
 

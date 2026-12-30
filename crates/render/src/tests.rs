@@ -312,6 +312,7 @@ fn tool_pair_uses_declared_relationship_outside_current_record() {
         0,
         ToolPair {
             output_file: None,
+            outcome: None,
             emit_at: "block:test:session:message#0".into(),
             call: SourceBlock {
                 source: source.clone(),
@@ -1009,6 +1010,7 @@ fn declared_tool_pairs_refuse_conflicting_ids() {
     };
     let pair = ToolPair {
         output_file: None,
+        outcome: None,
         emit_at: "block:test#0".into(),
         call: SourceBlock {
             source: Source::record("block:test#0"),
@@ -1702,6 +1704,7 @@ fn paired_off_page_result_attachments_use_their_own_original_ordinal() {
         0,
         ToolPair {
             output_file: None,
+            outcome: None,
             emit_at: call_source.reference.clone(),
             call: SourceBlock {
                 source: call_source,
@@ -1935,6 +1938,7 @@ fn alternates_replace_thinking_and_remote_tool_output_at_their_sources() {
         1,
         ToolPair {
             output_file: None,
+            outcome: None,
             emit_at: call_source.reference.clone(),
             call: SourceBlock {
                 source: call_source,
@@ -2238,6 +2242,7 @@ fn paired_result_header_marks_only_the_pair_emitted_here() {
         0,
         ToolPair {
             output_file: None,
+            outcome: None,
             emit_at: call_source.reference.clone(),
             call: SourceBlock {
                 source: call_source,
@@ -3934,7 +3939,7 @@ fn microcompaction_line_counts_the_removed_tool_results_when_named() {
     let event = |data| -> polylogue_model::Event {
         serde_json::from_value(json!({"kind":"microcompaction","data":data})).unwrap()
     };
-    let text = |data| layout::event_indicator(&event(data)).unwrap().1;
+    let text = |data| layout::event_indicator(&event(data), &[]).unwrap().1;
     assert_eq!(
         text(json!({"tokens_saved":400,"removed_calls":["a","b","c"]})),
         "3 tool results removed from context (−400 tokens)"
@@ -3951,7 +3956,7 @@ fn a_compaction_line_tells_an_unrecorded_removal_from_none() {
     let text = |data| {
         let event: polylogue_model::Event =
             serde_json::from_value(json!({"kind":"compaction","data":data})).unwrap();
-        layout::event_indicator(&event).unwrap().1
+        layout::event_indicator(&event, &[]).unwrap().1
     };
     for (data, expected) in [
         (json!({}), "removed messages not recorded"),

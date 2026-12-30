@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 mod active_path;
 pub(crate) mod ask;
+pub(crate) mod assembly;
 pub(crate) mod counts;
 pub(crate) mod duplicates;
 mod event_order;
@@ -373,15 +374,19 @@ fn publish_marks(tx: &Connection, pk: i64) -> Result<()> {
     Ok(())
 }
 
-/// Marks the session's repeated messages, and places the events that name
-/// a message now hidden or shown. Returns the marks that changed and the
-/// old and new keys of the events that moved.
+/// Marks the session's repeated messages, orders those that several lists of
+/// it give, and places the events that name a message now moved, hidden or
+/// shown. Returns the marks that changed and the old and new keys of the
+/// messages and events that moved.
 fn mark_repeats(tx: &Connection, pk: i64) -> Result<(Vec<duplicates::Change>, Vec<Key>)> {
-    let marks = duplicates::compute(tx, pk)?;
+    let (marks, assembly) = duplicates::compute(tx, pk)?;
     duplicates::apply(tx, &marks)?;
     let mut moved = Vec::new();
     for (message, _) in &marks {
         event_order::place_following(tx, *message, &mut moved)?;
+    }
+    if let Some(assembly) = assembly {
+        assembly.place(tx, &mut moved)?;
     }
     Ok((marks, moved))
 }

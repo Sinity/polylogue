@@ -232,6 +232,7 @@ fn background_outcome_positions_continue_after_replacing_the_latest_call() {
                     call_id: id.map(str::to_owned),
                     outcome: polylogue_model::ToolOutcome::Ok,
                     output_file: None,
+                    of_item: false,
                 });
         }
         apply(&w, &c, b);
@@ -287,6 +288,7 @@ fn background_outcomes_change_counts_only_for_the_named_call() {
                     reason: Some(ErrorReason::ExitCode(1)),
                 },
                 output_file: None,
+                of_item: false,
             });
         apply(&w, &c, b);
         assert_eq!(

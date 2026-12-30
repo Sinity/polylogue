@@ -136,6 +136,16 @@ pub(crate) fn write_append(
         p,
         touched,
     )?;
+    // What a session's records repeat follows from their descriptions and
+    // from its receipts too, which are events.
+    if [
+        polylogue_sources::cloud_snapshot::ORIGIN,
+        polylogue_sources::cloud_session::ORIGIN,
+    ]
+    .contains(&b.input.format.as_str())
+    {
+        touched.remarked.extend(p.rows.stated_sessions());
+    }
     crate::unexpected_fields::write(tx, input_pk, chain, p)?;
     // A replacement can change names without moving the parser cursor.
     crate::parse_state::write(

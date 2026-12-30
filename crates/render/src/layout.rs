@@ -1,5 +1,8 @@
 //! Relationships are supplied by the service, never inferred from order.
-use polylogue_model::{Block, ErrorReason, ToolOutcome, WrittenBy, bundle::Record, read::*};
+use polylogue_model::cloud::{CLOUD_SNAPSHOT_EVENT, Snapshot};
+use polylogue_model::{
+    Block, ErrorReason, JsonExt as _, ToolOutcome, WrittenBy, bundle::Record, read::*,
+};
 use serde_json::{Value, json};
 
 /// One record's items, collected. Input must be the result of `project_record`.
@@ -258,12 +261,34 @@ fn visit_message(
     }) {
         return Ok(false);
     }
+    for note in &facts.notes {
+        if !visit(ReadItem {
+            source: source.clone(),
+            kind: ItemKind::Indicator {
+                time: None,
+                indicator: IndicatorKind::Harness,
+                text: note.clone(),
+                expand: None,
+            },
+        }) {
+            return Ok(false);
+        }
+    }
+    // What a record leaves out takes one line itself, and has no text that
+    // could stand for it.
+    let collapsed = by == WrittenBy::Harness
+        && options.harness() == Expansion::Collapsed
+        && (message.blocks.is_empty()
+            || message
+                .blocks
+                .iter()
+                .any(|block| block.omission().is_none()));
     if (by != WrittenBy::Harness || options.harness() == Expansion::Full)
         && !root_text(&source, options, facts, visit)?
     {
         return Ok(false);
     }
-    if by == WrittenBy::Harness && options.harness() == Expansion::Collapsed {
+    if collapsed {
         let text = message
             .blocks
             .iter()
@@ -482,7 +507,7 @@ fn visit_content(
             return Ok(accepted && root_text(&source, options, facts, visit)?);
         }
         Record::Event(row) if options.view != View::Changes => {
-            let kind = match event_indicator(&row.event) {
+            let kind = match event_indicator(&row.event, &facts.notes) {
                 Some((indicator, text)) => ItemKind::Indicator {
                     time: Some(TimeValue {
                         at: row.event.at,
@@ -647,6 +672,10 @@ fn block_items(
             };
             let mut call = call_item(call, result.map(|(block, _)| block), replacement, options);
             if let Some(pair) = pair {
+                if let Some(outcome) = &pair.outcome {
+                    (call.outcome, call.exit) = outcome_state(outcome);
+                    call.error_line = failure_text(outcome);
+                }
                 if !matches!(pair.duration_ms, ValueState::Unknown { .. }) {
                     call.duration_ms = pair.duration_ms.clone();
                 }
@@ -686,9 +715,17 @@ fn block_items(
                 continue_call: None,
             }
         }
-        Block::Other { type_name, data } => ItemKind::Other {
-            type_name: type_name.clone(),
-            data: data.clone(),
+        Block::Other { type_name, data } => match block.omission() {
+            Some((what, why)) => ItemKind::Omission {
+                count: ValueState::known(1),
+                unit: what.into(),
+                why: why.into(),
+                continue_call: None,
+            },
+            None => ItemKind::Other {
+                type_name: type_name.clone(),
+                data: data.clone(),
+            },
         },
     };
     Ok(visit(ReadItem { source, kind }))
@@ -777,29 +814,7 @@ fn call_item(
             output,
             ..
         }) => {
-            let (state, exit) = match outcome {
-                ToolOutcome::Ok => (ValueState::known("ok".into()), None),
-                ToolOutcome::ExitZero => (ValueState::known("ok".into()), Some(0)),
-                ToolOutcome::Error { reason } => (
-                    ValueState::known("error".into()),
-                    match reason {
-                        Some(ErrorReason::ExitCode(code)) => Some(*code),
-                        _ => None,
-                    },
-                ),
-                ToolOutcome::NoResult => (
-                    ValueState::Unknown {
-                        reason: Some("no result recorded".into()),
-                    },
-                    None,
-                ),
-                ToolOutcome::Unknown { reason } => (
-                    ValueState::Unknown {
-                        reason: Some(reason.describe().into()),
-                    },
-                    None,
-                ),
-            };
+            let (state, exit) = outcome_state(outcome);
             (
                 state,
                 exit,
@@ -837,19 +852,7 @@ fn call_item(
         exit,
         duration_ms,
         error_line: match result {
-            Some(Block::ToolResult {
-                outcome:
-                    ToolOutcome::Error {
-                        reason: Some(reason),
-                    },
-                ..
-            }) => Some(match reason {
-                ErrorReason::ExitCode(0) => "exit 0 but marked error".into(),
-                ErrorReason::ExitCode(code) => format!("exit {code}"),
-                ErrorReason::Denied(reason) => format!("denied ({reason})"),
-                ErrorReason::Interrupted => "interrupted".into(),
-                ErrorReason::TimedOut => "timed out".into(),
-            }),
+            Some(Block::ToolResult { outcome, .. }) => failure_text(outcome),
             _ => None,
         },
         input,
@@ -862,6 +865,43 @@ fn call_item(
         child: None,
         edit: None,
     }
+}
+
+/// An outcome as a call line shows it, with the exit code it states.
+fn outcome_state(outcome: &ToolOutcome) -> (ValueState<String>, Option<i64>) {
+    let unknown = |reason: &str| ValueState::Unknown {
+        reason: Some(reason.into()),
+    };
+    match outcome {
+        ToolOutcome::Ok => (ValueState::known("ok".into()), None),
+        ToolOutcome::ExitZero => (ValueState::known("ok".into()), Some(0)),
+        ToolOutcome::Error { reason } => (
+            ValueState::known("error".into()),
+            match reason {
+                Some(ErrorReason::ExitCode(code)) => Some(*code),
+                _ => None,
+            },
+        ),
+        ToolOutcome::NoResult => (unknown("no result recorded"), None),
+        ToolOutcome::Unknown { reason } => (unknown(reason.describe()), None),
+    }
+}
+
+/// What an outcome itself says of a failure.
+fn failure_text(outcome: &ToolOutcome) -> Option<String> {
+    let ToolOutcome::Error {
+        reason: Some(reason),
+    } = outcome
+    else {
+        return None;
+    };
+    Some(match reason {
+        ErrorReason::ExitCode(0) => "exit 0 but marked error".into(),
+        ErrorReason::ExitCode(code) => format!("exit {code}"),
+        ErrorReason::Denied(reason) => format!("denied ({reason})"),
+        ErrorReason::Interrupted => "interrupted".into(),
+        ErrorReason::TimedOut => "timed out".into(),
+    })
 }
 
 /// Kept lines and each long line's kept ends remain substrings of the original.
@@ -1088,11 +1128,49 @@ fn root_text(
     }))
 }
 
-/// Context boundaries and other in-place events read as one line at their
-/// position; figures the source did not record say so.
-pub(crate) fn event_indicator(event: &polylogue_model::Event) -> Option<(IndicatorKind, String)> {
+/// Context boundaries, the turns of an agent's work and other in-place
+/// events read as one line at their position; figures the source did not
+/// record say so. `notes` is what other rows say of the event.
+pub(crate) fn event_indicator(
+    event: &polylogue_model::Event,
+    notes: &[String],
+) -> Option<(IndicatorKind, String)> {
     let tokens = crate::measures::tokens;
+    let data = &event.data;
     match event.kind.as_str() {
+        "task_started" | "turn_started" => Some((IndicatorKind::Turn, "turn started".into())),
+        "task_complete" => {
+            let mut text = match data.text("error") {
+                Some(_) => "turn failed".to_owned(),
+                None => format!("turn {}", data.text("status").unwrap_or("completed")),
+            };
+            text.push_str(&turn_details(data, data.text("error")));
+            Some((IndicatorKind::Turn, text))
+        }
+        "turn_aborted" => {
+            let reason = data
+                .text("reason")
+                .filter(|reason| *reason != "interrupted");
+            Some((
+                IndicatorKind::Turn,
+                format!("turn interrupted{}", turn_details(data, reason)),
+            ))
+        }
+        CLOUD_SNAPSHOT_EVENT => {
+            let (_, record) = Snapshot::of_event(data)?;
+            let mut text = "record retrieved".to_owned();
+            if let Some(client) = &record.client {
+                text.push_str(&format!(" with {client}"));
+            }
+            if record.running == Some(true) {
+                text.push_str(" · the session was still running");
+            }
+            if record.disconnected == Some(true) {
+                text.push_str(" · the connection was lost");
+            }
+            text.push_str(&format!(" · {}", record.completeness.describe()));
+            Some((IndicatorKind::Harness, noted(text, notes)))
+        }
         "compaction" => {
             let boundary: polylogue_model::CompactionBoundary =
                 serde_json::from_value(event.data.clone()).ok()?;
@@ -1118,7 +1196,7 @@ pub(crate) fn event_indicator(event: &polylogue_model::Event) -> Option<(Indicat
                 Some([_]) => " · 1 message removed".to_owned(),
                 Some(removed) => format!(" · {} messages removed", removed.len()),
             });
-            Some((IndicatorKind::Compacted, text))
+            Some((IndicatorKind::Compacted, noted(text, notes)))
         }
         "microcompaction" => {
             let boundary: polylogue_model::MicrocompactionBoundary =
@@ -1142,6 +1220,28 @@ pub(crate) fn event_indicator(event: &polylogue_model::Event) -> Option<(Indicat
         }
         _ => None,
     }
+}
+
+fn noted(mut text: String, notes: &[String]) -> String {
+    for note in notes {
+        text.push_str(&format!(" · {note}"));
+    }
+    text
+}
+
+/// How long a turn took, and the first line of what else is said of its end.
+fn turn_details(data: &Value, said: Option<&str>) -> String {
+    let mut text = String::new();
+    if let Some(ms) = data.u64("duration_ms") {
+        text.push_str(&format!(
+            " · {}",
+            crate::duration(ms, crate::DurationUnit::Second)
+        ));
+    }
+    if let Some(line) = said.and_then(|said| said.lines().next()) {
+        text.push_str(&format!(" · {}", crate::encode::cut_target(line)));
+    }
+    text
 }
 
 fn annotation_data(mut data: serde_json::Value, facts: &LayoutFacts) -> serde_json::Value {

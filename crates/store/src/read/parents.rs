@@ -3,7 +3,7 @@ use super::*;
 mod copies;
 mod navigation;
 use polylogue_model::PrefixSource;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
 pub use polylogue_model::read::{ParentIssue, Parents};
@@ -103,6 +103,37 @@ impl<'a> Reader<'a> {
         Ok((Parents { issues }, unstored))
     }
 
+    /// The names several sessions claim, one of which is the session or is
+    /// claimed by it. What is stated under such a name is a session of its
+    /// own (the view `session_binding`).
+    pub fn contested_parts(&self, id: &SessionId) -> Result<Vec<ParentIssue>> {
+        let mut statement = self.conn()?.prepare_cached(
+            "SELECT DISTINCT a.alias, a.session_id FROM session_alias a
+             WHERE a.session_id <> a.alias AND a.alias IN (
+               SELECT ?1 UNION SELECT own.alias FROM session_alias own WHERE own.session_id = ?1)
+             ORDER BY a.alias, a.session_id",
+        )?;
+        let named = |id: String| {
+            SessionId::parse(&id).map_err(|error| StoreError::stored(0, error.to_string()))
+        };
+        let mut claimed = BTreeMap::<String, Vec<SessionId>>::new();
+        let mut rows = statement.query([id.to_string()])?;
+        while let Some(row) = rows.next()? {
+            claimed
+                .entry(row.get(0)?)
+                .or_default()
+                .push(named(row.get(1)?)?);
+        }
+        claimed
+            .into_iter()
+            .filter(|(_, claimants)| claimants.len() > 1)
+            .map(|(part, claimants)| {
+                let part = named(part)?;
+                Ok(ParentIssue::ContestedPart { part, claimants })
+            })
+            .collect()
+    }
+
     /// Parent transcript ranges use the same copied members and order as message reads.
     pub fn parent_parts(
         &self,
@@ -175,7 +206,8 @@ impl<'a> Reader<'a> {
     /// Where the messages are shown that `id`'s files state and its reading
     /// has neither as its own nor as an inherited prefix; most first. Several
     /// files can state one message without saying where they have it from,
-    /// and it is shown in one session only.
+    /// and it is shown in one session only. A file that does say so, since it
+    /// is a copy of a cloud session, has them under a name of their own.
     pub fn shown_elsewhere(&self, id: &SessionId) -> Result<polylogue_model::read::ShownElsewhere> {
         let Some(pk) = self.session_pk(id)? else {
             return Ok(polylogue_model::read::ShownElsewhere::default());
@@ -193,11 +225,16 @@ impl<'a> Reader<'a> {
                  SELECT DISTINCT p.message_pk AS pk
                  FROM names n JOIN message_parse p ON p.session_id = n.stated_id
                  WHERE p.apart = 2 AND p.message_pk IS NOT NULL
+                   AND p.message_pk NOT IN (SELECT value FROM json_each(?2))
+                 UNION
+                 SELECT p.message_pk FROM message_parse p
+                 WHERE p.session_id = ?3 AND p.message_pk IS NOT NULL
                    AND p.message_pk NOT IN (SELECT value FROM json_each(?2))) stated
              JOIN message m ON m.pk = stated.pk JOIN session s ON s.pk = m.session_pk
              WHERE s.id <> ?1 GROUP BY s.pk ORDER BY count(*) DESC, s.id"
         ))?;
-        let rows = statement.query_map([id.to_string(), inherited], |row| {
+        let copied = polylogue_model::cloud::copied_part(&id.to_string());
+        let rows = statement.query_map([id.to_string(), inherited, copied], |row| {
             Ok((row.get::<_, String>(0)?, row.get(1)?))
         })?;
         rows.map(|row| {

@@ -58,6 +58,17 @@ pub enum ParentIssue {
         first: MessageId,
         second: MessageId,
     },
+    /// Records whose sources name several sessions for them.
+    #[error("{part} is said to be a part of {}, so it stays apart", either(.claimants))]
+    ContestedPart {
+        part: SessionId,
+        claimants: Vec<SessionId>,
+    },
+}
+
+fn either(sessions: &[SessionId]) -> String {
+    let names: Vec<_> = sessions.iter().map(SessionId::to_string).collect();
+    names.join(" and of ")
 }
 
 /// What a read could not reach of a session's parents; no issue means every

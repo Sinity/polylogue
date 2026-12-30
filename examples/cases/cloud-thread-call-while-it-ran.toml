@@ -1,0 +1,151 @@
+about = "An entry without an ID that was still running in one record and had ended in the next is one entry, with the call decoded from either"
+
+# Two threads. Of the first the call was decoded from both records, of the
+# second only while it ran.
+[[file]]
+name = "running"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000a3/20260304T080100Z-000000000001.jsonl"
+text = '''
+{"schema":"codex-typed-history/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000a3","version":"rust-v0.180.0",
+ "turns":[{"id":"turn-1","status":"InProgress","started_at":1772611200,"completed_at":null,"duration_ms":null,"error":null}],
+ "items":[
+  {"turn_id":"turn-1","started_at_ms":1772611200100,"completed_at_ms":1772611200100,"item":{"type":"user","id":"item-1","client_id":null,"content":[{"text":"Close the issue."}]}},
+  {"turn_id":"turn-1","started_at_ms":1772611201000,"completed_at_ms":1772611202000,"item":{"type":"unsupported"}},
+  {"turn_id":"turn-1","started_at_ms":1772611210000,"completed_at_ms":null,"unsupported_category":"mcp","item":{"type":"unsupported"}}]}'''
+
+[[file]]
+name = "running, described"
+describes = { record = "running", retrieved_at = "2026-03-04T08:01:00Z", with = { running = true } }
+
+[[file]]
+name = "running call"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000a3/20260304T080101Z-000000000002.jsonl"
+text = '''{"schema":"codex-mcp-observed/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000a3","status":"inferred_fields","items":[{"ordinal":2,"turn_id":"turn-1","started_at_ms":1772611210000,"completed_at_ms":null,"category":"mcp","bytes":90,"tool_sha256":"aa","server":"tracker","tool":"close","tool_label":"tracker.close","candidate_id":"call-1","arguments":{"issue":41},"content":[],"structured":null}]}'''
+
+[[file]]
+name = "running call, described"
+describes = { record = "running call", retrieved_at = "2026-03-04T08:01:01Z", base = "running" }
+
+[[file]]
+name = "ended"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000a3/20260304T080500Z-000000000003.jsonl"
+text = '''
+{"schema":"codex-typed-history/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000a3","version":"rust-v0.180.0",
+ "turns":[{"id":"turn-1","status":"Completed","started_at":1772611200,"completed_at":1772611260,"duration_ms":60000,"error":null}],
+ "items":[
+  {"turn_id":"turn-1","started_at_ms":1772611200100,"completed_at_ms":1772611200100,"item":{"type":"user","id":"item-1","client_id":null,"content":[{"text":"Close the issue."}]}},
+  {"turn_id":"turn-1","started_at_ms":1772611201000,"completed_at_ms":1772611202000,"item":{"type":"unsupported"}},
+  {"turn_id":"turn-1","started_at_ms":1772611210000,"completed_at_ms":1772611212000,"unsupported_category":"mcp","item":{"type":"unsupported"}},
+  {"turn_id":"turn-1","started_at_ms":1772611259000,"completed_at_ms":1772611260000,"item":{"type":"assistant","id":"item-2","text":"It is closed.","phase":"FinalAnswer"}}]}'''
+
+[[file]]
+name = "ended, described"
+describes = { record = "ended", retrieved_at = "2026-03-04T08:05:00Z", with = { running = false } }
+
+[[file]]
+name = "ended call"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000a3/20260304T080501Z-000000000004.jsonl"
+text = '''{"schema":"codex-mcp-observed/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000a3","status":"inferred_fields","items":[{"ordinal":2,"turn_id":"turn-1","started_at_ms":1772611210000,"completed_at_ms":1772611212000,"category":"mcp","bytes":120,"tool_sha256":"aa","server":"tracker","tool":"close","tool_label":"tracker.close","candidate_id":"call-1","arguments":{"issue":41},"content":[{"type":"text","text":"closed 41"}],"structured":null}]}'''
+
+[[file]]
+name = "ended call, described"
+describes = { record = "ended call", retrieved_at = "2026-03-04T08:05:01Z", base = "ended" }
+
+[[file]]
+name = "second, running"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000a4/20260304T080100Z-000000000005.jsonl"
+text = '''
+{"schema":"codex-typed-history/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000a4","version":"rust-v0.180.0",
+ "turns":[{"id":"turn-1","status":"InProgress","started_at":1772611200,"completed_at":null,"duration_ms":null,"error":null}],
+ "items":[
+  {"turn_id":"turn-1","started_at_ms":1772611200100,"completed_at_ms":1772611200100,"item":{"type":"user","id":"item-1","client_id":null,"content":[{"text":"Open an issue."}]}},
+  {"turn_id":"turn-1","started_at_ms":1772611210000,"completed_at_ms":null,"unsupported_category":"mcp","item":{"type":"unsupported"}},
+  {"turn_id":"turn-1","started_at_ms":1772611210000,"completed_at_ms":null,"unsupported_category":"mcp","item":{"type":"unsupported"}}]}'''
+
+[[file]]
+name = "second, running, described"
+describes = { record = "second, running", retrieved_at = "2026-03-04T08:01:00Z", with = { running = true } }
+
+[[file]]
+name = "second call"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000a4/20260304T080101Z-000000000006.jsonl"
+text = '''{"schema":"codex-mcp-observed/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000a4","status":"inferred_fields","items":[{"ordinal":2,"turn_id":"turn-1","started_at_ms":1772611210000,"completed_at_ms":null,"category":"mcp","bytes":90,"tool_sha256":"cc","server":"tracker","tool":"open","tool_label":"tracker.open","candidate_id":"call-9","arguments":{"title":"Import fails"},"content":[],"structured":null}]}'''
+
+[[file]]
+name = "second call, described"
+describes = { record = "second call", retrieved_at = "2026-03-04T08:01:01Z", base = "second, running" }
+
+[[file]]
+name = "second, ended"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000a4/20260304T080500Z-000000000007.jsonl"
+text = '''
+{"schema":"codex-typed-history/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000a4","version":"rust-v0.180.0",
+ "turns":[{"id":"turn-1","status":"Interrupted","started_at":1772611200,"completed_at":1772611230,"duration_ms":30000,"error":null}],
+ "items":[
+  {"turn_id":"turn-1","started_at_ms":1772611200100,"completed_at_ms":1772611200100,"item":{"type":"user","id":"item-1","client_id":null,"content":[{"text":"Open an issue."}]}},
+  {"turn_id":"turn-1","started_at_ms":1772611210000,"completed_at_ms":1772611213000,"unsupported_category":"mcp","item":{"type":"unsupported"}},
+  {"turn_id":"turn-1","started_at_ms":1772611210000,"completed_at_ms":1772611211000,"unsupported_category":"mcp","item":{"type":"unsupported"}}]}'''
+
+[[file]]
+name = "second, ended, described"
+describes = { record = "second, ended", retrieved_at = "2026-03-04T08:05:00Z", with = { running = false } }
+
+[[way]]
+name = "the later records first"
+steps = [
+  { write = { file = "ended call" } }, { write = { file = "ended call, described" } },
+  { write = { file = "second, ended" } }, { write = { file = "second, ended, described" } }, "store",
+  { write = { file = "ended" } }, { write = { file = "ended, described" } },
+  { write = { file = "second call" } }, { write = { file = "second call, described" } }, "store",
+  { write = { file = "running call" } }, { write = { file = "running call, described" } },
+  { write = { file = "second, running" } }, { write = { file = "second, running, described" } }, "store",
+  { write = { file = "running" } }, { write = { file = "running, described" } }, "store",
+]
+
+[[way]]
+name = "as they were retrieved"
+steps = [
+  { write = { file = "running" } }, { write = { file = "running, described" } },
+  { write = { file = "second, running" } }, { write = { file = "second, running, described" } }, "store",
+  { write = { file = "running call" } }, { write = { file = "running call, described" } },
+  { write = { file = "second call" } }, { write = { file = "second call, described" } }, "store",
+  { write = { file = "ended" } }, { write = { file = "ended, described" } },
+  { write = { file = "second, ended" } }, { write = { file = "second, ended, described" } }, "store",
+  { write = { file = "ended call" } }, { write = { file = "ended call, described" } }, "store",
+]
+
+[facts]
+sessions = [
+  "codex:019b8d99-6900-7000-8000-0000000000a3",
+  "codex:019b8d99-6900-7000-8000-0000000000a4",
+]
+
+[[facts.session]]
+id = "codex:019b8d99-6900-7000-8000-0000000000a3"
+holds = [
+  "user: Close the issue.",
+  "missing: item",
+  'call mcp__tracker__close: {"issue":41}',
+  "result: closed 41",
+  "assistant: It is closed.",
+]
+
+# The second of two entries that began at one moment is the second of them
+# after they ended, though it ended first.
+[[facts.session]]
+id = "codex:019b8d99-6900-7000-8000-0000000000a4"
+holds = [
+  "user: Open an issue.",
+  "missing: MCP tool call",
+  'call mcp__tracker__open: {"title":"Import fails"}',
+]
+events = [
+  "task_started",
+  "turn_aborted",
+  "cloud_snapshot",
+  "cloud_snapshot",
+  "cloud_snapshot",
+  "cloud_record",
+  "cloud_record",
+  "cloud_record",
+]

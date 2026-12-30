@@ -85,11 +85,14 @@ stored_names! {
 
 impl WrittenBy {
     pub fn of(message: &Message) -> Self {
-        if !message.blocks.is_empty()
-            && message
-                .blocks
-                .iter()
-                .all(|block| matches!(block, Block::ToolResult { .. }))
+        // Nobody wrote what stands for something left out.
+        let mut written = message
+            .blocks
+            .iter()
+            .filter(|block| block.omission().is_none())
+            .peekable();
+        if written.peek().is_some()
+            && written.all(|block| matches!(block, Block::ToolResult { .. }))
         {
             return Self::Tool;
         }

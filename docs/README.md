@@ -39,6 +39,7 @@ and guide live with [the help renderer](../crates/polylogue/src/explain/).
 | [agents](agents.md) | the agent contract, trust rendering, the skill file, the three MCP tools |
 | [live sessions](live-sessions.md) | live state, the process watcher, peers, tasks, control channels |
 | [agent context](agent-context.md) | `brief` and its forms, budgets, deliveries and advisories |
+| [cloud sessions](cloud-sessions.md) | coding sessions that run at a provider: the exchange file, which session it names, what several lines say together |
 | [session control](session-control.md) | `send`, `answer`, `interrupt`, `resume`, `read --follow`, `start`, roles, hosted sessions, notices to sessions, delegations |
 | [web](web.md) | the web UI's frame, keys, access and routes, performance targets, and where the drawings of its look are |
 | [web views](web-views.md) | home, search, cost, a day, session reading, and document, message and note pages |

@@ -7,6 +7,7 @@ use crate::Error;
 use polylogue_model::Reason;
 use polylogue_model::{MessageId, SessionId, read::*};
 use polylogue_store::Reader;
+use polylogue_store::cloud::{Gaps, RetrievedRecord};
 use polylogue_store::items::{ItemLookup, ItemVersions};
 use polylogue_store::requests::RequestAttribution;
 use std::collections::{HashMap, HashSet};
@@ -19,6 +20,11 @@ pub(super) struct SessionIndex {
     pub versions: ItemVersions,
     pub entries: u64,
     pub counts: ItemCounts,
+    /// The records retrieved of a cloud session.
+    pub retrieved: Vec<RetrievedRecord>,
+    /// The prompts of it that hold, within them, a message sent to it.
+    pub holding: HashSet<MessageId>,
+    pub gaps: Gaps,
 }
 
 /// A session's index, or `None` when the session is not stored.
@@ -26,14 +32,23 @@ pub(super) fn session_index(
     reader: &Reader<'_>,
     session: &SessionId,
 ) -> Result<Option<Arc<SessionIndex>>, Error> {
-    Ok(reader.item_state(session)?.map(|state| {
-        Arc::new(SessionIndex {
-            pk: state.session_pk,
-            versions: state.versions,
-            entries: state.entries,
-            counts: state.counts,
-        })
-    }))
+    let Some(state) = reader.item_state(session)? else {
+        return Ok(None);
+    };
+    let retrieved = reader.retrieved_records(session)?;
+    let sent_to = retrieved.iter().any(RetrievedRecord::is_submission);
+    Ok(Some(Arc::new(SessionIndex {
+        pk: state.session_pk,
+        versions: state.versions,
+        entries: state.entries,
+        counts: state.counts,
+        retrieved,
+        holding: match sent_to {
+            true => reader.prompts_with_submissions(session)?,
+            false => HashSet::new(),
+        },
+        gaps: reader.cloud_gaps(session)?,
+    })))
 }
 
 /// A card shown after one entry: a fork at its branch point, a spawned
@@ -265,6 +280,7 @@ pub(super) fn prefix(
 ) -> Result<(), Error> {
     let (parts, parents, unstored) = reader.parent_parts(session)?;
     composed.issues.extend(parents.issues);
+    composed.issues.extend(reader.contested_parts(session)?);
     composed.unstored_copy = unstored;
     for part in parts {
         if let Some(index) = session_index(reader, &part.session)? {
@@ -320,6 +336,9 @@ pub(super) fn compose(
         // A message range excludes inherited bodies, not evidence of gaps.
         let (parents, unstored) = reader.parent_status(&scope.session)?;
         composed.issues = parents.issues;
+        composed
+            .issues
+            .extend(reader.contested_parts(&scope.session)?);
         composed.unstored_copy = unstored;
     }
     composed.gap = None;

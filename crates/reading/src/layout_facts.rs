@@ -2,8 +2,10 @@
 //! records remain unchanged; offsets describe the existing emitted item order.
 use super::Error;
 use polylogue_model::annotation::AnnotationKind;
+use polylogue_model::cloud::Submission;
 use polylogue_model::{Block, MessageId, is_harness_message, read::*};
 use polylogue_store::Reader;
+use polylogue_store::cloud::{DecodedCall, RetrievedRecord};
 use std::ops::ControlFlow;
 
 /// Said by a reading that `--at` was asked of and whose transcript it does
@@ -363,11 +365,13 @@ fn pair_parts(
         (false, _) => reader.message_tool_pair_header(&at.message, at.block),
     }?;
     let mut pair = pair.ok_or_else(|| session_changed(&segment.item.source))?;
-    if layout.options.view == View::Context
-        && let Some(result) = &pair.result
-        && !(layout.selected)(&result.source)?
-    {
-        pair.result = None;
+    if layout.options.view == View::Context {
+        if let Some(result) = &pair.result
+            && !(layout.selected)(&result.source)?
+        {
+            pair.result = None;
+        }
+        pair.as_answered();
     }
     pair.call.source.inherited = layout.facts.inherited;
     if let Some(result) = &mut pair.result {
@@ -532,6 +536,53 @@ fn attachment_item(
     }
 }
 
+/// What the compaction says that every copy of a cloud session begins with.
+pub(super) const BEGINS_HERE: &str = "nothing from before it is here";
+
+/// What a message or a compaction of a cloud session says when no copy has
+/// the record that it says it follows.
+pub(super) const AFTER_MISSING: &str = "the record before it is not here";
+
+/// What a prompt says that holds more than a message sent to the session.
+pub(super) const HOLDS_SUBMISSION: &str =
+    "holds, within it, a message that was sent to the session and acknowledged";
+
+/// What a call decoded from an entry nobody could name says of itself.
+fn decoded_call_note(place: DecodedCall) -> &'static str {
+    match place {
+        DecodedCall::InPlace => {
+            "decoded from an entry of the history: its fields are inferred, not supplied by the provider"
+        }
+        DecodedCall::WithoutHistory => {
+            "decoded, its fields inferred, not supplied by the provider; \
+             the history it was decoded from is not here, so it stands at its own time"
+        }
+        DecodedCall::WithoutEntry => {
+            "decoded, its fields inferred, not supplied by the provider; \
+             the history has no such entry where it was decoded from, so it stands at its own time"
+        }
+    }
+}
+
+/// What a transcript says of an event beside the event's own data. `None`
+/// for the retrieval of a cloud session that is not the last of its history:
+/// what one of them lacked at its end a later one shows, and the head of the
+/// reading tells of them all.
+pub(super) fn retrieval_notes(
+    event: &polylogue_model::Event,
+    retrieved: &[RetrievedRecord],
+) -> Option<Vec<String>> {
+    if event.kind != polylogue_model::cloud::CLOUD_SNAPSHOT_EVENT {
+        return Some(Vec::new());
+    }
+    let (name, description) = polylogue_model::cloud::Snapshot::of_event(&event.data)?;
+    let last = retrieved.iter().rfind(|record| record.is_history())?;
+    (last.name == name).then(|| {
+        let running = last.is_running() && description.running != Some(true);
+        Vec::from_iter(running.then(|| "the session was still running".to_owned()))
+    })
+}
+
 /// Resolve the mapped bodies of this message at the same position as its
 /// originals. Only the parts of a displayed body are materialized together.
 pub(super) fn present(
@@ -545,7 +596,16 @@ pub(super) fn present(
     let Record::Message(row) = record else {
         return Ok(());
     };
-    if keys.is_empty() || options.view == View::Raw {
+    if options.view == View::Raw {
+        return Ok(());
+    }
+    if let Some(place) = reader.decoded_call(&row.message.session, &row.message.id)? {
+        facts.notes.push(decoded_call_note(place).into());
+    }
+    if let Some(submission) = Submission::of(&row.message) {
+        facts.notes.push(submission.describe());
+    }
+    if keys.is_empty() {
         return Ok(());
     }
     let message = Reference::Message(row.message.id.clone());

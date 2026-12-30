@@ -1,0 +1,52 @@
+about = "Copies of a cloud session that all begin at a compaction, of which one lacks a part, are read as far as they go"
+
+[[file]]
+name = "first copy"
+at = ".local/state/polylogue/cloud/snapshots/claude/session_01SyntheticTeleport013/20260304T100000Z-000000000001.jsonl"
+json_lines = [
+  { type = "system", uuid = "n0", sessionId = "77aa0000-0000-4000-8000-000000000013", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T09:00:00.000Z", remoteSourced = true, subtype = "compact_boundary", logicalParentUuid = "n00", content = "Conversation compacted", compactMetadata = { trigger = "auto", preTokens = 150000, postTokens = 9000 } },
+  { type = "user", uuid = "n1", parentUuid = "n0", sessionId = "77aa0000-0000-4000-8000-000000000013", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T09:00:00.500Z", remoteSourced = true, isCompactSummary = true, message = { role = "user", content = "The parser was split into three files." } },
+  { type = "attachment", uuid = "n2", parentUuid = "n1", sessionId = "77aa0000-0000-4000-8000-000000000013", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T09:00:01.000Z", remoteSourced = true, attachment = { type = "remote_session_change", url = "https://claude.ai/code/session_01SyntheticTeleport013" } },
+  { type = "user", uuid = "n3", parentUuid = "n2", sessionId = "77aa0000-0000-4000-8000-000000000013", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T09:05:00.000Z", remoteSourced = true, message = { role = "user", content = "Now the writer." } },
+  { type = "assistant", uuid = "n4", parentUuid = "n3", sessionId = "77aa0000-0000-4000-8000-000000000013", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T09:06:00.000Z", remoteSourced = true, message = { id = "msg_n1", role = "assistant", model = "claude-opus-4-1", content = [{ type = "text", text = "The writer is split too." }], usage = { input_tokens = 10, output_tokens = 1 } } },
+]
+
+[[file]]
+name = "first copy, described"
+describes = { record = "first copy", retrieved_at = "2026-03-04T10:00:00Z", with = { completeness = { start = "missing", middle = "unknown", end = "unknown" } } }
+
+[[file]]
+name = "second copy"
+at = ".local/state/polylogue/cloud/snapshots/claude/session_01SyntheticTeleport013/20260304T120000Z-000000000002.jsonl"
+json_lines = [
+  { type = "system", uuid = "n0", sessionId = "22bb0000-0000-4000-8000-000000000013", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T09:00:00.000Z", remoteSourced = true, subtype = "compact_boundary", logicalParentUuid = "n00", content = "Conversation compacted", compactMetadata = { trigger = "auto", preTokens = 150000, postTokens = 9000 } },
+  { type = "user", uuid = "n1", parentUuid = "n0", sessionId = "22bb0000-0000-4000-8000-000000000013", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T09:00:00.500Z", remoteSourced = true, isCompactSummary = true, message = { role = "user", content = "The parser was split into three files." } },
+  { type = "attachment", uuid = "n2", parentUuid = "n1", sessionId = "22bb0000-0000-4000-8000-000000000013", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T09:00:01.000Z", remoteSourced = true, attachment = { type = "remote_session_change", url = "https://claude.ai/code/session_01SyntheticTeleport013" } },
+  { type = "user", uuid = "n7", parentUuid = "n6", sessionId = "22bb0000-0000-4000-8000-000000000013", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T11:05:00.000Z", remoteSourced = true, message = { role = "user", content = "And the reader." } },
+  { type = "assistant", uuid = "n8", parentUuid = "n7", sessionId = "22bb0000-0000-4000-8000-000000000013", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T11:06:00.000Z", remoteSourced = true, message = { id = "msg_n2", role = "assistant", model = "claude-opus-4-1", content = [{ type = "text", text = "All three are split." }], usage = { input_tokens = 10, output_tokens = 1 } } },
+]
+
+[[file]]
+name = "second copy, described"
+describes = { record = "second copy", retrieved_at = "2026-03-04T12:00:00Z", with = { completeness = { start = "missing", middle = "unknown", end = "unknown" }, running = true, disconnected = true } }
+
+[[way]]
+name = "the later copy first"
+steps = [
+  { write = { file = "second copy" } }, { write = { file = "second copy, described" } }, "store",
+  { write = { file = "first copy" } }, { write = { file = "first copy, described" } }, "store",
+]
+
+[facts]
+sessions = ["claude-code:session_01SyntheticTeleport013"]
+
+[[facts.session]]
+id = "claude-code:session_01SyntheticTeleport013"
+holds = [
+  "user: The parser was split into three files.",
+  "user: Now the writer.",
+  "assistant: The writer is split too.",
+  "user: And the reader.",
+  "assistant: All three are split.",
+]
+responses = 2

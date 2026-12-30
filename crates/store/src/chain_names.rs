@@ -215,9 +215,32 @@ pub(crate) fn unnumbered_message_id(row: &MessageRow) -> Option<&str> {
         .map(|(name, _)| name)
 }
 
+/// The table `led(name)` of the names an alias row leads to from `name`, up
+/// to the first message on each way. A file knows its own records only, so
+/// one that begins in the middle of a session names a record that another
+/// copy of the session may explain.
+fn led_from(name: &str) -> String {
+    format!(
+        "WITH RECURSIVE led(name) AS (SELECT {name} UNION
+           SELECT a.target FROM led JOIN message_alias a ON a.name=led.name
+             JOIN parse_state ps ON ps.input_pk=a.input_pk AND ps.chain=a.chain
+           WHERE a.target IS NOT NULL AND NOT EXISTS(SELECT 1 FROM message WHERE id=led.name))"
+    )
+}
+
+/// Whether the record `name` is one some file has: it is a message, stands
+/// for one, or is the first of its session.
+pub(crate) fn known_record_sql(name: &str) -> String {
+    format!(
+        "EXISTS({} SELECT 1 FROM led WHERE EXISTS(SELECT 1 FROM message WHERE id=led.name)
+           OR EXISTS(SELECT 1 FROM message_alias WHERE name=led.name AND target IS NULL))",
+        led_from(name)
+    )
+}
+
 /// A reference to a record by its own name, resolved through the alias rows
 /// to the message it stands for. A name that is a message's own ID, or that
-/// no alias row holds, stays as it is. Authored targets keep the name they
+/// leads to no message, stays as it is. Authored targets keep the name they
 /// were written with; only lookup follows the alias.
 pub(crate) fn resolved_message_sql(
     id: &MessageId,
@@ -225,7 +248,8 @@ pub(crate) fn resolved_message_sql(
 ) -> String {
     let original = bind(id.to_string());
     format!(
-        "CASE WHEN EXISTS(SELECT 1 FROM message direct WHERE direct.id={original}) THEN {original} ELSE pl_source_alias((SELECT json_group_array(DISTINCT a.target) FROM message_alias a JOIN parse_state ps ON ps.input_pk=a.input_pk AND ps.chain=a.chain WHERE a.name={original}),{original}) END"
+        "CASE WHEN EXISTS(SELECT 1 FROM message direct WHERE direct.id={original}) THEN {original} ELSE pl_source_alias(({} SELECT json_group_array(led.name) FROM led JOIN message m ON m.id=led.name),{original}) END",
+        led_from(&original)
     )
 }
 

@@ -2,9 +2,10 @@
 //! A caller supplies the stored statements and looks up supporting facts on
 //! demand, from the same input cut. The rules do not depend on how the
 //! statements were stored or when the result is written.
+use crate::batch::BackgroundUpdate;
 use crate::{
-    FieldGroup, FinishState, Message, MessageId, Precision, Route, SessionKind, TimeQuality,
-    Timestamp,
+    Block, FieldGroup, FinishState, Json, Message, MessageId, Precision, Route, SessionKind,
+    TimeQuality, Timestamp, ToolOutcome, UnknownReason,
 };
 use std::{
     cmp::Reverse,
@@ -80,11 +81,61 @@ pub struct StatedMessage<'a> {
     /// reading of the conversation. `None` for other routes.
     pub observed: Option<i64>,
     pub completion: FinishState,
+    /// For a reading of an item that other records of its session repeat,
+    /// each as the item stood when that record was made: how much it holds.
+    /// The fullest reading is shown. `None` for any other statement.
+    pub fullness: Option<Fullness>,
     pub hash: &'a [u8],
     /// The hash of the blocks it holds; `None` when it holds none.
     pub blocks: Option<&'a [u8]>,
     pub has_content: bool,
     pub message: &'a Message,
+}
+
+/// How much one reading of an item holds that only its blocks can give: the
+/// values there are, then their length. An outcome and a duration are not
+/// among them, since those of all readings make the call's own
+/// ([`call_reading`]), and neither is a note of what was left out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Fullness {
+    values: usize,
+    characters: usize,
+}
+
+impl Fullness {
+    pub fn of(blocks: &[Block]) -> Self {
+        let mut held = Self {
+            values: 0,
+            characters: 0,
+        };
+        for block in blocks.iter().filter(|block| block.omission().is_none()) {
+            let mut block = block.clone();
+            if let Block::ToolResult {
+                outcome,
+                reported_duration_ms,
+                ..
+            } = &mut block
+            {
+                *outcome = ToolOutcome::NoResult;
+                *reported_duration_ms = None;
+            }
+            held.add(&serde_json::to_value(&block).unwrap_or_default());
+        }
+        held
+    }
+
+    fn add(&mut self, value: &Json) {
+        match value {
+            Json::Null => {}
+            Json::Array(values) => values.iter().for_each(|value| self.add(value)),
+            Json::Object(fields) => fields.values().for_each(|value| self.add(value)),
+            Json::String(text) => {
+                self.values += 1;
+                self.characters += text.len();
+            }
+            Json::Bool(_) | Json::Number(_) => self.values += 1,
+        }
+    }
 }
 
 impl StatedMessage<'_> {
@@ -93,11 +144,14 @@ impl StatedMessage<'_> {
     }
 
     /// Whether this parse states the content `main` shows: it holds the
-    /// same blocks, or none. Only such a parse supplies another field group
-    /// to the message `main` shows, so no shown message combines fields of
-    /// statements that said different things.
+    /// same blocks, or none, or both are readings of one item. Only such a
+    /// parse supplies another field group to the message `main` shows, so no
+    /// shown message combines fields of statements that said different
+    /// things.
     fn agrees_with(&self, main: &Self) -> bool {
-        self.blocks.is_none() || self.blocks == main.blocks
+        self.blocks.is_none()
+            || self.blocks == main.blocks
+            || (self.fullness.is_some() && main.fullness.is_some())
     }
 }
 
@@ -132,7 +186,15 @@ pub fn credited_source_order<'a>(
     (Reverse(observed), structural_source_order(hash, input))
 }
 
-type FieldOrder<'a> = (bool, Reverse<bool>, bool, u8, CreditOrder<'a>);
+type FieldOrder<'a> = (
+    bool,
+    Reverse<bool>,
+    bool,
+    Reverse<Option<Fullness>>,
+    bool,
+    u8,
+    CreditOrder<'a>,
+);
 
 /// Source precedence after the content's explicit-session preference.
 /// A parse known to be in progress ranks after one that is not, ahead of
@@ -140,9 +202,12 @@ type FieldOrder<'a> = (bool, Reverse<bool>, bool, u8, CreditOrder<'a>);
 /// holds its early usage and no stop reason, and the finished record of the
 /// same blocks holds the final ones. Finished and unknown rank alike: a route that records no
 /// stop reason says nothing of the finish, so it neither outranks nor
-/// yields to one that does. Between parses of equal rank the later export
-/// wins (a newer export of the conversation over an older one), and only
-/// then the content hash, so the result never depends on arrival order.
+/// yields to one that does. Of the readings of a cloud session's item that
+/// disagree on it, the fullest is shown ([`StatedMessage::fullness`]), and a
+/// record that says it was copied out of the session yields to the original.
+/// Both hold whatever the routes. Between parses of equal rank the later
+/// export wins (a newer export of the conversation over an older one), and
+/// only then the content hash, so the result never depends on arrival order.
 fn field_order<'a>(parse: &StatedMessage<'a>, group: FieldGroup) -> FieldOrder<'a> {
     let present = match group {
         FieldGroup::Content => parse.has_content,
@@ -152,6 +217,8 @@ fn field_order<'a>(parse: &StatedMessage<'a>, group: FieldGroup) -> FieldOrder<'
         !present,
         Reverse(parse.is_main()),
         parse.completion == FinishState::InProgress,
+        Reverse(parse.fullness),
+        parse.message.attrs.contains_key(crate::cloud::COPIED_OUT),
         group.rank(parse.route),
         credited_source_order(parse.observed, parse.hash, parse.input),
     )
@@ -182,10 +249,12 @@ pub fn message<E>(
 ) -> Result<Option<Composition>, E> {
     let rank = |n: usize| {
         let statement = &parses[n];
-        let (absent, main, running, route, (observed, _)) =
+        let (absent, main, running, fullness, copied_out, route, (observed, _)) =
             field_order(statement, FieldGroup::Content);
         let inferred = matches!(statement.kind, None | Some(SessionKind::Compaction));
-        (inferred, absent, main, running, route, observed)
+        (
+            inferred, absent, main, running, fullness, copied_out, route, observed,
+        )
     };
     let tie_break = |n: usize| structural_source_order(parses[n].hash, parses[n].input);
     // Stable ties follow source order.
@@ -305,12 +374,74 @@ pub fn message<E>(
             groups.push((group, chosen));
         }
     }
+    if shown.fullness.is_some() {
+        let mut readings: Vec<_> = parses
+            .iter()
+            .filter(|parse| parse.fullness.is_some())
+            .collect();
+        readings.sort_by_key(|parse| field_order(parse, FieldGroup::Content));
+        for reading in readings {
+            fill(&mut message, reading.message);
+        }
+    }
     Ok(Some(Composition {
         main,
         placement,
         groups,
         message,
     }))
+}
+
+/// Takes from a reading of the item what the fuller ones say nothing of: a
+/// value an item once had is not lost because a later record leaves it out.
+fn fill(shown: &mut Message, reading: &Message) {
+    for (name, value) in &reading.attrs {
+        if shown.attrs.get(name).is_none_or(Json::is_null) {
+            shown.attrs.insert(name.clone(), value.clone());
+        }
+    }
+    if shown.production.phase.is_none() {
+        shown.production.phase.clone_from(&reading.production.phase);
+    }
+}
+
+/// What the readings different records give of one call's own item say
+/// together ([`BackgroundUpdate::of_item`]). An item only goes forward: a
+/// reading that knows how it ended stands before one that does not, and what
+/// that one lacks another has.
+pub fn call_reading(mut readings: Vec<BackgroundUpdate>) -> Option<BackgroundUpdate> {
+    readings.sort_by_cached_key(|reading| {
+        let known = match &reading.outcome {
+            ToolOutcome::ExitZero | ToolOutcome::Error { reason: Some(_) } => 3,
+            ToolOutcome::Ok | ToolOutcome::Error { reason: None } => 2,
+            ToolOutcome::NoResult => 1,
+            ToolOutcome::Unknown { .. } => 0,
+        };
+        let waits = reading.outcome
+            == ToolOutcome::Unknown {
+                reason: UnknownReason::StillRunning,
+            };
+        (
+            Reverse(known),
+            Reverse(reading.result_at),
+            Reverse(waits),
+            Reverse(reading.reported_duration_ms),
+            serde_json::to_string(reading).unwrap_or_default(),
+        )
+    });
+    let mut readings = readings.into_iter();
+    let mut together = readings.next()?;
+    for reading in readings {
+        if together.result_at.is_none() {
+            together.result_at = reading.result_at;
+            together.result_at_evidence = reading.result_at_evidence;
+        }
+        together.reported_duration_ms = together
+            .reported_duration_ms
+            .or(reading.reported_duration_ms);
+        together.output_file = together.output_file.or(reading.output_file);
+    }
+    Some(together)
 }
 
 /// The parse whose parent is shown, among the `eligible` ones.
