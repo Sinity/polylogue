@@ -219,7 +219,7 @@ const SUMMARY_FIELDS: &[&str] = &[
 
 /// The header fields that depend on the session's responses, cheapest
 /// first: costs come from its stored token sums while they are current, and
-/// `model` reads every message.
+/// `model` can read every message without a proven majority.
 const RESPONSE_FIELDS: &[&str] = &["cost", "cost_complete", "subagent_cost", "model"];
 
 /// The parties of a session's time its header names. A session has one for

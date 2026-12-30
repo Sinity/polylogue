@@ -119,3 +119,39 @@ fn stored_values_equal_a_recount_at_each_checkpoint() {
         .unwrap();
     assert_eq!(fields[0].value, "model-a");
 }
+
+#[test]
+fn session_model_uses_a_proven_majority_and_recounts_when_uncertain() {
+    use rusqlite::StatementStatus;
+
+    let mut archive = WriterArchive::new();
+    let messages = |start: u32, n: u32, model: &str| {
+        (start..start + n)
+            .map(|i| {
+                let mut m = prose("s", i, i64::from(i), "message").pop().unwrap();
+                m.model = Some(model.into());
+                m
+            })
+            .collect()
+    };
+    let project = |archive: &WriterArchive, expected: &str| {
+        let pool = archive.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let conn = reader.conn().unwrap();
+        let sql = format!("SELECT {} FROM session s", crate::session_sql::model("s"));
+        let mut statement = conn.prepare(&sql).unwrap();
+        let model: String = statement.query_row([], |r| r.get(0)).unwrap();
+        assert_eq!(model, expected);
+        statement.get_status(StatementStatus::VmStep)
+    };
+    archive.write("s", messages(1, 128, "named"));
+    let steps = project(&archive, "named");
+    assert!(steps < 200, "{steps} steps for a session with a majority");
+
+    // Completion omits the empty name. It still participates in the
+    // projection, including while the old majority is awaiting refresh.
+    archive.write_underived("s", messages(129, 129, ""));
+    project(&archive, "");
+    archive.writer.summarize().unwrap();
+    project(&archive, "");
+}

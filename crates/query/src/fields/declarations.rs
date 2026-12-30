@@ -687,9 +687,7 @@ macro_rules! polylogue_field_declarations {
                 )
                 => Rule::NONE.sql("{s}.harness"),
             SessionsModel = sp(Sessions, "model", "a model that wrote at least one message").scalar()
-                => Rule::NONE.custom(custom::model).sql(
-                        "(SELECT x.model FROM message x WHERE x.session_pk = {s}.pk AND x.model IS NOT NULL GROUP BY x.model ORDER BY count(*) DESC LIMIT 1)",
-                    ),
+                => Rule::NONE.custom(custom::model).sql_fn(|a| session_sql::model(&a.s)),
             SessionsProject = sp(
                     Sessions,
                     "project",
