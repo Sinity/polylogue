@@ -92,9 +92,9 @@ struct ChangedMessages {
     /// Sessions pending from their first row: a change the writer does not
     /// describe row by row.
     whole: BTreeSet<i64>,
-    /// Sessions that another chain began to state: the marks of repeated
-    /// messages are made only in a session a capture states.
-    newly_stated: BTreeSet<i64>,
+    /// Sessions whose marks of repeated messages can change although none of
+    /// the messages they show did.
+    remarked: BTreeSet<i64>,
     /// Messages inserted with their place known: (session, row key).
     inserted: Vec<(i64, Key)>,
     /// Row keys a change reached besides the changed rows' own: (session,
@@ -146,7 +146,7 @@ impl ChangeSummary {
         }
         into.sessions.extend(unit.sessions);
         into.whole.extend(unit.whole);
-        into.newly_stated.extend(unit.newly_stated);
+        into.remarked.extend(unit.remarked);
         into.inserted.extend(unit.inserted);
         into.reached.extend(unit.reached);
         for (session, key) in unit.repeated {
@@ -327,15 +327,15 @@ impl ChangeSummary {
         self.changed.borrow_mut().sessions.insert(pk);
     }
 
-    /// Records that a chain began to state the session's facts, having
-    /// stated none of its messages: nothing shown changes, and the marks
-    /// of repeated messages, which are made only in a session a capture
-    /// states, are computed again.
-    pub(crate) fn newly_stated(&self, pk: i64) {
+    /// Records that the marks of the session's repeated messages, and the
+    /// order of a session that several lists give, are computed again
+    /// although nothing shown need have changed
+    /// ([`crate::writer::parses::ChangedNames::remarked`]).
+    pub(crate) fn remarked(&self, pk: i64) {
         if self.unread {
             return;
         }
-        self.changed.borrow_mut().newly_stated.insert(pk);
+        self.changed.borrow_mut().remarked.insert(pk);
     }
 
     /// The session joined or left the transcript population. This affects
@@ -415,7 +415,7 @@ impl ChangeSummary {
         {
             lower(session, Key::past_every_row());
         }
-        for &session in &changed.newly_stated {
+        for &session in &changed.remarked {
             duplicates.insert(session);
             lower(session, Key::past_every_row());
         }

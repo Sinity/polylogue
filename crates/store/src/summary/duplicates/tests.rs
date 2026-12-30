@@ -139,7 +139,8 @@ fn unmarked_sessions_do_not_read_all_message_rows_and_marks_without_capture_clea
     assert!(old.is_empty());
     conn.execute_batch("PRAGMA shrink_memory").unwrap();
     page_reads(&conn);
-    assert!(compute(&conn, sessions[0]).unwrap().is_empty());
+    let changes = |session| compute(&conn, session).unwrap().0;
+    assert!(changes(sessions[0]).is_empty());
     let current_reads = page_reads(&conn);
     assert!(
         old_reads > 128,
@@ -167,11 +168,11 @@ fn unmarked_sessions_do_not_read_all_message_rows_and_marks_without_capture_clea
         .unwrap();
     // No current capture membership remains, but its old marks must be cleared.
     let expected: Vec<_> = marked.iter().map(|pk| (*pk, None)).collect();
-    assert_eq!(compute(&conn, sessions[0]).unwrap(), expected);
+    assert_eq!(changes(sessions[0]), expected);
     let tx = index.unchecked_transaction().unwrap();
     apply(&tx, &expected).unwrap();
     tx.commit().unwrap();
-    assert!(compute(&conn, sessions[0]).unwrap().is_empty());
+    assert!(changes(sessions[0]).is_empty());
     let remaining: i64 = index
         .query_row(
             "SELECT count(*) FROM message WHERE session_pk=?1 AND duplicate_of IS NOT NULL",

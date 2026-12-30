@@ -142,7 +142,7 @@ fn parser_versions_are_declared_names_and_numbers() {
 #[test]
 fn a_narrow_change_is_the_latest_one_of_a_part_its_origin_reads_with() {
     for origin in ORIGINS {
-        if let Some(change) = &origin.narrow_change {
+        for change in origin.narrow_changes {
             assert!(change.from.is_sorted(), "{}", origin.name);
             assert_eq!(
                 change.from.last().unwrap() + 1,
@@ -151,8 +151,14 @@ fn a_narrow_change_is_the_latest_one_of_a_part_its_origin_reads_with() {
                 origin.name
             );
         }
-        for (before, change) in origin.narrow_predecessors() {
-            assert!(origin.parts.contains(&change.part), "{}", origin.name);
+        for (before, changes) in origin.narrow_predecessors() {
+            assert!(
+                changes
+                    .iter()
+                    .all(|change| origin.parts.contains(&change.part)),
+                "{}",
+                origin.name
+            );
             assert_ne!(before, origin.parse_version(), "{}", origin.name);
         }
     }
@@ -225,9 +231,9 @@ fn an_origin_claims_a_located_file_by_its_first_bytes() {
         "rollout-2026-11-21T10-34-04-019a0000-0000-7000-8000-0000000000aa.jsonl",
         "not json\n",
     );
-    assert!(claude.claims(&transcript).unwrap());
-    assert!(!claude.claims(&broken).unwrap());
-    assert!(codex.claims(&rollout).unwrap());
+    assert_eq!(claude.claims(&transcript).unwrap(), Claim::Taken);
+    assert_eq!(claude.claims(&broken).unwrap(), Claim::OtherFormat);
+    assert_eq!(codex.claims(&rollout).unwrap(), Claim::Taken);
     assert!(
         claude
             .claims(&dir.join("5f0c1d2e-0000-4000-8000-00000000000c.jsonl"))
@@ -440,6 +446,26 @@ fn nearby_metadata_and_binary_files_are_not_transcripts() {
         assert!(
             !(by_name(origin).unwrap().recognize)(std::path::Path::new(path), &head),
             "{path}"
+        );
+    }
+}
+
+#[test]
+fn streams_can_upgrade_both_parser_parts_together_or_independently() {
+    for name in ["harness-stream", "hosted-stream"] {
+        let origin = by_name(name).unwrap();
+        let versions: std::collections::BTreeMap<_, _> = origin
+            .narrow_predecessors()
+            .map(|(before, changes)| (before, changes.len()))
+            .collect();
+        let now = origin.parse_version();
+        let claude = now.replace("claude-code=15", "claude-code=14");
+        let hook = now.replace("hook-envelope=5", "hook-envelope=4");
+        assert_eq!(versions[&claude], 1);
+        assert_eq!(versions[&hook], 1);
+        assert_eq!(
+            versions[&claude.replace("hook-envelope=5", "hook-envelope=4")],
+            2
         );
     }
 }

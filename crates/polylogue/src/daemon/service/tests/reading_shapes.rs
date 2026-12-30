@@ -780,6 +780,59 @@ fn the_context_meter_estimates_from_stored_sums_what_context_at_computes() {
     assert!(meters[2] < meters[1] && meters[3] < meters[2], "{meters:?}");
 }
 
+/// The model was told that the command runs. That it failed came in a notice
+/// of its own.
+#[test]
+fn the_context_view_shows_a_background_call_as_the_model_was_answered() {
+    let d = test_daemon::start("placeholder");
+    let at = |second| format!("2026-03-01T10:00:{second:02}Z");
+    let session = [
+        user("b1", "back", &at(0), "build it"),
+        line(json!({
+            "type": "assistant", "uuid": "b2", "parentUuid": "b1", "sessionId": "back", "timestamp": at(1),
+            "message": {"id": "msg_b2", "role": "assistant", "stop_reason": "tool_use",
+                "content": [{"type": "tool_use", "id": "call-b", "name": "Bash",
+                             "input": {"command": "make all", "run_in_background": true}}]}
+        })),
+        line(json!({
+            "type": "user", "uuid": "b3", "parentUuid": "b2", "sessionId": "back", "timestamp": at(2),
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "call-b",
+                 "content": "Command running in background with ID: bg7"}]},
+            "toolUseResult": {"backgroundTaskId": "bg7"}
+        })),
+        line(json!({
+            "type": "queue-operation", "operation": "enqueue", "sessionId": "back", "timestamp": at(40),
+            "content": "<task-notification>\n<task-id>bg7</task-id>\n<tool-use-id>call-b</tool-use-id>\n\
+                        <status>failed</status>\n\
+                        <summary>Background command \"make all\" failed with exit code 7</summary>\n\
+                        </task-notification>"
+        })),
+    ]
+    .concat();
+    std::fs::write(d.home.join(".claude/projects/-p/back.jsonl"), session).unwrap();
+    d.wait_for(|status| status["store"]["sessions_physical"] == 2);
+    let call = |view| {
+        let options = ReadOptions {
+            view,
+            ..ReadOptions::default()
+        };
+        let page = read(&d, "session:claude-code:back", options);
+        page.document
+            .items
+            .into_iter()
+            .find_map(|item| match item.kind {
+                ItemKind::Call { call } => Some(call),
+                _ => None,
+            })
+            .expect("the call is shown")
+    };
+    assert_eq!(call(View::Transcript).exit, Some(7));
+    let answered = call(View::Context);
+    assert_eq!(answered.exit, None);
+    assert_ne!(answered.outcome, call(View::Transcript).outcome);
+}
+
 #[test]
 fn selected_message_context_keeps_its_prefix_and_existing_parent_branch_cut() {
     let d = test_daemon::start("placeholder");

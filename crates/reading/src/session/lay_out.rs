@@ -660,6 +660,13 @@ pub(super) fn lay_out(
     {
         return Ok(laid);
     }
+    let transcript = matches!(options.view, View::Transcript | View::Context);
+    let event_kind = entry.entry.event_kind.as_deref();
+    // What the file of a retrieved record turned out to be is told with its
+    // retrieval.
+    if transcript && event_kind == Some(polylogue_model::cloud::CLOUD_RECORD_EVENT) {
+        return Ok(laid);
+    }
     let inherited = composed.parts[entry.part].inherited;
     let key = match &entry.entry.key {
         EntryKey::Message { message, .. } => EntryKey::header(message),
@@ -681,6 +688,20 @@ pub(super) fn lay_out(
                 LayoutFacts::default(),
             ),
         };
+        if transcript && let Record::Event(row) = &record {
+            let index = &composed.indexes[entry.part];
+            match layout_facts::retrieval_notes(&row.event, &index.retrieved) {
+                Some(notes) => facts.notes = notes,
+                None => return Ok(laid),
+            }
+            if let EntryKey::Event { event } = &key {
+                if index.gaps.begins_at.as_ref() == Some(event) {
+                    facts.notes.push(layout_facts::BEGINS_HERE.into());
+                } else if index.gaps.after_missing.contains(event) {
+                    facts.notes.push(layout_facts::AFTER_MISSING.into());
+                }
+            }
+        }
         let mut items: std::collections::HashMap<EntryKey, Vec<ReadItem>> = Default::default();
         let mut attachments = None;
         let record = if options.view == View::Raw {
@@ -697,6 +718,15 @@ pub(super) fn lay_out(
                 facts.branch = branch.clone();
             } else if let Some(active) = entry.entry.active_path {
                 facts.branch = Some(active).into();
+            }
+            if let EntryKey::Message { message, .. } = &key {
+                let index = &composed.indexes[entry.part];
+                if index.gaps.after_missing.contains(&message.to_string()) {
+                    facts.notes.push(layout_facts::AFTER_MISSING.into());
+                }
+                if index.holding.contains(message) {
+                    facts.notes.push(layout_facts::HOLDS_SUBMISSION.into());
+                }
             }
             layout_facts::present(reader, &record, &mut facts, options, alternates)?;
             let membership = match &key {

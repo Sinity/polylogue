@@ -1,0 +1,107 @@
+about = "What a copied record and the original one both state is shown once, in the cloud session, and counted as the original states it"
+
+# The transcript a cloud session wrote on its own machine. It says of no
+# record that it was copied, and went on after the copy was made.
+[[file]]
+name = "original"
+at = ".claude/projects/-home-user-demo/0c5b1f7e-0000-5000-8000-000000000004.jsonl"
+json_lines = [
+  { type = "user", uuid = "q1", sessionId = "0c5b1f7e-0000-5000-8000-000000000004", timestamp = "2026-03-04T08:00:01.000Z", entrypoint = "remote", message = { role = "user", content = "Name the parser." } },
+  { type = "attachment", uuid = "q0", parentUuid = "q1", sessionId = "0c5b1f7e-0000-5000-8000-000000000004", timestamp = "2026-03-04T08:00:01.100Z", entrypoint = "remote", attachment = { type = "remote_session_change", url = "https://claude.ai/code/session_01SyntheticTeleport004" } },
+  { type = "assistant", uuid = "q2", parentUuid = "q0", sessionId = "0c5b1f7e-0000-5000-8000-000000000004", timestamp = "2026-03-04T08:00:05.000Z", entrypoint = "remote", message = { id = "msg_c1", role = "assistant", model = "claude-opus-4-1", content = [{ type = "text", text = "It is parse_date." }], usage = { input_tokens = 4, output_tokens = 3 } } },
+  { type = "user", uuid = "q3", parentUuid = "q2", sessionId = "0c5b1f7e-0000-5000-8000-000000000004", timestamp = "2026-03-04T09:00:00.000Z", entrypoint = "remote", message = { role = "user", content = "Rename it." } },
+]
+
+# A copy with the IDs of the records. Its record of the response is dated
+# earlier and states other counts, so neither the time nor the greater count
+# may decide.
+[[file]]
+name = "copy"
+at = ".claude/projects/-home-me-demo/77aa0000-0000-4000-8000-000000000007.jsonl"
+json_lines = [
+  { type = "user", uuid = "q1", sessionId = "77aa0000-0000-4000-8000-000000000007", timestamp = "2026-03-04T08:00:01.000Z", entrypoint = "cli", remoteSourced = true, message = { role = "user", content = "Name the parser." } },
+  { type = "attachment", uuid = "q0", parentUuid = "q1", sessionId = "77aa0000-0000-4000-8000-000000000007", timestamp = "2026-03-04T08:00:01.100Z", entrypoint = "cli", remoteSourced = true, attachment = { type = "remote_session_change", url = "https://claude.ai/code/session_01SyntheticTeleport004" } },
+  { type = "assistant", uuid = "q2", parentUuid = "q0", sessionId = "77aa0000-0000-4000-8000-000000000007", requestSessionId = "0c5b1f7e-0000-5000-8000-000000000004", timestamp = "2026-03-04T08:00:02.000Z", entrypoint = "cli", remoteSourced = true, message = { id = "msg_c1", role = "assistant", model = "claude-opus-4-1", content = [{ type = "text", text = "It is parse_date." }], usage = { input_tokens = 99, output_tokens = 9 } } },
+]
+
+# The same of another session, whose copy gave its records IDs of its own.
+# Then only the provider's name for the response says that it is one.
+[[file]]
+name = "second original"
+at = ".claude/projects/-home-user-demo/0c5b1f7e-0000-5000-8000-000000000002.jsonl"
+json_lines = [
+  { type = "attachment", uuid = "o0", sessionId = "0c5b1f7e-0000-5000-8000-000000000002", timestamp = "2026-03-05T08:00:00.000Z", entrypoint = "remote", attachment = { type = "remote_session_change", url = "https://claude.ai/code/session_01SyntheticTeleport002" } },
+  { type = "user", uuid = "o1", parentUuid = "o0", sessionId = "0c5b1f7e-0000-5000-8000-000000000002", timestamp = "2026-03-05T08:00:01.000Z", entrypoint = "remote", message = { role = "user", content = "Name the printer." } },
+  { type = "assistant", uuid = "o2", parentUuid = "o1", sessionId = "0c5b1f7e-0000-5000-8000-000000000002", timestamp = "2026-03-05T08:00:05.000Z", entrypoint = "remote", message = { id = "msg_c2", role = "assistant", model = "claude-opus-4-1", content = [{ type = "text", text = "It is print_date." }], usage = { input_tokens = 5, output_tokens = 2 } } },
+]
+
+[[file]]
+name = "second copy"
+at = ".claude/projects/-home-me-demo/77aa0000-0000-4000-8000-000000000004.jsonl"
+json_lines = [
+  { type = "attachment", uuid = "p0", sessionId = "77aa0000-0000-4000-8000-000000000004", timestamp = "2026-03-05T08:00:00.000Z", entrypoint = "cli", remoteSourced = true, attachment = { type = "remote_session_change", url = "https://claude.ai/code/session_01SyntheticTeleport002" } },
+  { type = "user", uuid = "p1", parentUuid = "p0", sessionId = "77aa0000-0000-4000-8000-000000000004", timestamp = "2026-03-05T08:00:01.000Z", entrypoint = "cli", remoteSourced = true, message = { role = "user", content = "Name the printer." } },
+  { type = "assistant", uuid = "p2", parentUuid = "p1", sessionId = "77aa0000-0000-4000-8000-000000000004", requestSessionId = "0c5b1f7e-0000-5000-8000-000000000002", timestamp = "2026-03-05T08:00:02.000Z", entrypoint = "cli", remoteSourced = true, message = { id = "msg_c2", role = "assistant", model = "claude-opus-4-1", content = [{ type = "text", text = "It is print_date." }], usage = { input_tokens = 99, output_tokens = 9 } } },
+]
+
+[[way]]
+name = "the originals first"
+steps = [
+  { write = { file = "original" } }, { write = { file = "second original" } }, "store",
+  { write = { file = "copy" } }, { write = { file = "second copy" } }, "store",
+]
+
+[[way]]
+name = "the copies first"
+steps = [
+  { write = { file = "copy" } }, { write = { file = "second copy" } }, "store",
+  { write = { file = "original" } }, { write = { file = "second original" } }, "store",
+]
+
+[facts]
+sessions = [
+  "claude-code:0c5b1f7e-0000-5000-8000-000000000002",
+  "claude-code:0c5b1f7e-0000-5000-8000-000000000004",
+  "claude-code:77aa0000-0000-4000-8000-000000000004",
+  "claude-code:77aa0000-0000-4000-8000-000000000007",
+  "claude-code:session_01SyntheticTeleport002",
+  "claude-code:session_01SyntheticTeleport004",
+]
+
+# The copied records say which session they are of; the machine's own
+# transcript, which names the same page, says only that it has one. So it
+# keeps what no copy holds.
+[[facts.session]]
+id = "claude-code:session_01SyntheticTeleport004"
+texts = ["Name the parser.", "It is parse_date."]
+responses = 1
+
+[[facts.session]]
+id = "claude-code:0c5b1f7e-0000-5000-8000-000000000004"
+texts = ["Rename it."]
+responses = 0
+
+[[facts.session]]
+id = "claude-code:0c5b1f7e-0000-5000-8000-000000000002"
+texts = ["Name the printer.", "It is print_date."]
+responses = 1
+
+[[facts.session]]
+id = "claude-code:session_01SyntheticTeleport002"
+texts = ["Name the printer.", "It is print_date."]
+responses = 0
+
+[[facts.session]]
+id = "claude-code:77aa0000-0000-4000-8000-000000000004"
+texts = []
+
+[[facts.session]]
+id = "claude-code:77aa0000-0000-4000-8000-000000000007"
+texts = []
+
+# 4 + 5 input and 3 + 2 output tokens, at 15 and 75 USD a million.
+[facts.usage]
+responses = 2
+input_tokens = 9
+output_tokens = 5
+api_cost_nusd = 510_000

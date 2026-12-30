@@ -1091,6 +1091,7 @@ fn pairing_a_call_again_keeps_its_reason() {
             call_id: Some("c1".into()),
             outcome: ToolOutcome::NoResult,
             output_file: None,
+            of_item: false,
         });
     w.store_reading(notice, Some(&SOURCE_RECORD)).unwrap();
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());

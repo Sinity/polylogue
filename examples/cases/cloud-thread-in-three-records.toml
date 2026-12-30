@@ -1,0 +1,140 @@
+about = "Records of one Codex thread, taken while it ran, after it ended and after it lost its beginning, are one session in one order"
+
+# Taken while the second turn ran: a command and an MCP call have no end.
+[[file]]
+name = "early"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000a1/20260304T080200Z-000000000001.jsonl"
+text = '''
+{"schema":"codex-typed-history/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000a1","version":"rust-v0.180.0",
+ "turns":[
+  {"id":"turn-1","status":"Completed","started_at":1772611200,"completed_at":1772611260,"duration_ms":60000,"error":null},
+  {"id":"turn-2","status":"InProgress","started_at":1772611300,"completed_at":null,"duration_ms":null,"error":null}],
+ "items":[
+  {"turn_id":"turn-1","started_at_ms":1772611200100,"completed_at_ms":1772611200100,"item":{"type":"user","id":"item-1","client_id":"c-1","content":[{"text":"Name the entry point."}]}},
+  {"turn_id":"turn-1","started_at_ms":1772611201000,"completed_at_ms":1772611202000,"item":{"type":"not_exported","id":"item-2"}},
+  {"turn_id":"turn-1","started_at_ms":1772611203000,"completed_at_ms":1772611203120,"item":{"type":"command","id":"item-3","command":"rg -n parse_date src","cwd":"/workspace/app","output":"src/dates.rs:4:fn parse_date","duration_ms":120,"exit_code":0,"source":"Agent","status":"Completed"}},
+  {"turn_id":"turn-1","started_at_ms":1772611259000,"completed_at_ms":1772611260000,"item":{"type":"assistant","id":"item-4","text":"It is parse_date.","phase":"FinalAnswer"}},
+  {"turn_id":"turn-2","started_at_ms":1772611300100,"completed_at_ms":1772611300100,"item":{"type":"user","id":"item-5","client_id":null,"content":[{"text":"Run the tests."}]}},
+  {"turn_id":"turn-2","started_at_ms":1772611301000,"completed_at_ms":null,"item":{"type":"command","id":"item-6","command":"make test","cwd":"/workspace/app","output":null,"duration_ms":null,"exit_code":null,"source":"Agent","status":"InProgress"}},
+  {"turn_id":"turn-2","started_at_ms":1772611310000,"completed_at_ms":null,"unsupported_category":"mcp","item":{"type":"unsupported"}}]}'''
+
+[[file]]
+name = "early, described"
+describes = { record = "early", retrieved_at = "2026-03-04T08:02:00Z", with = { running = true } }
+
+# Taken after the second turn. The first command lost its output here, the
+# second its directory. The entries' times do not follow their order.
+[[file]]
+name = "whole"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000a1/20260304T081000Z-000000000002.jsonl"
+text = '''
+{"schema":"codex-typed-history/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000a1","version":"rust-v0.180.0",
+ "turns":[
+  {"id":"turn-1","status":"Completed","started_at":1772611200,"completed_at":1772611260,"duration_ms":60000,"error":null},
+  {"id":"turn-2","status":"Completed","started_at":1772611300,"completed_at":1772611360,"duration_ms":60000,"error":null}],
+ "items":[
+  {"turn_id":"turn-1","started_at_ms":1772611200100,"completed_at_ms":1772611200100,"item":{"type":"user","id":"item-1","client_id":"c-1","content":[{"text":"Name the entry point."}]}},
+  {"turn_id":"turn-1","started_at_ms":1772611201000,"completed_at_ms":1772611202000,"item":{"type":"not_exported","id":"item-2"}},
+  {"turn_id":"turn-1","started_at_ms":1772611203000,"completed_at_ms":1772611203120,"item":{"type":"command","id":"item-3","command":"rg -n parse_date src","cwd":"/workspace/app","output":null,"duration_ms":null,"exit_code":null,"source":"Agent","status":"Completed"}},
+  {"turn_id":"turn-1","started_at_ms":1772611204000,"completed_at_ms":1772611205000,"item":{"type":"unsupported"}},
+  {"turn_id":"turn-1","started_at_ms":1772611259000,"completed_at_ms":1772611260000,"item":{"type":"assistant","id":"item-4","text":"It is parse_date.","phase":"FinalAnswer"}},
+  {"turn_id":"turn-2","started_at_ms":1772611300100,"completed_at_ms":1772611300100,"item":{"type":"user","id":"item-5","client_id":null,"content":[{"text":"Run the tests."}]}},
+  {"turn_id":"turn-2","started_at_ms":1772611301000,"completed_at_ms":1772611325000,"item":{"type":"command","id":"item-6","command":"make test","cwd":null,"output":"2 failed","duration_ms":24000,"exit_code":2,"source":"Agent","status":"Failed"}},
+  {"turn_id":"turn-2","started_at_ms":1772611310000,"completed_at_ms":1772611312500,"unsupported_category":"mcp","item":{"type":"unsupported"}},
+  {"turn_id":"turn-2","started_at_ms":1772611305000,"completed_at_ms":1772611306000,"item":{"type":"assistant","id":"item-7","text":"I look at the first one.","phase":"Commentary"}},
+  {"turn_id":"turn-2","started_at_ms":1772611340000,"completed_at_ms":1772611341000,"unsupported_category":"compaction","item":{"type":"unsupported"}},
+  {"turn_id":"turn-2","started_at_ms":1772611359000,"completed_at_ms":1772611360000,"item":{"type":"assistant","id":"item-8","text":"Two tests fail.","phase":"FinalAnswer"}}]}
+'''
+
+[[file]]
+name = "whole, described"
+describes = { record = "whole", retrieved_at = "2026-03-04T08:10:00Z", with = { running = false } }
+
+# Taken later still, with nothing from before the compaction.
+[[file]]
+name = "late"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000a1/20260304T090000Z-000000000003.jsonl"
+text = '''
+{"schema":"codex-typed-history/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000a1","version":"rust-v0.180.0",
+ "turns":[
+  {"id":"turn-2","status":"Completed","started_at":1772611300,"completed_at":1772611360,"duration_ms":60000,"error":null},
+  {"id":"turn-3","status":"Failed","started_at":1772614000,"completed_at":1772614005,"duration_ms":5000,"error":"the connection closed"}],
+ "items":[
+  {"turn_id":"turn-2","started_at_ms":1772611359000,"completed_at_ms":1772611360000,"item":{"type":"assistant","id":"item-8","text":"Two tests fail.","phase":"FinalAnswer"}},
+  {"turn_id":"turn-3","started_at_ms":1772614000100,"completed_at_ms":1772614000100,"item":{"type":"user","id":"item-9","client_id":null,"content":[{"text":"Now fix them."}]}},
+  {"turn_id":"turn-3","started_at_ms":1772614003000,"completed_at_ms":1772614003010,"item":{"type":"command","id":"item-10","command":"true","cwd":"/workspace/app","output":"","duration_ms":10,"exit_code":0,"source":"Agent","status":"Completed"}}]}'''
+
+[[file]]
+name = "late, described"
+describes = { record = "late", retrieved_at = "2026-03-04T09:00:00Z", with = { completeness = { start = "missing" } } }
+
+[[way]]
+name = "the latest first"
+steps = [
+  { write = { file = "late" } }, { write = { file = "late, described" } }, "store",
+  { write = { file = "whole" } }, { write = { file = "whole, described" } }, "store",
+  { write = { file = "early" } }, { write = { file = "early, described" } }, "store",
+]
+
+[[way]]
+name = "each as it was taken, with the description later"
+steps = [
+  { write = { file = "early" } }, "store", { write = { file = "early, described" } }, "store",
+  { write = { file = "whole" } }, "store", { write = { file = "whole, described" } }, "store",
+  { write = { file = "late" } }, "store", { write = { file = "late, described" } }, "store",
+]
+
+[[way]]
+name = "the whole one last"
+steps = [
+  { write = { file = "late" } }, { write = { file = "late, described" } }, "store",
+  { write = { file = "early" } }, { write = { file = "early, described" } }, "store",
+  { write = { file = "whole" } }, { write = { file = "whole, described" } }, "store",
+]
+
+[facts]
+sessions = ["codex:019b8d99-6900-7000-8000-0000000000a1"]
+
+[[facts.session]]
+id = "codex:019b8d99-6900-7000-8000-0000000000a1"
+holds = [
+  "user: Name the entry point.",
+  "thought: not given",
+  "call exec_command: rg -n parse_date src",
+  "result: src/dates.rs:4:fn parse_date",
+  "missing: item",
+  "assistant: It is parse_date.",
+  "user: Run the tests.",
+  "call exec_command: make test",
+  "result: 2 failed",
+  "missing: MCP tool call",
+  "assistant: I look at the first one.",
+  "assistant: Two tests fail.",
+  "user: Now fix them.",
+  "call exec_command: true",
+  "result: ",
+]
+calls = [
+  "exec_command: ok exit 0 120 ms in /workspace/app",
+  "exec_command: error exit_code exit 2 24000 ms in /workspace/app",
+  "exec_command: ok exit 0 10 ms in /workspace/app",
+]
+# A turn's beginning and end once each, and each retrieval after the last
+# entry of what it brought: the first was made while the tests ran, before the
+# compaction that followed them. The files themselves have no time and come
+# last.
+events = [
+  "task_started",
+  "task_complete",
+  "task_started",
+  "cloud_snapshot",
+  "compaction",
+  "task_complete",
+  "cloud_snapshot",
+  "task_started",
+  "task_complete",
+  "cloud_snapshot",
+  "cloud_record",
+  "cloud_record",
+  "cloud_record",
+]

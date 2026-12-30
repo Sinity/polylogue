@@ -32,6 +32,12 @@ let
           };
         };
       };
+      cloud = nullableOption (types.submodule {
+        options = {
+          sessions = nullableOption absolutePath "Directory with the hosted-session/1 files of the program that launches cloud sessions. It must exist. Omit for cloud/sessions in Polylogue's state directory.";
+          snapshots = nullableOption absolutePath "Directory with the providers' records of cloud sessions which that program retrieved. It must exist. Omit for cloud/snapshots in Polylogue's state directory.";
+        };
+      }) "Where another program delivers what it retrieved of cloud sessions.";
       day = nullableOption (types.submodule {
         options = {
           zone = nullableOption types.str "Named time zone for a standalone archive. Omit for the host's zone.";

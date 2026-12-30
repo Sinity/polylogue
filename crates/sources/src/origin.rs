@@ -465,14 +465,34 @@ macro_rules! parts {
 
 type RecognizeLines = fn(&Path, &mut dyn std::io::BufRead) -> std::io::Result<bool>;
 
+/// Whether an origin takes a file found at one of its locations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Claim {
+    Taken,
+    /// What the file holds is not of the origin's format.
+    OtherFormat,
+    /// The file is not read for this reason, which a later delivery can end.
+    Withheld(&'static str),
+}
+
+/// How files are read that arrive with a description beside each.
+pub struct DescribedFiles {
+    /// The record for a description, or the description for a record.
+    /// Either arrival brings both files up for comparison.
+    pub described: fn(&Path) -> Option<PathBuf>,
+    /// Why neither the file at this path nor its description is read, or
+    /// `None` when they agree.
+    pub withheld: fn(&Path) -> std::io::Result<Option<&'static str>>,
+}
+
 /// One origin's whole declaration: where its files live, how they are
 /// recognized, parsed, resumed and collected.
 pub struct OriginSpec {
     /// The parts of the parsers that read this origin's inputs, each with
     /// its version: together they are the parser version of its chains.
     pub parts: &'static [ParserPart],
-    /// What the latest change of one part changed, where it was little.
-    pub narrow_change: Option<NarrowChange>,
+    /// Independent changes whose effects can be checked on the stored parse.
+    pub narrow_changes: &'static [NarrowChange],
     pub name: &'static str,
     pub support: Support,
     pub arrival: Arrival,
@@ -493,6 +513,8 @@ pub struct OriginSpec {
     pub recognize: fn(&Path, &crate::document::Head<'_>) -> bool,
     /// For line formats whose valid records may follow unreadable ones.
     recognize_lines: Option<RecognizeLines>,
+    /// For files that are read only with the description beside them.
+    pub described_files: Option<DescribedFiles>,
     /// For JSON documents, inspect their shape when the prefix is inconclusive.
     pub recognize_shape: bool,
     /// The parser for one input, which also says whether the input is read
@@ -722,19 +744,31 @@ impl OriginSpec {
         self.version_with(|part| part.version)
     }
 
-    /// Older versions covered by the same narrow change, earliest first.
-    pub fn narrow_predecessors(&self) -> impl Iterator<Item = (String, &NarrowChange)> {
-        self.narrow_change.iter().flat_map(move |change| {
-            change.from.iter().map(move |&previous| {
-                let before = self.version_with(|part| {
-                    if part.name == change.part.name {
-                        previous
-                    } else {
-                        part.version
-                    }
-                });
-                (before, change)
-            })
+    /// One installation can skip releases of several parser parts. Cover
+    /// each combination only with the checks for all parts it skipped.
+    pub fn narrow_predecessors(&self) -> impl Iterator<Item = (String, Vec<&NarrowChange>)> {
+        let mut versions = vec![Vec::new()];
+        for change in self.narrow_changes {
+            let count = versions.len();
+            for &previous in change.from {
+                for n in 0..count {
+                    let mut earlier = versions[n].clone();
+                    earlier.push((change, previous));
+                    versions.push(earlier);
+                }
+            }
+        }
+        versions.into_iter().skip(1).map(move |changes| {
+            let before = self.version_with(|part| {
+                changes
+                    .iter()
+                    .find(|(change, _)| change.part == *part)
+                    .map_or(part.version, |(_, version)| *version)
+            });
+            (
+                before,
+                changes.into_iter().map(|(change, _)| change).collect(),
+            )
         })
     }
 
@@ -770,15 +804,27 @@ impl OriginSpec {
 
     /// Whether this origin claims a file found at one of its locations: a
     /// row dump, or a file its provider names by the ID it records, by the
-    /// location alone (capture names or refuses it); any other file when
-    /// its content identifies the declared format. A read failure is returned
-    /// to the caller. Discovery and capture both use it.
-    pub fn claims(&self, path: &Path) -> std::io::Result<bool> {
+    /// location alone (capture names or refuses it); a file delivered with a
+    /// description when the two agree; any other file when its content
+    /// identifies the declared format. A read failure is returned to the
+    /// caller. Discovery and capture both use it.
+    pub fn claims(&self, path: &Path) -> std::io::Result<Claim> {
         if self.is_row_dump(path)
             || matches!(self.input_identity, InputIdentity::ProviderId(id) if (id.named)(path))
         {
-            return Ok(true);
+            return Ok(Claim::Taken);
         }
+        if let Some(files) = &self.described_files {
+            return Ok((files.withheld)(path)?.map_or(Claim::Taken, Claim::Withheld));
+        }
+        Ok(if self.holds_its_format(path)? {
+            Claim::Taken
+        } else {
+            Claim::OtherFormat
+        })
+    }
+
+    fn holds_its_format(&self, path: &Path) -> std::io::Result<bool> {
         use crate::document::{Head, Kind, Shape, read_head};
         use std::io::Seek;
 
@@ -902,7 +948,7 @@ fn opens_nothing(_: &Path) -> Option<Parse> {
 /// The fields most live origins share; each declaration names what differs.
 const LIVE: OriginSpec = OriginSpec {
     parts: &[],
-    narrow_change: None,
+    narrow_changes: &[],
     name: "",
     support: Support::Parsed,
     arrival: Arrival::Live,
@@ -913,6 +959,7 @@ const LIVE: OriginSpec = OriginSpec {
     capture: Capture::Bytes,
     recognize: recognizes_nothing,
     recognize_lines: None,
+    described_files: None,
     recognize_shape: false,
     open: opens_nothing,
     quota: None,
@@ -940,6 +987,7 @@ const IMPORTED: OriginSpec = OriginSpec {
 const CLAUDE_CODE: OriginSpec = OriginSpec {
     name: crate::claude_code::ORIGIN,
     parts: parts!(crate::claude_code::PART, crate::inline_bytes::PART),
+    narrow_changes: &[crate::claude_code::COPIED_OUT_CHANGE],
     root: crate::claude_code::ROOT,
     locations: crate::claude_code::LOCATIONS,
     recognize: crate::claude_code::recognize,
@@ -968,6 +1016,7 @@ pub static ORIGINS: &[OriginSpec] = &[
             crate::claude_code::side::PART,
             crate::inline_bytes::PART
         ),
+        narrow_changes: &[crate::claude_code::COPIED_OUT_CHANGE],
         root: crate::claude_code::ROOT,
         locations: crate::claude_code::side::SIDE_LOCATIONS,
         recognize: crate::claude_code::side::recognize_side,
@@ -982,6 +1031,7 @@ pub static ORIGINS: &[OriginSpec] = &[
             crate::claude_code::side::PART,
             crate::inline_bytes::PART
         ),
+        narrow_changes: &[crate::claude_code::COPIED_OUT_CHANGE],
         root: crate::claude_code::ROOT,
         locations: crate::claude_code::side::HISTORY_LOCATIONS,
         recognize: crate::claude_code::side::recognize_history,
@@ -1008,7 +1058,7 @@ pub static ORIGINS: &[OriginSpec] = &[
             crate::hook_spool::PART,
             crate::inline_bytes::PART
         ),
-        narrow_change: Some(crate::codex::ROLLOUT_CHANGE),
+        narrow_changes: &[crate::codex::ROLLOUT_CHANGE],
         input_identity: InputIdentity::ProviderId(crate::codex::ROLLOUT_ID),
         root: crate::codex::ROOT,
         locations: crate::codex::LOCATIONS,
@@ -1136,7 +1186,7 @@ pub static ORIGINS: &[OriginSpec] = &[
     OriginSpec {
         name: crate::hook_spool::ORIGIN,
         parts: parts!(crate::hook_spool::PART, crate::hook_spool::ENVELOPE_PART),
-        narrow_change: Some(crate::hook_spool::ENVELOPE_CHANGE),
+        narrow_changes: &[crate::hook_spool::ENVELOPE_CHANGE],
         arrival: Arrival::Spool,
         route: Route::Recorded,
         root: Root::STATE,
@@ -1233,6 +1283,7 @@ pub static ORIGINS: &[OriginSpec] = &[
             crate::inline_bytes::PART,
             crate::openai_chat::PART
         ),
+        narrow_changes: &[crate::claude_code::COPIED_OUT_CHANGE],
         root: crate::direct_llm_api::ROOT,
         locations: crate::direct_llm_api::LOCATIONS,
         recognize: crate::direct_llm_api::recognize,
@@ -1569,12 +1620,42 @@ pub static ORIGINS: &[OriginSpec] = &[
     },
     OriginSpec {
         import: Import {
+            alone: StandaloneRule::Structure("cloud session exchange"),
+            member: None,
+            holds_package: always,
+        },
+        name: crate::cloud_session::ORIGIN,
+        parts: parts!(crate::cloud_session::PART),
+        route: Route::Recorded,
+        root: crate::cloud_session::ROOT,
+        locations: crate::cloud_session::LOCATIONS,
+        recognize_lines: Some(crate::cloud_session::recognize_lines),
+        open: crate::cloud_session::open,
+        ..LIVE
+    },
+    OriginSpec {
+        // Its files say whose they are only with the description beside
+        // them, which an import does not look for.
+        import: Import::NOT_IMPORTED,
+        name: crate::cloud_snapshot::ORIGIN,
+        parts: parts!(crate::cloud_snapshot::PART),
+        route: Route::Capture,
+        root: crate::cloud_snapshot::ROOT,
+        locations: crate::cloud_snapshot::LOCATIONS,
+        described_files: Some(DescribedFiles {
+            described: crate::cloud_snapshot::described,
+            withheld: crate::cloud_snapshot::withheld,
+        }),
+        open: crate::cloud_snapshot::open,
+        ..LIVE
+    },
+    OriginSpec {
+        import: Import {
             alone: StandaloneRule::Structure("harness event stream"),
             member: None,
             holds_package: always,
         },
         name: crate::harness_stream::ORIGIN,
-        narrow_change: Some(crate::hook_spool::STREAM_CHANGE),
         parts: parts!(
             crate::harness_stream::PART,
             crate::claude_code::PART,
@@ -1583,13 +1664,16 @@ pub static ORIGINS: &[OriginSpec] = &[
             crate::hook_spool::ENVELOPE_PART,
             crate::inline_bytes::PART
         ),
+        narrow_changes: &[
+            crate::claude_code::COPIED_OUT_CHANGE,
+            crate::hook_spool::STREAM_CHANGE,
+        ],
         recognize_lines: Some(crate::harness_stream::recognize_lines),
         open: crate::harness_stream::open,
         ..IMPORTED
     },
     OriginSpec {
         name: crate::harness_stream::HOSTED,
-        narrow_change: Some(crate::hook_spool::STREAM_CHANGE),
         parts: parts!(
             crate::harness_stream::PART,
             crate::claude_code::PART,
@@ -1598,6 +1682,10 @@ pub static ORIGINS: &[OriginSpec] = &[
             crate::hook_spool::ENVELOPE_PART,
             crate::inline_bytes::PART
         ),
+        narrow_changes: &[
+            crate::claude_code::COPIED_OUT_CHANGE,
+            crate::hook_spool::STREAM_CHANGE,
+        ],
         arrival: Arrival::Spool,
         route: Route::Recorded,
         root: Root::STATE,

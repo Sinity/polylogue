@@ -1,8 +1,9 @@
 //! Encoders for a read document: JSON and JSONL records, HTML, terminal text
 //! and Markdown, each with the archive notice and its own escaping.
 use crate::{Format, html, live, terminal};
+use polylogue_model::cloud::Retrieval;
 use polylogue_model::read::*;
-use serde::Serialize;
+use serde::{Deserialize as _, Serialize};
 use std::{
     fmt::Display,
     io::{self, Write},
@@ -1687,6 +1688,11 @@ pub(crate) fn session_figure_lines(header: &ReadHeader) -> Option<Vec<String>> {
     }
 
     let mut lines = vec![place.join(" · "), counts.join(" · ")];
+    lines.extend(
+        known("retrieved")
+            .and_then(|value| Retrieval::deserialize(value).ok())
+            .map(|retrieval| retrieval_line(&retrieval, &zone)),
+    );
     // As a listing's `count deferred`: what was left out, and the command
     // that computes it.
     if !deferred.is_empty() {
@@ -1720,6 +1726,57 @@ pub(crate) fn session_figure_lines(header: &ReadHeader) -> Option<Vec<String>> {
             .map(str::to_owned),
     );
     Some(lines)
+}
+
+/// How far the records of a cloud session go. Nothing after them is known,
+/// and what they may lack is said, not assumed.
+fn retrieval_line(retrieval: &Retrieval, zone: &jiff::tz::TimeZone) -> String {
+    let moment = |at| {
+        format!(
+            "{} {}",
+            polylogue_model::local_day(at, zone),
+            polylogue_model::local_clock(at, zone)
+        )
+    };
+    let counted = |n: u64, one: &str, more: &str| match n {
+        1 => format!("1 {one}"),
+        n => format!("{n} {more}"),
+    };
+    let mut parts = Vec::new();
+    if retrieval.records > 0 {
+        let records = counted(retrieval.records, "record", "records");
+        parts.push(format!("retrieved from the cloud: {records}"));
+    }
+    if retrieval.copies > 0 {
+        let copies = counted(retrieval.copies, "copy", "copies");
+        parts.push(format!("copied from the cloud by its client: {copies}"));
+    }
+    if parts.is_empty() {
+        let messages = counted(retrieval.submissions, "message", "messages");
+        return format!("nothing retrieved from the cloud: only what was sent there ({messages})");
+    }
+    match (retrieval.last_history_at, retrieval.last_at) {
+        (Some(at), _) => {
+            parts.push(format!("history as of {}", moment(at)));
+            if retrieval.running {
+                parts.push("still running then".into());
+            }
+            if retrieval.disconnected {
+                parts.push("the connection was lost".into());
+            }
+        }
+        (None, Some(last)) if retrieval.copies == 0 => {
+            parts.push(format!("last {}, no history among them", moment(last)));
+        }
+        _ => {}
+    }
+    if retrieval.last_history_at.is_some() || retrieval.copies > 0 {
+        parts.push(retrieval.completeness.describe());
+    }
+    if !retrieval.not_read.is_empty() {
+        parts.push(format!("not read: {}", retrieval.not_read.join(", ")));
+    }
+    parts.join(" · ")
 }
 
 /// The mark an indicator line starts with.

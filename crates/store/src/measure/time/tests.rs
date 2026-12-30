@@ -630,6 +630,7 @@ fn span_after_append_equals_full_recompute() {
                 call_id: Some("t4".into()),
                 outcome: ToolOutcome::Ok,
                 output_file: None,
+                of_item: false,
             }],
             ..Output::default()
         },
@@ -867,6 +868,7 @@ fn a_background_call_ends_at_its_recorded_outcome() {
                 call_id: Some("t1".into()),
                 outcome: ToolOutcome::Ok,
                 output_file: None,
+                of_item: false,
             }],
             ..Output::default()
         },

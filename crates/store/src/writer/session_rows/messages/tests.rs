@@ -70,6 +70,7 @@ fn parent_selection_uses_structural_and_credit_order_after_withdrawal() {
                     session: &held.session,
                     observed: Some(observed[i]),
                     completion: held.completion,
+                    fullness: None,
                     hash: &held.hash,
                     blocks: held.blocks_hash.as_deref(),
                     has_content: true,

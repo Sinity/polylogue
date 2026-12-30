@@ -48,7 +48,7 @@ fn names_delivery(text: &str) -> bool {
 mod fields;
 mod header;
 mod index;
-mod items;
+pub(crate) mod items;
 pub(crate) use items::action;
 mod usage;
 
@@ -1177,6 +1177,7 @@ impl Rollout {
                 call_id: Some(original),
                 outcome: outcome.clone(),
                 output_file: None,
+                of_item: false,
             });
         }
         if tool.ends_with("spawn_agent")
@@ -1710,6 +1711,7 @@ fn call_ended(
         call_id: Some(call.to_owned()),
         outcome: done.outcome,
         output_file: None,
+        of_item: false,
     }
 }
 

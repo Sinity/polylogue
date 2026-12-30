@@ -105,7 +105,7 @@ fn record_and_bundle_names_keep_their_wire_bytes() {
     matches_wire(AttachmentDirection::ALL, r#"["unknown","input","output"]"#);
     matches_wire(
         UnknownReason::ALL,
-        r#"["status_field_unreadable","running_in_background"]"#,
+        r#"["status_field_unreadable","running_in_background","still_running"]"#,
     );
     matches_wire(Format::ALL, r#"["json","jsonl","markdown","html"]"#);
     matches_wire(MemberKind::ALL, r#"["records","rendered","blob"]"#);

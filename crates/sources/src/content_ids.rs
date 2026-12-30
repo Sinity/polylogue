@@ -54,6 +54,14 @@ pub fn unnumbered_message_id(
 
 const HASH_LEN: usize = 16;
 
+/// The ID of an event that several inputs state, made of what they state
+/// alike. An event without one is named by its whole content.
+pub(crate) fn shared_event_id(parts: &[&str]) -> String {
+    blake3::hash(parts.join("\0").as_bytes())
+        .to_hex()
+        .to_string()
+}
+
 /// The ID a parser gives a message named by its content: its content name
 /// and the position of its record in the input. `content` is what the
 /// message says, usually its blocks; it must not hold the message's position

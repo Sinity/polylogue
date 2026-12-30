@@ -404,6 +404,51 @@ fn listed_cache_reads_and_dated_tier_multipliers_price_as_listed() {
     );
 }
 
+/// Google lists Helium since its release on 2026-12-18 and bills its cache
+/// writes from 2027-01-12 as for every Gemini 4 model
+/// (aistudio.google.com/docs/pricing, docs/caching and docs/changelog, read
+/// 2026-12-28). Tools used the model before its release at no known price.
+#[test]
+fn gemini_helium_has_a_price_from_the_day_of_its_release() {
+    let c = Catalog::builtin();
+    let day = |text: &str| Effective::try_from(text.to_owned()).unwrap().from_ms;
+    // 1M uncached at $1.50, 2M from the cache at $0.075, 1M output at $7.50.
+    let measured = usage(1_000_000, Some(2_000_000), None, 1_000_000);
+    let write = usage(0, None, Some(1_000_000), 0);
+    for model in [
+        "gemini-helium",
+        "gemini-helium-minimal",
+        "gemini-helium-high",
+        "gemini-helium-xhigh",
+        "google/gemini-helium",
+    ] {
+        let price =
+            |when: Option<&str>, usage: &Usage| c.price_response(Some(model), when.map(day), usage);
+        assert_eq!(
+            price(Some("2026-12-17"), &measured),
+            Err(Unpriced::NoRowAtItsTime),
+            "{model}"
+        );
+        assert_eq!(price(None, &measured), Err(Unpriced::NoRowAtItsTime));
+        assert_eq!(price(Some("2026-12-18"), &measured), Ok(9_150_000_000));
+        assert_eq!(price(Some("2027-01-12"), &measured), Ok(9_150_000_000));
+        assert_eq!(
+            price(Some("2027-01-11"), &write),
+            Err(Unpriced::NoRate {
+                tokens: TokenKind::CacheWrite
+            })
+        );
+        assert_eq!(price(Some("2027-01-12"), &write), Ok(1_875_000_000));
+    }
+    let tier = |name: &str| {
+        let mut measured = measured.clone();
+        measured.service_tier = Some(name.into());
+        c.cost_nusd(Some("gemini-helium"), Some(day("2026-12-18")), &measured)
+    };
+    assert_eq!(tier("flex"), Some(4_575_000_000));
+    assert_eq!(tier("priority"), Some(16_470_000_000));
+}
+
 /// OpenAI's gpt-6 models price cache writes: 1.25x input for the default
 /// 30-minute lifetime and 2.5x for 12 hours, both doubled above 272K prompt
 /// tokens (developers.openai.com/api/docs/pricing, read 2026-12-08).
@@ -491,6 +536,9 @@ fn an_effort_suffix_names_the_base_model() {
         ("claude-sonnet-5-5-medium", 2_000_000),
         ("claude-sonnet-5-5-xhigh", 2_000_000),
         ("gemini-4-neon-high", 3_000_000),
+        ("gemini-4-neon-xhigh", 3_000_000),
+        ("gemini-4-carbon-high", 4_000_000),
+        ("gemini-4-hydrogen-minimal", 1_500_000),
     ] {
         assert_eq!(
             c.price(model, None).map(|p| p.input.pico_usd_per_token()),

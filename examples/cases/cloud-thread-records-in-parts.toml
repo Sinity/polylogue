@@ -1,0 +1,96 @@
+about = "Records that each hold another part of a thread are one session in the order of its turns, with the turns that left no entry"
+
+[[file]]
+name = "beginning"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000a8/20260304T081000Z-000000000001.jsonl"
+text = '''
+{"schema":"codex-typed-history/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000a8","version":"rust-v0.180.0",
+ "turns":[
+  {"id":"turn-1","status":"Completed","started_at":1772611200,"completed_at":1772611260,"duration_ms":60000,"error":null},
+  {"id":"turn-2","status":"Failed","started_at":1772611300,"completed_at":1772611301,"duration_ms":1000,"error":"the model is overloaded"}],
+ "items":[
+  {"turn_id":"turn-1","started_at_ms":1772611200100,"completed_at_ms":1772611200100,"item":{"type":"user","id":"item-1","client_id":null,"content":[{"text":"First question."}]}},
+  {"turn_id":"turn-1","started_at_ms":1772611259000,"completed_at_ms":1772611260000,"item":{"type":"assistant","id":"item-2","text":"First answer.","phase":"FinalAnswer"}}]}'''
+
+[[file]]
+name = "beginning, described"
+describes = { record = "beginning", retrieved_at = "2026-03-04T08:10:00Z" }
+
+# Nothing of it is in the first or the last one.
+[[file]]
+name = "middle"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000a8/20260304T082000Z-000000000002.jsonl"
+text = '''
+{"schema":"codex-typed-history/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000a8","version":"rust-v0.180.0",
+ "turns":[{"id":"turn-3","status":"Completed","started_at":1772611400,"completed_at":1772611460,"duration_ms":60000,"error":null}],
+ "items":[
+  {"turn_id":"turn-3","started_at_ms":1772611400100,"completed_at_ms":1772611400100,"item":{"type":"user","id":"item-3","client_id":null,"content":[{"text":"Second question."}]}},
+  {"turn_id":"turn-3","started_at_ms":1772611459000,"completed_at_ms":1772611460000,"item":{"type":"assistant","id":"item-4","text":"Second answer.","phase":"FinalAnswer"}}]}'''
+
+[[file]]
+name = "middle, described"
+describes = { record = "middle", retrieved_at = "2026-03-04T08:20:00Z", with = { completeness = { start = "missing" } } }
+
+[[file]]
+name = "end"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000a8/20260304T083000Z-000000000003.jsonl"
+text = '''
+{"schema":"codex-typed-history/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000a8","version":"rust-v0.180.0",
+ "turns":[
+  {"id":"turn-1","status":"Completed","started_at":1772611200,"completed_at":1772611260,"duration_ms":60000,"error":null},
+  {"id":"turn-4","status":"Interrupted","started_at":1772611500,"completed_at":1772611530,"duration_ms":30000,"error":null},
+  {"id":"turn-5","status":"InProgress","started_at":1772611600,"completed_at":null,"duration_ms":null,"error":null}],
+ "items":[
+  {"turn_id":"turn-1","started_at_ms":1772611259000,"completed_at_ms":1772611260000,"item":{"type":"assistant","id":"item-2","text":"First answer.","phase":"FinalAnswer"}},
+  {"turn_id":"turn-4","started_at_ms":1772611500100,"completed_at_ms":1772611500100,"item":{"type":"user","id":"item-5","client_id":null,"content":[{"text":"Third question."}]}}]}'''
+
+[[file]]
+name = "end, described"
+describes = { record = "end", retrieved_at = "2026-03-04T08:30:00Z", with = { running = true, completeness = { middle = "missing" } } }
+
+[[way]]
+name = "the middle last"
+steps = [
+  { write = { file = "end" } }, { write = { file = "end, described" } }, "store",
+  { write = { file = "beginning" } }, { write = { file = "beginning, described" } }, "store",
+  { write = { file = "middle" } }, { write = { file = "middle, described" } }, "store",
+]
+
+[[way]]
+name = "as they were retrieved"
+steps = [
+  { write = { file = "beginning" } }, { write = { file = "beginning, described" } }, "store",
+  { write = { file = "middle" } }, { write = { file = "middle, described" } }, "store",
+  { write = { file = "end" } }, { write = { file = "end, described" } }, "store",
+]
+
+[facts]
+sessions = ["codex:019b8d99-6900-7000-8000-0000000000a8"]
+
+[[facts.session]]
+id = "codex:019b8d99-6900-7000-8000-0000000000a8"
+texts = [
+  "First question.",
+  "First answer.",
+  "Second question.",
+  "Second answer.",
+  "Third question.",
+]
+# The second turn failed before it left anything, and the fifth goes on.
+events = [
+  "task_started",
+  "task_complete",
+  "task_started",
+  "task_complete",
+  "task_started",
+  "task_complete",
+  "task_started",
+  "turn_aborted",
+  "task_started",
+  "cloud_snapshot",
+  "cloud_snapshot",
+  "cloud_snapshot",
+  "cloud_record",
+  "cloud_record",
+  "cloud_record",
+]

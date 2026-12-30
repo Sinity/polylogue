@@ -84,6 +84,10 @@ pub enum Block {
 /// data gives the length as `characters`, null when the source does not say.
 pub const OMITTED_TEXT: &str = "omitted_text";
 
+/// The [`Block::Other`] that stands for one thing, not a text, that the
+/// source says is there and did not supply ([`Block::omitted`]).
+const OMITTED_ITEM: &str = "omitted_item";
+
 stored_names! {
     /// A block's alternate without its contents: what the index stores as the
     /// block's kind.
@@ -159,6 +163,25 @@ impl Block {
             Block::Image(_) => BlockKind::Image,
             Block::File(_) => BlockKind::File,
             Block::Encrypted { .. } | Block::Other { .. } => BlockKind::Other,
+        }
+    }
+
+    /// Stands for one thing the source says is there and did not supply:
+    /// `what` it is, in the singular, and `why` it is not here.
+    pub fn omitted(what: &str, why: &str) -> Self {
+        Self::Other {
+            type_name: OMITTED_ITEM.into(),
+            data: serde_json::json!({ "what": what, "why": why }),
+        }
+    }
+
+    /// What [`Block::omitted`] stands for, and why it is not here.
+    pub fn omission(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::Other { type_name, data } if type_name == OMITTED_ITEM => {
+                Some((data["what"].as_str()?, data["why"].as_str()?))
+            }
+            _ => None,
         }
     }
 
@@ -238,6 +261,8 @@ crate::stored_names! {
         StatusFieldUnreadable => "status_field_unreadable",
         /// Started in the background; completion has not been seen yet.
         RunningInBackground => "running_in_background",
+        /// The agent was waiting for it when its record was made.
+        StillRunning => "still_running",
     }
 }
 
@@ -247,6 +272,7 @@ impl UnknownReason {
         match self {
             Self::StatusFieldUnreadable => "status field unreadable",
             Self::RunningInBackground => "running in the background",
+            Self::StillRunning => "still running when it was recorded",
         }
     }
 }

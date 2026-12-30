@@ -2,7 +2,8 @@
 //! shows something else. Every value comes through the public reader.
 
 use crate::{ClaudeHome, authored};
-use polylogue_model::{Message, SessionId};
+use polylogue_model::{Block, Message, SessionId};
+use polylogue_store::measure::Selection;
 use serde::Deserialize;
 use std::fmt::Display;
 
@@ -24,6 +25,8 @@ pub struct Facts {
     pub briefs: Option<Stated<Vec<String>>>,
     #[serde(default)]
     pub counts: CountFacts,
+    #[serde(default)]
+    pub usage: UsageFacts,
 }
 
 /// One session. A fact left out is not checked.
@@ -36,12 +39,31 @@ pub struct SessionFacts {
     pub texts: Option<Stated<Vec<String>>>,
     /// The texts with the history it copied from other sessions.
     pub with_parents: Option<Stated<Vec<String>>>,
+    /// What its own messages hold, block by block, in order ([`held`]).
+    pub holds: Option<Stated<Vec<String>>>,
+    /// How its shown calls ended, in order: `TOOL: OUTCOME`, then what is
+    /// known of the reason, the exit code, the duration and the directory.
+    pub calls: Option<Stated<Vec<String>>>,
     /// The kinds of its events, in order. A repeated event is there twice.
     pub events: Option<Stated<Vec<String>>>,
     /// Native hook IDs, with multiplicity. Tied hooks need no order by ID.
     pub hook_ids: Option<Stated<Vec<String>>>,
     /// Message, zero-based block and slot, and digest of each available body.
     pub attachments: Option<Stated<Vec<String>>>,
+    /// How many responses its own usage sums.
+    pub responses: Option<Stated<i64>>,
+}
+
+/// What `measure usage` sums over every session. A figure left out is not
+/// checked.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageFacts {
+    pub responses: Option<Stated<i64>>,
+    pub input_tokens: Option<Stated<i64>>,
+    pub output_tokens: Option<Stated<i64>>,
+    /// The API-equivalent cost in nano-USD.
+    pub api_cost_nusd: Option<Stated<i64>>,
 }
 
 /// Exact numbers of rows. A count left out is not checked.
@@ -86,9 +108,12 @@ impl Facts {
                 s.title.is_none()
                     && s.texts.is_none()
                     && s.with_parents.is_none()
+                    && s.holds.is_none()
+                    && s.calls.is_none()
                     && s.events.is_none()
                     && s.hook_ids.is_none()
                     && s.attachments.is_none()
+                    && s.responses.is_none()
             })
             .map(|s| format!("the facts of {} state nothing", s.id))
     }
@@ -101,6 +126,8 @@ impl Facts {
             let lists = [
                 &mut session.texts,
                 &mut session.with_parents,
+                &mut session.holds,
+                &mut session.calls,
                 &mut session.events,
                 &mut session.hook_ids,
                 &mut session.attachments,
@@ -110,6 +137,9 @@ impl Facts {
             }
             if let Some(title) = &mut session.title {
                 title.locate(text);
+            }
+            if let Some(responses) = &mut session.responses {
+                responses.locate(text);
             }
         }
         for fact in [
@@ -123,11 +153,15 @@ impl Facts {
         {
             fact.locate(text);
         }
-        let counts = &mut self.counts;
+        let (counts, usage) = (&mut self.counts, &mut self.usage);
         let counts = [
             &mut counts.messages,
             &mut counts.tool_calls,
             &mut counts.events,
+            &mut usage.responses,
+            &mut usage.input_tokens,
+            &mut usage.output_tokens,
+            &mut usage.api_cost_nusd,
         ];
         for count in counts.into_iter().flatten() {
             count.locate(text);
@@ -181,6 +215,7 @@ impl Facts {
                 .or_else(|| read(&self.briefs, "the briefs sent", authored::briefs))
         })
         .or_else(|| self.counts.first_difference(home))
+        .or_else(|| self.usage.first_difference(home))
     }
 }
 
@@ -211,6 +246,21 @@ impl SessionFacts {
         };
         texts_differ(&self.texts, "the texts", false)
             .or_else(|| texts_differ(&self.with_parents, "the texts with inherited history", true))
+            .or_else(|| {
+                let fact = self.holds.as_ref()?;
+                let messages = home.read(|reader| reader.messages(&id, false));
+                let shown: Vec<_> = messages.iter().flat_map(held).collect();
+                list(&what("what it holds"), fact.line(), fact.value(), &shown)
+            })
+            .or_else(|| {
+                let fact = self.calls.as_ref()?;
+                list(
+                    &what("the calls"),
+                    fact.line(),
+                    fact.value(),
+                    &calls(home, &self.id),
+                )
+            })
             .or_else(|| {
                 if self.events.is_none() && self.hook_ids.is_none() {
                     return None;
@@ -255,7 +305,105 @@ impl SessionFacts {
                 });
                 list(&what("the attachments"), fact.line(), fact.value(), &shown)
             })
+            .or_else(|| {
+                let fact = self.responses.as_ref()?;
+                let session = home.count(&format!(
+                    "SELECT pk AS n FROM session WHERE id = '{}'",
+                    self.id
+                ));
+                let shown = usage(home, &Selection::one(session));
+                number(
+                    &what("the responses counted"),
+                    fact,
+                    Some(shown.known_response_messages as i64),
+                )
+            })
     }
+}
+
+/// One line for each block of a message: who says a text, what was thought,
+/// called and answered, and what is known to be missing.
+fn held(message: &Message) -> Vec<String> {
+    let line = |block: &Block| {
+        if let Some((what, _)) = block.omission() {
+            return format!("missing: {what}");
+        }
+        match block {
+            Block::Text { text } => format!("{}: {text}", message.role.as_str()),
+            Block::Thinking { .. } => format!("thought: {}", block.text().unwrap_or("not given")),
+            Block::ToolCall {
+                tool,
+                command,
+                path,
+                input,
+                ..
+            } => {
+                let of = command.as_ref().or(path.as_ref());
+                format!(
+                    "call {}: {}",
+                    tool.as_deref().unwrap_or("?"),
+                    of.map_or_else(|| input.to_string(), Clone::clone)
+                )
+            }
+            Block::ToolResult { output, data, .. } => match (output, data) {
+                (Some(output), _) => format!("result: {output}"),
+                (None, Some(data)) => format!("result: {data}"),
+                (None, None) => "result".to_owned(),
+            },
+            Block::Image { .. } => "image".to_owned(),
+            Block::File { .. } => "file".to_owned(),
+            Block::Encrypted { .. } => "encrypted".to_owned(),
+            Block::Other { type_name, .. } => format!("other: {type_name}"),
+        }
+    };
+    message.blocks.iter().map(line).collect()
+}
+
+fn calls(home: &ClaudeHome, session: &str) -> Vec<String> {
+    let sql = format!(
+        "SELECT concat_ws(' ', t.tool || ':', t.outcome, t.outcome_reason,
+                'exit ' || t.exit_code, t.reported_duration_ms || ' ms',
+                'in ' || t.directory) AS call
+         FROM tool_call t JOIN block b ON b.pk = t.call_block_pk
+         JOIN message m ON m.pk = b.message_pk
+         JOIN session s ON s.pk = m.session_pk
+         WHERE s.id = '{session}' AND m.duplicate_of IS NULL
+         ORDER BY m.session_order, m.id, b.position"
+    );
+    home.read(|reader| reader.query(&sql, &[]))
+        .iter()
+        .map(|row| row["call"].as_str().expect("a line").to_owned())
+        .collect()
+}
+
+impl UsageFacts {
+    fn first_difference(&self, home: &ClaudeHome) -> Option<Difference> {
+        let facts = [
+            &self.responses,
+            &self.input_tokens,
+            &self.output_tokens,
+            &self.api_cost_nusd,
+        ];
+        if facts.iter().all(|fact| fact.is_none()) {
+            return None;
+        }
+        let shown = usage(home, &Selection::default());
+        [
+            ("responses", Some(shown.known_response_messages as i64)),
+            ("input tokens", Some(shown.tokens.input.tokens as i64)),
+            ("output tokens", Some(shown.tokens.output.tokens as i64)),
+            ("nano-USD at API prices", shown.api_cost.known.map(|c| c.0)),
+        ]
+        .into_iter()
+        .zip(facts)
+        .find_map(|((name, shown), fact)| {
+            number(&format!("the {name} of all usage"), fact.as_ref()?, shown)
+        })
+    }
+}
+
+fn usage(home: &ClaudeHome, selection: &Selection) -> polylogue_store::measure::UsageMeasure {
+    home.read(|reader| polylogue_store::measure::usage(reader, selection))
 }
 
 impl CountFacts {
@@ -267,18 +415,20 @@ impl CountFacts {
         ]
         .into_iter()
         .find_map(|(fact, table)| {
-            let fact = fact.as_ref()?;
             let shown = home.count(&format!("SELECT count(*) AS n FROM {table}"));
-            (shown != *fact.value()).then(|| {
-                differs(
-                    &format!("the number of {table} rows"),
-                    fact.line(),
-                    Some(fact.value()),
-                    Some(&shown),
-                )
-            })
+            number(
+                &format!("the number of {table} rows"),
+                fact.as_ref()?,
+                Some(shown),
+            )
         })
     }
+}
+
+/// `shown` is `None` when the archive knows no such number.
+fn number(what: &str, fact: &Stated<i64>, shown: Option<i64>) -> Option<Difference> {
+    (shown != Some(*fact.value()))
+        .then(|| differs(what, fact.line(), Some(fact.value()), shown.as_ref()))
 }
 
 impl<T> Stated<T> {

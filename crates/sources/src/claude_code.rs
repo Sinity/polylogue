@@ -17,10 +17,25 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-code", 14);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-code", 15);
+/// Version 15 reads a record that was copied out of a cloud session as that
+/// session's ([`cloud_copy`]). A file that holds none keeps its parse: only
+/// this version keeps the mark such a message has.
+pub(crate) const COPIED_OUT_CHANGE: crate::origin::NarrowChange = crate::origin::NarrowChange {
+    part: PART,
+    from: &[14],
+    retry_unreadable: false,
+    prompt: |_| false,
+    fields: &[
+        ("user", &fields::MESSAGE_FIELDS),
+        ("assistant", &fields::MESSAGE_FIELDS),
+        ("summary", &fields::MESSAGE_FIELDS),
+    ],
+};
 pub const ORIGIN: &str = "claude-code";
 
 pub mod blocks;
+pub(crate) mod cloud_copy;
 mod fields;
 pub mod instructions;
 pub(crate) mod workflow_run;
@@ -33,10 +48,10 @@ use crate::parse::{BackgroundUpdate, MessageRow, Output, Parse, Parser};
 use crate::time;
 use crate::{RecordOutcome, Records};
 use polylogue_model::{
-    ApiError, Attribution, Block, CopyMode, CopyObservation, CopyRun, ErrorReason, Event, IdKind,
-    Json, Link, LinkKind, Message, MessageId, NativeId, Origin, Production, PromptKind, QuotaLimit,
-    QuotaSample, QuotaWindow, Role, Session, SessionId, SessionKind, Timestamp, TitleSource,
-    ToolOutcome, Usage,
+    ApiError, Attribution, Block, CopyMode, CopyObservation, CopyRun, ErrorReason, Event, EventRow,
+    IdKind, Json, Link, LinkKind, Message, MessageId, NativeId, Origin, Production, PromptKind,
+    QuotaLimit, QuotaSample, QuotaWindow, Role, Session, SessionId, SessionKind, Timestamp,
+    TitleSource, ToolOutcome, Usage,
 };
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -76,6 +91,9 @@ pub enum File {
     /// A Workflow run's journal: which agents it started and what each
     /// returned. `session` is the session that ran the workflow.
     Journal { session: String, run: String },
+    /// A transcript another program retrieved of a cloud session. Its name
+    /// is that of the retrieval, and names no session.
+    Retrieved { session: SessionId },
 }
 
 impl File {
@@ -151,6 +169,9 @@ pub(crate) struct ParserState {
     /// it, since the event depends on the bytes up to there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_boundary: Option<Event>,
+    /// Its ID, when every copy of its record states it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_boundary_id: Option<String>,
     compaction_ownership_reported: bool,
     /// The session-wide names (plan `slug`, `teamName`) last recorded, by
     /// kind and session, so each event is sent once per name, not with
@@ -188,9 +209,20 @@ pub(crate) struct ParserState {
     /// The agents a Workflow run started for each of its tasks, in order.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     attempts: BTreeMap<String, Vec<String>>,
+    /// What the file holds of cloud sessions, by the native ID of the local
+    /// session that copied it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    copied: BTreeMap<String, cloud_copy::Copied>,
 }
 
 impl ParserState {
+    /// The boundary that waits, to be sent as it is or with its summary.
+    fn take_boundary(&mut self) -> Option<EventRow> {
+        let id = self.pending_boundary_id.take();
+        let event = self.pending_boundary.take()?;
+        Some(EventRow { id, ..event.into() })
+    }
+
     /// The prompt a record belongs to: its own `promptId`, else the
     /// session's latest.
     fn prompt(&mut self, session: &str, v: &Json) -> Option<String> {
@@ -354,8 +386,8 @@ impl ClaudeCode {
                 kind: SessionKind::Main,
                 sidechain_start: false,
             },
-            File::Main { stem } => {
-                let base = v.text("sessionId").unwrap_or(stem).to_owned();
+            File::Main { .. } | File::Retrieved { .. } => {
+                let base = self.main_session(v).unwrap_or_default().into_owned();
                 if v.bool("isSidechain") == Some(true) {
                     let uuid = v
                         .text("uuid")
@@ -384,6 +416,25 @@ impl ClaudeCode {
                 }
             }
         }
+    }
+
+    /// The local session a record names, or the file's.
+    fn local_session<'a>(&'a self, v: &'a Json) -> Option<&'a str> {
+        v.text("sessionId").or(match &self.file {
+            File::Main { stem } | File::Subagent { stem } => Some(stem.as_str()),
+            File::Journal { .. } | File::Retrieved { .. } => None,
+        })
+    }
+
+    /// The main session a record belongs to: the local one, or the part of
+    /// it that was copied out of a cloud session.
+    fn main_session<'a>(&'a self, v: &'a Json) -> Option<Cow<'a, str>> {
+        let local = self.local_session(v)?;
+        Some(if self.holds_copies() && cloud_copy::is_copy(v) {
+            Cow::Owned(cloud_copy::part_of(local))
+        } else {
+            Cow::Borrowed(local)
+        })
     }
 
     /// The record's session, stated with the record's wrapper fields. Also
@@ -423,6 +474,10 @@ impl ClaudeCode {
         } else {
             stated.clone()
         };
+        // What a client wrote of itself into a copy it made is about its own
+        // session, which states it (`cloud_copy`). Only the directory places
+        // the cloud session too: it holds a checkout of the same repository.
+        let copy = self.holds_copies() && cloud_copy::is_copy(v);
         if let Some(parent) = v.text("resumeSessionId").and_then(session_id)
             && parent != stated
         {
@@ -434,7 +489,7 @@ impl ClaudeCode {
                 "resumeSessionId",
             );
         }
-        if fork.is_none() {
+        if fork.is_none() && !copy {
             let copied_into = match (&self.file, record_session.kind) {
                 (File::Main { stem }, SessionKind::Main) => session_id(stem),
                 (File::Subagent { stem }, SessionKind::Subagent | SessionKind::Suggestion)
@@ -457,7 +512,8 @@ impl ClaudeCode {
             }
         }
         let mut s = Session::new(id.clone(), record_session.kind);
-        if let Some(cwd) = v.text("cwd") {
+        let retrieved = matches!(self.file, File::Retrieved { .. });
+        if let Some(cwd) = v.text("cwd").filter(|_| !(copy && retrieved)) {
             // A step's directories continue from the one the session was
             // last in, so its moves, a move back included, join the earlier
             // ones (`Session::merge`).
@@ -471,7 +527,7 @@ impl ClaudeCode {
                 .cwd
                 .insert(id.native().as_str().to_owned(), cwd.to_owned());
         }
-        if let Some(branch) = v.text("gitBranch") {
+        if let Some(branch) = v.text("gitBranch").filter(|_| !copy) {
             s.git_branch = Some(branch.to_owned());
             // `HEAD` is written outside a checkout too.
             if let Some(cwd) = v.text("cwd").filter(|_| branch != "HEAD") {
@@ -482,7 +538,7 @@ impl ClaudeCode {
                 out.state_directory(inside);
             }
         }
-        if let Some(version) = v.text("version") {
+        if let Some(version) = v.text("version").filter(|_| !copy) {
             s.tool_version = Some(version.to_owned());
         }
         if let Some(at) = v.get("timestamp").and_then(time::rfc3339) {
@@ -496,22 +552,28 @@ impl ClaudeCode {
     }
 
     /// The file's own session, for records that name none.
-    fn own_session(&self, out: &mut Output) -> Option<SessionId> {
-        self.own_session_with(out, |_| {})
+    fn own_session(&self, v: &Json, out: &mut Output) -> Option<SessionId> {
+        self.own_session_with(v, out, |_| {})
     }
 
-    /// The file's own session, stated with what `facts` adds.
+    /// The session the record `v` says something about as the file's own,
+    /// stated with what `facts` adds.
     fn own_session_with(
         &self,
+        v: &Json,
         out: &mut Output,
         facts: impl FnOnce(&mut Session),
     ) -> Option<SessionId> {
-        let (stem, kind) = match &self.file {
-            File::Main { stem } => (stem, SessionKind::Main),
-            File::Journal { session, .. } => (session, SessionKind::Main),
-            File::Subagent { stem } => (stem, agent_kind(stem)),
+        let (native, kind) = match &self.file {
+            File::Main { .. } if cloud_copy::is_copy(v) => {
+                (self.main_session(v)?, SessionKind::Main)
+            }
+            File::Main { stem } => (stem.into(), SessionKind::Main),
+            File::Journal { session, .. } => (session.into(), SessionKind::Main),
+            File::Subagent { stem } => (stem.into(), agent_kind(stem)),
+            File::Retrieved { .. } => (self.main_session(v)?, SessionKind::Main),
         };
-        let id = session_id(stem)?;
+        let id = session_id(&native)?;
         let mut s = Session::new(id.clone(), kind);
         facts(&mut s);
         state(out, s);
@@ -550,18 +612,15 @@ impl ClaudeCode {
         name: &str,
         data: Json,
     ) {
-        let Some(stem) = v.text("sessionId").or(match &self.file {
-            File::Main { stem } | File::Subagent { stem } => Some(stem.as_str()),
-            File::Journal { .. } => None,
-        }) else {
+        let Some(native) = self.main_session(v) else {
             return;
         };
-        let key = format!("{kind}\u{0}{stem}");
+        let key = format!("{kind}\u{0}{native}");
         if parser_state.names.get(&key).map(String::as_str) == Some(name) {
             return;
         }
         parser_state.names.insert(key, name.to_owned());
-        if let Some(session) = session_id(stem) {
+        if let Some(session) = session_id(&native) {
             out.push_event(Event {
                 after: parser_state.last.clone(),
                 range: Some(record.range()),
@@ -589,7 +648,7 @@ impl ClaudeCode {
         } = decoded;
         let session = match v.get("sessionId").or(v.get("agentId")) {
             Some(_) => self.session(parser_state, v, record_session, out),
-            None => self.own_session(out),
+            None => self.own_session(v, out),
         };
         let Some(session) = session else {
             return RecordOutcome::unreadable("session ID is empty");
@@ -622,31 +681,36 @@ impl ClaudeCode {
             session: record_session,
             ..
         } = decoded;
-        let mut pending = parser_state.pending_boundary.take();
+        let mut pending = parser_state.take_boundary();
         // A summary completes only its own session's boundary; another
         // session's boundary is sent as it is.
         if let Some(mut other) = pending.take_if(|b| {
-            b.session.as_ref().map(|s| s.native().as_str()) != Some(record_session.native.as_str())
+            b.event.session.as_ref().map(|s| s.native().as_str())
+                != Some(record_session.native.as_str())
         }) {
-            other.range = other.range.map(|(start, _)| (start, record.range().1));
-            out.push_event(other);
+            other.event.range = other
+                .event
+                .range
+                .map(|(start, _)| (start, record.range().1));
+            out.events.push(other);
         }
         let own = if pending.is_none() {
             if self.event(parser_state, decoded, "compaction", out) != RecordOutcome::Used {
                 return RecordOutcome::unreadable("compaction has no session");
             }
-            out.events.pop().map(|row| row.event)
+            out.events.pop()
         } else {
             None
         };
         let outcome = self.message(parser_state, decoded, Role::User, out, records);
-        if let Some(mut boundary) = pending.or(own) {
+        if let Some(mut row) = pending.or(own) {
+            let boundary = &mut row.event;
             boundary.range = boundary.range.map(|(start, _)| (start, record.range().1));
             let mut data: polylogue_model::CompactionBoundary =
                 serde_json::from_value(boundary.data.clone()).unwrap_or_default();
             data.summary = parser_state.last.clone();
             boundary.data = serde_json::to_value(data).expect("boundary is JSON");
-            out.push_event(boundary);
+            out.events.push(row);
         }
         outcome
     }
@@ -728,6 +792,9 @@ impl ClaudeCode {
         if let Some((prompt, prompt_kind)) = queued_prompt(v) {
             let blocks = blocks::blocks(v, prompt, &mut out.blobs);
             let mut attrs = message_attrs(v, &Json::Null, &blocks);
+            if cloud_copy::is_marked(v) {
+                attrs.insert("queued_command".into(), Json::Bool(true));
+            }
             if let Some(prompt) = parser_state.prompt(session.native().as_str(), v) {
                 attrs.insert("prompt_id".into(), Json::String(prompt));
             }
@@ -919,8 +986,14 @@ impl ClaudeCode {
         let kind = self.kind(v);
         records.fields(&kind, v, &fields::MESSAGE_FIELDS);
         let child = session_id(&record_session.native);
+        let marked = self.holds_copies() && cloud_copy::is_marked(v);
         let fork = v.get("forkedFrom").and_then(|fork| {
-            let parent = session_id(fork.str("sessionId")?)?;
+            let parent = fork.str("sessionId")?;
+            let parent = if marked {
+                session_id(&cloud_copy::part_of(parent))?
+            } else {
+                session_id(parent)?
+            };
             let message = message_id(fork.str("messageUuid")?)?;
             (Some(&parent) != child.as_ref()).then_some((parent, message))
         });
@@ -976,7 +1049,7 @@ impl ClaudeCode {
         let Some(id) = id else {
             return RecordOutcome::unreadable("message ID is empty");
         };
-        if session_kind == SessionKind::Main && matches!(self.file, File::Main { .. }) {
+        if session_kind == SessionKind::Main && self.holds_copies() {
             parser_state.record_tasks(&session, &blocks);
         }
         let prompt_kind = if role == Role::User {
@@ -1105,7 +1178,7 @@ impl ClaudeCode {
             "launched" => "workflow_launched",
             _ => return RecordOutcome::skipped("unrecognized journal record"),
         };
-        let Some(parent) = self.own_session(out) else {
+        let Some(parent) = self.own_session(v, out) else {
             return RecordOutcome::unreadable("session ID is empty");
         };
         if let Some(agent) = v.text("agentId").map(|a| format!("agent-{a}"))
@@ -1156,7 +1229,7 @@ impl ClaudeCode {
             return RecordOutcome::skipped(format!("no {field}"));
         };
         if self
-            .own_session_with(out, |s| s.offer_title(text, source))
+            .own_session_with(v, out, |s| s.offer_title(text, source))
             .is_none()
         {
             return RecordOutcome::unreadable("session ID is empty");
@@ -1183,6 +1256,21 @@ fn prompt_kind(
         return Some(PromptKind::CompactionSummary);
     }
     let kind = blocks::prompt_kind(v, content);
+    // A copied launch can contain a harness preamble and a prompt in
+    // one string. Keep both, without claiming who wrote the remainder.
+    if kind == PromptKind::InjectedContext
+        && cloud_copy::is_marked(v)
+        && let Some(rest) = content
+            .as_str()
+            .and_then(|s| s.trim_start().strip_prefix("<system-reminder>"))
+        && let Some((_, tail)) = rest.split_once("</system-reminder>")
+        && !tail.trim().is_empty()
+        && !tail.trim_start().starts_with('<')
+        && v.get("origin").is_none()
+        && v.bool("isMeta") != Some(true)
+    {
+        return None;
+    }
     let human = blocks::persons_turn(v);
     let written = matches!(kind, PromptKind::Prose | PromptKind::Command);
     let started_with = written && std::mem::take(queued);
@@ -1231,7 +1319,7 @@ fn link_at(
     evidence: &str,
 ) {
     out.links.push(Link {
-        copies_prefix: evidence == "fork-context-ref",
+        copies_prefix: matches!(evidence, "fork-context-ref" | cloud_copy::MARK),
         branch_point: at,
         call_id,
         ..Link::new(kind, parent, child, evidence.to_owned())
@@ -1602,8 +1690,8 @@ impl Parser for ClaudeCode {
     /// Session facts go out in the order of their native IDs.
     fn flush(&self, parser_state: &mut ParserState, out: &mut Output, finished: bool) {
         // No summary follows a boundary at the end of a finished input.
-        if finished && let Some(boundary) = parser_state.pending_boundary.take() {
-            out.push_event(boundary);
+        if finished && let Some(boundary) = parser_state.take_boundary() {
+            out.events.push(boundary);
         }
         out.sessions
             .sort_by(|a, b| a.id.native().as_str().cmp(b.id.native().as_str()));
@@ -1623,6 +1711,22 @@ impl Parser for ClaudeCode {
     }
 
     fn parse_record(
+        &self,
+        parser_state: &mut ParserState,
+        record: Record<'_>,
+        v: &Json,
+        out: &mut Output,
+        records: &mut Records,
+    ) -> RecordOutcome {
+        let before = cloud_copy::Before::of(out);
+        let outcome = self.read_record(parser_state, record, v, out, records);
+        self.relate_copy(parser_state, v, before, out);
+        outcome
+    }
+}
+
+impl ClaudeCode {
+    fn read_record(
         &self,
         parser_state: &mut ParserState,
         record: Record<'_>,
@@ -1685,9 +1789,10 @@ impl Parser for ClaudeCode {
         }
         let summary = (ty == "user" && v.bool("isCompactSummary") == Some(true))
             || (ty == "summary" && v.get("message").is_some());
-        if !summary && let Some(mut boundary) = parser_state.pending_boundary.take() {
-            boundary.range = boundary.range.map(|(start, _)| (start, record.range().1));
-            out.push_event(boundary);
+        if !summary && let Some(mut boundary) = parser_state.take_boundary() {
+            let range = &mut boundary.event.range;
+            *range = range.map(|(start, _)| (start, record.range().1));
+            out.events.push(boundary);
         }
         match ty {
             "user" if summary => self.compaction_summary(parser_state, decoded, out, records),
@@ -1705,6 +1810,10 @@ impl Parser for ClaudeCode {
                     let outcome = self.event(parser_state, decoded, "compaction", out);
                     if outcome == RecordOutcome::Used {
                         parser_state.pending_boundary = out.events.pop().map(|row| row.event);
+                        parser_state.pending_boundary_id = self
+                            .holds_copies()
+                            .then(|| cloud_copy::sole_event_id(v, "compaction"))
+                            .flatten();
                     }
                     outcome
                 }
@@ -1746,7 +1855,7 @@ impl Parser for ClaudeCode {
                 if let Some((task_id, outcome, call_id, output_file)) = background_update(v)
                     && let Some(session) = match v.get("sessionId") {
                         Some(_) => self.session(parser_state, v, &record_session, out),
-                        None => self.own_session(out),
+                        None => self.own_session(v, out),
                     }
                 {
                     let (result_at, result_at_evidence) =
@@ -1761,13 +1870,14 @@ impl Parser for ClaudeCode {
                         call_id,
                         outcome,
                         output_file,
+                        of_item: false,
                     });
                 }
                 self.event(parser_state, decoded, "queue", out)
             }
             "relocated" => {
                 if let Some(dir) = v.text("relocatedCwd") {
-                    self.own_session_with(out, |s| s.offer_cwd(dir));
+                    self.own_session_with(v, out, |s| s.offer_cwd(dir));
                 }
                 self.event(parser_state, decoded, "relocated", out)
             }
@@ -1795,7 +1905,7 @@ impl Parser for ClaudeCode {
             "summary" => self.title(v, "summary", TitleSource::Summary, out),
             "continued-in" => {
                 let (Some(parent), Some(child)) = (
-                    self.own_session(out),
+                    self.own_session(v, out),
                     v.text("continuedInSessionId").and_then(session_id),
                 ) else {
                     return RecordOutcome::skipped("continued-in without a target");
@@ -1853,9 +1963,7 @@ impl Parser for ClaudeCode {
             }
         }
     }
-}
 
-impl ClaudeCode {
     /// A sidechain record: names its sidechain session by the sidechain's
     /// latest record, and on its first record links it to the session that
     /// started it, with the `Task` call whose prompt it repeats when exactly
@@ -1874,7 +1982,8 @@ impl ClaudeCode {
             .unwrap_or_else(|| crate::content_ids::untagged_hash(v));
         if record_session.sidechain_start
             && !parser_state.sidechains.contains_key(&uuid)
-            && let Some(parent) = v.str("sessionId").and_then(session_id)
+            && v.get("sessionId").is_some()
+            && let Some(parent) = self.main_session(v).and_then(|main| session_id(&main))
             && let Some(child) = session_id(&record_session.native)
         {
             let content = v.pointer("/message/content");
@@ -1925,7 +2034,7 @@ impl ClaudeCode {
     /// A compaction agent's file does not say which work session owns the
     /// replay; this is said once per file.
     fn compaction_ownership(&self, record: Record<'_>, v: &Json, out: &mut Output) {
-        let session = self.own_session(out);
+        let session = self.own_session(v, out);
         out.push_event(Event { range: Some(record.range()), ..Event::new(session, "compaction_ownership_unknown", v.get("timestamp").and_then(time::rfc3339), serde_json::json!({
                 "reason": "compactor identity and root carrier do not establish which work session owns the replay"
             })) });
@@ -2080,7 +2189,7 @@ fn queued_prompt(v: &Json) -> Option<(&Json, Option<PromptKind>)> {
 /// The alias row of a record that is not a message: a child naming it as its
 /// parent belongs under the nearest message above it; a compaction boundary
 /// points there through `logicalParentUuid`.
-fn alias_row(record: Record<'_>, v: &Json, out: &mut Output) {
+pub(crate) fn alias_row(record: Record<'_>, v: &Json, out: &mut Output) {
     let Some(name) = v.text("uuid").and_then(message_id) else {
         return;
     };

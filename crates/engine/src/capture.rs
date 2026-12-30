@@ -805,11 +805,14 @@ impl Capture {
         // metadata event then comes from a parent watch, or from the
         // recovered path, without the active-root flag. Only a new walk
         // can replace the published coverage and clear the walk failure.
+        // A directory on the way to an unreadable path that appears can
+        // bring that path with it.
         self.walk_wanted |= changes.full
-            || changes
-                .paths
-                .iter()
-                .any(|path| self.unreadable.contains(path));
+            || changes.paths.iter().any(|path| {
+                self.unreadable
+                    .iter()
+                    .any(|unreadable| unreadable.starts_with(path))
+            });
         let mut errors = changes.errors;
         let refreshed = retry_watch
             || due
@@ -1374,24 +1377,29 @@ impl Capture {
                 self.capture_of(file, now, at_once, input, named, end_only),
             ));
         }
-        if !self.locations.contains_key(&file.path) {
-            if !collect::recognize(file) {
+        let known = self.locations.get(&file.path);
+        if let Some(known) = known {
+            // Bytes the archive holds are catch-up's to parse. An earlier
+            // capture can have stored only part of the file.
+            if known.facts == Some(now) && known.stored >= now.size && !known.due {
+                self.works(file.path.as_path());
                 return Ok(None);
             }
+            if known.unread == Some(now) {
+                return Ok(None);
+            }
+        }
+        // A description vouches for particular bytes, not a path. A changed
+        // record or description has to agree with its partner again.
+        if (known.is_none() || file.origin.described_files.is_some()) && !collect::recognize(file) {
+            return Ok(None);
+        }
+        if known.is_none() {
             let id = self.location_id(&file.path);
             self.locations
                 .insert(file.path.clone(), Location::new(id, file.origin));
         }
         let known = &self.locations[&file.path];
-        // Bytes the archive holds are catch-up's to parse. An earlier
-        // capture can have stored only part of the file.
-        if known.facts == Some(now) && known.stored >= now.size && !known.due {
-            self.works(file.path.as_path());
-            return Ok(None);
-        }
-        if known.unread == Some(now) {
-            return Ok(None);
-        }
         let grown = known.grown(now) || known.facts == Some(now);
         if !grown && !self.in_flight.contains_key(&known.input_id) {
             // The same file seen at another spelling of its path.

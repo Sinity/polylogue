@@ -638,14 +638,25 @@ pub fn cost_with_parents(s: &str) -> String {
 
 pub fn cost_complete(s: &str) -> String {
     format!(
-        "(CASE WHEN pl_prices_fit() AND {}
+        "(CASE WHEN {}
            THEN NOT EXISTS(SELECT 1 FROM session_tokens t WHERE t.session_pk={s}.pk AND {} IS NULL)
            ELSE NOT EXISTS(SELECT 1 FROM message m WHERE m.session_pk={s}.pk AND m.duplicate_of IS NULL AND {}) END
           AND NOT {})",
-        current(s, "tokens"),
+        tokens_answer(s),
         crate::cost::TOKENS_COST,
         message_cost_unknown(),
         session_boundaries_unknown(&format!("{s}.pk"))
+    )
+}
+
+/// Whether the `session_tokens` rows of the session alias `s` give its own
+/// cost: they are current, the prices fit them, and no other copy of the
+/// session can count one of the responses they sum.
+fn tokens_answer(s: &str) -> String {
+    format!(
+        "pl_prices_fit() AND {} AND NOT {}",
+        current(s, "tokens"),
+        page_is_shared(&format!("{s}.pk"))
     )
 }
 
@@ -659,9 +670,10 @@ pub(crate) fn response_value(value: &str) -> String {
 /// boundary flag. Callers exclude duplicate messages from this population.
 pub(crate) fn message_cost_unknown() -> String {
     format!(
-        "(m.role='assistant' AND m.written_by='model' AND ({} IS NULL OR NOT ({})))",
+        "(m.role='assistant' AND m.written_by='model' AND ({} IS NULL OR {}) AND NOT {})",
         crate::cost::COST,
-        own_responses()
+        response_boundary_unknown("m"),
+        counted_in_another_copy("m")
     )
 }
 
@@ -710,15 +722,92 @@ fn response_row(m: &str) -> String {
 }
 
 /// The `own` population (docs/measures.md, populations): each recorded
-/// response once, its shown version, on and off the active path. Every
-/// cost and token figure sums over it.
+/// response once, its shown version, on and off the active path, however
+/// many copies of a cloud session hold it. Every cost and token figure sums
+/// over it.
 pub(crate) fn own_responses() -> String {
     own_response("m")
 }
 
 /// Whether the message `m` is in the `own` population.
 pub(crate) fn own_response(m: &str) -> String {
-    format!("{m}.duplicate_of IS NULL AND {}", response_row(m))
+    format!("{} AND {}", counted_once(m), response_row(m))
+}
+
+/// Whether `m` is the one message its response is counted by: no other
+/// message of its session shows it, and no other copy of its session is the
+/// one that counts it.
+pub(crate) fn counted_once(m: &str) -> String {
+    format!(
+        "{m}.duplicate_of IS NULL AND NOT {}",
+        counted_in_another_copy(m)
+    )
+}
+
+/// The pages the main sessions state. The transcripts of a session's agents
+/// repeat its page and are no copies of it.
+fn pages(alias: &str) -> String {
+    format!(
+        "session_url {alias} CROSS JOIN session {alias}s ON {alias}s.pk={alias}.session_pk
+           AND {alias}s.kind='{}'",
+        polylogue_model::SessionKind::Main.as_str()
+    )
+}
+
+/// Whether another session states a page that the session whose key is
+/// `session_pk` states too: a cloud session copied out more than once, or a
+/// session and one resumed from its transcript.
+fn page_is_shared(session_pk: &str) -> String {
+    format!(
+        "({session_pk} IN (SELECT u.session_pk FROM {} WHERE EXISTS (
+            SELECT 1 FROM {} WHERE o.url=u.url AND o.session_pk<>u.session_pk)))",
+        pages("u"),
+        pages("o")
+    )
+}
+
+/// Whether the response `m` states is counted in another copy of its
+/// session. A copy can write its records under IDs of its own, so nothing
+/// but the provider's name for a response says that two copies hold the same
+/// one. A record that says it was copied out of the cloud gives way to one
+/// that does not. The response counts in the first of those left by its time,
+/// then by session and message ID, whatever order the copies arrived in.
+///
+/// Copies are the sessions connected by the pages they state. Two sessions
+/// without a common page are never compared: what one of them continued from
+/// the other is found by its records or its links.
+pub(crate) fn counted_in_another_copy(m: &str) -> String {
+    let place = |x: &str, session: &str| {
+        format!(
+            "(coalesce(json_extract({x}.attrs_json,'$.attrs.{}'),0), {x}.at IS NULL,
+              coalesce({x}.at,0), {session}.id, {x}.id)",
+            polylogue_model::cloud::COPIED_OUT
+        )
+    };
+    format!(
+        "({shared} AND EXISTS (
+           WITH RECURSIVE copies(pk) AS (
+             SELECT {m}.session_pk
+             UNION SELECT o.session_pk FROM copies c
+               CROSS JOIN session_url u ON u.session_pk=c.pk CROSS JOIN {pages}
+               WHERE o.url=u.url)
+           SELECT 1 FROM message_parse stated
+             CROSS JOIN session own ON own.pk={m}.session_pk
+             CROSS JOIN copies c ON c.pk<>own.pk
+             CROSS JOIN session copy ON copy.pk=c.pk
+             CROSS JOIN session_parse held ON held.session_id=copy.id
+             CROSS JOIN message_parse same ON same.input_pk=held.input_pk AND same.chain=held.chain
+               AND same.response_key=stated.response_key
+             CROSS JOIN message x ON x.pk=same.message_pk AND x.statement_pk=same.pk
+               AND x.session_pk=copy.pk
+           WHERE stated.pk={m}.statement_pk AND stated.response_key IS NOT NULL
+             AND x.duplicate_of IS NULL AND {response} AND {other} < {this}))",
+        shared = page_is_shared(&format!("{m}.session_pk")),
+        pages = pages("o"),
+        response = response_row("x"),
+        other = place("x", "copy"),
+        this = place(m, "own"),
+    )
 }
 
 pub(crate) fn response_unpriced() -> String {
@@ -734,15 +823,15 @@ pub(crate) fn own_responses_sum(sessions: &str, value: &str) -> String {
 }
 
 /// What the sessions `sessions` (an SQL set of session keys) sum to: each
-/// from its `session_tokens` rows `t` while they are current and the prices
-/// fit them, else from its messages `m`.
+/// from its `session_tokens` rows `t` where they answer
+/// ([`tokens_answer`]), else from its messages `m`.
 fn from_tokens(sessions: &str, rows: &str, messages: &str) -> String {
     format!(
-        "(SELECT sum(CASE WHEN pl_prices_fit() AND {}
+        "(SELECT sum(CASE WHEN {}
                        THEN (SELECT {rows} FROM session_tokens t WHERE t.session_pk = x.pk)
                        ELSE (SELECT {messages} FROM message m WHERE m.session_pk = x.pk) END)
           FROM session x WHERE x.pk IN ({sessions}))",
-        current("x", "tokens")
+        tokens_answer("x")
     )
 }
 

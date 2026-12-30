@@ -1265,3 +1265,94 @@ fn a_stopped_walk_ends_and_gives_nothing() {
     pause.release();
     assert!(walk.join().unwrap());
 }
+
+/// A provider's record that another program retrieved is read together with
+/// its description and never before it (docs/capture.md, cloud sessions).
+#[test]
+fn a_retrieved_record_waits_for_its_description() {
+    use polylogue_testkit::cloud;
+    let home = tempfile::tempdir().unwrap();
+    let c = config(home.path());
+    let snapshots = home.path().join(".local/state/polylogue/cloud/snapshots");
+    let place = "codex/019b8d99-6900-7000-8000-0000000000a1/2026-12-20T10-00-00Z-0123456789ab.md";
+    let bytes = b"# Codex conversation\n\n## User\n\nList the open tasks.\n";
+    let record = cloud::retrieve(&snapshots, place, bytes);
+    let paths = |found: &[FoundFile]| -> Vec<PathBuf> {
+        found.iter().map(|file| file.path.clone()).collect()
+    };
+    let changed = |path: &Path| paths(&scan_paths(&c, &BTreeSet::from([path.to_owned()])).0);
+    let reasons = |scan: &Scan| -> Vec<Option<String>> {
+        coverage(scan)
+            .into_iter()
+            .filter(|row| row.class == Class::Declined)
+            .map(|row| row.reason)
+            .collect()
+    };
+
+    let scan = scan_with_file_counts(&c);
+    assert!(scan.found.is_empty());
+    assert_eq!(
+        reasons(&scan),
+        [Some("its description has not arrived".to_owned())]
+    );
+
+    // Its arrival brings the record it is about, without another walk.
+    let description = record.with_extension("md.json");
+    let written = cloud::description(place, "2026-12-20T10:00:00Z", bytes, &serde_json::json!({}));
+    cloud::describe(&record, &written);
+    let both = [record.clone(), description.clone()];
+    assert_eq!(changed(&description), both);
+    assert_eq!(changed(&record), both);
+    let scan = scan_with_file_counts(&c);
+    assert_eq!(paths(&scan.found), both);
+    assert!(reasons(&scan).is_empty());
+
+    // Other bytes than those it describes are not read as that session's.
+    fs::write(&record, b"# Codex conversation\n").unwrap();
+    let scan = scan_with_file_counts(&c);
+    assert!(scan.found.is_empty());
+    let differs = Some("its bytes are not those its description names".to_owned());
+    assert_eq!(reasons(&scan), [differs.clone(), differs]);
+}
+
+/// A directory one of Polylogue's settings names is expected to be there.
+/// Its default is only used once something writes there.
+#[test]
+fn a_missing_directory_is_a_fault_only_when_a_setting_names_it() {
+    let home = tempfile::tempdir().unwrap();
+    let mut c = config(home.path());
+    let scan = scan_with_file_counts(&c);
+    assert!(scan.errors.is_empty() && scan.unreadable.is_empty());
+
+    let variable = polylogue_sources::cloud_session::ROOT.env.unwrap();
+    // One elsewhere, and one inside Polylogue's own state directory, which
+    // has its coverage already.
+    for named in ["delivered/sessions", ".local/state/polylogue/handed-over"] {
+        let named = home.path().join(named);
+        c.roots.tool_dirs.insert(variable.into(), named.clone());
+        c.roots.named = [named.clone()].into();
+        let status = |scan: &Scan| {
+            scan.roots
+                .iter()
+                .find(|root| root.path_bytes == named.as_os_str().as_encoded_bytes())
+                .unwrap()
+                .status
+        };
+        let scan = scan_with_file_counts(&c);
+        assert_eq!(status(&scan), Accessibility::Unavailable);
+        assert_eq!(scan.unreadable, std::slice::from_ref(&named));
+        assert_eq!(scan.errors.len(), 1);
+        assert!(
+            scan.errors[0]
+                .to_string()
+                .contains("a setting names this directory"),
+            "{}",
+            scan.errors[0]
+        );
+
+        fs::create_dir_all(&named).unwrap();
+        let scan = scan_with_file_counts(&c);
+        assert_eq!(status(&scan), Accessibility::Accessible);
+        assert!(scan.errors.is_empty() && scan.unreadable.is_empty());
+    }
+}

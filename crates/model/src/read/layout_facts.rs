@@ -44,12 +44,36 @@ pub struct ToolPair {
     pub emit_at: String,
     pub call: SourceBlock,
     pub result: Option<SourceBlock>,
+    /// How the call ended by everything that states it. A result can stand
+    /// where a call went on, and another record can say more than the result
+    /// shown does.
+    pub outcome: Option<crate::ToolOutcome>,
     pub duration_ms: ValueState<u64>,
     pub error_line: Option<String>,
     /// Set when the result's output was read from its file.
     pub output_file: Option<super::OutputFileRead>,
 }
 impl ToolPair {
+    /// Leaves of the call's end only what its result says, which is what the
+    /// model was given.
+    pub fn as_answered(&mut self) {
+        self.outcome = None;
+        let answered = self.result.as_ref().map(|result| &result.block);
+        let (failed, duration) = match answered {
+            Some(crate::Block::ToolResult {
+                outcome,
+                reported_duration_ms,
+                ..
+            }) => (
+                matches!(outcome, crate::ToolOutcome::Error { .. }),
+                *reported_duration_ms,
+            ),
+            _ => (false, None),
+        };
+        self.duration_ms = duration.map(ValueState::known).unwrap_or_default();
+        self.error_line = self.error_line.take().filter(|_| failed);
+    }
+
     pub fn validate(&self) -> Result<(), ReadError> {
         if !matches!(self.call.block, crate::Block::ToolCall { .. })
             || self
@@ -111,6 +135,8 @@ pub struct LayoutFacts {
     pub annotations: Vec<AnnotationMark>,
     pub alternates: PresentationMap,
     pub cards: Vec<Card>,
+    /// What other rows say of this record, a phrase each.
+    pub notes: Vec<String>,
     pub raw: Vec<RawRecord>,
 }
 

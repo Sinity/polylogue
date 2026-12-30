@@ -1,0 +1,32 @@
+{
+  "sessions": [
+    {"id": "claude-code:session_example0001", "kind": "main", "messages": []},
+    {"id": "claude-code:session_example0002", "kind": "main", "messages": []},
+    {"id": "codex:019b8d99-6900-7000-8000-000000000001", "kind": "main", "messages": []},
+    {"id": "codex:019b8d99-6900-7000-8000-000000000002", "kind": "main", "messages": []},
+    {"id": "codex:019b8d99-6900-7000-8000-000000000003", "kind": "main", "messages": []},
+    {"id": "codex:019b8d99-6900-7000-8000-000000000004", "kind": "main", "messages": []}
+  ],
+  "links": [
+    {"kind": "spawn", "parent": "claude-code:example-local-session", "child": "codex:019b8d99-6900-7000-8000-000000000001"}
+  ],
+  "events": [
+    {"session": "codex:019b8d99-6900-7000-8000-000000000001", "kind": "cloud_session", "at": "2026-01-05T10:00:05Z"},
+    {"session": "codex:019b8d99-6900-7000-8000-000000000001", "kind": "cloud_session", "at": "2026-01-05T10:20:00Z"},
+    {"session": "codex:019b8d99-6900-7000-8000-000000000001", "kind": "cloud_session", "at": "2026-01-05T11:06:00Z"},
+    {"session": "codex:019b8d99-6900-7000-8000-000000000001", "kind": "cloud_session", "at": "2026-01-05T10:20:00Z"},
+    {"session": "codex:019b8d99-6900-7000-8000-000000000002", "kind": "cloud_session", "at": "2026-01-05T12:10:00Z"},
+    {"session": "codex:019b8d99-6900-7000-8000-000000000003", "kind": "cloud_session", "at": "2026-01-05T14:00:00Z"},
+    {"session": "claude-code:session_example0001", "kind": "cloud_session", "at": "2026-01-05T15:20:00Z"},
+    {"session": "codex:019b8d99-6900-7000-8000-000000000004", "kind": "cloud_session", "at": "2026-01-05T16:01:00Z"},
+    {"session": "claude-code:session_example0002", "kind": "cloud_session", "at": "2026-01-05T16:05:00Z"},
+    {"session": "claude-code:session_example0001", "kind": "cloud_session", "at": "2026-01-05T17:30:00Z"}
+  ],
+  "unknown_kinds": 0,
+  "counts": {
+    "records": 10,
+    "used": {"cloud_session": 10},
+    "skipped": {},
+    "unreadable": {}
+  }
+}

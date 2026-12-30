@@ -68,6 +68,66 @@ pub fn parse_before_narrow_change(archive: &Archive, origin: &str) -> Result<()>
     Ok(())
 }
 
+/// States what the records of `kind` held in the chains of `origin` as a
+/// version that did not know the fields at `paths` did: those a chain's
+/// records held, it did not expect. Each is a boolean or a text.
+pub fn unknown_before(archive: &Archive, origin: &str, kind: &str, paths: &[&str]) -> Result<()> {
+    use polylogue_model::{HeldFields, JsonType, UnexpectedField};
+    let conn = open_write(&archive.paths.index_db(), crate::archive::cache::SETUP)?;
+    let tx = conn.unchecked_transaction()?;
+    let chains: Vec<(i64, i64)> = tx
+        .prepare(
+            "SELECT p.input_pk, p.chain FROM parse_state p JOIN input_key k ON k.pk = p.input_pk
+             WHERE k.origin = ?1",
+        )?
+        .query_map([origin], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for chain in chains {
+        for now in crate::unexpected_fields::held(&tx, chain, kind)? {
+            let declared: Vec<(String, Vec<JsonType>)> = serde_json::from_str(&now.declaration)?;
+            let was_held = |bit: usize| now.held[bit / 8] & (1 << (bit % 8)) != 0;
+            let (unknown, known): (Vec<_>, Vec<_>) = declared
+                .into_iter()
+                .enumerate()
+                .partition(|(_, (path, _))| paths.contains(&path.as_str()));
+            let mut held = vec![0_u8; known.len().div_ceil(8)];
+            for (bit, (before, _)) in known.iter().enumerate() {
+                held[bit / 8] |= u8::from(was_held(*before)) << (bit % 8);
+            }
+            let known: Vec<_> = known.into_iter().map(|(_, field)| field).collect();
+            tx.execute(
+                "DELETE FROM held_field WHERE input_pk = ?1 AND chain = ?2 AND record_kind = ?3",
+                rusqlite::params![chain.0, chain.1, kind],
+            )?;
+            let before = HeldFields {
+                declaration: serde_json::to_string(&known)?,
+                held,
+                ..now.clone()
+            };
+            crate::unexpected_fields::write_held(&tx, chain.0, chain.1, &before)?;
+            for (_, (path, _)) in unknown.into_iter().filter(|(bit, _)| was_held(*bit)) {
+                let field = UnexpectedField {
+                    record_kind: kind.to_owned(),
+                    table: None,
+                    path,
+                    json_type: JsonType::Boolean,
+                    count: 1,
+                    unused: 1,
+                    unknown_kinds: 0,
+                    unknown_table: false,
+                    expected: Vec::new(),
+                    dynamic_map: false,
+                    known_kinds: Vec::new(),
+                    last_end: None,
+                };
+                crate::unexpected_fields::write_unexpected(&tx, chain.0, chain.1, &field, 0)?;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// Marks one origin's parses as older, in an isolated test or benchmark archive.
 /// The caller serializes writes and keeps the archive lock.
 pub fn older_parse(archive: &Archive, origin: &str) -> Result<(u64, u64)> {

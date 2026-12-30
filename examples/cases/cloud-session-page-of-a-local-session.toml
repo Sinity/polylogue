@@ -1,0 +1,18 @@
+about = "A local session that has a page, and one whose text names another session's, stay the local sessions they are"
+
+[[file]]
+name = "local session with a page"
+at = ".claude/projects/-home-me-demo/44dd0000-0000-4000-8000-000000000001.jsonl"
+json_lines = [
+  { type = "user", uuid = "g1", sessionId = "44dd0000-0000-4000-8000-000000000001", timestamp = "2026-03-04T08:00:00.000Z", entrypoint = "cli", promptSource = "typed", message = { role = "user", content = "Compare with https://claude.ai/code/session_01SyntheticTeleport008 first." } },
+  { type = "attachment", uuid = "g2", parentUuid = "g1", sessionId = "44dd0000-0000-4000-8000-000000000001", timestamp = "2026-03-04T08:00:01.000Z", entrypoint = "cli", attachment = { type = "remote_session_change", url = "https://claude.ai/code/session_01SyntheticTeleport009" } },
+  { type = "assistant", uuid = "g3", parentUuid = "g2", sessionId = "44dd0000-0000-4000-8000-000000000001", timestamp = "2026-03-04T08:00:02.000Z", entrypoint = "cli", message = { id = "msg_g1", role = "assistant", model = "claude-opus-4-1", content = [{ type = "text", text = "They agree." }], usage = { input_tokens = 10, output_tokens = 1 } } },
+]
+
+[facts]
+sessions = ["claude-code:44dd0000-0000-4000-8000-000000000001"]
+
+[[facts.session]]
+id = "claude-code:44dd0000-0000-4000-8000-000000000001"
+texts = ["Compare with https://claude.ai/code/session_01SyntheticTeleport008 first.", "They agree."]
+responses = 1

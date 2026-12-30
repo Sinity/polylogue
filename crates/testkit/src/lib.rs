@@ -9,6 +9,7 @@
 //! - `FileCase`: files and the answer a reader gets, checked however the
 //!   files arrive (`schedule`).
 //! - [`cases`]: such cases kept as data files, read when they run.
+//! - [`cloud`]: what a program leaves that retrieves cloud sessions.
 //! - [`daemon`]: the shipped `polylogue` binary driven as a black box, for
 //!   the end-to-end tests and the benchmark harness alike.
 
@@ -21,6 +22,7 @@ mod bundle;
 pub mod cases;
 #[cfg(feature = "archive")]
 mod claude_home;
+pub mod cloud;
 #[cfg(feature = "archive")]
 pub mod codex;
 pub mod daemon;

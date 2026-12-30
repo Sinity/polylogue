@@ -237,5 +237,14 @@ pub fn session_url_reference(text: &str) -> Option<String> {
     })
 }
 
+/// The page of the Claude Code session whose own ID is `id`, in either
+/// spelling: `session_ID` or `cse_ID`.
+pub fn session_url_of(id: &str) -> Option<String> {
+    let own = id
+        .strip_prefix("session_")
+        .or_else(|| id.strip_prefix("cse_"))?;
+    session_url(&format!("https://claude.ai/code/session_{own}")).filter(|url| url.ends_with(own))
+}
+
 #[cfg(test)]
 mod tests;

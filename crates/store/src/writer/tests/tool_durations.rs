@@ -106,6 +106,7 @@ fn oversized_background_duration_keeps_the_stored_result() {
             call_id: Some("t1".into()),
             outcome: ToolOutcome::Ok,
             output_file: None,
+            of_item: false,
         });
     archive.store_reading(update, Some(&SOURCE_RECORD)).unwrap();
     archive.writer.summarize().unwrap();
@@ -224,6 +225,7 @@ fn withdrawing_a_background_outcome_restores_the_independent_result() {
                     call_id: Some("t1".into()),
                     outcome: ToolOutcome::Error { reason: None },
                     output_file: None,
+                    of_item: false,
                 });
         }
         let mut parse = Replacement::new().unwrap();
@@ -275,6 +277,7 @@ fn reused_call_ids_only_answer_their_own_turn_even_when_results_arrive_first() {
                 call_id: Some("t1".into()),
                 outcome: ToolOutcome::Ok,
                 output_file: None,
+                of_item: false,
             });
     }
     archive

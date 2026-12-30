@@ -1,0 +1,65 @@
+about = "The record before a compaction, or before the first of a later copy, is not missing when an older copy has it, whatever kind it is"
+
+[[file]]
+name = "older copy"
+at = ".local/state/polylogue/cloud/snapshots/claude/session_01SyntheticTeleport014/20260304T100000Z-000000000001.jsonl"
+json_lines = [
+  { type = "user", uuid = "q1", sessionId = "77aa0000-0000-4000-8000-000000000014", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:00.000Z", remoteSourced = true, message = { role = "user", content = "Sort the imports." } },
+  { type = "attachment", uuid = "q0", parentUuid = "q1", sessionId = "77aa0000-0000-4000-8000-000000000014", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:00.100Z", remoteSourced = true, attachment = { type = "remote_session_change", url = "https://claude.ai/code/session_01SyntheticTeleport014" } },
+  { type = "assistant", uuid = "q2", parentUuid = "q0", sessionId = "77aa0000-0000-4000-8000-000000000014", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:05.000Z", remoteSourced = true, message = { id = "msg_q1", role = "assistant", model = "claude-opus-4-1", content = [{ type = "text", text = "They are sorted." }], usage = { input_tokens = 10, output_tokens = 1 } } },
+  { type = "system", uuid = "q3", parentUuid = "q2", sessionId = "77aa0000-0000-4000-8000-000000000014", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:06.000Z", remoteSourced = true, subtype = "turn_duration", durationMs = 4000, isMeta = false },
+  { type = "attachment", uuid = "q4", parentUuid = "q3", sessionId = "77aa0000-0000-4000-8000-000000000014", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:06.100Z", remoteSourced = true, attachment = { type = "hook_success", hookName = "Stop", hookEvent = "Stop", content = "Nothing to do.", stdout = "", stderr = "", exitCode = 0 } },
+]
+
+[[file]]
+name = "older copy, described"
+describes = { record = "older copy", retrieved_at = "2026-03-04T10:00:00Z" }
+
+[[file]]
+name = "copy from the compaction"
+at = ".local/state/polylogue/cloud/snapshots/claude/session_01SyntheticTeleport014/20260304T120000Z-000000000002.jsonl"
+json_lines = [
+  { type = "system", uuid = "q5", sessionId = "22bb0000-0000-4000-8000-000000000014", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T11:00:00.000Z", remoteSourced = true, subtype = "compact_boundary", logicalParentUuid = "q4", content = "Conversation compacted", compactMetadata = { trigger = "auto", preTokens = 150000, postTokens = 9000 } },
+  { type = "user", uuid = "q6", parentUuid = "q5", sessionId = "22bb0000-0000-4000-8000-000000000014", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T11:00:00.500Z", remoteSourced = true, isCompactSummary = true, message = { role = "user", content = "The imports were sorted." } },
+  { type = "attachment", uuid = "q7", parentUuid = "q6", sessionId = "22bb0000-0000-4000-8000-000000000014", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T11:00:01.000Z", remoteSourced = true, attachment = { type = "remote_session_change", url = "https://claude.ai/code/session_01SyntheticTeleport014" } },
+  { type = "user", uuid = "q8", parentUuid = "q7", sessionId = "22bb0000-0000-4000-8000-000000000014", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T11:05:00.000Z", remoteSourced = true, message = { role = "user", content = "Now the tests." } },
+  { type = "system", uuid = "q9", parentUuid = "q8", sessionId = "22bb0000-0000-4000-8000-000000000014", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T11:05:01.000Z", remoteSourced = true, subtype = "turn_duration", durationMs = 4000, isMeta = false },
+]
+
+[[file]]
+name = "copy from the compaction, described"
+describes = { record = "copy from the compaction", retrieved_at = "2026-03-04T12:00:00Z", with = { completeness = { start = "missing", middle = "unknown", end = "unknown" } } }
+
+[[file]]
+name = "copy of the end"
+at = ".local/state/polylogue/cloud/snapshots/claude/session_01SyntheticTeleport014/20260304T130000Z-000000000003.jsonl"
+json_lines = [
+  { type = "assistant", uuid = "q10", parentUuid = "q9", sessionId = "33cc0000-0000-4000-8000-000000000014", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T11:06:00.000Z", remoteSourced = true, message = { id = "msg_q2", role = "assistant", model = "claude-opus-4-1", content = [{ type = "text", text = "They pass." }], usage = { input_tokens = 10, output_tokens = 1 } } },
+  { type = "attachment", uuid = "q11", parentUuid = "q10", sessionId = "33cc0000-0000-4000-8000-000000000014", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T11:06:01.000Z", remoteSourced = true, attachment = { type = "remote_session_change", url = "https://claude.ai/code/session_01SyntheticTeleport014" } },
+]
+
+[[file]]
+name = "copy of the end, described"
+describes = { record = "copy of the end", retrieved_at = "2026-03-04T13:00:00Z", with = { completeness = { start = "missing", middle = "unknown", end = "unknown" } } }
+
+[[way]]
+name = "the last copy first"
+steps = [
+  { write = { file = "copy of the end" } }, { write = { file = "copy of the end, described" } }, "store",
+  { write = { file = "copy from the compaction" } }, { write = { file = "copy from the compaction, described" } }, "store",
+  { write = { file = "older copy" } }, { write = { file = "older copy, described" } }, "store",
+]
+
+[facts]
+sessions = ["claude-code:session_01SyntheticTeleport014"]
+
+[[facts.session]]
+id = "claude-code:session_01SyntheticTeleport014"
+holds = [
+  "user: Sort the imports.",
+  "assistant: They are sorted.",
+  "user: The imports were sorted.",
+  "user: Now the tests.",
+  "assistant: They pass.",
+]
+responses = 2

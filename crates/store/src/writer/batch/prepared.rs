@@ -104,6 +104,18 @@ pub(crate) struct EventFacts {
 }
 
 impl PreparedRows {
+    /// The sessions the rows state something of.
+    pub(in crate::writer) fn stated_sessions(&self) -> BTreeSet<String> {
+        let sessions = self.sessions.iter().map(|session| &session.id);
+        let messages = self.messages.iter().map(|(message, _)| message.session());
+        let events = self
+            .events
+            .iter()
+            .filter_map(|(event, _)| event.session.as_ref());
+        let named: BTreeSet<&SessionId> = sessions.chain(messages).chain(events).collect();
+        named.into_iter().map(ToString::to_string).collect()
+    }
+
     /// A sparse merge needs the actual selected blocks, including their
     /// dictionary texts. Stored-field markers stay local to the supplier.
     pub(in crate::writer) fn message_value(&self, index: usize) -> Result<Message> {

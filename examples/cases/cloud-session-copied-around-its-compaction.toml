@@ -1,0 +1,73 @@
+about = "An older copy of a cloud session and one that starts at its compaction make one session: what only the older one holds stays messages, before the summary"
+
+# Made while the session was young. Two messages were added to it here.
+[[file]]
+name = "older copy"
+at = ".claude/projects/-home-me-demo/77aa0000-0000-4000-8000-000000000005.jsonl"
+json_lines = [
+  { type = "user", uuid = "m1", sessionId = "77aa0000-0000-4000-8000-000000000005", cwd = "/home/me/demo", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:01.000Z", remoteSourced = true, origin = { kind = "human" }, promptSource = "sdk", message = { role = "user", content = "Read the parser for dates." } },
+  { type = "attachment", uuid = "m0", parentUuid = "m1", sessionId = "77aa0000-0000-4000-8000-000000000005", cwd = "/home/me/demo", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:01.100Z", remoteSourced = true, attachment = { type = "remote_session_change", url = "https://claude.ai/code/session_01SyntheticTeleport003" } },
+  { type = "assistant", uuid = "m2", parentUuid = "m0", sessionId = "77aa0000-0000-4000-8000-000000000005", cwd = "/home/me/demo", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:02.000Z", remoteSourced = true, message = { id = "msg_m1", role = "assistant", model = "claude-opus-4-1", content = [{ type = "tool_use", id = "toolu_m1", name = "Bash", input = { command = "cat date.rs" } }], usage = { input_tokens = 10, output_tokens = 1 } } },
+  { type = "user", uuid = "m3", parentUuid = "m2", sessionId = "77aa0000-0000-4000-8000-000000000005", cwd = "/home/me/demo", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:03.000Z", remoteSourced = true, message = { role = "user", content = [{ type = "tool_result", tool_use_id = "toolu_m1", content = "fn parse_date()" }] } },
+  { type = "assistant", uuid = "m4", parentUuid = "m3", sessionId = "77aa0000-0000-4000-8000-000000000005", cwd = "/home/me/demo", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:04.000Z", remoteSourced = true, message = { id = "msg_m2", role = "assistant", model = "claude-opus-4-1", content = [{ type = "text", text = "It reads day, month and year." }], usage = { input_tokens = 20, output_tokens = 2 } } },
+  { type = "user", uuid = "l1", parentUuid = "m4", sessionId = "77aa0000-0000-4000-8000-000000000005", cwd = "/home/me/demo", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T09:00:00.000Z", promptSource = "typed", message = { role = "user", content = "Is it tested here?" } },
+  { type = "assistant", uuid = "l2", parentUuid = "l1", sessionId = "77aa0000-0000-4000-8000-000000000005", cwd = "/home/me/demo", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T09:00:05.000Z", message = { id = "msg_l1", role = "assistant", model = "claude-opus-4-1", content = [{ type = "text", text = "Not on this machine." }], usage = { input_tokens = 30, output_tokens = 3 } } },
+]
+
+# Made after the session compacted its context, so it starts there. `m5` and
+# `m6`, between the older copy and the compaction, are in neither.
+[[file]]
+name = "newer copy"
+at = ".claude/projects/-home-me-demo/22bb0000-0000-4000-8000-000000000006.jsonl"
+json_lines = [
+  { type = "system", subtype = "compact_boundary", uuid = "m7", logicalParentUuid = "m6", sessionId = "22bb0000-0000-4000-8000-000000000006", cwd = "/home/me/demo", version = "2.1.360", entrypoint = "cli", timestamp = "2026-03-04T10:00:00.000Z", remoteSourced = true, content = "Conversation compacted", level = "info", compactMetadata = { trigger = "auto", preTokens = 150000, postTokens = 9000, cumulativeDroppedTokens = 141000 } },
+  { type = "user", uuid = "m8", parentUuid = "m7", sessionId = "22bb0000-0000-4000-8000-000000000006", cwd = "/home/me/demo", version = "2.1.360", entrypoint = "cli", timestamp = "2026-03-04T10:00:01.000Z", remoteSourced = true, isCompactSummary = true, isVisibleInTranscriptOnly = true, message = { role = "user", content = "This session is being continued. The parser for dates was read and is being changed." } },
+  { type = "system", subtype = "informational", uuid = "m9", parentUuid = "m8", sessionId = "22bb0000-0000-4000-8000-000000000006", cwd = "/home/me/demo", version = "2.1.360", entrypoint = "cli", timestamp = "2026-03-04T10:00:01.100Z", remoteSourced = true, content = "Loaded from the session's last compaction. Earlier messages are not shown.", level = "info", isMeta = false },
+  { type = "attachment", uuid = "m10", parentUuid = "m9", sessionId = "22bb0000-0000-4000-8000-000000000006", cwd = "/home/me/demo", version = "2.1.360", entrypoint = "cli", timestamp = "2026-03-04T10:00:01.200Z", remoteSourced = true, attachment = { type = "remote_session_change", url = "https://claude.ai/code/session_01SyntheticTeleport003" } },
+  { type = "assistant", uuid = "m11", parentUuid = "m10", sessionId = "22bb0000-0000-4000-8000-000000000006", cwd = "/home/me/demo", version = "2.1.360", entrypoint = "cli", timestamp = "2026-03-04T10:00:09.000Z", remoteSourced = true, message = { id = "msg_m3", role = "assistant", model = "claude-opus-4-1", content = [{ type = "text", text = "The parser accepts ISO dates now." }], usage = { input_tokens = 40, output_tokens = 4 } } },
+  { type = "attachment", uuid = "m12", parentUuid = "m11", sessionId = "22bb0000-0000-4000-8000-000000000006", cwd = "/home/me/demo", version = "2.1.360", entrypoint = "cli", timestamp = "2026-03-04T10:05:00.000Z", remoteSourced = true, attachment = { type = "queued_command", prompt = "Add a changelog entry.", commandMode = "prompt" } },
+  { type = "attachment", uuid = "m13", parentUuid = "m12", sessionId = "22bb0000-0000-4000-8000-000000000006", cwd = "/home/me/demo", version = "2.1.360", entrypoint = "cli", timestamp = "2026-03-04T10:05:01.000Z", remoteSourced = true, attachment = { type = "queued_command", prompt = "<task-notification>The tests are done.</task-notification>", commandMode = "task-notification" } },
+  { type = "assistant", uuid = "m14", parentUuid = "m13", sessionId = "22bb0000-0000-4000-8000-000000000006", cwd = "/home/me/demo", version = "2.1.360", entrypoint = "cli", timestamp = "2026-03-04T10:05:09.000Z", remoteSourced = true, message = { id = "msg_m4", role = "assistant", model = "claude-opus-4-1", content = [{ type = "text", text = "The changelog has it." }], usage = { input_tokens = 50, output_tokens = 5 } } },
+  { type = "attachment", uuid = "k0", parentUuid = "m14", sessionId = "22bb0000-0000-4000-8000-000000000006", cwd = "/home/me/demo", version = "2.1.360", entrypoint = "cli", timestamp = "2026-03-05T09:00:00.000Z", attachment = { type = "hook_success", hookName = "SessionStart:resume", hookEvent = "SessionStart", content = "A note of this machine.", stdout = "", stderr = "", exitCode = 0 } },
+  { type = "user", uuid = "k1", parentUuid = "k0", sessionId = "22bb0000-0000-4000-8000-000000000006", cwd = "/home/me/demo", version = "2.1.360", entrypoint = "cli", timestamp = "2026-03-05T09:00:10.000Z", promptSource = "typed", message = { role = "user", content = "Run it here too." } },
+]
+
+[[way]]
+name = "the older copy first"
+steps = [{ write = { file = "older copy" } }, "store", { write = { file = "newer copy" } }, "store"]
+
+[[way]]
+name = "the newer copy first"
+steps = [{ write = { file = "newer copy" } }, "store", { write = { file = "older copy" } }, "store"]
+
+[facts]
+sessions = [
+  "claude-code:22bb0000-0000-4000-8000-000000000006",
+  "claude-code:77aa0000-0000-4000-8000-000000000005",
+  "claude-code:session_01SyntheticTeleport003",
+]
+
+[[facts.session]]
+id = "claude-code:session_01SyntheticTeleport003"
+holds = [
+  "user: Read the parser for dates.",
+  "call Bash: cat date.rs",
+  "result: fn parse_date()",
+  "assistant: It reads day, month and year.",
+  "user: This session is being continued. The parser for dates was read and is being changed.",
+  "assistant: The parser accepts ISO dates now.",
+  "user: Add a changelog entry.",
+  "assistant: The changelog has it.",
+]
+responses = 4
+
+# What was added on this machine, and what the client wrote about itself.
+[[facts.session]]
+id = "claude-code:77aa0000-0000-4000-8000-000000000005"
+texts = ["Is it tested here?", "Not on this machine."]
+responses = 1
+
+[[facts.session]]
+id = "claude-code:22bb0000-0000-4000-8000-000000000006"
+texts = ["Run it here too."]
+responses = 0

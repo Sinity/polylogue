@@ -1569,6 +1569,7 @@ fn the_hook_spool_lives_under_the_state_directory() {
                 PathBuf::from("/synthetic/state"),
             )]
             .into(),
+            named: Default::default(),
         },
         "synthetic-machine".into(),
         "synthetic-host".into(),

@@ -1,0 +1,75 @@
+about = "Retrieved copies of a cloud session make one session, without the client that retrieved them, and with a local one where that client went on"
+
+[[file]]
+name = "first retrieval"
+at = ".local/state/polylogue/cloud/snapshots/claude/session_01SyntheticTeleport006/20260304T090000Z-000000000001.jsonl"
+json_lines = [
+  { type = "attachment", uuid = "x1", sessionId = "77aa0000-0000-4000-8000-000000000009", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T09:00:00.000Z", attachment = { type = "hook_success", hookName = "SessionStart:startup", hookEvent = "SessionStart", content = "A note of the retrieving machine.", stdout = "", stderr = "", exitCode = 0 } },
+  { type = "user", uuid = "e1", sessionId = "77aa0000-0000-4000-8000-000000000009", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:01.000Z", remoteSourced = true, message = { role = "user", content = "Sort the imports." } },
+  { type = "attachment", uuid = "e0", parentUuid = "e1", sessionId = "77aa0000-0000-4000-8000-000000000009", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:01.100Z", remoteSourced = true, attachment = { type = "remote_session_change", url = "https://claude.ai/code/session_01SyntheticTeleport006" } },
+  { type = "assistant", uuid = "e2", parentUuid = "e0", sessionId = "77aa0000-0000-4000-8000-000000000009", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T08:00:05.000Z", remoteSourced = true, message = { id = "msg_e1", role = "assistant", model = "claude-opus-4-1", content = [{ type = "text", text = "They are sorted." }], usage = { input_tokens = 10, output_tokens = 1 } } },
+  { type = "user", uuid = "x2", parentUuid = "e2", sessionId = "77aa0000-0000-4000-8000-000000000009", cwd = "/home/me/retrieval", version = "2.1.355", entrypoint = "cli", timestamp = "2026-03-04T09:00:02.000Z", message = { role = "user", content = "<command-name>/exit</command-name>" } },
+]
+
+[[file]]
+name = "first retrieval, described"
+describes = { record = "first retrieval", retrieved_at = "2026-03-04T09:00:00Z" }
+
+# A day later the session had gone on, and so did the client that retrieved
+# it then. No newline ends the file.
+[[file]]
+name = "second retrieval"
+at = ".local/state/polylogue/cloud/snapshots/claude/session_01SyntheticTeleport006/20260305T090000Z-000000000002.jsonl"
+text = '''
+{"type":"user","uuid":"e1","sessionId":"22bb0000-0000-4000-8000-000000000009","cwd":"/home/me/retrieval","version":"2.1.360","entrypoint":"cli","timestamp":"2026-03-04T08:00:01.000Z","remoteSourced":true,"message":{"role":"user","content":"Sort the imports."}}
+{"type":"attachment","uuid":"e0","parentUuid":"e1","sessionId":"22bb0000-0000-4000-8000-000000000009","cwd":"/home/me/retrieval","version":"2.1.360","entrypoint":"cli","timestamp":"2026-03-04T08:00:01.100Z","remoteSourced":true,"attachment":{"type":"remote_session_change","url":"https://claude.ai/code/session_01SyntheticTeleport006"}}
+{"type":"assistant","uuid":"e2","parentUuid":"e0","sessionId":"22bb0000-0000-4000-8000-000000000009","cwd":"/home/me/retrieval","version":"2.1.360","entrypoint":"cli","timestamp":"2026-03-04T08:00:05.000Z","remoteSourced":true,"message":{"id":"msg_e1","role":"assistant","model":"claude-opus-4-1","content":[{"type":"text","text":"They are sorted."}],"usage":{"input_tokens":10,"output_tokens":1}}}
+{"type":"user","uuid":"e3","parentUuid":"e2","sessionId":"22bb0000-0000-4000-8000-000000000009","cwd":"/home/me/retrieval","version":"2.1.360","entrypoint":"cli","timestamp":"2026-03-04T12:00:00.000Z","remoteSourced":true,"message":{"role":"user","content":"In the tests too."}}
+{"type":"assistant","uuid":"e4","parentUuid":"e3","sessionId":"22bb0000-0000-4000-8000-000000000009","cwd":"/home/me/retrieval","version":"2.1.360","entrypoint":"cli","timestamp":"2026-03-04T12:00:05.000Z","remoteSourced":true,"message":{"id":"msg_e2","role":"assistant","model":"claude-opus-4-1","content":[{"type":"text","text":"Those as well."}],"usage":{"input_tokens":20,"output_tokens":2}}}
+{"type":"attachment","uuid":"y1","parentUuid":"e4","sessionId":"22bb0000-0000-4000-8000-000000000009","cwd":"/home/me/retrieval","version":"2.1.360","entrypoint":"cli","timestamp":"2026-03-05T09:00:00.000Z","attachment":{"type":"hook_success","hookName":"SessionStart:resume","hookEvent":"SessionStart","content":"A note of the retrieving machine.","stdout":"","stderr":"","exitCode":0}}
+{"type":"user","uuid":"y2","parentUuid":"y1","sessionId":"22bb0000-0000-4000-8000-000000000009","cwd":"/home/me/retrieval","version":"2.1.360","entrypoint":"cli","timestamp":"2026-03-05T09:00:10.000Z","promptSource":"typed","message":{"role":"user","content":"Show me the diff."}}
+{"type":"assistant","uuid":"y3","parentUuid":"y2","sessionId":"22bb0000-0000-4000-8000-000000000009","cwd":"/home/me/retrieval","version":"2.1.360","entrypoint":"cli","timestamp":"2026-03-05T09:00:15.000Z","message":{"id":"msg_y1","role":"assistant","model":"claude-opus-4-1","content":[{"type":"text","text":"Two files changed."}],"usage":{"input_tokens":30,"output_tokens":3}}}'''
+
+[[file]]
+name = "second retrieval, described"
+describes = { record = "second retrieval", retrieved_at = "2026-03-05T09:00:00Z" }
+
+[[way]]
+name = "the later retrieval first"
+steps = [
+  { write = { file = "second retrieval" } }, { write = { file = "second retrieval, described" } }, "store",
+  { write = { file = "first retrieval" } }, { write = { file = "first retrieval, described" } }, "store",
+]
+
+[[way]]
+name = "in small parts"
+chunk = 700
+steps = [
+  { write = { file = "first retrieval" } }, { write = { file = "first retrieval, described" } }, "store", "restart",
+  { write = { file = "second retrieval" } }, { write = { file = "second retrieval, described" } }, "store",
+]
+
+[facts]
+sessions = [
+  "claude-code:22bb0000-0000-4000-8000-000000000009",
+  "claude-code:session_01SyntheticTeleport006",
+]
+
+[[facts.session]]
+id = "claude-code:session_01SyntheticTeleport006"
+holds = [
+  "user: Sort the imports.",
+  "assistant: They are sorted.",
+  "user: In the tests too.",
+  "assistant: Those as well.",
+]
+responses = 2
+
+[[facts.session]]
+id = "claude-code:22bb0000-0000-4000-8000-000000000009"
+texts = ["Show me the diff.", "Two files changed."]
+with_parents = ["Sort the imports.", "They are sorted.", "In the tests too.", "Those as well.", "Show me the diff.", "Two files changed."]
+responses = 1
+
+[facts.counts]
+messages = 6

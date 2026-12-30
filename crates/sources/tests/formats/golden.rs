@@ -39,7 +39,25 @@ pub(super) fn parse_case(origin: &str, dir: &Path) -> Result<polylogue_sources::
     let recognized = spec
         .recognizes_input(path, &head, &mut probe)
         .map_err(|error| format!("recognition: {error}"))?;
-    if spec.arrival == polylogue_sources::Arrival::Receiver {
+    if let Some(files) = &spec.described_files {
+        use polylogue_sources::origin::Claim;
+        if recognized {
+            return Err("a described file must not be recognized alone".into());
+        }
+        let check_pair = || -> std::io::Result<()> {
+            let root = tempfile::tempdir()?;
+            let description = root.path().join(path);
+            let record = (files.described)(&description).expect("fixture path names a description");
+            fs::create_dir_all(description.parent().unwrap())?;
+            fs::write(&description, &input)?;
+            assert!(matches!(spec.claims(&description)?, Claim::Withheld(_)));
+            fs::copy(dir.join(record.file_name().unwrap()), &record)?;
+            assert_eq!(spec.claims(&description)?, Claim::Taken);
+            assert_eq!(spec.claims(&record)?, Claim::Taken);
+            Ok(())
+        };
+        check_pair().map_err(|error| format!("description: {error}"))?;
+    } else if spec.arrival == polylogue_sources::Arrival::Receiver {
         // An in-process receiver has no file discovery rule.
         if recognized {
             return Err(format!(
