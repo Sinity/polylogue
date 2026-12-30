@@ -558,3 +558,35 @@ fn a_record_of_another_session_or_format_is_named_and_not_read() {
         assert_eq!(counts.unreadable, Default::default());
     }
 }
+
+#[test]
+fn exec_stream_keeps_first_item_order_and_replaces_a_command_start_with_its_result() {
+    let stream = format!(
+        r#"{{"type":"thread.started","thread_id":"{THREAD}"}}
+{{"type":"turn.started"}}
+{{"type":"item.started","item":{{"id":"item_0","type":"command_execution","command":"pwd","status":"in_progress"}}}}
+{{"type":"item.completed","item":{{"id":"item_1","type":"agent_message","text":"Checking the directory."}}}}
+{{"type":"item.completed","item":{{"id":"item_0","type":"command_execution","command":"pwd","status":"completed","exit_code":0,"aggregated_output":"/work"}}}}
+{{"type":"turn.completed","usage":{{"input_tokens":84,"output_tokens":3}}}}
+"#
+    );
+    let (output, _) = parse(stream.as_bytes());
+    assert_eq!(output.messages.len(), 3);
+    assert!(
+        matches!(&output.messages[0].message.blocks[..],[Block::ToolCall{command:Some(command),..}] if command=="pwd")
+    );
+    assert!(
+        matches!(&output.messages[1].message.blocks[..],[Block::ToolResult{output:Some(text),..}] if text=="/work")
+    );
+    assert!(
+        matches!(&output.messages[2].message.blocks[..],[Block::Text{text}] if text=="Checking the directory.")
+    );
+    assert!(output.messages.iter().all(|row| row.message.at.is_none()));
+    let other = stream.replace(THREAD, "019b8d99-6900-7000-8000-0000000000ff");
+    let (output, _) = parse(other.as_bytes());
+    assert!(output.messages.is_empty());
+    assert_eq!(
+        file(&output).unread.as_deref(),
+        Some("the stream names another thread")
+    );
+}

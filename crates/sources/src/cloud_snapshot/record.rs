@@ -32,6 +32,7 @@ enum Body {
     /// Nothing of the file is read ([`RecordFile::unread`]).
     Unread,
     History(History),
+    Stream(history::stream::Stream),
     Markdown(Box<super::markdown::Markdown>),
     Calls(Calls),
     /// The wrapper is all of it.
@@ -84,6 +85,21 @@ impl ExportParser for Record {
             .and_then(Json::as_str)
             .map(str::to_owned);
         let session = self.place.session.clone();
+        if self.file.schema.is_none()
+            && first_field(reader, "type")?.as_ref().and_then(Json::as_str)
+                == Some("thread.started")
+        {
+            return match history::stream::Stream::scan(reader, items, &session)? {
+                Ok(stats) => {
+                    self.body = Body::Stream(Default::default());
+                    Ok(stats)
+                }
+                Err(reason) => {
+                    self.leave(reason.to_owned());
+                    pass_over(reader)
+                }
+            };
+        }
         let stats = match self.file.schema.as_deref() {
             Some(history::SCHEMA) => {
                 let (wrapper, history, stats) = History::scan(session.clone(), reader, items)?;
@@ -122,7 +138,7 @@ impl ExportParser for Record {
         let session = &self.place.session;
         super::declare(session, sink.out);
         match &mut self.body {
-            Body::Unread | Body::Markdown(_) => {}
+            Body::Unread | Body::Markdown(_) | Body::Stream(_) => {}
             Body::History(history) => {
                 sink.records
                     .fields(RECORD, &self.wrapper, &history::WRAPPER);
@@ -157,6 +173,7 @@ impl ExportParser for Record {
         state: &mut dyn ExportState,
     ) -> Result<(), String> {
         match &mut self.body {
+            Body::Stream(stream) => stream.item(&self.place.session, &self.place.name, bytes, sink),
             Body::Markdown(export) => export.section(&self.place.session, bytes, sink),
             Body::History(history) => history.entry(bytes, sink, state),
             Body::Calls(calls) => calls.call(bytes, sink, state),

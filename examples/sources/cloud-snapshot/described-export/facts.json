@@ -17,6 +17,8 @@
     "records": 1,
     "used": {
       "cloud_snapshot": 1
-    }
+    },
+    "skipped": {},
+    "unreadable": {}
   }
 }

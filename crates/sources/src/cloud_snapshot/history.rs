@@ -9,6 +9,8 @@
 //! The order of a thread is the order of its list. The times of items do not
 //! always rise along it, and are kept as they are written.
 
+pub(super) mod stream;
+
 use super::record::{earlier, scoped};
 use crate::RecordOutcome;
 use crate::codex::items;
@@ -523,7 +525,11 @@ impl Entry<'_> {
             path: None,
             run_by_script: false,
         };
-        let output = self.item.str("output").map(str::to_owned);
+        let output = self
+            .item
+            .str("output")
+            .or_else(|| self.item.str("aggregated_output"))
+            .map(str::to_owned);
         self.tool(id, call, output, Some("command output"), sink)
     }
 

@@ -129,16 +129,6 @@ fn every_origin_s_golden_input_is_recognized_as_that_origin() {
                     _ => (file(recorded), recorded.to_path_buf(), None, None),
                 },
             };
-            if case.ends_with("annotations-before-typed-selections") {
-                // Archives hold this first form of a bundle and read it
-                // again; an import takes only the current one.
-                let refused = routes(&files, &entry, named).unwrap_err().to_string();
-                assert!(
-                    refused.contains("bundle version 2 is unsupported"),
-                    "{refused}"
-                );
-                continue;
-            }
             let routed = routes(&files, &entry, named).unwrap();
             let got = routed
                 .iter()

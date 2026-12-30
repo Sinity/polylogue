@@ -45,7 +45,7 @@
   ],
   "claude-code": [
     "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,claude-code=15,inline-bytes=1",
-    "8319e5854770c77f059e5cf44427dd257b037236d2546548229d78cb7ea5bd23"
+    "60d2eb9838e8ac8645b9d71f9c9a2139c5a433711661e49191c2b861379dbd2d"
   ],
   "claude-code-history": [
     "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,claude-code=15,claude-code-side-files=3,inline-bytes=1",
@@ -62,6 +62,10 @@
   "cloud-session": [
     "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,cloud-session=1",
     "b8c53374c679c33fc17e54a30624bfc7d449bbbd140d36a574a4960aa8e9a82e"
+  ],
+  "cloud-snapshot": [
+    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,cloud-snapshot=1",
+    "485425569bdd9f880e6bb191aeb53ebb693af77f3ea9482133024829860b522d"
   ],
   "codex": [
     "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,codex=9,codex-rollout=13,hook-spool=3,inline-bytes=1",
