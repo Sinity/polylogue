@@ -3,9 +3,9 @@
 use super::Error;
 use polylogue_model::annotation::AnnotationKind;
 use polylogue_model::cloud::Submission;
-use polylogue_model::{Block, MessageId, is_harness_message, read::*};
-use polylogue_store::Reader;
+use polylogue_model::{Block, MessageId, read::*};
 use polylogue_store::cloud::{DecodedCall, RetrievedRecord};
+use polylogue_store::{Reader, read::ToolPairSources};
 use std::ops::ControlFlow;
 
 /// Said by a reading that `--at` was asked of and whose transcript it does
@@ -182,30 +182,6 @@ struct PairAt {
     at_result: bool,
 }
 use crate::still_wanted;
-fn visible(reader: &Reader<'_>, source: &Source, options: &ReadOptions) -> Result<bool, Error> {
-    let (Some(message), Some(session)) = (&source.message, &source.source_session) else {
-        return Err(Error::internal(
-            "a stored tool call has no message identity",
-        ));
-    };
-    still_wanted(reader)?;
-    let selected = reader
-        .select_messages(session, false)?
-        .for_blocks(&[], false);
-    let Some(from) = selected.locate(message)? else {
-        return Ok(false);
-    };
-    let mut shown = false;
-    selected.visit(from, |message| {
-        let harness = is_harness_message(message.role, message.prompt_kind);
-        shown = options
-            .view
-            .keeps_message_metadata(message.role, message.prompt_kind)
-            && (!harness || options.harness() != Expansion::None);
-        ControlFlow::Break(())
-    })?;
-    Ok(shown)
-}
 fn segments(
     reader: &Reader<'_>,
     record: &ReadRecord,
@@ -250,9 +226,16 @@ fn segments(
             && let (Some(message), Some(ordinal)) = (&item.source.message, item.source.block)
         {
             still_wanted(reader)?;
-            if let Some((call, result)) = reader.message_tool_pair_sources(message, ordinal)?
+            if let Some(ToolPairSources {
+                call,
+                result,
+                call_role,
+                call_prompt_kind,
+            }) = reader.message_tool_pair_sources(message, ordinal)?
                 && (call.reference == item.source.reference
-                    || visible(reader, &call, layout.options)?)
+                    || layout
+                        .options
+                        .keeps_message_metadata(call_role, call_prompt_kind))
             {
                 let other_call = call.reference != item.source.reference;
                 let at_result = layout.per_item_source && other_call;

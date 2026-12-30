@@ -1,7 +1,7 @@
 //! The options of a reading: its view, what it shows and hides, the budgets
 //! of a page, and the place a context or history reading is taken at.
 use super::ReadError;
-use crate::{BlockKind, Message, PromptKind, Role};
+use crate::{BlockKind, PromptKind, Role};
 use serde::{Deserialize, Serialize};
 
 /// The cutoff for a transcript, its annotations or a page: an exact local
@@ -100,21 +100,8 @@ impl View {
             | Self::Contents => &[],
         }
     }
-    pub fn keeps_message(self, message: &Message) -> bool {
-        self.keeps_message_metadata(message.role, message.prompt_kind)
-    }
-    pub fn keeps_message_metadata(self, role: Role, prompt_kind: Option<PromptKind>) -> bool {
-        match self {
-            Self::Dialogue => !crate::is_harness_message(role, prompt_kind),
-            Self::Transcript | Self::Context | Self::Changes | Self::Raw => true,
-            Self::Overview
-            | Self::Tree
-            | Self::Time
-            | Self::Live
-            | Self::Trace
-            | Self::Compare
-            | Self::Contents => false,
-        }
+    pub(super) fn shows_harness(self, level: Expansion) -> bool {
+        self != Self::Dialogue && level != Expansion::None
     }
 }
 impl std::fmt::Display for View {
@@ -284,6 +271,13 @@ enum ItemLevelRequest<'a> {
 }
 
 impl ReadOptions {
+    /// Apply the same view and harness rules to a record and to a call
+    /// considered for presentation beside its result.
+    pub fn keeps_message_metadata(&self, role: Role, kind: Option<PromptKind>) -> bool {
+        self.view.takes_message_range()
+            && (!crate::is_harness_message(role, kind) || self.view.shows_harness(self.harness()))
+    }
+
     /// What the words ask of `kind`: a hide word wins, then the last show
     /// word; none when no word names the kind.
     fn asked(&self, kind: ShowKind) -> Option<ItemLevelRequest<'_>> {

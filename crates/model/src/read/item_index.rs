@@ -412,27 +412,16 @@ impl ShowProfile {
 
     /// Whether the message an entry belongs to is shown at all.
     fn keeps_message(&self, entry: &IndexEntry) -> bool {
-        let harness = entry.written_by == WrittenBy::Harness;
-        let kept = match self.view {
-            View::Transcript | View::Context | View::Raw | View::Changes => true,
-            View::Dialogue => {
-                !harness && entry.written_by != WrittenBy::Tool && entry.kind != EntryKind::Event
-            }
-            View::Overview
-            | View::Tree
-            | View::Time
-            | View::Live
-            | View::Trace
-            | View::Compare
-            | View::Contents => false,
-        };
-        if !kept {
+        if !self.view.takes_message_range() || (entry.active_path == Some(false) && !self.branches)
+        {
             return false;
         }
-        if entry.active_path == Some(false) && !self.branches {
-            return false;
+        // Events are indexed under the harness but have no message body.
+        // Tool-only messages have no dialogue text.
+        if entry.kind == EntryKind::Event || entry.written_by == WrittenBy::Tool {
+            return self.view != View::Dialogue;
         }
-        !(harness && entry.kind != EntryKind::Event && self.harness == Expansion::None)
+        entry.written_by != WrittenBy::Harness || self.view.shows_harness(self.harness)
     }
 
     /// The estimated tokens of an entry in this reading; `None` when the

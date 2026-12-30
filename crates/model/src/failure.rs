@@ -395,8 +395,6 @@ reasons! {
     /// A message or seen item outside the session it is read in.
     NotInSession "not_in_session" => BadRequest { item: String, session: String }
         "{item} is not in {session}";
-    ReadStartOutsideSession "read_start_outside_session" => BadRequest {}
-        "the read starts at a message the session does not hold";
     TraceTarget "trace_target" => BadRequest {}
         "trace needs a message, block, tool call or text span";
     /// A count or size that must be at least one.

@@ -1,5 +1,4 @@
 use super::*;
-use crate::read::MessagePosition;
 use polylogue_model::{CopyMode, CopyObservation, CopyRun};
 
 fn message(id: &str, session: &str) -> Message {
@@ -17,10 +16,7 @@ fn records(
         .select_messages(&sid(session), parents)
         .unwrap()
         .visit_with_sources(
-            MessagePosition {
-                message: start,
-                key: None,
-            },
+            start,
             |message,
              crate::read::MessageParse {
                  blocks: _,

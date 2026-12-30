@@ -114,16 +114,10 @@ fn encrypted_reasoning_and_restated_history_are_read_from_the_record_when_shown(
         .select_messages(&sid("s"), false)
         .unwrap()
         .for_blocks(&[polylogue_model::BlockKind::Thinking], false)
-        .visit(
-            crate::read::MessagePosition {
-                message: 0,
-                key: None,
-            },
-            |message| {
-                text.push(message);
-                std::ops::ControlFlow::Continue(())
-            },
-        )
+        .visit(0, |message| {
+            text.push(message);
+            std::ops::ControlFlow::Continue(())
+        })
         .unwrap();
     let Block::Thinking {
         signature: Some(signature),

@@ -59,6 +59,7 @@ mod tool_pairs;
 pub use captured::CapturedSession;
 pub(crate) use pending_chains::reads_path;
 pub use pending_chains::{FailedChain, PendingChain};
+pub use tool_pairs::ToolPairSources;
 pub(crate) use tool_pairs::tool_result_reference;
 mod notices;
 pub use notices::{LastFirings, UnsentBriefs};
@@ -74,9 +75,8 @@ pub use sources::OriginSessions;
 pub use status_totals::SideFiles;
 #[cfg(any(test, feature = "fixture"))]
 mod source_observation;
-use order::RecordOrder;
 
-pub use parents::{MessagePosition, MessageSelection, ParentIssue, Parents};
+pub use parents::{MessageSelection, ParentIssue, Parents};
 pub(crate) use parents::{compare_session_messages, composed_keys};
 
 /// Where a visit starts and which way it walks.
@@ -236,18 +236,6 @@ row! {
     }
 }
 
-row! {
-    /// Where a visit from a message starts in its session's order.
-    struct MessageStart {
-        session_order: Vec<u8>,
-        id: String,
-    }
-    statements {
-        const OF_MESSAGE = "SELECT session_order, id FROM message WHERE pk = ?1 AND session_pk = ?2";
-    }
-}
-
-/// The columns of [`MessageRow`] before `record_order`.
 macro_rules! message_columns {
     () => {
         "SELECT m.pk, m.id, m.role, m.prompt_kind, m.model, m.at_time, m.parent_id,
@@ -255,8 +243,10 @@ macro_rules! message_columns {
             m.reasoning_tokens, m.service_tier, m.stop_reason, m.duration_ms, m.attrs_json,
             m.cache_write_long_tokens, m.speed, p.hash AS version_hash, m.original_blocks,
             source_input.id AS source_input, p.chain AS source_chain,
-            m.on_active_path, p.content_group, p.content_start, p.content_length,
-            "
+            m.on_active_path, p.content_group, p.content_start, p.content_length
+            FROM message m JOIN message_parse p ON p.pk=m.statement_pk
+            JOIN input_key source_input ON source_input.pk=p.input_pk
+            WHERE m.session_pk = ?1 AND m.duplicate_of IS NULL "
     };
 }
 
@@ -289,24 +279,13 @@ row! {
         content_group: i64,
         content_start: i64,
         content_length: i64,
-        record_order: Option<i64>,
     }
     statements {
-        // Session key ?1; a start message's order and ID ?2 and ?3; a given
-        // reading position the last parameter.
-        const GIVEN_ORDER = concat!(
+        const SESSION = concat!(
             message_columns!(),
-            "?2 AS record_order
-            FROM message m JOIN message_parse p ON p.pk=m.statement_pk JOIN input_key source_input ON source_input.pk=p.input_pk
-            WHERE m.session_pk = ?1 AND m.duplicate_of IS NULL ORDER BY m.session_order, m.id"
+            "ORDER BY m.session_order, m.id LIMIT -1 OFFSET ?2"
         );
-        const GIVEN_ORDER_FROM = concat!(
-            message_columns!(),
-            "?4 AS record_order
-            FROM message m JOIN message_parse p ON p.pk=m.statement_pk JOIN input_key source_input ON source_input.pk=p.input_pk
-            WHERE m.session_pk = ?1 AND m.duplicate_of IS NULL AND (m.session_order, m.id) >= (?2, ?3)
-            ORDER BY m.session_order, m.id"
-        );
+        const BY_KEY = concat!(message_columns!(), "AND m.pk = ?2");
     }
 }
 
@@ -1123,13 +1102,6 @@ impl rusqlite::ToSql for SqlValue {
     }
 }
 
-struct MessageContent<'a> {
-    /// A portable source record carries its order. A composed visit skips both.
-    order: RecordOrder,
-    structured: bool,
-    visibility: Option<&'a parents::Visibility>,
-}
-
 impl Reader<'_> {
     /// Pages this reader's connection had to read from its database files
     /// (`SQLITE_DBSTATUS_CACHE_MISS`, every attached database) since the last
@@ -1720,7 +1692,7 @@ impl Reader<'_> {
     ) -> Result<()> {
         let selected = self.select_messages(id, with_parents)?;
         selected.require_complete()?;
-        selected.visit(Default::default(), &mut visit).map(drop)
+        selected.visit(0, &mut visit).map(drop)
     }
 
     /// The row of session `id`. A session whose composition is pending
@@ -1742,184 +1714,149 @@ impl Reader<'_> {
             .groups
     }
 
-    /// Visits the session's messages in order, from message `from` (a key)
-    /// when given, without reading the messages before it.
-    fn visit_messages_where(
+    /// Hydrate one selected row. A portable record carries its original
+    /// fields and physical ordinal. Other visits use the composed fields.
+    fn read_message_row(
         &self,
-        session_pk: SessionPk,
+        row: MessageRow,
         session: &SessionId,
-        from: Option<MessagePk>,
-        content: MessageContent<'_>,
-        mut keep: impl FnMut(MessagePk) -> bool,
-        visit: &mut impl FnMut(MessagePk, Message, Option<MessageParse>) -> std::ops::ControlFlow<()>,
-    ) -> Result<std::ops::ControlFlow<()>> {
-        use rusqlite::types::Value;
-        let start = match from {
-            Some(pk) => self
+        record_order: Option<u64>,
+        structured: bool,
+        visibility: Option<&parents::Visibility>,
+    ) -> Result<(Message, Option<MessageParse>)> {
+        let pk = row.pk;
+        let (role, kind) = (row.role, row.prompt_kind);
+        let visible = match visibility {
+            None => true,
+            Some(filter) if filter.prompts && !polylogue_model::is_prompt(role, kind) => false,
+            Some(filter) if filter.kinds.is_empty() => false,
+            Some(filter) => self
                 .conn()?
-                .maybe(&MessageStart::OF_MESSAGE, params![pk, session_pk])?,
-            None => None,
+                .value(
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM block WHERE message_pk=?1 AND kind IN ({}))",
+                        filter.kinds
+                    ),
+                    [pk],
+                )?
+                .unwrap_or(false),
         };
-        if from.is_some() && start.is_none() {
-            return Err(polylogue_model::Reason::ReadStartOutsideSession {}.into());
+        let mut reader = crate::content::Reader::with_resident(Arc::clone(self.resident_groups()));
+        let mut blocks = if visible {
+            crate::ordered_blocks::message(self.conn()?, pk.0, structured, &mut reader)?
+        } else {
+            Vec::new()
+        };
+        // A read of whole values shows what the parse left in the
+        // stored bytes.
+        if structured {
+            self.resolve_stored_blocks(&row.source_input, row.source_chain, &mut blocks)?;
         }
-        // A message's place in its session's own order is counted as the
-        // rows are read: the first row's place is the number of messages
-        // before it, and each row after is one more. Ranking the whole
-        // session to number a page's rows read every message of it before
-        // the first was returned.
-        let mut own_order = match (content.order, &start) {
-            (RecordOrder::OwnSession, None) => Some(0),
-            (RecordOrder::OwnSession, Some(start)) => Some(self.conn()?.scalar::<i64>(
-                "SELECT count(*) FROM message WHERE session_pk=?1 AND duplicate_of IS NULL
-                 AND (session_order, id) < (?2, ?3)",
-                params![session_pk, start.session_order, start.id],
-            )?),
-            (RecordOrder::Skip | RecordOrder::Known(_), _) => None,
-        };
-        let ordinal = match content.order {
-            RecordOrder::Known(value) => Value::Integer(value),
-            RecordOrder::Skip | RecordOrder::OwnSession => Value::Null,
-        };
-        let mut parameters = vec![Value::Integer(session_pk.0)];
-        let statement = match &start {
-            Some(start) => {
-                parameters.push(Value::Blob(start.session_order.clone()));
-                parameters.push(Value::Text(start.id.clone()));
-                &MessageRow::GIVEN_ORDER_FROM
-            }
-            None => &MessageRow::GIVEN_ORDER,
-        };
-        parameters.push(ordinal);
-        self.conn()?.each(statement, rusqlite::params_from_iter(parameters), |row| {
-            let pk = row.pk;
-            let record_order = match &mut own_order {
-                Some(next) => {
-                    let at = *next;
-                    *next += 1;
-                    Some(at)
-                }
-                None => row.record_order,
-            };
-            if !keep(pk) {
-                return Ok(std::ops::ControlFlow::Continue(()));
-            }
-            let (role, kind) = (row.role, row.prompt_kind);
-            let visible = match content.visibility {
-                None => true,
-                Some(filter) if filter.prompts && !polylogue_model::is_prompt(role, kind) => false,
-                Some(filter) if filter.kinds.is_empty() => false,
-                Some(filter) => self
-                    .conn()?
-                    .value(
-                        &format!(
-                            "SELECT EXISTS(SELECT 1 FROM block WHERE message_pk=?1 AND kind IN ({}))",
-                            filter.kinds
-                        ),
-                        [pk],
-                    )?
-                    .unwrap_or(false),
-            };
-            let mut reader = crate::content::Reader::with_resident(Arc::clone(self.resident_groups()));
-            let mut blocks = if visible {
-                crate::ordered_blocks::message(self.conn()?, pk.0, content.structured, &mut reader)?
-            } else {
-                Vec::new()
-            };
-            // A read of whole values shows what the parse left in the
-            // stored bytes.
-            if content.structured {
-                self.resolve_stored_blocks(&row.source_input, row.source_chain, &mut blocks)?;
-            }
-            // Sourced visits emit portable records. The content version
-            // identifies its own header, even when placement or fields differ.
-            if let Some(ordinal) = record_order {
-                let bytes = reader.bytes(self.conn()?, crate::content::ContentRange {
+        // Sourced visits emit portable records. The content version
+        // identifies its own header, even when placement or fields differ.
+        if let Some(ordinal) = record_order {
+            let bytes = reader.bytes(
+                self.conn()?,
+                crate::content::ContentRange {
                     group: row.content_group,
                     start: row.content_start,
                     length: row.content_length,
-                })?;
-                let (mut original, _) = crate::encoding::read_message_fields(bytes)?;
-                let hash = row.version_hash;
-                let stored = match (visible, &row.original_blocks) {
-                    (true, _) => blocks.len(),
-                    (false, Some(_)) => 0,
-                    (false, None) => self.conn()?.query_row(
-                        "SELECT count(*) FROM block WHERE message_pk=?1",
-                        [pk],
-                        |row| row.get(0),
-                    )?,
-                };
-                original.blocks = blocks;
-                let parse = MessageParse {
-                    blocks: crate::ordered_blocks::selection(
-                        self.conn()?, pk.0, &hash, row.original_blocks.as_deref(), stored, visible,
-                    )?,
-                    committed: version_commit(self.conn()?, pk, &hash)?,
-                    ordinal: order::checked(ordinal)?,
-                    on_active_path: row.on_active_path,
-                    inherited: false,
-                };
-                return Ok(visit(pk, original, Some(parse)));
-            }
-            let named = row.id.to_string();
-            let unreadable =
-                |what: &str| StoreError::stored(0, format!("message {named} has {what}"));
-            let attrs: Option<serde_json::Value> = row
-                .attrs_json
-                .map(|attrs| serde_json::from_str(&attrs))
+                },
+            )?;
+            let (mut original, _) = crate::encoding::read_message_fields(bytes)?;
+            let hash = row.version_hash;
+            let stored = match (visible, &row.original_blocks) {
+                (true, _) => blocks.len(),
+                (false, Some(_)) => 0,
+                (false, None) => self.conn()?.query_row(
+                    "SELECT count(*) FROM block WHERE message_pk=?1",
+                    [pk],
+                    |row| row.get(0),
+                )?,
+            };
+            original.blocks = blocks;
+            let parse = MessageParse {
+                blocks: crate::ordered_blocks::selection(
+                    self.conn()?,
+                    pk.0,
+                    &hash,
+                    row.original_blocks.as_deref(),
+                    stored,
+                    visible,
+                )?,
+                committed: version_commit(self.conn()?, pk, &hash)?,
+                ordinal,
+                on_active_path: row.on_active_path,
+                inherited: false,
+            };
+            return Ok((original, Some(parse)));
+        }
+        let named = row.id.to_string();
+        let unreadable = |what: &str| StoreError::stored(0, format!("message {named} has {what}"));
+        let attrs: Option<serde_json::Value> = row
+            .attrs_json
+            .map(|attrs| serde_json::from_str(&attrs))
+            .transpose()
+            .map_err(|error| {
+                // Parser messages can quote private attributes. Keep only the location.
+                crate::log!(
+                    error,
+                    "invalid message attributes at line {}, column {}",
+                    error.line(),
+                    error.column()
+                );
+                unreadable("unparseable attributes")
+            })?;
+        let Json((at, accuracy)) = row.at_time;
+        let message = Message {
+            id: row.id,
+            session: session.clone(),
+            parent: row.parent_id,
+            role,
+            at,
+            at_quality: accuracy.quality,
+            at_precision: accuracy.precision,
+            at_until: accuracy.until,
+            model: row.model,
+            prompt_kind: kind,
+            blocks,
+            usage: Usage {
+                input_including_cache: None,
+                input: row.input_tokens,
+                cached_input: row.cache_read_tokens,
+                cache_write: row.cache_write_tokens,
+                output: row.output_tokens,
+                reasoning: row.reasoning_tokens,
+                cache_write_long: row.cache_write_long_tokens,
+                service_tier: row.service_tier,
+                speed: row.speed,
+            },
+            stop_reason: row.stop_reason,
+            reported_cost_usd: attrs
+                .as_ref()
+                .and_then(|a| a.get("reported_cost_usd"))
+                .and_then(serde_json::Value::as_number)
+                .cloned(),
+            duration_ms: row.duration_ms,
+            attrs: match attrs.as_ref().and_then(|value| value.get("attrs")) {
+                None => Default::default(),
+                Some(serde_json::Value::Object(map)) => map.clone(),
+                Some(_) => return Err(unreadable("unparseable attributes")),
+            },
+            production: attrs
+                .as_ref()
+                .and_then(|a| a.get("production"))
+                .map(|p| serde_json::from_value(p.clone()))
                 .transpose()
                 .map_err(|error| {
-                    // Parser messages can quote private attributes. Keep only the location.
-                    crate::log!(error, "invalid message attributes at line {}, column {}",
-                        error.line(), error.column());
-                    unreadable("unparseable attributes")
-                })?;
-            let Json((at, accuracy)) = row.at_time;
-            let message = Message {
-                id: row.id,
-                session: session.clone(),
-                parent: row.parent_id,
-                role,
-                at,
-                at_quality: accuracy.quality,
-                at_precision: accuracy.precision,
-                at_until: accuracy.until,
-                model: row.model,
-                prompt_kind: kind,
-                blocks,
-                usage: Usage { input_including_cache: None,
-                    input: row.input_tokens,
-                    cached_input: row.cache_read_tokens,
-                    cache_write: row.cache_write_tokens,
-                    output: row.output_tokens,
-                    reasoning: row.reasoning_tokens,
-                    cache_write_long: row.cache_write_long_tokens,
-                    service_tier: row.service_tier,
-                    speed: row.speed,
-                },
-                stop_reason: row.stop_reason,
-                reported_cost_usd: attrs
-                    .as_ref()
-                    .and_then(|a| a.get("reported_cost_usd"))
-                    .and_then(serde_json::Value::as_number)
-                    .cloned(),
-                duration_ms: row.duration_ms,
-                attrs: match attrs.as_ref().and_then(|value| value.get("attrs")) {
-                    None => Default::default(),
-                    Some(serde_json::Value::Object(map)) => map.clone(),
-                    Some(_) => return Err(unreadable("unparseable attributes")),
-                },
-                production: attrs
-                    .as_ref()
-                    .and_then(|a| a.get("production"))
-                    .map(|p| serde_json::from_value(p.clone()))
-                    .transpose()
-                    .map_err(|error| unreadable(&format!("an unparseable production record ({:?})", error.classify())))?
-                    .unwrap_or_default(),
-            };
-            Ok(visit(pk, message, None))
-        })
+                    unreadable(&format!(
+                        "an unparseable production record ({:?})",
+                        error.classify()
+                    ))
+                })?
+                .unwrap_or_default(),
+        };
+        Ok((message, None))
     }
 
     fn read_capture_counts(&self) -> Result<CaptureCounts> {
@@ -2317,7 +2254,6 @@ pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
     check.row::<SessionMessageSource>();
     check.row::<MessageCommit>();
     check.row::<ShownHeader>();
-    check.row::<MessageStart>();
     check.row::<MessageRow>();
     check.row::<NamedCount>();
     parents::declared_rows(check);

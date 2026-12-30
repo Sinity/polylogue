@@ -109,7 +109,7 @@ fn copied_source(
 fn texts(selected: &MessageSelection<'_, '_>) -> Vec<String> {
     let mut out = Vec::new();
     selected
-        .visit(Default::default(), |m| {
+        .visit(0, |m| {
             out.push(m.text());
             ControlFlow::Continue(())
         })
@@ -371,23 +371,15 @@ fn source_checkpoint_skips_prefix_hydration_in_physical_and_logical_order() {
             .select_messages(&SessionId::parse(id).unwrap(), with_parents)
             .unwrap();
         assert!(
-            selected
-                .visit(Default::default(), |_| ControlFlow::Continue(()))
-                .is_err(),
+            selected.visit(0, |_| ControlFlow::Continue(())).is_err(),
             "the reference case must try the corrupt prefix body"
         );
         let mut actual = Vec::new();
         selected
-            .visit(
-                MessagePosition {
-                    message: from,
-                    key: None,
-                },
-                |message| {
-                    actual.push(message.text());
-                    ControlFlow::Continue(())
-                },
-            )
+            .visit(from, |message| {
+                actual.push(message.text());
+                ControlFlow::Continue(())
+            })
             .unwrap();
         assert_eq!(actual, expected);
     }
@@ -416,7 +408,7 @@ fn hidden_messages_keep_their_place_with_their_blocks_unread() {
         let mut found = Vec::new();
         selected
             .for_blocks(&[polylogue_model::BlockKind::Text], true)
-            .visit(MessagePosition::default(), |m| {
+            .visit(0, |m| {
                 found.push(m.text());
                 ControlFlow::Continue(())
             })
