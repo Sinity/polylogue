@@ -936,6 +936,47 @@ fn a_subagents_commit_is_shown_with_its_own_call() {
     );
 }
 
+/// A hook can name an ancestor, but its call ID alone is not unique. Neither
+/// an unrelated session nor a different call of a descendant is a match.
+#[test]
+fn head_commit_follows_only_the_recorded_spawn_chain_and_call_id() {
+    let mut w = WriterArchive::new();
+    w.write("main", shell_calls("main", &["other"]));
+    w.write("child", shell_calls("child", &["other"]));
+    w.write("grandchild", shell_calls("grandchild", &["inner", "other"]));
+    w.write("unrelated", shell_calls("unrelated", &["inner"]));
+    w.append_output("links", "claude-code", "links.jsonl", 1, |_| Output {
+        links: [("main", "child"), ("child", "grandchild")]
+            .into_iter()
+            .map(|(p, c)| {
+                polylogue_store::fixture::writer::link(
+                    polylogue_model::LinkKind::Spawn,
+                    &format!("claude-code:{p}"),
+                    &format!("claude-code:{c}"),
+                )
+            })
+            .collect(),
+        ..Output::default()
+    });
+    append_live_lines(&mut w, &head_window("main", "inner", (1, 2), &['a']));
+    let query = format!("tool_calls where head_commit:{}", commit('a'));
+    assert_eq!(
+        fields_of(
+            &w,
+            &query,
+            &["id", "session", "head_commits", "head_attribution"]
+        ),
+        [json!([
+            "tool:claude-code:grandchild#inner",
+            "claude-code:grandchild",
+            commit('a'),
+            "during"
+        ])]
+    );
+    let other = format!("tool_calls where head_commit:{}b", "a".repeat(39));
+    assert!(fields_of(&w, &other, &["id"]).is_empty());
+}
+
 /// The link a commit message carries opens the session whose transcript says
 /// the page is its own.
 #[test]

@@ -754,3 +754,24 @@ fn a_condition_on_a_field_starts_from_its_answers() {
         assert!(by_id_from_the_answers, "{text}: {steps:#?}");
     }
 }
+
+/// A landing can have many source commits, most with no observed call.
+/// Look up each ID before reading tool rows, including subagents' rows.
+#[test]
+fn head_commit_starts_with_the_log_entry_instead_of_walking_all_calls() {
+    let f = fixture();
+    let steps = page_steps(
+        &f,
+        "tool_calls where head_commit:0123456789abcdef0123456789abcdef01234567 | fields id, session, head_commits, head_attribution",
+    );
+    assert!(
+        steps.iter().any(|d| d.contains("live_head_move_commit"))
+            && steps.iter().any(|d| d.contains("tool_call_pairing"))
+            && steps.iter().any(|d| d.starts_with("SEARCH t USING INTEGER PRIMARY KEY"))
+            // The untimed half can probe at IS NULL by equality. Walking
+            // the entire time range looking for a rare hash is the defect.
+            && !steps.iter().any(|d| d.starts_with("SCAN t ")
+                || (d.contains("tool_call_time") && !d.contains("(at=?)"))),
+        "{steps:#?}"
+    );
+}

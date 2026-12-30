@@ -1,6 +1,7 @@
 mod bench;
 mod cases;
 mod development;
+mod landing_sessions;
 mod nix;
 mod schema_history;
 
@@ -73,6 +74,13 @@ enum Cli {
         base: Option<String>,
         #[arg(long)]
         staging: bool,
+    },
+    /// Show which sessions observed a landing's source commits, with each call's evidence.
+    LandingSessions {
+        /// Repository as recorded by the landing queue (owner/name).
+        repo: String,
+        /// Full object ID of the published squash.
+        commit: String,
     },
     /// Representative measurements of the shipped binary: population
     /// inventory, nested samples, workloads, paired comparison, profiles.
@@ -559,6 +567,7 @@ fn main() -> ExitCode {
             }
         }
         Cli::Run(options) => exit_code(development::execute(options)),
+        Cli::LandingSessions { repo, commit } => exit_code(landing_sessions::run(&repo, &commit)),
         Cli::Bench(command) => bench::execute(*command),
         Cli::CommonLink(command) => devkit::cli::common_link(command),
         Cli::Tools(command) => tools::tools(
