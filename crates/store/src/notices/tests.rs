@@ -299,3 +299,147 @@ fn pending_signal_notice_must_follow_its_route() {
     let tx = conn.transaction().unwrap();
     crate::user_writes::tests::apply(&tx, &request("agreeing", initial()), 1).unwrap();
 }
+
+#[test]
+fn portable_recovery_keeps_notice_receipts_and_pending_jobs_inert() {
+    use crate::fixture::writer::WriterArchive;
+    use crate::pack::Selection;
+    use crate::vectors::{Filled, Vectors};
+    use polylogue_model::user::NewImportJob;
+
+    let source = WriterArchive::new();
+    let mut commit = initial();
+    let delivery_id = commit.pending_delivery[0].metadata.delivery.id().to_owned();
+    let checkpoint = commit.checkpoint.clone();
+    source
+        .writer
+        .archive()
+        .user(request("first", commit.clone()))
+        .unwrap();
+    let base = source.archive.paths().home().join("base.pack");
+    source
+        .archive
+        .export_pack(&base, &Selection::default(), "test", 1, &|| Ok(()))
+        .unwrap();
+
+    commit.prior = Some(checkpoint.identity().unwrap());
+    commit.pending_delivery.clear();
+    commit.events.push(Event::Outlet {
+        receipt: DeliveryReceipt {
+            delivery_id,
+            at: 101,
+            outlet: "value".into(),
+            outcome: AttemptResult::Unknown,
+        },
+    });
+    source
+        .writer
+        .archive()
+        .user(request("next", commit))
+        .unwrap();
+    source
+        .user(UserWrite::ImportJobStart(NewImportJob {
+            id: "waiting".into(),
+            provider: "chatgpt".into(),
+            since: None,
+        }))
+        .unwrap();
+    source.keep_result("018f0000-0000-7000-8000-000000000001", "sessions",
+        r#"{"unit":"sessions","columns":[{"name":"id","kind":"text"}],"rows":[{"id":"test:work"}]}"#);
+    Vectors::writer(&source.archive, 256)
+        .unwrap()
+        .record_filled(&Filled {
+            index_instance: "old-index".into(),
+            space: "model".into(),
+            text: 17,
+        })
+        .unwrap();
+    let delta = source.archive.paths().home().join("later.pack");
+    source
+        .archive
+        .export_pack(
+            &delta,
+            &Selection {
+                since: vec![base.clone()],
+                ..Selection::default()
+            },
+            "test",
+            2,
+            &|| Ok(()),
+        )
+        .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("restored");
+    let restored = WriterArchive::at(&root);
+    let load = |path: &std::path::Path| {
+        restored
+            .archive
+            .import_pack(restored.writer.archive(), path, &|| Ok(()))
+    };
+    assert!(load(&delta).is_err());
+    load(&base).unwrap();
+    load(&delta).unwrap();
+    load(&delta).unwrap();
+    {
+        let reads = restored.reads().unwrap();
+        let reader = reads.reader().unwrap();
+        assert!(reader.notice_checkpoint("host").unwrap().is_none());
+        let mut checkpoints = Vec::new();
+        reader
+            .visit_authored(&mut |prepared| {
+                checkpoints.extend(prepared.effect.notice_checkpoints.clone());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(checkpoints, [checkpoint.clone(), checkpoint]);
+        let mut notices = Vec::new();
+        reader
+            .visit_notices(|delivery| {
+                notices.push(delivery);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].events.len(), 1);
+        assert_eq!(
+            notices[0].pending_delivery.metadata.execution,
+            RunsHere::Historical
+        );
+        let job = reader.import_job("waiting").unwrap().unwrap();
+        assert_eq!(job.execution, RunsHere::Historical);
+        assert_eq!(job.events.len(), 1);
+        assert!(
+            Vectors::writer(&restored.archive, 256)
+                .unwrap()
+                .filled()
+                .unwrap()
+                .is_none()
+        );
+    }
+    let path = restored.archive.paths().authored_db();
+    drop(restored);
+    let verify = || crate::verify::restored(&root, None).unwrap();
+    let whole = verify();
+    assert!(whole.problems.is_empty(), "{:?}", whole.problems);
+    crate::archive::open_write(&path, 1)
+        .unwrap()
+        .execute_batch(
+            "DELETE FROM notice_event;
+         DELETE FROM import_job_event;
+         UPDATE saved_result_row SET values_json='{}';",
+        )
+        .unwrap();
+    let damaged = verify();
+    assert!(!damaged.recovery.unwrap().complete);
+    for effect in ["notice receipt", "import event", "saved result"] {
+        assert!(
+            damaged
+                .problems
+                .iter()
+                .any(|problem| problem.detail.contains(effect)),
+            "{:?}",
+            damaged.problems
+        );
+    }
+}
