@@ -354,7 +354,11 @@ impl CountPopulation {
                 format!("FROM event e WHERE e.session_pk{session} AND e.kind='compaction'")
             }
             Self::Calls => format!(
-                "FROM tool_call t JOIN block b ON b.pk=t.call_block_pk JOIN message m ON m.pk=b.message_pk WHERE {} AND {}",
+                // Start with this session's calls. A sparse session can
+                // have thousands of unrelated messages and no call.
+                "FROM tool_call t CROSS JOIN block b ON b.pk=t.call_block_pk
+                 CROSS JOIN message m ON m.pk=b.message_pk
+                 WHERE t.session_pk{session} AND {} AND {}",
                 own_messages("m", Some(session)),
                 counts_as_action("t")
             ),

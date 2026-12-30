@@ -640,7 +640,8 @@ impl<'a> Pass<'a> {
                 } else {
                     None
                 };
-                let Some(prepared) = Prepared::read(&snapshot, pk, self.work_kib)? else {
+                let Some(prepared) = Prepared::read(&snapshot, pk, self.work_kib, self.versions)?
+                else {
                     return Ok(false);
                 };
                 drop(snapshot);
@@ -719,7 +720,7 @@ impl<'a> Pass<'a> {
             if stopping() {
                 return Err(StoreError::WriterGone);
             }
-            let Some(prepared) = Prepared::at(read, pk, self.work_kib)? else {
+            let Some(prepared) = Prepared::at(read, pk, self.work_kib, self.versions)? else {
                 pending.pop_front();
                 continue;
             };
@@ -793,6 +794,7 @@ impl<'a> Pass<'a> {
         for Prepared {
             pk,
             token: estimated,
+            tools_only,
             ..
         } in sessions
         {
@@ -822,12 +824,24 @@ impl<'a> Pass<'a> {
                 continue;
             }
             let doing = crate::activity::doing_on("summarizing", session_id(snapshot, pk)?);
-            let mut query = snapshot
-                .prepare_cached("SELECT name, version FROM summary_state WHERE session_pk = ?1")?;
-            let stored: HashMap<String, String> = query
-                .query_map([pk], |r| <(_, _)>::try_from(r))?
-                .collect::<rusqlite::Result<_>>()?;
-            drop(query);
+            if tools_only {
+                // The charge and the stamps were read under this token.
+                // Lend this work just like a fold, keeping the same claim,
+                // memory reservation and check at publication.
+                taken.push(Fold {
+                    pk,
+                    token,
+                    resume_at: token.summary,
+                    stamps: vec![counts::TOOL_COUNTS.name],
+                    marked: pending.from.clone(),
+                    from: pending.from,
+                    lineage: None,
+                    needs_write: false,
+                    tools_only: true,
+                });
+                continue;
+            }
+            let stored = stored_versions(snapshot, pk)?;
             // The token guards the rows and the last publication. A stamp
             // records only a rule version, so an ordinary append changes none.
             let mut output = Output::default();
@@ -889,6 +903,7 @@ impl<'a> Pass<'a> {
                 from,
                 lineage,
                 needs_write,
+                tools_only: false,
             });
         }
         if !first.is_empty() {
@@ -911,26 +926,69 @@ impl<'a> Pass<'a> {
     }
 }
 
+fn stored_versions(snapshot: &Connection, pk: i64) -> Result<HashMap<String, String>> {
+    Ok(snapshot
+        .prepare_cached("SELECT name, version FROM summary_state WHERE session_pk = ?1")?
+        .query_map([pk], |row| <(_, _)>::try_from(row))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 /// The memory charge and the cut it covers.
 struct Prepared {
     pk: i64,
     token: Token,
     kib: u64,
+    tools_only: bool,
 }
 
 impl Prepared {
-    fn at(read: &Connection, pk: i64, work_kib: u64) -> Result<Option<Self>> {
+    fn at(read: &Connection, pk: i64, work_kib: u64, versions: &Versions) -> Result<Option<Self>> {
         let snapshot = read.unchecked_transaction()?;
         let _open: crate::timing::OpenRead = crate::timing::OpenRead::begin();
-        Self::read(&snapshot, pk, work_kib)
+        Self::read(&snapshot, pk, work_kib, versions)
     }
 
-    fn read(snapshot: &Connection, pk: i64, work_kib: u64) -> Result<Option<Self>> {
-        let Some((token, _)) = Token::read(snapshot, pk)? else {
+    fn read(
+        snapshot: &Connection,
+        pk: i64,
+        work_kib: u64,
+        versions: &Versions,
+    ) -> Result<Option<Self>> {
+        let Some((token, pending)) = Token::read(snapshot, pk)? else {
             return Ok(None);
         };
-        let kib = owners::estimate_kib(snapshot, pk, work_kib)?;
-        Ok(Some(Self { pk, token, kib }))
+        // A release adding grouped calls needs only the already shown calls.
+        // A real edit can also start past the last row, but has a summary_mark.
+        // A missing transcript or any other moved stamp needs the usual fold.
+        let tools_only = token.summary.is_some()
+            && token.marked == 0
+            && pending.from == Key::past_every_row()
+            && !pending.lineage
+            && snapshot.exists(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM summary_pending dd JOIN transcript_state t
+                    ON t.session_pk=dd.session_pk WHERE dd.session_pk=?1 AND {})",
+                    crate::session_sql::VERSION_ONLY
+                ),
+                [pk],
+            )?
+            && {
+                let stored = stored_versions(snapshot, pk)?;
+                versions.iter().all(|(&name, value)| {
+                    (stored.get(name) != Some(value)) == (name == counts::TOOL_COUNTS.name)
+                })
+            };
+        let kib = if tools_only {
+            owners::calls_kib(snapshot, pk, work_kib)?.max(1)
+        } else {
+            owners::estimate_kib(snapshot, pk, work_kib)?
+        };
+        Ok(Some(Self {
+            pk,
+            token,
+            kib,
+            tools_only,
+        }))
     }
 }
 
@@ -961,6 +1019,7 @@ struct Fold {
     from: Key,
     lineage: Option<polylogue_model::read::SessionLineage>,
     needs_write: bool,
+    tools_only: bool,
 }
 
 impl Fold {
@@ -980,11 +1039,30 @@ impl Fold {
             marked,
             from,
             lineage,
+            tools_only,
             ..
         } = self;
         if Token::read(snapshot, pk)?.map(|(t, _)| t) != Some(token) {
             // Its rows changed since its row values were read: it stays pending.
             return Ok(None);
+        }
+        if tools_only {
+            let output = Output {
+                counts: Some(counts::refresh_tools(snapshot, pk)?),
+                ..Output::default()
+            };
+            return Ok(Some((
+                SessionWrite {
+                    pk,
+                    token,
+                    stamps,
+                    output,
+                    restart: None,
+                    folded: None,
+                    transcript: None,
+                },
+                0,
+            )));
         }
         let id = session_id(snapshot, pk)?;
         let unpublished = lines::state(snapshot, pk)?.is_none() && !unread_fill::running(snapshot)?;

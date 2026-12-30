@@ -94,26 +94,43 @@ pub(super) const TOOL_COUNTS: Summary = Summary {
     version: Version::Rules(1),
     kind: Kind::AfterOrdered(|conn, pk, out| {
         let counts = out.counts.as_mut().or_internal("missing ordered counts")?;
-        let groups: Vec<(Option<String>, String, i64)> = conn
-            .prepare_cached(&format!(
-                "SELECT t.tool,t.outcome,count(*) {}
-                 GROUP BY t.tool,t.outcome ORDER BY t.tool,t.outcome",
-                CountPopulation::Calls.source("=?1")
-            ))?
-            .query_map([pk], |row| <(_, _, _)>::try_from(row))?
-            .collect::<rusqlite::Result<_>>()?;
-        for (_, outcome, n) in &groups {
-            counts.value.tool_calls += n;
-            if outcome == "error" {
-                counts.value.errors += n;
-            }
-        }
-        counts.tool_counts = (!groups.is_empty())
-            .then(|| serde_json::to_string(&groups))
-            .transpose()?;
-        Ok(())
+        group_calls(conn, pk, counts)
     }),
 };
+
+/// The ordered stamp is current, so retain every non-call count from
+/// that publication. Call totals and their breakdown come from one scan.
+pub(super) fn refresh_tools(conn: &Connection, pk: i64) -> Result<Projection> {
+    let mut counts = Projection {
+        value: read(conn, pk, true)?,
+        tool_counts: None,
+    };
+    group_calls(conn, pk, &mut counts)?;
+    Ok(counts)
+}
+
+fn group_calls(conn: &Connection, pk: i64, counts: &mut Projection) -> Result<()> {
+    counts.value.tool_calls = 0;
+    counts.value.errors = 0;
+    let groups: Vec<(Option<String>, String, i64)> = conn
+        .prepare_cached(&format!(
+            "SELECT t.tool,t.outcome,count(*) {}
+                 GROUP BY t.tool,t.outcome ORDER BY t.tool,t.outcome",
+            CountPopulation::Calls.source("=?1")
+        ))?
+        .query_map([pk], |row| <(_, _, _)>::try_from(row))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (_, outcome, n) in &groups {
+        counts.value.tool_calls += n;
+        if outcome == "error" {
+            counts.value.errors += n;
+        }
+    }
+    counts.tool_counts = (!groups.is_empty())
+        .then(|| serde_json::to_string(&groups))
+        .transpose()?;
+    Ok(())
+}
 
 /// The counts computed from all the session's rows in SQL: what a read of a
 /// session whose summaries are pending shows.

@@ -75,6 +75,15 @@ impl Drop for Claim {
     }
 }
 
+const CALLS: &str = "SELECT count(*) FROM (SELECT 1 FROM tool_call WHERE session_pk = ?1 LIMIT ?2)";
+
+/// A grouped-call refresh never materializes event or message payloads.
+pub(super) fn calls_kib(read: &Connection, pk: i64, budget: u64) -> Result<u64> {
+    Ok(read
+        .prepare_cached(CALLS)?
+        .query_row(params![pk, budget + 1], |row| row.get(0))?)
+}
+
 /// Cap the estimate at the first item over the allowance. Charge at
 /// least a KiB per row and account for the decoded payload of wide rows.
 /// Messages, calls and events are counted in their indexes first, so a
@@ -83,7 +92,7 @@ pub(super) fn estimate_kib(read: &Connection, pk: i64, budget: u64) -> Result<u6
     let mut kib = 0;
     for sql in [
         "SELECT count(*) FROM (SELECT 1 FROM message WHERE session_pk = ?1 LIMIT ?2)",
-        "SELECT count(*) FROM (SELECT 1 FROM tool_call WHERE session_pk = ?1 LIMIT ?2)",
+        CALLS,
         "SELECT count(*) FROM (SELECT 1 FROM event WHERE session_pk = ?1 LIMIT ?2)",
     ] {
         kib += read
