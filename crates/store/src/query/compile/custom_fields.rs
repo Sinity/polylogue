@@ -527,19 +527,25 @@ pub(crate) fn changes_after(
 ) -> Result<String, QueryError> {
     let position = x
         .one()
-        .and_then(|text| polylogue_model::ReadPosition::parse(&text));
+        .and_then(|text| polylogue_model::FeedPosition::parse(&text));
     let Some(position) = position else {
         return Err(QueryError::Invalid {
-            message: "after: takes a feed position `INDEX_INSTANCE:INDEX:INPUTS:AUTHORED:QUERIES`"
-                .into(),
+            message: "after: takes the position from a completed feed batch".into(),
             position: x.span.start,
         });
     };
-    // Annotations and deliveries are numbered by authored.db's commits,
-    // which no index rebuild changes, so they continue from the position's
-    // authored part. Session-side changes are numbered within one index: a
-    // position from another index names every session again, and no removal,
-    // since that index's removals are already in this one.
+    // A restore can reuse any authored number. Without a matching
+    // identity the caller needs every surviving reference.
+    let authored = if let Some(identity) = &position.authored_identity {
+        let identity = c.text_param(identity);
+        format!(
+            "COALESCE((SELECT commit_number FROM authored.commit_identity WHERE commit_number={} AND hex(identity)={identity}),0)",
+            position.read.authored
+        )
+    } else {
+        "0".into()
+    };
+    let position = position.read;
     let instance = c.text_param(&position.index_instance);
     Ok(format!(
         "(({r}.kind IN ('annotation', 'delivery') AND {r}.seq > {authored}) \
@@ -548,7 +554,6 @@ pub(crate) fn changes_after(
          OR ({r}.kind = 'session' AND ({r}.changed > {index} OR {r}.live_changed > {index} OR {r}.summary_changed > {index})))))",
         r = x.row(),
         index = position.index,
-        authored = position.authored,
     ))
 }
 

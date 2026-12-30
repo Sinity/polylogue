@@ -11,7 +11,7 @@ pub(crate) struct Changes;
 #[derive(serde::Serialize, serde::Deserialize, command_surface::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ChangesArguments {
-    /// The last fully applied feed position (INDEX_INSTANCE:INDEX:ARCHIVE)
+    /// The last fully applied feed position from a complete event
     after: Option<String>,
 }
 
@@ -31,13 +31,12 @@ impl Operation for Changes {
         let file = tempfile::NamedTempFile::new_in(call.daemon.archive.staging_dir())
             .map_err(Failure::io)?;
         let output = file.reopen().map_err(Failure::io)?;
-        let mut batch = super::super::query::feed::prepare_with(
+        let (mut batch, position) = super::super::query::feed::prepare_with(
             &reader,
             arguments.after.as_deref(),
             &context.clock,
             output,
         )?;
-        let position = reader.read_position()?.to_string();
         drop(reader);
         std::io::copy(&mut batch, &mut call.events()).map_err(Failure::io)?;
         Ok(Answer::ok(position))

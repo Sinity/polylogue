@@ -1807,7 +1807,7 @@ macro_rules! polylogue_field_declarations {
             FeedAfter = sp(
                     Feed,
                     "after",
-                    "changes after a feed position `INDEX_INSTANCE:INDEX:ARCHIVE`: the `view` of an earlier answer",
+                    "changes after the position on a completed feed batch",
                 )
                 => Rule::NONE.custom(custom::changes_after),
             FeedSessions = sp(

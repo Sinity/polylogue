@@ -110,7 +110,7 @@ fn index_key(schema: ArchiveSchema) -> &'static str {
     }
 }
 
-fn at(conn: &Connection, schema: ArchiveSchema, number: u64) -> Result<Option<String>> {
+pub(crate) fn at(conn: &Connection, schema: ArchiveSchema, number: u64) -> Result<Option<String>> {
     if number == 0 {
         return Ok(Some(EMPTY.into()));
     }

@@ -1513,6 +1513,37 @@ impl Reader<'_> {
         .ok_or_else(|| crate::StoreError::stored_data("the index holds an invalid read position"))
     }
 
+    /// The feed orders sessions by index instance and authored changes by
+    /// the exact archive prefix visible in this snapshot.
+    pub fn feed_position(&self) -> Result<polylogue_model::FeedPosition> {
+        let read = self.read_position()?;
+        let authored_identity = if read.authored == 0 {
+            None
+        } else {
+            Some(self.authored_identity(read.authored)?.ok_or_else(|| {
+                crate::StoreError::stored_data("the authored head has no commit identity")
+            })?)
+        };
+        Ok(polylogue_model::FeedPosition {
+            read,
+            authored_identity,
+        })
+    }
+
+    pub fn can_resume_authored(&self, position: &polylogue_model::FeedPosition) -> Result<bool> {
+        Ok(position.read.authored == 0
+            || (position.authored_identity.is_some()
+                && self.authored_identity(position.read.authored)? == position.authored_identity))
+    }
+
+    fn authored_identity(&self, number: i64) -> Result<Option<String>> {
+        crate::archive::commit_identity::at(
+            self.conn()?,
+            crate::source::ArchiveSchema::Authored,
+            number as u64,
+        )
+    }
+
     /// The independent full-text publication seen by the same transaction.
     pub fn search_position(&self) -> Result<Option<SearchPosition>> {
         let conn = self.conn()?;

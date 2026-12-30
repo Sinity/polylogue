@@ -14,6 +14,7 @@ pub(crate) enum Line {
         index_instance: String,
         replacement: bool,
         index_instance_changed: bool,
+        archive_replacement: bool,
     },
     Change {
         position: Option<String>,

@@ -44,28 +44,30 @@ pub(crate) fn prepare_with(
     after: Option<&str>,
     clock: &query_language::time::Clock,
     mut file: File,
-) -> Result<File, Failure> {
+) -> Result<(File, String), Failure> {
     let previous = after
         .map(|s| {
-            ReadPosition::parse(s).ok_or_else(|| {
-                Failure::bad_value(
-                    "after takes a position INDEX_INSTANCE:INDEX:INPUTS:AUTHORED:QUERIES",
-                )
+            polylogue_model::FeedPosition::parse(s).ok_or_else(|| {
+                Failure::bad_value("after takes the position from a completed feed batch")
             })
         })
         .transpose()?;
-    let target = reader.read_position()?;
+    let checkpoint = reader.feed_position()?;
+    let target = &checkpoint.read;
     let index_instance_changed = previous
         .as_ref()
-        .is_some_and(|p| p.index_instance != target.index_instance);
+        .is_some_and(|p| p.read.index_instance != target.index_instance);
     let replacement = previous.is_none() || index_instance_changed;
-    // The archive's numbers survive an index rebuild; the index's own do not.
-    if previous.as_ref().is_some_and(|p| {
-        (!index_instance_changed && p.index > target.index)
-            || p.inputs > target.inputs
-            || p.authored > target.authored
-            || p.queries > target.queries
-    }) {
+    let archive_replacement = match &previous {
+        Some(p) => !reader.can_resume_authored(p)?,
+        None => true,
+    };
+    // Inputs and queries do not number any feed references. Conversion
+    // can reset their counters without changing the authored prefix.
+    if previous
+        .as_ref()
+        .is_some_and(|p| !index_instance_changed && p.read.index > target.index)
+    {
         return Err(Failure::bad_request(
             "the change position is ahead of the archive",
         ));
@@ -78,19 +80,16 @@ pub(crate) fn prepare_with(
             index_instance: target.index_instance.clone(),
             replacement,
             index_instance_changed,
+            archive_replacement,
         },
     )?;
     // Archive local order is meaningful only within authored.db. Index-side
     // references follow as a separate component, never a combined chronology.
-    // Annotations and deliveries are numbered by authored.db's commits, which
-    // an index rebuild leaves as they are, so the archive component continues
-    // from the position's authored part; only a first read lists them all.
-    // The index component is replaced whole when the index was rebuilt.
     let components = [
         (
             Component::Archive,
             "(kind:annotation OR kind:delivery)",
-            previous.is_none(),
+            archive_replacement,
         ),
         (
             Component::Index,
@@ -137,7 +136,7 @@ pub(crate) fn prepare_with(
                         format!("cannot decode a change reference ({:?})", error.classify()),
                     )
                 })?;
-                check_change(&change, component, &target)?;
+                check_change(&change, component, target)?;
                 count = count
                     .checked_add(1)
                     .ok_or_else(|| Failure::io("change count exhausted"))?;
@@ -153,17 +152,18 @@ pub(crate) fn prepare_with(
             },
         )?;
     }
+    let position = checkpoint.to_string();
     write(
         &mut file,
         Line::Complete {
-            position: target.to_string(),
+            position: position.clone(),
             count,
             replacement,
         },
     )?;
     file.flush().map_err(Failure::io)?;
     file.seek(SeekFrom::Start(0)).map_err(Failure::io)?;
-    Ok(file)
+    Ok((file, position))
 }
 
 #[cfg(test)]

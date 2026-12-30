@@ -93,7 +93,7 @@ pub use event::{
 pub use id::{
     BlobHash, DocumentId, IdError, MessageId, NativeId, Origin, RunId, SessionId, is_uuid,
 };
-pub use read_position::ReadPosition;
+pub use read_position::{FeedPosition, ReadPosition};
 pub mod reports;
 pub use authorship::Author;
 pub use message::{
