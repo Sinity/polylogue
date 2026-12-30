@@ -745,7 +745,7 @@ fn an_offline_restore_uses_ordinary_backups_before_the_selective_pack() {
     drop(daemon);
     let checked = polylogue_store::verify::restored(recovered.archive(), None).unwrap();
     assert!(checked.problems.is_empty(), "{:?}", checked.problems);
-    let _daemon = offline(&recovered);
+    let _daemon: Daemon = offline(&recovered);
     wait_caught_up(&recovered);
     for (session, message) in [("ordinary", "m1"), ("vanished", "m2")] {
         let text = run(&recovered, &[&format!("claude-code:{session}"), "read"]);
