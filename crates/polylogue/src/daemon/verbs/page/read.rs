@@ -887,11 +887,11 @@ fn place(reader: &Reader<'_>, target: &Reference) -> Result<Option<CapturedPlace
     let Some(id) = target.message() else {
         return Ok(None);
     };
-    let Some((message, ..)) = reader.message_with_block_selection(id)? else {
+    let Some(message) = reader.source_attribution(id)? else {
         return Ok(None);
     };
     Ok(Some(CapturedPlace {
-        author: match WrittenBy::of(&message) {
+        author: match message.author {
             WrittenBy::Human => ValueState::known("user".into()),
             WrittenBy::Model => ValueState::known("model".into()),
             WrittenBy::Harness => ValueState::known(format!("[{}]", message.session.origin())),
@@ -900,11 +900,8 @@ fn place(reader: &Reader<'_>, target: &Reference) -> Result<Option<CapturedPlace
                 reason: Some("author not established by source".into()),
             },
         },
-        session: Reference::Session(message.session.clone()).to_string(),
-        time: TimeValue {
-            at: message.at,
-            evidence: message.time_accuracy(),
-        },
+        session: Reference::Session(message.session).to_string(),
+        time: message.time,
     }))
 }
 

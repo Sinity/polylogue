@@ -387,17 +387,19 @@ fn source_checkpoint_skips_prefix_hydration_in_physical_and_logical_order() {
 
 #[test]
 fn hidden_messages_keep_their_place_with_their_blocks_unread() {
-    // The middle message is a system message, hidden from reading.
+    // Prompt alignment needs answer IDs and ordering, without answer or system bodies.
     let mut f = WriterArchive::new();
-    let mut written = messages("a", &["first", "hidden", "last"]);
+    let mut written = messages("a", &["first", "system", "answer", "last"]);
     written[1].role = Role::System;
+    written[2].role = Role::Assistant;
+    written[2].prompt_kind = None;
     written[1].prompt_kind = None;
     f.write("a", written);
     session(
         &mut f,
         "b",
         &["child"],
-        vec![fork("a", "b", Some("claude-code:a-2"))],
+        vec![fork("a", "b", Some("claude-code:a-3"))],
     );
     let pool = f.reads().unwrap();
     let r = pool.reader().unwrap();
@@ -405,6 +407,7 @@ fn hidden_messages_keep_their_place_with_their_blocks_unread() {
         let selected = r
             .select_messages(&SessionId::parse(id).unwrap(), parents)
             .unwrap();
+        let before = crate::ordered_blocks::BLOCKS_DECODED.get();
         let mut found = Vec::new();
         selected
             .for_blocks(&[polylogue_model::BlockKind::Text], true)
@@ -413,8 +416,14 @@ fn hidden_messages_keep_their_place_with_their_blocks_unread() {
                 ControlFlow::Continue(())
             })
             .unwrap();
+        assert_eq!(
+            crate::ordered_blocks::BLOCKS_DECODED.get() - before,
+            found.len() - 2
+        );
         assert_eq!(found[0], "first");
         assert_eq!(found[1], "");
+        assert_eq!(found[2], "");
+        assert_eq!(found[3], "last");
     }
 }
 

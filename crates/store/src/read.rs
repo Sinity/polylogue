@@ -190,6 +190,7 @@ row! {
         owner: SessionId,
         session_pk: i64,
         on_active_path: Option<bool>,
+        tool_only: bool,
         pk: MessagePk,
         pub(crate) input_pk: i64,
         pub(crate) input: String,
@@ -203,11 +204,33 @@ row! {
         content_length: i64,
     }
     statements {
-        pub(crate) const OF_MESSAGE = "SELECT s.id AS owner, m.session_pk, m.on_active_path, m.pk, p.input_pk, i.id AS input, p.chain AS source_chain,
+        pub(crate) const OF_MESSAGE = "SELECT s.id AS owner, m.session_pk, m.on_active_path, m.written_by='tool' AS tool_only, m.pk, p.input_pk, i.id AS input, p.chain AS source_chain,
             p.source_start, p.source_start+p.source_length AS source_end, p.hash AS version_hash,
             m.original_blocks, p.content_group, p.content_start, p.content_length
             FROM message m JOIN message_parse p ON p.pk=m.statement_pk JOIN input_key i ON i.pk=p.input_pk
             JOIN session s ON s.pk=m.session_pk WHERE m.id=?1";
+    }
+}
+
+/// Who and when the selected content statement credits. Its session and
+/// time can differ from the physical placement and composed presentation.
+pub struct SourceAttribution {
+    pub session: SessionId,
+    pub time: polylogue_model::read::TimeValue,
+    pub author: polylogue_model::WrittenBy,
+}
+
+impl SessionMessageSource {
+    fn fields(&self, conn: &Connection, content: &mut crate::content::Reader) -> Result<Message> {
+        let bytes = content.bytes(
+            conn,
+            crate::content::ContentRange {
+                group: self.content_group,
+                start: self.content_start,
+                length: self.content_length,
+            },
+        )?;
+        Ok(crate::encoding::read_message_fields(bytes)?.0)
     }
 }
 
@@ -1609,6 +1632,53 @@ impl Reader<'_> {
         self.read_source(&id, &source, None).map(Some)
     }
 
+    /// The writer classified the visible blocks, including omissions.
+    /// Only the tool-only distinction depends on their contents.
+    pub fn source_attribution(&self, id: &MessageId) -> Result<Option<SourceAttribution>> {
+        let id = crate::chain_names::resolved_message(self.conn()?, id)?;
+        Ok(self.attribution(&id)?.map(|(_, attribution)| attribution))
+    }
+
+    /// The physical transcript already supplies a canonical ID. A context
+    /// difference needs only the first prose block, or the exact removed
+    /// block if it was prose. A cleared result must never quote a sibling.
+    pub fn transcript_excerpt(
+        &self,
+        id: &MessageId,
+        ordinal: Option<u64>,
+    ) -> Result<Option<(SourceAttribution, Option<String>)>> {
+        let Some((pk, attribution)) = self.attribution(id)? else {
+            return Ok(None);
+        };
+        let text = crate::ordered_blocks::prose(self.conn()?, pk.0, ordinal)?;
+        Ok(Some((attribution, text)))
+    }
+
+    fn attribution(&self, id: &MessageId) -> Result<Option<(MessagePk, SourceAttribution)>> {
+        let conn = self.conn()?;
+        let Some(source) = conn.maybe(&SessionMessageSource::OF_MESSAGE, [id.to_string()])? else {
+            return Ok(None);
+        };
+        let mut content = crate::content::Reader::with_resident(Arc::clone(self.resident_groups()));
+        let message = source.fields(conn, &mut content)?;
+        let author = if source.tool_only {
+            polylogue_model::WrittenBy::Tool
+        } else {
+            polylogue_model::WrittenBy::of(&message)
+        };
+        Ok(Some((
+            source.pk,
+            SourceAttribution {
+                author,
+                time: polylogue_model::read::TimeValue {
+                    at: message.at,
+                    evidence: message.time_accuracy(),
+                },
+                session: message.session,
+            },
+        )))
+    }
+
     /// Keep a selected transcript line on its physical session. Only an
     /// external reference needs name resolution and pending-summary setup.
     pub fn sourced_message(
@@ -1656,15 +1726,7 @@ impl Reader<'_> {
     ) -> Result<(Message, ShownBlocks)> {
         let conn = self.conn()?;
         let mut content = crate::content::Reader::with_resident(Arc::clone(self.resident_groups()));
-        let bytes = content.bytes(
-            conn,
-            crate::content::ContentRange {
-                group: source.content_group,
-                start: source.content_start,
-                length: source.content_length,
-            },
-        )?;
-        let (mut message, _) = crate::encoding::read_message_fields(bytes)?;
+        let mut message = source.fields(conn, &mut content)?;
         let selection = if let Some(n) = block {
             let (selected, selection) = crate::ordered_blocks::selected_block(
                 conn,

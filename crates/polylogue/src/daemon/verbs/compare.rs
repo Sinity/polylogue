@@ -6,7 +6,7 @@ use crate::{
     protocol::steps::{JudgeStep, ReadStep},
 };
 use polylogue_model::{
-    BlobHash, Block, Message, MessageId, Reference,
+    BlobHash, Block, BlockKind, Message, MessageId, Reference,
     annotation::{
         AnnotationKind, LinkRole, NewAnnotation, NewAnnotationLink,
         values::{BlindComparison, Verdict},
@@ -190,7 +190,15 @@ fn aligned(reader: &polylogue_store::Reader<'_>, columns: &[Column]) -> Result<V
             ControlFlow::Continue(())
         };
         match &c.reference {
-            Reference::Session(id) => reader.visit_messages(id, true, collect)?,
+            Reference::Session(id) => {
+                // Only prompts supply alignment keys. Keep response IDs in
+                // order, but read their bodies only for the rendered turns.
+                let messages = reader.select_messages(id, true)?;
+                messages.require_complete()?;
+                messages
+                    .for_blocks(&[BlockKind::Text, BlockKind::ToolCall], true)
+                    .visit(0, collect)?;
+            }
             Reference::Message(id) => {
                 collect(load(reader, id)?)
                     .continue_value()
