@@ -1,0 +1,62 @@
+about = "An exec answer repeats a typed reply linked by a confirmed prompt"
+
+[[file]]
+name = "history"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000a7/history.jsonl"
+text = '''
+{"schema":"codex-typed-history/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000a7","version":"rust-v0.180.0",
+ "turns":[{"id":"turn-1","status":"Completed","started_at":1772611200,"completed_at":1772611260,"duration_ms":60000,"error":null}],
+ "items":[
+  {"turn_id":"turn-1","item":{"type":"user","id":"item-1","content":[{"text":"Continue."}]}},
+  {"turn_id":"turn-1","item":{"type":"user","id":"item-2","content":[{"text":"Another question."}]}},
+  {"turn_id":"turn-1","item":{"type":"assistant","id":"item-4","text":"Done again.","phase":"FinalAnswer"}}]}'''
+
+[[file]]
+name = "history, described"
+describes = { record = "history", retrieved_at = "2026-03-04T08:05:00Z" }
+
+[[file]]
+name = "prompt"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000a7/prompt.jsonl"
+json_lines = [{ schema = "agentctl-confirmed-submission/1", provider = "codex", session_id = "019b8d99-6900-7000-8000-0000000000a7", kind = "launch", job_id = "job-01", turn_id = "cloud-0000000000000000000000000001", queued = "2026-03-04T08:00:00Z", text = "Continue." }]
+
+[[file]]
+name = "prompt description"
+describes = { record = "prompt", retrieved_at = "2026-03-04T08:00:01Z" }
+
+[[file]]
+name = "exec"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000a7/exec.jsonl"
+json_lines = [
+  { type = "thread.started", thread_id = "019b8d99-6900-7000-8000-0000000000a7" },
+  { type = "turn.started" },
+  { type = "item.completed", item = { type = "agent_message", id = "item_0", text = "Done again." } },
+  { type = "turn.completed" },
+]
+
+[[file]]
+name = "exec description"
+describes = { record = "exec", retrieved_at = "2026-03-04T08:02:00Z", with = { turn_id = "cloud-0000000000000000000000000001" } }
+
+[[way]]
+name = "history last"
+steps = [
+  { write = { file = "exec" } }, { write = { file = "exec description" } }, "store",
+  { write = { file = "prompt" } }, { write = { file = "prompt description" } }, "store",
+  { write = { file = "history" } }, { write = { file = "history, described" } }, "store",
+]
+
+[[way]]
+name = "prompt last"
+steps = [
+  { write = { file = "history" } }, { write = { file = "history, described" } }, "store",
+  { write = { file = "exec" } }, { write = { file = "exec description" } }, "store",
+  { write = { file = "prompt" } }, { write = { file = "prompt description" } }, "store",
+]
+
+[facts]
+sessions = ["codex:019b8d99-6900-7000-8000-0000000000a7"]
+
+[[facts.session]]
+id = "codex:019b8d99-6900-7000-8000-0000000000a7"
+holds = ["user: Continue.", "user: Another question.", "assistant: Done again."]

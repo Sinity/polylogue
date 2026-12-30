@@ -1,6 +1,7 @@
 //! The lists of a cloud session's records, merged.
 
 mod rendered;
+mod streams;
 use super::super::duplicates::Mark;
 use super::Row;
 use crate::cloud::{Parse, RetrievedRecord};

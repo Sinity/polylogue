@@ -69,21 +69,22 @@ impl Assembly {
                 rows.insert(item(row.get(0)?), Row { id, at, order });
             }
         }
-        let lists = Lists::of(conn, session_pk, &rows, &records)?;
-        let entries = lists.entries()?;
-        let submissions = submissions::of(&rows);
-        let order = lists.order(&entries, &submissions)?;
-        let mut marks = entries.marks(&rows);
-        lists.rendered(&order, &mut marks)?;
         let mut assembly = Self {
             session_pk,
-            marks,
-            order,
+            marks: HashMap::new(),
+            order: Vec::new(),
             rows,
         };
+        let lists = Lists::of(conn, session_pk, &assembly.rows, &records)?;
+        let entries = lists.entries()?;
+        let submissions = submissions::of(&assembly.rows);
+        assembly.order = lists.order(&entries, &submissions)?;
+        assembly.marks = entries.marks(&assembly.rows);
+        lists.rendered(&assembly.order, &mut assembly.marks)?;
         if !submissions.is_empty() {
             let held = submissions::marks(conn, &assembly, &submissions)?;
             assembly.marks.extend(held);
+            lists.streams(&assembly.order, &submissions, &mut assembly.marks)?;
         }
         Ok(Some(assembly))
     }

@@ -93,3 +93,13 @@ The roles and texts must agree, the sequence must begin with a prompt and
 include an answer, and matching from either end must select the same items.
 The duplicate mark records that this was inferred. An ambiguous exchange
 remains visible. Both files and their descriptions remain in the archive.
+
+### Exec streams
+
+An exec stream identifies its thread. Its item numbers are local to the
+stream. A command's result replaces its start at the original place. The
+description can name a turn in the launcher’s records. If a single matching
+submission identifies a prompt in typed history, the reading shows an
+answer once when its text occurs once in each account of that turn. A
+repeated answer or one in a different turn stays distinct. The stream
+adds no second copy of the receipt’s usage.

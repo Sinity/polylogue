@@ -278,7 +278,7 @@ fn text(conn: &Connection, pk: i64) -> Result<String> {
     Ok(texts.join("\n").trim().to_owned())
 }
 
-fn kept(conn: &Connection, pk: i64) -> Result<Submission> {
+pub(super) fn kept(conn: &Connection, pk: i64) -> Result<Submission> {
     let kept: Option<String> = conn
         .prepare_cached(
             "SELECT json_extract(attrs_json, '$.attrs.submission') FROM message WHERE pk = ?1",
