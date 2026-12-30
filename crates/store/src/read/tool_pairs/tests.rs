@@ -81,15 +81,16 @@ fn indexed_pairs_keep_original_ordinals_and_provider_payload_in_either_arrival_o
             reader.message_tool_pair(&result.id, 7).unwrap().unwrap(),
             pair
         );
+        let selected = reader.select_tool_pair(&result.id, 7).unwrap().unwrap();
         assert_eq!(
-            reader.message_tool_pair_sources(&result.id, 7).unwrap(),
-            Some(ToolPairSources {
-                call: Source::block(&call.id, &call.session, 1, false),
-                result: Some(Source::block(&result.id, &result.session, 7, false)),
-                call_role: call.role,
-                call_prompt_kind: call.prompt_kind,
-            })
+            selected.call().0,
+            Source::block(&call.id, &call.session, 1, false)
         );
+        assert_eq!(
+            selected.result(),
+            Some(Source::block(&result.id, &result.session, 7, false))
+        );
+        assert_eq!(selected.read(PairDetail::Full).unwrap(), pair);
     }
 }
 #[test]
@@ -105,17 +106,17 @@ fn missing_and_orphan_results_never_pair_by_recency_or_cross_session_ids() {
     let pair = reader.message_tool_pair(&call.id, 0).unwrap().unwrap();
     assert!(pair.result.is_none());
     assert_eq!(
-        reader.message_tool_pair_result_shape(&call.id, 0).unwrap(),
+        reader
+            .select_tool_pair(&call.id, 0)
+            .unwrap()
+            .unwrap()
+            .result_shape()
+            .unwrap(),
         None
     );
     assert!(matches!(pair.duration_ms, ValueState::Unknown { .. }));
     assert!(reader.message_tool_pair(&orphan.id, 0).unwrap().is_none());
-    assert!(
-        reader
-            .message_tool_pair_sources(&orphan.id, 0)
-            .unwrap()
-            .is_none()
-    );
+    assert!(reader.select_tool_pair(&orphan.id, 0).unwrap().is_none());
 }
 #[test]
 fn result_shape_reports_whether_data_is_present_and_how_many_attachments() {
@@ -138,7 +139,12 @@ fn result_shape_reports_whether_data_is_present_and_how_many_attachments() {
         let pool = ReadPool::open(&archive.archive).unwrap();
         let reader = pool.reader().unwrap();
         assert_eq!(
-            reader.message_tool_pair_result_shape(&call.id, 0).unwrap(),
+            reader
+                .select_tool_pair(&call.id, 0)
+                .unwrap()
+                .unwrap()
+                .result_shape()
+                .unwrap(),
             Some(expected)
         );
     }
@@ -193,19 +199,22 @@ fn metadata_and_collapsed_view_skip_remote_output_and_data() {
             }
         }))
         .unwrap();
-    assert!(
-        reader
-            .message_tool_pair_sources(&result.id, 0)
-            .unwrap()
-            .is_some()
-    );
+    assert!(reader.select_tool_pair(&result.id, 0).unwrap().is_some());
     assert_eq!(
-        reader.message_tool_pair_result_shape(&call.id, 0).unwrap(),
+        reader
+            .select_tool_pair(&call.id, 0)
+            .unwrap()
+            .unwrap()
+            .result_shape()
+            .unwrap(),
         Some((true, 2))
     );
     assert_eq!(
         reader
-            .message_tool_pair_result_shape(&result.id, 0)
+            .select_tool_pair(&result.id, 0)
+            .unwrap()
+            .unwrap()
+            .result_shape()
             .unwrap(),
         Some((true, 2))
     );
@@ -247,12 +256,7 @@ fn metadata_and_collapsed_view_skip_remote_output_and_data() {
             }
         }))
         .unwrap();
-    assert!(
-        reader
-            .message_tool_pair_sources(&call.id, 0)
-            .unwrap()
-            .is_some()
-    );
+    assert!(reader.select_tool_pair(&call.id, 0).unwrap().is_some());
 }
 #[test]
 fn call_coordinate_never_hydrates_other_calls_or_their_results() {
@@ -385,7 +389,7 @@ fn a_corrupt_cross_session_or_mismatched_id_relation_cannot_expose_a_result_body
         );
         assert!(
             reader
-                .message_tool_pair_sources(&other_result.id, 0)
+                .select_tool_pair(&other_result.id, 0)
                 .unwrap()
                 .is_none()
         );
@@ -401,21 +405,34 @@ fn cancellation_and_scope_reset_are_reported_by_the_pair_readers() {
     let limit = ReadLimit::without_deadline(cancellation.clone());
     limit.scope(|| {
         let reader = pool.reader().unwrap();
-        reader.message_tool_pair_sources(&call.id, 0).unwrap();
+        let selected = reader.select_tool_pair(&call.id, 0).unwrap().unwrap();
         cancellation.cancel();
+        assert!(matches!(
+            selected.read(PairDetail::Full),
+            Err(StoreError::ReadCancelled)
+        ));
+        assert!(matches!(
+            selected.result_shape(),
+            Err(StoreError::ReadCancelled)
+        ));
         assert!(matches!(
             reader.message_tool_pair(&call.id, 0),
             Err(StoreError::ReadCancelled)
         ));
     });
     let reader = pool.reader().unwrap();
+    let selected = reader.select_tool_pair(&call.id, 0).unwrap().unwrap();
     archive.archive.state.scope.begin_reset().unwrap();
+    assert!(matches!(
+        selected.read(PairDetail::Headers),
+        Err(StoreError::ScopeChanged)
+    ));
     assert!(matches!(
         reader.message_tool_pair(&call.id, 0),
         Err(StoreError::ScopeChanged)
     ));
     assert!(matches!(
-        reader.message_tool_pair_sources(&call.id, 0),
+        reader.select_tool_pair(&call.id, 0),
         Err(StoreError::ScopeChanged)
     ));
     archive.archive.state.scope.finish_reset();
@@ -485,14 +502,33 @@ fn a_result_gets_the_calls_visibility_without_counting_earlier_messages() {
         let pool = ReadPool::open(&archive.archive).unwrap();
         let reader = pool.reader().unwrap();
         let (sources, cost) = steps(reader.conn().unwrap(), |_| {
-            reader
-                .message_tool_pair_sources(&result.id, 0)
-                .unwrap()
-                .unwrap()
+            reader.select_tool_pair(&result.id, 0).unwrap().unwrap()
         });
-        assert_eq!(sources.call_role, Role::Assistant);
-        assert_eq!(sources.call_prompt_kind, Some(PromptKind::Harness));
-        assert_eq!(sources.call.message.as_ref(), Some(&call.id));
+        let (source, role, kind) = sources.call();
+        assert_eq!(role, Role::Assistant);
+        assert_eq!(kind, Some(PromptKind::Harness));
+        assert_eq!(source.message.as_ref(), Some(&call.id));
+        // Once selected, neither pagination nor rendering reopens the relation.
+        reader
+            .conn()
+            .unwrap()
+            .authorizer(Some(|context: AuthContext<'_>| {
+                if matches!(
+                    context.action,
+                    AuthAction::Read {
+                        table_name: "tool_call",
+                        ..
+                    }
+                ) {
+                    Authorization::Deny
+                } else {
+                    Authorization::Allow
+                }
+            }))
+            .unwrap();
+        assert!(reader.select_tool_pair(&result.id, 0).is_err());
+        assert_eq!(sources.result_shape().unwrap(), Some((false, 0)));
+        assert_eq!(sources.read(PairDetail::Full).unwrap().call.source, source);
         cost
     };
     let short = measure(1);
