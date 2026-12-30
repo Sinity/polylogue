@@ -96,10 +96,17 @@ fn calls(sha: &str, mut ask: impl FnMut(&Value) -> Result<Value, String>) -> Res
         if !matches!(reply["outcome"].as_str(), Some("ok" | "empty"))
             || !rows["incomplete"].as_array().is_some_and(Vec::is_empty)
         {
-            return Err(format!(
-                "no complete tool-call answer for {sha}: {}",
-                reply["error"]["code"]
-            ));
+            let reason = reply["error"]["code"]
+                .as_str()
+                .or_else(|| reply["missing"][0]["kind"].as_str())
+                .or_else(|| rows["incomplete"][0].as_str())
+                .or_else(|| rows["incomplete"][0]["kind"].as_str())
+                .or_else(|| match reply["outcome"].as_str() {
+                    Some("ok" | "empty") | None => None,
+                    other => other,
+                })
+                .unwrap_or("invalid completeness evidence");
+            return Err(format!("no complete tool-call answer for {sha}: {reason}"));
         }
         for row in rows["rows"].as_array().ok_or("missing tool-call rows")? {
             if !row["head_commits"]
