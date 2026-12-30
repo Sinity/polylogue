@@ -462,6 +462,39 @@ fn import_job_report(host: &BrowserHost, id: &str, by: &str, body: Value) -> Rep
 }
 
 #[test]
+fn status_names_extension_version_mismatch_and_its_problems() {
+    let w = test_daemon::start("x");
+    let host = host(&w);
+    let mut observation: Value = serde_json::from_slice(&capture("c1", "first")).unwrap();
+    observation["provenance"]["extension_version"] = json!("1.2");
+    let stored = store_capture(&host, &serde_json::to_vec(&observation).unwrap()).unwrap();
+    assert_eq!(stored["capture_version"], "1.2");
+    let poll = |installed: &str, version: Value, problems: Value| {
+        call(
+            &host,
+            "internal import claim",
+            json!({
+                "by": "profile", "installed_version": installed,
+                "capture_version": version, "problems": problems
+            }),
+        )
+        .unwrap();
+        let reply = test_daemon::Call::new("status", json!({})).answer(&w.daemon);
+        reply.value().unwrap()["extensions"]["profile"].clone()
+    };
+    let problems = json!([{"at":"2026-03-01T10:00:00Z","text":"File delivery interrupted"}]);
+    let old = poll("2.0", stored["capture_version"].clone(), problems.clone());
+    assert_eq!(old["installed_version"], "2.0");
+    assert_eq!(old["capture_version"], "1.2");
+    assert_eq!(old["version_mismatch"], true);
+    assert_eq!(old["problems"], problems);
+    let current = poll("2.0", json!("2.0"), json!([]));
+    assert_eq!(current["version_mismatch"], false);
+    assert_eq!(current["problems"], json!([]));
+    assert!(poll("2.0", Value::Null, json!([]))["version_mismatch"].is_null());
+}
+
+#[test]
 fn a_import_job_runs_through_the_daemon_and_survives_an_extension_restart() {
     let w = test_daemon::start("x");
     let host = host(&w);

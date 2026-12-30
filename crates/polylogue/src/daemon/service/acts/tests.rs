@@ -1823,7 +1823,7 @@ fn a_failed_resume_is_recorded_when_the_sender_has_disconnected() {
 }
 
 #[test]
-fn preparing_an_index_leaves_the_queued_resume_for_the_serving_daemon() {
+fn a_catch_up_without_requests_leaves_the_queued_resume_to_the_serving_daemon() {
     use crate::daemon::server::{DaemonRun, serve};
     let mut d = test_daemon::start_with_clock("pending", at("2026-03-01T10:05:00Z"));
     queued_for_resume(&d, "queued");
@@ -1842,7 +1842,6 @@ fn preparing_an_index_leaves_the_queued_resume_for_the_serving_daemon() {
             &startup,
             DaemonRun {
                 while_used: None,
-                prepared_index: None,
                 captures: false,
                 lifetime: polylogue_engine::Lifetime::UntilIdle,
             },
@@ -2233,8 +2232,8 @@ fn scoped_send_expires_or_is_revoked_while_accepting_the_delivery() {
 /// A send during a recompute of the live tables to a session running by
 /// its hook events, idle in its transcript past the live window, resumes
 /// nothing: its emptied facts say neither that it stopped nor that it has a
-/// hook, so it is `not_sent:session_unsettled`, and `resume` refuses it the
-/// same way (session-control.md, send and resume).
+/// hook, so the message is held and `resume` is refused. Its next hook takes
+/// the message (session-control.md, send and resume).
 #[test]
 fn a_send_during_a_live_recompute_resumes_no_running_session() {
     use polylogue_model::live::LiveState;
@@ -2278,10 +2277,7 @@ fn a_send_during_a_live_recompute_resumes_no_running_session() {
     let pause = recompute_live(&d);
     assert_eq!(state().unwrap().view.state, LiveState::Ended);
     assert_eq!(scoped("session:claude-code:s1"), "session_unsettled");
-    assert_eq!(
-        send_to_s1(&d, "send-during-recompute"),
-        (None, Some(NotSentReason::SessionUnsettled))
-    );
+    assert_eq!(send_to_s1(&d, "send-during-recompute"), (None, None));
     let refused = super::refuse_running_resume(&d.daemon, &s1()).unwrap_err();
     assert!(
         refused.error.message.starts_with("session_unsettled: "),
@@ -2292,14 +2288,23 @@ fn a_send_during_a_live_recompute_resumes_no_running_session() {
     d.wait_for(|status| status["pending_writes"]["delivery_outcomes"] == 0);
     let reader = d.daemon.reads.reader().unwrap();
     let (row, _) = reader.delivery("send-during-recompute-0").unwrap().unwrap();
-    assert_eq!(row.events, ["not_sent"]);
+    assert!(
+        row.events.iter().all(|event| event == "routed"),
+        "{:?}",
+        row.events
+    );
+    drop(reader);
+    until(&d, || state().unwrap().view.state == LiveState::Working);
+    super::finish_ended(&d.daemon, now, false);
+    assert_eq!(claim_ids(&d), ["send-during-recompute-0"]);
 }
 
 /// A session of a harness that records no live events is stopped by its
 /// transcript's growth once its summary is computed: a send resumes it once
 /// the growth is older than the live window. While its summary waits to be
 /// computed again (here after its transcript grew, still past the window),
-/// the same session is not resumed (session-control.md, send).
+/// a message to it is held, and then takes the same route as the first
+/// (session-control.md, send). One to several sessions resumes none.
 #[test]
 fn a_session_without_live_events_is_resumed_only_on_settled_state() {
     use polylogue_model::live::LiveState;
@@ -2344,11 +2349,215 @@ fn a_session_without_live_events_is_resumed_only_on_settled_state() {
             .unwrap()
             .is_some_and(|s| s.summary_pending)
     });
-    assert_eq!(
-        send_to_s1(&d, "send-pending"),
-        (None, Some(NotSentReason::SessionUnsettled))
-    );
+    assert_eq!(send_to_s1(&d, "send-pending"), (None, None));
+    send_text(
+        &d,
+        &invocation(&d),
+        "send-live",
+        "claude-code:s1",
+        "only if it runs",
+        true,
+    )
+    .unwrap();
+    super::finish_ended(&d.daemon, now, false);
+    assert_eq!(outcomes(&d, "send-pending-0"), ["routed"]);
     pause.release();
+    until(&d, || {
+        super::finish_ended(&d.daemon, now, false);
+        ["send-pending-0", "send-live-0"]
+            .iter()
+            .all(|id| outcomes(&d, id).iter().any(|event| event == "not_sent"))
+    });
+    let reason = |id: &str| {
+        let archive = d.daemon.writer();
+        let record = archive.archive().delivery(id).unwrap().unwrap();
+        record.deciding_event().unwrap().facts.reason.clone()
+    };
+    assert_eq!(
+        reason("send-pending-0"),
+        Some(NotSentReason::DirectoryUnknown)
+    );
+    assert_eq!(
+        reason("send-live-0"),
+        Some(NotSentReason::SessionNotLive {
+            state: LiveState::Ended
+        })
+    );
+}
+
+/// `s1` while its summary waits to be computed, so that whether it runs is
+/// not settled; released, it is a session that ended long ago.
+fn unsettled(name: &str) -> (test_daemon::TestDaemon, polylogue_store::fault::Pause, i64) {
+    let d = test_daemon::start_with_clock(name, at("2026-03-01T10:20:00Z"));
+    let now = d.daemon.clock.now_ms();
+    let pause = d.daemon.writer().pause_summary_for_test();
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(d.home.join(".claude/projects/-p/s1.jsonl"))
+        .and_then(|mut file| {
+            use std::io::Write as _;
+            file.write_all(polylogue_testkit::claude_assistant("a1", "s1", "noted").as_bytes())
+        })
+        .unwrap();
+    until(&d, || pending_summary(&d, now));
+    (d, pause, now)
+}
+
+fn pending_summary(d: &test_daemon::TestDaemon, now: i64) -> bool {
+    let reader = d.daemon.reads.reader().unwrap();
+    reader
+        .live_state("claude-code:s1", now)
+        .unwrap()
+        .is_some_and(|s| s.summary_pending)
+}
+
+fn settle(d: &test_daemon::TestDaemon, pause: polylogue_store::fault::Pause, now: i64) {
+    pause.release();
+    until(d, || {
+        !pending_summary(d, now) && super::session_state(&d.daemon, &s1(), now).unwrap().settled
+    });
+}
+
+fn not_sent_reason(d: &test_daemon::TestDaemon, id: &str) -> Option<NotSentReason> {
+    let writer = d.daemon.writer();
+    let record = writer.archive().delivery(id).unwrap().unwrap();
+    record.deciding_event()?.facts.reason.clone()
+}
+
+/// The state can settle between the look at a held message and the look at
+/// its session: the message then waits for the next pass and is not closed
+/// with the session.
+#[test]
+fn a_message_still_held_is_not_closed_with_its_session() {
+    use polylogue_store::fault::{self, Action};
+    let (d, pause, now) = unsettled("held and stopped");
+    assert_eq!(send_to_s1(&d, "held"), (None, None));
+    // Every pass until the point is cleared leaves the message held.
+    fault::arm("held.route", "", Action::Fail, 0, u32::MAX);
+    settle(&d, pause, now);
+    super::finish_ended(&d.daemon, now, false);
+    assert_eq!(outcomes(&d, "held-0"), ["routed"]);
+    assert!(crate::mailbox::raised(d.daemon.acts.mail(), &s1()));
+    fault::clear();
+    until(&d, || {
+        super::finish_ended(&d.daemon, now, false);
+        not_sent_reason(&d, "held-0").is_some()
+    });
+    // It took the route of a send to an ended session.
+    assert_eq!(
+        not_sent_reason(&d, "held-0"),
+        Some(NotSentReason::DirectoryUnknown)
+    );
+}
+
+/// A sender that may wake the session but not resume it reaches it through
+/// its inbox, and one that may do neither only through a hook, which this
+/// session does not have.
+#[test]
+fn a_held_message_goes_as_far_as_its_sender_may() {
+    let (d, pause, now) = unsettled("held for an inbox");
+    let refused = invocation(&d).with_wake(Wake::Refused("remote caller".into()));
+    let operator = invocation(&d);
+    for (request, by, live) in [("live", &operator, true), ("remote", &refused, false)] {
+        let row = sent_row(send_text(&d, by, request, "claude-code:s1", request, live));
+        assert_eq!(row["outcome"], "prepared", "{row}");
+    }
+    let (_dir, received) = inbox_fixture(&d);
+    super::finish_ended(&d.daemon, now, false);
+    let line = received
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    assert!(line.contains("live-0"), "{line}");
+    assert_eq!(outcome(&d, "live-0"), "unknown");
+    until(&d, || not_sent_reason(&d, "remote-0").is_some());
+    assert!(matches!(
+        not_sent_reason(&d, "remote-0"),
+        Some(NotSentReason::Unsupported { .. })
+    ));
+    assert!(received.try_recv().is_err());
+    settle(&d, pause, now);
+}
+
+/// A repeat of the request says that the message waits, also once it has its
+/// route to the session's hook.
+#[test]
+fn a_repeated_send_says_that_its_message_waits() {
+    let (d, pause, now) = unsettled("held and repeated");
+    let refused = invocation(&d).with_wake(Wake::Refused("remote caller".into()));
+    let send = || {
+        sent_row(send_text(
+            &d,
+            &refused,
+            "again",
+            "claude-code:s1",
+            "hello",
+            false,
+        ))
+    };
+    assert_eq!(send()["outcome"], "prepared");
+    assert_eq!(send()["outcome"], "prepared");
+    consume(
+        &d.daemon,
+        &invocation(&d),
+        "route",
+        &s1(),
+        Mailbox::Route {
+            id: "again-0".into(),
+            channel: Channel::Hook,
+        },
+    )
+    .unwrap();
+    let row = send();
+    assert_eq!(
+        (&row["outcome"], &row["channel"]),
+        (&json!("prepared"), &json!("hook")),
+        "{row}"
+    );
+    settle(&d, pause, now);
+}
+
+/// The hook takes a held message while its route is decided: the route then
+/// changes nothing, and the message goes nowhere else.
+#[test]
+fn a_hook_that_takes_a_held_message_first_keeps_it() {
+    use polylogue_store::fault::{self, Action};
+    let (d, pause, now) = unsettled("held and taken");
+    assert_eq!(send_to_s1(&d, "taken"), (None, None));
+    let (_dir, received) = inbox_fixture(&d);
+    fault::arm("held.route", "taken-0", Action::Hold, 0, u32::MAX);
+    std::thread::scope(|scope| {
+        let pass = scope.spawn(|| super::finish_ended(&d.daemon, now, false));
+        fault::wait_held();
+        assert_eq!(claim_ids(&d), ["taken-0"]);
+        fault::release();
+        pass.join().unwrap();
+    });
+    let events = outcomes(&d, "taken-0");
+    assert!(
+        events.iter().filter(|event| *event == "routed").count() == 1,
+        "{events:?}"
+    );
+    assert!(received.try_recv().is_err(), "it reached the inbox too");
+    settle(&d, pause, now);
+}
+
+/// A message is held for an hour. Later it would reach a session its sender
+/// did not have in mind.
+#[test]
+fn a_message_is_not_held_for_longer_than_an_hour() {
+    let (d, pause, now) = unsettled("held too long");
+    assert_eq!(send_to_s1(&d, "old"), (None, None));
+    super::finish_ended(&d.daemon, now + super::send::HOLD_MS - 1, false);
+    assert_eq!(outcomes(&d, "old-0"), ["routed"]);
+    super::finish_ended(&d.daemon, now + super::send::HOLD_MS, false);
+    assert_eq!(
+        not_sent_reason(&d, "old-0"),
+        Some(NotSentReason::SessionUnsettled)
+    );
+    let row = send_as(&d, "old", "claude-code:s1", "rebase").unwrap();
+    let note = row["deliveries"][0]["note"].as_str().unwrap().to_owned();
+    assert!(note.starts_with("held for an hour"), "{note}");
+    settle(&d, pause, now);
 }
 
 /// A role's instance running by its hook events stays its running instance
@@ -2511,12 +2720,9 @@ fn acts_wait_while_the_index_is_behind_whatever_the_cached_status_says() {
     // The archive does not hold it yet, which is not to say it is missing.
     let missing = send_as(&d, "to-s2", "claude-code:s2", "hello").unwrap();
     let report = &missing["deliveries"][0];
-    assert_eq!(report["reason"]["kind"], "session_unsettled");
+    assert_eq!(report["outcome"], "prepared", "{report}");
     assert!(
-        report["note"]
-            .as_str()
-            .unwrap()
-            .contains("No eligible inbox"),
+        report["note"].as_str().unwrap().starts_with("held "),
         "{report}"
     );
     assert_eq!(queued(&d.daemon, &s2, None, 0), QueuedRun::Wait);

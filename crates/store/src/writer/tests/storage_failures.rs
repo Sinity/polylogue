@@ -95,9 +95,9 @@ fn assert_no_os_cause(line: &str) {
 
 #[test]
 fn a_page_limit_fails_the_composition_at_the_limit() {
-    let mut fixture = filled(WriterArchive::preparing());
+    let mut fixture = filled(WriterArchive::unread());
     crate::writer::HOLD_INDEX_SIZE.store(true, std::sync::atomic::Ordering::Relaxed);
-    fixture.restart_preparing();
+    fixture.restart_unread();
 
     let failure = end_fill(&fixture);
     assert_eq!(failure.subject, "index start: composition");
@@ -124,7 +124,7 @@ fn a_full_temporary_directory_fails_the_end_of_an_unread_fill_below_the_limit() 
     assert_eq!(spill, rusqlite::ffi::SQLITE_OK);
     install_diagnosis();
     vfs::install();
-    let fixture = filled(WriterArchive::preparing());
+    let fixture = filled(WriterArchive::unread());
     vfs::fail(vfs::Role::Temporary, vfs::Fails::Write);
 
     let failure = end_fill(&fixture);

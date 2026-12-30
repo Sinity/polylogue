@@ -192,7 +192,7 @@ impl CollectorArchive {
             // the writer published after its sync is on disk, and only that
             // may release the spool's copy, the one other copy of the bytes.
             let durable = self.writer.archive().committed_position().inputs;
-            let reader = self.reads.reader().map_err(|e| keep(e.into()))?;
+            let reader = self.reads.background_reader().map_err(|e| keep(e.into()))?;
             let known = reader
                 .known_watched_input_at(&self.machine, path.as_os_str().as_encoded_bytes())
                 .map_err(|e| keep(e.into()))?;

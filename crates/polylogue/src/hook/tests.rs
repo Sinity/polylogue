@@ -967,7 +967,7 @@ fn gemini_hooks_use_the_documented_events_and_millisecond_timeouts() {
         once["hooks"]["SessionStart"][0]["hooks"][0]["timeout"],
         10000
     );
-    assert_eq!(once["hooks"]["BeforeTool"][0]["hooks"][0]["timeout"], 2000);
+    assert_eq!(once["hooks"]["BeforeTool"][0]["hooks"][0]["timeout"], 5000);
     assert_eq!(
         once["hooks"]["BeforeAgent"][1]["hooks"][0]["command"],
         "polylogue internal hook BeforeAgent --harness gemini-cli"

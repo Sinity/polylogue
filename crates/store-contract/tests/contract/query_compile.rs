@@ -2,6 +2,7 @@
 
 use polylogue_model::{Block, Message, Role, Session, SessionId, SessionKind, ToolOutcome};
 use polylogue_query::QueryError;
+use polylogue_store::SqlValue;
 use polylogue_store::fixture::query_archives::written;
 use polylogue_store::fixture::writer::{
     WriterArchive, hook_event, message_in, prompt_in, result_block, shell_block,
@@ -250,7 +251,7 @@ fn every_stored_value_can_be_queried() {
         for name in *names {
             let program = c(&format!("{query}{name}"));
             assert!(
-                program.params.contains(&Param::Text((*name).into())),
+                program.params.contains(&SqlValue::Text((*name).into())),
                 "{query}{name} does not bind its value"
             );
         }
@@ -297,11 +298,7 @@ mod documents;
 /// (docs/interfaces.md, the selection word).
 #[test]
 fn a_bare_unbuilt_unit_name_is_refused_and_a_quoted_one_searched() {
-    for (text, unit) in [
-        ("pastes", "pastes"),
-        ("commits since:1d", "commits"),
-        ("attachments | count", "attachments"),
-    ] {
+    for (text, unit) in [("pastes", "pastes"), ("commits since:1d", "commits")] {
         match compile(text, &opts()) {
             Err(QueryError::UnbuiltUnit { unit: refused, .. }) => assert_eq!(refused, unit),
             other => panic!("{text}: expected the unbuilt unit, got {other:?}"),
@@ -317,6 +314,8 @@ fn a_bare_unbuilt_unit_name_is_refused_and_a_quoted_one_searched() {
         "\"pastes\"",
         "sessions where \"pastes\"",
         "  prices",
+        "attachments | count",
+        "attachments where supplied_by:model",
         "prices where name:claude-opus-4-1",
         "pasteboard",
         "since:1d pastes",
@@ -327,26 +326,12 @@ fn a_bare_unbuilt_unit_name_is_refused_and_a_quoted_one_searched() {
 
 #[test]
 fn a_unit_without_a_producer_is_an_unknown_unit() {
-    // docs/query.md marks these units not built; the catalog has only the
-    // units the build produces, so each is the ordinary unknown-unit error.
-    // (A bare leading word before `|` is a search of sessions, so the unit
-    // is named with `where`.)
-    for (text, unit) in [
-        ("pastes where hash:abc", "pastes"),
-        ("attachments where supplied_by:model", "attachments"),
-    ] {
-        let error = compile(text, &opts()).unwrap_err();
-        assert!(
-            !matches!(error, QueryError::NotBuilt { .. }),
-            "{text}: {error:?}"
-        );
-        assert!(
-            error
-                .to_string()
-                .contains(&format!("`{unit}` is not a unit")),
-            "{text}: {error}"
-        );
-    }
+    let error = compile("pastes where hash:abc", &opts()).unwrap_err();
+    assert!(!matches!(error, QueryError::NotBuilt { .. }));
+    assert!(
+        error.to_string().contains("`pastes` is not a unit"),
+        "{error}"
+    );
     // A misspelt built unit is corrected from the units that exist.
     let error = compile("sesions", &opts()).unwrap_err();
     assert_eq!(error.suggestion(), Some("sessions"));
@@ -577,7 +562,7 @@ fn kept_references_use_query_literals_without_splitting_their_ids() {
         program
             .params
             .iter()
-            .any(|p| matches!(p,Param::Text(value) if value==id))
+            .any(|p| matches!(p, SqlValue::Text(value) if value == id))
     );
     assert!(statements(&program).contains("j.part='rows'"));
     assert!(!statements(&program).contains("j.part='matches'"));
@@ -707,10 +692,9 @@ fn definition_metadata_uses_binding_visitor_and_preserves_quoted_dollars() {
     )
     .unwrap();
     assert!(
-        program
-            .params
-            .iter()
-            .any(|parameter| matches!(parameter, Param::Text(value) if value.contains("$literal")))
+        program.params.iter().any(
+            |parameter| matches!(parameter, SqlValue::Text(value) if value.contains("$literal"))
+        )
     );
 }
 

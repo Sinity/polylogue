@@ -431,13 +431,7 @@ impl FileWork {
             }
             let length = source.length - next.from;
             let bytes = source.bytes(next.from);
-            match self.file.named {
-                Named::Provider(_) => context.archive.prepare_append(bytes, Some(length)),
-                Named::Location { .. } => context
-                    .archive
-                    .prepare_expected(bytes, length)
-                    .map(PreparedBody::from),
-            }
+            context.archive.prepare_append(bytes, Some(length))
         })?;
         source.check()?;
         let length = next.from + body.len();
@@ -561,17 +555,9 @@ impl FileWork {
             // Another copy of the input can have stored more of it since.
             && (head.chain, head.length) == (end.chain, known)
             && (1..source.length).contains(&head.length)
-            && self.compare_tail(context, source, chain)?
+            && let Some(held) = self.compare_tail(context, source, chain)?
         {
-            let after_newline =
-                if self.file.framing == Framing::Stream && self.file.references.is_some() {
-                    let (after, read) = source.after_last_newline(head.length)?;
-                    self.times.prefix_bytes += read;
-                    Some(after)
-                } else {
-                    None
-                };
-            return Ok(Held::Beginning { after_newline });
+            return Ok(held);
         }
         self.file.end_only = None;
         let (compared, document) = match self.file.named {
@@ -626,7 +612,7 @@ impl FileWork {
         context: &pool::Context,
         source: &Source,
         chain: &StoredChain,
-    ) -> Result<bool, EngineError> {
+    ) -> Result<Option<Held>, EngineError> {
         let length = chain.length.min(read::OWNED_APPEND_TAIL_BYTES);
         let from = chain.length - length;
         let mut stored = Vec::new();
@@ -635,7 +621,7 @@ impl FileWork {
             .map_err(std::io::Error::other)
             .and_then(|mut tail| tail.read_to_end(&mut stored));
         if read.is_err() || stored.len() as u64 != length {
-            return Ok(false);
+            return Ok(None);
         }
         let mut now = Vec::new();
         source.bytes(from).take(length).read_to_end(&mut now)?;
@@ -643,7 +629,24 @@ impl FileWork {
         if matches!(self.file.named, Named::Provider(_)) {
             self.times.provider_prefix_bytes += length;
         }
-        Ok(now == stored)
+        if now != stored {
+            return Ok(None);
+        }
+        // A complete last record normally ends inside the bytes already
+        // compared. Only a longer partial record needs an earlier read.
+        let after_newline =
+            if self.file.framing == Framing::Stream && self.file.references.is_some() {
+                Some(if let Some(last) = now.iter().rposition(|&b| b == b'\n') {
+                    from + last as u64 + 1
+                } else {
+                    let (after, read) = source.after_last_newline(from)?;
+                    self.times.prefix_bytes += read;
+                    after
+                })
+            } else {
+                None
+            };
+        Ok(Some(Held::Beginning { after_newline }))
     }
 
     /// The compressed file as the container of its decoded bytes, by its

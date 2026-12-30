@@ -211,6 +211,17 @@ macro_rules! polylogue_field_declarations {
             LinksUntil = sp(Links,"until","Time of this row") => Rule::NONE.custom(custom::until),
             LinksMonthDay = f(Links,"month_day",Match,MONTH_DAY_HELP)
                 => Rule::NONE.sql("pl_month_day({r}a.created_at)"),
+            SourcesName = f(Sources,"name",Match,"the capture origin") => Rule::NONE.sql("{r}.name"),
+            SourcesState = f(Sources,"state",Match,"capturing, quiet, unavailable, stalled or degraded") => Rule::NONE.sql_clock(super::units::source_state),
+            SourcesReason = f(Sources,"reason",Match,"what prevents or limits capture") => Rule::NONE.sql_clock(super::units::source_reason),
+            SourcesFailed = f(Sources,"failed",Number,"files whose last parse failed or that could not be stored") => Rule::NONE.sql("{r}.failed"),
+            SourcesFiles = f(Sources,"files",Number,"stored revision chains") => Rule::NONE.sql("{r}.files"),
+            SourcesBytes = f(Sources,"bytes",Number,"bytes in stored chains") => Rule::NONE.sql("{r}.bytes"),
+            SourcesNewest = f(Sources,"newest",Time,"latest admitted observation, to the minute") => Rule::NONE.sql("{r}.newest"),
+            SourcesSessions = f(Sources,"sessions",Number,"sessions with transcripts") => Rule::NONE.sql("{r}.sessions"),
+            SourcesNewestActive = f(Sources,"newest_active",Time,"latest activity in a transcript") => Rule::NONE.sql("{r}.newest_active"),
+            SourcesUnrecognized = f(Sources,"unrecognized",Number,"unrecognized files in the latest walks of these roots") => Rule::NONE.sql("{r}.unrecognized"),
+            SourcesRoots = f(Sources,"roots",Match,"last discovery by root and machine, including watch failures") => Rule::NONE.sql("{r}.roots"),
             PricesName = f(Prices,"name",Match,"the catalog model name") => Rule::NONE.sql("{r}.name"),
             PricesEffective = f(Prices,"effective",Match,"first day at this price, absent for a timeless rate") => Rule::NONE.sql("{r}.effective"),
             PricesSource = f(Prices,"source",Match,"builtin or prices.toml") => Rule::NONE.sql("{r}.source"),
@@ -511,7 +522,7 @@ macro_rules! polylogue_field_declarations {
                 => Rule::NONE.sql("{s}.kind"),
             SessionsTitle = f(Sessions, "title", Substring, "the displayed title")
                 => Rule::NONE.sql_fn(sessions_title),
-            SessionsRepo = sp(Sessions, "repo", "the repository: name, owner/name or URL")
+            SessionsRepo = sp(Sessions, "repo", "the repository: name, owner/name or URL").scalar()
                 => Rule::NONE.custom(custom::repo).sql_fn(|a| places::session(&a.s, "repo")),
             SessionsRepoBasis = v(
                     Sessions,
@@ -547,6 +558,7 @@ macro_rules! polylogue_field_declarations {
                     "cwd",
                     "working directory, and the directories below it",
                 )
+                .scalar()
                 => Rule::NONE.custom(custom::cwd).sql("{s}.cwd"),
             // Gone: an export that lists every conversation of the session's account
             // (one input, or every input of its import) holds messages newer than the
@@ -674,7 +686,7 @@ macro_rules! polylogue_field_declarations {
                     "Claude Code or the originating client named by this Codex thread, unknown without consistent evidence",
                 )
                 => Rule::NONE.sql("{s}.harness"),
-            SessionsModel = sp(Sessions, "model", "a model that wrote at least one message")
+            SessionsModel = sp(Sessions, "model", "a model that wrote at least one message").scalar()
                 => Rule::NONE.custom(custom::model).sql(
                         "(SELECT x.model FROM message x WHERE x.session_pk = {s}.pk AND x.model IS NOT NULL GROUP BY x.model ORDER BY count(*) DESC LIMIT 1)",
                     ),
@@ -683,12 +695,14 @@ macro_rules! polylogue_field_declarations {
                     "project",
                     "a project it worked in: a repository or directory name, or a path",
                 )
+                .scalar()
                 => Rule::NONE.custom(custom::project).sql_fn(|a| places::session(&a.s, "project")),
             SessionsStartedIn = sp(
                     Sessions,
                     "started_in",
                     "the project its tree's root session started in",
                 )
+                .scalar()
                 => Rule::NONE.custom(custom::started_in).sql_fn(|a| places::started_in(&a.s)),
             SessionsTag = sp(
                     Sessions,
@@ -963,6 +977,7 @@ macro_rules! polylogue_field_declarations {
                     "worked_in",
                     "for model responses: the project worked on; several share one response",
                 )
+                .scalar()
                 => Rule::NONE.custom(custom::worked_in).sql_fn(|a| places::response(&a.m, &a.s)),
             MessagesWorkBasis = v(
                     Messages,
@@ -977,6 +992,7 @@ macro_rules! polylogue_field_declarations {
                     "started_in",
                     "the project its session's tree started in",
                 )
+                .scalar()
                 => Rule::NONE.custom(custom::started_in).sql_fn(|a| places::started_in(&a.s)),
             MessagesAt = f(Messages, "at", Time, "provider time") => Rule::NONE.sql("{m}.at"),
             MessagesFirstSeen = f(
@@ -1082,6 +1098,49 @@ macro_rules! polylogue_field_declarations {
                     "before the instant or through the logical day",
                 )
                 => Rule::NONE.custom(custom::until),
+            AttachmentsMessage = f(Attachments, "message", Prefix, "the message holding the attachment").reference(Messages)
+                => Rule::NONE.sql("{m}.id"),
+            AttachmentsBlock = f(Attachments, "block", Number, "original block position")
+                => Rule::NONE.sql("json_extract({r}.value,'$.block')"),
+            AttachmentsPosition = f(Attachments, "position", Number, "attachment position within its block")
+                => Rule::NONE.sql("{r}.key"),
+            AttachmentsName = f(Attachments, "name", Substring, "file name as recorded")
+                => Rule::NONE.sql("json_extract({r}.value,'$.name')"),
+            AttachmentsMediaType = f(Attachments, "media_type", Match, "recorded media type")
+                => Rule::NONE.sql("json_extract({r}.value,'$.media_type')"),
+            AttachmentsSize = f(Attachments, "size", Number, "stored length or stated byte count when known")
+                => Rule::NONE.sql("json_extract({r}.value,'$.size')"),
+            AttachmentsAvailability = v(Attachments, "availability", &["present", "unavailable", "failed"], "whether this read can open the attachment")
+                => Rule::NONE.sql("json_extract({r}.value,'$.availability')"),
+            AttachmentsSupplier = v(Attachments, "supplied_by", &["operator", "model", "tool"], "who supplied the file")
+                => Rule::NONE.sql(ATTACHMENT_SUPPLIER),
+            AttachmentsReason = f(Attachments, "reason", Substring, "why the file cannot be opened")
+                => Rule::NONE.sql("json_extract({r}.value,'$.reason')"),
+            AttachmentsBlob = f(Attachments, "blob", Prefix, "the body hash named by the source")
+                => Rule::NONE.sql("json_extract({r}.value,'$.blob')"),
+            AttachmentsStatedSize = f(Attachments, "stated_size", Number, "size stated when the stored length differs or the named body is missing")
+                => Rule::NONE.sql("json_extract({r}.value,'$.stated_size')"),
+            AttachmentsSourceId = f(Attachments, "source_id", Match, "file identifier from the provider")
+                => Rule::NONE.sql("json_extract({r}.value,'$.source_id')"),
+            AttachmentsAt = f(Attachments, "at", Time, "the message time")
+                => Rule::NONE.sql("{m}.at"),
+            AttachmentsDuplicate = f(Attachments, "duplicate", Bool, "its message is duplicated in another input")
+                => Rule::NONE.sql("({m}.duplicate_of IS NOT NULL)"),
+            AttachmentsActive = f(Attachments, "active", Bool, "its message is on the active path")
+                => Rule::NONE.sql("{m}.on_active_path"),
+            AttachmentsMonthDay = f(Attachments, "month_day", Match, MONTH_DAY_HELP)
+                => Rule::NONE.sql("pl_month_day({m}.at)"),
+            AttachmentsAtTimeQuality = v(Attachments, "at.time_quality", &TIME_QUALITIES, SOURCE_TIME_QUALITY_HELP)
+                => Rule::NONE.time_attribute(Attachments, "at", TimeAttribute::Quality),
+            AttachmentsAtPrecision = v(Attachments, "at.precision", &TIME_PRECISIONS, SOURCE_TIME_PRECISION_HELP)
+                => Rule::NONE.time_attribute(Attachments, "at", TimeAttribute::Precision),
+            AttachmentsTimeQuality = v(Attachments, "time_quality", &TIME_QUALITIES, SOURCE_TIME_QUALITY_HELP)
+                => Rule::NONE.time_attribute(Attachments, "at", TimeAttribute::Quality),
+            AttachmentsPrecision = v(Attachments, "precision", &TIME_PRECISIONS, SOURCE_TIME_PRECISION_HELP)
+                => Rule::NONE.time_attribute(Attachments, "at", TimeAttribute::Precision),
+            AttachmentsSince = sp(Attachments, "since", "at or after the time") => Rule::NONE.custom(custom::since),
+            AttachmentsUntil = sp(Attachments, "until", "before the instant or through the logical day") => Rule::NONE.custom(custom::until),
+            AttachmentsSeenBy = sp(Attachments, "seen_by", "its message first seen by the time") => Rule::NONE.custom(custom::seen_by),
             ToolCallsId = f(ToolCalls, "id", Special, "the call as a reference").reference_argument()
                 => Rule::NONE.sql("pl_reference('tool',{s}.id,{t}.call_id)").custom(custom::tool_call_id),
             ToolCallsMessage = f(
@@ -1098,6 +1157,7 @@ macro_rules! polylogue_field_declarations {
                     "mcp_server",
                     "for MCP tools, the server part of the name",
                 )
+                .scalar()
                 => Rule::NONE.custom(custom::mcp_server).sql_fn(|a| mcp_server_name(&format!("{}.tool", a.t))),
             ToolCallsAction = v(
                     ToolCalls,
@@ -1106,7 +1166,7 @@ macro_rules! polylogue_field_declarations {
                     "shell, file_read, file_write, file_edit, search, web, …",
                 )
                 => Rule::NONE.sql("{t}.action"),
-            ToolCallsCommand = sp(ToolCalls, "command", "the shell command (substring)")
+            ToolCallsCommand = sp(ToolCalls, "command", "the shell command (substring)").scalar()
                 => Rule::NONE.custom(custom::tool_call_text).sql("{t}.command"),
             ToolCallsCommandNorm = f(
                     ToolCalls,
@@ -1123,18 +1183,21 @@ macro_rules! polylogue_field_declarations {
                     "path",
                     "a file path in the arguments (substring)",
                 )
+                .scalar()
                 => Rule::NONE.custom(custom::tool_call_text).sql("{t}.path"),
             ToolCallsRepo = sp(
                     ToolCalls,
                     "repo",
                     "a repository the call names, else its response's: name, owner/name or URL",
                 )
+                .scalar()
                 => Rule::NONE.custom(custom::repo).sql_fn(|a| places::call(&a.t, &a.m, &a.s, "repo")),
             ToolCallsProject = sp(
                     ToolCalls,
                     "project",
                     "a project the call names, else its response's",
                 )
+                .scalar()
                 => Rule::NONE.custom(custom::project).sql_fn(|a| places::call(&a.t, &a.m, &a.s, "project")),
             ToolCallsOutcome = v(
                     ToolCalls,

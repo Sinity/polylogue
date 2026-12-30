@@ -70,7 +70,7 @@ pub enum Selection {
 pub struct ReadyIndex {
     files: Arc<IndexFiles>,
     checked: IndexState,
-    selection: Option<PathBuf>,
+    selection: PathBuf,
     replayed: Position,
 }
 
@@ -95,6 +95,18 @@ pub(crate) struct IndexFiles {
 }
 
 impl IndexFiles {
+    /// Keep the source generation pinned, but never look up a transient
+    /// composition's row numbers in the installed index's caches.
+    pub(crate) fn isolated(&self) -> Result<Arc<Self>> {
+        Ok(Arc::new(Self {
+            path: self.path.clone(),
+            identity: self.identity,
+            summaries: Default::default(),
+            resident: Default::default(),
+            _pin: self._pin.try_clone()?,
+        }))
+    }
+
     /// Makes the built index, its text entries and content synced before
     /// changing the selector. A SQLite checkpoint may be copying a WAL into
     /// its database, so sync both files and let SQLite order that copy.
@@ -303,12 +315,7 @@ impl Archive {
         }
         crate::search::files::verify_identity(&index)?;
         files.sync(&index)?;
-        let already_selected = file_identity(&self.index_db())? == Some(files.identity);
-        let selection = if already_selected {
-            None
-        } else {
-            Some(prepare_selector(&self.paths, &files.path)?)
-        };
+        let selection = prepare_selector(&self.paths, &files.path)?;
         Ok(Some(ReadyIndex {
             files,
             checked,
@@ -337,21 +344,14 @@ impl Archive {
             replayed,
             ..
         } = ready;
-        let selected = select(
-            self,
-            selection.as_deref(),
-            false,
-            Some(replayed),
-            parent,
-            || {
-                {
-                    let mut state = self.state.index.inner.locked();
-                    state.files = Some(checked);
-                    state.prepared_index = None;
-                }
-                on_selected();
-            },
-        )?;
+        let selected = select(self, &selection, false, Some(replayed), parent, || {
+            {
+                let mut state = self.state.index.inner.locked();
+                state.files = Some(checked);
+                state.prepared_index = None;
+            }
+            on_selected();
+        })?;
         Ok(if selected {
             Selection::Selected(
                 finish_selection(&self.paths)
@@ -454,50 +454,6 @@ impl Archive {
 pub struct IndexStatus {
     #[serde(flatten)]
     pub files: IndexState,
-}
-
-/// The checked files of a prepared index. Its pin keeps them available
-/// through startup replay and publication.
-pub struct PreparedReplacement(pub(crate) Arc<IndexFiles>);
-
-/// Checks an index built by this release against the archive. The archive
-/// writer lock excludes another publisher. The old selection is untouched.
-pub(super) fn open_prepared(
-    archive: &Archive,
-    directory: &std::ffi::OsStr,
-) -> Result<PreparedReplacement> {
-    let paths = &archive.paths;
-    let root = paths.index_dir().canonicalize()?;
-    let path = root.join(directory).join("index.db");
-    if !generation_name(directory) || path.canonicalize()? != path {
-        return Err(StoreError::invalid(
-            "the prepared index must be a generation directory in index/",
-        ));
-    }
-    let files = archive.index_files_at(&path)?;
-    {
-        let index = super::open_read_connection(&path, Arc::clone(&archive.state.prices))?;
-        if !IndexState::check(paths, Some(&index))?.serves() {
-            return Err(StoreError::invalid(
-                "the prepared index does not match this archive",
-            ));
-        }
-        if !crate::schema::groups::prepared(&index)? || crate::writer::taking_in(&index)?.is_some()
-        {
-            return Err(StoreError::invalid(
-                "the prepared index does not match this release",
-            ));
-        }
-        crate::search::files::verify_identity(&index)?;
-    }
-    let index = super::open_runtime_writer(&path, super::cache::SETUP)?;
-    super::index_instance::open(&index, Some(&archive.state.scope))?;
-    if file_identity(&paths.index_db())? != Some(files.identity) {
-        let tx = index.unchecked_transaction()?;
-        super::index_instance::rotate(&tx)?;
-        tx.commit()?;
-    }
-    Ok(PreparedReplacement(files))
 }
 
 /// Opens the index at archive open. The caller holds the archive lock, and
@@ -620,7 +576,7 @@ fn install_empty(
     step("installing the empty index");
     // The archive is unchanged when only its index schema changes.
     let reset_scope = !matches!(start, IndexStart::TablesChanged);
-    select(archive, Some(&selection), reset_scope, None, None, || {})?;
+    select(archive, &selection, reset_scope, None, None, || {})?;
     // On a sync failure the selector still names this directory.
     let _retained_path: std::path::PathBuf = generation.keep();
     finish_selection(paths)?;
@@ -648,7 +604,7 @@ fn prepare_selector(paths: &crate::paths::HomePaths, candidate: &Path) -> Result
 /// the candidate, it keeps the old selection and the caller keeps replaying.
 fn select(
     archive: &Archive,
-    selection: Option<&Path>,
+    selection: &Path,
     reset_scope: bool,
     replayed: Option<Position>,
     parent: Option<&crate::writer::ParentLifetime>,
@@ -673,9 +629,7 @@ fn select(
     if reset_scope {
         archive.state.scope.begin_reset()?;
     }
-    let published = selection
-        .map(|link| fs::rename(link, paths.index_db()))
-        .transpose();
+    let published = fs::rename(selection, paths.index_db());
     if reset_scope {
         archive.state.scope.finish_reset();
     }

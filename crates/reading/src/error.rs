@@ -1,4 +1,5 @@
 //! Failures while composing, paging or streaming a reading.
+use polylogue_model::read::ReadError;
 use polylogue_render::pager::PageError;
 use polylogue_store::StoreError;
 
@@ -7,7 +8,7 @@ pub enum Error {
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error(transparent)]
-    Layout(polylogue_render::ReadError),
+    Layout(ReadError),
     #[error(transparent)]
     Page(PageError),
     #[error("{changed}")]
@@ -37,9 +38,7 @@ impl Error {
         use polylogue_model::Code;
         match self {
             Self::Store(error) => error.code(),
-            Self::Layout(polylogue_render::ReadError::MissingPreparedData { .. }) => {
-                Code::NotYetAvailable
-            }
+            Self::Layout(ReadError::MissingPreparedData { .. }) => Code::NotYetAvailable,
             Self::Layout(_) => Code::BadRequest,
             Self::Page(PageError::ItemChanged | PageError::InvalidPosition)
             | Self::StaleCursor { .. } => Code::StaleCursor,
@@ -115,10 +114,10 @@ impl From<PageError> for Error {
         }
     }
 }
-impl From<polylogue_render::ReadError> for Error {
-    fn from(error: polylogue_render::ReadError) -> Self {
+impl From<ReadError> for Error {
+    fn from(error: ReadError) -> Self {
         match error {
-            polylogue_render::ReadError::InvalidPreparedData(message) => Self::Internal(message),
+            ReadError::InvalidPreparedData(message) => Self::Internal(message),
             error => Self::Layout(error),
         }
     }

@@ -1,7 +1,7 @@
 //! Calendar billing outlooks from dated plan settings and grouped recorded usage.
 use super::{Selection, reports, usage};
 use crate::OptionExt as _;
-use crate::{Reader, Result, StoreError};
+use crate::{Reader, Result, SqlValue, StoreError};
 use polylogue_model::settings::PLAN_UNITS;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -255,11 +255,13 @@ pub fn outlook(
     }
     let scopes:Vec<_>=answer.segments.iter().enumerate().map(|(i,s)|serde_json::json!({"id":i,"from":s.from,"until":s.until,"origin":s.plan.origin})).collect();
     let (condition, mut values) = selection.condition();
-    values.push(serde_json::to_string(&scopes)?.into());
+    values
+        .to_mut()
+        .push(SqlValue::Text(serde_json::to_string(&scopes)?));
     let scope_param = values.len();
-    values.push(window.start.into());
+    values.to_mut().push(SqlValue::Int(window.start));
     let start_param = values.len();
-    values.push(now.into());
+    values.to_mut().push(SqlValue::Int(now));
     let now_param = values.len();
     // One grouped response read serves every setting span and every unit.
     let mut statement=reader.conn()?.prepare(&format!("WITH spans AS (SELECT CAST(key AS INTEGER) AS id,json_extract(value,'$.from') AS starts,json_extract(value,'$.until') AS ends,json_extract(value,'$.origin') AS origin FROM json_each(?{scope_param}))

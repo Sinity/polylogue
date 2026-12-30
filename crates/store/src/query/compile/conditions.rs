@@ -387,7 +387,7 @@ impl<'a> Compiler<'a> {
         }
         let refuse = |unit: Unit| QueryError::Invalid {
             message: format!(
-                "a search word applies to sessions, messages, blocks and notes, not {}; for tool calls use output:\"…\", command:\"…\" or input:\"…\"",
+                "{} does not support a search word. For example, for tool calls use output:\"…\", command:\"…\" or input:\"…\"",
                 unit.name()
             ),
             position: words[0].2.start,
@@ -653,7 +653,7 @@ impl<'a> Compiler<'a> {
         let origins: &[String] = &self.opts.origins;
         let mut params = vec![];
         let mut numbered = |value: String| {
-            params.push(Param::Text(value));
+            params.push(SqlValue::Text(value));
             format!("?{}", params.len())
         };
         let exact = names_session(origins, "s", column, id, false, &mut numbered);
@@ -702,18 +702,23 @@ impl<'a> Compiler<'a> {
     }
 
     /// `column` is the ID of the one session that states it has the page.
+    /// The transcripts of a session's agents repeat its page, so they count
+    /// only where no main session states it.
     fn declared_url(&mut self, column: &str, url: &str) -> String {
+        let main = polylogue_model::SessionKind::Main.as_str();
         let of = |url: &str| {
             format!(
                 "SELECT us.id FROM session_url u JOIN session us ON us.pk = u.session_pk \
-                 WHERE u.url = {url}"
+                 WHERE u.url = {url} AND (us.kind = '{main}' OR NOT EXISTS(\
+                 SELECT 1 FROM session_url mu JOIN session ms ON ms.pk = mu.session_pk \
+                 WHERE mu.url = {url} AND ms.kind = '{main}'))"
             )
         };
         self.check_id(IdCheck {
             word: url.to_owned(),
             reference: true,
             sql: format!("{} LIMIT 5", of("?1")),
-            params: vec![Param::Text(url.to_owned())],
+            params: vec![SqlValue::Text(url.to_owned())],
         });
         let url = self.text_param(url);
         format!("{column} = ({} LIMIT 1)", of(&url))

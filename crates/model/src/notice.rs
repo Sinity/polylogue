@@ -102,8 +102,7 @@ impl Checkpoint {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct StoredPendingDelivery {
     pub id: String,
     pub at: Timestamp,

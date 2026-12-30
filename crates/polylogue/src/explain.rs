@@ -34,6 +34,12 @@ fn render_manual() -> String {
             if verb.offered_to_agents() && verb.access() == tool.surface() {
                 writeln!(text, "- step `{}`: {}", verb.signature(), verb.sentence())
                     .expect("writing to a String cannot fail");
+                details(
+                    &mut text,
+                    verb.arguments(),
+                    crate::protocol::verbs::examples(verb.verb()),
+                    false,
+                );
             }
         }
         for command in crate::mcp::operations(tool) {
@@ -73,20 +79,20 @@ fn render_manual() -> String {
     {
         // The tool index already carries the operation's full description.
         // Repeating it here takes room from session entries in every brief.
-        let mut section = String::new();
+        text.push('\n');
         command_details(
-            &mut section,
+            &mut text,
             &command_row(command),
             !summarized.contains(command.name),
         );
-        text.push('\n');
-        text.push_str(&polylogue_render::terminal::escape(&section));
     }
     for verb in verbs.verbs() {
-        text.push('\n');
-        text.push_str(&print(&verb_help(verb), command_surface::TextStyle::Plain));
+        if !verb.offered_to_agents() {
+            text.push('\n');
+            text.push_str(&print(&verb_help(verb), command_surface::TextStyle::Plain));
+        }
     }
-    text
+    polylogue_render::terminal::escape(&text)
 }
 
 const SYNTAX: &str = "FIELD:VALUE matches by the field's kind; * includes every value, including unknown; unknown matches missing values. Comparisons use = != < <= > >=. Adjacent conditions and uppercase AND mean both, OR means either, NOT or - negates; parentheses group conditions. exists UNIT(CONDITION) tests related rows; count(UNIT where CONDITION) compares their count. seq(CONDITION -> CONDITION) follows tool calls. FIELD in (QUERY) matches a grouped query's values. Pipe transforms sort by, group by, agg, count, limit, offset, distinct and matches shape rows; a unit transform selects related rows; union, intersect, except and fuse combine queries; measure ends a sessions query.";
@@ -114,6 +120,9 @@ pub(crate) enum HelpPage {
         arguments: Vec<command_surface::ArgumentSpec>,
         fields: Value,
         examples: Vec<String>,
+        /// A word can also be a command when it comes first (set).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command: Option<CommandHelp>,
     },
     Command {
         command: String,
@@ -178,8 +187,12 @@ pub(crate) fn page(
             {
                 return Ok(help);
             }
+            if arguments.unit.is_none() && Unit::from_name(topic).is_some() {
+                return declarations("fields", Some(topic), arguments.page_size, cursor)
+                    .map_err(Failure::bad_request);
+            }
             return Err(Failure::bad_value(format!(
-                "help {topic}: no such topic, verb or command; topics: query, units, fields, transforms, views, capabilities, origins, settings, channels, derived, kinds, saved, keys"
+                "help {topic}: no such topic, unit, verb or command; topics: query, units, fields, transforms, views, capabilities, origins, settings, channels, derived, kinds, saved, keys"
             )));
         }
     };
@@ -198,6 +211,9 @@ fn verb_help(verb: &command_surface::StepDeclaration) -> HelpPage {
         signature: verb.signature(),
         arguments: verb.arguments().to_vec(),
         fields: verb.input_schema()["properties"].clone(),
+        command: commands::command(verb.verb())
+            .filter(|row| row.cli == commands::Cli::Subcommand)
+            .map(command_row),
         examples: crate::protocol::verbs::examples(verb.verb())
             .iter()
             .map(|e| e.to_string())
@@ -423,7 +439,7 @@ fn summary() -> String {
 fn details(
     text: &mut String,
     arguments: &[command_surface::ArgumentSpec],
-    examples: &[String],
+    examples: &[impl AsRef<str>],
     command: bool,
 ) {
     for argument in arguments {
@@ -445,7 +461,7 @@ fn details(
     if !examples.is_empty() {
         text.push_str("Examples:\n");
         for example in examples {
-            text.push_str(&format!("  {example}\n"));
+            writeln!(text, "  {}", example.as_ref()).expect("writing to a String");
         }
     }
 }
@@ -469,10 +485,15 @@ pub(crate) fn print(value: &HelpPage, style: command_surface::TextStyle) -> Stri
             signature,
             arguments,
             examples,
+            command,
             ..
         } => {
             text.push_str(&format!("{signature}\n"));
             details(&mut text, arguments, examples, false);
+            if let Some(row) = command {
+                text.push_str("\nAs the first word:\n");
+                command_details(&mut text, row, true);
+            }
         }
         HelpPage::Command { rows, .. } => {
             for row in rows {

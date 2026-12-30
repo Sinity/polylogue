@@ -32,7 +32,9 @@ The extension captures the provider's data, not its rendered page; a DOM route e
 
 ## Importing a provider
 
-A browser profile checks for jobs even when none are queued. The daemon keeps its most recent poll time, build revision if supplied and count of recent popup problems in memory until restart. `status` names a build that differs from the daemon. A provider import reports when no profile has polled since startup. A poll establishes contact only, not a signed-in account or a complete provider listing.
+A browser profile checks for jobs even when none are queued. The daemon keeps each profile's latest poll in memory until restart. A provider import reports when no profile has polled since startup. A poll establishes contact only. It cannot establish a signed-in account or a complete provider listing.
+
+`status` compares the installed manifest version with the version on the last capture the native host acknowledged for that profile. A queued capture can come from an older version. The host reads the version from the accepted bytes, including on a resend. The comparison stays unknown until both versions are available. The separate build comparison uses the profile's revision and the daemon's revision. Each poll also supplies times and summaries from the popup's recent problems. Full browser errors and conversation identifiers stay in the popup.
 
 `polylogue import PROVIDER` brings in a web chat's whole history in the background, independent of open tabs: every conversation the archive lacks or holds in an older form.
 - `PROVIDER` is `chatgpt`, `claude-ai`, `gemini` or `grok` ([interfaces.md#commands](interfaces.md#commands)); `--since TIME` takes only conversations changed since then (`polylogue import chatgpt --since 2026-01-01`). Each provider has one **import job** (an archive row): starting the import again while its job runs shows that job, and `polylogue import chatgpt --cancel` stops it. `polylogue import_jobs` lists the jobs with their progress (the unit `import_jobs`). A file literally named like a provider is written `./chatgpt`.
@@ -56,7 +58,7 @@ The extension's main surface is inside the provider's page, blended with the pro
   - **related conversations:** sessions and notes related to this conversation through references, shared pastes and the same subject query (and `related:` when that product is available);
   - **inspection:** the stored records of this conversation and their source;
   - **chat actions** in flight for this conversation: request, send and observed reply, kept apart.
-- **Selection capture:** selecting text within one identified message offers **Note on selection** (a note on the exact span) and **Add to bundle**. A note being written stays on its passage when another passage is selected; the panel says so, and takes the new selection once the note is saved or its text cleared. A page that does not say which message a passage belongs to (claude.ai and Grok) offers no note. After a save, **Open saved note** opens that exact revision and **Message and notes** opens the message in the reader. These links require reader access. ChatGPT selections keep the provider's message ID across its older message layout and its current prompt and answer wrappers.
+- **Notes on selected passages.** Select text in one identified message to open the note editor in the panel. ChatGPT supplies a message ID on its message, prompt or answer wrappers. On claude.ai the turn's `data-turn-key` gives the message UUID. On Grok a wrapper with `id="response-<uuid>"` gives the response ID. Gemini uses the page's `data-message-id`. If the page omits the ID or the selection spans messages, the panel offers no new note. It never infers an ID from the text or the row number. An unsaved note stays on its original passage until you save it or clear its text. After saving, **Open saved note** opens that exact revision and **Message and notes** opens the message in the reader. Both links require reader access.
 - **Mounting:** everything mounts in an isolated Shadow DOM, and nothing shifts the page's layout. One capture-state signal feeds every element. When the provider's page or Polylogue changes shape, the extension fails open: the provider's page keeps working and the extension says it is degraded.
 
 ## Popup
@@ -89,7 +91,7 @@ The panel, the popup and the toolbar badge show one state, computed in one place
 | *The daemon did not answer* | nothing is in the spool, and the archive could not be asked | `…` |
 | *Polylogue did not answer*, *Polylogue is not installed for this browser* | the messaging host failed, or is missing | `!` |
 
-A view of a conversation that has not been captured says "Not captured yet". A conversation the archive or the spool holds is shown as held; a later capture of it that failed is reported on a line under that state, never in its place. A messaging host that is installed and fails to answer is reported as Polylogue not answering, in the panel and the popup alike.
+A view of a conversation that has not been captured says "Not captured yet". For a conversation in the archive or spool, the panel and popup keep the stored state visible. They show a later failed attempt and its retry count alongside any parser rejection. A refresh started before a capture finishes cannot replace its result. A messaging host that is installed and fails to answer is reported as Polylogue not answering, in the panel and the popup alike.
 
 ## Provider URLs
 

@@ -542,10 +542,10 @@ fn fused_count_and_membership_keep_rank_dependent_operand_selections() {
     let reader = reads.reader().unwrap();
     let text = "sessions | sort by input_tokens desc | limit 1 | union (sessions | sort by input_tokens | limit 1) | fuse (sessions | sort by input_tokens desc)";
     let program = compile(text, &opts()).unwrap();
-    let parameters = crate::selection::values(&program.params);
+    let parameters = &program.params;
     assert_eq!(
         reader
-            .query_counts(&program.statements.count(program.counts_near), &parameters)
+            .query_counts(&program.statements.count(program.counts_near), parameters)
             .unwrap(),
         (2, 0)
     );
@@ -555,7 +555,7 @@ fn fused_count_and_membership_keep_rank_dependent_operand_selections() {
                 "SELECT s.id FROM ({}) k JOIN session s ON s.pk=k._pk ORDER BY s.id",
                 program.statements.members(program.counts_near)
             ),
-            &parameters,
+            parameters,
         )
         .unwrap();
     assert_eq!(

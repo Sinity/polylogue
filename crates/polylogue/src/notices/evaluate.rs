@@ -416,19 +416,15 @@ impl Worker {
         };
         for annotation in annotations {
             let id = format!("authored:{}", annotation.fact.root);
-            let definition = match definition(&annotation, &d.config.notices.configuration()) {
+            let rule = match definition(&annotation, &d.config.notices.configuration()) {
                 Ok(value) => value,
                 Err(reason) => {
                     unusable.push(UnusableRule { id, reason });
                     continue;
                 }
             };
-            overridden.insert(definition.rule.name.clone());
-            shown(
-                id.clone(),
-                annotation.fact.author.to_string(),
-                &definition.rule,
-            );
+            overridden.insert(rule.name.clone());
+            shown(id.clone(), annotation.fact.author.to_string(), &rule);
             let Some(author) = confirmed(&reader, &annotation, &checkpoint.owner)? else {
                 held.push(held_rule(&id));
                 continue;
@@ -450,7 +446,7 @@ impl Worker {
                 },
                 author,
                 via,
-                rule: definition.rule,
+                rule,
                 live: false,
                 shipped: Default::default(),
             });

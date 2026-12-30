@@ -319,9 +319,11 @@ export class Capturer {
     const running = this.downloading.get(item.id);
     if (running) return running;
     const task = this.fetchFiles(item, work).catch((error) => {
-      this.log(error.reason?.name === "capture_unreadable"
-        ? `Stored ${item.provider} capture rejected by the parser: ${error.message}`
-        : `File delivery interrupted: ${error.code || error.message}`);
+      if (error.reason?.name === "capture_unreadable") {
+        this.log(`Stored ${item.provider} capture rejected by the parser: ${error.message}`, "Capture rejected by the parser");
+      } else {
+        this.log(`File delivery interrupted: ${error.code || error.message}`, "File delivery interrupted");
+      }
       return { failed: true, stopped: error };
     }).finally(() => this.downloading.delete(item.id));
     this.downloading.set(item.id, task);
@@ -375,7 +377,7 @@ export class Capturer {
       try {
         if (!(await this.files(item)).length) await this.outbox.complete(item.id);
       } catch (error) {
-        this.log(`File discovery for a ${item.provider} capture is waiting: ${error.code || error.message}`);
+        this.log(`File discovery for a ${item.provider} capture is waiting: ${error.code || error.message}`, "File discovery is waiting");
       }
     }
   }
@@ -440,7 +442,7 @@ export class Capturer {
       await this.outbox.reported(id);
       return true;
     } catch (error) {
-      this.log(`Could not report a captured turn: ${error.message}`);
+      this.log(`Could not report a captured turn: ${error.message}`, "Could not report a captured turn");
       return false;
     }
   }
@@ -459,22 +461,25 @@ export class Capturer {
             for (let item; (item = await this.outbox.oldest());) {
               const { bytes, key, confirmation } = item;
               try {
-                const { receipt } = await this.host.storeCapture(new Blob([bytes]));
+                const { receipt, capture_version } = await this.host.storeCapture(new Blob([bytes]));
                 if (receipt?.observation_id !== item.id || receipt.provider !== item.provider
                   || receipt.conversation !== item.conversation || receipt.end - receipt.start !== bytes.byteLength
                   || !receipt.input || !receipt.digest) throw new CaptureError("invalid_capture_receipt");
                 const accepted = await this.outbox.accept(item, receipt);
                 results.set(item.id, accepted);
-                await this.seen.set({ [`capture receipt ${item.provider}:${item.conversation}`]: accepted });
+                await this.seen.set({
+                  [`capture receipt ${item.provider}:${item.conversation}`]: accepted,
+                  capture_version: capture_version ?? null,
+                });
                 if (confirmation) accepted.reported = await this.reportCapture({ id: item.id, receipt, confirmation });
               } catch (error) {
                 if (!REFUSED_FOR_GOOD.has(error.reason?.name)) {
-                  this.log(`Could not store a ${item.provider} capture: ${error.message}`);
+                  this.log(`Could not store a ${item.provider} capture: ${error.message}`, "Could not store a capture");
                   return results;
                 }
                 await this.outbox.refuse(key, `${error.reason.name}: ${error.message}`);
                 results.set(item.id, { refused: true });
-                this.log(`A ${item.provider} capture was refused and set aside: ${error.message}`);
+                this.log(`A ${item.provider} capture was refused and set aside: ${error.message}`, "Capture refused and set aside");
               }
             }
           }

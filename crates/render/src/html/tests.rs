@@ -54,7 +54,8 @@ fn reader(items: Vec<ReadItem>) -> Vec<String> {
 
 /// The same item in an export.
 fn export(item: &ReadItem) -> String {
-    let section = super::item(item, &jiff::tz::TimeZone::UTC, Some(read_commands()))
+    let section = Export::default()
+        .item(item, &jiff::tz::TimeZone::UTC, Some(read_commands()))
         .unwrap()
         .into_string();
     let inner = section.split_once('>').unwrap().1;

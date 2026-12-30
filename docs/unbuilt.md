@@ -695,8 +695,8 @@ Leaving one text (edited or not) and checking in writes one revision that revise
 
 ### Writing pages out
 
-- **A static site.** `read --to DIR --format html` of one or more pages writes each page as a self-contained HTML file (inline CSS, no scripts): links between written pages are relative; citations are footnotes carrying the quote, source label, reference and hash; included sections are inlined; popups for written targets are CSS-only disclosures. Links to anything not written stay as their references in text, and cited sessions are not written unless they are selected. `polylogue 'pages where name:morrow/*' read --to site/ --format html`.
-- **A Markdown folder.** `read --to DIR --format markdown` writes each page's working copy with relative links between written pages. The front matter (`title`, `tags`) is what Quartz, Obsidian and other static site tools read, so one Markdown form serves editing and publishing, and pages can be written into an existing Markdown site as a folder of it: `polylogue 'pages where name:morrow/*' read --to site/polylogue/ --format markdown`.
+- **A static site.** `read --to DIR --format html` of one or more pages writes each page as a self-contained HTML file (inline CSS, no scripts): links between written pages are relative; citations are footnotes carrying the quote, source label, reference and hash; included sections are inlined; popups for written targets are CSS-only disclosures. Links to anything not written stay as their references in text, and cited sessions are not written unless they are selected. `polylogue 'pages where name ^ "morrow/"' read --to site/ --format html`.
+- **A Markdown folder.** `read --to DIR --format markdown` writes each page's working copy with relative links between written pages. The front matter (`title`, `tags`) is what Quartz, Obsidian and other static site tools read, so one Markdown form serves editing and publishing, and pages can be written into an existing Markdown site as a folder of it: `polylogue 'pages where name ^ "morrow/"' read --to site/polylogue/ --format markdown`.
 - **Local files only.** Writing pages out writes files in the named directory and nowhere else; nothing is uploaded or sent. Each file is named after its page (`morrow/architecture` becomes `morrow/architecture.html`) and carries no session ID, user name or machine name in its name. Labels follow `--neutral-names` ([reading.md](reading.md#neutral-names)): the human is shown as `you`, or as `user` with the flag. The text is quoted as stored, with nothing masked, as in every reading; publishing the files anywhere is a separate act of whoever holds them.
 - Agents and scripts check a page out with `read --to .page/` and back in with `import .page/flaky-ci.md`; a page exported as Markdown can be checked in the same way while its header carries `base`.
 
@@ -821,7 +821,7 @@ An agent sees how its text fared in `read` and in its next brief: `your 6 paragr
 | orphaned pages: no page places, includes or links them | `polylogue 'pages where linked_from:0'` |
 | pages whose citations changed, and agent text with no citation | `polylogue changed-sources` · `polylogue uncited` |
 | what links to, places or cites a page or anything else | `polylogue 'links where target:page:flaky-ci'` · `polylogue 'pages where shows:codex:019d0f2a'` |
-| templates | `polylogue 'pages where name:template/*'` |
+| templates | `polylogue 'pages where name ^ "template/"'` |
 
 `edits`, `wanted`, `changed-sources` and `uncited` are built-in saved queries ([saved-queries.md](saved-queries.md#built-in-saved-queries)). A plain-word search also names the pages that match ([search.md](search.md)). The watchlist is a watch on each page, and the home page's section Pages changed since you looked is the same query with `since:seen`.
 
@@ -881,7 +881,6 @@ Each law is a property with a test on the Morrow archive through the real daemon
 
 | Unit | Rows |
 |---|---|
-| `attachments` | the files attached to messages, as parsed ([sessions.md](sessions.md)) |
 | `pastes` | paste spans: content hash, source of the span, state, message and session; `group by hash` gives repeats |
 | `commits` | commit and pull-request links |
 

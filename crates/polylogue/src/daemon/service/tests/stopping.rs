@@ -153,11 +153,21 @@ fn missing_index_serves_committed_rows_during_replay_and_resumes_them() {
     let mut original = test_daemon::start_with_sources_and_workers(
         "first needle",
         &|home| {
+            // Both messages are dated March 1. A January mtime cannot
+            // prove that this file contributes nothing to a March query.
+            let path = home.join(".claude/projects/-p/second.jsonl");
             std::fs::write(
-                home.join(".claude/projects/-p/second.jsonl"),
+                &path,
                 polylogue_testkit::claude_user("second-message", "second", "second needle"),
             )
             .unwrap();
+            let written = std::time::UNIX_EPOCH + Duration::from_secs(1_767_225_600);
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(written))
+                .unwrap();
         },
         1,
         1,
@@ -213,6 +223,15 @@ fn missing_index_serves_committed_rows_during_replay_and_resumes_them() {
                     .is_some_and(|rows| rows.len() == 1)
             {
                 assert_eq!(reply.exit_code(), 5, "{reply:?}");
+                for selection in [
+                    "messages where since:2026-03-01",
+                    "messages where since:2026-03-01 | count",
+                    "messages where needle since:2026-03-01",
+                ] {
+                    let reply =
+                        test_daemon::call(&runtime.daemon, "rows", json!({"selection": selection}));
+                    assert_eq!(reply.exit_code(), 5, "{selection}: {reply:?}");
+                }
                 let reader = runtime.daemon.reads.reader().unwrap();
                 break (reader.read_position().unwrap().index_instance, *visible);
             }
@@ -243,6 +262,19 @@ fn missing_index_serves_committed_rows_during_replay_and_resumes_them() {
         );
         std::thread::yield_now();
     }
+    let reply = test_daemon::call(
+        &resumed.daemon,
+        "rows",
+        json!({"selection": "messages where since:2026-03-01"}),
+    );
+    assert_eq!(
+        reply.value().unwrap()["reply"]["rows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2,
+        "{reply:?}"
+    );
     resumed.shutdown().unwrap();
 }
 
@@ -381,6 +413,12 @@ fn a_new_archive_shows_files_newest_first_whatever_tool_wrote_them() {
             .unwrap()
             .unwrap()
             .root_pending
+    );
+    assert_eq!(
+        polylogue_engine::want::missing(&reader, &codex_new)
+            .unwrap()
+            .len(),
+        1
     );
     let position = reader.read_position().unwrap();
     drop(reader);

@@ -269,6 +269,64 @@ fn browser_file_receipts_name_the_observation_and_native_slot() {
     }
 }
 
+/// No items is a real scan outcome. It must not be confused with trying
+/// to start without a scan, or with an input that lacks a required field.
+#[test]
+fn empty_exports_account_for_their_header_once() {
+    for (origin, path, input, missing, sessions, skipped, unreadable) in [
+        (
+            "openai-chat",
+            "chat.json",
+            "[]",
+            "chat metadata not scanned",
+            1,
+            0,
+            0,
+        ),
+        (
+            "openrouter",
+            "OpenRouter Chat 2026-10-27.json",
+            r#"{"version":"orpg.2.0","messages":{}}"#,
+            "room metadata not scanned",
+            0,
+            1,
+            0,
+        ),
+        (
+            "gemini-cli",
+            ".gemini/tmp/h/chats/session-2026-03-01.json",
+            r#"{"messages":[]}"#,
+            "session metadata not scanned",
+            0,
+            0,
+            1,
+        ),
+    ] {
+        let spec = by_name(origin).unwrap();
+        let polylogue_sources::Parse::Export(mut parser) = (spec.open)(Path::new(path)).unwrap()
+        else {
+            panic!("expected an item reader for {origin}")
+        };
+        assert_eq!(parser.begin(0, None).err().as_deref(), Some(missing));
+        let mut sink = super::support::array_fixture::Counter::default();
+        let stats = parser
+            .scan(
+                "fixture",
+                &mut std::io::Cursor::new(input.as_bytes()),
+                &mut sink,
+            )
+            .unwrap();
+        assert_eq!((stats.elements, sink.accepted), (0, 0));
+        let step = parser.begin(input.len() as u64, None).unwrap().unwrap();
+        assert_eq!((step.start, step.consumed), (0, input.len() as u64));
+        assert_eq!(step.output.sessions.len(), sessions);
+        assert!(step.output.messages.is_empty());
+        assert_eq!(step.counts.skipped.values().sum::<u64>(), skipped);
+        assert_eq!(step.counts.unreadable.values().sum::<u64>(), unreadable);
+        assert_eq!(parser.begin(0, None).err().as_deref(), Some(missing));
+    }
+}
+
 #[test]
 fn every_declaration_checks_its_parse_version() {
     use std::collections::BTreeMap;

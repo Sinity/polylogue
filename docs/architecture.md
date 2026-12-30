@@ -550,26 +550,44 @@ rules for what is pending and how sources are read.
   than when Polylogue saw the file counts as when it was seen. Of every
   five inputs taken from the list one is its last, so those with no time do
   not wait for all others. `status` says how far back the walk has reached,
-  and how long a file has waited at most ([waits](operations.md#stages-and-time-left)).
-- **What a reader opens goes first.** A read that names a session the index
-  does not hold has the stored files named after it parsed before anything
-  else, and waits for them without holding a reader. Equal requests share one
-  entry. When the last has left, the files stay pending like others.
+  and how long the oldest pending file has waited ([waits](operations.md#stages-and-time-left)).
+- **What a reader opens goes first.** For a session, follow the inputs that
+  hold its messages, inherited prefixes and attachment metadata in the same
+  import. Until an input holds messages, the files named after the session
+  are the hint, also when a catalog such as the Codex thread database names
+  it. Work that waits in the pool already moves up. A read waits, holding no
+  reader, only for a session that is absent or has unread new lines. Rows of
+  an earlier parser are answered at once, and a later page never waits.
+  After publication check again for newly revealed parents. When the last
+  reader leaves, unfinished inputs stay due.
+- During catch-up a listing of a project, a repository or a past period may
+  promote up to eight inputs before its first page: the newest unread ones
+  of the period, or those of the sessions known in that place. The newest
+  work needs no request. Planning has 25 ms and the wait at most 50 ms
+  within the read deadline. The ordinary query decides what is returned and
+  reports remaining gaps.
 - **Live work goes first without starving the rest.** A changed file is
   stored before anything else, and a chain committed while catch-up runs (a
   file being written now, an import) is parsed before the chains the walk
   found. Long parses and long files are handled in parts and step aside
-  between parts, so a file being written now waits for at most the part in
-  hand (with a single worker, for the task in hand). One part in nine goes
-  to the runnable task that has waited longest. Live and listed parses
+  between parts. In every five choices the fifth goes to the oldest
+  eligible listed parse and the second to the oldest eligible other task.
+  Unused turns go by priority. A continuously eligible task with q older
+  tasks in its group runs within 5 × (q + 1) choices. This counts interruptible
+  continuations when workers are full. A part in progress, a reserved worker
+  or a byte limit can delay eligibility. Live and listed parses
   have separate waiting space even when they share workers for long
   documents and exports. Live work does not count against walk read-ahead.
 - **Memory is bounded.** The workers share 512 MiB for the bytes in
   flight, chains being parsed again, export scans and the rows kept by
   parses that stepped aside. A task that does not fit waits, and a waiting
   re-parse never holds up a file being written now. Memory does not grow
-  with the number of chains, sessions or texts: the largest single record,
-  text or message is the largest thing held whole. Every cache and buffer
+  with the number of chains, sessions or texts. An extending parse can
+  release message names and resume from committed rows. Replacements larger
+  than one chunk keep names in temporary SQLite tables so earlier rows
+  of the superseded parse cannot supply a name. An export keeps names
+  across deliveries in its ordering database until the scan ends. The largest single record,
+  text or message can still be held whole. Every cache and buffer
   has a fixed size, the same whatever memory the machine has
   ([memory](operations.md#memory)); parse workers follow the usable
   physical cores, capped by the CPU quota.
@@ -606,8 +624,7 @@ rules for what is pending and how sources are read.
   in the sessions readers open, new input, and the newest twentieth of the
   missing bytes ([upgrades](installing.md#rebuilding-the-index)).
 - **An index nobody reads yet is filled without what only reads need.**
-  This is an index built beside the serving one, or prepared on a copy of
-  the archive ([installing](installing.md#preparing-an-index-for-a-newer-release)).
+  This is an index built beside the serving one.
   Its batches store statements only: they compose no session rows, publish
   no transcript lines and defer most read indexes. The message and event
   period indexes stay in place. Only times with an end enter them, saving
@@ -677,17 +694,27 @@ inside one transaction.
   (alternate text and its search entries, import membership, the inputs'
   activity order) is applied by the index writer from the commits after the
   positions it keeps.
-- **The log stays bounded.** After a large commit the write-ahead log is
+- **The log limit slows background writes.** After a large commit the write-ahead log is
   copied into the index file and emptied while the writer holds back work
   nobody waits for. The writer tries to truncate a fully copied log without
   waiting for readers on its last frame. At the log limit the copy thread
   spaces retries at least 50 ms apart so live writes can continue. When a
   commit overtook the copy, the next one, which has only that commit's pages
-  left, holds back every write for at most half a second: captures that
-  follow each other without a pause would otherwise overtake every copy.
-  A reader that lasts very long (a query with no deadline)
-  can keep the log growing until it ends; Polylogue does not end such a
-  reader. The thresholds are in `crates/store/src/writer/log_copy.rs`.
+  left, holds back every write for half a second: captures that follow each
+  other without a pause would otherwise overtake every copy. If that copy
+  needed longer than its hold, the next hold lasts twice as long, up to 4
+  seconds, until the log has been emptied: how long a copy and its sync take
+  is up to the drive. A reader that keeps the log never lengthens a hold and
+  ends it at once, since holding writes would not help. Writes that were held
+  go on before the next hold begins. The archive has them already; what waits
+  is their row in the index. On a drive that needs more than 4 seconds even
+  for so short a copy, the log grows until a copy is faster or writes pause.
+  The limit is a threshold, not a disk quota. After a minute the writer
+  resumes background work too. A read with no deadline can pin its snapshot
+  indefinitely, so the log can grow by every subsequent commit until that
+  read ends. Ending it or silently advancing it would either interrupt the
+  query or combine answers from different commits. A new read sees the
+  later commits. The thresholds are in `crates/store/src/writer/log_copy.rs`.
   During a fill nobody reads, batches go on beside the copy, up to a larger
   log limit, since a long log slows only readers.
 - **The parser for stored bytes** is selected from the archive's format and

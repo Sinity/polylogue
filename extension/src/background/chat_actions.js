@@ -64,7 +64,7 @@ export class ChatActions {
         try {
           const by = await this.instance();
           for (const submission of await this.outbox.submissions()) {
-            await this.confirm(submission, by).catch((error) => this.log(`Chat confirmation ${submission.id}: ${error.message}`));
+            await this.confirm(submission, by).catch((error) => this.log(`Chat confirmation ${submission.id}: ${error.message}`, "Chat confirmation failed"));
           }
           const { action, grant } = await this.host.call("internal chat claim", { by });
           if (grant?.kind === "prepare" && grant.claim?.by === by && grant.claim.generation
@@ -154,7 +154,7 @@ export class ChatActions {
         await this.sleep(REPLY_POLL_MS);
       }
     } catch (error) {
-      this.log(`The reply in tab ${tabId} was not captured: ${error.code || error.message}`);
+      this.log(`The reply in tab ${tabId} was not captured: ${error.code || error.message}`, "Reply was not captured");
     }
     return false;
   }
@@ -247,7 +247,7 @@ export class ChatActions {
         ? { outcome: "outcome_unknown", detail: error.message }
         : { outcome: "failed_before_transfer", reason: failed.outcome, detail: failed.detail };
       await report(update).catch(() => undefined);
-      this.log(`Chat action ${action.id} ended: ${update.detail}`);
+      this.log(`Chat action ${action.id} ended: ${update.detail}`, "Chat action ended with a problem");
     } finally {
       clearInterval(timer);
       if (target && !tracked) await this.inPage(target, attachmentInPage, [action.id, runId, "discard"]).catch(() => undefined);

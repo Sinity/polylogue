@@ -264,7 +264,7 @@ pub struct OpenInterval {
 
 /// A closed interval of one aspect: it depends only on events, never on
 /// the clock.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveInterval {
     pub aspect: Aspect,
     pub value: String,
@@ -722,7 +722,7 @@ pub fn apply_live_event(
 }
 
 /// The live state at an instant and what is shown with it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveView {
     pub state: LiveState,
     /// When the state began, as far as the events say.

@@ -50,7 +50,7 @@ fn every_kind_has_one_plain_sentence() {
         ),
         (
             left(Missing::new(IndexBuilding), [3_900, 4_500]),
-            "the index is being filled from the stored files, newest first: this reply covers only the part indexed so far (1 h 5 min to 1 h 15 min left)",
+            "the index is filling newest first and this reply covers only the part indexed so far (1 h 5 min to 1 h 15 min left)",
         ),
         (
             Missing {
@@ -60,7 +60,7 @@ fn every_kind_has_one_plain_sentence() {
                     [6_424, 9_259],
                 )
             },
-            "the index is being filled from the stored files, newest first: sessions last active before 2 Dec 2026 11:53 UTC are not all in it yet (118,733 files left to parse; 1 h 48 min to 2 h 35 min left)",
+            "the index is filling newest first and has reached files dated 2 Dec 2026 11:53 UTC, but results for any period may be incomplete (118,733 files left to parse; 1 h 48 min to 2 h 35 min left)",
         ),
     ];
     for (item, sentence) in cases {
@@ -153,7 +153,7 @@ fn a_reply_folds_the_files_of_every_origin_into_one_item() {
         said,
         [
             "watched folders are still being checked for new files since the start; files not reached yet are not in this reply",
-            "the index is being filled from the stored files, newest first: sessions last active before 2 Dec 2026 11:53 UTC are not all in it yet (42,223 files left to parse; 1 h 51 min to 4 h 18 min left)",
+            "the index is filling newest first and has reached files dated 2 Dec 2026 11:53 UTC, but results for any period may be incomplete (42,223 files left to parse; 1 h 51 min to 4 h 18 min left)",
             "26 gemini-cli files are being parsed again by the updated gemini-cli reader; until then they show what the earlier reader found (1 to 2 min left)",
             "titles and message counts of 4,311 sessions are still being computed",
             "more than 10,000 texts are not in the search index yet, so a search can miss matches in them; search fills newest first",
@@ -168,9 +168,7 @@ fn a_reply_folds_the_files_of_every_origin_into_one_item() {
         .collect();
     assert_eq!(
         said,
-        [
-            "the index is being filled from the stored files, newest first: this reply covers only the part indexed so far",
-        ]
+        ["the index is filling newest first and this reply covers only the part indexed so far",]
     );
     assert!(folded(Vec::new(), None).is_empty());
 }

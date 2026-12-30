@@ -461,3 +461,23 @@ fn hook_event_copies_with_differing_bytes_share_one_identity() {
         id(&event("claude-code:s", json!({"cwd": "/x"})))
     );
 }
+
+#[test]
+fn stored_time_columns_use_the_same_precision_names_as_events() {
+    use polylogue_model::Precision;
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    let read = |name: Option<&str>| {
+        db.query_row("SELECT 17, 1000, 2000, ?1", [name], |r| {
+            TimeColumns::read(r, 1)
+        })
+    };
+    for precision in Precision::ALL {
+        let wire = serde_json::to_value(precision).unwrap();
+        let columns = read(wire.as_str()).unwrap();
+        assert_eq!((columns.at, columns.until), (Some(1000), Some(2000)));
+        assert_eq!(columns.precision, Some(precision));
+        assert_eq!(columns.precision_name(), wire.as_str());
+    }
+    assert!(read(None).unwrap().precision.is_none());
+    assert!(read(Some("fortnight")).is_err());
+}

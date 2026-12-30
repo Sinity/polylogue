@@ -13,7 +13,7 @@ pub const VERSION: i64 = 2;
 
 /// One record of what a directory was: at an instant, over a period, or at
 /// a time the source does not give.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DirectoryStatement {
     pub path: String,
@@ -25,7 +25,7 @@ pub struct DirectoryStatement {
     pub was: DirectoryWas,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DirectoryWas {
     /// The directory holds a checkout's `.git`.
@@ -66,7 +66,7 @@ impl DirectoryStatement {
 }
 
 /// What names a repository: its remote, or its root commits without one.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepositoryIdentity {
     /// The remote's URL as recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]

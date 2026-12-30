@@ -111,50 +111,50 @@ verbs! {
         "polylogue session:codex:01a20000-0005-7000-8000-000000000005 read --view dialogue",
         "polylogue 'tool_calls where outcome:error' read --around 2",
     ];
-    Pick(PickStep) => "pick", Read [needs_a_person], &["polylogue 'repo:morrow' pick read"];
+    Pick(PickStep) => "pick", Read [needs_a_person], &["polylogue repo:morrow pick read"];
     Brief(BriefStep) => "brief", Read, &[
         "polylogue brief",
         "polylogue session:codex:01a20000-0005-7000-8000-000000000005 brief",
-        "polylogue 'rate limit' brief",
+        "polylogue 'weekday' brief",
     ];
     Note(NoteStep, boxed) => "note", Write, &[
         "polylogue session:codex:01a20000-0005-7000-8000-000000000005 note 'Use strict weekday offsets' --as decision",
         "polylogue session:codex:01a20000-0005-7000-8000-000000000005 note 'Check the Friday boundary' --as finding --evidence message:codex:msg_01a20000u2",
     ];
     ImportLines(ImportLinesStep) => "import-lines", Write, &[
-        r#"polylogue import-lines '{"kind":"note","value":"Check the totals","links":[{"role":"about","reference":"session:codex:example"}]}'"#,
+        r#"polylogue import-lines '{"kind":"note","value":"Check the totals","links":[{"role":"about","reference":"session:codex:01a20000-0005-7000-8000-000000000005"}]}'"#,
     ];
     Tag(TagStep) => "tag", Write, &["polylogue 'sessions where repo:morrow' tag reviewed --all"];
     Field(FieldStep, boxed) => "field", Write, &[
-        "polylogue field order/end 'How did the order end?' --type enum --values report,stopped,none --on orders",
-        "polylogue field order/end 'How did the order end, read to its last message?' --meaning same",
+        "polylogue field prompt/task 'What is being requested?' --type enum --values review,change,note --on messages",
+        "polylogue field prompt/task 'What does the user ask for?' --meaning same",
     ];
     Set(SetStep) => "set", Write, &[
-        "polylogue message:codex:019d0f2a set order/end=report --why 'the last message is the report'",
-        "polylogue message:codex:019d0f2a set order/end --cannot-say 'still running'",
+        "polylogue message:codex:msg_01a20000u2 set prompt/task=review --why 'asks for edge cases'",
+        "polylogue message:codex:msg_01a20006u2 set prompt/task --cannot-say 'unclear whether to implement or discuss'",
     ];
     Sheet(SheetStep) => "sheet", Read, &[
-        "polylogue 'orders where repo:morrow since:7d' sheet --fields order/end --part 2/5",
+        "polylogue 'messages where origin:codex written_by:human' sheet --fields prompt/task",
     ];
     Fill(FillStep) => "fill", Write, &[
-        r#"polylogue fill '{"target":"message:codex:019d0f2a","field":"order/end","value":"report"}'"#,
+        r#"polylogue fill '{"target":"message:codex:msg_01a20000u17","field":"prompt/task","value":"note"}'"#,
     ];
-    Edit(EditStep) => "edit", Write, &["polylogue annotation:ID edit 'the corrected text'"];
-    Withdraw(WithdrawStep) => "withdraw", Write, &["polylogue annotation:ID withdraw --reason superseded"];
-    Judge(JudgeStep) => "judge", Write, &["polylogue annotation:ID judge accept"];
+    Edit(EditStep) => "edit", Write, &["polylogue 'annotations where kind:note about:session:codex:01a20000-0005-7000-8000-000000000005' edit 'Check the Friday totals'"];
+    Withdraw(WithdrawStep) => "withdraw", Write, &["polylogue 'annotations where kind:note about:session:codex:01a20000-0005-7000-8000-000000000005' withdraw --reason superseded"];
+    Judge(JudgeStep) => "judge", Write, &["polylogue 'annotations where kind:finding about:session:codex:01a20000-0005-7000-8000-000000000005' judge accept"];
     Save(SaveStep, boxed) => "save", Write, &[
-        "polylogue 'tool_calls where outcome:error since:7d' save failing-calls",
-        "polylogue 'sessions where outlier:true' save outliers --watch --hold 20m --notify",
-        "polylogue 'sessions where repo:morrow since:7d' save page:morrow-week --section Sessions --as card",
-        "polylogue 'sessions where repo:morrow since:7d' save page:morrow-week --live --as table",
+        "polylogue 'tool_calls where outcome:error' save failing-calls --all",
+        "polylogue 'sessions where outlier:true' save outliers --watch --hold 20m --notify --all --dry-run",
+        "polylogue 'sessions where repo:morrow' save page:morrow --as card --all",
+        "polylogue 'sessions where repo:morrow' save page:morrow --live --as table",
     ];
-    Send(SendStep) => "send", Act, &["polylogue session:codex:01a20000-0005-7000-8000-000000000005 send 'rebase on master first'"];
-    Answer(AnswerStep) => "answer", Act, &["polylogue session:codex:01a20000-0005-7000-8000-000000000005 answer allow"];
-    Interrupt(InterruptStep) => "interrupt", Act, &["polylogue session:codex:01a20000-0005-7000-8000-000000000005 interrupt"];
+    Send(SendStep) => "send", Act, &["polylogue session:codex:01a20000-0005-7000-8000-000000000005 send 'rebase on master first' --dry-run"];
+    Answer(AnswerStep) => "answer", Act, &["polylogue session:codex:01a20000-0005-7000-8000-000000000005 answer allow --dry-run"];
+    Interrupt(InterruptStep) => "interrupt", Act, &["polylogue session:codex:01a20000-0005-7000-8000-000000000005 interrupt --dry-run"];
     Resume(ResumeStep) => "resume", Act, &[
         "polylogue resume",
-        "polylogue self resume --in codex",
-        "polylogue self resume --fork",
+        "polylogue self resume --in codex --dry-run",
+        "polylogue self resume --fork --dry-run",
     ];
 }
 

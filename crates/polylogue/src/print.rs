@@ -1076,6 +1076,11 @@ pub fn verification(found: &polylogue_store::verify::Verification, _style: TextS
         counts.blobs,
         counts.blob_bytes
     );
+    if let Some(r) = &found.recovery {
+        writeln!(out, "recovery {}: {} packs, {} external originals, {} bodies, {} requests, {} annotations, {} deliveries, {} purchases, {} vectors, {} query vectors",
+            if r.complete { "complete" } else { "incomplete" }, r.packs, r.originals, r.bodies, r.requests, r.annotations, r.deliveries, r.purchases, r.vectors, r.query_vectors)
+            .expect("writing to a String");
+    }
     if counts.end_only_revisions > 0 {
         writeln!(
             out,

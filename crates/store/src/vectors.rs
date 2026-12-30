@@ -266,8 +266,7 @@ row! {
 row! {
     /// What one model has been sent: since the archive began, and since the
     /// start of a month.
-    #[derive(Eq, Serialize, serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
+    #[derive(Eq)]
     pub struct ModelSent {
         pub provider: String,
         pub model: String,
@@ -508,9 +507,8 @@ impl Vectors {
         Ok(found.map(|row| floats(&row.vector)))
     }
 
-    /// Stores the provider's vector for a query text (NFC) under its
-    /// embedding key. A text already stored under the key keeps the vector
-    /// stored first, the one every earlier ranking used.
+    /// Stores a query vector without a provider request.
+    #[cfg(any(test, feature = "fixture"))]
     pub fn put_query_vector(
         &self,
         key: &str,
@@ -521,8 +519,9 @@ impl Vectors {
         self.put_bought_query_vector(key, text, values, None, clock)
     }
 
-    /// [`Self::put_query_vector`] together with the request that bought the
-    /// vector, in one transaction.
+    /// Stores the provider's vector for a query text (NFC) and the request
+    /// that bought it in one transaction. Keep the first vector stored for
+    /// this text and embedding key, the one every earlier ranking used.
     pub fn put_bought_query_vector(
         &self,
         key: &str,
@@ -1008,9 +1007,11 @@ fn record_call(
     )
     .and_then(|nusd| i64::try_from(nusd).ok())
     .ok_or_else(|| StoreError::internal("a provider request's cost is out of range"))?;
+    // Two copies can send the same number of identical requests at the
+    // same time. Give each purchase its own recorder at the point of sale.
     tx.execute(
         "INSERT INTO vectors.provider_call(recorder, sequence, sent_at, provider, model, input_type, inputs, tokens, reported, free_tokens, cost_nusd)
-         SELECT a.value, 1 + coalesce((SELECT max(sequence) FROM vectors.provider_call WHERE recorder = a.value), 0),
+         SELECT a.value || '/' || lower(hex(randomblob(16))), 1,
              ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9
          FROM vectors.meta a WHERE a.key = 'archive_id'",
         params![

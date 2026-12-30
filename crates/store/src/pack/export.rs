@@ -49,6 +49,7 @@ const TABLES: &str = "
     PRAGMA synchronous = OFF;
     -- What the packs named in the selection carry: blobs and records by hash.
     CREATE TABLE carried(hash BLOB PRIMARY KEY) STRICT, WITHOUT ROWID;
+    CREATE TABLE acquisitions(hash BLOB PRIMARY KEY) STRICT, WITHOUT ROWID;
     -- The blobs this pack's records name.
     CREATE TABLE named(hash BLOB PRIMARY KEY) STRICT, WITHOUT ROWID;
     -- The annotations the requests here wrote.
@@ -111,7 +112,10 @@ impl Archive {
         export.entries(&after, check)?;
         export.others(check)?;
         export.bodies()?;
-        export.queries(check)?;
+        visit_queries(&inputs, |record| {
+            check()?;
+            export.put_new(&record)
+        })?;
         export.authored(check)?;
         export.vectors(check)?;
         export.blobs(self.blobs()?.root(), check)?;
@@ -173,7 +177,11 @@ impl Export<'_> {
                     .filter(|line| !line.is_empty())
                 {
                     match canonical(line, &name)? {
-                        Record::Entry(_) => {}
+                        Record::Entry(entry) => {
+                            // A dispute can fill a manifest range but cannot
+                            // stand in for the readable statement it names.
+                            self.mark("acquisitions", entry.fingerprint()?)?;
+                        }
                         Record::Blob(blob) => self.mark("carried", blob.blob)?,
                         record @ (Record::Vector(_) | Record::QueryVector(_)) => {
                             self.mark("carried", hash_of(&super::vectors::placeless(&record))?)?;
@@ -239,33 +247,6 @@ impl Export<'_> {
         )
     }
 
-    /// Every query and every run, in the order written.
-    fn queries(&mut self, check: impl Fn() -> Result<()>) -> Result<()> {
-        let conn = self.inputs;
-        let mut queries =
-            conn.prepare("SELECT hash FROM queries.query ORDER BY commit_number, hash")?;
-        let mut queries = queries.query([])?;
-        while let Some(row) = queries.next()? {
-            check()?;
-            let key: String = row.get(0)?;
-            let object =
-                crate::query_objects::query_object_on(conn, &key)?.or_stored("a query is gone")?;
-            self.put_new(&Record::Query(Query::of(&object)?))?;
-        }
-        let mut runs = conn.prepare(
-            "SELECT id FROM queries.query_run
-             ORDER BY commit_number IS NULL, commit_number, started_at, id",
-        )?;
-        let mut runs = runs.query([])?;
-        while let Some(row) = runs.next()? {
-            check()?;
-            let id: String = row.get(0)?;
-            let (run, outcome) = crate::query_objects::run_parts(conn, &id)?;
-            self.put_new(&Record::Run(Run::of(&id, run.as_ref(), outcome.as_ref())?))?;
-        }
-        Ok(())
-    }
-
     /// Every request in the order written, then the annotations no request
     /// here wrote and those that imports carried.
     fn authored(&mut self, check: impl Fn() -> Result<()>) -> Result<()> {
@@ -302,29 +283,47 @@ impl Export<'_> {
 
     /// Every vector, what the provider refused and what was paid.
     fn vectors(&mut self, check: impl Fn() -> Result<()>) -> Result<()> {
+        let mut gathered = super::vectors::Gathered::default();
         let conn = self.inputs;
-        let this = std::cell::RefCell::new(self);
-        super::vectors::export(
-            conn,
-            |record| {
-                check()?;
-                Ok(!this.borrow().holds("carried", hash_of(record)?)?)
-            },
-            |values, records| {
-                let mut this = this.borrow_mut();
-                let blob = BlobHash::of(values);
-                // The archive can hold the same bytes for another reason.
-                // They are then copied with its other blobs.
-                if !values.is_empty()
-                    && (!this.holds("named", blob)? || this.holds("carried", blob)?)
-                {
-                    this.writer.blob(values)?;
-                }
-                records
-                    .iter()
-                    .try_for_each(|record| this.writer.record(record))
-            },
-        )
+        super::vectors::visit(conn, |record, values| {
+            check()?;
+            if !self.holds("carried", hash_of(&record)?)? {
+                gathered.add(record, values, &mut |bytes, records| {
+                    self.vector_blob(bytes, records)
+                })?;
+            }
+            Ok(())
+        })?;
+        gathered.flush(&mut |bytes, records| self.vector_blob(bytes, records))
+    }
+
+    fn vector_blob(&mut self, values: &[u8], records: Vec<Record>) -> Result<()> {
+        // A blob held for another reason is copied with the archive blobs.
+        if !values.is_empty() {
+            let blob = BlobHash::of(values);
+            if !self.holds("named", blob)? || self.holds("carried", blob)? {
+                self.writer.blob(values)?;
+            }
+        }
+        records
+            .iter()
+            .try_for_each(|record| self.writer.record(record))
+    }
+
+    fn covered(&self, after: &BTreeMap<String, i64>, entry: &super::Entry) -> Result<bool> {
+        if after
+            .get(&entry.recorder)
+            .is_none_or(|last| entry.sequence > *last)
+        {
+            return Ok(false);
+        }
+        if self.holds("acquisitions", entry.fingerprint()?)? {
+            return Ok(true);
+        }
+        Err(StoreError::Conflict(format!(
+            "{} is absent or different in the base pack. Export without --since to include both histories.",
+            entry.id()
+        )))
     }
 
     /// Every entry after those given, in the order they were recorded.
@@ -344,12 +343,11 @@ impl Export<'_> {
         let mut entries = entries.query([])?;
         while let Some(row) = entries.next()? {
             let id = EntryId(row.get(0)?, row.get(1)?);
-            if after.get(&id.0).is_some_and(|last| id.1 <= *last) {
-                continue;
-            }
             check()?;
             let entry = entry_at(inputs, &id)?.or_stored("an entry's rows are gone")?;
-            self.put(&Record::Entry(Box::new(entry)))?;
+            if !self.covered(after, &entry)? {
+                self.put(&Record::Entry(Box::new(entry)))?;
+            }
         }
         // Entries no row states: they are kept as their recorder stated them.
         let mut kept = inputs.prepare(
@@ -363,17 +361,21 @@ impl Export<'_> {
                 return Err(StoreError::stored(0, "a kept entry is another record"));
             };
             if row.get::<_, bool>(1)? {
+                if super::rows::resolved(inputs, &record)? {
+                    continue;
+                }
                 self.put_new(&Record::Conflict(Conflict {
                     record: Box::new(record),
                 }))?;
-            } else if after
-                .get(&entry.recorder)
-                .is_none_or(|last| entry.sequence > *last)
+            } else if !self.covered(after, entry)?
                 && !inputs.exists(
                     "SELECT EXISTS(SELECT 1 FROM inputs.recorder n JOIN inputs.revision v
-                         ON v.recorder = n.pk AND v.sequence = ?2 WHERE n.id = ?1)",
+                         ON v.recorder = n.pk AND v.sequence = ?2 WHERE n.id = ?1)
+                      OR EXISTS(SELECT 1 FROM inputs.recorder n JOIN inputs.observation o
+                         ON o.recorder = n.pk AND o.sequence = ?2 WHERE n.id = ?1)",
                     params![entry.recorder, entry.sequence],
                 )?
+                && entry_at(inputs, &entry.id())?.as_ref() == Some(entry.as_ref())
             {
                 self.put(&record)?;
             }
@@ -501,8 +503,7 @@ impl Export<'_> {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut omissions = stated.to_vec();
         for id in packs {
-            let manifest = crate::blobs::read(self.inputs, blobs, &id)?;
-            let manifest: super::Manifest = canonical(&manifest, "manifest")?;
+            let manifest = super::manifest(self.inputs, blobs, id)?;
             for omission in manifest.omissions {
                 if !omissions.contains(&omission) {
                     omissions.push(omission);
@@ -518,4 +519,31 @@ fn hash_of(record: &Record) -> Result<BlobHash> {
     let line = canonical_json::canonical_json(record)
         .map_err(|error| super::malformed(record.identity(), error))?;
     Ok(BlobHash::of(&line))
+}
+
+/// Every query and every run, in the order written.
+pub(crate) fn visit_queries(
+    conn: &Connection,
+    mut accept: impl FnMut(Record) -> Result<()>,
+) -> Result<()> {
+    let mut queries =
+        conn.prepare("SELECT hash FROM queries.query ORDER BY commit_number, hash")?;
+    let mut queries = queries.query([])?;
+    while let Some(row) = queries.next()? {
+        let key: String = row.get(0)?;
+        let object =
+            crate::query_objects::query_object_on(conn, &key)?.or_stored("a query is gone")?;
+        accept(Record::Query(Query::of(&object)?))?;
+    }
+    let mut runs = conn.prepare(
+        "SELECT id FROM queries.query_run
+             ORDER BY commit_number IS NULL, commit_number, started_at, id",
+    )?;
+    let mut runs = runs.query([])?;
+    while let Some(row) = runs.next()? {
+        let id: String = row.get(0)?;
+        let (run, outcome) = crate::query_objects::run_parts(conn, &id)?;
+        accept(Record::Run(Run::of(&id, run.as_ref(), outcome.as_ref())?))?;
+    }
+    Ok(())
 }

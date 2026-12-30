@@ -75,6 +75,8 @@ pub(crate) struct Task<C> {
     /// part until it is answered, which is when its writer has committed
     /// what it made.
     pub keeps: bool,
+    /// What status shows during a part, and what the part works on.
+    pub doing: (&'static str, String),
     pub work: Box<dyn Work<C>>,
     /// Tells the task's owner, with the panic's message, that the task
     /// ended without its result because ending it panicked.
@@ -400,6 +402,14 @@ impl<C: Send + Sync + 'static> Shell<C> {
         }
     }
 
+    /// Gives the waiting tasks that work on `subject` this `rank`, if it
+    /// goes before theirs.
+    pub(crate) fn raise(&self, subject: &str, rank: Rank) {
+        self.state()
+            .policy
+            .raise(rank, |task| task.doing.1 == subject);
+    }
+
     /// The stop request was made: no task is let in or taken from here,
     /// and running ones end after their part. [`Self::end_tasks`] or
     /// [`Self::close`] ends the ones that wait.
@@ -524,7 +534,11 @@ impl<C: Send + Sync + 'static> Shell<C> {
         });
         if let Some(panic) = panic {
             // This is the final fallback. A second panic must still release the answer slot.
-            catch_unwind(AssertUnwindSafe(|| lost(panic))).ok();
+            catch_unwind(AssertUnwindSafe(|| {
+                super::sys::report_panic(&panic);
+                lost(panic);
+            }))
+            .ok();
         }
         let mut state = self.state();
         state.unanswered -= 1;
@@ -674,9 +688,9 @@ fn work<C: Send + Sync + 'static>(
                 },
             );
             let more = {
-                let work = &mut held.task.work;
+                let Task { doing, work, .. } = &mut held.task;
                 catch_unwind(AssertUnwindSafe(|| {
-                    let more = work.part(&shell.context, &hand);
+                    let more = super::sys::during(doing, || work.part(&shell.context, &hand));
                     (more, work.bytes(), work.kept_aside())
                 }))
             };
@@ -715,8 +729,10 @@ fn work<C: Send + Sync + 'static>(
                     break Some((task, cut, kept));
                 }
                 Next::SetAside(mut aside, keep) => {
-                    let work = &mut aside.task.work;
-                    let let_go = catch_unwind(AssertUnwindSafe(|| work.set_aside(keep)));
+                    let let_go = catch_unwind(AssertUnwindSafe(|| {
+                        super::sys::give_way();
+                        aside.task.work.set_aside(keep);
+                    }));
                     let mut state = shell.state();
                     break match let_go {
                         Ok(()) => match state.policy.put_back(aside) {

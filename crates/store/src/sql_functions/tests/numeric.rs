@@ -176,7 +176,7 @@ fn kept_time_and_row_identity_need_captured_scalars() {
         .is_err()
     );
     let opaque: String = conn
-        .query_row(r#"SELECT pl_saved_identity('["001"]',0,1)"#, [], |row| {
+        .query_row(r#"SELECT pl_saved_identity('["001"]',0,1,0)"#, [], |row| {
             row.get(0)
         })
         .unwrap();
@@ -184,18 +184,31 @@ fn kept_time_and_row_identity_need_captured_scalars() {
     for (index, count) in [(-1, 1), (0, -1), (1, 1)] {
         assert!(
             conn.query_row(
-                "SELECT pl_saved_identity('[1]',?1,?2)",
+                "SELECT pl_saved_identity('[1]',?1,?2,0)",
                 [index, count],
                 |row| row.get::<_, i64>(0)
             )
             .is_err()
         );
     }
+    let optional = |key: &str| {
+        conn.query_row("SELECT pl_saved_identity(?1,0,1,1)", [key], |row| {
+            row.get::<_, Option<String>>(0)
+        })
+    };
+    assert_eq!(optional("[null]").unwrap(), None);
+    assert_eq!(optional(r#"[""]"#).unwrap().as_deref(), Some(""));
+    assert!(optional("[null,null]").is_err());
+    assert!(optional("[]").is_err());
     for value in ["null", "[]", "[null]", "[{}]", "[9223372036854775808]"] {
         assert!(
-            conn.query_row("SELECT pl_saved_identity(?1,0,1)", [value], |row| row
-                .get::<_, String>(0))
-                .is_err(),
+            conn.query_row("SELECT pl_saved_identity(?1,0,1,0)", [value], |row| row
+                .get::<_, Option<
+                String,
+            >>(
+                0
+            ))
+            .is_err(),
             "{value}"
         );
     }

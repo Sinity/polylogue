@@ -166,21 +166,22 @@ pub(super) fn capture_matches(
     }))
 }
 
-/// The output names of the columns that name a group.
+/// A saved group can be compared only if every key survived projection.
 fn group_keys(program: &Program) -> Vec<String> {
     let RowKind::Group { columns } = &program.row_kind else {
         return Vec::new();
     };
     columns
         .iter()
-        .filter_map(|slot| {
+        .map(|slot| {
             program
                 .column_slots
                 .iter()
                 .find(|(_, column)| *column == slot)
                 .map(|(name, _)| name.clone())
         })
-        .collect()
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default()
 }
 
 pub(super) fn describe_saved(

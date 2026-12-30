@@ -13,6 +13,14 @@ pub(super) struct Services {
 }
 
 impl ReadServices for Services {
+    fn replay_transcript<'a>(
+        &self,
+        _: &'a Reader<'_>,
+        _: polylogue_store::read::TranscriptCaptures,
+    ) -> Result<(Reader<'a>, Vec<String>), Error> {
+        panic!("this fixture has no capture parser")
+    }
+
     fn requests(&self) -> &polylogue_model::user::RequestMetadata {
         &self.requests
     }
@@ -104,41 +112,40 @@ fn snapshot_read_page_and_stream_keep_parent_and_child_while_summaries_are_held(
     let pool = archive.reads().unwrap();
     let limit = ReadLimit::new(Duration::from_secs(5), archive.archive.stop().child());
     let mut output = Vec::new();
-    let page =
-        limit.scope(|| {
-            let reader = pool.reader().unwrap();
-            let before = reader.read_position().unwrap();
-            crate::resolve_start(&reader, &operation, &mut request).unwrap();
-            let mut request = crate::with_alternates(&reader, &services, request).unwrap();
-            let (page, _) = crate::page(&reader, &services, &request, &operation, None).unwrap();
-            assert_eq!(page.snapshot.read_position, before);
-            assert!(page.snapshot.missing.contains(&Missing::counted(
-                MissingKind::SessionDetails,
-                2,
-                false
-            )));
+    let page = limit.scope(|| {
+        let reader = pool.reader().unwrap();
+        let before = reader.read_position().unwrap();
+        let (page, _) = crate::page(&reader, &services, &mut request, &operation, None).unwrap();
+        assert_eq!(page.snapshot.read_position, before);
+        assert!(page.snapshot.missing.contains(&Missing::counted(
+            MissingKind::SessionDetails,
+            2,
+            false
+        )));
 
-            // A fresh transaction can see the append. Streaming the accepted read
-            // must still return both the original prefix and the original tail.
-            archive.write_underived("child", prose("child", 1, 4, "new tail"));
-            let fresh = pool.reader().unwrap();
-            let advanced = fresh.read_position().unwrap();
-            assert!(advanced.index > before.index);
-            let (latest, _) = crate::page(&fresh, &services, &request, &operation, None).unwrap();
-            assert_eq!(latest.snapshot.read_position, advanced);
-            assert!(
-                latest.document.items.iter().any(
-                    |item| matches!(&item.kind, ItemKind::Text { text } if text == "new tail")
-                )
-            );
-            request.delivery = ReadDelivery::Stream;
-            crate::stream(&reader, &services, &request, &operation, &mut output).unwrap();
-            assert_eq!(reader.read_position().unwrap(), before);
-            // Both accepted reads stay pinned. A third transaction can
-            // already see a later background publication.
-            assert_eq!(fresh.read_position().unwrap(), advanced);
-            page
-        });
+        // A fresh transaction can see the append. Streaming the accepted read
+        // must still return both the original prefix and the original tail.
+        archive.write_underived("child", prose("child", 1, 4, "new tail"));
+        let fresh = pool.reader().unwrap();
+        let advanced = fresh.read_position().unwrap();
+        assert!(advanced.index > before.index);
+        let (latest, _) = crate::page(&fresh, &services, &mut request, &operation, None).unwrap();
+        assert_eq!(latest.snapshot.read_position, advanced);
+        assert!(
+            latest
+                .document
+                .items
+                .iter()
+                .any(|item| matches!(&item.kind, ItemKind::Text { text } if text == "new tail"))
+        );
+        request.delivery = ReadDelivery::Stream;
+        crate::stream(&reader, &services, &mut request, &operation, &mut output).unwrap();
+        assert_eq!(reader.read_position().unwrap(), before);
+        // Both accepted reads stay pinned. A third transaction can
+        // already see a later background publication.
+        assert_eq!(fresh.read_position().unwrap(), advanced);
+        page
+    });
     let text: Vec<_> = page
         .document
         .items
@@ -235,9 +242,7 @@ pub(super) fn read(
         },
     );
     request.budget = budget;
-    crate::resolve_start(reader, &operation, &mut request).unwrap();
-    let request = crate::with_alternates(reader, services, request).unwrap();
-    crate::page(reader, services, &request, &operation, None)
+    crate::page(reader, services, &mut request, &operation, None)
         .unwrap()
         .0
 }

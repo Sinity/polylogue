@@ -1038,6 +1038,10 @@ fn pid_of(status: &Value) -> Option<u32> {
 pub fn product_counters(object: &Value) -> Vec<(String, f64)> {
     let mut counters = Vec::new();
     for (name, value) in object.as_object().into_iter().flatten() {
+        // An append run subtracts these counters at its two boundaries.
+        if name == "max_parse_wait_ms" {
+            continue;
+        }
         match value {
             Value::Number(n) => counters.extend(n.as_f64().map(|v| (name.clone(), v))),
             Value::Object(inner) => counters.extend(
@@ -1322,15 +1326,7 @@ pub fn accounting_figures(
             .zip(input_bytes)
             .map(|(b, input)| b as f64 / input as f64)
     };
-    figures.work(
-        "read_bytes",
-        accounting.read_bytes.map(|bytes| bytes as f64),
-    );
-    figures.work(
-        "written_bytes",
-        accounting.written_bytes.map(|bytes| bytes as f64),
-    );
-    figures.work("cpu_seconds", accounting.cpu_seconds);
+    figures.phase("", accounting);
     figures.work("instructions", instructions);
     figures.work("read_per_input_byte", per_input(accounting.read_bytes));
     figures.work(
@@ -1664,7 +1660,7 @@ pub fn run(
     let poll = Duration::from_secs(args.poll_seconds);
     let mut missed = 0;
     let mut failure = None;
-    let outcome = loop {
+    let mut outcome = loop {
         let remaining = timeout.saturating_sub(started.elapsed());
         if remaining.is_zero() {
             break "timeout";
@@ -1793,11 +1789,13 @@ pub fn run(
         }
     };
     let end_seconds = started.elapsed().as_secs_f64();
-    let idle = (outcome == "completed" && args.idle_seconds > 0).then(|| {
-        let before = unit.accounting();
-        thread::sleep(Duration::from_secs(args.idle_seconds));
-        unit.accounting().since(before)
-    });
+    let mut idle = None;
+    if outcome == "completed" && args.idle_seconds > 0 {
+        idle = unit.left_alone(Duration::from_secs(args.idle_seconds));
+        if idle.is_none() {
+            outcome = "daemon_exited";
+        }
+    }
     stop.store(true, Ordering::Relaxed);
     // Close the measurement window before requesting shutdown. Finish any
     // probe already in flight on the serving daemon and keep its result.
@@ -1864,10 +1862,7 @@ pub fn run(
     accounting_figures(&mut figures, accounting, instructions, input_bytes);
     memory_figures(&mut figures, memory_events);
     if let Some(idle) = idle {
-        let number = |bytes: Option<u64>| bytes.map(|bytes| bytes as f64);
-        figures.work("idle.cpu_seconds", idle.cpu_seconds);
-        figures.work("idle.read_bytes", number(idle.read_bytes));
-        figures.work("idle.written_bytes", number(idle.written_bytes));
+        figures.phase("idle.", idle);
     }
     // The most the archive took at any poll, with what was removed later.
     figures.work(
@@ -1990,6 +1985,15 @@ pub fn run(
             restart["spent_getting_back"]["read_bytes"].as_f64(),
         );
     }
+    // The maximum across daemon lifetimes, including before a restart.
+    let max_wait = observations
+        .iter()
+        .filter_map(|o| o.status.as_ref()?["since_start"]["max_parse_wait_ms"].as_u64())
+        .max();
+    figures.time(
+        "max_parse_wait_seconds",
+        max_wait.map(|ms| ms as f64 / 1000.0),
+    );
     let reads = read_figures(&mut figures, &timings);
     let time_left = time_left_check(&observations, converged);
     for (point, check) in time_left["at"].as_object().into_iter().flatten() {

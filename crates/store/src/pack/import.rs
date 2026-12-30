@@ -43,6 +43,7 @@ impl PackRecords {
         commit_number: i64,
     ) -> Result<Vec<Outcome>> {
         let id = &self.pack.0[..];
+        super::rows::own_entries_stay_apart(tx)?;
         // A pack is named from its first commit on, so one that was stopped
         // is known to be incomplete.
         tx.execute(
@@ -55,6 +56,7 @@ impl PackRecords {
             blobs,
             pack: self.pack,
             commit_number,
+            disputed: Default::default(),
         };
         let outcomes = self
             .records
@@ -321,7 +323,16 @@ fn not_whole(error: StoreError, blob: BlobHash) -> StoreError {
 
 fn name(record: &Record) -> String {
     match record {
-        Record::Entry(entry) => entry.id().to_string(),
+        Record::Entry(entry) => format!(
+            "{} (input {}){}",
+            entry.id(),
+            entry.input.id,
+            if entry.commit.is_none() {
+                ". No originating commit. Pack again from the source archive with this release"
+            } else {
+                ""
+            }
+        ),
         record => format!("{} {}", record.kind(), record.identity()),
     }
 }

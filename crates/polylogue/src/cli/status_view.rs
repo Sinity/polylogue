@@ -285,11 +285,9 @@ fn now(status: &Answer, view: &View<'_>) -> Vec<String> {
         if let Some(reached) = stage.reached {
             let date = view.date(reached.unix_ms());
             lines.push(view.dim(&match stage.name.as_str() {
-                stages::PARSING => format!("latest batch reached files observed on {date}"),
-                stages::SEARCH => format!(
-                    "searchable back to {date}; a search says when it may miss older matches"
-                ),
-                _ => format!("done back to {date}"),
+                stages::PARSING => format!("latest batch reached files dated {date}"),
+                stages::SEARCH => format!("latest batch reached texts dated {date}"),
+                _ => format!("latest batch reached {date}"),
             }));
         }
         if let Some(seconds) = stage.seconds_without_progress(view.now_ms)
@@ -1020,8 +1018,6 @@ fn pending(status: &Answer) -> Vec<String> {
 /// Observation time is on the capture clock. Indexed activity is a
 /// transcript time, not the commit time or a measure of processing delay.
 fn origin_activity(status: &Answer, view: &View<'_>) -> Vec<String> {
-    let observed = &status.loop_status.since_start.file_observations_ms;
-    let mut names: std::collections::BTreeSet<&str> = observed.keys().map(String::as_str).collect();
     let mut counts = std::collections::BTreeMap::<&str, Vec<String>>::new();
     if let Some(files) = &status.files {
         for row in &files.counts {
@@ -1037,40 +1033,30 @@ fn origin_activity(status: &Answer, view: &View<'_>) -> Vec<String> {
                 FileState::ReadAgain => "pending reparse",
                 FileState::NewLines => "pending new lines",
             };
-            if view.details || !matches!(row.state, FileState::Read | FileState::Side) {
-                names.insert(&row.origin);
-            }
             counts
                 .entry(&row.origin)
                 .or_default()
                 .push(format!("{} {label}", count_words(row.count)));
         }
     }
-    if view.details {
-        names.extend(status.origins.iter().map(|row| row.origin.as_str()));
-    }
-    if names.is_empty() {
+    if status.origins.is_empty() {
         return Vec::new();
     }
-    let mut lines = vec![
-        "File observations this run and indexed activity · provider history may be incomplete"
-            .into(),
-    ];
-    for name in names {
-        let seen = observed
-            .get(name)
-            .map(|ms| view.time(*ms))
-            .unwrap_or_else(|| "unknown".into());
-        let indexed = status
-            .origins
-            .iter()
-            .find(|row| row.origin == name)
-            .and_then(|row| row.newest_active)
-            .map(|at| view.time(at.unix_ms()))
-            .unwrap_or_else(|| "unknown".into());
+    let mut lines = vec!["Source coverage · provider history may be incomplete".into()];
+    for row in &status.origins {
+        let name = row.origin.as_str();
+        let time = |at: Option<polylogue_model::Timestamp>| {
+            at.map(|t| view.time(t.unix_ms()))
+                .unwrap_or_else(|| "unknown".into())
+        };
+        let reason = row
+            .reason
+            .as_deref()
+            .map(|r| format!(" ({})", clean(r)))
+            .unwrap_or_default();
         lines.push(format!(
-            "  {} · observed {seen} · indexed activity {indexed}",
-            clean(name)
+            "  {} · {}{reason} · observed {} · indexed activity {} · {} files · {} sessions · {} unrecognized",
+            clean(name), row.state, time(row.newest), time(row.newest_active), count_words(row.files), count_words(row.sessions), count_words(row.unrecognized)
         ));
         if let Some(parts) = counts.get(name) {
             lines.push(view.dim(&format!("    {}", parts.join(" · "))));
@@ -1125,10 +1111,30 @@ fn sources(status: &Answer, view: &View<'_>) -> Vec<String> {
                 line.push_str(" (differs from daemon)");
             }
         }
-        if let Some(count) = contact.problems {
-            line.push_str(&format!(" · recent problems: {count}"));
-        }
         lines.push(line);
+        if let Some(installed) = &contact.installed_version {
+            let comparison = format!(
+                "installed {} · latest capture {}",
+                clean(installed),
+                contact
+                    .capture_version
+                    .as_deref()
+                    .map(clean)
+                    .unwrap_or_else(|| "unknown".into())
+            );
+            lines.push(if contact.version_mismatch == Some(true) {
+                view.warning(&format!("  Extension version mismatch · {comparison}"))
+            } else {
+                format!("  {comparison}")
+            });
+        }
+        for problem in &contact.problems {
+            lines.push(format!(
+                "  {} · {}",
+                view.time(problem.at.unix_ms()),
+                clean(&problem.text)
+            ));
+        }
     }
     if let Some(source) = &status.sources {
         if !source.watching {
@@ -1242,7 +1248,15 @@ fn sources(status: &Answer, view: &View<'_>) -> Vec<String> {
                             clean(&entry.pattern),
                             clean(reason)
                         ),
-                        _ => format!("{} {}", count_words(entry.files), clean(&entry.pattern)),
+                        _ => {
+                            let example = entry.example.as_deref().filter(|e| *e != entry.pattern);
+                            format!(
+                                "{} {}{}",
+                                count_words(entry.files),
+                                clean(&entry.pattern),
+                                example.map_or(String::new(), |e| format!(" ({})", clean(e)))
+                            )
+                        }
                     })
                     .collect();
                 if !each.is_empty() {
@@ -1378,31 +1392,9 @@ fn threads(status: &Answer, view: &View<'_>) -> Vec<String> {
 /// Kinds of thread `COUNTERS` names, most CPU first.
 const THREAD_KINDS_SHOWN: usize = 8;
 
-/// `longest wait to be parsed 4m so far (backlog) · 12s ended (new)`.
-fn parse_waits(waits: &polylogue_engine::ParseWaits, now_ms: i64) -> Option<String> {
-    let words = |wait: &polylogue_engine::ParseWait, state: &str| {
-        let until = wait.until.map_or(now_ms, |until| until.unix_ms());
-        format!(
-            "{} {state} ({})",
-            duration(
-                u64::try_from(until.saturating_sub(wait.since.unix_ms())).unwrap_or_default(),
-                polylogue_render::DurationUnit::Second
-            ),
-            wait.waited_as.as_str()
-        )
-    };
-    let waiting = waits.waiting.as_ref().map(|wait| words(wait, "so far"));
-    let ended = waits
-        .longest_ended
-        .as_ref()
-        .map(|wait| words(wait, "ended"));
-    let parts: Vec<String> = waiting.into_iter().chain(ended).collect();
-    (!parts.is_empty()).then(|| format!("longest wait to be parsed {}", parts.join(" · ")))
-}
-
 /// With `--details`, the daemon process since it started: its CPU,
 /// seconds per pipeline stage, CPU per kind of thread, the index
-/// writer's work and the longest waits for a parse.
+/// writer's work and the oldest current parse wait.
 fn counters(status: &Answer, now_ms: i64) -> Vec<String> {
     let Some(counters) = &status.counters else {
         return Vec::new();
@@ -1470,7 +1462,26 @@ fn counters(status: &Answer, now_ms: i64) -> Vec<String> {
     if counters.writer.messages > 0 || counters.writer.statements > 0 {
         lines.push(format!("index writer {}", counters.writer));
     }
-    lines.extend(parse_waits(&status.loop_status.parse_waits, now_ms));
+    let report = &status.loop_status.since_start;
+    if let Some(ms) = report.max_parse_wait_ms {
+        let reason = report
+            .max_parse_wait_reason
+            .as_deref()
+            .map(|reason| format!(" ({reason})"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "longest completed parse wait {}{reason}",
+            duration(ms, polylogue_render::DurationUnit::Second)
+        ));
+    }
+    if let Some(wait) = &status.loop_status.parse_wait {
+        let ms = u64::try_from(now_ms.saturating_sub(wait.since.unix_ms())).unwrap_or_default();
+        lines.push(format!(
+            "longest wait to be parsed {} so far ({})",
+            duration(ms, polylogue_render::DurationUnit::Second),
+            wait.reason
+        ));
+    }
     lines
 }
 

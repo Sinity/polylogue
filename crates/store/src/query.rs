@@ -23,7 +23,7 @@ pub mod ast {
 }
 pub use compile::{
     AttachedRowsPlan, ColKind, Column, ColumnReference, Definition, Explanations, IdCheck, Measure,
-    OrderKey, PageColumns, Param, Program, RowKind, SavedQuery, SavedResultSource, SemanticMatch,
-    Shape, SnippetTerms, Statements, WhyClause, compile, lower, lower_bound,
+    OrderKey, PageColumns, Program, RowKind, SavedQuery, SavedResultSource, SemanticMatch, Shape,
+    SnippetTerms, Statements, WhyClause, compile, lower, lower_bound,
 };
 pub use polylogue_query::{Options, QueryError, catalog, parse};

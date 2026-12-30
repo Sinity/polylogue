@@ -288,6 +288,17 @@ fn classes_partition_files_and_rename_moves_class() {
     fs::write(root.join("novel.xyz"), "unknown").unwrap();
     let c = config(home.path());
     let first = scan_with_file_counts(&c);
+    let names = |scan: &Scan| {
+        scan.roots
+            .iter()
+            .find(|r| r.path_bytes == root.as_os_str().as_encoded_bytes())
+            .unwrap()
+            .entries
+            .iter()
+            .filter_map(|entry| entry.example.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&first), ["novel.xyz"]);
     let totals = |scan: &Scan, class| {
         coverage(scan)
             .iter()

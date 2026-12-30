@@ -8,12 +8,12 @@
 //! affected row ([`ordered`]), after any changed row values commit. The
 //! writer accepts results only under the same [`Token`] the worker read.
 //!
-//! A row value (a shell call's normalized command) is not a summary: the writer writes it with its row by the same function,
-//! and it is computed here only when its version moves ([`RowValue`]).
+//! The writer normalizes shell commands with each call. Only a change to
+//! that rule requires recomputing stored row values here ([`Kind::Row`]).
 
 use crate::ConnExt as _;
 use crate::{Result, StoreError};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -64,6 +64,8 @@ struct Summary {
 /// The kinds of session summary (docs/measures.md, The declaration).
 #[derive(Clone, Copy)]
 enum Kind {
+    /// Computed with each row by the writer, replayed only on a rule change.
+    Row(fn(&Connection, i64, &mut Output) -> Result<()>),
     /// Computed when explicit ancestry changes or the rule moves.
     Lineage(fn(&Connection, i64, &mut Output) -> Result<()>),
     /// An ordered summary ([`ordered`]), resumed from saved state.
@@ -71,34 +73,6 @@ enum Kind {
     /// Computed from the ordered summaries and the session's records, every
     /// time the ordered summaries run.
     AfterOrdered(fn(&Connection, i64, &mut Output) -> Result<()>),
-}
-
-/// A value of one row (a shell call's normalized command): not a session
-/// summary, since the writer writes it with its row
-/// by the same function; it is computed here, for a session's rows, only
-/// when its version moves.
-#[derive(Clone, Copy)]
-struct RowValue {
-    /// Its key in `summary_state`; stable across versions.
-    name: &'static str,
-    version: Version,
-    compute: fn(&Connection, i64, &mut Output) -> Result<()>,
-}
-
-/// Every row value.
-const ROW_VALUES: &[RowValue] = &[tool_calls::COMMAND_NORM];
-
-/// The name and version of every summary in [`ALL`], then of every row
-/// value: the places the pass's resolved versions and a session's computed
-/// derivations refer to.
-fn declared() -> impl Iterator<Item = (&'static str, Version)> {
-    ALL.iter()
-        .map(|summary| (summary.name, summary.version))
-        .chain(ROW_VALUES.iter().map(|row| (row.name, row.version)))
-}
-
-fn name_of(place: usize) -> &'static str {
-    declared().nth(place).expect("a declared place").0
 }
 
 /// Rule versions stay readable; no summary reads the price catalog (costs
@@ -119,15 +93,17 @@ impl Version {
     }
 }
 
-/// Delayed summaries in application order. The ordered summaries resume,
+/// Row values and summaries in application order. The ordered summaries resume,
 /// run and publish together, so they are one entry with one stamp.
 const ALL: &[Summary] = &[
+    tool_calls::COMMAND_NORM,
     lineage::SUMMARY,
     Summary {
         name: ordered::NAME,
         version: Version::Ordered,
         kind: Kind::Ordered,
     },
+    counts::TOOL_COUNTS,
     session::SUMMARY,
     triage::SUMMARY,
     tokens::SUMMARY,
@@ -197,8 +173,8 @@ pub(crate) type Versions = BTreeMap<&'static str, String>;
 
 /// Every declared summary and row value with its current version.
 pub(crate) static VERSIONS: std::sync::LazyLock<Versions> = std::sync::LazyLock::new(|| {
-    declared()
-        .map(|(name, version)| (name, version.resolve()))
+    ALL.iter()
+        .map(|rule| (rule.name, rule.version.resolve()))
         .collect()
 });
 
@@ -818,9 +794,9 @@ impl<'a> Pass<'a> {
             if stopping() {
                 return Err(crate::StoreError::WriterGone);
             }
-            let tx = self.snapshot(read)?;
+            let tx = read.unchecked_transaction()?;
             let open = crate::timing::OpenRead::begin();
-            let snapshot = tx.as_deref().unwrap_or(read);
+            let snapshot = &tx;
             let Some((token, pending)) = Token::read(snapshot, pk)? else {
                 continue;
             };
@@ -832,7 +808,7 @@ impl<'a> Pass<'a> {
                 second.push(SessionWrite {
                     pk,
                     token,
-                    computed: Vec::new(),
+                    stamps: Vec::new(),
                     output: Output::default(),
                     restart: None,
                     folded: None,
@@ -841,16 +817,35 @@ impl<'a> Pass<'a> {
                 continue;
             }
             let doing = crate::activity::doing_on("summarizing", session_id(snapshot, pk)?);
-            let (mut stale, folds_moved) = self.stale(snapshot, pk, &pending)?;
+            let mut query = snapshot
+                .prepare_cached("SELECT name, version FROM summary_state WHERE session_pk = ?1")?;
+            let stored: HashMap<String, String> = query
+                .query_map([pk], |r| <(_, _)>::try_from(r))?
+                .collect::<rusqlite::Result<_>>()?;
+            drop(query);
+            // The token guards the rows and the last publication. A stamp
+            // records only a rule version, so an ordinary append changes none.
             let mut output = Output::default();
-            let mut computed = Vec::new();
-            for &i in &stale {
-                match ALL.get(i).map(|summary| summary.kind) {
-                    None => (ROW_VALUES[i - ALL.len()].compute)(snapshot, pk, &mut output)?,
-                    Some(Kind::Lineage(compute)) => compute(snapshot, pk, &mut output)?,
-                    Some(Kind::Ordered | Kind::AfterOrdered(_)) => continue,
+            let mut before = Vec::new();
+            let mut stamps = Vec::new();
+            let mut folds_moved = false;
+            for rule in ALL {
+                let moved = stored.get(rule.name) != self.versions.get(rule.name);
+                match rule.kind {
+                    Kind::Row(compute) | Kind::Lineage(compute) => {
+                        if moved || (pending.lineage && matches!(rule.kind, Kind::Lineage(_))) {
+                            compute(snapshot, pk, &mut output)?;
+                        }
+                        if moved {
+                            before.push(rule.name);
+                        }
+                    }
+                    Kind::Ordered | Kind::AfterOrdered(_) if moved => {
+                        folds_moved |= matches!(rule.kind, Kind::Ordered);
+                        stamps.push(rule.name);
+                    }
+                    _ => {}
                 }
-                computed.push(i);
             }
             let mut from = pending.from.clone();
             // Fold rules and command normalization can invalidate checkpoints.
@@ -866,11 +861,10 @@ impl<'a> Pass<'a> {
             // write to make.
             let needs_write = !output.command_norm.is_empty();
             let lineage = if needs_write {
-                stale.retain(|i| !computed.contains(i));
                 first.push(SessionWrite {
                     pk,
                     token,
-                    computed,
+                    stamps: before,
                     output,
                     restart,
                     folded: None,
@@ -878,13 +872,14 @@ impl<'a> Pass<'a> {
                 });
                 None
             } else {
+                stamps.extend(before);
                 output.lineage
             };
             taken.push(Fold {
                 pk,
                 token,
                 resume_at: token.summary,
-                stale,
+                stamps,
                 marked: pending.from,
                 from,
                 lineage,
@@ -908,41 +903,6 @@ impl<'a> Pass<'a> {
             });
         }
         Ok((taken, second))
-    }
-
-    /// Each session is read in a pinned snapshot.
-    fn snapshot<'c>(&self, read: &'c Connection) -> Result<Option<Transaction<'c>>> {
-        Ok(Some(read.unchecked_transaction()?))
-    }
-
-    /// Ordered folds run together. A moved fold invalidates the saved
-    /// state, while lineage and row values have independent causes.
-    fn stale(
-        &self,
-        read: &Connection,
-        pk: i64,
-        pending: &SummaryPending,
-    ) -> Result<(Vec<usize>, bool)> {
-        let mut stored = std::collections::HashMap::new();
-        let mut statement =
-            read.prepare_cached("SELECT name, version FROM summary_state WHERE session_pk = ?1")?;
-        for row in statement.query_map([pk], |r| <(String, String)>::try_from(r))? {
-            let (name, version) = row?;
-            stored.insert(name, version);
-        }
-        let moved = |i: usize| stored.get(name_of(i)) != self.versions.get(name_of(i));
-        let folds_moved = (0..ALL.len()).any(|i| matches!(ALL[i].kind, Kind::Ordered) && moved(i));
-        let stale = (0..ALL.len() + ROW_VALUES.len())
-            .filter(|&i| {
-                moved(i)
-                    || match ALL.get(i).map(|summary| summary.kind) {
-                        None => false,
-                        Some(Kind::Lineage(_)) => pending.lineage,
-                        Some(Kind::Ordered | Kind::AfterOrdered(_)) => true,
-                    }
-            })
-            .collect();
-        Ok((stale, folds_moved))
     }
 }
 
@@ -991,7 +951,7 @@ struct Fold {
     token: Token,
     /// The published summary the fold started from, before its own row value changes.
     resume_at: Option<i64>,
-    stale: Vec<usize>,
+    stamps: Vec<&'static str>,
     marked: Key,
     from: Key,
     lineage: Option<polylogue_model::read::SessionLineage>,
@@ -1011,7 +971,7 @@ impl Fold {
             pk,
             token,
             resume_at,
-            stale,
+            stamps,
             marked,
             from,
             lineage,
@@ -1055,7 +1015,7 @@ impl Fold {
             SessionWrite {
                 pk,
                 token,
-                computed: stale,
+                stamps,
                 output,
                 restart: None,
                 folded: Some(Folded {
@@ -1212,8 +1172,8 @@ impl Write {
 struct SessionWrite {
     pk: i64,
     token: Token,
-    /// The summaries and row values computed, as places in [`declared`].
-    computed: Vec<usize>,
+    /// New or changed rule versions published by this step.
+    stamps: Vec<&'static str>,
     output: Output,
     /// An earlier row reached by the row value changes.
     restart: Option<Key>,
@@ -1347,8 +1307,8 @@ fn apply_in(tx: &Connection, write: &Write, versions: &Versions) -> Result<Appli
                 .execute(params![session.pk, from.0])?;
             }
         }
-        for &i in &session.computed {
-            state.execute(params![name_of(i), session.pk, versions[name_of(i)]])?;
+        for &name in &session.stamps {
+            state.execute(params![name, session.pk, versions[name]])?;
         }
         if session.token.changed.is_some() {
             // Fence both steps and distinguish a new pending cycle from one

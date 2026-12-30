@@ -4,6 +4,25 @@
 use super::*;
 
 impl Reader<'_> {
+    /// Which of these sessions match `cwd:`? Seek by session, checking
+    /// every recorded directory, including earlier working directories.
+    pub fn sessions_recorded_under(
+        &self,
+        directory: &str,
+        sessions: &[&str],
+    ) -> Result<HashSet<String>> {
+        if sessions.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let ids: Vec<String> = self.conn()?.values(
+            "SELECT s.id FROM json_each(?1) i CROSS JOIN session s ON s.id = i.value
+             WHERE EXISTS (SELECT 1 FROM session_directory d
+                 WHERE d.session_pk = s.pk AND pl_query_under(d.cwd, ?2))",
+            params![serde_json::to_string(sessions)?, directory],
+        )?;
+        Ok(ids.into_iter().collect())
+    }
+
     /// Every working directory a session names, its last one and the
     /// earlier ones it lists, and every directory its calls ran in or
     /// changed files in.

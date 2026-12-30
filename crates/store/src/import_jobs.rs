@@ -1,6 +1,6 @@
 //! Import jobs: the operator asks the browser extension to capture a web
 //! chat's older conversations. The job is stored once; what happened to it
-//! is a list of events, and its state is the latest one. The writer applies
+//! is a list of events, and its state is the latest one. The writer resolves
 //! every change ([`crate::user_writes`]), so two extension instances never
 //! run the same job.
 //!
@@ -12,6 +12,7 @@ use crate::row::{Rows as _, row};
 use crate::{Reader, Result, StoreError};
 use rusqlite::{Connection, params};
 
+use polylogue_model::authored::ImportJobChange;
 use polylogue_model::user::{
     ImportBinding, ImportClaim, ImportJob, ImportJobCounts, ImportJobEvent, ImportJobReport,
     ImportJobStatus, NewImportJob, UserWrite, import_job_report_status,
@@ -57,8 +58,6 @@ row! {
     statements {
         const OF_JOB = concat!("SELECT at, kind, by, provider_position, listed, captured, unchanged, failed, detail, request
             FROM authored.import_job_event ev WHERE job = ?1 ORDER BY ", crate::authored_records::event_order!("?2", "ev", ""));
-        const OF_JOB_AT = "SELECT at, kind, by, provider_position, listed, captured, unchanged, failed, detail, request
-            FROM authored.import_job_event WHERE job = ?1 AND commit_number = ?2 ORDER BY at, request";
         const LATEST_OF_JOB = concat!("SELECT at, kind, by, NULL AS provider_position, listed, captured, unchanged, failed, detail, request
             FROM authored.import_job_event ev WHERE job = ?1 ORDER BY ", crate::authored_records::event_order!("?2", "ev", " DESC"), " LIMIT 1");
 
@@ -153,15 +152,6 @@ fn read_events(
     Ok(Some(job))
 }
 
-/// The events commit `counter` added to the job.
-pub(crate) fn events_at(conn: &Connection, id: &str, counter: i64) -> Result<Vec<ImportJobEvent>> {
-    Ok(conn
-        .all(&ImportJobEventRow::OF_JOB_AT, params![id, counter])?
-        .into_iter()
-        .map(ImportJobEvent::from)
-        .collect())
-}
-
 impl From<ImportJobEventRow> for ImportJobEvent {
     fn from(event: ImportJobEventRow) -> Self {
         Self {
@@ -202,15 +192,24 @@ fn refused(code: &'static str) -> StoreError {
     StoreError::ImportJob(code)
 }
 
+/// One event `request` adds to the job.
+fn change(mut job: ImportJob, event: ImportJobEvent) -> ImportJobChange {
+    job.events.clear();
+    ImportJobChange {
+        job,
+        added_events: vec![event],
+    }
+}
+
 /// Starts a job, or finds the provider's job that has not ended: one runs
 /// per provider at a time. Resuming preserves the job's binding and totals.
+/// A job that goes on as it was has no change.
 pub(crate) fn start(
     tx: &Connection,
     new: &NewImportJob,
     at: i64,
-    seq: i64,
     request: &str,
-) -> Result<String> {
+) -> Result<(String, Option<ImportJobChange>)> {
     let ids = tx.all(&ImportJobIdRow::LIVE_OF_PROVIDER, [&new.provider])?;
     for ImportJobIdRow { id } in ids {
         let Some(job) = current(tx, &id)? else {
@@ -233,24 +232,19 @@ pub(crate) fn start(
                     counts,
                     detail: None,
                 };
-                insert_event(tx, &id, &event, seq)?;
-                return Ok(id);
+                return Ok((id, Some(change(job, event))));
             }
-            _ => return Ok(id),
+            _ => return Ok((id, None)),
         }
     }
-    insert(
-        tx,
-        &ImportJob {
-            id: new.id.clone(),
-            provider: new.provider.clone(),
-            since: new.since,
-            created_at: at,
-            execution: polylogue_model::authored::RunsHere::Live,
-            events: Vec::new(),
-        },
-        seq,
-    )?;
+    let job = ImportJob {
+        id: new.id.clone(),
+        provider: new.provider.clone(),
+        since: new.since,
+        created_at: at,
+        execution: polylogue_model::authored::RunsHere::Live,
+        events: Vec::new(),
+    };
     let event = ImportJobEvent {
         request: request.into(),
         at,
@@ -260,8 +254,7 @@ pub(crate) fn start(
         counts: ImportJobCounts::default(),
         detail: None,
     };
-    insert_event(tx, &new.id, &event, seq)?;
-    Ok(new.id.clone())
+    Ok((new.id.clone(), Some(change(job, event))))
 }
 
 /// Hands `by` the job it already holds, or the oldest waiting one.
@@ -270,9 +263,8 @@ pub(crate) fn claim(
     by: &str,
     deferred: &[String],
     at: i64,
-    seq: i64,
     request: &str,
-) -> Result<String> {
+) -> Result<ImportJobChange> {
     let ids = tx.all(&ImportJobIdRow::LIVE, [])?;
     let mut next = None;
     for ImportJobIdRow { id } in ids {
@@ -302,8 +294,7 @@ pub(crate) fn claim(
         counts,
         detail: None,
     };
-    insert_event(tx, &job.id, &event, seq)?;
-    Ok(job.id)
+    Ok(change(job, event))
 }
 
 /// A new claim (even from the same profile) invalidates earlier reports.
@@ -373,9 +364,8 @@ pub(crate) fn report(
     by: &str,
     report: &ImportJobReport,
     at: i64,
-    seq: i64,
     request: &str,
-) -> Result<()> {
+) -> Result<ImportJobChange> {
     if report.historical_position.is_some() || import_job_report_status(&report.kind).is_none() {
         return Err(refused("unknown_report"));
     }
@@ -408,11 +398,11 @@ pub(crate) fn report(
         counts: report.counts,
         detail: report.detail.clone(),
     };
-    insert_event(tx, id, &event, seq)
+    Ok(change(job, event))
 }
 
 /// The operator stops a job.
-pub(crate) fn cancel(tx: &Connection, id: &str, at: i64, seq: i64, request: &str) -> Result<()> {
+pub(crate) fn cancel(tx: &Connection, id: &str, at: i64, request: &str) -> Result<ImportJobChange> {
     let job = current(tx, id)?.ok_or_else(|| refused("unknown_import_job"))?;
     if job.execution != polylogue_model::authored::RunsHere::Live {
         return Err(refused("unknown_import_job"));
@@ -430,7 +420,7 @@ pub(crate) fn cancel(tx: &Connection, id: &str, at: i64, seq: i64, request: &str
         counts,
         detail: None,
     };
-    insert_event(tx, id, &event, seq)
+    Ok(change(job, event))
 }
 
 /// Stores a job; its events go through [`insert_event`].

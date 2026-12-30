@@ -16,14 +16,15 @@ pub fn catalog_fingerprint() -> &'static str {
     static FINGERPRINT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         // Catalog has no arbitrary JSON maps; derived struct serialization has stable
         // field order even when serde_json's preserve_order feature is enabled.
-        // Help text does not change what a query means, so editing it must
-        // not stale stored runs.
+        // Help text and which corrections a refusal offers do not change what
+        // a query means, so editing them must not stale stored runs.
         let mut meaning = (*crate::catalog::catalog(&[])).clone();
         for unit in &mut meaning.units {
             unit.help.clear();
             for field in &mut unit.fields {
                 field.help.clear();
                 field.read_as.clear();
+                field.pattern = Default::default();
             }
         }
         for function in &mut meaning.functions {
@@ -54,69 +55,60 @@ pub fn query_id_from_reference(reference: &str) -> Result<QueryId, QueryError> {
         .and_then(|reference| reference.query_id())
         .ok_or_else(|| QueryError::invalid("expected an exact lowercase query:<hash> reference"))
 }
-/// Saved names used by typed source and condition nodes, including nested
-/// queries. Payload strings are not names. This inspects syntax only and does
-/// not resolve definitions or load the objects they name.
-pub fn referenced_saved_names(query: &Query) -> Vec<String> {
-    let names = std::cell::RefCell::new(BTreeSet::new());
-    let mut query = query.clone();
+/// Syntax dependencies, before resolution of names, prefixes or revisions.
+#[derive(Default)]
+pub struct SavedDependencies {
+    pub names: BTreeSet<String>,
+    pub results: BTreeSet<String>,
+}
+
+impl SavedDependencies {
+    /// Only complete question hashes identify objects directly.
+    pub fn query_ids(&self) -> impl Iterator<Item = QueryId> + '_ {
+        self.names.iter().filter_map(|name| parse_id(name).ok())
+    }
+}
+
+/// Inspect typed sources and conditions, never payload strings. The walker
+/// borrows the caller's syntax in place and leaves it unchanged.
+pub fn saved_dependencies(query: &mut Query) -> SavedDependencies {
+    let found = std::cell::RefCell::new(SavedDependencies::default());
     walk(
-        &mut query,
+        query,
         &mut |query| {
-            if let Source::Saved { name, .. } = &query.source {
-                names.borrow_mut().insert(name.clone());
+            match &query.source {
+                Source::Saved { name, .. } => {
+                    found.borrow_mut().names.insert(name.clone());
+                }
+                Source::Result { reference, .. } => {
+                    found.borrow_mut().results.insert(
+                        reference
+                            .strip_prefix("result:")
+                            .unwrap_or(reference)
+                            .to_owned(),
+                    );
+                }
+                _ => {}
             }
             Ok(())
         },
         &mut |condition, _| {
-            if let ConditionKind::Saved { name, .. } = &condition.kind {
-                names.borrow_mut().insert(name.clone());
+            match &condition.kind {
+                ConditionKind::Saved { name, .. } => {
+                    found.borrow_mut().names.insert(name.clone());
+                }
+                ConditionKind::Reference { reference } => {
+                    if let Some(result) = reference.strip_prefix(crate::filter::IN_RESULT) {
+                        found.borrow_mut().results.insert(result.to_owned());
+                    }
+                }
+                _ => {}
             }
             Ok(())
         },
     )
-    .expect("collecting typed saved names is infallible");
-    names.into_inner().into_iter().collect()
-}
-
-/// Kept results (`result:<id>`, by id) read as sources anywhere in the query,
-/// nested queries included. Syntax only, like [`referenced_saved_names`].
-pub fn referenced_saved_results(query: &Query) -> Vec<String> {
-    let ids = std::cell::RefCell::new(BTreeSet::new());
-    let mut query = query.clone();
-    walk(
-        &mut query,
-        &mut |query| {
-            if let Source::Result { reference, .. } = &query.source {
-                ids.borrow_mut().insert(
-                    reference
-                        .strip_prefix("result:")
-                        .unwrap_or(reference)
-                        .to_owned(),
-                );
-            }
-            Ok(())
-        },
-        &mut |condition, _| {
-            if let ConditionKind::Reference { reference } = &condition.kind
-                && let Some(result) = reference.strip_prefix(crate::filter::IN_RESULT)
-            {
-                ids.borrow_mut().insert(result.to_owned());
-            }
-            Ok(())
-        },
-    )
-    .expect("collecting typed saved result references is infallible");
-    ids.into_inner().into_iter().collect()
-}
-
-/// Saved query objects the parsed query names by hash. Other text, field
-/// values and saved names are not object lookups.
-pub fn referenced_query_ids(query: &Query) -> Vec<QueryId> {
-    referenced_saved_names(query)
-        .iter()
-        .filter_map(|name| parse_id(name).ok())
-        .collect()
+    .expect("collecting typed saved dependencies is infallible");
+    found.into_inner()
 }
 
 fn edge_key(edge: &QueryEdge) -> String {

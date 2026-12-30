@@ -924,6 +924,7 @@ fn recorded(cpu: f64, wall: f64) -> results::BenchResults {
     figures.time("wall_seconds", Some(wall));
     figures.work("cpu_seconds", Some(cpu));
     results::BenchResults {
+        binary_hash: None,
         final_status: Value::Null,
         reads: Value::Null,
         answers: Value::Null,
@@ -1161,6 +1162,28 @@ fn the_product_s_own_records_are_read_from_its_output() {
         unit::perf_instructions("<not counted>,,instructions:u,0,0,,"),
         None
     );
+}
+
+#[test]
+fn phase_counters_are_deltas_but_peak_is_for_the_whole_unit() {
+    let before = unit::Accounting {
+        cpu_seconds: Some(2.),
+        read_bytes: Some(100),
+        written_bytes: Some(200),
+        memory_peak: Some(4096),
+    };
+    let after = unit::Accounting {
+        cpu_seconds: Some(2.5),
+        read_bytes: Some(95),
+        written_bytes: Some(230),
+        memory_peak: Some(4096),
+    };
+    let mut figures = results::Figures::default();
+    figures.phase("idle.", after.since(before));
+    assert_eq!(figures.get("idle.cpu_seconds"), Some(0.5));
+    assert_eq!(figures.get("idle.read_bytes"), None);
+    assert_eq!(figures.get("idle.written_bytes"), Some(30.));
+    assert_eq!(figures.0.len(), 3);
 }
 
 #[test]
@@ -1463,6 +1486,43 @@ fn replay_waits_for_each_final_file_and_times_only_observed_writes() {
     assert_eq!(delivery.delays, [1.0, 1.5, 2.25]);
 }
 
+/// An append counts as indexed once its own bytes are read, also while a
+/// later one waits, and a file that cannot be read holds nothing back.
+#[test]
+fn the_index_says_through_which_commit_everything_is_read() {
+    let index = rusqlite::Connection::open_in_memory().unwrap();
+    index
+        .execute_batch(
+            "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE stored_chain(input TEXT, chain INTEGER, reads INTEGER, refused INTEGER,
+            failure TEXT, stored INTEGER, seen_to INTEGER, PRIMARY KEY (input, chain));
+        CREATE INDEX stored_chain_unread ON stored_chain(input, chain) WHERE seen_to < stored;
+        ATTACH ':memory:' AS inputs;
+        CREATE TABLE inputs.extent(input TEXT, chain INTEGER, chain_offset INTEGER,
+            length INTEGER, commit_number INTEGER);
+        INSERT INTO meta VALUES ('inputs_commit', '9');
+        INSERT INTO extent VALUES ('a', 1, 0, 10, 5), ('a', 1, 10, 10, 7), ('a', 1, 20, 10, 9),
+            ('refused', 1, 0, 10, 2), ('failed', 1, 0, 10, 3), ('unread', 1, 0, 10, 4);
+        INSERT INTO stored_chain VALUES ('a', 1, 1, 0, '', 30, 10),
+            ('refused', 1, 1, 1, '', 10, 0), ('failed', 1, 1, 0, 'format', 10, 0),
+            ('unread', 1, 0, 0, '', 10, 0);",
+        )
+        .unwrap();
+    let after = |seen: i64| {
+        index
+            .execute(
+                "UPDATE stored_chain SET seen_to = ?1 WHERE input = 'a'",
+                [seen],
+            )
+            .unwrap();
+        appends::read_through(&index).unwrap()
+    };
+    assert_eq!(after(10), 6);
+    assert_eq!(after(20), 8);
+    assert_eq!(after(25), 8);
+    assert_eq!(after(30), 9);
+}
+
 /// A serving run replays on a base or keeps one; it cannot do both, and
 /// a base's index is its own.
 #[test]
@@ -1648,6 +1708,30 @@ fn import_items_and_recorded_discovery_make_one_population() {
 }
 
 #[test]
+fn a_daemon_that_ends_while_left_alone_has_no_idle_cost() {
+    let dir = tempfile::tempdir().unwrap();
+    let left_alone = |script: &str, time| {
+        let unit = unit::Unit::start(
+            "left-alone",
+            &["/bin/sh".into(), "-c".into(), script.into()],
+            &[("PATH".into(), std::env::var_os("PATH").unwrap())],
+            &unit::Limits {
+                inherited: true,
+                ..Default::default()
+            },
+            &dir.path().join("log"),
+            dir.path(),
+        )
+        .unwrap();
+        let spent = unit.left_alone(time);
+        unit.finish(None, std::time::Duration::from_secs(5));
+        spent
+    };
+    assert!(left_alone("exit 0", std::time::Duration::from_secs(20)).is_none());
+    assert!(left_alone("exec sleep 30", std::time::Duration::from_millis(200)).is_some());
+}
+
+#[test]
 fn the_measured_unit_takes_its_priority_from_arguments() {
     use clap::Parser;
     let Bench {
@@ -1776,7 +1860,7 @@ fn later_checks_of_the_folders_are_not_missing_work_once_the_first_ended() {
 #[test]
 fn the_daemon_s_own_counters_are_flattened_into_figures() {
     let counters = cold::product_counters(
-        &json!({"bytes_stored": 10, "capture_pending": false, "archive_write": {"blob_append_seconds": 1.5, "x": "y"}}),
+        &json!({"bytes_stored": 10, "max_parse_wait_ms": 335, "capture_pending": false, "archive_write": {"blob_append_seconds": 1.5, "x": "y"}}),
     );
     assert_eq!(
         counters,

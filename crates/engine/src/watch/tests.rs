@@ -279,29 +279,83 @@ fn browser_file_shares_capture_watch_but_is_only_a_side_file() {
 
 #[test]
 fn a_failed_watch_leaves_other_roots_live_and_rescans_only_the_recovered_path() {
-    let home = tempfile::tempdir().unwrap();
-    let mut config = crate::test_config();
-    config.roots = crate::Roots::new(home.path().to_path_buf());
-    let (tx, rx) = crossbeam_channel::unbounded();
-    let mut roots = Roots::new(&config, tx, &Default::default()).unwrap();
-    let other = tempfile::tempdir().unwrap();
-    let failed = other.path().join("a");
-    let working = other.path().join("b");
+    let home = polylogue_testkit::ClaudeHome::new();
+    let failed = home.home.join(".claude");
+    let working = home.home.join(".codex");
     fs::create_dir(&working).unwrap();
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 64 << 10);
+    engine.run_until_idle().unwrap();
+    let before = engine.archive.source_walks().unwrap();
+    let config = engine.capture.config.clone();
+    let (tx, rx) = crossbeam_channel::unbounded();
+
+    // A real directory disappears between discovery and installing its watch.
+    // Watch only the two targets so restoring the first cannot wake its parent.
+    let away = home.dir.path().join("away");
+    fs::rename(&failed, &away).unwrap();
+    let mut roots = Roots::new(&config, tx, &Default::default()).unwrap();
     let wanted = BTreeMap::from([(failed.clone(), true), (working.clone(), true)]);
-    assert!(roots.install(wanted.clone()).is_err());
+    roots.install(wanted, &config).unwrap();
+    assert!(roots.missing.next().is_some());
+    engine.capture.watcher = Some(roots);
+    let mut report = crate::Report::default();
+    engine
+        .drive(&mut report, None, crate::Engine::quiet)
+        .unwrap();
+    let error = report
+        .errors
+        .iter()
+        .find(|error| error.subject == format!("source root {}", failed.display()))
+        .expect("failed watch reported");
+    assert!(error.message.contains("retry at 2026-10-07T10:01:00Z"));
+    let walks = engine.archive.source_walks().unwrap();
+    let affected: Vec<_> = walks[0]
+        .roots
+        .iter()
+        .filter(|root| !root.watch_errors.is_empty())
+        .collect();
+    assert_eq!(affected.len(), 1);
+    assert_eq!(
+        affected[0].path_bytes,
+        failed.as_os_str().as_encoded_bytes()
+    );
+    assert_eq!(affected[0].watch_errors, [error.to_string()]);
+
+    let roots = engine.capture.watcher.as_mut().unwrap();
     let file = working.join("active");
     fs::write(&file, "live").unwrap();
     rx.recv_timeout(Duration::from_secs(10)).unwrap();
     let changes = roots.take();
     assert!(changes.paths.contains(&file));
     assert!(!changes.full);
-    fs::create_dir(&failed).unwrap();
-    fs::write(failed.join("before"), "gap").unwrap();
-    roots.install(wanted.clone()).unwrap();
-    let changes = roots.take();
-    assert!(changes.paths.contains(&failed));
-    assert!(!changes.paths.contains(&working) && !changes.full);
-    roots.install(wanted).unwrap();
+
+    fs::rename(&away, &failed).unwrap();
+    home.append(
+        "gap.jsonl",
+        &polylogue_testkit::claude_user("u", "gap", "during outage"),
+    );
+    // Refreshing after an unrelated write cannot short-circuit backoff.
+    assert!(roots.refresh(&config, &Default::default()).unwrap());
+    assert_eq!(roots.missing.times(&failed), 1);
     assert!(!roots.take().paths.contains(&failed));
+    roots.missing.due_now();
+    engine
+        .drive(&mut report, None, crate::Engine::quiet)
+        .unwrap();
+    engine.catch_up.commit(&mut report).unwrap();
+    assert_eq!(home.texts("gap"), ["during outage"]);
+    assert_eq!(report.full_scans, 0);
+    assert_eq!(engine.archive.source_walks().unwrap(), before);
+
+    let roots = engine.capture.watcher.as_mut().unwrap();
+    assert!(roots.missing.is_empty());
+    assert!(roots.refresh(&config, &Default::default()).unwrap());
+    assert!(!roots.take().paths.contains(&failed));
+    let live = failed.join("after");
+    fs::write(&live, "watched again").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !roots.take().paths.contains(&live) {
+        rx.recv_deadline(deadline)
+            .expect("recovered root wakes capture");
+    }
 }

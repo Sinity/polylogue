@@ -98,6 +98,32 @@ fn sent(provider: &SyntheticProvider) -> Vec<(String, String, Vec<String>)> {
         .collect()
 }
 
+/// The synthetic provider's vector of `text`, of length one.
+fn unit(text: &str) -> Vec<f32> {
+    let vector = SyntheticProvider::vector(text);
+    let length = vector.iter().map(|x| x * x).sum::<f64>().sqrt();
+    vector.iter().map(|x| (x / length) as f32).collect()
+}
+
+/// Stores the vector of the message [`STORED_RIVER`] under `model`, as an
+/// archive that embedded with it holds it.
+fn store_river(daemon: &crate::test_daemon::TestDaemon, model: &str) {
+    let reader = daemon.daemon.reads.reader().unwrap();
+    reader
+        .vectors_writer()
+        .unwrap()
+        .put(
+            &format!("voyage/{model}/4/document/unit"),
+            &[Vector {
+                text_hash: blake3::hash(STORED_RIVER.as_bytes()).as_bytes().to_vec(),
+                chunk: 0,
+                values: unit(STORED_RIVER),
+            }],
+            &daemon.daemon.clock,
+        )
+        .unwrap();
+}
+
 /// Turns until the fill has nothing to do or cannot go on.
 fn fill(stage: &mut Stage, daemon: &crate::test_daemon::TestDaemon) -> Turn {
     loop {
@@ -140,50 +166,21 @@ fn prose_is_embedded_newest_first_within_the_free_tokens_and_the_monthly_limit()
 
     // One vector and one query vector of the 4 series' middle model are
     // stored, as an archive that embedded with it holds them.
-    {
-        let reader = daemon.daemon.reads.reader().unwrap();
-        let hash = reader
-            .query(
-                "SELECT hex(t.hash) AS h FROM text t JOIN block b ON b.text_id = t.id JOIN message m ON m.pk = b.message_pk WHERE m.id = 'claude-code:u1'",
-                &[],
-            )
-            .unwrap()[0]["h"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let hash: Vec<u8> = (0..hash.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&hash[i..i + 2], 16).unwrap())
-            .collect();
-        let unit = |text: &str| {
-            let vector = SyntheticProvider::vector(text);
-            let length = vector.iter().map(|x| x * x).sum::<f64>().sqrt();
-            vector
-                .iter()
-                .map(|x| (x / length) as f32)
-                .collect::<Vec<_>>()
-        };
-        let mut store = reader.vectors_writer().unwrap();
-        store
-            .put(
-                "voyage/voyage-4/4/document/unit",
-                &[Vector {
-                    text_hash: hash,
-                    chunk: 0,
-                    values: unit(STORED_RIVER),
-                }],
-                &daemon.daemon.clock,
-            )
-            .unwrap();
-        store
-            .put_query_vector(
-                "voyage/voyage-4/4/query/unit",
-                "river",
-                &unit("river"),
-                &daemon.daemon.clock,
-            )
-            .unwrap();
-    }
+    store_river(&daemon, "voyage-4");
+    daemon
+        .daemon
+        .reads
+        .reader()
+        .unwrap()
+        .vectors_writer()
+        .unwrap()
+        .put_query_vector(
+            "voyage/voyage-4/4/query/unit",
+            "river",
+            &unit("river"),
+            &daemon.daemon.clock,
+        )
+        .unwrap();
     daemon.set("embed.provider", "voyage");
     daemon.set("embed.free_tokens.voyage-4-large", "1000000");
     daemon.set("embed.free_tokens.voyage-4-lite", "1000000");
@@ -871,4 +868,43 @@ fn an_explicit_build_waits_for_the_fills_turn() {
     // The fill finds nothing left to buy.
     assert_eq!(fill(&mut Stage::default(), &daemon), Turn::Current);
     assert_eq!(sent(&provider).len(), 1);
+}
+
+/// With a limit of 0 and no free tokens left, neither the fill nor a query
+/// text is sent: not to a model with a listed price, not to one whose price
+/// is unknown, and not to one the operator gave a price.
+#[test]
+fn a_limit_of_zero_sends_nothing_that_is_not_free_whatever_the_model() {
+    for (model, price, why) in [
+        ("voyage-4-large", None, "`embed.monthly_limit_usd` is 0"),
+        ("voyage-unlisted", None, "its price is unknown"),
+        (
+            "voyage-unlisted",
+            Some("0.5"),
+            "`embed.monthly_limit_usd` is 0",
+        ),
+    ] {
+        let provider = SyntheticProvider::start();
+        let free = format!("embed.free_tokens.{model}");
+        let mut settings = vec![
+            ("embed.model", model),
+            (free.as_str(), "0"),
+            ("embed.free_tokens.voyage-4-lite", "0"),
+            ("embed.monthly_limit_usd", "0"),
+        ];
+        settings.extend(price.map(|price| ("embed.price_per_mtok", price)));
+        let daemon = voyage_daemon(&provider, &seed, 5, &settings);
+        // A search sends its text only when there is a vector to compare with.
+        store_river(&daemon, model);
+        let filled = fill(&mut Stage::default(), &daemon);
+        assert_eq!(sent(&provider), [], "{model}: the fill");
+        let (_, notes) =
+            crate::test_answers::degraded(rows(&daemon, "messages where similar:\"a question\""));
+        assert_eq!(sent(&provider), [], "{model}: the search");
+        assert!(
+            matches!(&filled, Turn::Paused(reason) if reason.contains(why)),
+            "{model}: {filled:?}"
+        );
+        assert!(notes[0].contains(why), "{model}: {notes:?}");
+    }
 }

@@ -31,44 +31,6 @@ fn opening(index: usize) -> ReadRecordLocator {
 }
 
 impl SessionReading {
-    fn position(&self, entry: &PageEntry) -> PagePosition {
-        let owner = &self.composed.parts[entry.part].session;
-        let occurrence = self.composed.parts[..entry.part]
-            .iter()
-            .filter(|part| &part.session == owner && (part.start..part.end).contains(&entry.seq))
-            .count() as u64;
-        PagePosition::Entry {
-            owner: owner.clone(),
-            occurrence,
-            key: entry.entry.key.clone(),
-            inside: None,
-        }
-    }
-
-    fn locate(
-        &self,
-        reader: &Reader<'_>,
-        owner: &polylogue_model::SessionId,
-        occurrence: u64,
-        key: &EntryKey,
-    ) -> Result<(usize, usize), Error> {
-        let mut remaining = occurrence;
-        for (at, part) in self.composed.parts.iter().enumerate() {
-            if &part.session == owner
-                && let Some(seq) = reader.item_place(self.composed.indexes[at].pk, key)?
-                && (part.start..part.end).contains(&(seq as usize))
-            {
-                if remaining == 0 {
-                    return Ok((at, seq as usize));
-                }
-                remaining -= 1;
-            }
-        }
-        Err(Error::stale_cursor(
-            "the entry's placement changed since this page was issued",
-        ))
-    }
-
     /// Offer the reading to a page in either direction, from `within` it
     /// when the page resumes there; false once the page is full. A reading
     /// of one session and each row of several are placed by this one walk.
@@ -114,7 +76,7 @@ impl SessionReading {
                 key,
                 inside,
             }) => {
-                from = self.locate(reader, owner, *occurrence, key)?;
+                from = shown.locate(owner, *occurrence, key)?;
                 if !backwards {
                     lead.end = 0;
                 }
@@ -171,7 +133,7 @@ impl SessionReading {
                 at,
                 entry: Some(entry.clone()),
                 payload: false,
-                position: self.position(entry),
+                position: shown.cursor(entry),
             });
             let cost = shown.cost(&entry.entry);
             keep = pager.accepts_entry(at, cost);
@@ -185,18 +147,13 @@ impl SessionReading {
             }
             Ok(keep)
         };
-        if backwards {
-            shown.walk_back(from, visit)?;
-            Ok(keep && open(pager, places)?)
-        } else {
-            shown.walk(from, visit)?;
-            Ok(keep)
-        }
+        shown.walk(from, direction, visit)?;
+        Ok(keep && (!backwards || open(pager, places)?))
     }
 }
 
 pub(super) fn page(
-    reader: &Reader<'_>,
+    boundary: &super::as_of::Boundary<'_, '_>,
     services: &impl ReadServices,
     original: &ReadRequest,
     operation: &Arc<crate::operation::Context>,
@@ -205,11 +162,17 @@ pub(super) fn page(
     (opened, key): (Option<&PageCursor>, &CursorSeal),
 ) -> Result<(ReadPage, Vec<polylogue_model::user::SeenMark>), Error> {
     ReadLimit::set_stage("read message selection");
+    let reader = boundary.reader();
     let (format, limits, digest) = crate::page_terms(original);
     let request = &reading.request;
     let continuation = &reading.continuation;
     let composed = &reading.composed;
-    let versions = reading.versions(reader)?;
+    let mut versions = reading.versions(reader)?;
+    if let Some(capture) = boundary.version {
+        versions = polylogue_model::BlobHash::of(
+            &serde_json::to_vec(&(versions, capture)).expect("reading versions encode"),
+        );
+    }
     if opened.is_some_and(|opened| opened.rewritten(&versions)) {
         return Err(Error::stale_cursor(
             "this session or one of its linked sessions changed since this page was issued",
@@ -223,8 +186,8 @@ pub(super) fn page(
         selection: SelectionKey::address(&reading.addressed).map_err(Error::internal)?,
         execution: None,
         ran_at: operation.invocation().at,
-        read_position: reader.read_position()?,
-        missing: ReadLimit::during_stage("read coverage", || services.missing(reader))?,
+        read_position: boundary.source.read_position()?,
+        missing: ReadLimit::during_stage("read coverage", || services.missing(boundary.source))?,
         incomplete: Vec::new(),
     };
     let mut pager = PageBuilder::new(

@@ -132,20 +132,29 @@ fn hosted_start_reports_the_harness_exit_and_records_why_it_ended() {
     let sessions = query_rows(&env, &["--json", "sessions", "--fields", "id"]);
     assert_eq!(sessions["rows"], json!([{"id": "claude-code:s1"}]));
     let session = format!("session:{}", event["session"].as_str().unwrap());
-    // The event can be visible before the session fold reaches it.
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    hosted_read(
+        &env,
+        &[&session, "read", "--view", "live"],
+        "exit status: 3: sign-in required",
+    );
+}
+
+/// A visible event can precede its session fold. A later receipt can also
+/// make a read incomplete after status reported that parsing caught up.
+/// As in query_rows, let the daemon signal progress between attempts.
+fn hosted_read(env: &crate::Fixture, args: &[&str], expected: &str) -> String {
+    let until = std::time::Instant::now() + super::READY_DEADLINE;
+    let mut after = None;
     loop {
-        let out = cli(&env, &[&session, "read", "--view", "live"]);
-        if out.status.success()
-            && String::from_utf8_lossy(&out.stdout).contains("exit status: 3: sign-in required")
-        {
-            break;
+        let out = cli(env, args);
+        if out.status.success() && String::from_utf8_lossy(&out.stdout).contains(expected) {
+            return String::from_utf8(out.stdout).unwrap();
         }
         assert!(
-            std::time::Instant::now() < until,
-            "the live view never showed the recorded harness exit for {session}: {out:?}"
+            matches!(out.status.code(), Some(0 | 1 | 5)) && std::time::Instant::now() < until,
+            "expected a complete {args:?} showing {expected:?}: {out:?}"
         );
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        after = super::caught_up_status(env, after)["changes"].as_u64();
     }
 }
 
@@ -194,12 +203,13 @@ done
     assert_eq!(prompt["rows"][0]["session"], session.as_str());
     assert!(prompt.to_string().contains("List the kettle"));
     let read = || {
-        let out = cli(&env, &[&format!("session:{session}"), "read"]);
-        assert!(out.status.success(), "{out:?}");
-        String::from_utf8(out.stdout).unwrap()
+        hosted_read(
+            &env,
+            &[&format!("session:{session}"), "read"],
+            "The kettle has one file.",
+        )
     };
     let alone = read();
-    assert!(alone.contains("The kettle has one file."), "{alone}");
     assert!(alone.contains("ls kettle"), "{alone}");
 
     let mut mcp = super::query_surfaces::Mcp::start(&env);
@@ -1252,6 +1262,35 @@ fn a_delivery_seen_in_the_recipients_own_transcript_is_in_conversation() {
     assert_eq!(outcome(), "in_conversation");
 }
 
+pub(super) fn delivery_feed(env: &crate::Fixture, after: Option<&str>) -> (String, Vec<String>) {
+    let mut args = vec!["--json", "dev", "feed"];
+    if let Some(after) = after {
+        args.extend(["--after", after]);
+    }
+    let out = super::cli(env, &args);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let position = lines
+        .iter()
+        .find_map(|line| {
+            line.pointer("/position")
+                .filter(|_| line["type"] == "complete")
+                .and_then(Value::as_str)
+        })
+        .unwrap_or_else(|| panic!("no complete line in {lines:?}"))
+        .to_owned();
+    let deliveries: Vec<String> = lines
+        .iter()
+        .filter(|line| line["type"] == "change" && line["change"]["kind"] == "delivery")
+        .map(|line| line["change"]["ref"].as_str().unwrap().to_owned())
+        .collect();
+    (position, deliveries)
+}
+
 /// Deliveries are changes on the archive side of the change feed: a
 /// program following it by position sees a message when it is recorded and
 /// again when its outcome changes (operations.md, The change feed).
@@ -1259,34 +1298,7 @@ fn a_delivery_seen_in_the_recipients_own_transcript_is_in_conversation() {
 fn the_change_feed_carries_deliveries_and_their_outcomes() {
     let root = tempfile::tempdir().unwrap();
     let (env, _daemon) = fixture(root.path(), "claude", "#!/bin/sh\nexit 99\n");
-    let feed = |after: Option<&str>| {
-        let mut args = vec!["--json", "dev", "feed"];
-        if let Some(after) = after {
-            args.extend(["--after", after]);
-        }
-        let out = cli(&env, &args);
-        assert_eq!(out.status.code(), Some(0), "{out:?}");
-        let lines: Vec<Value> = String::from_utf8(out.stdout)
-            .unwrap()
-            .lines()
-            .filter_map(|line| serde_json::from_str(line).ok())
-            .collect();
-        let position = lines
-            .iter()
-            .find_map(|line| {
-                line.pointer("/position")
-                    .filter(|_| line["type"] == "complete")
-                    .and_then(Value::as_str)
-            })
-            .unwrap_or_else(|| panic!("no complete line in {lines:?}"))
-            .to_owned();
-        let deliveries: Vec<String> = lines
-            .iter()
-            .filter(|line| line["type"] == "change" && line["change"]["kind"] == "delivery")
-            .map(|line| line["change"]["ref"].as_str().unwrap().to_owned())
-            .collect();
-        (position, deliveries)
-    };
+    let feed = |after: Option<&str>| delivery_feed(&env, after);
     let (before, _) = feed(None);
     let delivery = message_waiting_for_s1(root.path(), &env);
     let (recorded, changed) = feed(Some(&before));

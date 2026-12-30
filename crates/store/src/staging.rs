@@ -34,9 +34,20 @@ impl From<PreparedBytes> for PreparedBody {
 }
 
 impl PreparedBody {
-    pub fn push(&mut self, next: PreparedBytes) {
+    pub(crate) fn push(&mut self, next: PreparedBytes) {
         self.whole = self.parts.is_empty().then(|| next.hash());
         self.parts.push(next);
+    }
+
+    /// Join successive batches of a database snapshot without flattening
+    /// their extents or treating the last batch's digest as the whole.
+    pub fn extend(&mut self, next: PreparedBody) {
+        if self.parts.is_empty() {
+            *self = next;
+        } else if !next.parts.is_empty() {
+            self.whole = None;
+            self.parts.extend(next.parts);
+        }
     }
 
     /// The hash of the bytes together, when it is known.

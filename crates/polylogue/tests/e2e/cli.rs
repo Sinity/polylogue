@@ -636,6 +636,9 @@ fn status_list_read_and_import_through_the_daemon_then_not_running() {
     let out = cli(&env, &["session:claude-code:live", "read"]);
     assert!(String::from_utf8_lossy(&out.stdout).contains("from a live file"));
 
+    let imported = "session:claude-code:exported";
+    let note = cli(&env, &[imported, "note", "Check the imported evidence"]);
+    assert!(note.status.success(), "{note:?}");
     drop(daemon);
     let not_running =
         serde_json::json!({"name":"daemon_not_running","fields":{"socket":env.socket()}});
@@ -649,6 +652,31 @@ fn status_list_read_and_import_through_the_daemon_then_not_running() {
     assert_eq!(out.status.code(), Some(6));
     assert_eq!(json(&out)["error"]["code"], "not_running");
     assert_eq!(json(&out)["error"]["reason"], not_running);
+
+    // Restore only the stopped archive in a fresh deployment. Neither
+    // its original index nor any source is available to this daemon.
+    let restored = crate::Fixture::under(&dir.path().join("restored"));
+    let archive = |fixture: &crate::Fixture| {
+        polylogue_store::paths::HomePaths::of(fixture.archive()).archive_dir()
+    };
+    std::fs::create_dir_all(restored.archive()).unwrap();
+    std::fs::rename(archive(&env), archive(&restored)).unwrap();
+    let _daemon: crate::cli::Daemon = serving(command(&restored), &["--no-sources"]);
+    wait_status(&restored, |s| s["store"]["messages"] == 2);
+    let verified = cli(&restored, &["status", "--verify", "--deadline", "none"]);
+    assert!(verified.status.success(), "{verified:?}");
+    let note = cli(&restored, &[imported, "note", "Read after restore"]);
+    assert!(note.status.success(), "{note:?}");
+    let out = cli(&restored, &[imported, "read"]);
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    for expected in [
+        "from an import",
+        "Check the imported evidence",
+        "Read after restore",
+    ] {
+        assert!(text.contains(expected), "{text}");
+    }
 }
 
 #[test]
@@ -992,6 +1020,7 @@ mod reader_fidelity;
 mod assistant;
 #[cfg(target_os = "linux")]
 mod attachments;
+mod hosted_sessions;
 mod import_outcomes;
 
 mod python;
@@ -1376,9 +1405,15 @@ fn ordered_read_destinations_receive_their_own_steps() {
 /// Drive the real binary through a PTY, waiting for a seeded candidate before
 /// choosing. A failed annotation still kills and reaps the owned client.
 fn choose(env: &crate::Fixture, args: &[&str], keys: &[u8]) -> Output {
-    choose_output(env, args, keys, false)
+    choose_output(env, args, keys, false, "Alpha picker candidate")
 }
-fn choose_output(env: &crate::Fixture, args: &[&str], keys: &[u8], capture: bool) -> Output {
+fn choose_output(
+    env: &crate::Fixture,
+    args: &[&str],
+    keys: &[u8],
+    capture: bool,
+    candidate: &str,
+) -> Output {
     use rustix::pty::{OpenptFlags, grantpt, ioctl_tiocgptpeer, openpt, unlockpt};
     use std::fs::File;
     use std::sync::mpsc;
@@ -1439,7 +1474,7 @@ fn choose_output(env: &crate::Fixture, args: &[&str], keys: &[u8], capture: bool
     });
     let deadline = Instant::now() + READY_DEADLINE;
     let mut shown = Vec::new();
-    while !String::from_utf8_lossy(&shown).contains("Alpha picker candidate") {
+    while !String::from_utf8_lossy(&shown).contains(candidate) {
         let left = deadline
             .checked_duration_since(Instant::now())
             .expect("picker did not show its accepted candidates");
@@ -1530,7 +1565,13 @@ fn picker_prefix_suffix_retry_cancellation_and_complete_undo_set() {
         );
         assert!(out.status.success(), "{out:?}");
     }
-    let chosen = choose_output(&env, &["sessions | sort by id", "pick"], b"\r", true);
+    let chosen = choose_output(
+        &env,
+        &["sessions | sort by id", "pick"],
+        b"\r",
+        true,
+        "Alpha picker candidate",
+    );
     assert!(chosen.status.success(), "{chosen:?}");
     assert_eq!(chosen.stdout, b"session:claude-code:s1\n");
     assert!(String::from_utf8_lossy(&chosen.stderr).contains("Alpha picker candidate"));

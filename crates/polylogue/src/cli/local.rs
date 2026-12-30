@@ -26,7 +26,6 @@ pub fn daemon(arguments: arguments::Daemon, call: &LocalCall<'_>) -> Result<Exit
     let run = crate::daemon::server::DaemonRun {
         // A corpus reads what it is given and finds nothing by itself.
         captures: !arguments.no_sources && corpus.is_none(),
-        prepared_index: arguments.prepared_index,
         while_used: corpus
             .filter(|_| arguments.until_unused)
             .map(|corpus| corpus.directory.clone()),
@@ -167,6 +166,36 @@ pub fn browser_host(
     ))
 }
 
+pub fn verify(arguments: arguments::Verify, call: &LocalCall<'_>) -> Result<ExitCode, ExitCode> {
+    use std::path::Path;
+    let json = call.parsed.json;
+    let result = polylogue_store::verify::restored(
+        Path::new(&arguments.root),
+        arguments.against.as_deref().map(Path::new),
+    )
+    .map_err(|error| {
+        crate::cli::fail_with(
+            call.output,
+            json,
+            &crate::protocol::store_failure(&error),
+            &[],
+        )
+    })?;
+    if json {
+        print!("{}", crate::print::json(&result, super::style(call.output)));
+    } else {
+        print!(
+            "{}",
+            crate::print::verification(&result, super::style(call.output))
+        );
+    }
+    Ok(if result.recovery.is_some_and(|r| r.complete) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(5)
+    })
+}
+
 /// `dev discover ROOT`: every file the daemon's discovery walk finds with
 /// ROOT as home, newest first, one line each (one JSON object with
 /// `--json`). It opens no archive and needs no daemon.
@@ -234,6 +263,19 @@ pub fn discover(
 pub fn install(arguments: arguments::Install, call: &LocalCall<'_>) -> Result<ExitCode, ExitCode> {
     let json = call.parsed.json;
     let output = &mut std::io::stdout().lock();
+    if arguments.harness_version.is_some()
+        && (!arguments.dry_run
+            || arguments.remove
+            || arguments.instructions
+            || crate::hook::Harness::parse(&arguments.target).is_none())
+    {
+        return Ok(fail(
+            call.output,
+            json,
+            polylogue_model::Code::BadRequest,
+            "--harness-version requires install HARNESS --dry-run",
+        ));
+    }
     if arguments.target != "drive" || arguments.instructions {
         return Ok(install_with_output(
             &arguments,

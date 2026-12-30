@@ -248,9 +248,8 @@ pub(crate) fn call_reason(t: &str, m: &str) -> String {
 /// count, since what it ran is unknown. The search walks the session's
 /// messages between the script's call and its result, then each message's
 /// blocks and their calls, so its cost follows that span, not the number of
-/// script-run calls in the whole session: the join order is fixed and the
-/// session test on the call (`+`) cannot pick `tool_call_script`, which
-/// would read every script-run call of the session for each message.
+/// script-run calls in the whole session. Keep the join order fixed and
+/// look up each call by its block, not by its session.
 pub fn counts_as_action(t: &str) -> String {
     format!(
         "NOT (coalesce({t}.action,'') = 'code' AND {t}.result_message_id IS NOT NULL AND EXISTS (\
@@ -294,13 +293,13 @@ pub fn display_title(s: &str) -> String {
 pub(crate) const VERSION_ONLY: &str = "(dd.from_order=X'FF' AND dd.marked=0 AND dd.lineage=0
       AND NOT EXISTS(SELECT 1 FROM summary_mark dm WHERE dm.session_pk=dd.session_pk))";
 
-/// The stamp must match even when no work is pending. Token and triage
+/// The stamp must match even when no work is pending. Token, tool count and triage
 /// facts depend only on rows, so a replay of another rule leaves them
 /// usable. Ordered values still wait for publication of the whole fold.
 pub fn current(s: &str, name: &str) -> String {
     let name = crate::summary::publication(name);
     let cause = match name {
-        "tokens" | "triage" => format!(" AND NOT {VERSION_ONLY}"),
+        "tokens" | "tool_counts" | "triage" => format!(" AND NOT {VERSION_ONLY}"),
         _ => String::new(),
     };
     format!(

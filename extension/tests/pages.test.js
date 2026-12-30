@@ -579,6 +579,7 @@ describe("the in-page panel", () => {
     const note = selectionNote(select("a", "b"), window.location.href, window.polylogueProvider);
     expect(note.source).toMatchObject({ provider: "chatgpt", conversation_id: "c1", message_id: "m1" });
     expect(note.quote).toContain("first part");
+    expect(selectionNote(select("a", "b"), "https://chatgpt.com/", window.polylogueProvider)).toBeNull();
     expect(selectionNote(select("c", "d"), window.location.href, window.polylogueProvider).source.message_id).toBe("m2");
     expect(selectionNote(select("a", "c"), window.location.href, window.polylogueProvider)).toBeNull();
     if (window.document.getElementById("controls")) {
@@ -621,16 +622,41 @@ describe("the in-page panel", () => {
     window.close();
   });
 
-  it("offers no note where the page names no message", () => {
-    const { window } = page("https://claude.ai/chat/c1", { panel: true,
-      html: "<main><p id='a'>an answer</p></main>",
+  it.each([
+    ["claude-ai", "https://claude.ai/chat/c1", (id) => `data-turn-key="${id}"`],
+    ["grok", "https://grok.com/c/c1", (id) => `id="response-${id}"`],
+  ])("offers a note only for one identified %s message", (provider, url, marker) => {
+    const first = "11111111-2222-4333-8444-555555555555";
+    const second = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    const { window } = page(url, { panel: true,
+      html: `<main>
+        <div ${marker(first)}><p id="a">same text</p><button id="controls">menu</button></div>
+        <div ${marker(second)}><p id="b">same text</p></div>
+        <div data-index="2" data-item-key="${second}:t1"><p id="missing">same text</p></div>
+        <div ${marker("pending")}><p id="invalid">same text</p></div>
+      </main>`,
     });
-    const { mount, selectionNote } = window.polylogueTestHooks.panel;
-    const panel = mount({ doc: window.document, runtime: { sendMessage: async () => ({}) }, provider: window.polylogueProvider });
-    expect(panel.shadow.querySelector("textarea").closest("section").hidden).toBe(true);
-    window.getSelection().selectAllChildren(window.document.getElementById("a"));
-    expect(selectionNote(window.getSelection(), window.location.href, window.polylogueProvider)).toBeNull();
-    panel.stop();
+    const doc = window.document;
+    const section = window.polyloguePanel.shadow.querySelector("textarea").closest("section");
+    const select = (from, to = from) => {
+      const selection = window.getSelection();
+      selection.setBaseAndExtent(doc.getElementById(from).firstChild, 0,
+        doc.getElementById(to).firstChild, doc.getElementById(to).textContent.length);
+      doc.dispatchEvent(new window.Event("selectionchange"));
+      return window.polylogueTestHooks.panel.selectionNote(selection, url, window.polylogueProvider);
+    };
+    expect(section.hidden).toBe(true);
+    expect(select("a")).toMatchObject({
+      quote: "same text", source: { provider, conversation_id: "c1", message_id: first, page_url: url },
+    });
+    expect(section.hidden).toBe(false);
+    expect(select("b").source.message_id).toBe(second);
+    expect(select("a", "b")).toBeNull();
+    expect(section.hidden).toBe(true);
+    for (const id of ["missing", "invalid", "controls"]) expect(select(id)).toBeNull();
+    doc.getElementById("a").parentElement.append(doc.getElementById("b").parentElement);
+    expect(select("b")).toBeNull();
+    expect(section.hidden).toBe(true);
     window.close();
   });
 

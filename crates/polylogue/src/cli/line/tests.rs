@@ -228,7 +228,14 @@ fn formatted(request: &command_surface::RunnableRequest) -> command_surface::Run
     let command = crate::commands::declarations()
         .cli_command(request)
         .unwrap();
-    let (words, bytes) = shell_arguments(&command);
+    round_trip(&command, request)
+}
+
+pub(crate) fn round_trip(
+    command: &str,
+    request: &command_surface::RunnableRequest,
+) -> command_surface::RunnableRequest {
+    let (words, bytes) = shell_arguments(command);
     let mut line = parse(&words, false).unwrap();
     let mut input = std::io::Cursor::new(bytes.as_slice());
     super::super::run_line::read_stdin(&mut line, &mut input).unwrap();
@@ -555,7 +562,8 @@ fn stage_counts_are_refused_with_the_reason() {
 #[test]
 fn an_unbuilt_unit_name_is_refused_instead_of_searched() {
     assert_eq!(parsed(&["prices"]).first, FirstWord::Unit);
-    for unit in ["pastes", "attachments", "commits"] {
+    assert_eq!(parsed(&["attachments"]).first, FirstWord::Unit);
+    for unit in ["pastes", "commits"] {
         let error = refused(&[unit]);
         assert_eq!(error.code, Code::NotBuilt, "{unit}");
         assert!(error.candidates.iter().any(|name| name == "sessions"));
@@ -662,53 +670,81 @@ fn a_deadline_written_as_a_duration_is_refused_with_its_milliseconds() {
     );
 }
 
+fn check_topic(name: &str, examples: &[&str]) {
+    let page = crate::explain::page(
+        crate::protocol::help::Arguments {
+            topic: Some(name.into()),
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    let topic = crate::explain::print(&page, command_surface::TextStyle::Plain);
+    assert!((1..=4).contains(&examples.len()), "{name}");
+    for &line in examples {
+        assert!(
+            topic.lines().any(|shown| shown.trim() == line),
+            "{line}: {topic}"
+        );
+    }
+}
+
 #[test]
 fn every_listed_command_has_an_example() {
-    // Keep the example block short enough to scan (docs/terminal.md, Help).
     for row in crate::commands::COMMANDS
         .iter()
         .filter(|row| row.cli == crate::commands::Cli::Subcommand)
     {
-        assert!((1..=4).contains(&row.examples.len()), "{}", row.name);
-        for line in row.examples {
-            let (words, _) = shell_arguments(line);
+        check_topic(row.name, row.examples);
+    }
+    for verb in crate::protocol::verbs::declarations().verbs() {
+        check_topic(verb.verb(), crate::protocol::verbs::examples(verb.verb()));
+    }
+}
+
+#[test]
+fn every_printed_cli_line_parses() {
+    // Match whole rendered examples, including shell quoting. The unindented
+    // command headings in the reference are signatures, not invocations.
+    let mut printed: Vec<_> = crate::explain::text()
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("  ")
+                .filter(|s| s.starts_with("polylogue "))
+        })
+        .collect();
+    let mut declared: Vec<_> = crate::commands::COMMANDS
+        .iter()
+        .filter(|row| row.cli == crate::commands::Cli::Subcommand)
+        .flat_map(|row| row.examples.iter().copied())
+        .collect();
+    for verb in crate::protocol::verbs::declarations().verbs() {
+        let examples = crate::protocol::verbs::examples(verb.verb());
+        declared.extend_from_slice(examples);
+    }
+    printed.sort_unstable();
+    declared.sort_unstable();
+    assert_eq!(printed, declared);
+    for line in printed {
+        let (words, bytes) = shell_arguments(line);
+        let mut parsed = parse(&words, true).unwrap_or_else(|e| panic!("{line}: {}", e.message));
+        if parsed.first == FirstWord::Command {
             let argv: Vec<_> = std::iter::once("polylogue")
                 .chain(words.iter().map(String::as_str))
                 .collect();
             let (command, _) =
                 crate::cli::parse(&argv).unwrap_or_else(|error| panic!("{line}: {error}"));
-            assert_eq!(command.name, row.name, "{line}");
-        }
-    }
-}
-
-#[test]
-fn every_verb_example_parses() {
-    for verb in crate::protocol::verbs::declarations().verbs() {
-        let examples = crate::protocol::verbs::examples(verb.verb());
-        assert!((1..=4).contains(&examples.len()), "{}", verb.verb());
-        for line in examples {
-            let (words, bytes) = shell_arguments(line);
-            let mut parsed =
-                parse(&words, true).unwrap_or_else(|error| panic!("{line}: {}", error.message));
-            if parsed.first == FirstWord::Command {
-                continue;
-            }
+            assert!(
+                command.examples.contains(&line),
+                "{line} runs {}",
+                command.name
+            );
+        } else {
             super::super::run_line::read_stdin(&mut parsed, &mut std::io::Cursor::new(bytes))
                 .unwrap();
             parsed
                 .sent()
-                .unwrap_or_else(|error| panic!("{line}: {}", error.message));
-            assert!(
-                parsed
-                    .request
-                    .arguments
-                    .steps
-                    .iter()
-                    .any(|step| step.verb() == verb.verb()),
-                "{line} does not run {}",
-                verb.verb()
-            );
+                .unwrap_or_else(|e| panic!("{line}: {}", e.message));
         }
     }
 }
@@ -779,27 +815,95 @@ fn an_outside_table_is_read_from_standard_input_with_the_hash_of_its_program() {
 
 #[test]
 fn help_examples_run_on_morrow() {
-    let fixture = crate::test_daemon::start_over_morrow(&|_| {});
+    use crate::protocol::line::StepAnswer;
+    use crate::test_daemon::Call;
+    use polylogue_model::authorship::{Authorship, Channel};
+
+    // The operator judges a finding by another author. That author also
+    // needs a real working directory for the preview of a native fork.
+    let native = "7f3a2c10-0099-4000-8000-000000000099";
+    let session = format!("claude-code:{native}");
+    let fixture = crate::test_daemon::start_over_morrow(&|home| {
+        let mut row: Value = serde_json::from_str(&polylogue_testkit::claude_user(
+            "caller",
+            native,
+            "Review weekdays",
+        ))
+        .unwrap();
+        row["cwd"] = serde_json::json!(home);
+        let project = home.join(".claude/projects/-caller");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join(format!("{native}.jsonl")), format!("{row}\n")).unwrap();
+    });
     let daemon = &fixture.daemon;
-    for verb in ["read", "note", "tag", "send", "answer", "interrupt"] {
-        for line in crate::protocol::verbs::examples(verb) {
-            let (words, _) = shell_arguments(line);
-            let mut parsed = parse(&words, false).unwrap();
-            let preview = matches!(verb, "send" | "answer" | "interrupt");
-            parsed.request.arguments.dry_run = preview;
-            let request = parsed.sent().unwrap();
-            let answer = crate::test_daemon::Call::from_request(&request)
-                .by_operator()
-                .answer(daemon);
-            let reply = answer
-                .value()
-                .unwrap_or_else(|| panic!("{line}: {answer:?}"));
-            let step = &reply["reply"]["steps"][0]["outcome"];
-            assert_eq!(
-                step["status"],
-                if preview { "would_do" } else { "done" },
-                "{line}: {step}"
+    for verb in crate::protocol::verbs::declarations().verbs() {
+        for &line in crate::protocol::verbs::examples(verb.verb()) {
+            let (words, bytes) = shell_arguments(line);
+            let mut parsed =
+                parse(&words, true).unwrap_or_else(|e| panic!("{line}: {}", e.message));
+            super::super::run_line::read_stdin(&mut parsed, &mut std::io::Cursor::new(bytes))
+                .unwrap();
+            let rows = &parsed.request.arguments;
+            assert!(
+                rows.steps.iter().any(|step| step.verb() == verb.verb()),
+                "{line}"
             );
+            // The picker needs terminal input (first_five_minutes_on_morrow).
+            if rows.steps.iter().any(|step| matches!(step, Step::Pick(_))) {
+                assert_eq!(verb.verb(), "pick");
+                continue;
+            }
+            if rows.access() == crate::commands::ToolAccess::Act
+                || rows
+                    .steps
+                    .iter()
+                    .any(|step| matches!(step, Step::Save(save) if save.watch))
+            {
+                assert!(rows.dry_run, "unsafe example: {line}");
+            }
+            let request = parsed.sent().unwrap();
+            let call = Call::from_request(&request).cwd(fixture.home.clone());
+            let call = if matches!(verb.verb(), "note" | "resume") {
+                call.authorship(Authorship {
+                    author: polylogue_model::Author::Agent(Some(
+                        polylogue_model::SessionId::parse(&session).unwrap(),
+                    )),
+                    via: Channel::Mcp,
+                })
+                .calling_session(&session)
+            } else {
+                call.by_operator()
+            };
+            let answer = call.answer(daemon);
+            assert!(!answer.is_error(), "{line}: {answer:?}");
+            if rows.dry_run {
+                let reports = answer.value().unwrap()["reply"]["steps"]
+                    .as_array()
+                    .unwrap();
+                assert_eq!(reports.len(), rows.steps.len(), "{line}");
+                for report in reports {
+                    let outcome = &report["outcome"];
+                    assert_eq!(outcome["status"], "would_do", "{line}: {outcome}");
+                    assert!(outcome["refusal"].is_null(), "{line}: {outcome}");
+                }
+            } else {
+                match crate::test_answers::step(answer) {
+                    StepAnswer::Annotated {
+                        accepted, refused, ..
+                    } => {
+                        assert!(refused.is_empty(), "{line}: {refused:?}");
+                        assert_eq!(accepted, [1], "{line}");
+                    }
+                    StepAnswer::Sheet(sheet) => assert!(
+                        sheet
+                            .rows
+                            .iter()
+                            .any(|row| row.target == "message:codex:msg_01a20000u17"),
+                        "{line}: {sheet:?}"
+                    ),
+                    _ => {}
+                }
+            }
         }
     }
     let notes = crate::test_daemon::Call::new(

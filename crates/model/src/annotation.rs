@@ -493,7 +493,7 @@ fn statement_text(kind: AnnotationKind, value: Option<&Json>) -> Option<&str> {
 
 /// A stored annotation with this archive's commit number, which is never part
 /// of the fact's identity.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Annotation {
     pub fact: AnnotationFact,

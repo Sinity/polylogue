@@ -270,7 +270,7 @@ fn cursor_from_before_the_change_is_stale_with_rerun() {
     assert_eq!(error.code.as_deref(), Some("stale_cursor"));
     assert_eq!(
         error.message,
-        "Polylogue was updated since this page was issued; run `polylogue session:claude-code:s1 read --view dialogue` again to start over"
+        "Polylogue was updated since this page was issued"
     );
     let Some(command_surface::Suggestion::Request(again)) = error.suggestion() else {
         panic!("a ready call: {error:?}")
@@ -327,11 +327,9 @@ fn fixed_stale_cursor_restarts_the_same_ordered_read() {
     let run = next.request.arguments["steps"][0]["fixed_run"]
         .as_str()
         .unwrap();
-    assert!(
-        error.message.ends_with(&format!(
-            "run `polylogue read --fixed-run {run} --view dialogue` again to start over"
-        )),
-        "{error:?}"
+    assert_eq!(
+        error.message,
+        "the index was rebuilt since this page was issued"
     );
     let Some(command_surface::Suggestion::Request(again)) = error.suggestion() else {
         panic!("the failure must have a ready restart: {error:?}")
@@ -339,6 +337,9 @@ fn fixed_stale_cursor_restarts_the_same_ordered_read() {
     assert_eq!(again.cursor, None);
     assert!(again.arguments["references"].is_null());
     assert_eq!(again.arguments["steps"][0]["fixed_run"], run);
+    assert_eq!(again.arguments["steps"][0]["view"], "dialogue");
+    assert_eq!(again.arguments["steps"][0]["budget"], 1);
+    assert_eq!(again.arguments["steps"][0]["format"], "markdown");
     assert!(again.arguments["steps"][0]["cursor"].is_null());
 
     let restarted = crate::test_answers::read(Call::from_request(again).answer(&d.daemon));

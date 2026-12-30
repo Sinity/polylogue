@@ -1,6 +1,5 @@
 //! Budgeted readings whose records have stable presentation ordinals.
 use super::StepDone;
-use crate::protocol::ProductCode as _;
 use crate::{daemon::Failure, protocol::line::StepAnswer};
 use polylogue_model::{BlobHash, Timestamp, read::*};
 use polylogue_reading::operation::Context;
@@ -21,29 +20,10 @@ pub(super) struct Listing {
     pub version: Option<BlobHash>,
 }
 
-/// A stale cursor of `result` offers the same read from its beginning.
-pub(super) fn restarting(
-    result: Result<StepDone, Failure>,
-    request: &polylogue_reading::ReadRequest,
-    context: &Context,
-    deadline: command_surface::Deadline,
-) -> Result<StepDone, Failure> {
-    result.or_else(|mut failure| {
-        if failure.is(polylogue_model::Code::StaleCursor) {
-            let restart = crate::daemon::verbs::read::ready_read(request, None, context, deadline)?;
-            failure.error = failure
-                .error
-                .with_suggestion(command_surface::Suggestion::Request(restart.request));
-        }
-        Err(failure)
-    })
-}
-
 pub(super) fn render(
     request: &polylogue_reading::ReadRequest,
     reader: &Reader<'_>,
     context: &Context,
-    deadline: command_surface::Deadline,
     listing: Listing,
     mut item: impl FnMut(usize, &Arc<Context>) -> Result<ReadItem, Failure>,
 ) -> Result<StepDone, Failure> {
@@ -153,7 +133,7 @@ pub(super) fn render(
             request,
             Some(seal.seal(CURSOR_DOMAIN, &cursor)),
             context,
-            deadline,
+            context.deadline(),
         )
         .map_err(|error| PageError::Serialization(error.to_string()))
     };

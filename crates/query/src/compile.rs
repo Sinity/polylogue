@@ -98,17 +98,13 @@ pub struct Definition {
 /// A saved result's stored shape: the unit
 /// its rows are, their columns, and the columns of its match rows when it
 /// stored them.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SavedResultSource {
-    #[serde(default)]
     pub output_metadata: polylogue_model::saved_result::OutputMetadata,
     pub unit: String,
     pub columns: Vec<Column>,
-    #[serde(default)]
     pub match_columns: Vec<Column>,
-    #[serde(default)]
     pub shape: Option<Shape>,
-    #[serde(default)]
     pub row_identity: bool,
 }
 

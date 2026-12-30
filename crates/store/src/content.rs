@@ -171,6 +171,15 @@ impl Groups {
             .ok_or_else(|| StoreError::internal("a prepared piece names no group"))
     }
 
+    /// Compare a run of prepared pieces without decoding their group for
+    /// each row. Group numbers have meaning only within this part.
+    pub(crate) fn reader(&self) -> PreparedPieces<'_> {
+        PreparedPieces {
+            groups: self,
+            decoded: None,
+        }
+    }
+
     /// The bytes of a prepared piece.
     pub(crate) fn read(&self, placed: PieceLocation) -> Result<Vec<u8>> {
         self.with_piece(placed, |piece| Ok(piece.to_vec()))
@@ -190,6 +199,26 @@ impl Groups {
             to_i64(placed.length)?,
             read,
         )
+    }
+}
+
+pub(crate) struct PreparedPieces<'a> {
+    groups: &'a Groups,
+    decoded: Option<(usize, Vec<u8>)>,
+}
+
+impl PreparedPieces<'_> {
+    pub(crate) fn bytes(&mut self, place: PieceLocation) -> Result<&[u8]> {
+        if self
+            .decoded
+            .as_ref()
+            .is_none_or(|(index, _)| *index != place.group)
+        {
+            let body = &self.groups.get(place.group)?.body;
+            self.decoded = Some((place.group, decode(body)?));
+        }
+        let (_, bytes) = self.decoded.as_ref().expect("group decoded above");
+        within(bytes, range(to_i64(place.start)?, to_i64(place.length)?)?)
     }
 }
 

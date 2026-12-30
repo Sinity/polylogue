@@ -14,7 +14,7 @@ impl Reader<'_> {
         if program.order.is_empty() {
             return Err(StoreError::selection(
                 polylogue_model::Code::StaleCursor,
-                "the selected row is no longer available; run the query again without its cursor",
+                "the selected row is no longer available",
             ));
         }
         if at.values.len() != program.order.len() {
@@ -23,7 +23,7 @@ impl Reader<'_> {
                 "selection order position has the wrong arity",
             ));
         }
-        let mut params = values(&program.params);
+        let mut params = program.params.clone();
         params.extend(at.values.iter().map(sql_value));
         params.push(SqlValue::Int(1));
         let mut found = None;

@@ -37,8 +37,13 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
-mod waits;
-pub use waits::{ParseWait, ParseWaits, WaitedAs};
+fn wait_reason(found: Found) -> &'static str {
+    match found {
+        Found::Wanted(_) => "reader",
+        Found::Committed(_) => "new",
+        Found::Listed(_) => "backlog",
+    }
+}
 
 /// Listed inputs whose chains are read ahead of the workers, per worker.
 const READ_AHEAD_PER_WORKER: usize = 4;
@@ -81,11 +86,19 @@ struct InputWork {
     parsing: Option<(Instant, Found)>,
 }
 
+impl InputWork {
+    fn requested(&self) -> Option<Found> {
+        self.after
+            .or_else(|| self.plan.front().map(|chain| chain.found))
+    }
+}
+
 #[derive(Default)]
 enum InputState {
     #[default]
     Idle,
-    Parsing,
+    /// The pool has it, under this subject.
+    Parsing(String),
     /// The final commit may arrive before or after the worker's reply.
     /// Wait for the writer’s reply and any outer publication outcome.
     Publishing(Box<Parsed>),
@@ -111,8 +124,6 @@ pub(crate) struct CatchUp {
     wants: Vec<Wanted>,
     wanted: u64,
     walk: Walk,
-    /// The longest wait that ended.
-    longest_ended: Option<waits::Ended>,
     /// The inputs commit number whose inputs have all been looked at.
     looked_through: u64,
     /// Chains whose parse failed for a cause other than their bytes.
@@ -156,7 +167,7 @@ impl CatchUp {
         writer.wake_catch_up(wake.clone());
         let through = writer.archive().committed_position();
         Ok(Self {
-            reads: Arc::new(writer.read_pool(1, read_memory)?),
+            reads: Arc::new(writer.read_pool(crate::Config::LOOP_READERS as usize, read_memory)?),
             markers_through: None,
             writer,
             chunk,
@@ -170,7 +181,6 @@ impl CatchUp {
             wants: Vec::new(),
             wanted: 0,
             walk: Walk::Wanted(through),
-            longest_ended: None,
             looked_through: 0,
             retries: Retries::default(),
             results: crossbeam_channel::unbounded(),
@@ -237,8 +247,7 @@ impl CatchUp {
             let Some(work) = self.inputs.get_mut(&input) else {
                 continue;
             };
-            let asked = work.after.or(work.plan.front().map(|chain| chain.found));
-            if !matches!(asked, Some(Found::Wanted(_))) {
+            if !matches!(work.requested(), Some(Found::Wanted(_))) {
                 continue;
             }
             if let Some(front) = work.plan.front() {
@@ -271,6 +280,43 @@ impl CatchUp {
         }
         work.after = Some(found);
         work.plan.clear();
+    }
+
+    /// A partial or rolled-back parse keeps its original wait start,
+    /// even if another change arrived while the worker had it.
+    fn parse_again(&mut self, input: String, found: Found) {
+        let work = self.inputs.get_mut(&input).expect("active input");
+        if let Some((since, _)) = work.parsing.take() {
+            work.since = Some(work.since.map_or(since, |other| other.min(since)));
+        }
+        self.read_later(input, found);
+    }
+
+    /// Count from discovery until publication, including inputs still on
+    /// the list and chains already handed to a worker or the writer.
+    fn waits_longest(&self) -> Option<(Instant, &'static str)> {
+        let listed = match &self.walk {
+            Walk::Listed { left, since, .. } if !left.is_empty() => Some((*since, "backlog")),
+            _ => None,
+        };
+        self.inputs
+            .values()
+            .flat_map(|work| [work.parsing, work.since.zip(work.requested())])
+            .flatten()
+            .min()
+            .map(|(since, found)| (since, wait_reason(found)))
+            .into_iter()
+            .chain(listed)
+            .min_by_key(|(since, _)| *since)
+    }
+
+    pub(crate) fn parse_wait(&self, now_ms: i64) -> Option<crate::ParseWait> {
+        let (since, reason) = self.waits_longest()?;
+        let ago = i64::try_from(since.elapsed().as_millis()).ok()?;
+        Some(crate::ParseWait {
+            reason: reason.into(),
+            since: polylogue_model::Timestamp::from_unix_ms(now_ms.saturating_sub(ago))?,
+        })
     }
 
     /// Reads now the chains that wait to be tried again.
@@ -385,7 +431,7 @@ impl CatchUp {
     fn finish_batch(&self, hold_walk: bool) {
         let ended = |work: &InputWork| match work.state {
             InputState::Publishing(_) => true,
-            InputState::Parsing => false,
+            InputState::Parsing(_) => false,
             InputState::Idle => {
                 hold_walk && work.plan.front().is_some_and(|chain| chain.found.listed())
             }
@@ -575,6 +621,14 @@ impl CatchUp {
     }
 
     fn dispatch(&mut self, pool: &Pool) -> Result<(), EngineError> {
+        // What a reader asked for may already wait in the pool as history.
+        for work in self.inputs.values() {
+            if let (InputState::Parsing(subject), Some(found @ Found::Wanted(_))) =
+                (&work.state, work.after)
+            {
+                pool.raise(subject, Rank::Parse(found));
+            }
+        }
         let mut cursor = None;
         loop {
             use std::ops::Bound::{Excluded, Unbounded};
@@ -623,7 +677,7 @@ impl CatchUp {
             if work.plan.is_empty() {
                 work.since = None;
             }
-            work.state = InputState::Parsing;
+            work.state = InputState::Parsing(chain.subject().into_owned());
             pool.submit(chain.task(self.writer.clone(), self.results.0.clone()));
         }
         Ok(())
@@ -720,7 +774,11 @@ impl CatchUp {
         );
         match done.end {
             End::Done => {
-                self.wait_ended(input);
+                if let Some((since, found)) = self.inputs[input].parsing
+                    && let Ok(ms) = u64::try_from(since.elapsed().as_millis())
+                {
+                    report.record_parse_wait(ms, Some(wait_reason(found)));
+                }
                 self.retries.ended(&failing);
             }
             End::Stopped | End::Refused | End::Yielded => {
@@ -732,7 +790,6 @@ impl CatchUp {
                 let failure = Failure::new(done.chain.subject(), &failure);
                 report.errors.push(failure.clone());
                 if recorded {
-                    self.wait_ended(input);
                     self.retries.ended(&failing);
                 } else {
                     self.retries

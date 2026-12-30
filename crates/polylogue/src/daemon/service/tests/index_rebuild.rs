@@ -64,10 +64,9 @@ fn older_session(d: &test_daemon::TestDaemon, name: &str, text: &str, unix_secon
 
 /// A daemon over an index of another format starts an empty one and fills
 /// it newest first. While it fills, status leads with the rebuild, a reply
-/// carries one sentence for the stored files not parsed yet with how far
-/// back the walk has reached, and an empty answer over the part not parsed
-/// yet says that it covers only what is indexed. Once the fill ends, the
-/// record of why the index started empty is gone and none of this is said
+/// reports progress through the files without promising coverage of any
+/// period, and an empty answer covers only what is indexed. Once the fill
+/// ends, the record of why the index started empty is gone
 /// (docs/operations.md, What it shows; docs/query.md, Replies).
 #[test]
 fn a_daemon_over_an_index_from_another_format_says_it_rebuilds_until_it_has() {
@@ -119,7 +118,7 @@ fn a_daemon_over_an_index_from_another_format_says_it_rebuilds_until_it_has() {
     assert_eq!(filling["headline"]["state"], "working", "{filling}");
 
     // The walk read all three files in its first page, the oldest last.
-    let sentence = "the index is being filled from the stored files, newest first: sessions last active before 1 Mar 2026 12:00 UTC are not all in it yet (2 files left to parse)";
+    let sentence = "the index is filling newest first and has reached files dated 1 Mar 2026 12:00 UTC, but results for any period may be incomplete (2 files left to parse)";
     let query = |selection: &str| {
         test_daemon::Call::new("rows", serde_json::json!({"selection": selection}))
             .answer(&d.daemon)
@@ -162,6 +161,20 @@ fn a_daemon_over_an_index_from_another_format_says_it_rebuilds_until_it_has() {
         );
         assert!(failure.retryable, "{failure:?}");
         assert!(failure.message.ends_with(sentence), "{failure:?}");
+        if selection.ends_with("older-b") {
+            let bytes =
+                polylogue_testkit::claude_user("older-b-1", "older-b", "harbour lantern").len();
+            assert!(failure.message.contains("older-b.jsonl"), "{failure:?}");
+            assert!(
+                failure.message.contains(&format!("bytes 0..{bytes};")),
+                "{failure:?}"
+            );
+        } else {
+            assert!(
+                !failure.message.contains("pending candidate"),
+                "{failure:?}"
+            );
+        }
     }
     let absent = named("page:no-such-page", read.clone());
     assert_eq!(
@@ -372,6 +385,41 @@ fn sessions_opened_before_they_are_indexed_say_so_and_hold_nothing_up() {
         let failure = crate::test_answers::refusal(answer);
         let code = failure.code.as_deref();
         assert_eq!(code, Some("not_yet_available"), "{failure:?}");
+    }
+    // Whatever is asked of the session, and by an agent too.
+    let asked = |session: &str| {
+        let message = format!("message:{}-1", session.trim_start_matches("session:"));
+        [
+            (session.to_owned(), serde_json::json!([])),
+            (
+                message,
+                serde_json::json!([{"verb": "read", "view": "trace"}]),
+            ),
+            (session.to_owned(), serde_json::json!([{"verb": "resume"}])),
+        ]
+        .map(|(selection, steps)| {
+            let arguments = serde_json::json!({"selection": selection, "steps": steps});
+            let call = || {
+                let mut call = test_daemon::Call::new("rows", arguments.clone());
+                call.request.deadline = command_surface::Deadline::Milliseconds(1_500);
+                call
+            };
+            let over_mcp =
+                crate::mcp::tests::structured_request(d.daemon.archive.paths(), &call().request);
+            [call().answer(&d.daemon), over_mcp].map(|answer| {
+                let failure = crate::test_answers::refusal(answer);
+                (failure.code, failure.message)
+            })
+        })
+    };
+    let [shown, traced, resumed] = asked(stored);
+    for (code, message) in shown.into_iter().chain(traced) {
+        assert_eq!(code.as_deref(), Some("not_yet_available"), "{message}");
+    }
+    // Whether it runs is asked before what it holds.
+    for (code, message) in resumed {
+        assert_eq!(code.as_deref(), Some("refused"), "{message}");
+        assert!(message.starts_with("session_unsettled"), "{message}");
     }
 
     let patient = {

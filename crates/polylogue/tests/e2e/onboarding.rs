@@ -210,11 +210,50 @@ fn demo_steps_run_through_rows() {
     assert_eq!(status["store"]["sessions_physical"], 8);
     assert_eq!(status["store"]["stored_bytes"], before.stored_bytes);
     assert_eq!(status["store"]["disk_bytes"], before.disk_bytes);
-    // Run the displayed queries against the restarted daemon through the
-    // declared alias, including the quoted reference in the annotation query.
-    for step in [&steps[2], &steps[8]] {
+    let reading = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reading.md"),
+    )
+    .unwrap();
+    let example = reading
+        .split_once("## As it stood")
+        .unwrap()
+        .1
+        .lines()
+        .find_map(|line| line.strip_prefix("polylogue "))
+        .unwrap();
+    let past = env
+        .command()
+        .args(example.split_whitespace())
+        .output()
+        .unwrap();
+    assert!(past.status.success(), "{past:?}");
+    let shown = String::from_utf8(past.stdout).unwrap();
+    assert!(
+        shown.contains("captured ") && shown.contains("Successor:"),
+        "{shown}"
+    );
+    // Replay the printed tour through the shell and real client. Explain
+    // writes so the second pass cannot add a second decision.
+    for step in steps {
         let line = step["command_line"].as_str().unwrap();
-        let script = format!("polylogue() {{ \"$POLYLOGUE_TEST_BINARY\" --json \"$@\"; }}\n{line}");
+        assert!(
+            tour["transcript"]
+                .as_str()
+                .unwrap()
+                .lines()
+                .any(|shown| shown == line),
+            "{line}"
+        );
+        let verbs = step["arguments"]["steps"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let explain = verbs
+            .iter()
+            .any(|step| !matches!(step["verb"].as_str(), Some("read" | "brief")));
+        let option = if explain { "--explain" } else { "" };
+        let script =
+            format!("polylogue() {{ \"$POLYLOGUE_TEST_BINARY\" --json {option} \"$@\"; }}\n{line}");
         let mut shell = std::process::Command::new("sh");
         env.environment(&mut shell);
         let output = shell
@@ -225,10 +264,28 @@ fn demo_steps_run_through_rows() {
         assert!(output.status.success(), "{line}: {output:?}");
         let restarted: command_surface::Answer<Value> =
             serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(
-            crate::cli::listing(restarted.value().expect("query succeeded").clone())["rows"],
-            step["result"]["reply"]["rows"]
-        );
+        let value = restarted.value().expect("query succeeded");
+        if verbs.is_empty() {
+            assert_eq!(value["kind"], "listing", "{line}");
+            assert_eq!(
+                value["reply"]["rows"], step["result"]["reply"]["rows"],
+                "{line}"
+            );
+        } else {
+            assert_eq!(
+                value["kind"],
+                if explain { "explained" } else { "steps" },
+                "{line}"
+            );
+            let reports = value["reply"]["steps"].as_array().unwrap();
+            assert_eq!(reports.len(), verbs.len(), "{line}");
+            for (report, verb) in reports.iter().zip(verbs) {
+                assert_eq!(report["verb"], verb["verb"], "{line}");
+                if !explain {
+                    assert_eq!(report["outcome"]["status"], "done", "{line}: {report}");
+                }
+            }
+        }
     }
     drop(daemon);
     let marker = directory.join("keep.txt");

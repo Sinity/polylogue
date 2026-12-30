@@ -4,7 +4,7 @@
 use super::{Selection, hidden_sessions};
 use crate::ConnExt as _;
 use crate::row::Columns;
-use crate::{Reader, Result};
+use crate::{Reader, Result, SqlValue};
 use polylogue_model::money::Amount;
 use polylogue_model::price::Unpriced;
 use serde::Serialize;
@@ -134,7 +134,7 @@ fn visible_usage(reader: &Reader<'_>, selection: &Selection<'_>) -> Result<Optio
     for origin in names.query_map([], |row| row.get::<_, String>("origin"))? {
         let origin = origin?;
         if polylogue_sources::origin::by_name(&origin).is_some_and(|o| o.web.is_some()) {
-            params.push(origin.into());
+            params.to_mut().push(SqlValue::Text(origin));
             origins.push(format!("?{}", params.len()));
         }
     }
@@ -214,17 +214,14 @@ fn visible_usage(reader: &Reader<'_>, selection: &Selection<'_>) -> Result<Optio
 }
 
 /// The same bounded own responses as usage, optionally narrowed by model.
-pub(super) fn responses_query(
-    selection: &Selection<'_>,
-    model: &str,
-) -> (String, Vec<rusqlite::types::Value>) {
+pub(super) fn responses_query(selection: &Selection<'_>, model: &str) -> (String, Vec<SqlValue>) {
     let (condition, mut params) = selection.condition();
     let mut conditions = vec![own_responses(), condition];
     match model {
         "" => {}
         "unknown" => conditions.push("m.model IS NULL".into()),
         name => {
-            params.push(name.to_owned().into());
+            params.to_mut().push(SqlValue::Text(name.to_owned()));
             conditions.push(format!("m.model = ?{}", params.len()));
         }
     }
@@ -242,7 +239,7 @@ pub(super) fn responses_query(
             untimed = i64::MAX,
             cost = crate::cost::COST,
         ),
-        params,
+        params.into_owned(),
     )
 }
 
@@ -446,7 +443,7 @@ impl UnpricedTally {
 fn unpriced_responses(
     reader: &Reader<'_>,
     condition: &str,
-    params: &[rusqlite::types::Value],
+    params: &[SqlValue],
 ) -> Result<Vec<UnpricedModel>> {
     let conn = reader.conn()?;
     let catalog = reader.archive().price_catalog();
@@ -493,7 +490,7 @@ pub fn unpriced_models_since(reader: &Reader<'_>, since: i64) -> Result<Vec<Unpr
         reader,
         "m.at >= ?1 AND m.model IS NOT NULL AND m.duplicate_of IS NULL
          AND m.role = 'assistant' AND m.written_by = 'model'",
-        &[rusqlite::types::Value::Integer(since)],
+        &[SqlValue::Int(since)],
     )
 }
 
@@ -502,14 +499,14 @@ pub fn unpriced_models_since(reader: &Reader<'_>, since: i64) -> Result<Vec<Unpr
 /// counts what the session shows, the responses it inherited through fork
 /// and resume included, so a resumed session's figures with parents repeat its
 /// parent's.
-#[derive(schemars::JsonSchema, Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SessionUsage {
     pub session: String,
     pub own: Totals,
     pub with_parents: Totals,
 }
 
-#[derive(schemars::JsonSchema, Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Totals {
     /// Response total, unknown when source items lack response boundaries.
     pub messages: Option<u64>,
@@ -529,13 +526,13 @@ pub fn sessions(reader: &Reader<'_>, selection: &Selection) -> Result<Vec<Sessio
         "SELECT s.pk, s.id, {} FROM session s WHERE {cond} ORDER BY s.started_at, s.id",
         crate::session_sql::may_inherit("s")
     ))?;
-    let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
         let pk: crate::row::SessionPk = row.get(0)?;
         let sid: polylogue_model::SessionId = row.id(1)?;
         let may_inherit: bool = row.get(2)?;
-        let mut own = totals(reader, "m.session_pk = ?1", pk.0.into())?;
+        let mut own = totals(reader, "m.session_pk = ?1", SqlValue::Int(pk.0))?;
         let own_scope = Selection::one(pk.0);
         let observations = recorded(reader, &own_scope)?;
         if observations.observations > 0 || unknown_scope(reader, &own_scope)? {
@@ -547,7 +544,7 @@ pub fn sessions(reader: &Reader<'_>, selection: &Selection) -> Result<Vec<Sessio
             totals(
                 reader,
                 "m.pk IN (SELECT value FROM json_each(?1))",
-                keys.into(),
+                SqlValue::Text(keys),
             )?
         } else {
             own.clone()
@@ -567,7 +564,7 @@ pub fn sessions(reader: &Reader<'_>, selection: &Selection) -> Result<Vec<Sessio
 }
 
 /// Token and cost totals over a session key or a composed list of message keys.
-fn totals(reader: &Reader<'_>, cond: &str, value: rusqlite::types::Value) -> Result<Totals> {
+fn totals(reader: &Reader<'_>, cond: &str, value: SqlValue) -> Result<Totals> {
     let params = [value];
     let mut x = reader
         .conn()?
@@ -604,11 +601,7 @@ pub struct RecordedUsage {
     pub untimed_observations: u64,
 }
 
-pub(super) fn unknown_items(
-    reader: &Reader<'_>,
-    cond: &str,
-    params: &[rusqlite::types::Value],
-) -> Result<u64> {
+pub(super) fn unknown_items(reader: &Reader<'_>, cond: &str, params: &[SqlValue]) -> Result<u64> {
     Ok(reader.conn()?.query_row(
         &format!(
             "SELECT count(*) FROM message m

@@ -185,7 +185,8 @@ pub(super) fn entry(harness: Harness, event: &str) -> Value {
     // Where the hook may give a brief or a pasted session.
     let seconds = match declared.role {
         HookRole::SessionStart | HookRole::Prompt => 10,
-        _ => 2,
+        // A line is written at once; the rest is for a host that stalls.
+        _ => 5,
     };
     let timeout = if harness == Harness::GeminiCli {
         seconds * 1000

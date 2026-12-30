@@ -12,15 +12,17 @@
   // page that names none has no `messageAt`.
   function selectionNote(selection, url, provider) {
     const quote = String(selection?.toString?.() || "");
-    if (!quote.trim() || !provider?.messageAt || selection.rangeCount < 1) return null;
+    if (!quote.trim() || !provider?.messageAt || selection.rangeCount !== 1) return null;
+    const conversation = provider.conversationId(url);
+    if (!conversation) return null;
     const { messageAt } = provider;
     const message = messageAt(selection.anchorNode);
-    if (!message || message.element !== messageAt(selection.focusNode)?.element) return null;
+    if (!message?.id || message.element !== messageAt(selection.focusNode)?.element) return null;
     return {
       quote,
       source: {
         provider: provider.name,
-        conversation_id: provider.conversationId(url),
+        conversation_id: conversation,
         message_id: message.id,
         page_url: url,
         selected_at: new Date().toISOString(),
@@ -110,14 +112,12 @@
 
     const noteSection = element(doc, "section");
     noteSection.append(element(doc, "h3", "", "Note on a selected passage"));
-    const quote = element(doc, "div", "quote", "Select text inside one message to write a note about it.");
+    const quote = element(doc, "div", "quote");
     const body = doc.createElement("textarea");
     body.rows = 4;
     body.setAttribute("aria-label", "Note");
-    body.hidden = true;
     const noteButtons = element(doc, "div", "buttons");
     const saveButton = element(doc, "button", "primary", "Save note");
-    saveButton.disabled = true;
     const openNote = element(doc, "button", "", "Open saved note");
     const openMessage = element(doc, "button", "", "Message and notes");
     openNote.hidden = openMessage.hidden = true;
@@ -125,8 +125,7 @@
     const noteStatus = element(doc, "p", "meta");
     noteStatus.setAttribute("role", "status");
     noteSection.append(quote, body, noteButtons, noteStatus);
-    // Where the page names no message, there is nothing to put a note on.
-    noteSection.hidden = !provider.messageAt;
+    noteSection.hidden = true;
     panel.append(head, noteSection);
 
     const chip = element(doc, "button", "chip");
@@ -148,6 +147,7 @@
     // The newest request for the page's state; an older answer is not shown.
     let asked = 0;
     let capturing = false;
+    let last = null;
 
     // Where the chip sits: a provider names a place clear of its page's own
     // controls (its composer, its account buttons); without one, the corner.
@@ -169,14 +169,14 @@
       }
       poll(true);
       place();
+      last = page?.last;
       const said = root.polylogueWording.conversation(page);
       label.textContent = said.label;
       detail.textContent = said.detail;
       dot.className = `dot ${said.tone}`;
       chipDot.className = `dot ${said.tone}`;
       chip.setAttribute("aria-label", `Open Polylogue: ${said.label}`);
-      // A failed request leaves Capture available, so the operator can retry.
-      captureButton.disabled = page?.capturing || (!page?.conversation && !page?.error);
+      captureButton.disabled = !root.polylogueCaptureState.canCapture(page);
       shell.hidden = false;
     }
 
@@ -203,8 +203,7 @@
     async function capture() {
       if (capturing) return;
       capturing = true;
-      captureButton.disabled = true;
-      label.textContent = "Capturing…";
+      render({ capturing, last });
       try { await ask("polylogue.capture"); } finally { capturing = false; }
     }
 
@@ -219,8 +218,17 @@
 
     function updateSelection() {
       if (saving || shadow.activeElement === body) return;
-      const next = selectionNote(root.getSelection?.(), root.location.href, provider);
-      if (!next) return;
+      const selection = root.getSelection?.();
+      const next = selectionNote(selection, root.location.href, provider);
+      if (!next) {
+        // Opening the panel can collapse the selection. Only a new passage
+        // can displace an empty draft, never a draft being written.
+        if (selection && !selection.isCollapsed && !unsaved()) {
+          note = null;
+          noteSection.hidden = true;
+        }
+        return;
+      }
       // Selecting another passage never discards a note being written.
       if (unsaved()) {
         if (next.quote !== note.quote || next.source.message_id !== note.source.message_id) {
@@ -235,8 +243,7 @@
       draft = null;
       quote.textContent = next.quote;
       body.value = "";
-      body.hidden = false;
-      saveButton.disabled = false;
+      noteSection.hidden = false;
       noteStatus.textContent = "";
     }
 

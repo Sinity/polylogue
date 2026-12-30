@@ -153,3 +153,65 @@ fn has_attachments_requires_only_the_selected_tool_result_bodies() {
         }
     }
 }
+
+#[test]
+fn attachments_continue_between_equal_files_in_one_tool_result() {
+    let mut tool = result_block("call", ToolOutcome::Ok, "two files");
+    let Block::ToolResult { attachments, .. } = &mut tool else {
+        unreachable!()
+    };
+    let file = Attachment {
+        name: Some("two.txt".into()),
+        // This fixture stores its single record as r and a newline.
+        // The size in the descriptor disagrees with that stored body.
+        size: Some(7),
+        blob: Some(polylogue_model::BlobHash::of(b"r\n")),
+        ..Default::default()
+    };
+    attachments.extend([file.clone(), file]);
+    let fixture = archive_of(vec![(
+        "test:tool",
+        vec![message_in(
+            "test:tool",
+            "test:result",
+            Role::User,
+            1_000,
+            vec![
+                Block::Text {
+                    text: "files".into(),
+                },
+                tool,
+            ],
+        )],
+    )]);
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let mut opts = options();
+    opts.fields.clear();
+    let program = crate::query::compile("attachments", &opts).unwrap();
+    let first = reader.query_page(&program, None).unwrap();
+    assert!(first.more);
+    let after = program
+        .order
+        .iter()
+        .map(|key| first.rows[0][&key.column].clone())
+        .collect::<Vec<_>>();
+    let second = reader.query_page(&program, Some(&after)).unwrap();
+    assert!(!second.more);
+    for (idx, page) in [first, second].into_iter().enumerate() {
+        assert_eq!(page.rows.len(), 1);
+        let mut row = page.rows.into_iter().next().unwrap();
+        present(&program, &mut row).unwrap();
+        assert_eq!(row["message"], "test:result");
+        assert_eq!(row["block"], 1);
+        assert_eq!(row["position"], idx);
+        assert_eq!(row["supplied_by"], "tool");
+        assert_eq!(row["size"], 2);
+        assert_eq!(row["availability"], "present");
+    }
+    assert_eq!(group_rows(&reader, "attachments | count")[0]["count"], 2);
+    assert_eq!(
+        group_rows(&reader, "messages where exists attachments(size = 2)")[0]["id"],
+        "test:result"
+    );
+}

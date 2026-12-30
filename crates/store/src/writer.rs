@@ -92,6 +92,8 @@ mod log_copy;
 pub(crate) mod parses;
 mod recompute;
 pub(crate) mod rows;
+mod transcript_replay;
+pub use transcript_replay::TranscriptReplay;
 mod schedule;
 mod search;
 pub(crate) mod session_rows;
@@ -301,10 +303,7 @@ const ROWS_PER_TRANSACTION: usize = 50_000;
 /// counted against the parse pool's limit until the writer accepts or refuses it
 /// ([`InFlight`]), so that limit bounds their memory, not this depth. The
 /// writer commits every group waiting at the start of its turn together,
-/// up to [`ROWS_PER_TRANSACTION`] and [`BYTES_PER_TRANSACTION`]; with four
-/// waiting at most, a pass over many small files committed some twenty
-/// files per transaction, each transaction rewriting a page of every index
-/// it touched.
+/// up to [`ROWS_PER_TRANSACTION`] and [`BYTES_PER_TRANSACTION`].
 const QUEUE: usize = 256;
 
 /// Input bytes taken from the queue per turn. The writer releases each
@@ -429,30 +428,14 @@ impl Writer {
         Self::start_on(archive, files, false)
     }
 
-    /// Starts the writers of an archive copy whose index nobody reads
-    /// until it is prepared: an index still empty is filled as one
-    /// ([`crate::summary::unread_fill`]).
-    pub fn start_preparing(archive: &Archive) -> Result<Self> {
+    /// Fills the selected index as a replacement is filled
+    /// ([`crate::summary::unread_fill`]), so that a test compares one index
+    /// before and after its fill ends.
+    #[cfg(any(test, feature = "fixture"))]
+    pub(crate) fn start_unread(archive: &Archive) -> Result<Self> {
         archive.stop().check()?;
         let files = archive.index_files_at(&archive.index_db())?;
         Self::start_on(archive, files, true)
-    }
-
-    /// Starts the ordinary writers with the catalog still private.
-    pub fn start_prepared(
-        archive: &Archive,
-        prepared: crate::archive::index_build::PreparedReplacement,
-    ) -> Result<Self> {
-        archive.stop().check()?;
-        let files = prepared.0;
-        if files.path.parent().and_then(std::path::Path::parent)
-            != Some(&archive.paths.index_dir().canonicalize()?)
-        {
-            return Err(StoreError::invalid(
-                "the prepared index belongs to another location",
-            ));
-        }
-        Self::start_on(archive, files, false)
     }
 
     fn start_on(archive: &Archive, files: Arc<IndexFiles>, unread: bool) -> Result<Self> {
@@ -477,15 +460,6 @@ impl Writer {
             archive: Some(archive_writer),
             index,
         })
-    }
-
-    /// Selects this writer's prepared index once it has read the archive
-    /// through the same position the writer has committed.
-    pub fn publish_prepared(&self, ready: ReadyIndex) -> Result<Selection> {
-        self.index
-            .queue
-            .location
-            .select_ready(&self.index.files, ready, None, || {})
     }
 
     /// A cheap handle the parse pool's threads send through.
@@ -686,7 +660,7 @@ impl IndexWriter {
             page_bytes,
             copying: None,
             overtaken: false,
-            all_held_until: None,
+            all_held: log_copy::AllHeld::default(),
             copied_bytes: 0,
             log_per_row: 0.0,
             log_limit: if unread_fill {
@@ -1124,11 +1098,8 @@ struct IndexWriterThread {
     /// A commit overtook the last copy of a log past its limit: the next
     /// copy starts once this turn's work is done, and holds everything.
     overtaken: bool,
-    /// Until when copies hold back also the work somebody waits for
-    /// ([`log_copy::ALL_HELD`]). Past that it stays set until the work held
-    /// so has gone on, and no new hold of this kind begins before: no write
-    /// is caught by two of them.
-    all_held_until: Option<std::time::Instant>,
+    /// The copies that hold back also the work somebody waits for.
+    all_held: log_copy::AllHeld,
     /// The index is in a fill nobody reads ([`crate::summary::unread_fill`]).
     unread_fill: bool,
     /// Log size at the last copy, reset when SQLite starts over.
@@ -1557,9 +1528,10 @@ impl IndexWriterThread {
     /// never wait for the writer while they hold it, and readers' queries;
     /// status names the read open longest ([`crate::timing::oldest_read`]). A
     /// commit made while the log was copied leaves only what it wrote for the
-    /// next copy, which therefore holds everything back, for at most
-    /// [`log_copy::ALL_HELD`]: small files captured one after another are all
-    /// waited for, and would overtake every copy. After the limit's `hold`
+    /// next copy, which therefore holds everything back for a moment, from
+    /// [`log_copy::ALL_HELD`] to [`log_copy::ALL_HELD_MOST`]: small files
+    /// captured one after another are all waited for, and would overtake every
+    /// copy. After the limit's `hold`
     /// the writer goes on and says why.
     fn after_log_copy(&mut self, done: log_copy::Copied) {
         if done.busy {
@@ -1606,6 +1578,8 @@ impl IndexWriterThread {
             }
         };
         let truncated = kept.is_none();
+        self.all_held
+            .copy_ended(kept, done.waited_for_reader, std::time::Instant::now());
         match kept {
             Some(kept) => self.log_kept.add(kept),
             None => self.log_kept = log_copy::KeptCounts::default(),
@@ -1661,10 +1635,7 @@ impl IndexWriterThread {
                 && crate::archive::log_bytes(self.page_bytes) < self.log_limit.bytes)
         {
             turn::Hold::Nothing
-        } else if self
-            .all_held_until
-            .is_some_and(|until| std::time::Instant::now() < until)
-        {
+        } else if self.all_held.holds(std::time::Instant::now()) {
             turn::Hold::Everything
         } else {
             turn::Hold::Unwaited
@@ -1676,8 +1647,7 @@ impl IndexWriterThread {
         self.commit_batch();
         self.copy_index_log();
         if self.copying.is_some() {
-            self.all_held_until
-                .get_or_insert_with(|| std::time::Instant::now() + log_copy::ALL_HELD);
+            self.all_held.begin(std::time::Instant::now());
         }
     }
 
@@ -2362,6 +2332,11 @@ impl IndexWriterThread {
                             &b.source,
                             p,
                             rows::AppendWrite {
+                                latest_revision: crate::parse_state::latest_revision(
+                                    archive,
+                                    &b.source.input.id,
+                                    *chain,
+                                )?,
                                 chain: *chain,
                                 source_commit: &source_commit,
                                 inputs: archive,

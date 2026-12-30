@@ -478,10 +478,22 @@ pub struct Version {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ExtensionProblem {
+    /// Time recorded in the popup, in UTC.
+    pub at: polylogue_model::Timestamp,
+    /// Public summary. The browser keeps the full diagnostic locally.
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ExtensionContact {
     pub at_ms: i64,
     pub revision: Option<String>,
-    pub problems: Option<u64>,
+    pub installed_version: Option<String>,
+    pub capture_version: Option<String>,
+    /// Unknown until both the manifest and a capture name a version.
+    pub version_mismatch: Option<bool>,
+    pub problems: Vec<ExtensionProblem>,
 }
 
 impl Version {

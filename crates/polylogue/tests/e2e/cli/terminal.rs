@@ -242,22 +242,55 @@ fn first_five_minutes_on_morrow() {
         "{help}"
     );
     let status = run(&["help", "status"]);
+    let mut vectors = false;
     for line in status
         .lines()
-        .map(str::trim)
-        .filter(|line| matches!(*line, "polylogue status" | "polylogue status --vectors"))
+        .filter_map(|line| line.strip_prefix("  polylogue "))
     {
-        let reply = run(&line.split_whitespace().skip(1).collect::<Vec<_>>());
+        let args = line.split_whitespace().collect::<Vec<_>>();
+        // Verification writes a manifest and schedules background work.
+        if args.contains(&"--verify") {
+            continue;
+        }
+        let reply = run(&args);
         assert!(reply.contains("polylogue"), "{reply}");
+        vectors |= args.contains(&"--vectors");
     }
-    assert!(status.contains("polylogue status --vectors"));
+    assert!(vectors, "{status}");
+    // Run examples that need only this fixture. Use their shell quoting
+    // verbatim, including the SQL statement.
+    for name in ["help", "corpus", "install", "dev sql"] {
+        let topic = run(&["help", name]);
+        let mut ran = false;
+        for line in topic
+            .lines()
+            .filter_map(|line| line.strip_prefix("  "))
+            .filter(|line| line.starts_with("polylogue "))
+        {
+            if name == "install" {
+                assert!(line.ends_with(" --dry-run"), "{line}");
+            }
+            let answer = printed_cli(&env, line);
+            assert!(answer.status.success(), "{line}: {answer:?}");
+            assert!(!answer.stdout.is_empty(), "{line}");
+            ran = true;
+        }
+        assert!(ran, "{topic}");
+    }
     let list = run(&["sessions where origin:codex"]);
     assert!(list.contains("Review parser"), "{list}");
-    let review = run(&[
-        "session:codex:01a20000-0005-7000-8000-000000000005",
-        "read",
-        "--view",
-        "dialogue",
-    ]);
-    assert!(review.contains("Review src/parse.rs"), "{review}");
+    let topic = run(&["help", "pick"]);
+    let examples: Vec<_> = topic
+        .lines()
+        .filter_map(|line| line.strip_prefix("  polylogue "))
+        .collect();
+    assert!(!examples.is_empty(), "{topic}");
+    for line in examples {
+        let args = line.split_whitespace().collect::<Vec<_>>();
+        assert!(matches!(args.as_slice(), [_, "pick", "read"]), "{line}");
+        let chosen = choose_output(&env, &args, b"\r", true, "Review parser");
+        assert!(chosen.status.success(), "{chosen:?}");
+        let review = plain_terminal(&chosen.stdout);
+        assert!(review.contains("Review src/parse.rs"), "{review}");
+    }
 }

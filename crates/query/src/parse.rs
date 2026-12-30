@@ -44,6 +44,31 @@ pub fn with_catalog(
         {
             error.hint = Some("use quoted words for full-text search".into());
         }
+        // Offer a spelling only if the resulting query parses. A free-text
+        // search for "calls" remains a search.
+        let start = text.trim_start();
+        let corrected = if let Some(rest) = start.strip_prefix("calls where ") {
+            Some(format!("tool_calls where {rest}"))
+        } else if start.starts_with("tool_calls where ")
+            && error.kind == query_language::ErrorKind::UnknownField
+            && text
+                .get(error.position..)
+                .is_some_and(|s| s.starts_with("name:"))
+        {
+            Some(format!(
+                "{}tool{}",
+                &text[..error.position],
+                &text[error.position + 4..]
+            ))
+        } else {
+            None
+        };
+        if let Some(query) = corrected
+            && query_language::parse::parse(&query, catalog).is_ok()
+        {
+            error.hint = Some("tool_calls lists calls and tool matches their names".into());
+            error.suggestion = Some(query);
+        }
         QueryError::language(error, text)
     })?;
     crate::sample::expand(&mut query)?;

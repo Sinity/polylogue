@@ -46,7 +46,7 @@ The authored writer applies a step once. A query prefix must identify one distin
 2. a saved result of the rows this line resolved (the same rows every other step of the line sees), labelled `NAME`, recording the query, the read position and the time;
 3. with `--watch`, a watch on `query:NAME` ([Watches](#watches)), with this saved result as its baseline. `--hold D` and `--notify` refine it.
 
-Save keeps each occurrence in the order accepted before the first step. Repeated references occupy separate positions. A name given to an explicit list still denotes the OR query, so rerunning the name can return fewer rows than opening the kept result.
+Save keeps each occurrence in the order accepted before the first step. Repeated references occupy separate positions. A join keeps each matching pair of positions through limits and paging. Membership counts a repeated reference only once and treats an absent session link component as equal only to another absence. A name given to an explicit list still denotes the OR query, so rerunning the name can return fewer rows than opening the kept result.
 
 A native selection keeps exact references and fetches its current native fields at the Save step. An earlier title edit can therefore be visible alongside the accepted rank, snippet, attached children and match rows. Save does not evaluate the original predicate again. The run records the selection position and the result records the position used to read its fields. An empty selection keeps its original declarations and stays empty. Explicit projections, aggregates and stored result rows keep the accepted cells, including equal rows and projections that still carry native keys. A later `read` can open the current source of a genuine reference.
 

@@ -96,8 +96,7 @@
     $("page-state").textContent = said.label;
     $("page-heading").textContent = page?.title || "This page";
     $("page-detail").textContent = [page?.session && `session:${page.session}`, said.detail].filter(Boolean).join(" · ");
-    // A failed request leaves Capture available, so the operator can retry.
-    $("capture").disabled = page?.capturing || (!page?.conversation && !page?.error);
+    $("capture").disabled = !globalThis.polylogueCaptureState.canCapture(page);
     $("reader").disabled = !globalThis.polylogueCaptureState.inArchive(said.state);
     $("show-site").hidden = !page?.hidden_site;
   }
@@ -286,7 +285,6 @@
 
   $("capture").addEventListener("click", async () => {
     capturing = true;
-    asked += 1;
     $("page-error").textContent = "";
     showPage({ ...page, error: undefined, capturing: true });
     let answer;
@@ -295,6 +293,8 @@
     } catch (error) {
       answer = { error: String(error?.message || error) };
     }
+    // Even a refresh begun during the capture predates this outcome.
+    asked += 1;
     capturing = false;
     showPage(answer);
     // A refresh would replace the failure with the page's state.

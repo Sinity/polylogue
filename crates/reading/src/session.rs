@@ -17,9 +17,11 @@ use polylogue_model::Reason;
 use polylogue_model::{MessageId, Reference, SessionId, bundle::Record, read::*};
 use polylogue_store::Reader;
 use polylogue_store::requests::{RequestAttribution, ShapeEvidence};
+use polylogue_store::selection::ProviderPage;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+mod as_of;
 mod bind;
 mod compose;
 mod cut;
@@ -360,9 +362,13 @@ pub(super) fn figures(
     });
     figures.push(Figure {
         name: "url".into(),
-        value: Reader::conversation_url(session).map_or(ValueState::NotApplicable, |url| {
-            ValueState::known(url.into())
-        }),
+        value: match reader.provider_page(session)? {
+            ProviderPage::Known(url) => ValueState::known(url.into()),
+            ProviderPage::None => ValueState::NotApplicable,
+            ProviderPage::Pending => ValueState::Unknown {
+                reason: Some("the session's summary is pending".into()),
+            },
+        },
         unit: None,
     });
     Ok(figures)
@@ -705,15 +711,19 @@ impl SessionReading {
         &mut self,
         reader: &Reader<'_>,
         operation: &crate::operation::Context,
+        captures: Vec<String>,
     ) -> Result<ReadHeader, Error> {
         let (session, title) = self.introduce(reader, operation)?;
-        if let Some(text) = layout_facts::annotation_notice(self.layout_options()) {
-            let notice = ReadItem {
+        let notices = captures
+            .into_iter()
+            .chain(layout_facts::annotation_notice(self.layout_options()));
+        self.lead.splice(
+            1..1,
+            notices.map(|text| ReadItem {
                 source: Source::record(&self.continuation.target),
                 kind: ItemKind::Text { text },
-            };
-            self.lead.insert(1, notice);
-        }
+            }),
+        );
         let id = &self.scope.session;
         let options = self.layout_options();
         let (kind, figures) = if self.scope.logical {
@@ -884,41 +894,37 @@ pub(super) fn page(
     request: &ReadRequest,
     operation: &Arc<crate::operation::Context>,
     scope: Scope,
+    (opened, key): super::PageStart<'_>,
 ) -> Result<(ReadPage, Vec<polylogue_model::user::SeenMark>, Reference), Error> {
     let (_, _, digest) = super::page_terms(request);
-    let key = super::cursor_seal(reader)?;
-    let opened = request
-        .cursor
-        .as_deref()
-        .map(|text| {
-            let opened = PageCursor::open(text, &key).map_err(super::cursor_failure)?;
-            opened
-                .check(&request.target, &digest)
-                .map_err(super::cursor_failure)?;
-            Ok::<_, Error>(opened)
-        })
-        .transpose()?;
+    if let Some(opened) = opened {
+        opened
+            .check(&request.target, &digest)
+            .map_err(super::cursor_failure)?;
+    }
+    let (boundary, notices) = as_of::open(reader, services, request, &scope)?;
+    let reader = boundary.reader();
     let mut reading = SessionReading::open(
         reader,
         request,
         operation,
         scope,
-        opened.as_ref(),
+        opened,
         Neighbours::default(),
         None,
     )?;
     // The options as executed, with a relative `at` resolved, so a page's
     // own links stay within this reading; the page budget counts them.
-    let mut header = reading.header(reader, operation)?;
+    let mut header = reading.header(reader, operation, notices)?;
     header.options = Some(Box::new(request.options.clone()));
     let (page, marks) = cut::page(
-        reader,
+        &boundary,
         services,
         request,
         operation,
         &reading,
         header,
-        (opened.as_ref(), &key),
+        (opened, key),
     )?;
     Ok((page, marks, reading.addressed))
 }
@@ -934,6 +940,8 @@ pub(super) fn stream(
     scope: Scope,
     output: &mut dyn std::io::Write,
 ) -> Result<ReadFooter, Error> {
+    let (boundary, notices) = as_of::open(reader, services, request, &scope)?;
+    let reader = boundary.reader();
     let mut reading = SessionReading::open(
         reader,
         request,
@@ -944,9 +952,9 @@ pub(super) fn stream(
         None,
     )?;
     let check = || still_wanted(reader);
-    let mut header = reading.header(reader, operation)?;
+    let mut header = reading.header(reader, operation, notices)?;
     header.snapshot = Some(Box::new(super::addressed_snapshot(
-        reader,
+        boundary.source,
         services,
         request,
         operation,
@@ -1053,7 +1061,7 @@ impl SessionReading {
             stream.item(self.opening_item(reader, index)?)?;
         }
         let mut cache = None;
-        shown.walk(shown.start(), |entry| {
+        shown.walk(shown.start(), ReadDirection::After, |entry| {
             check()?;
             let laid =
                 self.lay_out(reader, services, &shown, entry, operation, &mut cache, true)?;

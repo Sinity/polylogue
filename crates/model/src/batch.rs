@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 /// Rows one parse step produced. Sessions and messages are upserts keyed by
 /// their IDs: a later step may send a longer version of the same message
 /// (one still being written), and writing it again is harmless.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Output {
     /// Facts about every session the step touched. The writer merges them
     /// into what it already holds ([`Session::merge`]).
@@ -44,7 +44,7 @@ pub struct Output {
 /// opaque payload no search or reading uses until it is shown, such as
 /// encrypted reasoning or a compaction's restated history. The index holds
 /// where it is; a reader takes it from the record when it shows the value.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StoredField {
     /// For a message, the block holding the value; none for an event.
@@ -60,7 +60,7 @@ pub struct StoredField {
     pub pointer: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtractedBlob {
     pub hash: BlobHash,
     pub size: u64,
@@ -73,7 +73,7 @@ pub struct ExtractedBlob {
 /// record) but that a child may name as its parent. `target` is the name as
 /// the record writes it; `None` stands for no message at all. A parent named
 /// through aliases is the nearest message they lead to.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Alias {
     pub offset: u64,
     pub end: u64,
@@ -82,7 +82,7 @@ pub struct Alias {
 }
 
 /// A document as one input holds it, with the record's byte range.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DocumentRow {
     pub offset: u64,
     pub end: u64,
@@ -96,7 +96,7 @@ pub struct DocumentRow {
 /// being written); the writer replaces it. At another offset or in another
 /// input it is another version; the writer keeps every version and composes
 /// the shown message from them field group by field group.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MessageRow {
     pub offset: u64,
     pub end: u64,
@@ -146,7 +146,7 @@ impl MessageRow {
 /// What a step states about one of its messages that is not part of the
 /// message: where values left in the stored bytes are, the hook fields its
 /// record cites, and what an imported bundle declares of it.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MessageAttributes {
     /// Values the parser leaves in the stored bytes: the index keeps where
     /// each is and reads it from those bytes when it is shown.
@@ -177,7 +177,7 @@ impl MessageAttributes {
 }
 
 /// An event as one step states it, with what the step states about it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EventRow {
     #[serde(flatten)]
     pub event: Event,
@@ -309,7 +309,7 @@ impl IdKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackgroundUpdate {
     /// The originating turn when the provider scopes call IDs to turns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -337,27 +337,14 @@ pub struct BackgroundUpdate {
 /// message, so a response that closes after a later user message still
 /// sorts where it opened. `input` is the store's small key for the input,
 /// assigned in the order inputs were first seen.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    Serialize,
-    Deserialize,
-    schemars::JsonSchema,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OrderKey {
     pub input: i64,
     pub offset: u64,
 }
 
 /// How one record ended. Every record ends in exactly one.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecordOutcome {
     /// The record became rows: messages, events, links, session facts.
     Used,

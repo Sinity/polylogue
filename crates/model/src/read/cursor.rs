@@ -51,7 +51,7 @@ impl EntryKey {
 }
 
 /// The rewrite version a cursor saw for one session of its composition.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionVersion {
     pub session: SessionId,
@@ -173,6 +173,9 @@ pub struct SessionRead {
     /// The accepted beginning named by a message or time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_position: Option<SessionBoundary>,
+    /// Archive boundary for the successor notices shown on the first page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub successors_through: Option<i64>,
 }
 
 impl SessionRead {
@@ -186,6 +189,7 @@ impl SessionRead {
             window_end: None,
             until: None,
             from_position: None,
+            successors_through: None,
         }
     }
 }
@@ -335,8 +339,7 @@ impl PagePosition {
 }
 
 /// Fragments cite the reading that produced them.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadFraming {
     Query { query_id: QueryId },
     Object { run: crate::RunId },

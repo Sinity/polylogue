@@ -589,3 +589,167 @@ fn verifies_the_prose_index_and_reports_damage() {
     let found = verify_index(&pool, &mut |_| Ok(())).unwrap();
     assert_eq!(kinds(&found), [ProblemKind::Database], "{found:?}");
 }
+
+#[test]
+fn the_observation_cannot_replace_the_revision_in_the_same_entry() {
+    let stored = two_inputs();
+    stored.edit("DELETE FROM revision WHERE input='growing' AND number=2");
+    let found = stored.verify(None);
+    assert_eq!(kinds(&found), [ProblemKind::Incomplete]);
+    assert!(found.problems[0].detail.contains("observation"));
+    assert!(!found.recovery.unwrap().complete);
+}
+
+#[test]
+fn an_external_original_needs_its_whole_revision_even_when_split() {
+    use crate::pack::{Exporter, External, PackWriter, Record};
+    use polylogue_model::BlobHash;
+
+    let stored = Stored::new();
+    let paths = stored.archive.paths();
+    let pack = paths.home().join("outside.pack");
+    let mut writer = PackWriter::create(&pack, &paths.scratch_dir()).unwrap();
+    writer
+        .record(&Record::External(External {
+            input: "outside".into(),
+            origin: "test-bytes".into(),
+            hash: Some(BlobHash::of(b"first and second")),
+            length: 16,
+            reason: "ordinary backup".into(),
+        }))
+        .unwrap();
+    writer
+        .finish(
+            Exporter {
+                archive: "elsewhere".into(),
+                build: "fixture".into(),
+                at: 1,
+            },
+            vec![],
+            vec![],
+        )
+        .unwrap();
+    stored
+        .archive
+        .import_pack(stored.writer.archive(), &pack, &|| Ok(()))
+        .unwrap();
+    let check = || restored(paths.home(), None).unwrap();
+    let missing = check();
+    assert!(!missing.recovery.unwrap().complete);
+    assert_eq!(missing.problems[0].subject, "outside");
+    stored.store("outside", 0, b"first ");
+    assert!(!check().recovery.unwrap().complete);
+    stored.store("outside", 6, b"and second");
+    let closed = check();
+    assert_eq!(closed.problems, []);
+    assert!(closed.recovery.unwrap().complete);
+    stored.edit("UPDATE pack SET complete=0");
+    assert_eq!(kinds(&check()), [ProblemKind::Incomplete]);
+    stored.edit("UPDATE pack SET complete=1; DELETE FROM pack_record WHERE kind='external'");
+    let lost = check();
+    assert_eq!(kinds(&lost), [ProblemKind::Incomplete]);
+    assert_eq!(lost.problems[0].subject, "external");
+    assert!(!lost.recovery.unwrap().complete);
+}
+
+#[test]
+fn a_newer_cut_must_still_hold_the_earlier_values() {
+    use crate::query_objects::tests::{outcome, run, sample_object};
+    let stored = two_inputs();
+    let object = sample_object("sessions");
+    let started = run(
+        &object,
+        "pending",
+        4,
+        polylogue_model::ReadPosition {
+            index_instance: "fixture".into(),
+            index: 1,
+            inputs: 1,
+            authored: 1,
+            queries: 1,
+        },
+    );
+    let writer = stored.writer.archive();
+    writer
+        .begin_query_run(vec![object], started.clone(), None)
+        .unwrap();
+    stored.writer.flush().unwrap();
+    let paths = stored.archive.paths();
+    let before = tempfile::tempdir().unwrap();
+    let old = crate::paths::HomePaths::of(before.path());
+    std::fs::create_dir(old.archive_dir()).unwrap();
+    for file in crate::schema::ARCHIVE_FILES {
+        let conn = rusqlite::Connection::open(file.schema.path(paths)).unwrap();
+        conn.execute("VACUUM INTO ?1", [file.schema.path(&old).to_str().unwrap()])
+            .unwrap();
+    }
+    let check = || restored(paths.home(), Some(before.path())).unwrap();
+    stored.store("later", 0, b"new evidence");
+    writer
+        .finish_query_run(outcome(&started, 3))
+        .unwrap()
+        .recv()
+        .unwrap()
+        .unwrap();
+    let later = check();
+    assert_eq!(later.problems, []);
+    assert!(later.recovery.unwrap().complete);
+    assert_eq!(later.counts.inputs, 3);
+    stored.edit("UPDATE input SET origin='another' WHERE id='whole'");
+    let changed = check();
+    assert!(!changed.recovery.as_ref().unwrap().complete);
+    assert_eq!(kinds(&changed), [ProblemKind::Lost]);
+    assert_eq!(changed.problems[0].subject, "inputs.input");
+}
+
+#[test]
+fn an_unreadable_catalogue_or_identity_is_an_incomplete_restore() {
+    for identity in [true, false] {
+        let home = tempfile::tempdir().unwrap();
+        let paths = crate::paths::HomePaths::of(home.path());
+        drop(Archive::open_or_create(home.path()).unwrap());
+        let target = if identity {
+            paths.archive_json()
+        } else {
+            paths.inputs_db()
+        };
+        std::fs::write(target, b"unreadable").unwrap();
+        let report = restored(home.path(), None).unwrap();
+        assert!(!report.recovery.as_ref().unwrap().complete);
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|problem| problem.subject == if identity { "archive.json" } else { "inputs" }),
+            "{report:?}"
+        );
+    }
+}
+
+/// An import records the members of a container that it read: a symbolic link
+/// in a tar is counted by the file and has no row.
+#[test]
+fn a_container_can_have_more_members_than_were_read() {
+    let stored = two_inputs();
+    let inputs = stored.archive.paths().inputs_db();
+    let change = |sql: &str| {
+        let db = crate::archive::open_write(&inputs, 1).unwrap();
+        db.execute_batch(sql).unwrap();
+    };
+    change(
+        "INSERT INTO container(hash, format, length, member_count, commit_number)
+             VALUES (zeroblob(32), 'tar', 9, 5, 1);
+         INSERT INTO container_member(container, position, kind, path_bytes, commit_number)
+             VALUES (zeroblob(32), 1, 'file', x'61', 1), (zeroblob(32), 4, 'file', x'62', 1);",
+    );
+    assert_eq!(stored.verify(None).problems, []);
+    for damage in [
+        "UPDATE container_member SET position = 5 WHERE position = 4",
+        "DELETE FROM container_member",
+    ] {
+        change(damage);
+        let problems = stored.verify(None).problems;
+        assert_eq!(problems.len(), 1, "{damage}: {problems:?}");
+        assert_eq!(problems[0].subject, "00".repeat(32));
+    }
+}

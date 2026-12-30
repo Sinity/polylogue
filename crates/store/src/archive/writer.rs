@@ -826,7 +826,7 @@ impl ArchiveSender {
         &self,
         id: &str,
     ) -> Result<Vec<polylogue_model::authored::DeliveryEvent>> {
-        crate::authored_records::delivery_events(&self.authored_reads()?, id, None)
+        crate::authored_records::delivery_events(&self.authored_reads()?, id)
     }
 
     /// Has the query writer commit a saved query's objects, and waits.

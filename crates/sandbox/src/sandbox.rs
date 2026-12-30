@@ -4,7 +4,6 @@
 
 use std::ffi::OsString;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -26,7 +25,7 @@ const STAND_IN: &str = "#!/bin/sh\necho \"$0: a stand-in in the Polylogue sandbo
 /// process in the sandbox reaches a harness installed on the host, with its
 /// real sessions and quota.
 /// Tools use their default roots in that environment. `POLYLOGUE_LISTEN`
-/// names a port that was free when the sandbox was made. A daemon in it discovers no file and
+/// asks the kernel for a port at bind time. A daemon in it discovers no file and
 /// reads no deployment outside the root, and does not compete for the
 /// default web port.
 #[derive(Debug, Clone)]
@@ -34,7 +33,6 @@ pub struct Sandbox {
     root: PathBuf,
     home: PathBuf,
     config: PathBuf,
-    listen: SocketAddr,
 }
 
 impl Sandbox {
@@ -47,15 +45,10 @@ impl Sandbox {
     /// A sandbox whose home and configuration directory lie elsewhere, for a
     /// test that lays out its own home.
     pub fn with_home(root: &Path, home: &Path, config: &Path) -> io::Result<Self> {
-        // A port the kernel gave out as free. Should another process take it
-        // before the daemon binds it, the daemon waits for it and says so;
-        // nothing else depends on the port.
-        let listen = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
         Ok(Self {
             root: std::path::absolute(root)?,
             home: std::path::absolute(home)?,
             config: std::path::absolute(config)?,
-            listen,
         })
     }
 
@@ -65,11 +58,6 @@ impl Sandbox {
 
     pub fn home(&self) -> &Path {
         &self.home
-    }
-
-    /// Where the daemon's web reader listens.
-    pub fn listen(&self) -> SocketAddr {
-        self.listen
     }
 
     /// The deployment file the daemon and the CLI read by default.
@@ -138,7 +126,7 @@ impl Sandbox {
             ("XDG_CACHE_HOME", self.root.join("cache").into_os_string()),
             ("XDG_RUNTIME_DIR", self.runtime().into_os_string()),
             ("TMPDIR", self.root.join("tmp").into_os_string()),
-            ("POLYLOGUE_LISTEN", self.listen.to_string().into()),
+            ("POLYLOGUE_LISTEN", "127.0.0.1:0".into()),
         ]
     }
 

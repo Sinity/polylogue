@@ -238,8 +238,8 @@ fn record(conn: &Connection, versions: &BTreeMap<String, GroupVersion>) {
     crate::meta_set(conn, "group_versions", json).unwrap();
 }
 
-/// Leaves the index as it was before `step`, the last SQL file of `group`:
-/// without what the file creates, and recorded with one file fewer.
+/// Remove the objects created by this step. Later index removals can
+/// safely run again when this fixture opens.
 fn take_back(
     conn: &Connection,
     versions: &mut BTreeMap<String, GroupVersion>,
@@ -251,7 +251,9 @@ fn take_back(
         let (kind, name) = (words.next().unwrap(), words.next().unwrap());
         conn.execute_batch(&format!("DROP {kind} {name}")).unwrap();
     }
-    versions.get_mut(group).unwrap().steps -= 1;
+    let declared = GROUPS.iter().find(|g| g.name == group).unwrap();
+    versions.get_mut(group).unwrap().steps =
+        declared.steps.iter().position(|sql| *sql == step).unwrap() as u32;
     record(conn, versions);
 }
 
@@ -259,25 +261,62 @@ fn take_back(
 /// `parse` group, whose recreation would start the index empty.
 #[test]
 fn a_group_gains_a_later_file_and_keeps_its_rows() {
-    let (conn, mut versions) = index();
-    let whole = schema_rows(&conn, "main").unwrap();
+    let (fresh, mut versions) = index();
+    let whole = schema_rows(&fresh, "main").unwrap();
+    let conn = Connection::open_in_memory().unwrap();
+    crate::sql_functions::register(&conn).unwrap();
+    for group in GROUPS {
+        let version = versions.get_mut(group.name).unwrap();
+        version.steps = match group.name {
+            "parse" => 5,
+            "capture_facts" => 2,
+            "places" => 1,
+            "live" => 2,
+            _ => version.steps,
+        };
+        for step in &group.steps[..version.steps as usize] {
+            conn.execute_batch(step).unwrap();
+        }
+    }
+    record(&conn, &versions);
     conn.execute_batch(
-        "INSERT INTO content_group(id, hash, length, body) VALUES (1, randomblob(32), 1, x'00');",
+        r#"INSERT INTO session(pk,id,origin,native_id,kind,cwd,commit_number,tool_error_counts)
+             VALUES (1,'claude-code:s','claude-code','s','main','/src',1,'[["read",2]]');
+           INSERT INTO checkout(path,ordinal,from_at,until_at,repository,holds_git)
+             VALUES ('/src',1,NULL,50,'before',1),('/src',2,50,NULL,'after',1);
+           INSERT INTO live_interval(session_pk,aspect,value,started_at,ended_at,closed_by,closed)
+             VALUES (1,'activity','working',40,60,'event',x'01');
+           INSERT INTO side_file(input,origin,kind,session_id,file,revision)
+             VALUES ('output','claude-code','tool output','claude-code:s','claude-code:s/out',7);"#,
     )
     .unwrap();
-    take_back(
-        &conn,
-        &mut versions,
-        "parse",
-        GROUPS[1].steps.last().unwrap(),
+    // The checkout at the start of the interval differs from the one at
+    // its end. The old error pairs survive the rename until summarized.
+    let answer = |counts: &str| {
+        conn.query_row(
+            &format!(
+                "SELECT json_array(s.id, c.repository, l.value, l.ended_at - l.started_at,
+                                   f.file, f.revision, json(s.{counts}))
+                 FROM session s JOIN live_interval l ON l.session_pk = s.pk
+                 JOIN checkout c ON c.path = s.cwd
+                    AND (c.from_at IS NULL OR c.from_at <= l.started_at)
+                    AND (c.until_at IS NULL OR l.started_at < c.until_at)
+                 JOIN side_file f ON f.session_id = s.id"
+            ),
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    let before = answer("tool_error_counts");
+    assert_eq!(
+        before,
+        r#"["claude-code:s","before","working",20,"claude-code:s/out",7,[["read",2]]]"#
     );
     assert_ne!(schema_rows(&conn, "main").unwrap(), whole);
     assert_eq!(check_groups(&conn).unwrap(), GroupCheck::Current);
     assert_eq!(schema_rows(&conn, "main").unwrap(), whole);
-    let kept: i64 = conn
-        .query_row("SELECT count(*) FROM content_group", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(kept, 1);
+    assert_eq!(answer("tool_counts"), before);
     let changes = conn.total_changes();
     assert_eq!(check_groups(&conn).unwrap(), GroupCheck::Current);
     assert_eq!(conn.total_changes(), changes);
@@ -452,6 +491,14 @@ fn an_index_from_before_the_status_totals_is_kept_and_counts_at_once() {
         );
         let stored = crate::meta_get(&conn, "group_versions").unwrap().unwrap();
         let mut versions = serde_json::from_str(&stored).unwrap();
+        crate::sql_functions::register(&conn).unwrap();
+        conn.execute_batch("ALTER TABLE session RENAME COLUMN tool_counts TO tool_error_counts")
+            .unwrap();
+        conn.execute_batch(
+            "DROP TRIGGER capture_minute; DROP INDEX capture_newest;
+            ALTER TABLE catch_up_order DROP COLUMN seen_at; DROP TRIGGER output_file_named;",
+        )
+        .unwrap();
         for (group, step) in [
             (
                 "capture_facts",
@@ -476,6 +523,20 @@ fn an_index_from_before_the_status_totals_is_kept_and_counts_at_once() {
 
     let index = archive.archive.paths().index_db();
     assert_eq!(Some(kept(&index)), before.take());
+    let started: (i64, bool) = crate::archive::open_read(&index)
+        .unwrap()
+        .query_row(
+            "SELECT count(seen_at), max(seen_at) = max(observed_at) / 60000 * 60000
+             FROM catch_up_order WHERE format='claude-code'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        started,
+        (1, true),
+        "only the newest input states an admission"
+    );
     let rows = kept(&index).0;
     assert!(rows[0] == 3 && rows[1..].iter().all(|n| *n > 0), "{rows:?}");
     let conn = crate::archive::open_read(&index).unwrap();

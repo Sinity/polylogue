@@ -209,6 +209,12 @@ impl Context {
     pub fn invocation(&self) -> &Invocation {
         &self.invocation
     }
+    /// The deadline a continuation or a fresh start inherits from the caller.
+    pub fn deadline(&self) -> command_surface::Deadline {
+        self.invocation
+            .accepted_request()
+            .map_or(Default::default(), |request| request.deadline)
+    }
     pub fn run_context(&self) -> RunContext {
         RunContext {
             ran_at: self.invocation.at,

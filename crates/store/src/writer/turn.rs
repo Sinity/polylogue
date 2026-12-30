@@ -301,7 +301,7 @@ impl IndexWriterThread {
                 .copying
                 .filter(|_| self.holds_back() != Hold::Nothing)
                 .map(|since| since + log_copy::COPY_LIMIT),
-            all_held_until: self.all_held_until,
+            all_held_until: self.all_held.until,
             held_back: !held_back.is_empty(),
             batch_until: self.batch.as_ref().map(OpenBatch::commits_at),
             behind_since: self.behind_since,
@@ -320,7 +320,7 @@ impl IndexWriterThread {
     ) -> Next {
         use std::sync::mpsc::RecvTimeoutError;
         if hold == Hold::Nothing && held_back.is_empty() {
-            self.all_held_until = None;
+            self.all_held.end();
         }
         let now = Instant::now();
         let own = match schedule::choose(&self.schedule(held_back, *idle_since), now) {
@@ -348,7 +348,7 @@ impl IndexWriterThread {
                     .position(|held| !turn.waits_for_copy(held, held_back));
                 match passes.and_then(|at| held_back.remove(at)) {
                     Some(message) => return Next::Message(message),
-                    None => self.all_held_until = None,
+                    None => self.all_held.end(),
                 }
             }
             Own::CommitBatch => self.commit_batch(),

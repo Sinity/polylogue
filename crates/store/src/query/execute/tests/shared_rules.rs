@@ -661,6 +661,57 @@ fn substring_units_read_prefixes_and_phrases_by_words() {
 }
 
 #[test]
+fn a_tool_window_uses_the_result_time_even_when_the_call_began_earlier() {
+    use crate::fixture::query_archives::call_block;
+    let id = "test:monthly";
+    let call = |key: &str, name: &str, at| {
+        message_in(
+            id,
+            &format!("test:{key}"),
+            Role::Assistant,
+            at,
+            vec![call_block(key, name, None, None)],
+        )
+    };
+    let f = archive_of(vec![(
+        id,
+        vec![
+            call("before", "mcp__demo__list", 1000),
+            call("overlap", "mcp__demo__list", 2000),
+            message_in(
+                id,
+                "test:result",
+                Role::User,
+                6000,
+                vec![result_block("overlap", ToolOutcome::Ok, "ok")],
+            ),
+            call("after", "mcp__demo__list", 7000),
+            call("another", "mcp__other__list", 8000),
+        ],
+    )]);
+    let pool = f.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    for tool in [
+        r#"glob(tool, "mcp__demo*") = true"#,
+        "mcp_server:demo",
+        "tool:mcp__demo__list",
+    ] {
+        let base = format!("tool_calls where {tool} since:1970-01-01T00:00:05Z");
+        let grouped = |extra: &str| {
+            group_rows(
+                &reader,
+                &format!("{base} {extra} | group by tool | count | limit 40"),
+            )
+        };
+        assert_eq!(
+            grouped(""),
+            [serde_json::json!({"tool":"mcp__demo__list","count":2})]
+        );
+        assert_eq!(grouped(""), grouped("idx >= 0"));
+    }
+}
+
+#[test]
 fn a_tool_call_without_a_name_has_no_tool() {
     let calls = [None, Some("unknown")]
         .into_iter()
@@ -838,4 +889,140 @@ fn a_path_is_found_by_the_rule_of_its_unit() {
         assert_eq!(paths(&format!("{unit} where path:\"md\"")).len(), 3);
         assert_eq!(paths(&format!("{unit} where NOT path:synthetic")).len(), 0);
     }
+}
+
+/// All the tools are named Bash. Filtering on the name reads the calls
+/// themselves while keeping the default path and script rules.
+#[test]
+fn grouped_calls_match_the_rows_through_visibility_replacement_and_pending_work() {
+    use crate::fixture::writer::{bash, message, shell_block};
+    use polylogue_model::{Reference, user::UserWrite};
+    use serde_json::json;
+
+    fn compare(f: &WriterArchive, total: u64) {
+        let pool = f.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let groups = |filter: &str, transform: &str| {
+            let mut rows = group_rows(&reader, &format!("tool_calls {filter} | {transform}"));
+            rows.sort_by_key(ToString::to_string);
+            rows
+        };
+        assert_eq!(groups("", "count")[0]["count"], total);
+        for transform in [
+            "group by tool, outcome",
+            "group by origin, tool | count",
+            "group by session.model as used, tool",
+            "count",
+        ] {
+            for (fast, ordinary) in [
+                ("", "where tool:Bash"),
+                ("where outcome:error", "where tool:Bash outcome:error"),
+                (
+                    "where origin:claude-code",
+                    "where tool:Bash origin:claude-code",
+                ),
+            ] {
+                // A condition on the call block position always reads individual calls.
+                let scan = format!("{ordinary} idx >= 0");
+                assert_eq!(
+                    groups(ordinary, transform),
+                    groups(&scan, transform),
+                    "{ordinary} | {transform}"
+                );
+                assert_eq!(
+                    groups(fast, transform),
+                    groups(&scan, transform),
+                    "{fast} | {transform}"
+                );
+            }
+        }
+    }
+
+    let mut f = WriterArchive::new();
+    f.write_snapshot("a", bash("a", 1, 1000, "exit 1", false, "error"));
+    let mut named = bash("b", 1, 2000, "true", true, "ok");
+    named[0].model = Some("named".into());
+    named[1].parent = Some(named[0].id.clone());
+    let first_result = named[1].id.clone();
+    f.write("b", named);
+    compare(&f, 2);
+    let hidden = f.note("hidden", None, None, "session:claude-code:b");
+    compare(&f, 1);
+    f.user(UserWrite::WithdrawAnnotations {
+        targets: vec![Reference::parse(&format!("annotation:{hidden}@{hidden}")).unwrap()],
+        reason: None,
+    })
+    .unwrap();
+    compare(&f, 2);
+    f.write_snapshot("a", bash("a", 1, 1000, "true", true, "ok"));
+    compare(&f, 2);
+    // Interrupt after a code cell ran a command. Until its reply arrives
+    // the cell still counts, and neither call has a known end.
+    let mut cell = shell_block("cell", "run");
+    let mut command = shell_block("child", "sleep");
+    if let Block::ToolCall { action, .. } = &mut cell {
+        *action = polylogue_model::ToolAction::Code;
+    }
+    if let Block::ToolCall { run_by_script, .. } = &mut command {
+        *run_by_script = true;
+    }
+    let mut open = message("open", "b", Role::Assistant, 4000, vec![cell]);
+    open.parent = Some(first_result);
+    let mut ran = message("ran", "b", Role::Assistant, 4100, vec![command]);
+    ran.parent = Some(open.id.clone());
+    let branch = ran.id.clone();
+    f.mid_parse = true;
+    f.write_underived("b", vec![open, ran]);
+    compare(&f, 4);
+    let window = |f: &WriterArchive| {
+        let pool = f.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        group_rows(
+            &reader,
+            "tool_calls where since:1970-01-01T00:00:05Z | group by session.model as used",
+        )
+    };
+    assert!(window(&f).is_empty());
+    f.restart();
+    f.writer.summarize().unwrap();
+    compare(&f, 4);
+    assert!(window(&f).is_empty());
+    // The active reply now excludes both the cell and the sibling branch.
+    let mut done = message(
+        "done",
+        "b",
+        Role::User,
+        6000,
+        vec![
+            result_block("child", ToolOutcome::Ok, "ok"),
+            result_block("cell", ToolOutcome::Ok, "done"),
+        ],
+    );
+    done.parent = Some(branch.clone());
+    let mut other = message(
+        "other",
+        "b",
+        Role::Assistant,
+        7000,
+        vec![shell_block("other", "pwd")],
+    );
+    other.parent = Some(branch);
+    f.events.push(event(
+        "claude-code:b",
+        "active_leaf",
+        8000,
+        Some("claude-code:b-done"),
+    ));
+    f.write("b", vec![done, other]);
+    compare(&f, 3);
+    assert_eq!(window(&f), [json!({"used":"named", "count":1})]);
+    let pool = f.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    assert_eq!(
+        group_rows(&reader, "tool_calls | group by session.model as used"),
+        [
+            json!({"used":"named", "count":2}),
+            json!({"used":null, "count":1}),
+        ]
+    );
 }

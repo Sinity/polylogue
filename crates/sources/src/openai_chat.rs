@@ -16,7 +16,7 @@ use crate::document::{Sink, first_key, message_id, session_id};
 use crate::export::{ExportParser, ExportState, ItemSink, ScanError, ScanStats};
 use crate::fields::ExpectedType as T;
 use crate::fields::{Fields, Rule};
-use crate::parse::{Output, Parse};
+use crate::parse::Parse;
 use crate::{RecordOutcome, Records};
 use polylogue_model::{
     Attachment, AttachmentDirection, Block, Json, Message, PromptKind, Role, Session, SessionKind,
@@ -125,14 +125,9 @@ impl ExportParser for OpenAiChat {
             .metadata
             .take()
             .ok_or("chat metadata not scanned")?;
-        let mut output = Output::default();
-        let mut records = Records::default();
-        self.start_session(
-            &doc,
-            &fallback,
-            &mut Sink::new(&mut output, &mut records, 0..length),
-        );
-        crate::parse::ParseStep::begin(output, records, length)
+        crate::parse::ParseStep::begin_with(Records::default(), length, |sink| {
+            self.start_session(&doc, &fallback, sink);
+        })
     }
     fn item(
         &mut self,

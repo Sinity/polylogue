@@ -191,7 +191,7 @@ pub(crate) fn refresh_named(
     use polylogue_model::LockExt as _;
     polylogue_store::fault::check("repo_lookup.refresh", "").map_err(io::Error::other)?;
     let named = reads
-        .reader()
+        .background_reader()
         .and_then(|reader| reader.session_working_directories())
         .map_err(io::Error::other)?;
     refresh(

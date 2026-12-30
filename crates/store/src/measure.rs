@@ -29,9 +29,9 @@ pub mod tool_calls;
 mod usage;
 use crate::StoreError;
 use crate::query::fields::STRUCTURAL_KINDS;
-use crate::query::{OrderKey, PageColumns, Param, Program};
-use rusqlite::types::Value as Sql;
+use crate::query::{OrderKey, PageColumns, Program};
 use serde_json::Value;
+use std::borrow::Cow;
 pub(crate) use usage::{cost_of, own_responses_sum, unpriced_in};
 
 pub use usage::{
@@ -40,7 +40,7 @@ pub use usage::{
 };
 
 use crate::ConnExt as _;
-use crate::{Reader, Result};
+use crate::{Reader, Result, SqlValue};
 
 /// Whether a consumer reuses its input across statements.
 #[derive(Clone, Copy)]
@@ -64,7 +64,7 @@ enum Members<'a> {
     #[default]
     Archive,
     One(i64),
-    Query(&'a str, &'a [Param]),
+    Query(&'a str, &'a [SqlValue]),
     Stored,
     Ordered {
         offset: u64,
@@ -111,19 +111,19 @@ impl Selection<'_> {
             &format!(
                 "SELECT CASE WHEN count(*)=1 THEN min(pk) END FROM session s WHERE {condition}"
             ),
-            rusqlite::params_from_iter(params),
+            rusqlite::params_from_iter(params.iter()),
             |r| r.get(0),
         )?)
     }
 
-    fn session_page(&self) -> Result<(String, Vec<Sql>)> {
+    fn session_page(&self) -> Result<(String, Cow<'_, [SqlValue]>)> {
         if let Members::Ordered { offset, end, .. } = self.members {
             return Ok((
                 format!(
                     "FROM temp.measure_order o CROSS JOIN session s ON s.pk=o.pk
                 WHERE o.ordinal>{offset} AND o.ordinal<={end} ORDER BY o.ordinal"
                 ),
-                vec![],
+                Cow::Borrowed(&[]),
             ));
         }
         let (condition, params) = self.member_condition("s.pk")?;
@@ -141,15 +141,15 @@ impl Selection<'_> {
 
     /// The SQL condition on `m` (message) and `s` (session), with its
     /// parameters.
-    pub(crate) fn condition(&self) -> (String, Vec<rusqlite::types::Value>) {
+    pub(crate) fn condition(&self) -> (String, Cow<'_, [SqlValue]>) {
         let mut clauses = vec!["1".to_owned()];
         let mut params = self.parameters();
         if let Some(since) = self.since {
-            params.push(since.into());
+            params.to_mut().push(SqlValue::Int(since));
             clauses.push(format!("m.at >= ?{}", params.len()));
         }
         if let Some(until) = self.until {
-            params.push(until.into());
+            params.to_mut().push(SqlValue::Int(until));
             clauses.push(format!("m.at < ?{}", params.len()));
         }
         if self.undated {
@@ -166,7 +166,7 @@ impl Selection<'_> {
     /// The SQL condition on a selected primary key column, for figures read
     /// from per-session facts. Those facts have no message times, so a
     /// time-bounded selection is refused.
-    fn member_condition(&self, column: &str) -> Result<(String, Vec<rusqlite::types::Value>)> {
+    fn member_condition(&self, column: &str) -> Result<(String, Cow<'_, [SqlValue]>)> {
         if self.since.is_some() || self.until.is_some() || self.undated {
             return Err(polylogue_model::Reason::MeasureTakesNoTimeBounds {}.into());
         }
@@ -180,12 +180,12 @@ impl Selection<'_> {
         &self,
         column: &str,
         clauses: &mut Vec<String>,
-        params: &mut Vec<rusqlite::types::Value>,
+        params: &mut Cow<'_, [SqlValue]>,
     ) {
         if let Some(origins) = &self.origins {
             let mut marks = vec![];
             for o in origins {
-                params.push(o.clone().into());
+                params.to_mut().push(SqlValue::Text(o.clone()));
                 marks.push(format!("?{}", params.len()));
             }
             clauses.push(format!(
@@ -196,7 +196,7 @@ impl Selection<'_> {
         match self.members {
             Members::Archive => {}
             Members::One(pk) => {
-                params.push(pk.into());
+                params.to_mut().push(SqlValue::Int(pk));
                 clauses.push(format!("{column} = ?{}", params.len()));
             }
             Members::Stored => {
@@ -209,18 +209,11 @@ impl Selection<'_> {
         }
     }
 
-    fn parameters(&self) -> Vec<Sql> {
+    fn parameters(&self) -> Cow<'_, [SqlValue]> {
         let Members::Query(_, params) = self.members else {
-            return vec![];
+            return Cow::Borrowed(&[]);
         };
-        params
-            .iter()
-            .map(|p| match p {
-                Param::Int(i) => Sql::Integer(*i),
-                Param::Real(r) => Sql::Real(*r),
-                Param::Text(s) => Sql::Text(s.clone()),
-            })
-            .collect()
+        Cow::Borrowed(params)
     }
 }
 
@@ -254,7 +247,7 @@ impl Paging {
         page: Page<'_>,
         options: &str,
     ) -> Result<Transfer> {
-        let (source, params, keys) = match self {
+        let (source, mut bindings, keys) = match self {
             Self::Sessions => {
                 let (end, count) = scope.page_end();
                 return Ok(Transfer {
@@ -273,16 +266,6 @@ impl Paging {
             column: column.into(),
             ..Default::default()
         });
-        let mut bindings = params
-            .into_iter()
-            .map(|p| match p {
-                Sql::Integer(i) => crate::SqlValue::Int(i),
-                Sql::Real(r) => crate::SqlValue::Real(r),
-                Sql::Text(s) => crate::SqlValue::Text(s),
-                Sql::Null => crate::SqlValue::Null,
-                Sql::Blob(_) => unreachable!("measure conditions use scalar parameters"),
-            })
-            .collect::<Vec<_>>();
         let rows = if page.size.is_some() {
             format!("SELECT projected.*, count(*) OVER () AS _count FROM ({source}) projected")
         } else {
@@ -299,7 +282,7 @@ impl Paging {
         if let Some(after) = page.after {
             bindings.extend(after.iter().map(crate::selection::sql_value));
         }
-        bindings.push(crate::SqlValue::Int(
+        bindings.push(SqlValue::Int(
             page.size.and_then(|n| i64::try_from(n).ok()).unwrap_or(-1),
         ));
         let mut rows = reader.query(&sql, &bindings)?;
@@ -378,7 +361,7 @@ impl Reader<'_> {
             scope.members = Members::Query(&sql, &program.params[..n]);
             return run(&scope);
         }
-        let params = crate::selection::values(&program.params);
+        let params = &program.params;
         if conn.is_autocommit() {
             return Err(StoreError::internal("measurement needs a pinned reader").into());
         }
@@ -449,7 +432,7 @@ pub(crate) fn hidden_sessions(reader: &Reader<'_>, selection: &Selection) -> Res
     );
     let n: i64 = reader
         .conn()?
-        .scalar(&sql, rusqlite::params_from_iter(params))?;
+        .scalar(&sql, rusqlite::params_from_iter(params.iter()))?;
     Ok(n as u64)
 }
 

@@ -864,3 +864,45 @@ fn an_unreadable_reason_does_not_carry_the_systems_message() {
     )));
     assert_eq!(unreadable_reason(&one), unreadable_reason(&other));
 }
+
+#[test]
+fn repeated_local_media_share_extents_and_keep_their_whole_identity() {
+    let home = ClaudeHome::new();
+    let (engine, _lock) = engine(&home, 64);
+    let capture = |name: &str, bytes: &[u8]| {
+        let path = home.dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let id = Collector::new(&codex_references(&engine), &engine.worker_context())
+            .capture_local_file(&path, &mut ReferenceCounts::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(id, polylogue_model::BlobHash::of(bytes).to_string());
+        let head = engine.archive.latest_revision(&id).unwrap().unwrap();
+        let stored = engine
+            .archive
+            .stored_chain(&id, head.chain, head.length)
+            .unwrap();
+        assert!(stored.read_range(&engine.blobs, 0, head.length).unwrap() == bytes);
+        let extents = stored.extents().unwrap();
+        assert!(extents.len() > 2);
+        for part in extents.iter().skip(1) {
+            let at = part.offset;
+            let end = (at + 19).min(head.length);
+            assert_eq!(
+                stored.read_range(&engine.blobs, at - 13, end).unwrap(),
+                bytes[(at - 13) as usize..end as usize]
+            );
+        }
+        extents
+    };
+    let mut bytes = vec![b'a'; (2 << 20) + 31];
+    let first = capture("first.bin", &bytes);
+    bytes[77] = b'b';
+    let second = capture("second.bin", &bytes);
+    assert!(
+        first
+            .iter()
+            .any(|a| second.iter().any(|b| a.same_encoding(b)))
+    );
+    assert!(first.iter().all(|a| !a.same_encoding(&second[0])));
+}

@@ -73,7 +73,7 @@ pub struct Field {
 /// What a query has to know of a field it names. Two are the same field to
 /// a query when type and units agree: more values to choose from change no
 /// query already written.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Shape {
     #[serde(rename = "type")]
     pub value_type: FieldType,

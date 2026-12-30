@@ -37,6 +37,33 @@ pub struct Conflict {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct EntryId(pub String, pub i64);
 
+fn witness(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+impl EntryId {
+    /// The qualified name is independent of who saw the fork first.
+    pub(super) fn qualified(&self, hash: BlobHash) -> Self {
+        Self(format!("fork:{}:{hash}:{}", self.1, self.0), 1)
+    }
+
+    pub(super) fn unqualified(&self) -> Self {
+        self.original().map_or_else(|| self.clone(), |(id, _)| id)
+    }
+
+    pub(crate) fn original(&self) -> Option<(Self, BlobHash)> {
+        let mut parts = self.0.strip_prefix("fork:")?.splitn(3, ':');
+        let sequence: i64 = parts.next()?.parse().ok()?;
+        let hash = BlobHash::parse(parts.next()?).ok()?;
+        let recorder = parts.next()?;
+        (self.1 == 1 && sequence > 0 && !recorder.is_empty())
+            .then(|| (Self(recorder.into(), sequence), hash))
+    }
+}
+
 impl std::fmt::Display for EntryId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "entry {} of {}", self.1, self.0)
@@ -48,6 +75,13 @@ impl std::fmt::Display for EntryId {
 #[serde(deny_unknown_fields)]
 pub struct Entry {
     pub recorder: String,
+    /// Identity of the original commit, never that of the import.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// For an append, the revision supplying the prefix. For a look, the
+    /// revision seen. A chain alone cannot distinguish divergent prefixes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basis: Option<(EntryId, Option<String>, BlobHash)>,
     /// 1, 2, ... without gaps in its recorder.
     pub sequence: i64,
     /// Microseconds on the recorder's clock, raised where needed so that it
@@ -370,7 +404,7 @@ impl Record {
     }
 
     /// The blob ranges it names, and the blobs it names whole.
-    pub(super) fn blobs(&self) -> (&[Extent], Option<BlobHash>) {
+    pub(crate) fn blobs(&self) -> (&[Extent], Option<BlobHash>) {
         match self {
             Self::Entry(entry) => (
                 entry.step.bytes().map_or(&[][..], |bytes| &bytes.extents),
@@ -394,7 +428,7 @@ impl Record {
     }
 
     /// Refuses what this record alone shows to be wrong.
-    pub(super) fn check(&self, name: &str) -> Result<()> {
+    pub(crate) fn check(&self, name: &str) -> Result<()> {
         match self {
             Self::Entry(entry) => entry.check(name),
             Self::Member(member) => bytes_of(&member.path_b64, name).map(drop),
@@ -507,9 +541,54 @@ impl Entry {
         EntryId(self.recorder.clone(), self.sequence)
     }
 
+    pub(super) fn rename(&mut self, id: EntryId) {
+        let own = self.id();
+        if let Some(bytes) = self.step.bytes_mut()
+            && bytes.chain == own
+        {
+            bytes.chain = id.clone();
+        }
+        (self.recorder, self.sequence) = (id.0, id.1);
+    }
+
+    /// Stable even when another copy converted the same input again or
+    /// stored it under a qualified name. The basis is a separate edge,
+    /// so computing this never has to walk back through a long chain.
+    pub(super) fn statement(&self) -> Self {
+        let mut entry = self.clone();
+        if let Some((id, _)) = entry.id().original() {
+            (entry.recorder, entry.sequence) = (id.0, id.1);
+        }
+        let of = match &mut entry.step {
+            Step::Seen { revision, .. } | Step::Gone { revision } => revision,
+            step => &mut step.bytes_mut().expect("a step that stores").chain,
+        };
+        if let Some((original, _)) = of.original() {
+            *of = original;
+        }
+        entry.commit = None;
+        entry.basis = None;
+        entry
+    }
+
+    pub(super) fn fingerprint(&self) -> Result<BlobHash> {
+        crate::encoding::value_hash(&Record::Entry(Box::new(self.statement()))).map(BlobHash)
+    }
+
     /// Refuses what this entry alone shows to be wrong.
     pub(super) fn check(&self, name: &str) -> Result<()> {
         let wrong = |what: &str| Err(malformed(name, what));
+        if self.commit.as_deref().is_some_and(|id| !witness(id))
+            || self.basis.as_ref().is_some_and(|(of, id, _)| {
+                id.as_deref().is_some_and(|id| !witness(id)) || of.1 < 1 || of == &self.id()
+            })
+            || (self.recorder.starts_with("fork:")
+                && (self.id().original().is_none_or(|(of, hash)| {
+                    of.0.starts_with("fork:") || of.qualified(hash) != self.id()
+                }) || self.id().original().map(|(_, hash)| hash) != Some(self.fingerprint()?)))
+        {
+            return wrong("invalid originating commit or fork name");
+        }
         if self.sequence < 1 || self.stamp < 1 {
             return wrong("a sequence number and a stamp start at 1");
         }

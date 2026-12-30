@@ -45,7 +45,7 @@
   ],
   "claude-code": [
     "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,claude-code=14,inline-bytes=1",
-    "247cacdfb8979f7d7b68576e64f90bdfbf4358e67a71fa7090718e8848f85ef0"
+    "7dd6b8a97c58b39701b8abe90e055003d6e75eb2ac3b3b38b8404a9ba748cdd6"
   ],
   "claude-code-history": [
     "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,claude-code=14,claude-code-side-files=3,inline-bytes=1",
@@ -132,8 +132,8 @@
     "d1f122014727c799d81e2b49b1a709ea40f32f452b55696084f71f6469c8c3f8"
   ],
   "polylogue-bundle": [
-    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,polylogue-bundle=4,bundle-format=3",
-    "5bcdcf845f7970069a7a2b88b23d83cf460ad6b26210457cd7c4f08c63d1d012"
+    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,polylogue-bundle=5,bundle-format=3",
+    "a0effa54347f90116dde00f0e2bfa4317977e09a867aa368aaafe40b8d45e2c0"
   ],
   "polylogue-repo-lookup": [
     "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,repo-lookup=2",

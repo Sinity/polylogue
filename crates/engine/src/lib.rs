@@ -25,6 +25,8 @@ mod growth;
 mod local_files;
 mod new_index;
 mod parse;
+pub use parse::replay_transcript;
+const DEFAULT_CHUNK: u64 = 16 << 20;
 mod pool;
 mod read;
 mod repo_lookup;
@@ -44,7 +46,6 @@ use std::time::{Duration, Instant};
 
 mod assistant;
 pub use assistant::StoredAssistantEvent;
-pub use catch_up::{ParseWait, ParseWaits, WaitedAs};
 pub use fill_time::{FillStage, SecondIndex, SlowFill};
 pub use growth::{CaptureStall, STALLED_AFTER};
 
@@ -289,6 +290,8 @@ impl Config {
     // needs one extra reader, without a chain reservation.
     const CHAIN_BYTES_PER_WORKER: u64 = 2 * polylogue_store::blobs::CHAIN_CACHE_KIB * 1024;
     const MIN_READER_BYTES: u64 = 3 * 1024;
+    /// One for the loop itself and one for what runs beside it.
+    const LOOP_READERS: u64 = 2;
 
     // Independent of the input range: a tiny range may name a large
     // response. Workers have already been checked when sizing readers.
@@ -301,7 +304,7 @@ impl Config {
     pub fn fit_workers_to_readers(mut self) -> Self {
         let slots = self
             .reader_memory_bytes
-            .saturating_sub(Self::MIN_READER_BYTES)
+            .saturating_sub(Self::LOOP_READERS * Self::MIN_READER_BYTES)
             / (Self::CHAIN_BYTES_PER_WORKER + Self::MIN_READER_BYTES);
         // Keep zero workers and an undersized single slot as explicit
         // configuration errors in reader_memory_per_connection.
@@ -310,8 +313,8 @@ impl Config {
         self
     }
 
-    /// One reader slot is kept for the loop; client reads have `workers`
-    /// slots. All slots share one page-cache target, split again between index,
+    /// [`Self::LOOP_READERS`] slots are kept for the loop; client reads have
+    /// `workers` slots. All slots share one page-cache target, split again between index,
     /// archive and optional embeddings by the store. Integer division leaves unused bytes.
     /// The target first sets aside the handles of chains being read: one
     /// per parse worker and one per client slot.
@@ -326,7 +329,9 @@ impl Config {
         let Ok(workers) = u64::try_from(self.workers) else {
             return Err(overflow());
         };
-        let slots = workers.checked_add(1).ok_or_else(overflow)?;
+        let slots = workers
+            .checked_add(Self::LOOP_READERS)
+            .ok_or_else(overflow)?;
         let chains = workers
             .checked_mul(Self::CHAIN_BYTES_PER_WORKER)
             .ok_or_else(overflow)?;
@@ -385,7 +390,7 @@ impl Config {
             bytes_in_flight: polylogue_store::memory::PARSE_IN_FLIGHT,
             machine,
             host,
-            chunk: 16 << 20,
+            chunk: DEFAULT_CHUNK,
             live_every: Duration::from_secs(2),
             capture_stall_after: STALLED_AFTER,
             captures: true,
@@ -462,14 +467,19 @@ pub struct Report {
     /// Source files looked at.
     pub inputs_seen: u64,
     pub inputs_changed: u64,
-    /// Latest observation time of a file whose write the archive acknowledged
-    /// in this interval. Acknowledgement can cover just a prefix.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub file_observations_ms: std::collections::BTreeMap<String, i64>,
     /// Bytes read from input files and stored chains (captured bytes plus parsed bytes).
     pub bytes_read: u64,
     #[serde(default, skip_serializing_if = "CaptureTimes::is_empty")]
     pub file_capture: CaptureTimes,
+    /// Longest wait from discovery through successful parse publication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_parse_wait_ms: Option<u64>,
+    /// What scheduled that parse: reader, new commit or backlog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_parse_wait_reason: Option<String>,
+    /// Prefix bytes compared on each source, including comparisons that failed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub prefix_bytes_by_origin: BTreeMap<String, u64>,
     /// Bytes added to the archive: a blob or chunk it already held counts
     /// nothing.
     pub bytes_stored: u64,
@@ -503,12 +513,12 @@ pub struct Report {
 }
 
 impl Report {
-    fn observed_file(&mut self, origin: &str, at: i64) {
-        let latest = self
-            .file_observations_ms
-            .entry(origin.to_owned())
-            .or_insert(at);
-        *latest = (*latest).max(at);
+    /// Keep the first winner on a tie, including across idle reports.
+    fn record_parse_wait(&mut self, ms: u64, reason: Option<&str>) {
+        if self.max_parse_wait_ms.is_none_or(|old| ms > old) {
+            self.max_parse_wait_ms = Some(ms);
+            self.max_parse_wait_reason = reason.map(str::to_owned);
+        }
     }
 
     /// Adds what was done later; unreadable roots and errors accumulate.
@@ -519,11 +529,14 @@ impl Report {
         self.full_scans += next.full_scans;
         self.inputs_seen += next.inputs_seen;
         self.inputs_changed += next.inputs_changed;
-        for (origin, at) in next.file_observations_ms {
-            self.observed_file(&origin, at);
-        }
         self.bytes_read += next.bytes_read;
         self.file_capture.add(next.file_capture);
+        if let Some(ms) = next.max_parse_wait_ms {
+            self.record_parse_wait(ms, next.max_parse_wait_reason.as_deref());
+        }
+        for (origin, bytes) in next.prefix_bytes_by_origin {
+            *self.prefix_bytes_by_origin.entry(origin).or_default() += bytes;
+        }
         self.bytes_stored += next.bytes_stored;
         self.segment_syncs += next.segment_syncs;
         self.segment_bytes_written += next.segment_bytes_written;
@@ -576,6 +589,16 @@ pub struct RunSummary {
     pub work: Report,
 }
 
+/// The oldest current wait for a stored file to be parsed.
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ParseWait {
+    /// A reader request (`reader`), a new commit (`new`) or the initial list (`backlog`).
+    pub reason: String,
+    /// When catch-up learned of the pending work.
+    pub since: polylogue_model::Timestamp,
+}
+
 /// What the running loop reports, for `status`. A client that waits for a
 /// change to be read waits until the change shows and the loop is not
 /// busy: rows become visible to readers before their summaries are.
@@ -608,9 +631,9 @@ pub struct LoopStatus {
     /// The full index being built beside the serving one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub second_index: Option<SecondIndex>,
-    /// How long stored files wait to be parsed.
-    #[serde(default)]
-    pub parse_waits: ParseWaits,
+    /// The oldest current parse wait on the serving index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parse_wait: Option<ParseWait>,
 }
 
 /// The running loop's [`LoopStatus`] and a count of the changes to what
@@ -726,17 +749,15 @@ impl SharedLoopStatus {
     }
 }
 
-#[derive(Debug, Default, Clone, Serialize, serde::Deserialize)]
+#[derive(Debug, Default, Clone)]
 pub struct ImportOptions {
     pub origin: Option<String>,
     /// Recognize and classify every member, storing nothing.
     pub dry_run: bool,
     /// Refuse the symbolic links found in a named directory: files someone
     /// else arranged must not lead to files they do not hold.
-    #[serde(skip)]
     pub refuse_links: bool,
     /// Computed by the accepting channel; imported bytes never supply it.
-    #[serde(skip)]
     pub authorship: Option<polylogue_model::authorship::Authorship>,
 }
 
@@ -962,17 +983,6 @@ impl Engine {
     /// Starts the writers on an archive the caller has locked.
     pub fn new(config: Config, archive: Archive) -> Result<Self, EngineError> {
         let writer = Writer::start(&archive)?;
-        Self::on(config, archive, writer)
-    }
-
-    /// [`Engine::new`] for [`Engine::prepare_index`]: nothing reads the
-    /// index before it is prepared.
-    pub fn preparing(config: Config, archive: Archive) -> Result<Self, EngineError> {
-        let writer = Writer::start_preparing(&archive)?;
-        Self::on(config, archive, writer)
-    }
-
-    fn on(config: Config, archive: Archive, writer: Writer) -> Result<Self, EngineError> {
         let config = config.fit_workers_to_readers();
         let engine = Self::with_writer(config, archive, writer)?;
         polylogue_store::log!(

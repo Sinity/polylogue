@@ -31,6 +31,7 @@ pub mod authored_read;
 mod object;
 pub use object::{ObjectRead, ObjectRecord};
 pub(crate) mod completeness;
+mod demand;
 mod pending_chains;
 pub use completeness::{
     COUNT_BOUND, FileCount, FileCounts, FileState, ParserContract, UnreadOutputs,
@@ -48,6 +49,8 @@ mod working_directories;
 pub use import_counts::{ImportCounts, ImportRecordOutcomes, ImportedInput};
 mod parents;
 mod revisions;
+mod transcript_at;
+pub use transcript_at::{CapturedRevision, TranscriptCapture, TranscriptCaptures};
 mod trace;
 pub use revisions::RevisionPoint;
 #[cfg(any(test, feature = "fixture"))]
@@ -64,9 +67,11 @@ pub(crate) mod outliers;
 mod rows;
 pub(crate) mod session_counts;
 mod snapshot_cache;
+pub(crate) mod sources;
 mod span;
 mod status_totals;
-pub use status_totals::{OriginSessions, SideFiles};
+pub use sources::OriginSessions;
+pub use status_totals::SideFiles;
 #[cfg(any(test, feature = "fixture"))]
 mod source_observation;
 use order::RecordOrder;
@@ -383,7 +388,8 @@ pub struct Reader<'a> {
     opened: std::cell::RefCell<Option<IndexConnection>>,
     /// The connection and its index file once the read has started.
     started: std::cell::OnceCell<Box<StartedRead>>,
-    holder: ThreadId,
+    // A transient composition borrows its parent’s slot and never returns its connection.
+    holder: Option<ThreadId>,
     background: bool,
     limit: Option<limit::ReadLimit>,
     after: Option<(WriterSender, Position)>,
@@ -733,6 +739,41 @@ impl ReadPool {
         }
     }
 
+    fn make_reader(
+        &self,
+        holder: Option<ThreadId>,
+        background: bool,
+        scope: scope::ReadScopeToken,
+        limit: Option<limit::ReadLimit>,
+        functions: crate::sql_functions::ReadFunctions,
+    ) -> Reader<'_> {
+        functions.checkout(
+            scope.clone(),
+            Arc::clone(&self.outliers),
+            self.archive.stop().clone(),
+            limit.clone(),
+        );
+        Reader {
+            pool: self,
+            opened: std::cell::RefCell::new(None),
+            started: std::cell::OnceCell::new(),
+            holder,
+            background,
+            limit,
+            after: None,
+            search_position: Default::default(),
+            scope,
+            thread_bound: std::marker::PhantomData,
+            vectors: VectorSlot::default(),
+            functions,
+            annotation_history_ready: std::cell::RefCell::new(Default::default()),
+            alternate_session: Default::default(),
+            resident_seen: Default::default(),
+            ended: std::cell::Cell::new(false),
+            open_read: Default::default(),
+        }
+    }
+
     fn connect(&self, path: &Path) -> Result<Connection> {
         let conn = self.archive.open_index_connection(path)?;
         // A complete status refresh crosses the default 16-statement
@@ -744,6 +785,7 @@ impl ReadPool {
         // The archive files, read-only, under their own names
         // (`inputs.observation`, `authored.annotation`, ...).
         crate::source::attach(&conn, &self.archive.paths, ARCHIVE_SCHEMAS)?;
+        sources::register(&conn, self.archive.paths.clone())?;
         // Each view is a write to the temporary schema: one transaction per
         // connection instead of one per view.
         conn.execute_batch("BEGIN")?;
@@ -826,6 +868,13 @@ impl ReadPool {
         self.acquire(ConnectionClass::Ordinary, limit::ReadLimit::current())
     }
 
+    /// A reader for work beside a loop that reads through this pool too: one
+    /// thread at a time has one, so of two connections the loop always finds
+    /// one free.
+    pub fn background_reader(&self) -> Result<Reader<'_>> {
+        self.acquire(ConnectionClass::Background, limit::ReadLimit::current())
+    }
+
     /// Checks of SQLite's file structure need a new connection. FTS5's
     /// integrity check can use a cached segment list from an earlier read.
     pub(crate) fn verification_reader(&self) -> Result<Reader<'_>> {
@@ -873,6 +922,7 @@ impl ReadPool {
             .map(|limit| limit.cancellation.on_cancel(wake()));
         let idle = {
             let mut state = self.state.lock().map_err(pool_poisoned)?;
+            let mut waited = false;
             loop {
                 stop.check()?;
                 scope.check()?;
@@ -886,6 +936,9 @@ impl ReadPool {
                     || state.background.is_empty()
                     || state.background.contains_key(&holder);
                 if state.in_use < capacity && class_free {
+                    if waited {
+                        limit::ReadLimit::set_stage("read connection checkout");
+                    }
                     state.in_use += 1;
                     #[cfg(any(test, feature = "fixture"))]
                     self.changed.notify_all();
@@ -909,6 +962,7 @@ impl ReadPool {
                     state.waiters += 1;
                     self.changed.notify_all();
                 }
+                waited = true;
                 limit::ReadLimit::set_stage("waiting for a free reader");
                 state = match limit.as_ref().and_then(limit::ReadLimit::remaining) {
                     Some(left) => {
@@ -929,33 +983,8 @@ impl ReadPool {
             Some((connection, functions)) => (Some(connection), functions),
             None => (None, crate::sql_functions::ReadFunctions::default()),
         };
-        functions.checkout(
-            scope.clone(),
-            Arc::clone(&self.outliers),
-            stop.clone(),
-            limit.clone(),
-        );
-        // Hold the slot before the open and BEGIN, which can fail. Every
-        // failure releases the slot and wakes a waiter, including a racing close.
-        let reader = Reader {
-            pool: self,
-            opened: std::cell::RefCell::new(None),
-            started: std::cell::OnceCell::new(),
-            holder,
-            background,
-            limit,
-            after: None,
-            search_position: Default::default(),
-            scope,
-            thread_bound: std::marker::PhantomData,
-            vectors: VectorSlot::default(),
-            functions,
-            annotation_history_ready: std::cell::RefCell::new(Default::default()),
-            alternate_session: Default::default(),
-            resident_seen: Default::default(),
-            ended: std::cell::Cell::new(false),
-            open_read: Default::default(),
-        };
+        // A failed open also gives the slot back.
+        let reader = self.make_reader(Some(holder), background, scope, limit, functions);
         // A replaced index is a new file, never an old inode reused. Compare
         // around the open without starting a read or delaying an unused slot.
         let idle = idle.filter(|(_, files)| {
@@ -1018,6 +1047,7 @@ impl Drop for Reader<'_> {
     fn drop(&mut self) {
         self.functions.checkin();
         self.vectors.borrow_mut().take();
+        let Some(holder) = self.holder else { return };
         let mut started = self.started.take();
         let mut latest = None;
         while let Some(link) = started {
@@ -1036,18 +1066,18 @@ impl Drop for Reader<'_> {
                     && crate::search::publication::release(conn).is_ok()
             });
         let mut state = self.pool.state.locked();
-        if let Some(held) = state.holders.get_mut(&self.holder) {
+        if let Some(held) = state.holders.get_mut(&holder) {
             *held -= 1;
             if *held == 0 {
-                state.holders.remove(&self.holder);
+                state.holders.remove(&holder);
             }
         }
         if self.background
-            && let Some(held) = state.background.get_mut(&self.holder)
+            && let Some(held) = state.background.get_mut(&holder)
         {
             *held -= 1;
             if *held == 0 {
-                state.background.remove(&self.holder);
+                state.background.remove(&holder);
             }
         }
         state.in_use -= 1;
@@ -1072,7 +1102,8 @@ impl Drop for Reader<'_> {
 
 /// A parameter of read-only SQL, so callers outside the store need no
 /// SQLite types.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(untagged)]
 pub enum SqlValue {
     Int(i64),
     Real(f64),
@@ -1239,7 +1270,7 @@ impl Reader<'_> {
         };
         if self.pool.index_identity()? == files.identity {
             let conn = conn?;
-            self.functions.register(&conn)?;
+            self.functions.register(&conn, self.archive().clone())?;
             Ok(Some((conn, files)))
         } else {
             Ok(None)
@@ -1626,15 +1657,15 @@ impl Reader<'_> {
         }))
     }
 
-    /// Commit of the shown stored rows, including all contributing sparse
-    /// parses. A parse of a source file uses its source extent commit; an
-    /// older record without one stays unknown.
+    #[cfg(any(test, feature = "fixture"))]
     pub fn message_commit(&self, id: &MessageId) -> Result<Option<u64>> {
         Ok(self.message_commit_and_path(id)?.0)
     }
 
     /// The physical message's standing and commit come from the same
-    /// selection. The compact transcript index marks only off-path entries.
+    /// selection, including all contributing sparse parses. A source file
+    /// contributes its extent commit. An older record without one stays
+    /// unknown. The transcript index marks only off-path entries.
     pub fn message_commit_and_path(&self, id: &MessageId) -> Result<(Option<u64>, Option<bool>)> {
         let conn = self.conn()?;
         let id = crate::chain_names::resolved_message(conn, id)?;
@@ -1975,7 +2006,7 @@ impl Reader<'_> {
         chain: i64,
         length: u64,
     ) -> Result<crate::blobs::StoredChain> {
-        self.stored_chain_range(input, chain, 0..length)
+        self.asset_read()?.chain(input, chain, 0..length)
     }
 
     /// Puts back the values a parse of `input`'s chain `chain` left in the
@@ -2038,16 +2069,13 @@ impl Reader<'_> {
         Ok(())
     }
 
-    fn stored_chain_range(
-        &self,
-        input: &str,
-        chain: i64,
-        range: std::ops::Range<u64>,
-    ) -> Result<crate::blobs::StoredChain> {
-        let conn = self.conn()?;
-        crate::staging::require_range(conn, input, chain, range.clone())?;
-        let catalog = self.pool.archive.paths.inputs_db();
-        crate::blobs::StoredChain::load_on(conn, &catalog, input, chain, range)
+    pub(crate) fn asset_read(&self) -> Result<crate::assets::AssetRead<'_>> {
+        Ok(crate::assets::AssetRead {
+            conn: self.conn()?,
+            archive: self.archive(),
+            scope: &self.scope,
+            limit: self.limit.as_ref(),
+        })
     }
 
     /// The chain of `input` to read and how many bytes it holds: `chain`, or
@@ -2071,17 +2099,15 @@ impl Reader<'_> {
         end: u64,
         store: &crate::blobs::Blobs,
     ) -> Result<Vec<u8>> {
-        self.stored_chain_range(input, chain, start..end)?
+        self.asset_read()?
+            .chain(input, chain, start..end)?
             .read_range(store, start, end)
     }
 
     /// The length of the stored body `hash`, also of one no input names;
     /// `None` when there is none.
     pub fn stored_body(&self, hash: &polylogue_model::BlobHash) -> Result<Option<u64>> {
-        self.conn()?.scalar_optional(
-            "SELECT length FROM inputs.blob WHERE hash=?1",
-            [hash.0.as_slice()],
-        )
+        self.asset_read()?.stored_body(hash)
     }
 
     /// Reads a range of the stored body `hash`, with its integrity checks.

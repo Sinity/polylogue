@@ -67,6 +67,8 @@ pub const GROUPS: &[Group] = &[
             include_str!("index/parse/0003-session.sql"),
             include_str!("index/parse/0004-text_holds.sql"),
             include_str!("index/parse/0005-quota_reports.sql"),
+            include_str!("index/parse/0006-drop_script_index.sql"),
+            include_str!("index/parse/0007-tool_counts.sql"),
         ],
         rule: PARSE_ROWS_VERSION,
         depends_on: &["base"],
@@ -94,7 +96,10 @@ pub const GROUPS: &[Group] = &[
     },
     Group {
         name: "places",
-        steps: &[include_str!("index/places/0001.sql")],
+        steps: &[
+            include_str!("index/places/0001.sql"),
+            include_str!("index/places/0002-drop_reverse_lookups.sql"),
+        ],
         rule: PLACES_VERSION,
         depends_on: &["parse"],
     },
@@ -103,6 +108,7 @@ pub const GROUPS: &[Group] = &[
         steps: &[
             include_str!("index/live/0001.sql"),
             include_str!("index/live/0002-head_log.sql"),
+            include_str!("index/live/0003-drop_interval_end.sql"),
         ],
         rule: LIVE_VERSION,
         depends_on: &["parse"],
@@ -112,6 +118,8 @@ pub const GROUPS: &[Group] = &[
         steps: &[
             include_str!("index/capture_facts/0001.sql"),
             include_str!("index/capture_facts/0002-side_file_totals.sql"),
+            include_str!("index/capture_facts/0003-output_file_named.sql"),
+            include_str!("index/capture_facts/0004-admission.sql"),
         ],
         rule: CAPTURE_FACTS_VERSION,
         depends_on: &["parse"],

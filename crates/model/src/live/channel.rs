@@ -11,14 +11,12 @@
 //! hook command and the act handlers and `help channels` read these declarations.
 
 use super::LiveState;
-use serde::{Deserialize, Serialize};
 
 #[cfg(test)]
 mod tests;
 
 /// Something done to an existing session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionAct {
     /// An addressed message; `live` refuses rather than resuming a session
     /// that is not running.
@@ -489,7 +487,7 @@ impl Running {
 
 /// What is known about a session's harness: probed per installed version,
 /// never assumed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Probe {
     /// The harness's origin name (`claude-code`, `codex`, ...).
     pub harness: String,
@@ -529,7 +527,7 @@ stored_names! {
 }
 
 /// Why an act cannot reach a session now.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
     pub reason: RefusalReason,
     pub detail: String,

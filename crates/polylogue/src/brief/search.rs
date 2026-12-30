@@ -13,6 +13,7 @@ use polylogue_model::{DeliveryEvent, Reference, SessionId};
 use polylogue_store::read::limit::ReadLimit;
 use polylogue_store::{Neighbour, Reader, StoreError};
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
@@ -30,10 +31,6 @@ pub(super) mod lists;
 use lists::{
     BEST_OF_EACH, ONE_WORD_SHORT, OUTPUT, PEOPLE, PEOPLE_ONE_WORD_SHORT, PROSE, Ranking, in_time,
 };
-
-/// The prompt a person submitted before a hit an agent wrote, found by
-/// reading back from the hit.
-const PROMPT_BEFORE_A_HIT: &str = "the prompt before a hit";
 
 /// What a search found, before any of it is read or fitted.
 struct Collected {
@@ -80,38 +77,11 @@ pub(super) fn recall_brief(
     let recipient = for_session.or(caller.as_ref());
     let directory = cwd.and_then(|c| scope_dirs(c).pop());
     let found = collect(brief, text_in, directory.as_deref(), recipient, cursor)?;
-    let entries = recall::place(
+    let mut entries = recall::place(
         &found.words,
         ReadLimit::timed("passages", || passages(reader, &found))?,
     );
-    let search_summary = found.summary();
-    let mut closing = found.closing(&search_summary);
-    let sessions = sessions_of(&entries);
-    let notes = session_notes(reader, &sessions, context)?;
-    if !sessions.is_empty() {
-        let unjudged = unjudged_other_annotations(reader, &sessions, context)?;
-        if unjudged != 0 {
-            writeln!(
-                closing,
-                "{unjudged} agent annotations on these sessions have no operator judgment."
-            )
-            .expect("writing to a String");
-        }
-    }
-    let words = found.words.len();
-    let pull = format!(
-        "{} --budget none",
-        brief_command(text_in.trim(), cwd, recipient)
-    );
-    let (people, agents): (Vec<_>, Vec<_>) = entries
-        .into_iter()
-        .map(|entry| recall::Hit {
-            entry,
-            reader,
-            words,
-            zone: context.clock.day.zone(),
-        })
-        .partition(|hit| hit.entry.by_a_person());
+    let (notes, unjudged) = session_evidence(brief, &mut entries)?;
     let mut opening = found.opening(text_in, brief.delivery_id);
     if found.hits.is_empty()
         && let Some(unread) =
@@ -119,23 +89,24 @@ pub(super) fn recall_brief(
     {
         writeln!(opening, "{unread}.").expect("writing to a String");
     }
+    let search_summary = found.summary();
+    let mut closing = found.closing(&search_summary);
+    if unjudged != 0 {
+        writeln!(
+            closing,
+            "{unjudged} agent annotations on these sessions have no operator judgment."
+        )
+        .expect("writing to a String");
+    }
+    let pull = format!(
+        "{} --budget none",
+        brief_command(text_in.trim(), cwd, recipient)
+    );
     let mut fit = Fitter::new(budget, opening);
     for &what in &found.late {
         fit.missed(what);
     }
-    let heading = format!(
-        "What people submitted ({}), including any quoted text:\n",
-        people.len()
-    );
-    fit.section(&heading, people, "messages people wrote", &pull);
-    fit.section(
-        "Notes on these sessions:",
-        notes,
-        "notes on these sessions",
-        &pull,
-    );
-    let heading = format!("What agents and tools wrote about it ({}):\n", agents.len());
-    fit.section(&heading, agents, "messages agents and tools wrote", &pull);
+    recall::sections(&mut fit, brief, found.words.len(), entries, notes, &pull);
     Ok(PreparedBrief {
         search_summary: Some(search_summary),
         next: found.next,
@@ -605,35 +576,9 @@ impl Collected {
 /// prompt it answers, and full text cannot search by writer.
 fn passages(reader: &Reader<'_>, found: &Collected) -> Result<Vec<recall::Candidate>, StoreError> {
     let (words, page) = (&found.words, &found.hits);
-    let mut titles: Vec<(String, Option<String>)> = Vec::new();
-    let mut title = |session: &str| -> Result<Option<String>, StoreError> {
-        if let Some((_, title)) = titles.iter().find(|(id, _)| id == session) {
-            return Ok(title.clone());
-        }
-        let title = match SessionId::parse(session) {
-            Ok(id) => reader.display_title(&id)?,
-            Err(_) => None,
-        };
-        titles.push((session.to_owned(), title.clone()));
-        Ok(title)
-    };
-    let query_keys: Vec<String> = words
-        .iter()
-        .map(|word| polylogue_model::text::key(word))
-        .collect();
-    let held = |text: &str| {
-        let mut held = vec![false; query_keys.len()];
-        for (start, end) in polylogue_model::text::tokens(text) {
-            let word = polylogue_model::text::key(&text[start..end]);
-            if let Some(at) = query_keys.iter().position(|q| *q == word) {
-                held[at] = true;
-            }
-        }
-        held.into_iter().filter(|h| *h).count()
-    };
-    let enough = if words.len() >= 3 { 2 } else { 1 };
     let mut candidates: Vec<recall::Candidate> = Vec::new();
-    let mut prompts: Vec<recall::Candidate> = Vec::new();
+    let mut prompts = Vec::new();
+    let mut known: HashSet<_> = page.iter().map(|h| h.message.clone()).collect();
     let output: Vec<_> = page
         .iter()
         .filter(|h| h.found_in.contains(&"output"))
@@ -649,13 +594,10 @@ fn passages(reader: &Reader<'_>, found: &Collected) -> Result<Vec<recall::Candid
             && let Some(prompt) =
                 reader.neighbouring_passage(&h.message, Neighbour::PromptBefore)?
         {
-            let known = page.iter().any(|h| h.message == prompt.message)
-                || prompts.iter().any(|c| c.passage.message == prompt.message);
-            if !known && held(&prompt.text) >= enough {
+            if known.insert(prompt.message.clone()) {
                 prompts.push(recall::Candidate {
-                    title: title(&prompt.session)?,
                     passage: prompt.clone(),
-                    found_in: vec![PROMPT_BEFORE_A_HIT],
+                    found_in: vec![recall::PROMPT_BEFORE_A_HIT],
                     snippet: None,
                     before: None,
                     after: None,
@@ -664,7 +606,6 @@ fn passages(reader: &Reader<'_>, found: &Collected) -> Result<Vec<recall::Candid
             before = Some(prompt);
         }
         candidates.push(recall::Candidate {
-            title: title(&passage.session)?,
             passage,
             found_in: h.found_in.clone(),
             snippet: snippets.remove(&h.message),
@@ -676,32 +617,36 @@ fn passages(reader: &Reader<'_>, found: &Collected) -> Result<Vec<recall::Candid
     Ok(candidates)
 }
 
-/// The sessions of `entries`, each once, in their order.
-fn sessions_of(entries: &[recall::Entry]) -> Vec<Reference> {
+/// Collect titles and notes only for the sessions that survived ranking.
+/// Notes follow the first appearance of each session, even without a title.
+fn session_evidence(
+    brief: &BriefContext<'_, '_>,
+    entries: &mut [recall::Entry],
+) -> Result<(Vec<Item<'static>>, u64), StoreError> {
+    let BriefContext {
+        reader, context, ..
+    } = *brief;
     let mut sessions = Vec::new();
+    let mut titles = HashMap::<SessionId, Option<Arc<str>>>::new();
     for entry in entries {
-        if let Ok(id) = SessionId::parse(&entry.candidate.passage.session) {
-            let session = Reference::Session(id);
-            if !sessions.contains(&session) {
-                sessions.push(session);
+        let Ok(id) = SessionId::parse(&entry.candidate.passage.session) else {
+            continue;
+        };
+        use std::collections::hash_map::Entry;
+        entry.title = match titles.entry(id) {
+            Entry::Occupied(slot) => slot.into_mut(),
+            Entry::Vacant(slot) => {
+                let title = reader.display_title(slot.key())?.map(Arc::from);
+                sessions.push(Reference::Session(slot.key().clone()));
+                slot.insert(title)
             }
         }
+        .clone();
     }
-    sessions
-}
-
-/// Notes on the sessions found, session by session, with their author and
-/// judgment. One selection reads those on all of them, and one more which
-/// agents' notes were accepted: trust is never inferred from authorship.
-fn session_notes(
-    reader: &Reader<'_>,
-    sessions: &[Reference],
-    context: &Arc<polylogue_reading::operation::Context>,
-) -> Result<Vec<Item<'static>>, StoreError> {
     if sessions.is_empty() {
-        return Ok(Vec::new());
+        return Ok((vec![], 0));
     }
-    let about = annotations::about(sessions);
+    let about = annotations::about(&sessions);
     let found = annotations::list(reader, &about, context)?;
     let accepted = if found.iter().any(|note| note.fact.author.is_agent()) {
         annotations::ids(
@@ -713,7 +658,7 @@ fn session_notes(
         Vec::new()
     };
     let mut notes = Vec::new();
-    for session in sessions {
+    for session in &sessions {
         for note in &found {
             if !note.fact.about().any(|reference| reference == session) {
                 continue;
@@ -724,5 +669,8 @@ fn session_notes(
             notes.push(note_item(reader, note, judged, context)?);
         }
     }
-    Ok(notes)
+    Ok((
+        notes,
+        unjudged_other_annotations(reader, &sessions, context)?,
+    ))
 }

@@ -119,7 +119,7 @@ pub fn declared(unit: Unit) -> &'static [DefaultId] {
     use DefaultId::*;
     match unit {
         Unit::Sessions => &[LogicalSessions, NotStub, SessionsVisible],
-        Unit::Messages | Unit::Blocks => &[NotDuplicate, OnActivePath, Visible],
+        Unit::Messages | Unit::Blocks | Unit::Attachments => &[NotDuplicate, OnActivePath, Visible],
         Unit::ToolCalls => &[NotDuplicate, OnActivePath, CountedCalls, Visible],
         Unit::Files
         | Unit::Events
@@ -137,6 +137,7 @@ pub fn declared(unit: Unit) -> &'static [DefaultId] {
         | Unit::Queries
         | Unit::Runs
         | Unit::Results
+        | Unit::Sources
         | Unit::Prices
         | Unit::ImportJobs
         | Unit::Pages

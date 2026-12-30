@@ -424,22 +424,18 @@ pub(super) fn page(
     request: &ReadRequest,
     operation: &Arc<crate::operation::Context>,
     scope: super::session::Scope,
+    (cursor, key): super::PageStart<'_>,
 ) -> Result<ReadPage, Error> {
     let ReadRequest {
-        target,
-        options,
-        cursor,
-        ..
+        target, options, ..
     } = request;
     let (format, limits, digest) = super::page_terms(request);
-    let key = super::cursor_seal(reader)?;
     let graph_version = reader.lineage_version()?;
     let seed = &scope.session;
     let starts = starts(reader, seed)?;
-    let (mut walk, direction) = match cursor.as_deref() {
+    let (mut walk, direction) = match cursor {
         None => (Walk::start(reader, starts), ReadDirection::After),
-        Some(text) => {
-            let opened = PageCursor::open(text, &key).map_err(super::cursor_failure)?;
+        Some(opened) => {
             opened
                 .check(target, &digest)
                 .map_err(super::cursor_failure)?;
@@ -511,7 +507,7 @@ pub(super) fn page(
             },
             direction,
         };
-        super::next_call(services, request, next.seal(&key), operation)
+        super::next_call(services, request, next.seal(key), operation)
     };
     let footer = ReadFooter {
         estimator: Some(TOKEN_ESTIMATOR.into()),

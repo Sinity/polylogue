@@ -306,8 +306,9 @@ impl<'a> InputWriter<'a> {
         if !bytes.is_empty() {
             use polylogue_store::timing::{TimedStage, time};
             self.bytes += bytes.len() as u64;
-            self.body.push(time(TimedStage::Store, || {
-                self.archive.prepare_bytes(bytes.as_slice())
+            self.body.extend(time(TimedStage::Store, || {
+                self.archive
+                    .prepare_append(bytes.as_slice(), Some(bytes.len() as u64))
             })?);
         }
         activity::progressed();
@@ -433,6 +434,9 @@ impl Capture {
             return Ok(());
         }
         self.capture_checked = Some(Instant::now());
+        for path in self.databases.keys().cloned().collect::<Vec<_>>() {
+            self.know(&path)?;
+        }
         let sources: Vec<_> = self
             .databases
             .iter()

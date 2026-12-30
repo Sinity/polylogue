@@ -577,6 +577,13 @@ browser!(
             crate::protocol::status::ExtensionContact {
                 at_ms: call.daemon.clock.now_ms(),
                 revision: a.revision,
+                version_mismatch: a
+                    .installed_version
+                    .as_ref()
+                    .zip(a.capture_version.as_ref())
+                    .map(|(installed, captured)| installed != captured),
+                installed_version: a.installed_version,
+                capture_version: a.capture_version,
                 problems: a.problems,
             },
         );

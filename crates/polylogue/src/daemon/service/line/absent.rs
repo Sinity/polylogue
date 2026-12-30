@@ -1,12 +1,14 @@
-//! Sessions a line names that the index does not hold, while stored files
-//! are still to be parsed: the line waits for the files that name them.
+//! Promote pending inputs, rechecking dependencies after each publication.
+mod query;
+
 use super::super::{accepting, wait};
-use super::{Failure, LineSubject, given};
+use super::{Failure, LineSubject};
 use crate::commands::ToolAccess;
 use crate::daemon::handler::Call;
-use crate::protocol::line::Rows;
+use crate::protocol::line::{Rows, Step};
 use polylogue_model::{Reference, SessionId};
 use polylogue_store::read::limit::ReadLimit;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 /// The longest a read waits for a session's files, within its deadline.
@@ -14,57 +16,79 @@ const LONGEST: Duration = Duration::from_secs(10);
 /// How often a waiting read looks whether its caller has left.
 const LOOK_EVERY: Duration = Duration::from_millis(100);
 
-/// Has the files of the sessions `rows` names parsed first and, for a line
-/// that only reads, waits for them. No reader is held meanwhile. The line
-/// itself says what is still absent afterwards.
-pub(super) fn await_named(rows: &Rows, call: &Call<'_>) -> Result<(), Failure> {
-    let named = match given(rows) {
-        Ok(LineSubject::Reference(reference)) => vec![reference],
-        Ok(LineSubject::References(references)) => references,
-        // The line itself refuses what cannot be read.
-        Ok(LineSubject::None | LineSubject::Query(_)) | Err(_) => return Ok(()),
+/// Has the pending inputs of what a line names parsed before others. A line
+/// that only reads waits, holding no reader, for bytes no parser has read:
+/// a session that is absent or has new lines. What an earlier parser read
+/// is answered at once, and so is a later page, whose rows are chosen. The
+/// line itself says what is still missing afterwards.
+pub(super) fn prioritize(rows: &Rows, given: &LineSubject, call: &Call<'_>) -> Result<(), Failure> {
+    let continued = |step: &Step| match step {
+        Step::Read(read) => read.cursor.is_some(),
+        Step::Brief(brief) => brief.cursor.is_some(),
+        _ => false,
     };
-    let mut sessions: Vec<SessionId> = named
-        .iter()
-        .filter_map(Reference::session)
-        .cloned()
-        .collect();
-    sessions.sort();
-    sessions.dedup();
-    if sessions.is_empty() {
+    if call.cursor.is_some() || rows.steps.iter().any(continued) {
         return Ok(());
     }
-    let mut wants = Vec::new();
-    {
-        let reader = call.reader()?;
-        for session in &sessions {
-            let files = polylogue_engine::want::missing(&reader, session)?;
-            if !files.is_empty() {
-                wants.push(call.daemon.wants.ask(session, files, |message| {
-                    let loop_tx = call.daemon.loop_tx.lock();
-                    // A stopped loop answers nobody; the wait ends by itself.
-                    polylogue_model::unpoisoned(loop_tx).send(message).ok();
-                }));
-            }
-        }
-    }
-    if wants.is_empty() || rows.access() != ToolAccess::Read || rows.dry_run {
-        return Ok(());
-    }
-    ReadLimit::set_stage("waiting for a stored session to be parsed");
     let limit = ReadLimit::current();
-    let until = wait::until(LONGEST, limit.as_ref());
-    call.waiting(|| {
-        for want in &wants {
-            let answered = want.wait(until, LOOK_EVERY, || {
+    let ask = |files| {
+        call.daemon.wants.ask(files, |message| {
+            // A stopped loop answers nobody; the wait ends by itself.
+            polylogue_model::unpoisoned(call.daemon.loop_tx.lock())
+                .send(message)
+                .ok();
+        })
+    };
+    let answered = |files, until| {
+        let want = ask(files);
+        if rows.access() != ToolAccess::Read || rows.dry_run {
+            return Ok(false);
+        }
+        ReadLimit::set_stage("waiting for stored inputs to be parsed");
+        call.waiting(|| {
+            want.wait(until, LOOK_EVERY, || {
                 accepting(call.daemon)?;
                 limit.as_ref().map_or(Ok(()), ReadLimit::check)?;
                 Ok::<_, Failure>(())
-            })?;
-            if !answered {
-                break;
+            })
+        })
+    };
+    if let Some(text) = given.query() {
+        let files = query::pending(rows, call, text)?;
+        if !files.is_empty() {
+            answered(
+                files,
+                wait::until(Duration::from_millis(50), limit.as_ref()),
+            )?;
+        }
+        return Ok(());
+    }
+    let sessions: BTreeSet<&SessionId> = given
+        .named_rows()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(Reference::session)
+        .collect();
+    let mut asked = BTreeSet::new();
+    let until = wait::until(LONGEST, limit.as_ref());
+    while !sessions.is_empty() {
+        let mut files = BTreeMap::new();
+        {
+            let reader = call.reader()?;
+            for session in &sessions {
+                files.extend(polylogue_engine::want::missing(&reader, session)?);
             }
         }
-        Ok(())
-    })
+        // A failed input stays due on the ordinary retry schedule.
+        files.retain(|file, _| asked.insert(file.clone()));
+        let (unread, again): (Vec<_>, Vec<_>) = files.into_iter().partition(|(_, unread)| *unread);
+        let names = |files: Vec<(String, bool)>| files.into_iter().map(|(file, _)| file).collect();
+        if !again.is_empty() {
+            ask(names(again));
+        }
+        if unread.is_empty() || !answered(names(unread), until)? {
+            break;
+        }
+    }
+    Ok(())
 }

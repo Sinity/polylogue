@@ -237,6 +237,25 @@ case("conflicting", pack.seal(), "conflicting", "entry 2 of archive A with other
      after=["stream"], repeated=1, conflicting=1)
 
 
+# Same two sequence numbers in copies that went on writing independently.
+# Equality of the first acquisition does not depend on its commit identity.
+def witnessed(first, second, data):
+    pack = start([{**FIRST, "commit": first * 32},
+                  {**entry(2, step("appended", N, (data, 0, len(data))), length=N + len(data)),
+                   "commit": second * 32, "basis": [[A, 1], first * 32, hash_of(canonical(FIRST))]}])
+    pack.manifest["features"] = ["entry-commit"]
+    return pack.seal()
+
+
+case("witnessed", witnessed("0", "1", SAME), "accepted", "a witnessed chain", accepted=2)
+case("converted", witnessed("2", "3", SAME), "repeated", "same acquisitions, new commit identities",
+     after=["witnessed"], repeated=2)
+case("fork", witnessed("2", "3", OTHER), "accepted", "a second continuation of the shared prefix",
+     after=["witnessed"], repeated=1, accepted=1)
+case("contradiction", witnessed("0", "1", OTHER), "conflicting", "one commit and sequence cannot state two things",
+     after=["witnessed"], repeated=1, conflicting=1)
+
+
 # One defect each, and otherwise whole: every hash that can still agree does.
 def broken(name, outcome, says, pack):
     case(name, pack.seal() if isinstance(pack, Pack) else pack, outcome, says)

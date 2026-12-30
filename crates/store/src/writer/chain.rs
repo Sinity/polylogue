@@ -446,6 +446,9 @@ impl IndexWriterThread {
                         &batch,
                         step,
                         rows::AppendWrite {
+                            latest_revision: crate::parse_state::latest_revision(
+                                archive, &input.id, chain,
+                            )?,
                             chain,
                             source_commit: &source_commit,
                             inputs: archive,

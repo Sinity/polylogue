@@ -172,6 +172,11 @@ fn a_displayed_attachment_action_refuses_a_changed_or_removed_slot() {
     let refusal = |call: test_daemon::Call, code: &str| {
         let failure = crate::test_answers::refusal(call.answer(&daemon.daemon));
         assert_eq!(failure.code.as_deref(), Some(code), "{failure:?}");
+        // There is no fresh page of the original bytes at this address.
+        // Repeating the stale action would send the same input again.
+        if code == "stale_cursor" {
+            assert!(failure.suggestion().is_none(), "{failure:?}");
+        }
     };
 
     admit(1, Some(b"original attachment"));

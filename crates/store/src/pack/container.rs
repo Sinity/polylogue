@@ -204,7 +204,11 @@ impl Pack {
                 format!("it is {} version {}", needs.format, needs.version),
             ));
         }
-        if let Some(feature) = needs.features.first() {
+        if let Some(feature) = needs
+            .features
+            .iter()
+            .find(|f| f.as_str() != super::ENTRY_COMMIT)
+        {
             return Err(malformed(
                 "manifest",
                 format!("it needs the feature {feature:?}, which this build does not know"),

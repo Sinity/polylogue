@@ -74,7 +74,7 @@ pub struct Stage {
     /// The file, session or import being worked on now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject: Option<String>,
-    /// Newest-first work is complete back to this activity time.
+    /// Activity time reached by the latest batch of newest-first work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reached: Option<Timestamp>,
     /// Units done per second over the last five minutes.
@@ -274,7 +274,7 @@ impl StageHandle {
         self.0.0.state.locked().subject = Some(subject.into());
     }
 
-    /// Newest-first work is complete back to this activity time.
+    /// Activity time reached by the latest batch of newest-first work.
     pub fn reached(&self, at: Timestamp) {
         self.0.0.state.locked().reached = Some(at);
     }

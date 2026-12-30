@@ -12,167 +12,53 @@ pub(super) fn normalize(
     typing: &Typing,
     origins: &[String],
 ) -> Result<(), QueryError> {
-    visit(query, typing, NodePath::default(), Some(origins))
+    visit(query, typing, Some(origins))
 }
 pub(super) fn check(query: &mut Query, typing: &Typing) -> Result<(), QueryError> {
-    visit(query, typing, NodePath::default(), None)
+    visit(query, typing, None)
 }
 
 fn visit(
     node: &mut Query,
     typing: &Typing,
-    path: NodePath,
     normalize: Option<&[String]>,
 ) -> Result<(), QueryError> {
-    query_language::depth::deeper(|| {
-        match &mut node.source {
-            Source::Unit {
-                condition: Some(c), ..
-            }
-            | Source::Saved {
-                condition: Some(c), ..
-            }
-            | Source::Result {
-                condition: Some(c), ..
-            } => condition(
-                c,
-                typing,
-                path.field("source").field("condition"),
-                normalize,
-            )?,
-            _ => {}
-        }
-        for (index, attachment) in node.attach.iter_mut().enumerate() {
-            let at = path.field("attach").index(index);
-            for (index, window) in attachment.windows.iter_mut().enumerate() {
-                if let Window::Where(c) = window {
-                    condition(
-                        c,
-                        typing,
-                        at.field("windows").index(index).field("where"),
-                        normalize,
-                    )?;
+    super::walk_at(
+        node,
+        0,
+        Some(NodePath::default()),
+        &mut |_, _| Ok(()),
+        &mut |c, _, path| {
+            let at = path.expect("comparison checks request typed paths");
+            let position = c.span.start;
+            match &mut c.kind {
+                ConditionKind::Match { value, .. } => {
+                    comparison_value(typing, &at.field("field"), value, position, normalize)?;
                 }
-            }
-        }
-        for (index, stage) in node.transforms.iter_mut().enumerate() {
-            let at = path.field("transforms").index(index).field("kind");
-            match &mut stage.kind {
-                TransformKind::Where { condition: c }
-                | TransformKind::Scope {
-                    condition: Some(c), ..
-                } => condition(c, typing, at.field("condition"), normalize)?,
-                TransformKind::Combine { query: q, .. }
-                | TransformKind::Join { query: q, .. }
-                | TransformKind::Diff { query: q } => {
-                    visit(q, typing, at.field("query"), normalize)?
-                }
-                TransformKind::Extension { arguments, .. } => {
-                    extension(arguments, typing, at.field("arguments"), normalize)?
-                }
-                TransformKind::Aggregate { aggregates } => {
-                    for (index, aggregate) in aggregates.iter_mut().enumerate() {
-                        if let AggregateFunction::Share(c) = &mut aggregate.function {
-                            let path = crate::bound::share_path(at.clone(), index);
-                            condition(c, typing, path, normalize)?;
-                        }
-                    }
+                ConditionKind::Compare {
+                    left: Expression::Field { .. },
+                    right: Expression::Value { value },
+                    ..
+                } => comparison_value(typing, &at.field("left"), value, position, normalize)?,
+                ConditionKind::Compare {
+                    left: Expression::Value { value },
+                    right: Expression::Field { .. },
+                    ..
+                } => comparison_value(typing, &at.field("right"), value, position, normalize)?,
+                ConditionKind::Between {
+                    left: Expression::Field { .. },
+                    from,
+                    to,
+                    ..
+                } => {
+                    comparison_value(typing, &at.field("left"), from, position, normalize)?;
+                    comparison_value(typing, &at.field("left"), to, position, normalize)?;
                 }
                 _ => {}
             }
-        }
-        Ok(())
-    })
-}
-
-fn condition(
-    c: &mut Condition,
-    typing: &Typing,
-    path: NodePath,
-    normalize: Option<&[String]>,
-) -> Result<(), QueryError> {
-    query_language::depth::deeper(|| {
-        let at = path.field("kind");
-        let position = c.span.start;
-        match &mut c.kind {
-            ConditionKind::And { conditions } | ConditionKind::Or { conditions } => {
-                for (index, c) in conditions.iter_mut().enumerate() {
-                    condition(c, typing, at.field("conditions").index(index), normalize)?;
-                }
-            }
-            ConditionKind::Not { condition: c } => {
-                condition(c, typing, at.field("condition"), normalize)?
-            }
-            ConditionKind::Match { value, .. } => {
-                comparison_value(typing, &at.field("field"), value, position, normalize)?;
-            }
-            ConditionKind::Compare {
-                left: Expression::Field { .. },
-                right: Expression::Value { value },
-                ..
-            } => comparison_value(typing, &at.field("left"), value, position, normalize)?,
-            ConditionKind::Compare {
-                left: Expression::Value { value },
-                right: Expression::Field { .. },
-                ..
-            } => comparison_value(typing, &at.field("right"), value, position, normalize)?,
-            ConditionKind::Between {
-                left: Expression::Field { .. },
-                from,
-                to,
-                ..
-            } => {
-                comparison_value(typing, &at.field("left"), from, position, normalize)?;
-                comparison_value(typing, &at.field("left"), to, position, normalize)?;
-            }
-            ConditionKind::In { query: q, .. } | ConditionKind::Order { query: q, .. } => {
-                visit(q, typing, at.field("query"), normalize)?
-            }
-            ConditionKind::Exists {
-                condition: Some(c), ..
-            }
-            | ConditionKind::Count {
-                condition: Some(c), ..
-            } => condition(c, typing, at.field("condition"), normalize)?,
-            ConditionKind::Sequence { steps, .. } => {
-                for (index, c) in steps.iter_mut().enumerate() {
-                    condition(c, typing, at.field("steps").index(index), normalize)?;
-                }
-            }
-            ConditionKind::Extension { arguments, .. } => {
-                extension(arguments, typing, at.field("arguments"), normalize)?
-            }
-            _ => {}
-        }
-        Ok(())
-    })
-}
-
-fn extension(
-    arguments: &mut [ExtensionArgument],
-    typing: &Typing,
-    path: NodePath,
-    normalize: Option<&[String]>,
-) -> Result<(), QueryError> {
-    query_language::depth::deeper(|| {
-        for (index, argument) in arguments.iter_mut().enumerate() {
-            let at = path.index(index);
-            match argument {
-                ExtensionArgument::Condition(c) => {
-                    condition(c, typing, at.field("condition"), normalize)?
-                }
-                ExtensionArgument::Query(q) => visit(q, typing, at.field("query"), normalize)?,
-                ExtensionArgument::Optional(arguments) => {
-                    extension(arguments, typing, at.field("optional"), normalize)?
-                }
-                ExtensionArgument::List(arguments) => {
-                    extension(arguments, typing, at.field("list"), normalize)?
-                }
-                _ => {}
-            }
-        }
-        Ok(())
-    })
+            Ok(())
+        },
+    )
 }
 
 /// Reference values normalize before binding an identity; numeric values are

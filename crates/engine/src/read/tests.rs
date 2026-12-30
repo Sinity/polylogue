@@ -549,3 +549,4 @@ fn a_prefix_ending_inside_a_blob_needs_every_selected_byte() {
     std::fs::rename(engine.blobs.root().join(segment), home.root.join("aside")).unwrap();
     assert!(!matches(&path, &prefix, &engine.blobs, &mut work));
 }
+mod growth;

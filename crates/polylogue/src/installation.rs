@@ -231,27 +231,42 @@ fn preview(parts: &[Part<'_>], request: &Request, output: &mut dyn io::Write) ->
         };
         String::from_utf8(part.content.installed(current.as_deref())?).map_err(io::Error::other)
     };
-    if request.json {
-        let files = parts
-            .iter()
-            .map(|part| {
-                Ok(json!({"path": part.path, "role": part.role, "content": content(part)?}))
-            })
-            .collect::<io::Result<Vec<Value>>>()?;
-        return writeln!(output, "{}", json!({"dry_run": true, "files": files}));
-    }
-    if request.parts_alone {
+    if request.parts_alone && !request.json {
         return output.write_all(content(&parts[0])?.as_bytes());
     }
-    let contents = parts.iter().map(content).collect::<io::Result<Vec<_>>>()?;
-    for (part, content) in parts.iter().zip(contents) {
-        writeln!(output, "# {} ({})", part.path.display(), part.role)?;
-        output.write_all(content.as_bytes())?;
-        if !content.ends_with('\n') {
-            writeln!(output)?;
+    // A refused part still fails the preview, but a separately managed
+    // server must not hide the hooks or skill needed by its manager.
+    let mut files = Vec::new();
+    let mut refused = None;
+    for part in parts {
+        let result = content(part);
+        if request.json {
+            let mut file = json!({"path": part.path, "role": part.role});
+            match &result {
+                Ok(text) => file["content"] = text.as_str().into(),
+                Err(error) => file["error"] = error.to_string().into(),
+            }
+            files.push(file);
+        } else {
+            writeln!(output, "# {} ({})", part.path.display(), part.role)?;
+            match &result {
+                Ok(text) => {
+                    output.write_all(text.as_bytes())?;
+                    if !text.ends_with('\n') {
+                        writeln!(output)?;
+                    }
+                }
+                Err(error) => writeln!(output, "# Cannot install: {error}")?,
+            }
+        }
+        if let Err(error) = result {
+            refused.get_or_insert(error);
         }
     }
-    Ok(())
+    if request.json {
+        writeln!(output, "{}", json!({"dry_run": true, "files": files}))?;
+    }
+    refused.map_or(Ok(()), Err)
 }
 
 fn report(changed: &[&Part<'_>], request: &Request, output: &mut dyn io::Write) -> io::Result<()> {

@@ -286,6 +286,9 @@ fn would_send(
             format!("skipped: {}", state.as_str())
         }
         Err(NotSentReason::SessionMissing) if several => "skipped: session missing".to_owned(),
+        Err(NotSentReason::SessionUnsettled) if step.hosted_before.is_none() => {
+            "held until it is settled whether the session runs".to_owned()
+        }
         Err(reason) => format!("refused: {reason}"),
     })
 }

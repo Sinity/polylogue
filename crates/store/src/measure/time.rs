@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// `session_order` and ID.
 pub(crate) type OrderKey = (Vec<u8>, String);
 
-#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize)]
 pub struct Span {
     pub first_at: Option<i64>,
     pub last_at: Option<i64>,
@@ -842,7 +842,7 @@ pub fn times(reader: &Reader<'_>, selection: &Selection) -> Result<Vec<SessionTi
     let single = selection.single(reader)?.is_some();
     let conn = reader.conn()?;
     let mut statement = conn.prepare(&format!("SELECT s.pk,s.id {page}"))?;
-    let rows = statement.query_map(rusqlite::params_from_iter(params), |r| {
+    let rows = statement.query_map(rusqlite::params_from_iter(params.iter()), |r| {
         <(i64, String)>::try_from(r)
     })?;
     rows.map(|row| {
@@ -993,7 +993,7 @@ pub fn together(reader: &Reader<'_>, selection: &Selection) -> Result<Vec<Togeth
     let conn = reader.conn()?;
     let roots = conn
         .prepare(&format!("SELECT s.pk,s.id {page}"))?
-        .query_map(rusqlite::params_from_iter(params), |r| {
+        .query_map(rusqlite::params_from_iter(params.iter()), |r| {
             <(i64, String)>::try_from(r)
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;

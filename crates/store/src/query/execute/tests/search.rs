@@ -765,9 +765,9 @@ fn fused_members_avoid_relevance_work() {
     // members from the ranked page keys, as keyed member reads used to.
     let ranked = format!("SELECT _pk, _near FROM ({})", keyed.selected);
     let members = program.statements.members(true);
-    let params = crate::selection::values(&program.params);
+    let params = &program.params;
     let read = |sql| {
-        let (mut rows, steps) = counted(&reader, || reader.query(sql, &params).unwrap());
+        let (mut rows, steps) = counted(&reader, || reader.query(sql, params).unwrap());
         rows.sort_unstable_by_key(|row| row["_pk"].as_i64().unwrap());
         (rows, steps)
     };
@@ -1052,7 +1052,7 @@ fn recency_scope_and_index_agree_across_batches_shared_children_and_unknown_time
                     reader
                         .search_driver(
                             &scope.units,
-                            &crate::selection::values(&program.params),
+                            &program.params,
                             if output {
                                 SnippetIndex::Output
                             } else {
@@ -1280,7 +1280,7 @@ fn a_search_runs_each_plan_as_its_own_statement() {
             reader
                 .search_driver(
                     &scope.units,
-                    &crate::selection::values(&program.params),
+                    &program.params,
                     search.index,
                     &search.expression,
                     scope.recent.is_some(),
@@ -1303,15 +1303,12 @@ fn a_search_runs_each_plan_as_its_own_statement() {
         );
         // The index plan reads the best `prefix` texts, its own input after
         // the query's parameters; the whole index gives the reference.
-        let mut params = crate::selection::values(&program.params);
+        let mut params = program.params.clone();
         params.push(crate::SqlValue::Int(-1));
         let mut by_index = reader.query(&search.by_index, &params).unwrap();
         by_index.sort_by(|a, b| a["_pk"].as_i64().cmp(&b["_pk"].as_i64()));
         let mut whole = reader
-            .query(
-                &program.statements.selected,
-                &crate::selection::values(&program.params),
-            )
+            .query(&program.statements.selected, &program.params)
             .unwrap();
         whole.sort_by(|a, b| a["_pk"].as_i64().cmp(&b["_pk"].as_i64()));
         // A full ranking has no unseen text at its boundary.
@@ -1709,22 +1706,34 @@ fn cuts_and_sorts_read_their_rows_and_not_the_selection_however_written() {
 
 #[test]
 fn a_limit_over_a_search_keeps_the_best_ranked_rows_across_pages() {
+    // Every fourth prompt has the same body. The newest wins each tie.
     let fixture = timed_prompts(64);
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let mut options = options_for_search();
-    options.page_size = Some(2);
-    let whole = crate::query::compile("messages where needle", &options).unwrap();
-    let best = pages(&reader, &whole);
-    assert_eq!(best.len(), 16);
-    let limited = crate::query::compile("messages where needle | limit 5", &options).unwrap();
-    // Three pages of two, two and one row, then nothing.
-    let first = reader.query_page(&limited, None).unwrap();
-    assert!(first.more);
-    assert_eq!(ids(&first.rows), ids(&best[..2]));
-    assert_eq!(ids(&pages(&reader, &limited)), ids(&best[..5]));
-    assert_eq!(reader.query_count(&limited).unwrap(), Some((5, 0)));
-    assert_eq!(ids(&reader.query_rows(&limited).unwrap()), ids(&best[..5]));
+    for width in [1, 2, 5, 17] {
+        options.page_size = Some(width);
+        for limit in [1, 5, 16, 17] {
+            let query = format!("messages where needle | limit {limit}");
+            let program = crate::query::compile(&query, &options).unwrap();
+            let expected = (0..64)
+                .step_by(4)
+                .rev()
+                .take(limit)
+                .map(|n| format!("test:timed-{n:05}"))
+                .collect::<Vec<_>>();
+            let first = reader.query_page(&program, None).unwrap();
+            let end = expected.len().min(width as usize);
+            assert_eq!(first.more, end < expected.len());
+            assert_eq!(ids(&first.rows), expected[..end]);
+            assert_eq!(ids(&pages(&reader, &program)), expected);
+            assert_eq!(
+                reader.query_count(&program).unwrap(),
+                Some((expected.len() as u64, 0))
+            );
+            assert_eq!(ids(&reader.query_rows(&program).unwrap()), expected);
+        }
+    }
 }
 
 #[test]
@@ -2054,10 +2063,7 @@ fn ranking_reuses_one_score_for_the_rank_field() {
     let program = crate::query::compile("needle", &options_for_search()).unwrap();
     assert!(program.statements.hydration.is_some(), "ranked keyed rows");
     let keys = &program.statements.selected;
-    for row in reader
-        .query(keys, &crate::selection::values(&program.params))
-        .unwrap()
-    {
+    for row in reader.query(keys, &program.params).unwrap() {
         let score = &row["_rank"];
         assert!(score.as_f64().is_some_and(|score| score < 0.0));
         assert_eq!(

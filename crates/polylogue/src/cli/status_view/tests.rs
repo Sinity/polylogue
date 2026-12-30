@@ -225,6 +225,23 @@ fn plain(status: &Answer, problems: &[&str]) -> String {
     render(status, &reasons, &view(TextStyle::Plain))
 }
 
+#[test]
+fn extension_versions_and_problems_are_visible_without_details() {
+    let mut status = answer();
+    status.extensions.insert(
+        "profile".into(),
+        serde_json::from_value(serde_json::json!({
+            "at_ms": NOW, "installed_version":"2.0", "capture_version":"1.2",
+            "version_mismatch": true,
+            "problems":[{"at":"2026-03-01T10:00:00Z","text":"File delivery interrupted"}]
+        }))
+        .unwrap(),
+    );
+    let text = plain(&status, &[]);
+    assert!(text.contains("Extension version mismatch · installed 2.0 · latest capture 1.2"));
+    assert!(text.contains("2026-03-01 10:00 · File delivery interrupted"));
+}
+
 /// The embedding fill: what it is doing, what the month has cost, and each
 /// model's free tokens with whether they are stated or only assumed.
 #[test]
@@ -328,7 +345,7 @@ SOURCES    checked 13:58:04 · 0 of 4,120 files changed
 }
 
 /// Catching up after a start: the stored files read newest first with how
-/// far back they are complete, session details and search filling at
+/// far the scan has reached, session details and search filling at
 /// once, each with its rate and time left; the headline takes the longest.
 #[test]
 fn catching_up_after_a_start() {
@@ -345,6 +362,7 @@ fn catching_up_after_a_start() {
         origin: "codex".into(),
         sessions: 2_500,
         newest_active: Some(at(today(13, 50, 0))),
+        ..Default::default()
     }];
     status.files = Some(files(&[
         ("claude-code", FileState::Read, 100_000),
@@ -390,7 +408,7 @@ polylogue  ◐ catching up · about 25 min left
 
 NOW        parsing stored files, newest first
            ######################........  76%  112,592 of 147,392 files · 61 files/s · about 10 min left
-           latest batch reached files observed on 3 Oct
+           latest batch reached files dated 3 Oct
            34,800 codex files are stored but not parsed yet; they are being parsed now, newest first
 
            computing titles and counts
@@ -399,7 +417,7 @@ NOW        parsing stored files, newest first
 
            filling search, newest first
            ##########################....  89%  1.84M of 2.05M texts · 1,400 texts/s · about 25 min left
-           searchable back to 14 Nov; a search says when it may miss older matches
+           latest batch reached texts dated 14 Nov
            more than 10,000 texts are not in the search index yet, so a search can miss matches in them; search fills n…
 
 ARCHIVE    11,980 sessions · message and tool counts pending · 2,040 documents
@@ -465,7 +483,7 @@ polylogue  ◐ search is filling: 210,000 texts not searchable yet · about 25 m
 
 NOW        filling search, newest first
            ##########################....  89%  1.84M of 2.05M texts · 1,400 texts/s · about 25 min left
-           searchable back to 3 Oct; a search says when it may miss older matches
+           latest batch reached texts dated 3 Oct
            210,000 texts are not in the search index yet, so a search can miss matches in them; search fills newest fir…
 "
     );
@@ -919,20 +937,18 @@ fn details_show_the_process_counters() {
     }
     let at =
         |before_ms: i64| polylogue_model::Timestamp::from_unix_ms(wide.now_ms - before_ms).unwrap();
-    status.loop_status.parse_waits = polylogue_engine::ParseWaits {
-        waiting: Some(polylogue_engine::ParseWait {
-            waited_as: polylogue_engine::WaitedAs::Backlog,
-            since: at(240_000),
-            until: None,
-        }),
-        longest_ended: Some(polylogue_engine::ParseWait {
-            waited_as: polylogue_engine::WaitedAs::New,
-            since: at(72_000),
-            until: Some(at(60_000)),
-        }),
-    };
+    status.loop_status.parse_wait = Some(polylogue_engine::ParseWait {
+        reason: "backlog".into(),
+        since: at(240_000),
+    });
+    status.loop_status.since_start.max_parse_wait_ms = Some(120_000);
+    status.loop_status.since_start.max_parse_wait_reason = Some("reader".into());
     let waits = render(&status, &[], &wide);
-    let expected = "longest wait to be parsed 4m so far (backlog) · 12s ended (new)";
+    assert!(
+        waits.contains("longest completed parse wait 2m (reader)"),
+        "{waits}"
+    );
+    let expected = "longest wait to be parsed 4m so far (backlog)";
     assert!(waits.contains(expected), "{expected}\nin\n{waits}");
     status.counters.as_mut().unwrap().writer.messages = 0;
     let replay = render(&status, &[], &wide);
@@ -977,15 +993,18 @@ fn status_separates_file_observations_from_indexed_activity() {
         drive_authorization_needed: false,
         drive_revisions: DriveRevisions::NotObserved,
     });
-    status
-        .loop_status
-        .since_start
-        .file_observations_ms
-        .insert("codex".into(), today(13, 59, 1));
+    status.origins.push(polylogue_store::read::OriginSessions {
+        origin: "claude-code".into(),
+        state: "quiet".into(),
+        ..Default::default()
+    });
     status.origins.push(polylogue_store::read::OriginSessions {
         origin: "codex".into(),
         sessions: 1,
         newest_active: Some(at(today(13, 50, 2))),
+        newest: Some(at(today(13, 59, 0))),
+        state: "capturing".into(),
+        ..Default::default()
     });
     status.files = Some(files(&[
         ("codex", FileState::NewLines, 3),
@@ -993,9 +1012,9 @@ fn status_separates_file_observations_from_indexed_activity() {
     ]));
     let text = plain(&status, &[]);
     for expected in [
-        "codex · observed 13:59:01 · indexed activity 13:50:02",
+        "codex · capturing · observed 13:59:00 · indexed activity 13:50:02",
         "3 pending new lines",
-        "claude-code · observed unknown · indexed activity unknown",
+        "claude-code · quiet · observed unknown · indexed activity unknown",
         "1 partial",
         "No source walk recorded",
     ] {

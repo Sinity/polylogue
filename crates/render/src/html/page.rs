@@ -77,7 +77,7 @@ pub(crate) fn slot(
                         },
                         _ => { p class="error" { "The preview has no answer." } },
                     }
-                    @if let Some(url) = rendering.commands.and_then(|commands| crate::ready::reader_url(commands, &open.request).ok()) {
+                    @if let Some(url) = rendering.link(open) {
                         p { a class="ready-call" href=(url) { (query_action(evaluation)) } }
                     }
                 },

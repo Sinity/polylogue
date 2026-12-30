@@ -348,6 +348,19 @@ fn sparse_unsigned_ordinals_are_not_renumbered_by_attachment_or_tool_reads() {
         .attachment(&message.id, ordinals[0] as usize, 0)
         .unwrap();
     assert_eq!(asset.block as u64, ordinals[0]);
+    let opts = crate::fixture::options::query_options(
+        "2026-10-29T12:00:00Z",
+        "Etc/UTC",
+        0,
+        &["claude-code"],
+    );
+    let listing = crate::query::compile("attachments", &opts).unwrap();
+    let rows = reader.query_rows(&listing).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0][listing.column_slot("block")],
+        ordinals[0].to_string()
+    );
     assert!(matches!(
         reader.attachment(&message.id, 0, 0),
         Err(StoreError::NotFound(_))

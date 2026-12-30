@@ -75,6 +75,7 @@ polylogue 'repo:morrow since:2026-10-05'  # a query: a repository's sessions sin
 polylogue chrono                          # a plain word searches for it
 polylogue @1 read                         # read row 1 of the last list
 polylogue @1 note 'chrono parsing fixed' --as decision
+polylogue sources                         # which origins supplied the archive
 ```
 
 The quotes hold which rows; the words after them say what to do. Tab completes

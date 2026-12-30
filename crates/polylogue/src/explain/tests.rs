@@ -327,6 +327,22 @@ fn transforms_list_every_measure_with_its_help() {
 }
 
 #[test]
+fn help_for_a_unit_opens_its_field_catalog() {
+    let page = answer("tool_calls", None, Some(1000), None).unwrap();
+    assert_eq!(
+        page,
+        answer("fields", Some("tool_calls"), Some(1000), None).unwrap()
+    );
+    assert!(
+        page["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["name"] == "tool")
+    );
+}
+
+#[test]
 fn help_topics_print_declared_registries() {
     for (topic, expected) in [
         ("origins", "codex"),
@@ -389,6 +405,16 @@ fn the_manual_lists_each_tool_with_its_operations_and_arguments() {
     };
     for &tool in crate::commands::ToolAccess::ALL {
         let body = section(tool);
+        for verb in crate::protocol::verbs::declarations().verbs() {
+            if verb.offered_to_agents() && verb.access() == tool.surface() {
+                let signature = verb.signature();
+                assert!(body.contains(&signature), "{signature}");
+                assert_eq!(manual.matches(&signature).count(), 1, "{signature}");
+                for example in crate::protocol::verbs::examples(verb.verb()) {
+                    assert!(body.contains(*example), "{example}");
+                }
+            }
+        }
         for command in crate::mcp::operations(tool) {
             let cli = if command.cli == crate::commands::Cli::Line {
                 "polylogue 'SELECTION' [VERB …]".to_owned()

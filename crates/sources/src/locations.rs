@@ -561,6 +561,11 @@ pub static TOOLS: &[Tool] = &[
             (".credentials.json", "secret or account state"),
             (".claude.json", "secret or account state"),
             ("mcp-needs-auth-cache.json", "secret or account state"),
+            ("sessions/*.key", "secret or account state"),
+            (
+                "projects/*/*/ccr-tip.json",
+                "how far a cloud session was synchronized",
+            ),
             ("plugins/**", "program files"),
             ("skills/**", "program files"),
             ("agents/**", "program files"),

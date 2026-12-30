@@ -484,7 +484,7 @@ pub struct TextFragmentRecord {
 
 /// Projection metadata transported through parse and primary projection. It
 /// describes selected content without changing the canonical source identity.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShownBlocks {
     pub source_version: BlobHash,

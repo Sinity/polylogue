@@ -275,7 +275,7 @@ impl Rows {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Catalog {
     /// A label shown beside the catalog's content hash. The hash, not this
     /// label, decides when stored costs are recomputed.

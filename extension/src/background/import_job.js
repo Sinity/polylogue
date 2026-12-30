@@ -44,9 +44,12 @@ export class ImportJob {
         try {
           const deferred = await this.capturer.scheduler?.deferredProviders?.() || [];
           const by = await this.instance();
-          const { problems } = await this.chrome.storage.local.get({ problems: [] });
+          const { problems, capture_version } = await this.chrome.storage.local.get({ problems: [], capture_version: null });
+          const { version, version_name } = this.chrome.runtime.getManifest();
           const { job, claim } = await this.host.call("internal import claim", {
-            by, deferred, revision: this.chrome.runtime.getManifest().version_name, problems: problems.length,
+            by, deferred, revision: version_name, installed_version: version, capture_version,
+            // Page errors and conversation identifiers stay in the popup.
+            problems: problems.map(({ at, summary }) => ({ at, text: summary || "See the extension popup" })),
           });
           if (job && job.claimed_by === by && claim?.generation && claim.binding) await this.run(job, claim, by);
         } finally {
@@ -230,7 +233,7 @@ export class ImportJob {
                 return;
               }
               outcome = "failed";
-              this.log(`Import of ${job.provider} could not capture ${id}: ${error.message}`);
+              this.log(`Import of ${job.provider} could not capture ${id}: ${error.message}`, "Import could not capture a conversation");
               if (retryable(error)) {
                 state.counts.failed += 1;
                 state.retry.shift();
@@ -256,11 +259,11 @@ export class ImportJob {
       await this.checkpoints.clear(job.provider);
     } catch (error) {
       if (error instanceof ClaimLost) {
-        this.log(`Import of ${job.provider} stopped: ${error.message}`);
+        this.log(`Import of ${job.provider} stopped: ${error.message}`, "Provider import stopped");
         return;
       }
       if (error instanceof ImportPaused) {
-        this.log(`Import of ${job.provider} paused: ${error.message}`);
+        this.log(`Import of ${job.provider} paused: ${error.message}`, "Provider import paused");
         await report("paused", error.message);
         return;
       }

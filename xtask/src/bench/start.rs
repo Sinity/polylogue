@@ -99,16 +99,12 @@ pub fn run(
             status["pid"].as_u64().map(|p| p as u32),
             Duration::from_secs(300),
         );
-        figures.work(format!("{phase}.cpu_seconds"), accounting.cpu_seconds);
+        figures.phase(&format!("{phase}."), accounting);
         figures.work(
             format!("{phase}.instructions"),
             fs::read_to_string(run.dir.join(format!("perf-stat.csv-{segment}")))
                 .ok()
                 .and_then(|text| unit::perf_instructions(&text)),
-        );
-        figures.work(
-            format!("{phase}.read_bytes"),
-            accounting.read_bytes.map(|b| b as f64),
         );
         figures.work(
             format!("{phase}.memory_peak_bytes"),

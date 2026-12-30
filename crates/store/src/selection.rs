@@ -1,5 +1,5 @@
 //! Prepared queries and streaming rows bound to one Reader and access scope.
-pub use crate::query::{Param, Program, RowKind};
+pub use crate::query::{Program, RowKind};
 use crate::{ReadScopeToken, Reader, SqlValue, StoreError};
 use polylogue_model::query_objects::ResolvedDefinition;
 use polylogue_model::{DocumentId, MessageId, Reference, RevisionReference, SessionId};
@@ -15,7 +15,8 @@ use query_language::{
     cursor::{CursorContext, OrderPosition},
     identity::QueryId,
 };
-use serde_json::Value;
+use rusqlite::OptionalExtension as _;
+use serde_json::{Value, value::RawValue};
 
 mod execution;
 pub use execution::bind_execution;
@@ -31,6 +32,16 @@ use std::{collections::BTreeMap, ops::ControlFlow, sync::Arc};
 #[cfg(test)]
 pub(crate) const SESSION_RESPONSE_FIELDS: &[&str] =
     &["model", "cost", "subagent_cost", "cost_complete"];
+
+/// What is known of a session's page at its provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProviderPage {
+    Known(String),
+    /// Its records state none, and its origin declares none.
+    None,
+    /// The session's summary has not reached all its records.
+    Pending,
+}
 
 /// One field of a session's row: its value as a listing shows it (null when
 /// unknown) and the unit its column kind gives it (dollars, milliseconds).
@@ -655,10 +666,33 @@ impl Reader<'_> {
             .collect())
     }
 
-    /// The provider page of a web-chat session, when its origin declares
-    /// conversation pages.
-    pub fn conversation_url(session: &SessionId) -> Option<String> {
-        polylogue_sources::origin::conversation_url(session)
+    /// The provider page of a session: the conversation page its origin
+    /// declares for its ID, else the last page its own records came to. A
+    /// page named in a message, a commit or a pointer file is not its own.
+    pub fn provider_page(&self, session: &SessionId) -> Result<ProviderPage, StoreError> {
+        if let Some(url) = polylogue_sources::origin::conversation_url(session) {
+            return Ok(ProviderPage::Known(url));
+        }
+        let conn = self.conn()?;
+        let Some(pk) = conn
+            .prepare_cached("SELECT pk FROM session WHERE id = ?1")?
+            .query_row([session.to_string()], |row| row.get::<_, i64>(0))
+            .optional()?
+        else {
+            return Ok(ProviderPage::None);
+        };
+        // Rows a pending summary has not reached can hold a later page.
+        if !crate::summary::is_current(conn, "links", pk)? {
+            return Ok(ProviderPage::Pending);
+        }
+        Ok(conn
+            .prepare_cached(
+                "SELECT url FROM session_url WHERE session_pk = ?1 \
+                 ORDER BY row_key DESC, url LIMIT 1",
+            )?
+            .query_row([pk], |row| row.get(0))
+            .optional()?
+            .map_or(ProviderPage::None, ProviderPage::Known))
     }
 
     /// Decode one row at a time. A callback break stops SQLite immediately;
@@ -1011,7 +1045,7 @@ impl Reader<'_> {
                 "grouped or summarized rows have no member records",
             ));
         }
-        let mut params = values(&selection.program.params);
+        let mut params = selection.program.params.clone();
         let Some(predicate) = membership(selection.program.unit, reference, &mut params)? else {
             return Ok(false);
         };
@@ -1045,7 +1079,7 @@ impl Reader<'_> {
             self.prepare_annotation_history(*cutoff)?;
         }
         for check in &program.id_checks {
-            let found = self.query(&check.sql, &values(&check.params))?;
+            let found = self.query(&check.sql, &check.params)?;
             let ids = found
                 .iter()
                 .filter_map(|row| row["id"].as_str().map(str::to_owned))
@@ -1219,48 +1253,44 @@ pub(crate) fn saved_results_named<'a>(
 #[derive(serde::Deserialize)]
 struct SavedResultBody<'a> {
     #[serde(borrow)]
-    unit: Option<&'a serde_json::value::RawValue>,
+    unit: Option<&'a RawValue>,
     #[serde(borrow)]
-    columns: Option<&'a serde_json::value::RawValue>,
+    columns: Option<&'a RawValue>,
     #[serde(borrow)]
-    match_columns: Option<&'a serde_json::value::RawValue>,
+    match_columns: Option<&'a RawValue>,
     #[serde(borrow)]
-    shape: Option<&'a serde_json::value::RawValue>,
+    shape: Option<&'a RawValue>,
     #[serde(borrow, default)]
-    rows: Option<Vec<&'a serde_json::value::RawValue>>,
+    rows: Option<Vec<&'a RawValue>>,
     #[serde(borrow, default)]
-    matches: Option<Vec<&'a serde_json::value::RawValue>>,
+    matches: Option<Vec<&'a RawValue>>,
     #[serde(borrow, default)]
-    identities: Option<&'a serde_json::value::RawValue>,
+    identities: Option<&'a RawValue>,
     #[serde(borrow)]
-    output_metadata: Option<&'a serde_json::value::RawValue>,
+    output_metadata: Option<&'a RawValue>,
     #[serde(borrow)]
-    incomplete: Option<&'a serde_json::value::RawValue>,
-}
-
-/// One stored row of a saved result: its unit row's identity, when the
-/// result keeps one, and its values, both as JSON text.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SavedRow {
-    pub(crate) identity: Option<String>,
-    pub(crate) values: String,
+    incomplete: Option<&'a RawValue>,
 }
 
 /// A reply body taken apart into what `saved_result` and
 /// `saved_result_row` store.
 #[derive(Debug)]
-pub(crate) struct SavedParts {
+pub(crate) struct SavedParts<'a> {
     pub(crate) source: polylogue_query::SavedResultSource,
-    pub(crate) rows: Vec<SavedRow>,
-    pub(crate) matches: Vec<SavedRow>,
+    pub(crate) rows: Vec<&'a RawValue>,
+    pub(crate) matches: Vec<&'a RawValue>,
+    pub(crate) identities: Option<Vec<&'a RawValue>>,
     /// What the reply said it was missing, JSON (`[]` when complete).
-    pub(crate) coverage: String,
+    pub(crate) coverage: &'a str,
 }
 
 /// The one decoder of a saved result's reply body (`Save.rows_json`), shared
 /// by the writers, which refuse a body it cannot read and store the parts it
 /// returns, and by every check of a recorded Save.
-pub(crate) fn decode_saved_result_body(id: &str, body: &str) -> crate::Result<SavedParts> {
+pub(crate) fn decode_saved_result_body<'a>(
+    id: &str,
+    body: &'a str,
+) -> crate::Result<SavedParts<'a>> {
     let damaged = |field: &str, message: &dyn std::fmt::Display| {
         StoreError::from(polylogue_model::Reason::BadSavedResult {
             id: id.to_owned(),
@@ -1276,8 +1306,8 @@ pub(crate) fn decode_saved_result_body(id: &str, body: &str) -> crate::Result<Sa
     let parts = <SavedResultBody<'_> as serde::Deserialize>::deserialize(&mut parser)
         .and_then(|parts| parser.end().map(|()| parts))
         .map_err(|error| damaged("rows_json", &error))?;
-    fn part<T: serde::de::DeserializeOwned>(
-        value: Option<&serde_json::value::RawValue>,
+    fn part<'de, T: serde::Deserialize<'de>>(
+        value: Option<&'de RawValue>,
     ) -> Result<Option<T>, serde_json::Error> {
         value
             .map(|value| serde_json::from_str(value.get()))
@@ -1297,13 +1327,8 @@ pub(crate) fn decode_saved_result_body(id: &str, body: &str) -> crate::Result<Sa
     let rows = parts
         .rows
         .ok_or(polylogue_model::Reason::SavedRowsMissing {})?;
-    let identities: Option<Vec<&serde_json::value::RawValue>> = match parts.identities {
-        Some(identities) => Some(
-            serde_json::from_str(identities.get())
-                .map_err(|error| damaged("identities", &error))?,
-        ),
-        None => None,
-    };
+    let identities: Option<Vec<&RawValue>> =
+        part(parts.identities).map_err(|error| damaged("identities", &error))?;
     let row_identity = matches!(shape, Some(polylogue_query::Shape::Rows)) && identities.is_some();
     let identities = identities.filter(|_| row_identity);
     if let Some(identities) = &identities
@@ -1317,29 +1342,11 @@ pub(crate) fn decode_saved_result_body(id: &str, body: &str) -> crate::Result<Sa
     let output_metadata = part(parts.output_metadata)
         .map_err(|error| damaged("output_metadata", &error))?
         .unwrap_or_default();
-    let coverage = parts
-        .incomplete
-        .map_or_else(|| "[]".to_owned(), |value| value.get().to_owned());
-    let stored = |row: &serde_json::value::RawValue,
-                  identity: Option<&serde_json::value::RawValue>| {
-        SavedRow {
-            identity: identity.map(|identity| identity.get().to_owned()),
-            values: row.get().to_owned(),
-        }
-    };
     Ok(SavedParts {
-        rows: rows
-            .iter()
-            .enumerate()
-            .map(|(n, row)| stored(row, identities.as_ref().map(|all| all[n])))
-            .collect(),
-        matches: parts
-            .matches
-            .unwrap_or_default()
-            .into_iter()
-            .map(|row| stored(row, None))
-            .collect(),
-        coverage,
+        rows,
+        matches: parts.matches.unwrap_or_default(),
+        identities,
+        coverage: parts.incomplete.map_or("[]", |value| value.get()),
         source: polylogue_query::SavedResultSource {
             output_metadata,
             shape,
@@ -1358,16 +1365,6 @@ impl Drop for VisitGuard<'_> {
     fn drop(&mut self) {
         self.cell.set(self.previous);
     }
-}
-pub fn values(params: &[Param]) -> Vec<SqlValue> {
-    params
-        .iter()
-        .map(|p| match p {
-            Param::Int(n) => SqlValue::Int(*n),
-            Param::Real(n) => SqlValue::Real(*n),
-            Param::Text(s) => SqlValue::Text(s.clone()),
-        })
-        .collect()
 }
 pub fn sql_value(value: &Value) -> SqlValue {
     match value {

@@ -54,7 +54,9 @@ pub struct Encoder<'a, W: Write> {
     options: EncodeOptions<'a>,
     first: bool,
     messages: crate::csv::Messages,
+    export: html::Export,
     citations: u64,
+    cited_message: Option<polylogue_model::MessageId>,
     /// Clock times print in this zone; UTC when the header names none.
     zone: jiff::tz::TimeZone,
     days: Days,
@@ -62,8 +64,34 @@ pub struct Encoder<'a, W: Write> {
     working_copy: bool,
 }
 impl<'a, W: Write> Encoder<'a, W> {
+    /// A ready call as the command the reader runs.
     fn call_text(&self, call: &ReadyCall) -> io::Result<String> {
-        follow_up_text(self.options, call)
+        let commands = self.options.commands.ok_or_else(|| {
+            io::Error::other("rendering a ready call requires operation declarations")
+        })?;
+        crate::commands::follow_up(commands, self.options.via, &call.request)
+            .map_err(io::Error::other)
+    }
+
+    fn fragment(
+        format: Format,
+        options: EncodeOptions<'a>,
+        zone: jiff::tz::TimeZone,
+        out: W,
+    ) -> Self {
+        Self {
+            out,
+            format,
+            options,
+            first: true,
+            messages: Default::default(),
+            export: Default::default(),
+            citations: 0,
+            cited_message: None,
+            zone,
+            days: Days::default(),
+            working_copy: false,
+        }
     }
 
     pub fn new(
@@ -72,22 +100,16 @@ impl<'a, W: Write> Encoder<'a, W> {
         options: EncodeOptions<'a>,
         out: W,
     ) -> io::Result<Self> {
-        let mut encoder = Self {
-            out,
-            format,
-            options,
-            first: true,
-            messages: Default::default(),
-            citations: 0,
-            zone: header_zone(header),
-            days: Days::default(),
-            // Model-facing reads keep the archive notice and the reading
-            // form; a working copy is the file and nothing else.
-            working_copy: format == Format::Markdown
-                && header.view == polylogue_model::read::View::Transcript
-                && !options.model_facing
-                && matches!(&header.kind, HeaderKind::Record { record_type } if record_type == "page"),
-        };
+        let mut encoder = Self::fragment(format, options, header_zone(header), out);
+        if format == Format::Html && options.standalone_html {
+            encoder.export = html::Export::from_header(header);
+        }
+        // Model-facing reads keep the archive notice and the reading
+        // form; a working copy is the file and nothing else.
+        encoder.working_copy = format == Format::Markdown
+            && header.view == polylogue_model::read::View::Transcript
+            && !options.model_facing
+            && matches!(&header.kind, HeaderKind::Record { record_type } if record_type == "page");
         if encoder.working_copy {
             let figure = |name: &str| {
                 header
@@ -214,16 +236,26 @@ impl<'a, W: Write> Encoder<'a, W> {
             }
             Format::Csv => self.messages.push(&mut self.out, item)?,
             Format::Citation => {
-                if let ItemKind::Text { text } = &item.kind
+                // Repeated rows may name the same message. Its header starts
+                // a new occurrence even when the previous ID is identical.
+                if matches!(item.kind, ItemKind::MessageHeader { .. }) {
+                    self.cited_message = None;
+                } else if let ItemKind::Text { text } = &item.kind
                     && !text.is_empty()
                     && let Some(start) = item.source.text_start
                     && let (Some(message), Some(block)) = (&item.source.message, item.source.block)
                 {
-                    self.citations += 1;
-                    writeln!(
+                    if self.cited_message.as_ref() != Some(message) {
+                        if self.citations > 0 {
+                            writeln!(self.out)?;
+                        }
+                        self.citations += 1;
+                        write!(self.out, "[^{}]:", self.citations)?;
+                        self.cited_message = Some(message.clone());
+                    }
+                    write!(
                         self.out,
-                        "[^{}]: {} <span:block:{message}#{block}#b={start}-{}> b3:{}",
-                        self.citations,
+                        " {} <span:block:{message}#{block}#b={start}-{}> b3:{}",
                         serde_json::to_string(text)?,
                         start + text.len() as u64,
                         polylogue_model::BlobHash::of(text.as_bytes())
@@ -243,7 +275,8 @@ impl<'a, W: Write> Encoder<'a, W> {
                 write!(
                     self.out,
                     "{}",
-                    html::item(item, &self.zone, self.options.commands,)
+                    self.export
+                        .item(item, &self.zone, self.options.commands,)
                         .map_err(io::Error::other)?
                         .into_string()
                 )?;
@@ -273,6 +306,7 @@ impl<'a, W: Write> Encoder<'a, W> {
                 self.out.write_all(b"}\n")
             }
             Format::Csv => self.messages.finish(&mut self.out),
+            Format::Citation if self.citations > 0 => writeln!(self.out),
             Format::Citation => Ok(()),
             Format::Jsonl => {
                 json(&mut self.out, &ReadPart::Footer(Box::new(footer.clone())))?;
@@ -282,9 +316,16 @@ impl<'a, W: Write> Encoder<'a, W> {
                 write!(
                     self.out,
                     "{}",
-                    html::cited_and_linked(false, footer, self.options.commands)
-                        .map_err(io::Error::other)?
-                        .into_string()
+                    html::cited_and_linked(
+                        footer,
+                        &html::Rendering {
+                            zone: &self.zone,
+                            commands: self.options.commands,
+                            export: Some(&self.export),
+                        }
+                    )
+                    .map_err(io::Error::other)?
+                    .into_string()
                 )?;
                 self.out.write_all(b"</article>")?;
                 if self.options.standalone_html {
@@ -748,13 +789,6 @@ impl<'a, W: Write> Encoder<'a, W> {
         Ok(())
     }
 }
-/// A ready call as the command the reader runs.
-fn follow_up_text(options: EncodeOptions<'_>, call: &ReadyCall) -> io::Result<String> {
-    let commands = options.commands.ok_or_else(|| {
-        io::Error::other("rendering a ready call requires operation declarations")
-    })?;
-    crate::commands::follow_up(commands, options.via, &call.request).map_err(io::Error::other)
-}
 fn git_observation(observation: &polylogue_model::read::GitObservation) -> String {
     use polylogue_model::read::GitObservation::*;
     match observation {
@@ -824,7 +858,7 @@ pub(crate) fn trace_lines(card: &polylogue_model::read::TraceCard) -> Vec<String
                 text
             }
             TraceStep::MatchingWrite {call,result,session,written_by,path,line,line_hash,patch_hash} => format!("Matching write {call} in {session} ({written_by}), result {result}, {path} line {line}, line hash {line_hash}, patch hash {patch_hash} (origin unknown)"),
-            TraceStep::Occurrence {span,at_ms} => format!("Same text at {span}, recorded time {} (copy direction unknown)",at_ms.map_or_else(||"unknown".into(),|t|format!("{t} ms"))),
+            TraceStep::Occurrence {span,body_hash,at_ms} => format!("Same text (b3:{body_hash}) at {span}, recorded time {} (copy direction unknown)",at_ms.map_or_else(||"unknown".into(),|t|format!("{t} ms"))),
             TraceStep::FileRead {path,commit,line} => format!("Read {path} line {line} at commit {commit}"),
             TraceStep::Record{reference}=>format!("Record: {reference}"),
             TraceStep::InputRecord {
@@ -852,9 +886,6 @@ pub(crate) fn trace_lines(card: &polylogue_model::read::TraceCard) -> Vec<String
             TraceStep::ReaderVersion{parse_version,status,parsed_upto}=>format!("Reader checkpoint: {parse_version}, {status}, parsed through byte {parsed_upto}"),
             TraceStep::Unavailable{reason}=>format!("Unavailable: {reason}"),
         });
-    }
-    for missing in &card.missing {
-        lines.push(format!("{missing}: not built yet"));
     }
     lines
 }
@@ -1018,6 +1049,21 @@ pub fn encode_document(
     out: &mut dyn Write,
 ) -> io::Result<()> {
     let mut encoder = Encoder::new(&document.header, format, options, out)?;
+    if format == Format::Html && options.standalone_html {
+        encoder.export = html::Export::sessions(document.items.iter().filter_map(|item| {
+            if let ItemKind::Card { card } = &item.kind
+                && let Card::Session {
+                    session,
+                    open: None,
+                    ..
+                } = card.as_ref()
+            {
+                Some(&session.id)
+            } else {
+                None
+            }
+        }));
+    }
     for item in &document.items {
         encoder.push(item)?;
     }
@@ -1318,10 +1364,10 @@ pub(crate) fn attachment_line(
         attachment.name.as_deref().unwrap_or("unnamed attachment"),
         attachment_details(attachment)
     );
-    attachment_notes(supplied_by, availability, |note| {
+    for note in attachment_notes(supplied_by, availability) {
         line.push_str(" · ");
         line.push_str(&note);
-    });
+    }
     line
 }
 
@@ -1329,14 +1375,15 @@ pub(crate) fn attachment_line(
 pub(crate) fn attachment_notes(
     supplied_by: &ValueState<String>,
     availability: &ValueState<String>,
-    mut note: impl FnMut(String),
-) {
-    if let Some(supplier) = supplied_by.value() {
-        note(format!("supplied by {supplier}"));
-    }
-    if availability.value().is_none_or(|state| state != "present") {
-        note(value_text(availability));
-    }
+) -> impl Iterator<Item = String> {
+    let supplier = supplied_by
+        .value()
+        .map(|name| format!("supplied by {name}"));
+    let status = availability
+        .value()
+        .is_none_or(|state| state != "present")
+        .then(|| value_text(availability));
+    supplier.into_iter().chain(status)
 }
 
 /// `media type, size` of an attachment, each `unknown` when not recorded.

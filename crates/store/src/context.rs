@@ -102,7 +102,7 @@ pub struct StartedSession {
 }
 
 /// A delivery as stored, without its text.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeliveryRow {
     pub id: String,
     pub event: polylogue_model::DeliveryEvent,
@@ -123,8 +123,7 @@ pub struct DeliveryRow {
 
 /// What a session left open: what a resumable session is ranked
 /// on, rather than how its text ended.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OpenItems {
     /// The last message was a person's prompt with no answer after it.
     pub unanswered_prompt: bool,
@@ -201,7 +200,7 @@ const RECENT_FILES: usize = 4;
 
 /// What a session did, for briefs: the outcome a brief reports, rather than
 /// its title. Composed when read, from the session's rows.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionSummary {
     /// The last model message with nonblank text, and its citation.
     pub last_answer: Option<LastAnswer>,
@@ -221,7 +220,7 @@ pub struct SessionSummary {
     pub failed_calls: Vec<(polylogue_model::Reference, String)>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LastAnswer {
     pub message: polylogue_model::MessageId,
     pub text: String,
@@ -516,6 +515,7 @@ impl Reader<'_> {
     }
 
     /// Deliveries prepared for a session, newest first.
+    #[cfg(any(test, feature = "fixture"))]
     pub fn deliveries_to(&self, session: &str) -> Result<Vec<DeliveryRow>> {
         self.deliveries("WHERE d.recipient_id = ?1", session)
     }

@@ -110,7 +110,7 @@ pub struct Root {
     pub status: Accessibility,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// The origins of discovered files that were recorded by the walk.
+    /// The configured and observed origins in this area.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub origins: Vec<String>,
     pub collected: u64,
@@ -131,7 +131,7 @@ impl Root {
     ) -> Self {
         let path = String::from_utf8_lossy(&root.path_bytes).into_owned();
         let subject = format!("source root {path}");
-        let mut origins = BTreeSet::new();
+        let mut origins = root.origins.iter().cloned().collect::<BTreeSet<_>>();
         let (mut collected, mut ignored, mut declined, mut unrecognized) = (0, 0, 0, 0);
         for entry in &root.entries {
             match entry.class {
@@ -148,7 +148,8 @@ impl Root {
             error: errors
                 .iter()
                 .find(|error| error.subject == subject)
-                .map(ToString::to_string),
+                .map(ToString::to_string)
+                .or_else(|| (!root.watch_errors.is_empty()).then(|| root.watch_errors.join(", "))),
             path,
             path_bytes: std::str::from_utf8(&root.path_bytes)
                 .is_err()

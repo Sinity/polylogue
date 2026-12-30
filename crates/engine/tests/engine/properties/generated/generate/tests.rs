@@ -215,6 +215,9 @@ fn schedule_cases(files: &[File], schedule: &Schedule) -> BTreeSet<&'static str>
             | ScheduleStep::NewIndexKilledAt { .. }
             | ScheduleStep::ImportKilledAt { .. }
             | ScheduleStep::Shows { .. }
+            | ScheduleStep::Waiting { .. }
+            | ScheduleStep::SeedVectors
+            | ScheduleStep::CheckVectors
             | ScheduleStep::HeldAt { .. }
             | ScheduleStep::Author { .. }
             | ScheduleStep::LeaveArchive

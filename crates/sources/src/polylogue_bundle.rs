@@ -1,12 +1,13 @@
 //! Current bundle records, framed one record at a time.
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("polylogue-bundle", 4);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("polylogue-bundle", 5);
 /// The bundle record format, versioned where the model defines it.
 pub const FORMAT: crate::origin::ParserPart =
     crate::origin::ParserPart::new("bundle-format", polylogue_model::bundle::VERSION);
 
 pub const ORIGIN: &str = "polylogue-bundle";
+mod archived;
 use crate::RecordOutcome;
 use crate::document::Sink;
 use crate::export::{ExportParser, ExportState, ItemSink, ScanError, ScanStats};
@@ -22,11 +23,19 @@ use std::path::Path;
 /// Only one record is buffered; the manifest and inventory are validated by ingress.
 pub fn visit(
     reader: &mut dyn std::io::BufRead,
+    accept: impl FnMut(Range<u64>, Record, &[u8]) -> Result<(), String>,
+) -> Result<ScanStats, ScanError> {
+    visit_records(reader, |bytes| serde_json::from_slice(bytes), accept)
+}
+
+fn visit_records(
+    reader: &mut dyn std::io::BufRead,
+    mut decode: impl FnMut(&[u8]) -> Result<Record, serde_json::Error>,
     mut accept: impl FnMut(Range<u64>, Record, &[u8]) -> Result<(), String>,
 ) -> Result<ScanStats, ScanError> {
     let mut malformed = None;
     crate::export::scan_array_or_values(reader, |range, raw| {
-        let decoded = serde_json::from_slice::<Record>(raw.get().as_bytes())
+        let decoded = decode(raw.get().as_bytes())
             .map_err(ScanError::json)
             .and_then(|record| {
                 record.validate().map_err(ScanError::malformed)?;
@@ -171,7 +180,29 @@ impl ExportParser for Bundle {
         reader: &mut dyn crate::export::Input,
         item: &mut dyn ItemSink,
     ) -> Result<ScanStats, ScanError> {
-        visit(reader, |range, record, raw| {
+        // An archive can hold a bundle of annotations written before
+        // selections had types. Its header is read as today's.
+        let mut first = true;
+        let mut archived = None;
+        let decode = |bytes: &[u8]| {
+            use serde::de::Error as _;
+            let decoded = serde_json::from_slice(bytes);
+            if std::mem::take(&mut first) {
+                return decoded.or_else(|error| {
+                    let manifest = archived::convert(bytes).ok_or(error)?;
+                    archived = Some(manifest.counts.annotations);
+                    Ok(Record::Manifest(Box::new(manifest)))
+                });
+            }
+            match decoded {
+                Ok(Record::Annotation(_)) | Err(_) => decoded,
+                Ok(_) if archived.is_some() => Err(serde_json::Error::custom(
+                    "expected only archived annotations",
+                )),
+                Ok(_) => decoded,
+            }
+        };
+        let stats = visit_records(reader, decode, |range, record, raw| {
             let mut order = Vec::new();
             if matches!(record, Record::Manifest(_)) {
                 order.push(0);
@@ -191,7 +222,11 @@ impl ExportParser for Bundle {
                 },
                 raw,
             )
-        })
+        })?;
+        if archived.is_some_and(|count| stats.elements - 1 != count) {
+            return Err(ScanError::malformed("archived annotation count mismatch"));
+        }
+        Ok(stats)
     }
     fn begin(&mut self, _: u64, _: Option<&[u8]>) -> Result<Option<ParseStep>, String> {
         Ok(None)
@@ -202,7 +237,7 @@ impl ExportParser for Bundle {
         sink: &mut Sink<'_>,
         _: &mut dyn ExportState,
     ) -> Result<(), String> {
-        let record = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+        let record = archived::decode(bytes).map_err(|error| error.to_string())?;
         let kind = match record {
             Record::Manifest(_) => "manifest",
             Record::Session(record) => {

@@ -486,7 +486,7 @@ pub(crate) fn seen_by(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<Stri
     let end = x.time(c)?.end_ms()?;
     let a = &x.scope.a;
     let cutoff = match x.unit {
-        Unit::Messages | Unit::Blocks | Unit::ToolCalls => {
+        Unit::Messages | Unit::Blocks | Unit::Attachments | Unit::ToolCalls => {
             format!("{} < {end}", fields::first_seen_of(&a.m))
         }
         Unit::Events => format!("{} < {end}", fields::event_first_seen(a)),
@@ -806,7 +806,7 @@ fn forge_link(
         ));
     };
     let s = x.s();
-    let n = c.bind(Param::Int(number));
+    let n = c.bind(SqlValue::Int(number));
     Ok(match repo {
         Some(repo) => {
             let p = c.text_param(&repo.to_lowercase());

@@ -1,6 +1,7 @@
 use super::*;
 use crate::Engine;
 use polylogue_testkit::{ClaudeHome, claude_user};
+use std::collections::BTreeMap;
 use std::time::{Duration, UNIX_EPOCH};
 
 impl Engine {
@@ -289,7 +290,6 @@ fn publication_holds_input_without_holding_pool_and_coalesces_reconsideration() 
     assert!(report.errors.is_empty(), "{report:?}");
     assert_eq!(home.texts("leased"), ["once"]);
     assert_eq!(engine.catch_up.waits_longest(), None);
-    assert!(engine.catch_up.longest_ended.is_some());
 }
 
 #[cfg(feature = "faults")]
@@ -469,10 +469,11 @@ fn a_wanted_session_goes_first_and_the_end_of_the_list_has_its_share() {
         let reader = catch.reads.reader().unwrap();
         crate::want::missing(&reader, &session).unwrap()
     };
+    let files: Vec<String> = files.into_keys().collect();
     assert_eq!(files.len(), 1);
     let mut sent = Vec::new();
-    let want = wants.ask(&session, files.clone(), |message| sent.push(message));
-    let again = wants.ask(&session, files, |_| panic!("one request for both"));
+    let want = wants.ask(files.clone(), |message| sent.push(message));
+    let again = wants.ask(files, |_| panic!("one request for both"));
     assert!(Arc::ptr_eq(&want, &again));
     let [
         crate::LoopMsg::Wanted {
@@ -513,37 +514,50 @@ fn a_wait_counts_from_its_beginning_until_the_rows_are_read() {
         .input_id
         .clone();
     let catch = &mut engine.catch_up;
-    assert_eq!(catch.waits(0), ParseWaits::default());
+    assert_eq!(catch.parse_wait(0), None);
     catch.walk_again();
     catch.begin_walk().unwrap();
-    let (since, waited_as) = catch.waits_longest().unwrap();
-    assert_eq!(waited_as, WaitedAs::Backlog);
+    let (since, reason) = catch.waits_longest().unwrap();
+    assert_eq!(reason, "backlog");
     catch.read_listed(1, &mut engine.phases);
     catch.read_set_aside().unwrap();
-    assert_eq!(catch.waits_longest(), Some((since, WaitedAs::Backlog)));
+    assert_eq!(catch.waits_longest(), Some((since, "backlog")));
 
-    // A parse that began and did not finish.
-    let work = catch.inputs.get_mut(&input).unwrap();
-    work.parsing = work.since.take().map(|since| (since, COMMITTED));
-    assert_eq!(catch.waits_longest(), Some((since, WaitedAs::New)));
-    catch.parse_again(input.clone(), COMMITTED);
+    catch.judge([input.clone()]);
     catch.read_set_aside().unwrap();
-    assert_eq!(catch.waits_longest(), Some((since, WaitedAs::New)));
-
+    assert_eq!(catch.waits_longest(), Some((since, "new")));
     catch.read_later(input, Found::Wanted(1));
     catch.read_set_aside().unwrap();
-    assert_eq!(catch.waits_longest(), Some((since, WaitedAs::Reader)));
-    let told = catch.waits(1_000_000_000_000);
-    assert_eq!(told.waiting.unwrap().until, None);
-    assert_eq!(told.longest_ended, None);
+    catch.dispatch(&engine.pool).unwrap();
+    assert!(!catch.quiet());
+    assert!(catch.ready.is_empty());
+    assert_eq!(catch.waits_longest(), Some((since, "reader")));
+    assert_eq!(
+        catch.parse_wait(1_000_000_000_000).unwrap().reason,
+        "reader"
+    );
 
-    engine.run_until_idle().unwrap();
+    let before = since.elapsed().as_millis();
+    let report = engine.run_until_idle().unwrap();
+    let after = since.elapsed().as_millis();
+    assert!((before..=after).contains(&u128::from(report.max_parse_wait_ms.unwrap())));
+    assert_eq!(report.max_parse_wait_reason.as_deref(), Some("reader"));
     assert_eq!(home.texts("waits"), ["once"]);
-    assert_eq!(engine.catch_up.waits_longest(), None);
-    let ended = engine.catch_up.waits(1_000_000_000_000).longest_ended;
-    let ended = ended.expect("a wait that ended");
-    assert_eq!(ended.waited_as, WaitedAs::Reader);
-    assert!(ended.until.unwrap() >= ended.since);
+    assert_eq!(engine.catch_up.parse_wait(1_000_000_000_000), None);
+}
+
+#[test]
+fn the_longest_completed_wait_keeps_its_reason_across_idle_reports() {
+    let mut total = Report::default();
+    for (ms, reason) in [(0, "reader"), (8, "backlog"), (3, "new"), (8, "reader")] {
+        total.add(Report {
+            max_parse_wait_ms: Some(ms),
+            max_parse_wait_reason: Some(reason.into()),
+            ..Report::default()
+        });
+    }
+    assert_eq!(total.max_parse_wait_ms, Some(8));
+    assert_eq!(total.max_parse_wait_reason.as_deref(), Some("backlog"));
 }
 
 /// Of the list, an index that another one replaces parses only its share
@@ -620,4 +634,30 @@ fn an_append_during_decoding_reads_each_record_once() {
         report.bytes_read,
         std::fs::metadata(home.file("growing.jsonl")).unwrap().len()
     );
+}
+
+#[test]
+fn a_known_transcript_brings_forward_an_append_under_an_unrelated_filename() {
+    let home = ClaudeHome::new();
+    let (mut engine, _lock) = crate::import::tests::engine_with_workers(&home, 1 << 20, 2);
+    home.append("opaque.jsonl", &claude_user("first", "actual", "before"));
+    engine.run_until_idle().unwrap();
+    home.append("opaque.jsonl", &claude_user("second", "actual", "after"));
+    engine.capture_line(&home, "unrelated", "another", 100);
+    let id = polylogue_model::SessionId::parse("claude-code:actual").unwrap();
+    let pending = |engine: &Engine| {
+        let reader = engine.catch_up.reads.reader().unwrap();
+        crate::want::missing(&reader, &id).unwrap()
+    };
+    assert_eq!(
+        pending(&engine),
+        BTreeMap::from([(
+            engine.capture.locations[&home.file("opaque.jsonl")]
+                .input_id
+                .clone(),
+            true
+        )])
+    );
+    engine.run_until_idle().unwrap();
+    assert!(pending(&engine).is_empty());
 }

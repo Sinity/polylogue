@@ -7,23 +7,21 @@ fn claude_code_harness() -> crate::hook::Harness {
     crate::hook::Harness::ClaudeCode
 }
 
-#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Daemon {
-    /// Stop once the loop has no work and print its summary. With --no-sources, prepare the index offline unless selecting a prepared index
+    /// Stop once the loop has no work and print its summary. With --no-sources, accept no requests
     #[serde(default)]
     pub until_idle: bool,
     /// Read no root locations, spools, tool databases or collectors: parse and derive only what the archive stores, and import what is given
     #[serde(default)]
     pub no_sources: bool,
-    /// Select this prepared index directory inside the archive's index directory
-    pub prepared_index: Option<String>,
     /// Stop once no client has the corpus in use: how a client starts its daemon
     #[serde(default)]
     #[schemars(extend("unlisted" = true))]
     pub until_unused: bool,
 }
-#[derive(Serialize, Deserialize, JsonSchema)]
+#[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SchemaDiff {
     /// Earlier schema JSON file
@@ -32,6 +30,15 @@ pub struct SchemaDiff {
     /// Later schema JSON file
     #[schemars(extend("argument_form" = "positional"))]
     pub after: String,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Verify {
+    /// Home of the restored archive, containing archive/
+    #[schemars(extend("argument_form" = "positional"))]
+    pub root: String,
+    /// Earlier stopped home whose archive rows must still be present
+    pub against: Option<String>,
 }
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -47,7 +54,7 @@ pub struct Tour {
     #[schemars(extend("argument_form" = "positional"))]
     pub directory: String,
 }
-#[derive(Serialize, Deserialize, JsonSchema)]
+#[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Install {
     /// The harness, browser, shell or account to install into
@@ -59,6 +66,8 @@ pub struct Install {
     /// Print what would be written
     #[serde(default)]
     pub dry_run: bool,
+    /// Preview hooks for this harness version without running the harness (requires --dry-run)
+    pub harness_version: Option<String>,
     /// Add the MCP guidance to Claude Code, Codex or Gemini CLI global instructions
     #[serde(default)]
     pub instructions: bool,
@@ -80,14 +89,14 @@ pub struct Hook {
     #[serde(default = "claude_code_harness")]
     pub harness: crate::hook::Harness,
 }
-#[derive(Serialize, Deserialize, JsonSchema)]
+#[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum HostHarness {
     ClaudeCode,
     GeminiCli,
     Hermes,
 }
-#[derive(Serialize, Deserialize, JsonSchema)]
+#[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Host {
     /// The harness to run

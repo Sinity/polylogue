@@ -1,6 +1,6 @@
 //! Coverage of the hooks the harness installer declares, in the chosen sessions.
 use super::Selection;
-use crate::{Reader, Result};
+use crate::{Reader, Result, SqlValue};
 use polylogue_model::live::{HOOK_PREFIX, channel::HARNESSES};
 use std::collections::BTreeMap;
 
@@ -29,9 +29,9 @@ pub fn hooks(reader: &Reader<'_>, selection: &Selection, now: i64) -> Result<Hoo
     let mut totals = BTreeMap::new();
     let (condition, mut params) = selection.member_condition("s.pk")?;
     let n = params.len();
-    params.push(HOOK_PREFIX.to_owned().into());
-    params.push(since.into());
-    params.push(now.into());
+    params.to_mut().push(SqlValue::Text(HOOK_PREFIX.to_owned()));
+    params.to_mut().push(SqlValue::Int(since));
+    params.to_mut().push(SqlValue::Int(now));
     let sql=format!("WITH chosen AS (SELECT s.pk,s.origin FROM session s WHERE {condition})
         SELECT origin,NULL,count(*),0,NULL,0 FROM chosen GROUP BY origin
         UNION ALL
@@ -41,7 +41,7 @@ pub fn hooks(reader: &Reader<'_>, selection: &Selection, now: i64) -> Result<Hoo
         WHERE substr(e.kind,1,length(?{prefix}))=?{prefix}
         GROUP BY s.origin,e.kind",prefix=n+1,start=n+2,end=n+3);
     let mut statement = reader.conn()?.prepare(&sql)?;
-    let mut rows = statement.query(rusqlite::params_from_iter(params))?;
+    let mut rows = statement.query(rusqlite::params_from_iter(params.iter()))?;
     while let Some(row) = rows.next()? {
         let harness: String = row.get(0)?;
         if let Some(event) = row.get::<_, Option<String>>(1)? {

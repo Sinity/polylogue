@@ -187,10 +187,6 @@ fn trace_preserves_missing_range_and_checks_block_span_and_call_identity() {
             .any(|step| matches!(step, TraceStep::ReaderVersion { .. }))
     );
     assert!(card.chain.iter().any(|step| matches!(step,TraceStep::Unavailable{reason} if reason=="reader version is unavailable for input-trace chain 1")));
-    assert_eq!(
-        card.missing,
-        ["quote origins", "paste origins", "file-line lineage"]
-    );
 }
 
 /// Two tool calls that share a session and call ID are refused as ambiguous,
@@ -469,7 +465,7 @@ fn trace_quote_of_earlier_message_checks_original_bytes() {
         .chain
         .iter()
         .filter_map(|step| match step {
-            TraceStep::Occurrence { span, at_ms } => Some((span.to_string(), *at_ms)),
+            TraceStep::Occurrence { span, at_ms, .. } => Some((span.to_string(), *at_ms)),
             _ => None,
         })
         .collect();
@@ -544,6 +540,10 @@ fn trace_distinguishes_queue_from_writers_and_partial_staging() {
     );
     let pool = archive.reads().unwrap();
     let reader = pool.reader().unwrap();
+    assert!(matches!(
+        reader.file_line_trace("/shared/src/lib.rs", None, 2),
+        Err(StoreError::Ambiguous { candidates, .. }) if candidates.len() == 3
+    ));
     let file = reader
         .file_line_trace("src/lib.rs", Some(revision), 2)
         .unwrap()
@@ -674,7 +674,29 @@ fn trace_edit_counts_only_added_lines_and_separates_directory_mentions() {
     *data = Some(
         serde_json::json!({"structuredPatch":[{"newStart":1,"lines":[" common","-old","+new"]}]}),
     );
-    archive.write("edit", messages);
+    let mut previous = crate::fixture::writer::call(
+        "edit",
+        0,
+        -1,
+        "Write",
+        None,
+        serde_json::Value::Null,
+        Ok("done"),
+    );
+    let Block::ToolCall {
+        action,
+        path,
+        written_text,
+        ..
+    } = &mut previous[0].blocks[0]
+    else {
+        panic!()
+    };
+    *action = ToolAction::FileWrite;
+    *path = Some("/tree/project/file".into());
+    *written_text = Some("before\nold\n".into());
+    previous.extend(messages);
+    archive.write("edit", previous);
     archive.write(
         "look",
         bash(
@@ -697,10 +719,25 @@ fn trace_edit_counts_only_added_lines_and_separates_directory_mentions() {
             line == 2
         );
     }
+    let last = reader
+        .file_line_trace("/tree/project/file", None, 2)
+        .unwrap()
+        .unwrap();
     let edit = reader
         .record_chain(&Reference::parse("tool:claude-code:edit#t1").unwrap())
         .unwrap()
-        .unwrap();
+        .expect("recorded edit call");
+    assert!(
+        edit.chain
+            .iter()
+            .any(|e| matches!(e, TraceStep::Invocation { call, .. } if call == &last.item))
+    );
+    assert!(
+        reader
+            .file_line_trace("/tree/project/file", Some(&"b".repeat(40)), 2)
+            .unwrap()
+            .is_none()
+    );
     assert!(edit.chain.iter().any(
         |s| matches!(s,TraceStep::Directory{path,repository:None,..} if path=="/tree/project")
     ));
@@ -779,4 +816,44 @@ fn trace_git_selection_index_transformation_and_remote_are_independent() {
     );
     assert!(trace(16, &create, "deadbee", true).is_none());
     assert!(trace(17, &create.replace(&a, "HEAD"), &b, true).is_none());
+}
+
+#[test]
+fn quote_inside_words_finds_repeated_original_byte_ranges() {
+    let mut archive = WriterArchive::new();
+    archive.write("earlier", prose("earlier", 1, 100, "ab cd ef ab cd ef"));
+    archive.write("later", prose("later", 1, 200, "b cd e"));
+    let pool = archive.reads().unwrap();
+    let trace = pool
+        .reader()
+        .unwrap()
+        .record_chain(&Reference::parse("span:message:claude-code:later-p1#b=0-6").unwrap())
+        .unwrap()
+        .unwrap();
+    let ranges: Vec<_> = trace
+        .chain
+        .iter()
+        .filter_map(|step| match step {
+            TraceStep::Occurrence {
+                span: Reference::Span { start, end, .. },
+                ..
+            } => Some((*start, *end)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ranges, [(1, 7), (10, 16)]);
+}
+
+#[test]
+fn file_trace_refuses_conflicting_observations_of_one_revision() {
+    let mut archive = WriterArchive::new();
+    let command = "git show 0123456789abcdef0123456789abcdef01234567:src/lib.rs";
+    for (n, content) in [(1, "one\n"), (2, "other\n")] {
+        archive.write("trace", bash("trace", n, n as i64, command, true, content));
+    }
+    let pool = archive.reads().unwrap();
+    assert!(
+        matches!(pool.reader().unwrap().file_line_trace("src/lib.rs",None,1),
+        Err(StoreError::ReferenceUnavailable{reason,..}) if reason.contains("disagree"))
+    );
 }

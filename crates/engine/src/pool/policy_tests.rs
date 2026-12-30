@@ -149,8 +149,8 @@ struct Waited {
     older: Option<usize>,
     /// Parts of other tasks begun since it could run.
     parts: u32,
-    /// Tasks that rank after it begun since it could run.
-    lower: u32,
+    /// A bit for each of the last five choices, set for a lower rank.
+    lower: u8,
 }
 
 #[derive(Clone)]
@@ -169,13 +169,6 @@ struct Model {
     /// By task id: what a task set aside keeps while it waits.
     aside: std::collections::HashMap<usize, u64>,
     log: Vec<Logged>,
-}
-
-/// The most parts of other tasks begun while a task waits and could run,
-/// before it is taken, with `older` tasks that had waited longer when it
-/// was first passed.
-fn parts_bound(older: usize) -> u32 {
-    (super::policy::PARTS_BY_RANK + 1) * (older as u32 + 1)
 }
 
 impl Model {
@@ -214,9 +207,12 @@ impl Model {
 
     /// A part of task `id` was begun: every other waiting task that could
     /// run has seen one more.
-    fn begun(&mut self, id: usize, first: bool) {
-        let waiting = self.waiting();
-        for (position, (other, runs)) in waiting.iter().enumerate() {
+    fn begun(&mut self, id: usize, waiting: &[(usize, bool)]) {
+        let mut older = [0; 2];
+        for (other, runs) in waiting {
+            let history = matches!(self.ranks[*other], Rank::Parse(Found::Listed(_)));
+            let position = older[usize::from(history)];
+            older[usize::from(history)] += 1;
             if *other == id {
                 continue;
             }
@@ -230,18 +226,18 @@ impl Model {
             let waited = self.waited[*other].get_or_insert_with(Waited::default);
             let position = *waited.older.get_or_insert(position);
             waited.parts += 1;
-            if first && self.ranks[id] > self.ranks[*other] {
-                waited.lower += 1;
-            }
+            let passed = self.ranks[id] > self.ranks[*other];
+            waited.lower = ((waited.lower << 1) | u8::from(passed)) & 0b11111;
             let (parts, lower) = (waited.parts, waited.lower);
-            if parts > parts_bound(position) {
+            // The chosen part itself must be within the bound.
+            if parts >= 5 * (position as u32 + 1) {
                 self.fail(&format!(
                     "task {other} has waited through {parts} parts of other tasks, with {position} tasks waiting longer"
                 ));
             }
-            if self.ranks[*other] == Rank::Changed && lower > 1 {
+            if self.ranks[*other] == Rank::Changed && (lower & 3 == 3 || lower.count_ones() > 2) {
                 self.fail(&format!(
-                    "{lower} tasks that rank after the changed file {other} were begun past it"
+                    "lower ranks passed changed file {other} on consecutive turns or more than twice in five"
                 ));
             }
         }
@@ -349,14 +345,16 @@ impl Model {
                 if self.held.len() >= self.workers {
                     return;
                 }
+                // Taking a task can fill the last place or use the last
+                // byte. Check who could have gone before taking it.
+                let waiting = self.waiting();
                 match self.policy.ask() {
                     Ask::Run(held) => {
                         let id = held.task.id;
-                        let first = held.task.parts_left == held.task.spec.parts();
                         self.log.push(Logged::Run(id, held.task.spec));
                         self.waited[id] = None;
                         self.aside.remove(&id);
-                        self.begun(id, first);
+                        self.begun(id, &waiting);
                         self.held.push(held);
                     }
                     Ask::Wait(why) => {
@@ -413,10 +411,14 @@ impl Model {
                 } else {
                     let spec = held.task.spec;
                     let kept = spec.kept_aside(spec.parts() - held.task.parts_left);
+                    let choice = !keeps && self.held.len() + 1 == self.workers;
+                    let waiting = choice.then(|| self.waiting());
                     match self.policy.part_ended(&mut held, bytes, kept) {
                         After::GoOn => {
                             self.log.push(Logged::GoOn(id));
-                            self.begun(id, false);
+                            if let Some(waiting) = waiting {
+                                self.begun(id, &waiting);
+                            }
                             self.held.push(held);
                         }
                         After::SetAside { keep } => {
@@ -616,6 +618,101 @@ fn long_random_schedules_keep_the_rules() {
             model.drain();
         }
     }
+}
+
+/// Keep every queue populated, even the one with absolute priority.
+/// Large documents use a different worker reservation from ordinary
+/// history, but wait their turn with it. Measure from arrival or return.
+#[test]
+fn continuous_foreground_bounds_history_and_every_other_wait() {
+    let mut policy = Policy::new(1, LIMIT);
+    let shapes = [
+        Spec::New.shape(0),
+        Spec::Live.shape(1),
+        Shape {
+            rank: Rank::Parse(Found::Wanted(2)),
+            ..Spec::Live.shape(2)
+        },
+        Spec::Changed.shape(3),
+        Spec::Walked.shape(4),
+        Spec::WalkedDocument.shape(5),
+    ];
+    for (id, shape) in shapes.into_iter().enumerate() {
+        assert!(policy.admits(shape.kind, shape.rank));
+        policy.arrive(id, shape).unwrap();
+    }
+    let mut last = [0; 6];
+    let mut longest = [0; 6];
+    let mut history = 0;
+    let mut gap = 0;
+    for part in 1..=500 {
+        let Ask::Run(held) = policy.ask() else {
+            panic!("a free worker could take any task");
+        };
+        let id = policy.ended(held);
+        if id >= 4 {
+            gap = gap.max(part - history);
+            history = part;
+        }
+        longest[id] = longest[id].max(part - last[id]);
+        last[id] = part;
+        let shape = shapes[id];
+        assert!(policy.admits(shape.kind, shape.rank));
+        policy.arrive(id, shape).unwrap();
+    }
+    eprintln!("500 dispatches, longest history gap {gap}, longest waits by task {longest:?}");
+    assert!(gap <= 5 && 500 - history < 5);
+    for (id, wait) in longest.into_iter().enumerate() {
+        let bound = if id >= 4 { 10 } else { 20 };
+        assert!(wait <= bound && 500 - last[id] < bound, "{id}: {wait}");
+    }
+}
+
+/// The newest listed files are in the pool first, and a person opens those.
+#[test]
+fn history_a_reader_asks_for_goes_before_what_was_there() {
+    let mut policy = Policy::new(1, LIMIT);
+    for id in 0..3 {
+        policy.arrive(id, Spec::Live.shape(id)).unwrap();
+    }
+    policy.arrive(3, Spec::Walked.shape(3)).unwrap();
+    policy.raise(Rank::Parse(Found::Wanted(1)), |task| *task == 3);
+    let Ask::Run(held) = policy.ask() else {
+        panic!("a free worker could take any task");
+    };
+    assert_eq!(held.task, 3);
+    policy.ended(held);
+    // A rank that goes after its own changes nothing.
+    policy.raise(Spec::Walked.shape(9).rank, |_| true);
+    assert_eq!(
+        policy.waiting_ids(|id| *id),
+        [(0, true), (1, true), (2, true)]
+    );
+}
+
+#[test]
+fn a_foreground_chain_yields_to_history_within_five_parts() {
+    let mut policy = Policy::new(1, LIMIT);
+    policy.arrive(0, Spec::Live.shape(0)).unwrap();
+    let Ask::Run(mut chain) = policy.ask() else {
+        panic!("no foreground task");
+    };
+    policy.arrive(1, Spec::Walked.shape(1)).unwrap();
+    for _ in 1..=5 {
+        match policy.part_ended(&mut chain, 1, 0) {
+            After::GoOn => continue,
+            After::SetAside { .. } => {
+                policy.put_back(chain).unwrap();
+                let Ask::Run(next) = policy.ask() else {
+                    panic!("no task after yielding");
+                };
+                assert_eq!(next.task, 1);
+                return;
+            }
+            After::Stopped => panic!("stopped without a stop"),
+        }
+    }
+    panic!("five more foreground parts passed history");
 }
 
 /// Of two waiting tasks of one rank the one begun is taken first: a chain

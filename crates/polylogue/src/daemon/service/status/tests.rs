@@ -909,19 +909,27 @@ fn status_summarizes_twenty_roots_and_details_are_explicit() {
             observed_at: polylogue_model::Timestamp::from_unix_ms(1_700_000_000_000).unwrap(),
             roots: (0..20)
                 .map(|n| RootFileCounts {
+                    origins: Vec::new(),
+                    watch_errors: Vec::new(),
                     path_bytes: format!("/home/op/root-{n}").into_bytes(),
                     status: Accessibility::Accessible,
                     entries: (0..100)
                         .map(|p| PatternFileCount {
-                            class: Classification::Collected,
+                            class: if p == 99 {
+                                Classification::Unrecognized
+                            } else {
+                                Classification::Collected
+                            },
                             pattern: format!("pattern-{p}/**"),
                             origin: (p == 0).then(|| "synthetic-origin".to_owned()),
                             reason: None,
+                            example: (p == 99).then(|| "novel.xyz".to_owned()),
                             files: 1,
                             bytes: 10,
                             newest_mtime_ms: None,
                         })
                         .collect(),
+                    unstored: 0,
                     unavailable_paths: Vec::new(),
                 })
                 .collect(),
@@ -985,7 +993,9 @@ fn status_summarizes_twenty_roots_and_details_are_explicit() {
     let compact = &value["sources"]["walks"]["machines"][0];
     assert!(value["last_report"].get("archive_write").is_none());
     assert_eq!(compact["roots"][19]["path"], "/home/op/root-19");
-    assert_eq!(compact["roots"][0]["collected"], 100);
+    assert_eq!(compact["roots"][0]["collected"], 99);
+    assert_eq!(compact["roots"][0]["unrecognized"], 1);
+    assert!(compact["roots"][0].get("entries").is_none());
     assert_eq!(
         compact["roots"][0]["origins"],
         serde_json::json!(["synthetic-origin"])
@@ -997,6 +1007,7 @@ fn status_summarizes_twenty_roots_and_details_are_explicit() {
         512
     );
     let detailed = &value["sources"]["walks"]["machines"][0];
+    assert_eq!(detailed["roots"][0]["entries"][99]["example"], "novel.xyz");
     assert_eq!(
         detailed["roots"][19]["entries"][99]["pattern"],
         "pattern-99/**"
@@ -1054,9 +1065,12 @@ fn status_names_update_errors_and_failed_snapshot_parts() {
             machine,
             observed_at: polylogue_model::Timestamp::from(d.clock.now()),
             roots: vec![polylogue_model::capture::RootFileCounts {
+                origins: Vec::new(),
+                watch_errors: Vec::new(),
                 path_bytes: b"/home/op/root".to_vec(),
                 status: polylogue_model::capture::Accessibility::Unavailable,
                 entries: Vec::new(),
+                unstored: 0,
                 unavailable_paths: Vec::new(),
             }],
         })

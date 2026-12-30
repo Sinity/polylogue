@@ -3,6 +3,7 @@
 use super::observer::{Scope, observe, register, transcript_offset};
 use super::record::{consume, now, worker};
 use super::running::{index_current, running_apart_from_hosting};
+use super::send::route_held;
 use crate::daemon::handler::Call;
 use crate::daemon::service::{Daemon, Failure};
 use crate::hook::handed_over::TranscriptOffset;
@@ -172,6 +173,25 @@ pub(super) fn finish_pending(
             }
         }
         return Ok(());
+    }
+    // The state can settle between this and the look below. A message still
+    // held is not closed then: the next pass gives it its route.
+    let mut held = Vec::new();
+    for (session, ids) in &mut sessions {
+        ids.retain(|id| {
+            let still = route_held(d, invocation, session, id, now).unwrap_or_else(|error| {
+                d.acts
+                    .mailbox_failed("route a held message", &error.message);
+                true
+            });
+            if still {
+                held.push(session.clone());
+            }
+            !still
+        });
+    }
+    for session in held {
+        d.acts.hand_to_hook(&session).ok();
     }
     let stopped = {
         let reader = d.reads.reader()?;

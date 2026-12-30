@@ -65,6 +65,46 @@
    "conflicting": 1
   }
  },
+ "witnessed": {
+  "after": [],
+  "outcome": "accepted",
+  "says": "a witnessed chain",
+  "counts": {
+   "accepted": 2
+  }
+ },
+ "converted": {
+  "after": [
+   "witnessed"
+  ],
+  "outcome": "repeated",
+  "says": "same acquisitions, new commit identities",
+  "counts": {
+   "repeated": 2
+  }
+ },
+ "fork": {
+  "after": [
+   "witnessed"
+  ],
+  "outcome": "accepted",
+  "says": "a second continuation of the shared prefix",
+  "counts": {
+   "repeated": 1,
+   "accepted": 1
+  }
+ },
+ "contradiction": {
+  "after": [
+   "witnessed"
+  ],
+  "outcome": "conflicting",
+  "says": "one commit and sequence cannot state two things",
+  "counts": {
+   "repeated": 1,
+   "conflicting": 1
+  }
+ },
  "flipped-blob": {
   "after": [],
   "outcome": "corrupt",
