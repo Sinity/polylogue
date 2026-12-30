@@ -451,6 +451,12 @@ it("rechecks a refused attachment on the same receipt while the conversation is 
   await run.importJob.step();
   expect(run.reports.at(-1)).toMatchObject(incomplete);
 
+  // An older indexed capture has all its files, but the newer one does not.
+  held.c1 = { spooled: true, messages: 1, files_missing: false, last_captured_at: Date.parse("2026-01-01") };
+  claimed.id = "older-index";
+  await run.importJob.step();
+  expect(run.reports.at(-1)).toMatchObject(incomplete);
+
   expired = false;
   claimed.id = "available";
   await run.importJob.step();
@@ -458,8 +464,8 @@ it("rechecks a refused attachment on the same receipt while the conversation is 
     kind: "finished", counts: { listed: 1, captured: 1, unchanged: 0, failed: 0 },
   });
   expect(run.stored).toHaveLength(1);
-  expect(run.inspections).toEqual([receipt, receipt, receipt]);
-  expect(requested).toEqual(["first", "second", "second", "second"]);
+  expect(run.inspections).toEqual([receipt, receipt, receipt, receipt]);
+  expect(requested).toEqual(["first", "second", "second", "second", "second"]);
   expect(run.archived.get("second").bytes.toString()).toBe("bytes");
 });
 

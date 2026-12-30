@@ -283,10 +283,9 @@ export class Capturer {
         const held = await this.held(provider, conversation);
         if (captureState.holdsCapture(held)) {
           const settled = replyTo ? { settled: replySettled(snapshot, replyTo) } : {};
-          // A spool entry confirms the conversation only. An import still
-          // needs the host's file results for this exact capture.
-          const checkFiles = (work.background && held.state === "spooled")
-            || ((work.background || replyTo || reason === "sweep") && captureState.needsFiles(held));
+          // The indexed conversation can predate the matching receipt.
+          // An import that reached this snapshot needs its exact file results.
+          const checkFiles = work.background || ((replyTo || reason === "sweep") && captureState.needsFiles(held));
           if (prior.receipt && checkFiles) {
             return { outcome, provider, conversation, observed, files: this.retrieve(prior, { ...work, retry: true }), ...settled };
           }
