@@ -53,13 +53,6 @@ struct Frame {
     unstored_copy: bool,
 }
 
-/// A message's place in a selection, and its key when the caller knows it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct MessagePosition {
-    pub message: usize,
-    pub key: Option<MessagePk>,
-}
-
 pub(super) struct Visibility {
     pub(super) kinds: String,
     pub(super) prompts: bool,
@@ -699,7 +692,7 @@ impl MessageSelection<'_, '_> {
     /// active path. Use `visit` for composed message fields.
     pub fn visit_with_sources(
         &self,
-        start: MessagePosition,
+        start: usize,
         mut visit: impl FnMut(Message, MessageParse) -> ControlFlow<()>,
     ) -> Result<Option<MessagePk>> {
         self.visit_from_rows(start, true, |message, parse| {
@@ -710,12 +703,11 @@ impl MessageSelection<'_, '_> {
         })
     }
 
-    /// Skip source messages before hydrating their blocks. With the start
-    /// message's key, a session's own messages before it are not read
-    /// at all. Returns the key of the last message visited.
+    /// Visit the selection from a zero-based ordinal. Skip earlier
+    /// messages before hydrating their blocks.
     pub fn visit(
         &self,
-        start: MessagePosition,
+        start: usize,
         mut visit: impl FnMut(Message) -> ControlFlow<()>,
     ) -> Result<Option<MessagePk>> {
         self.visit_from_rows(start, false, |message, _| visit(message))
@@ -723,102 +715,73 @@ impl MessageSelection<'_, '_> {
 
     fn visit_from_rows(
         &self,
-        start: MessagePosition,
+        start: usize,
         ordered: bool,
         mut visit: impl FnMut(Message, Option<MessageParse>) -> ControlFlow<()>,
     ) -> Result<Option<MessagePk>> {
         if let Some(keys) = &self.with_parents {
             let mut last = None;
-            let remaining = &keys[start.message.min(keys.len())..];
+            let remaining = &keys[start.min(keys.len())..];
             let orders = if ordered {
                 Some(export_orders(self.reader.conn()?, remaining)?)
             } else {
                 None
             };
             for key in remaining {
-                let mut flow = ControlFlow::Continue(());
-                let _flow = self.reader.visit_messages_where(
-                    key.session_pk,
+                let row = self
+                    .reader
+                    .conn()?
+                    .one(&MessageRow::BY_KEY, params![key.session_pk, key.message_pk])?;
+                let ordinal = orders
+                    .as_ref()
+                    .map(|orders| {
+                        let order = orders.get(&key.message_pk).ok_or_else(|| {
+                            StoreError::internal("selected message has no physical order")
+                        })?;
+                        order::checked(*order)
+                    })
+                    .transpose()?;
+                let (message, mut parse) = self.reader.read_message_row(
+                    row,
                     &key.session,
-                    Some(key.message_pk),
-                    MessageContent {
-                        order: if let Some(orders) = &orders {
-                            RecordOrder::Known(*orders.get(&key.message_pk).ok_or_else(|| {
-                                StoreError::internal("selected message has no physical order")
-                            })?)
-                        } else {
-                            RecordOrder::Skip
-                        },
-                        structured: self.structured,
-                        visibility: self.visibility.as_ref(),
-                    },
-                    |pk| pk == key.message_pk,
-                    &mut |pk, message, mut parse| {
-                        last = Some(pk);
-                        if let Some(parse) = &mut parse {
-                            parse.inherited = self
-                                .own
-                                .as_ref()
-                                .is_some_and(|(pk, _)| key.session_pk != *pk);
-                            if let Some(mark) = self.copied_path.mark(key) {
-                                parse.on_active_path = mark;
-                            }
-                        }
-                        flow = visit(message, parse);
-                        ControlFlow::Break(())
-                    },
+                    ordinal,
+                    self.structured,
+                    self.visibility.as_ref(),
                 )?;
-                if flow.is_break() {
+                if let Some(parse) = &mut parse {
+                    parse.inherited = self
+                        .own
+                        .as_ref()
+                        .is_some_and(|(pk, _)| key.session_pk != *pk);
+                    if let Some(mark) = self.copied_path.mark(key) {
+                        parse.on_active_path = mark;
+                    }
+                }
+                last = Some(key.message_pk);
+                if visit(message, parse).is_break() {
                     break;
                 }
             }
             return Ok(last);
         }
-        let mut remaining = start.message;
-        let after_prefix = |_| {
-            if remaining == 0 {
-                true
-            } else {
-                remaining -= 1;
-                false
-            }
-        };
-        match start.key {
-            Some(key) => self.visit_own(Some(key), ordered, |_| true, visit),
-            None => self.visit_own(None, ordered, after_prefix, visit),
-        }
-    }
-
-    /// Visits the own session's messages `keep` takes, in order, from message
-    /// `from` when given; `keep` sees each key before its blocks are read.
-    fn visit_own(
-        &self,
-        from: Option<MessagePk>,
-        ordered: bool,
-        keep: impl FnMut(MessagePk) -> bool,
-        mut visit: impl FnMut(Message, Option<MessageParse>) -> ControlFlow<()>,
-    ) -> Result<Option<MessagePk>> {
         let mut last = None;
-        let mut visit = |pk, message, parse| {
-            last = Some(pk);
-            visit(message, parse)
-        };
         if let Some((pk, id)) = &self.own {
-            let _flow = self.reader.visit_messages_where(
-                *pk,
-                id,
-                from,
-                MessageContent {
-                    order: if ordered {
-                        RecordOrder::OwnSession
-                    } else {
-                        RecordOrder::Skip
-                    },
-                    structured: self.structured,
-                    visibility: self.visibility.as_ref(),
+            let mut ordinal = start as u64;
+            let _flow = self.reader.conn()?.each(
+                &MessageRow::SESSION,
+                params![pk, start.min(i64::MAX as usize)],
+                |row| {
+                    last = Some(row.pk);
+                    let (message, parse) = self.reader.read_message_row(
+                        row,
+                        id,
+                        ordered.then_some(ordinal),
+                        self.structured,
+                        self.visibility.as_ref(),
+                    )?;
+                    ordinal += 1;
+                    Ok(visit(message, parse))
                 },
-                keep,
-                &mut visit,
             )?;
         }
         Ok(last)

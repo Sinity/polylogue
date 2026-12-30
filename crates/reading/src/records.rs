@@ -254,7 +254,7 @@ fn session(
         ReadLimit::set_stage("read records: messages");
         selected
             .visit_with_sources(
-                Default::default(),
+                0,
                 |message,
                  polylogue_store::read::MessageParse {
                      blocks: block_selection,

@@ -102,7 +102,7 @@ fn sparse_original_positions_survive_reopen_and_streaming_reads() {
         .select_messages(&sid("s"), false)
         .unwrap()
         .visit_with_sources(
-            Default::default(),
+            0,
             |message,
              crate::read::MessageParse {
                  blocks: block_selection,

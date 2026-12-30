@@ -83,10 +83,12 @@ fn indexed_pairs_keep_original_ordinals_and_provider_payload_in_either_arrival_o
         );
         assert_eq!(
             reader.message_tool_pair_sources(&result.id, 7).unwrap(),
-            Some((
-                Source::block(&call.id, &call.session, 1, false),
-                Some(Source::block(&result.id, &result.session, 7, false))
-            ))
+            Some(ToolPairSources {
+                call: Source::block(&call.id, &call.session, 1, false),
+                result: Some(Source::block(&result.id, &result.session, 7, false)),
+                call_role: call.role,
+                call_prompt_kind: call.prompt_kind,
+            })
         );
     }
 }
@@ -466,4 +468,37 @@ fn a_failed_call_shows_its_first_output_line() {
         .unwrap()
         .unwrap();
     assert_eq!(pair.error_line.as_deref(), Some("something went sideways"));
+}
+
+#[test]
+fn a_result_gets_the_calls_visibility_without_counting_earlier_messages() {
+    use crate::fixture::{steps, writer::message};
+    let measure = |prefix| {
+        let mut archive = WriterArchive::new();
+        let (mut call, result) = pair("s", 1, "output");
+        call.prompt_kind = Some(PromptKind::Harness);
+        let mut messages: Vec<_> = (0..prefix)
+            .map(|n| message(&format!("before-{n}"), "s", Role::User, 1, vec![]))
+            .collect();
+        messages.extend([call.clone(), result.clone()]);
+        archive.write("s", messages);
+        let pool = ReadPool::open(&archive.archive).unwrap();
+        let reader = pool.reader().unwrap();
+        let (sources, cost) = steps(reader.conn().unwrap(), |_| {
+            reader
+                .message_tool_pair_sources(&result.id, 0)
+                .unwrap()
+                .unwrap()
+        });
+        assert_eq!(sources.call_role, Role::Assistant);
+        assert_eq!(sources.call_prompt_kind, Some(PromptKind::Harness));
+        assert_eq!(sources.call.message.as_ref(), Some(&call.id));
+        cost
+    };
+    let short = measure(1);
+    let long = measure(1000);
+    assert!(
+        long <= short + 100,
+        "pair lookup grew from {short} to {long} steps"
+    );
 }

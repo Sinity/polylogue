@@ -71,15 +71,7 @@ fn message_ordinal_seek_uses_stored_physical_order() {
     drop(connection);
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
-    let selected = reader
-        .select_messages(&SessionId::parse("codex:ordinal").unwrap(), false)
-        .unwrap();
     for (ordinal, id) in ["codex:z", "codex:a", "codex:m"].into_iter().enumerate() {
-        let located = selected
-            .locate(&MessageId::parse(id).unwrap())
-            .unwrap()
-            .unwrap();
-        assert_eq!(located.message, ordinal);
         assert_eq!(
             reader
                 .message_order(&MessageId::parse(id).unwrap())

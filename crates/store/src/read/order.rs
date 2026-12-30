@@ -3,13 +3,6 @@
 use super::*;
 use crate::OptionExt as _;
 
-#[derive(Clone, Copy)]
-pub(super) enum RecordOrder {
-    Skip,
-    OwnSession,
-    Known(i64),
-}
-
 pub(super) fn checked(value: i64) -> Result<u64> {
     u64::try_from(value).map_err(|error| {
         StoreError::stored(0, format!("negative message snapshot ordinal: {error}"))

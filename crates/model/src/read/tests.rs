@@ -561,7 +561,11 @@ fn injected_and_summary_messages_are_harness_and_tool_only_rows_are_tools() {
     for kind in [PromptKind::InjectedContext, PromptKind::CompactionSummary] {
         let message = message(Role::User, Some(kind));
         assert_eq!(crate::WrittenBy::of(&message), crate::WrittenBy::Harness);
-        assert!(!View::Dialogue.keeps_message(&message));
+        let dialogue = ReadOptions {
+            view: View::Dialogue,
+            ..shown(&["harness:full"], &[])
+        };
+        assert!(!dialogue.keeps_message_metadata(message.role, message.prompt_kind));
         assert!(!crate::is_prompt(message.role, message.prompt_kind));
     }
     let mut tool = message(Role::User, Some(PromptKind::Harness));

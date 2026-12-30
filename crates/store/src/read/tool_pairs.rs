@@ -4,7 +4,7 @@
 use crate::row::{BlockPk, Rows as _, Statement, row};
 use crate::{Reader, Result, StoreError};
 use polylogue_model::{
-    Block, ErrorReason, MessageId, Reference, SessionId, ToolOutcome,
+    Block, ErrorReason, MessageId, PromptKind, Reference, Role, SessionId, ToolOutcome,
     read::{Source, SourceBlock, ToolPair, ValueState},
 };
 use rusqlite::{Connection, params};
@@ -213,6 +213,8 @@ row! {
         result_call_id: Option<String>,
         result_version: Option<Vec<u8>>,
         result_original_blocks: Option<String>,
+        call_role: Role,
+        call_prompt_kind: Option<PromptKind>,
         matched: Option<bool>,
         outcome: String,
         outcome_reason: Option<String>,
@@ -225,7 +227,8 @@ row! {
             block_columns!("cb", "cm", "cs", "cp", ""),
             ", ",
             block_columns!("rb", "rm", "rs", "rp", "result_"),
-            ", rb.kind='tool_result' AND rb.session_pk=t.session_pk AND rm.session_pk=t.session_pk
+            ", cm.role AS call_role, cm.prompt_kind AS call_prompt_kind,
+              rb.kind='tool_result' AND rb.session_pk=t.session_pk AND rm.session_pk=t.session_pk
               AND rm.duplicate_of IS NULL AND cb.call_id IS NOT NULL AND rb.call_id=cb.call_id AS matched,
               t.outcome, t.outcome_reason, t.exit_code, t.reported_duration_ms
             FROM tool_call t
@@ -287,7 +290,19 @@ impl BlockFact {
         Source::block(&self.message, &self.session, self.ordinal, false)
     }
 }
+/// A tool pair's coordinates and the metadata needed to decide whether
+/// its call belongs in a view, without reading either body.
+#[derive(Debug, PartialEq)]
+pub struct ToolPairSources {
+    pub call: Source,
+    pub result: Option<Source>,
+    pub call_role: Role,
+    pub call_prompt_kind: Option<PromptKind>,
+}
+
 struct PairFact {
+    call_role: Role,
+    call_prompt_kind: Option<PromptKind>,
     call: BlockFact,
     result: Option<BlockFact>,
     /// How the call ended, as its row says.
@@ -414,14 +429,14 @@ impl Reader<'_> {
         &self,
         message: &MessageId,
         original_block_ordinal: u64,
-    ) -> Result<Option<(Source, Option<Source>)>> {
+    ) -> Result<Option<ToolPairSources>> {
         Ok(self
             .tool_pair_fact(message, original_block_ordinal)?
-            .map(|fact| {
-                (
-                    fact.call.source(),
-                    fact.result.map(|result| result.source()),
-                )
+            .map(|fact| ToolPairSources {
+                call: fact.call.source(),
+                result: fact.result.map(|result| result.source()),
+                call_role: fact.call_role,
+                call_prompt_kind: fact.call_prompt_kind,
             }))
     }
 
@@ -641,6 +656,8 @@ fn tool_pair_fact(
         return Ok(None);
     }
     Ok(Some(PairFact {
+        call_role: pair.call_role,
+        call_prompt_kind: pair.call_prompt_kind,
         call,
         result: result.filter(|_| matched),
         outcome,

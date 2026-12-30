@@ -40,35 +40,4 @@ impl MessageSelection<'_, '_> {
             params![pk, id],
         )
     }
-
-    /// A message's place in this selection, without reading bodies; `None`
-    /// when the selection does not hold it.
-    pub fn locate(&self, id: &polylogue_model::MessageId) -> Result<Option<MessagePosition>> {
-        let conn = self.reader.conn()?;
-        if let Some(keys) = &self.with_parents {
-            let id = crate::chain_names::resolved_message(conn, id)?.to_string();
-            return Ok(keys.iter().enumerate().find(|(_, key)| key.id == id).map(
-                |(message, key)| MessagePosition {
-                    message,
-                    key: Some(key.message_pk),
-                },
-            ));
-        }
-        let Some((pk, _)) = &self.own else {
-            return Ok(None);
-        };
-        let Some(key) = self.message_key(id)? else {
-            return Ok(None);
-        };
-        let count = conn.scalar::<i64>(
-            "SELECT count(*) FROM message m JOIN message target ON target.pk=?2
-            WHERE m.session_pk=?1 AND m.duplicate_of IS NULL
-            AND (m.session_order,m.id) < (target.session_order,target.id)",
-            params![pk, key],
-        )?;
-        Ok(Some(MessagePosition {
-            message: message_count(count)?,
-            key: Some(key),
-        }))
-    }
 }

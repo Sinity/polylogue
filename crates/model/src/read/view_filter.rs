@@ -1,5 +1,5 @@
 use super::{BranchState, Expansion, LayoutFacts, ReadError, ReadOptions, View};
-use crate::{Block, bundle::Record, is_harness_message};
+use crate::{Block, bundle::Record};
 
 /// A document reads as `transcript` or `raw` only; every other view refuses it
 /// and names the two that fit.
@@ -31,7 +31,7 @@ pub fn project_record(
             row.validate()
                 .map_err(|error| ReadError::invalid(error.to_string()))?;
             let message = &row.message;
-            if !options.view.keeps_message(message) {
+            if !options.keeps_message_metadata(message.role, message.prompt_kind) {
                 return Ok(None);
             }
             // A context holds what its reading composed, wherever it came from.
@@ -42,11 +42,6 @@ pub fn project_record(
                 if matches!(facts.branch, BranchState::Abandoned { .. }) && !options.branches() {
                     return Ok(None);
                 }
-            }
-            if options.harness() == Expansion::None
-                && is_harness_message(message.role, message.prompt_kind)
-            {
-                return Ok(None);
             }
             let old = std::mem::take(&mut row.message.blocks);
             let ordinals = std::mem::take(&mut row.block_ordinals);
