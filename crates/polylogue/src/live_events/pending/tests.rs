@@ -121,6 +121,7 @@ fn a_partial_registry_line_is_not_interleaved_with_another_producer() {
 #[test]
 fn status_reports_pending_live_lines_and_clears_the_error_after_recovery() {
     let daemon = crate::test_daemon::start("pending live line fixture");
+    daemon.wait_for(|_| true);
     let directory = tempfile::tempdir().unwrap();
     let spool = directory.path().join("spool");
     std::fs::write(&spool, b"blocked").unwrap();
@@ -137,7 +138,9 @@ fn status_reports_pending_live_lines_and_clears_the_error_after_recovery() {
         )
         .unwrap()
     };
-    assert_eq!(status()["pending_writes"]["live_event_lines"], 1);
+    let blocked = status();
+    assert_eq!(blocked["caught_up"], false);
+    assert_eq!(blocked["pending_writes"]["live_event_lines"], 1);
     assert!(
         status()["pending_writes"]["last_error"]
             .as_str()
@@ -148,6 +151,7 @@ fn status_reports_pending_live_lines_and_clears_the_error_after_recovery() {
     pending.append(&spool, "boot", &[]).unwrap();
     assert_eq!(status()["pending_writes"]["live_event_lines"], 0);
     assert!(status()["pending_writes"]["last_error"].is_null());
+    daemon.wait_for(|_| true);
 }
 
 #[test]

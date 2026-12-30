@@ -160,7 +160,8 @@ pub struct Answer {
     pub changes: u64,
     /// Actionable work has converged for everything found so far. The
     /// watched folders have been checked, no import or pass is running,
-    /// and a complete snapshot read after the writer's latest commit
+    /// no live event lines await a spool retry, and a complete snapshot
+    /// read after the writer's latest commit
     /// confirms no parsing, session details or search work is pending: the
     /// index has taken in the archive's latest commit and nothing is
     /// pending. A caller waiting for the daemon reads this and no other

@@ -719,7 +719,11 @@ fn compose(
     };
     if let Some(snapshot) = snapshot {
         fill_from_snapshot(d, &mut status, snapshot, details, now, &mut problems);
-        status.caught_up = settled && snapshot.commits_read >= d.writer().commits_made();
+        // The archive can be current while a live writer is still holding
+        // records in memory after a failed append.
+        status.caught_up = settled
+            && status.pending_writes.live_event_lines == 0
+            && snapshot.commits_read >= d.writer().commits_made();
     }
     if let Some(fill) = &status.loop_status.slow_fill {
         problems.push(format!("filling the index will take {}", fill.words()));
