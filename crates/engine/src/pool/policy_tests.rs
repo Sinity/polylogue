@@ -666,7 +666,9 @@ fn continuous_foreground_bounds_history_and_every_other_wait() {
     assert!(gap <= 5 && 500 - history < 5);
     // With both queues continuously eligible, count actual choices and
     // verify FIFO across the two different history reservations.
-    for (cycle, choices) in trace.chunks_exact(5).enumerate() {
+    let (cycles, remainder) = trace.as_chunks::<5>();
+    assert!(remainder.is_empty());
+    for (cycle, choices) in cycles.iter().enumerate() {
         assert!(choices[..4].iter().all(|id| *id < 4), "{choices:?}");
         assert_eq!(choices[4], 4 + cycle % 2, "{choices:?}");
     }
