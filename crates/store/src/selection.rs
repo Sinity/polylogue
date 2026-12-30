@@ -896,8 +896,9 @@ impl Reader<'_> {
             })
         };
         if !matches!(cells, Cells::Capture) || !program.needs_enrichment() {
-            // A reading starts at the hit its session's listing shows.
-            let hits = matches!(cells, Cells::Read) && program.unit == Unit::Sessions;
+            // A reading starts at the hit its session's listing shows, and
+            // marks the block that matched.
+            let hits = matches!(cells, Cells::Read) && program.gives_snippets();
             return self.visit_page(program, after, None, reverse, -1, |mut row| {
                 let hit = if hits {
                     crate::query::execute::snippets(self, program, std::slice::from_mut(&mut row))?

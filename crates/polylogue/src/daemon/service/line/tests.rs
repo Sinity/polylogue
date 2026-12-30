@@ -1621,7 +1621,7 @@ fn picker_effectful_suffix_recovers_hits_and_order_without_running_before_confir
     );
     assert_eq!(
         kept["hits"],
-        json!({"0":"message:claude-code:u2","1":"message:claude-code:u1"})
+        json!({"0":"block:claude-code:u2#0","1":"block:claude-code:u1#0"})
     );
 }
 
@@ -1779,7 +1779,7 @@ fn picker_global_stream_supplies_native_targets_and_hits() {
     assert_eq!(candidates.len(), 2, "{events:?}");
     assert_eq!(candidates[1]["reference"], "session:claude-code:s2");
     assert_eq!(candidates[1]["ordinal"], 1);
-    assert_eq!(candidates[1]["hit"], "message:claude-code:u2");
+    assert_eq!(candidates[1]["hit"], "block:claude-code:u2#0");
     let listing = line(
         &d,
         "rank-opening",
