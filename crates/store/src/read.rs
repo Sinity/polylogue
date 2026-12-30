@@ -410,9 +410,8 @@ pub struct Reader<'a> {
     /// A hit can also be another hit's prompt or neighbouring turn.
     /// Share prose only while an entry still needs it in this snapshot.
     pub(crate) live_passages: std::cell::RefCell<HashMap<i64, std::rc::Weak<crate::Passage>>>,
-    /// Sessions whose resident lines this read checked, and what it found.
-    pub(crate) resident_seen:
-        std::cell::RefCell<HashMap<i64, Option<Arc<crate::resident::ResidentSession>>>>,
+    /// Count a session once for this read, even across many windows.
+    pub(crate) resident_seen: std::cell::RefCell<std::collections::HashSet<i64>>,
     /// The read was ended ([`Self::restart`]); the next access starts a new
     /// one on the same connection.
     ended: std::cell::Cell<bool>,

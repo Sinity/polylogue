@@ -3142,7 +3142,7 @@ fn recall_lists_notes_by_session_and_marks_the_unjudged() {
         command_surface::TokenBudget::Unlimited,
         2,
         |reader| {
-            let _ = reader
+            let flow = reader
                 .visit_annotation_references_linked(
                     &Reference::parse("annotation:on-both@on-both-v1").unwrap(),
                     &[
@@ -3152,6 +3152,7 @@ fn recall_lists_notes_by_session_and_marks_the_unjudged() {
                     |_| Ok(std::ops::ControlFlow::<()>::Continue(())),
                 )
                 .unwrap();
+            assert!(flow.is_continue());
         },
     );
     let notes: Vec<&str> = p

@@ -50,8 +50,8 @@ pub const AFTER_FILL_CACHES: u64 = 256 << 20;
 /// few sessions of several hundred thousand rows can hold most of an
 /// archive's rows; one larger than the allowance is folded alone.
 pub const AFTER_FILL_WORK: u64 = INDEX_FILL_CACHE - INDEX_WRITER_CACHE - AFTER_FILL_CACHES;
-/// The daemon's prepared sessions: the latency of the sessions read next.
-pub const RESIDENT: u64 = 512 << 20;
+/// Decoded groups retain their former quarter of the resident budget.
+pub const RESIDENT: u64 = 128 << 20;
 
 /// `bytes` as a page-cache size in MiB.
 pub(crate) const fn mib(bytes: u64) -> i64 {

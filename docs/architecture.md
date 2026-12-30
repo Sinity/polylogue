@@ -106,7 +106,7 @@ words keep their ordinary sense and are explained where they are used.
 - **Annotation**: anything a person or agent wrote about the archive: notes, tags, judgments, settings ([annotations](annotations.md)).
 - **Receipt**: the record that something was accepted, kept with what it did, so a repeated request gets the same answer: an authored step's, a browser capture's, a hook delivery's ([annotations](annotations.md), [browser host](capture.md#browser-host), [agent context](agent-context.md)).
 - **Settled**: with nothing left to compute: a settled index has taken in every stored input and written its summaries and search entries; a session's settled live state follows its last stored event.
-- **Resident set**: the sessions the daemon keeps decoded for likely reads. `daemon.resident_memory` budgets those sessions in bytes, subject to the process allowance ([the daemon's cache](operations.md#the-daemons-cache)).
+- **Resident set**: the immutable content groups shared after a reader decodes them. `daemon.resident_memory` budgets those groups in bytes, subject to the process allowance ([the daemon's cache](operations.md#the-daemons-cache)).
 - **Page** and **slot**: a named arrangement of the archive, and one placed item on it ([pages](pages.md)).
 - **Brief**: context packaged under a token budget for an agent ([agent context](agent-context.md)).
 

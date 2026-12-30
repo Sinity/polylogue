@@ -78,6 +78,7 @@ impl ItemVersions {
     }
 }
 
+#[cfg(test)]
 /// What a session's lines are at: the counters cursors bind and the line
 /// count. Equal values mean equal lines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +88,7 @@ pub(crate) struct LineVersion {
 }
 
 /// The session's line state, or `None` before its lines are written.
+#[cfg(test)]
 pub(crate) fn line_version(conn: &Connection, session_pk: i64) -> Result<Option<LineVersion>> {
     crate::summary::lines::state(conn, session_pk)?
         .map(|state| {
@@ -555,8 +557,7 @@ impl Reader<'_> {
 
     /// Entries in `from..until`, forward from `from` or backward from
     /// `until`, at most `limit` of those whose class `wanted` accepts. Rows
-    /// it does not accept are passed over without being decoded. Lines the
-    /// daemon holds at this read's line state are taken from memory.
+    /// it does not accept are passed over without being decoded.
     pub fn item_window(
         &self,
         session_pk: i64,
@@ -565,24 +566,22 @@ impl Reader<'_> {
         limit: usize,
         wanted: impl Fn(EntryClass) -> bool,
     ) -> Result<Vec<StoredEntry>> {
-        let out = match self.resident_session(session_pk)? {
-            Some(held) => held.window(range, forward, limit, wanted),
-            None => read_entries(
-                self.conn()?,
-                session_pk,
-                position(range.start)?..position(range.end)?,
-                forward,
-                limit,
-                wanted,
-            )?,
-        };
+        self.count_session_read(session_pk)?;
+        let out = read_entries(
+            self.conn()?,
+            session_pk,
+            position(range.start)?..position(range.end)?,
+            forward,
+            limit,
+            wanted,
+        )?;
         #[cfg(any(test, feature = "fixture"))]
         ENTRIES_DECODED.fetch_add(out.len() as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(out)
     }
 
     /// Walk a range in transcript order, dropping each decoded window before
-    /// fetching the next. Resident reads also check cancellation between windows.
+    /// fetching the next. Check cancellation between windows.
     pub fn visit_items<B>(
         &self,
         session_pk: i64,

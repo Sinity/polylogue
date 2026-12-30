@@ -640,7 +640,7 @@ pub struct CacheSummary {
     pub vectors: Option<Vectors>,
     pub vector_loads: u64,
     pub query_vectors_reused: u64,
-    /// The resident set, once it was first prepared.
+    /// The resident set once the index has a budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resident: Option<polylogue_store::ResidentSummary>,
 }

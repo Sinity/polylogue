@@ -503,7 +503,7 @@ pub(super) fn resume_acts(daemon: &Daemon) {
     acts::finish_ended(daemon, daemon.config.requests.now().unix_ms(), true);
 }
 
-/// Loads the vectors in use, then keeps the resident set filled.
+/// Loads the vectors in use.
 fn prepare_reads(daemon: &Daemon) {
     if let Ok(reader) = daemon.reads.reader()
         && let Ok(settings) = reader.settings_snapshot(daemon.config.requests.machine())
@@ -515,5 +515,4 @@ fn prepare_reads(daemon: &Daemon) {
         // Loading is speculative. A read that needs these vectors checks its own snapshot.
         daemon.warm.vectors(&reader, &provider).ok();
     }
-    crate::daemon::resident::run(daemon);
 }

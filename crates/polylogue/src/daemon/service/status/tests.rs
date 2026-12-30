@@ -1505,7 +1505,10 @@ fn status_details_report_memory_against_the_fixed_sizes() {
     let parse = component("parse work in flight");
     assert_eq!(parse.limit_bytes, Some(daemon.config.bytes_in_flight));
     assert!(parse.used_bytes.is_some(), "{parse:?}");
-    assert_eq!(component("prepared sessions").limit_bytes, Some(512 << 20));
+    assert_eq!(
+        component("decoded content groups").limit_bytes,
+        Some(128 << 20)
+    );
     assert_eq!(component("read pool page caches together").used_bytes, None);
     // The test runs on Linux, whose kernel counts the process's memory.
     assert!(

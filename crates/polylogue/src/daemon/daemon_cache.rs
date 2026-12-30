@@ -475,7 +475,7 @@ impl DaemonCache {
         self.embedding.locked().clone()
     }
 
-    /// The resident set the last preparation filled, for `status`.
+    /// The resident set of the current index, for `status`.
     pub(crate) fn set_resident(&self, view: polylogue_store::ResidentView) {
         *self.resident.locked() = view;
     }

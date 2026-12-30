@@ -73,7 +73,7 @@ pub mod query_objects;
 pub mod read;
 pub mod reference;
 mod resident;
-pub use resident::{Prepared, ResidentOrder, ResidentSummary, ResidentView};
+pub use resident::{ResidentSummary, ResidentView};
 mod places;
 pub mod requests;
 pub(crate) mod row;
