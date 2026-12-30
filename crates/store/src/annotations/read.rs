@@ -70,10 +70,13 @@ impl Reader<'_> {
         let message_end = format!("span:{reference}$");
         let block_end = format!("span:block:{message}$");
         let (through, until) = annotation_bounds(at);
+        // This lookup runs for every displayed message. Keep the three
+        // address probes outermost. Starting from current revisions instead
+        // visits every unrelated annotation even when the message has none.
         let sql = if at.is_some() {
-            "SELECT a.root,a.id,l.ref FROM authored.annotation_link l JOIN authored.annotation a ON a.id=l.annotation WHERE l.role='about' AND (?6 IS NULL OR a.commit_number<=?6) AND (?7 IS NULL OR a.created_at<=?7) AND (l.ref=?1 OR (l.ref>=?2 AND l.ref<?3) OR (l.ref>=?4 AND l.ref<?5)) ORDER BY a.root,a.id,l.ref"
+            "SELECT a.root,a.id,l.ref FROM authored.annotation_link l CROSS JOIN authored.annotation a ON a.id=l.annotation WHERE l.role='about' AND (?6 IS NULL OR a.commit_number<=?6) AND (?7 IS NULL OR a.created_at<=?7) AND (l.ref=?1 OR (l.ref>=?2 AND l.ref<?3) OR (l.ref>=?4 AND l.ref<?5)) ORDER BY a.root,a.id,l.ref"
         } else {
-            "SELECT a.root,a.id,l.ref FROM authored.annotation_link l JOIN authored.annotation a ON a.id=l.annotation JOIN authored.revision_standing r ON r.kind='annotation' AND r.id=a.id WHERE l.role='about' AND r.state='current' AND ?6 IS NULL AND ?7 IS NULL AND (l.ref=?1 OR (l.ref>=?2 AND l.ref<?3) OR (l.ref>=?4 AND l.ref<?5)) ORDER BY a.root,a.id,l.ref"
+            "SELECT a.root,a.id,l.ref FROM authored.annotation_link l CROSS JOIN authored.annotation a ON a.id=l.annotation CROSS JOIN authored.revision_standing r ON r.kind='annotation' AND r.id=a.id WHERE l.role='about' AND r.state='current' AND ?6 IS NULL AND ?7 IS NULL AND (l.ref=?1 OR (l.ref>=?2 AND l.ref<?3) OR (l.ref>=?4 AND l.ref<?5)) ORDER BY a.root,a.id,l.ref"
         };
         let mut statement = conn.prepare_cached(sql)?;
         let mut links = at
