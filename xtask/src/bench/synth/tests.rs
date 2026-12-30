@@ -59,7 +59,11 @@ fn synth_session_and_message_totals_follow_the_requested_size() {
     let small = per_origin(&plan(&census, 4_000, 3, false));
     let large = per_origin(&plan(&census, 16_000, 3, false));
     for origin in Origin::ALL {
-        let share = census.origins[origin.name()].sessions;
+        let share = census.origin(origin).sessions;
+        if share == 0 {
+            assert!(!small.contains_key(&origin) && !large.contains_key(&origin));
+            continue;
+        }
         // Each origin keeps its share of the census's 2,000 sessions.
         assert_eq!(small[&origin].0, share * 2, "{origin:?} at 4,000");
         assert_eq!(large[&origin].0, share * 8, "{origin:?} at 16,000");
@@ -174,4 +178,22 @@ fn synth_population_reads_through_the_engine() {
         }
     }
     assert_eq!(indexed, expected);
+}
+
+#[test]
+fn synth_rejects_an_unsupported_population_without_creating_a_sample() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unsupported.json");
+    fs::write(
+        &path,
+        json!({
+            "schema": CENSUS_SCHEMA, "totals":{"sessions":1},
+            "origins":{"unsupported":{"sessions":1}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let error = run(&args(&path, dir.path(), 1, 1)).unwrap_err();
+    assert!(error.contains("no sessions from a supported origin"));
+    assert!(!dir.path().join("population").exists());
 }

@@ -12,7 +12,7 @@
 //! own distribution stays the table's.
 //!
 //! Claude Code, Codex and ChatGPT sessions and hook spool events are
-//! written where each tool writes them, with neutral generated text. Every
+//! written with neutral generated text. TraceLab rounds omit text. Every
 //! other origin of the census is listed in the manifest's `not_generated`
 //! with what it would have contributed, and the manifest's `calibration`
 //! puts the quantiles of what was drawn beside the census's. Where the
@@ -35,6 +35,7 @@ mod codex;
 mod hooks;
 mod sequence;
 pub(crate) mod text;
+mod tracelab;
 
 pub const CENSUS_SCHEMA: &str = "polylogue-bench-census/1";
 /// The origin hook spool events are indexed under. Its lines attach events
@@ -312,16 +313,23 @@ pub enum Origin {
     ClaudeCode,
     Codex,
     ChatGpt,
+    TraceLab,
 }
 
 impl Origin {
-    pub const ALL: [Origin; 3] = [Origin::ClaudeCode, Origin::Codex, Origin::ChatGpt];
+    pub const ALL: [Origin; 4] = [
+        Origin::ClaudeCode,
+        Origin::Codex,
+        Origin::ChatGpt,
+        Origin::TraceLab,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Origin::ClaudeCode => "claude-code",
             Origin::Codex => "codex",
             Origin::ChatGpt => "chatgpt",
+            Origin::TraceLab => "tracelab",
         }
     }
 }
@@ -532,7 +540,7 @@ pub fn plan(census: &Census, sessions: u64, seed: u64, keep_largest: bool) -> Pl
         let steps = sequence::Steps(sequences.get(&origin));
         while made < target {
             let size = match origin {
-                Origin::ChatGpt => 1,
+                Origin::ChatGpt | Origin::TraceLab => 1,
                 _ => component_size(census, origin, &mut rng).min(target - made),
             };
             components.push(component(
@@ -722,6 +730,13 @@ fn draw(
         }
         // A call and its output are two items after the opening prompt.
         Origin::Codex => s.tool_calls = s.tool_calls.min((s.messages - 1) / 2),
+        Origin::TraceLab => {
+            // Reserve a prompt and a calling assistant. Each tool has its own result.
+            s.tool_calls = s.tool_calls.min(s.messages.saturating_sub(2));
+            s.events = 0;
+            s.compactions = 0;
+            return;
+        }
         Origin::ChatGpt => {
             s.tool_calls = 0;
             s.compactions = 0;
@@ -902,6 +917,9 @@ pub fn run(args: &SynthArgs) -> Result<Value, String> {
         .clone()
         .unwrap_or_else(|| format!("synth-seed{seed}-{sessions}"));
     let plan = plan(&census, sessions, seed, args.keep_largest);
+    if plan.components.is_empty() {
+        return Err("the census has no sessions from a supported origin".into());
+    }
     into_new_dir(&args.out.join(&name), args.max_bytes, |written| {
         write(&plan, written)?;
         Ok(json!({
@@ -981,12 +999,13 @@ fn write(plan: &Plan, written: &mut Out) -> Result<(), String> {
         match component.origin {
             Origin::ClaudeCode => claude_code::write(plan, component, written)?,
             Origin::Codex => codex::write(plan, component, written)?,
-            Origin::ChatGpt => continue,
+            Origin::ChatGpt | Origin::TraceLab => continue,
         }
         for session in &component.sessions {
             hooks::write(plan, component.origin, session, &mut pids, written)?;
         }
     }
+    tracelab::write(plan, written)?;
     let chats: Vec<&Component> = plan
         .components
         .iter()

@@ -496,7 +496,8 @@ const QUESTIONS: &[(&str, &[&str])] = &[
 /// What the generator does not model, whatever the profile says.
 const NEVER: &[&str] = &[
     "search relevance, vocabulary, compression and shared text: the words come from a fixed list",
-    "web, subagent, MCP and sandbox calls, and any Codex call but a shell command: they run a shell command",
+    "Claude Code web, subagent, MCP and sandbox calls and Codex non-shell calls are represented by shell commands",
+    "TraceLab provider mix, token counts, omitted character lengths and the contents behind reasoning markers",
     "how one step's size depends on the step before it",
     "sessions running at the same time, and times of day or year",
     "resume links: a generated resume copies its parent's records without naming the parent",
