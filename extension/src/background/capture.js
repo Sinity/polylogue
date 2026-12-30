@@ -280,13 +280,13 @@ export class Capturer {
     let outcome = "unchanged";
     if (force || !item) {
       if (!force && prior?.fingerprint === fingerprint) {
-        const held = await this.held(provider, conversation);
-        if (captureState.holdsCapture(held)) {
+        // A listing can describe an older indexed conversation. An import
+        // that fetched this snapshot can inspect its matching receipt directly.
+        const inspect = work.background && prior.receipt;
+        const held = inspect ? null : await this.held(provider, conversation);
+        if (inspect || captureState.holdsCapture(held)) {
           const settled = replyTo ? { settled: replySettled(snapshot, replyTo) } : {};
-          // The indexed conversation can predate the matching receipt.
-          // An import that reached this snapshot needs its exact file results.
-          const checkFiles = work.background || ((replyTo || reason === "sweep") && captureState.needsFiles(held));
-          if (prior.receipt && checkFiles) {
+          if (inspect || (prior.receipt && (replyTo || reason === "sweep") && captureState.needsFiles(held))) {
             return { outcome, provider, conversation, observed, files: this.retrieve(prior, { ...work, retry: true }), ...settled };
           }
           return { outcome, provider, conversation, observed, confirmedTurn: null, ...settled };
