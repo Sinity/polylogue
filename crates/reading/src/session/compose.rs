@@ -801,8 +801,8 @@ pub(super) fn runs(
             .map(|(place, _)| place)
             .ok_or_else(|| Error::not_found(format!("message {id} is not in the reading")))?
     };
-    let (earlier, _) = load_context(reader, composed, other)?;
-    let (later, _) = load_context(reader, composed, at)?;
+    let (earlier, _) = load_context(reader, composed, composed.context_suffix(reader, other)?)?;
+    let (later, _) = load_context(reader, composed, composed.context_suffix(reader, at)?)?;
     let difference = context_difference(&earlier, &later);
     let mut messages = HashSet::new();
     let mut left = Vec::new();
@@ -885,39 +885,153 @@ fn context_runs(
         part: last,
         entry: composed.parts[last].end.saturating_sub(1),
     };
-    // Without transitions the ordinary page walker already has the ranges.
-    for (i, part) in composed.parts.iter().enumerate().rev() {
-        let pk = composed.indexes[i].pk;
-        let range = part.start as u64..part.end as u64;
-        if reader
-            .item_find(pk, ItemLookup::Compaction, range.clone(), false)?
-            .is_some()
-            || reader
-                .item_find(pk, ItemLookup::Microcompaction, range, false)?
-                .is_some()
-        {
-            let (context, removed_messages) = load_context(reader, composed, at)?;
-            return Ok(Runs {
-                spans: spans(&context.members),
-                removed_messages,
-                context: Some((context.complete, context.reason)),
-                left: None,
-                request,
-            });
-        }
+    let suffix = composed.context_suffix(reader, at)?;
+    if suffix.boundary.is_none() {
+        return Ok(Runs {
+            spans: suffix.surviving_spans(reader, composed)?,
+            removed_messages: 0,
+            context: Some((true, None)),
+            left: None,
+            request,
+        });
     }
+    let (context, removed_messages) = load_context(reader, composed, suffix)?;
     Ok(Runs {
-        spans: composed
-            .parts
-            .iter()
-            .enumerate()
-            .map(|(i, p)| (i, p.start, p.end))
-            .collect(),
-        removed_messages: 0,
-        context: Some((true, None)),
+        spans: spans(&context.members),
+        removed_messages,
+        context: Some((context.complete, context.reason)),
         left: None,
         request,
     })
+}
+
+/// The newest compaction and the entries that followed it through an
+/// inclusive anchor. The meter estimates only those entries. Reconstructing
+/// model context also needs the boundary and any messages it kept.
+pub(super) struct ContextSuffix {
+    boundary: Option<CompositionPlace>,
+    pub spans: Vec<(usize, usize, usize)>,
+}
+
+impl ContextSuffix {
+    /// A microcompaction removes individual results, never their headers.
+    /// Apply these sparse cuts directly when there is no summary or kept
+    /// history to reorder. No ordinary messages need to be materialized.
+    fn surviving_spans(
+        self,
+        reader: &Reader<'_>,
+        composed: &ComposedSession,
+    ) -> Result<Vec<(usize, usize, usize)>, Error> {
+        let removed = self.cleared_results(reader, composed)?;
+        if removed.is_empty() {
+            return Ok(self.spans);
+        }
+        let mut spans = Vec::with_capacity(self.spans.len() + removed.len());
+        for (part, mut start, end) in self.spans {
+            let from = CompositionPlace { part, entry: start };
+            let until = CompositionPlace { part, entry: end };
+            for (place, _) in removed.range(from..until) {
+                if start < place.entry {
+                    spans.push((part, start, place.entry));
+                }
+                start = place.entry + 1;
+            }
+            if start < end {
+                spans.push((part, start, end));
+            }
+        }
+        Ok(spans)
+    }
+
+    pub(super) fn cleared_results(
+        &self,
+        reader: &Reader<'_>,
+        composed: &ComposedSession,
+    ) -> Result<std::collections::BTreeMap<CompositionPlace, u64>, Error> {
+        // Only the last clearing of each call matters. Looking up its
+        // results once also avoids subtracting a repeated clearing twice.
+        let mut cleared_at = std::collections::HashMap::new();
+        for &(index, start, end) in &self.spans {
+            let pk = composed.indexes[index].pk;
+            for micro in
+                reader.item_find_all(pk, ItemLookup::Microcompaction, start as u64..end as u64)?
+            {
+                if let Some(cleared) = composed.entry(reader, index, micro as usize)? {
+                    for call in cleared.cleared {
+                        cleared_at.insert(call, (index, micro as usize));
+                    }
+                }
+            }
+        }
+        let mut removed = std::collections::BTreeMap::new();
+        for (call, cleared) in cleared_at {
+            for &(part, start, end) in &self.spans {
+                if (part, start) >= cleared {
+                    break;
+                }
+                for stored in reader.item_calls(composed.indexes[part].pk, &call)? {
+                    let seq = stored.seq as usize;
+                    if stored.entry.kind == EntryKind::Result
+                        && (start..end).contains(&seq)
+                        && (part, seq) < cleared
+                    {
+                        removed.insert(
+                            CompositionPlace { part, entry: seq },
+                            stored.entry.tokens_full,
+                        );
+                    }
+                }
+            }
+        }
+        Ok(removed)
+    }
+}
+
+impl ComposedSession {
+    pub(super) fn context_suffix(
+        &self,
+        reader: &Reader<'_>,
+        at: CompositionPlace,
+    ) -> Result<ContextSuffix, Error> {
+        let same = self.same_context(at.part);
+        let mut spans = Vec::new();
+        let mut boundary = None;
+        for i in (0..=at.part).rev() {
+            let part = &self.parts[i];
+            if !same(part) {
+                continue;
+            }
+            let end = if i == at.part {
+                part.end.min(at.entry + 1)
+            } else {
+                part.end
+            };
+            if end <= part.start {
+                continue;
+            }
+            let mut start = part.start;
+            if let Some(seq) = reader.item_find(
+                self.indexes[i].pk,
+                ItemLookup::Compaction,
+                start as u64..end as u64,
+                false,
+            )? {
+                boundary = Some(CompositionPlace {
+                    part: i,
+                    entry: seq as usize,
+                });
+                start = seq as usize + 1;
+            }
+            if start < end {
+                spans.push((i, start, end));
+            }
+            if boundary.is_some() {
+                break;
+            }
+        }
+        spans.reverse();
+        Ok(ContextSuffix { boundary, spans })
+    }
 }
 
 /// Present only the kept ranges and the live suffix to the context rules.
@@ -925,40 +1039,21 @@ fn context_runs(
 fn load_context(
     reader: &Reader<'_>,
     composed: &ComposedSession,
-    at: CompositionPlace,
+    suffix: ContextSuffix,
 ) -> Result<(ModelContext, u64), Error> {
-    let mut boundary = None;
-    let mut ranges = Vec::new();
+    let ContextSuffix {
+        boundary,
+        spans: mut ranges,
+    } = suffix;
     let mut removed = 0;
-    for i in (0..=at.part).rev() {
-        let part = &composed.parts[i];
-        let end = if i == at.part {
-            part.end.min(at.entry + 1)
-        } else {
-            part.end
-        };
-        if end <= part.start {
-            continue;
+    if let Some(b) = boundary {
+        for (i, part) in composed.parts.iter().enumerate().take(b.part + 1) {
+            let end = if i == b.part { b.entry } else { part.end };
+            if part.start < end {
+                removed += composed.count(reader, i, (part.start, end), EntryClass::is_header)?;
+            }
         }
-        if boundary.is_some() {
-            removed += composed.count(reader, i, (part.start, end), EntryClass::is_header)?;
-            continue;
-        }
-        let mut start = part.start;
-        if let Some(seq) = reader.item_find(
-            composed.indexes[i].pk,
-            ItemLookup::Compaction,
-            start as u64..end as u64,
-            false,
-        )? {
-            start = seq as usize;
-            boundary = Some(CompositionPlace {
-                part: i,
-                entry: start,
-            });
-            removed += composed.count(reader, i, (part.start, start), EntryClass::is_header)?;
-        }
-        ranges.push((i, start, end));
+        ranges.push((b.part, b.entry, b.entry + 1));
     }
     if let Some(b) = boundary
         && let Some(data) = composed

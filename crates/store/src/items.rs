@@ -12,7 +12,6 @@ use polylogue_model::{
     read::{EntryClass, IndexEntry, ItemCounts},
 };
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::{BTreeMap, HashMap};
 use std::ops::ControlFlow;
 
 pub(crate) mod entry_bytes;
@@ -212,14 +211,13 @@ pub(crate) fn read_entries(
     } else {
         TranscriptLine::BACKWARD
     };
-    let mut run = ItemRun::new(conn, session_pk);
-    // Stopping at `limit` is read from `run.rows`, not from the walk.
+    let mut run = ItemRun::new(conn, session_pk, forward);
     let _flow = conn.each(
         &statement,
         params![session_pk, range.start, range.end],
         |row| {
             run.visit(row, &wanted)?;
-            Ok(if run.rows.len() == limit {
+            Ok(if run.len() == limit {
                 ControlFlow::Break(())
             } else {
                 ControlFlow::Continue(())
@@ -229,178 +227,138 @@ pub(crate) fn read_entries(
     run.finish()
 }
 
-/// The first row of a message unit: what the message's later entries take
-/// from it.
-struct MessageStart {
-    /// Parsed only when a later entry or the row itself is decoded.
-    id: String,
-    entry: Vec<u8>,
-    call_id: Option<String>,
-}
-
-/// Where a kept row's entry comes from.
-enum RowPlace {
-    /// A message's first row, kept among the unit starts.
-    MessageStart,
-    Event(String, Vec<u8>),
-    /// A later entry of a message.
-    Block(Vec<u8>),
-}
-
-struct KeptRow {
-    seq: i64,
-    class: EntryClass,
-    call_id: Option<String>,
-    place: RowPlace,
-}
-
-/// The rows of one contiguous run of a session's index, read in either
-/// direction. A later entry of a message is decoded with the message's
-/// first row: the nearest unit start at or before it in the run, or, for
-/// the entries before the run's first unit start, the one the index holds
-/// before the run.
+/// Only the current unit can still provide a header for a selected block.
+/// Forward scans see the header first. Reverse scans collect the selected
+/// blocks first, then close the unit as soon as its header arrives.
 struct ItemRun<'c> {
     conn: &'c Connection,
     session_pk: i64,
-    /// Every unit start the run passed, by place: a message's first row,
-    /// or `None` for an event.
-    starts: BTreeMap<i64, Option<MessageStart>>,
-    rows: Vec<KeptRow>,
+    forward: bool,
+    start: Option<(UnitStart, Option<EntryClass>)>,
+    blocks: Vec<(TranscriptLine, EntryClass)>,
+    rows: Vec<StoredEntry>,
 }
 
 impl<'c> ItemRun<'c> {
-    fn new(conn: &'c Connection, session_pk: i64) -> Self {
+    fn new(conn: &'c Connection, session_pk: i64, forward: bool) -> Self {
         Self {
             conn,
             session_pk,
-            starts: BTreeMap::new(),
+            forward,
+            start: None,
+            blocks: Vec::new(),
             rows: Vec::new(),
         }
     }
 
-    /// Reads one row of [`TranscriptLine`], keeping it when `wanted` accepts
-    /// its class.
+    fn len(&self) -> usize {
+        self.rows.len() + self.blocks.len() + usize::from(matches!(self.start, Some((_, Some(_)))))
+    }
+
     fn visit(&mut self, row: TranscriptLine, wanted: &impl Fn(EntryClass) -> bool) -> Result<()> {
-        let TranscriptLine {
-            position: seq,
-            class,
-            body,
-            call_id,
-            message,
-            event,
-            starts_unit,
-        } = row;
-        let class = class_of(class)?;
+        let class = class_of(row.class)?;
         let keep = wanted(class);
-        let place = match (message, event) {
-            (Some(id), _) => {
-                self.starts.insert(
-                    seq,
-                    Some(MessageStart {
-                        id,
-                        entry: body,
-                        call_id: call_id.clone(),
-                    }),
-                );
-                RowPlace::MessageStart
+        if !row.starts_unit && row.message.is_none() && row.event.is_none() {
+            if keep {
+                self.blocks.push((row, class));
             }
-            (None, Some(id)) => {
-                self.starts.insert(seq, None);
-                if !keep {
-                    return Ok(());
-                }
-                RowPlace::Event(id, body)
-            }
-            (None, None) if starts_unit => {
+            return Ok(());
+        }
+        if self.forward {
+            self.finish_unit()?;
+        }
+        let seq = row.position;
+        let selected = if row.message.is_some() {
+            keep.then_some(class)
+        } else {
+            let Some(id) = row.event else {
                 return Err(StoreError::stored_data(format!(
                     "transcript line {seq} names no stored message or event"
                 )));
+            };
+            if keep {
+                self.rows.push(StoredEntry {
+                    seq: counter(seq)?,
+                    class,
+                    entry: decode(&row.body, EntryOf::Event(id), row.call_id.clone())?,
+                });
             }
-            (None, None) => {
-                if !keep {
-                    return Ok(());
-                }
-                RowPlace::Block(body)
-            }
+            None
         };
-        if keep {
-            self.rows.push(KeptRow {
-                seq,
-                class,
-                call_id,
-                place,
-            });
+        // Keep even an event as a boundary. A block following it must
+        // never take the preceding message as its header.
+        self.start = Some((
+            UnitStart {
+                position: seq,
+                body: row.body,
+                call_id: row.call_id,
+                message: row.message,
+            },
+            selected,
+        ));
+        if !self.forward {
+            self.finish_unit()?;
         }
         Ok(())
     }
 
-    /// The kept rows' entries, in the order they were read.
-    fn finish(mut self) -> Result<Vec<StoredEntry>> {
-        let mut headers: HashMap<i64, IndexEntry> = HashMap::new();
-        let mut out = Vec::with_capacity(self.rows.len());
-        for row in std::mem::take(&mut self.rows) {
-            let entry = match row.place {
-                RowPlace::MessageStart => self.header(&mut headers, row.seq)?.clone(),
-                RowPlace::Event(id, entry) => decode(&entry, EntryOf::Event(id), row.call_id)?,
-                RowPlace::Block(entry) => {
-                    let start = match self.starts.range(..=row.seq).next_back() {
-                        Some((start, _)) => *start,
-                        None => self.start_before(row.seq)?,
-                    };
-                    let header = self.header(&mut headers, start)?;
-                    decode(&entry, EntryOf::Header(header), row.call_id)?
-                }
-            };
-            out.push(StoredEntry {
-                seq: counter(row.seq)?,
-                class: row.class,
-                entry,
-            });
-        }
-        Ok(out)
-    }
-
-    /// The decoded header of the message whose first row is at `start`.
-    fn header<'h>(
-        &self,
-        headers: &'h mut HashMap<i64, IndexEntry>,
-        start: i64,
-    ) -> Result<&'h IndexEntry> {
-        if let std::collections::hash_map::Entry::Vacant(vacant) = headers.entry(start) {
-            let Some(Some(message)) = self.starts.get(&start) else {
-                return Err(StoreError::stored_data(format!(
-                    "transcript line {start} is not the first line of a message"
-                )));
-            };
-            vacant.insert(decode(
-                &message.entry,
-                EntryOf::Message(message_id(&message.id)?),
-                message.call_id.clone(),
-            )?);
-        }
-        Ok(&headers[&start])
-    }
-
-    /// Finds the unit start at or before `seq` in the index, records it and
-    /// returns its place.
-    fn start_before(&mut self, seq: i64) -> Result<i64> {
-        let found = self
-            .conn
-            .maybe(&UnitStart::BEFORE, params![self.session_pk, seq])?;
-        let Some(UnitStart {
-            position: start,
-            body: entry,
-            call_id,
-            message: Some(id),
-        }) = found
-        else {
+    fn finish_unit(&mut self) -> Result<()> {
+        let (start, selected) = match self.start.take() {
+            Some((_, None)) if self.blocks.is_empty() => return Ok(()),
+            Some(start) => start,
+            None => {
+                // A window can stop inside a message in either direction.
+                let Some((block, _)) = self.blocks.first() else {
+                    return Ok(());
+                };
+                let seq = block.position;
+                let start = self
+                    .conn
+                    .maybe(&UnitStart::BEFORE, params![self.session_pk, seq])?
+                    .ok_or_else(|| {
+                        StoreError::stored_data(format!(
+                            "transcript line {seq} follows no message header"
+                        ))
+                    })?;
+                (start, None)
+            }
+        };
+        let Some(id) = start.message else {
             return Err(StoreError::stored_data(format!(
-                "transcript line {seq} follows no message header"
+                "transcript line {} is not the first line of a message",
+                start.position
             )));
         };
-        self.starts
-            .insert(start, Some(MessageStart { id, entry, call_id }));
-        Ok(start)
+        let header = decode(
+            &start.body,
+            EntryOf::Message(message_id(&id)?),
+            start.call_id,
+        )?;
+        let at = self.rows.len();
+        for (row, class) in self.blocks.drain(..) {
+            self.rows.push(StoredEntry {
+                seq: counter(row.position)?,
+                class,
+                entry: decode(&row.body, EntryOf::Header(&header), row.call_id)?,
+            });
+        }
+        if let Some(class) = selected {
+            let at = if self.forward { at } else { self.rows.len() };
+            self.rows.insert(
+                at,
+                StoredEntry {
+                    seq: counter(start.position)?,
+                    class,
+                    entry: header,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<Vec<StoredEntry>> {
+        self.finish_unit()?;
+        Ok(self.rows)
     }
 }
 
@@ -843,7 +801,7 @@ impl Reader<'_> {
         let _flow = conn.each(&TranscriptLine::CALL, params![session_pk, call_id], |row| {
             #[cfg(any(test, feature = "fixture"))]
             ENTRIES_DECODED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let mut run = ItemRun::new(conn, session_pk);
+            let mut run = ItemRun::new(conn, session_pk, true);
             run.visit(row, &|_| true)?;
             out.extend(run.finish()?);
             Ok(ControlFlow::Continue(()))
