@@ -925,3 +925,71 @@ fn forecast_resolved_before_written_is_excluded() {
         }
     }
 }
+
+#[test]
+fn message_marks_do_not_walk_unrelated_revisions() {
+    use crate::read::limit::ReadLimit;
+    use std::{ops::ControlFlow, time::Duration};
+
+    let (_dir, _archive, _lock, writer, reads) = setup();
+    let write = |id: &str, annotations| {
+        writer
+            .archive()
+            .user(crate::fixture::authored::operator_request(
+                id.into(),
+                UserWrite::Assert { annotations },
+            ))
+            .unwrap()
+    };
+    let note = statement(AnnotationKind::Note, "message:codex:subject", "one");
+    let created = write("first", vec![note]);
+    let marks = |id: &str| {
+        let limit =
+            ReadLimit::new(Duration::from_secs(10), Default::default()).with_statement_costs();
+        let mut found = Vec::new();
+        limit.scope(|| {
+            let reader = reads.reader().unwrap();
+            let _flow = reader
+                .visit_message_annotation_references_at(
+                    &polylogue_model::MessageId::parse(id).unwrap(),
+                    None,
+                    |revision| {
+                        found.push(revision);
+                        Ok(ControlFlow::Continue(()))
+                    },
+                )
+                .unwrap();
+        });
+        (found, limit.statement_steps())
+    };
+    for id in ["codex:subject", "codex:absent"] {
+        let (before, steps) = marks(id);
+        if id == "codex:subject" {
+            assert_eq!(
+                before,
+                [RevisionReference::exact(
+                    created.id.clone(),
+                    created.id.clone()
+                )]
+            );
+        } else {
+            assert!(before.is_empty());
+        }
+        assert!(steps > 0);
+        write(
+            id,
+            (0..128)
+                .map(|n| {
+                    statement(
+                        AnnotationKind::Note,
+                        "message:codex:other",
+                        &format!("{id}-{n}"),
+                    )
+                })
+                .collect(),
+        );
+        let (after, crowded) = marks(id);
+        assert_eq!(before, after);
+        assert!(crowded <= steps + 100, "{steps} steps grew to {crowded}");
+    }
+}
