@@ -190,6 +190,17 @@ fn run() -> ExitCode {
                 startup.config.paths.socket(&startup.config.archive),
             )
         }
+        // The scan has already recognized the whole invocation. Rendering
+        // the summary needs no clap tree or schemas for unrelated replies.
+        // Any options or topic still go through the ordinary command parser.
+        Shape::Help if words.len() == 1 => {
+            client_pipe_signal();
+            print!(
+                "{}",
+                explain::print(&explain::summary(), cli::style(process.output))
+            );
+            ExitCode::SUCCESS
+        }
         Shape::Help | Shape::Hook | Shape::Command(_) => {
             let mut argv = vec!["polylogue".to_owned()];
             argv.extend(words.iter().cloned());

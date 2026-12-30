@@ -155,7 +155,9 @@ For a command, `polylogue status --help` and `polylogue help status` show the sa
 
 The summary groups verbs by reading, annotating and acting. It lists the
 shipped queries and commands, row shortcuts, preview flags and help topics.
-Long groups continue on indented lines.
+Long groups continue on indented lines. Run the two commands on the `try` line
+in order in the same terminal. The first lists recent sessions and the second
+reads the dialogue from the first row.
 
 - **`polylogue help VERB`** shows the signature, options and one to four examples. When the same word also starts a command, as `set` does, the command follows the verb. Try the examples on the [Morrow archive](../README.md#a-tour-on-the-morrow-archive). Define the field before using `set`, `sheet` or `fill`. The edit and withdrawal use the note from `import-lines`. Judgment needs a finding by another author. The examples for acting on a session and starting a watch use `--dry-run`. A preview can explain why a recorded session cannot receive an action.
 - **Topics:** `help query` (the grammar and the query language in one screen), `help fields [UNIT]`, `help units`, `help transforms`, `help capabilities` page the generated declarations; `help views` lists each view of `read` with what it reads and shows; `help COMMAND` gives each row of the command with its sentence, why it is a command, its options and examples; `help kinds`, `help keys` and `help saved` list annotation kinds, picker keys and built-in queries. `help origins`, `help settings`, `help channels` and `help derived` show source locations, setting defaults, harness actions and derived products from their declarations. Over MCP `help(topic)` pages them at about 1,000 tokens a page.

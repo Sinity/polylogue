@@ -158,10 +158,7 @@ pub(crate) fn page(
         });
     }
     let Some(topic) = arguments.topic.as_deref() else {
-        return Ok(HelpPage::Reference {
-            manual: summary(),
-            capabilities: Vec::new(),
-        });
+        return Ok(summary());
     };
     let subject = match topic {
         "units" | "fields" | "transforms" | "capabilities" | "views" | "origins" | "settings"
@@ -323,7 +320,7 @@ fn typed_form(verb: &command_surface::StepDeclaration) -> String {
 
 /// `help` with no topic: the line's form, each command with its one line,
 /// and each verb's signature.
-fn summary() -> String {
+pub(crate) fn summary() -> HelpPage {
     use crate::commands::ToolAccess;
     // The cheatsheet of docs/terminal.md#help: one screen, the verbs grouped
     // by what they do (a verb only a person runs, `pick`, looks), the
@@ -418,8 +415,8 @@ fn summary() -> String {
     );
     line(
         "try",
-        "polylogue 'repo:sinex since:7d' · polylogue @1 note 'why' --as decision",
-        " ",
+        "polylogue recent · polylogue @1 read --view dialogue",
+        " · ",
     );
     line(
         "catalog",
@@ -431,7 +428,10 @@ fn summary() -> String {
         "help VERB · query · fields · units · transforms · views · --all",
         " ",
     );
-    text
+    HelpPage::Reference {
+        manual: text,
+        capabilities: Vec::new(),
+    }
 }
 
 /// A help answer as text: a manual or a line as it is; a verb as its

@@ -1524,15 +1524,18 @@ fn plain_terminal(bytes: &[u8]) -> String {
     result
 }
 
-pub(super) fn printed_cli(env: &crate::Fixture, command: &str) -> Output {
+fn printed_command(env: &crate::Fixture, command: &str) -> Command {
     let mut shell = Command::new("sh");
     env.environment(&mut shell);
     let script = format!("polylogue() {{ \"$POLYLOGUE_TEST_BINARY\" \"$@\"; }}\n{command}");
     shell
         .env("POLYLOGUE_TEST_BINARY", crate::BIN)
-        .args(["-c", &script])
-        .output()
-        .unwrap()
+        .args(["-c", &script]);
+    shell
+}
+
+pub(super) fn printed_cli(env: &crate::Fixture, command: &str) -> Output {
+    printed_command(env, command).output().unwrap()
 }
 
 #[test]

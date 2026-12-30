@@ -53,6 +53,14 @@ fn help_runs_offline_and_the_daemon_serves_the_full_manual() {
     let text = String::from_utf8(plain.stdout).unwrap();
     assert!(text.contains("polylogue"));
     assert!(text.contains("read") && text.contains("save"));
+    let structured = cli(&fixture, &["help", "--json"]);
+    assert!(structured.status.success(), "{structured:?}");
+    assert_eq!(json(&structured)["manual"], text);
+    for flag in ["--help", "-h"] {
+        let alias = cli(&fixture, &[flag]);
+        assert!(alias.status.success(), "{alias:?}");
+        assert_eq!(alias.stdout, text.as_bytes());
+    }
     assert!(!archive.exists());
     let _daemon: crate::cli::Daemon = start_daemon(&fixture);
     let full = cli(&fixture, &["help", "--all"]);
