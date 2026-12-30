@@ -35,11 +35,11 @@ fn looping() -> Value {
 
 /// Generates from `census`, indexes the population with the engine and
 /// takes its census.
-fn population(census: &Value, sessions: u64, seed: u64, to: &Path) {
+fn population(census: &Value, sessions: u64, seed: u64, to: &Path) -> Value {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("census.json");
     fs::write(&path, census.to_string()).unwrap();
-    synth::run(&SynthArgs {
+    let report = synth::run(&SynthArgs {
         census: path,
         scale: None,
         sessions: Some(sessions),
@@ -59,11 +59,38 @@ fn population(census: &Value, sessions: u64, seed: u64, to: &Path) {
     let (mut engine, _lock) = archive.engine();
     let pass = engine.run_until_idle().expect("a pass");
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+    let sample = crate::bench::sample::Sample::load(archive.home.parent().unwrap()).unwrap();
+    for export in &sample.exports {
+        let import = engine.import(&[sample.dir.join(export)]).unwrap();
+        assert!(import.work.errors.is_empty(), "{:?}", import.work.errors);
+    }
     drop(engine);
     census::read(&archive.root, &archive.root.join("archive/inputs.db"))
         .expect("a census")
         .write(to)
         .expect("write it");
+    report
+}
+
+#[test]
+fn tracelab_rounds_preserve_sessions_messages_and_calls_through_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut profile: Value =
+        serde_json::from_str(&looping().to_string().replace("claude-code", "tracelab")).unwrap();
+    profile["distributions"]["tracelab:step.calls"] =
+        json!({"sum":2000,"count":1000,"quantiles":[[0,2],[1,2]]});
+    let report = population(&profile, 12, 8, dir.path());
+    let saved = census::Census::load(dir.path()).unwrap();
+    let generated = &report["generated"]["tracelab"];
+    assert_eq!(generated["sessions"], 12);
+    assert_eq!(saved.sessions.len(), 12);
+    assert!(saved.sessions.iter().all(|s| s.origin == "tracelab"));
+    assert!(saved.sessions.iter().any(|s| s.text_bytes > 0));
+    let calls = saved.sessions.iter().map(|s| s.tool_calls).sum::<u64>();
+    let messages = saved.sessions.iter().map(|s| s.messages).sum::<u64>();
+    assert!(calls > 0);
+    assert_eq!(generated["tool_calls"], calls);
+    assert_eq!(generated["messages"], messages);
 }
 
 fn fit(census: &Path, out: &Path) -> Result<(Value, Vec<String>), String> {
