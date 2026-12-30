@@ -68,11 +68,11 @@ fn the_copy_takes_what_no_reader_holds_and_never_holds_the_writer() {
     assert!(held.busy);
     assert!(held.frames < held.log, "{held:?}");
     assert!(!held.whole());
-    assert!(!held.waited_for_reader);
+    assert!(!held.waited_for_progress);
     // A copy that waits gives up when the wait ends, as far as the other.
     let waited = copy(&copier, Duration::from_millis(50)).unwrap();
     let expected = Copied {
-        waited_for_reader: true,
+        waited_for_progress: true,
         ..held
     };
     assert_eq!(waited, expected);

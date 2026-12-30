@@ -1546,7 +1546,8 @@ impl IndexWriterThread {
             };
         let now = std::time::Instant::now();
         let can_retry = self.all_held.can_retry();
-        self.all_held.copy_ended(kept, done.waited_for_reader, now);
+        self.all_held
+            .copy_ended(kept, done.waited_for_progress, now);
         let Some(reason) = kept.filter(|_| !self.stop.is_cancelled()) else {
             if let LogHold::Holding { since, .. } = self.log_hold {
                 facts::log_held(since.elapsed());

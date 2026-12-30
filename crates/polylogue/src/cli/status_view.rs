@@ -514,13 +514,13 @@ fn archive(status: &Answer, view: &View<'_>) -> Vec<String> {
         }
         if log.copies_stopped_short > 0 {
             lines.push(format!(
-                "index log: {} times a read of an older state kept the log from being copied into the index in full; the copy finishes later",
+                "index log: incomplete checkpoints {}",
                 count_words(log.copies_stopped_short)
             ));
         }
         if log.truncations_refused > 0 {
             lines.push(format!(
-                "index log: {} times a read still open kept the copied log from being emptied; it grows until that read ends",
+                "index log: busy truncation attempts {}",
                 count_words(log.truncations_refused)
             ));
         }
@@ -533,7 +533,7 @@ fn archive(status: &Answer, view: &View<'_>) -> Vec<String> {
         }
         if log.held_seconds > 0.0 {
             lines.push(format!(
-                "index log: writing held {:.0} s until the log was truncated",
+                "index log: background writes held for {:.1} s in total",
                 log.held_seconds
             ));
         }

@@ -49,9 +49,9 @@ pub struct WriterFacts {
     schemars::JsonSchema,
 )]
 pub struct IndexLog {
-    /// Copies of the log a reader on an earlier state of it stopped short.
+    /// Checkpoints that reported busy or left uncopied frames.
     pub copies_stopped_short: u64,
-    /// Wholly copied logs a reader kept from being truncated.
+    /// Immediate truncations refused by SQLite after complete copies.
     pub truncations_refused: u64,
     /// The largest log a committed batch left, in bytes.
     pub largest_log_bytes: u64,
@@ -63,8 +63,7 @@ pub struct IndexLog {
     /// other units again.
     #[serde(default)]
     pub batches_lost: u64,
-    /// Seconds the writer held its work back until the log, past its limit,
-    /// was truncated.
+    /// Total seconds in completed background holds, including expired holds.
     pub held_seconds: f64,
 }
 

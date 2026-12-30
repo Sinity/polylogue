@@ -933,7 +933,7 @@ fn report_overtaken_copy(w: &TestArchive) {
         .queue
         .send(IndexWriterMessage::LogCopied(log_copy::Copied {
             busy: false,
-            waited_for_reader: false,
+            waited_for_progress: false,
             log: 1,
             frames: 1,
         }))
