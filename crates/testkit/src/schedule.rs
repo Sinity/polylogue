@@ -267,9 +267,27 @@ pub(crate) fn begin_step(step: String) {
     progress.step = step;
 }
 
-/// Set for the child process of a [`ScheduleStep::KilledAt`] store: the home,
-/// the archive, the part size, the point and how often it passes first.
 const STORE_CHILD: &str = "POLYLOGUE_TESTKIT_STORE_CHILD";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CrashRequest {
+    home: PathBuf,
+    root: PathBuf,
+    spelled: Option<PathBuf>,
+    chunk: u64,
+    point: String,
+    skip: u32,
+    action: CrashAction,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+enum CrashAction {
+    Store,
+    Fill,
+    NewIndex,
+    Import(PathBuf),
+    Pack { path: PathBuf, since: Vec<PathBuf> },
+}
 
 /// The arguments with which this executable runs [`store_child`].
 static CHILD_ARGUMENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -284,49 +302,41 @@ pub fn store_children_run_as(arguments: &[&str]) {
 /// stops the process for its parent to kill.
 pub fn store_child() -> ! {
     let request = std::env::var(STORE_CHILD).expect("run by a KilledAt step");
-    let request: serde_json::Value = serde_json::from_str(&request).expect("the parent's request");
-    let text = |key: &str| request[key].as_str().expect(key);
-    let root = std::path::PathBuf::from(text("root"));
-    // Inside the parent's directory, which is removed though this process
-    // is killed.
-    let within = root.parent().expect("a directory holds the archive");
+    let request: CrashRequest = serde_json::from_str(&request).expect("the parent's request");
+    // The parent owns the directory and removes it even when the child dies.
+    let within = request
+        .root
+        .parent()
+        .expect("a directory holds the archive");
     let mut home = ClaudeHome::in_directory(tempfile::tempdir_in(within).expect("a directory"));
-    home.home = text("home").into();
-    home.root = root;
-    let point = declared_point(text("point")).expect("a declared point");
-    let mut delivery = Delivery {
-        home: &home,
-        files: &[],
-        chunk: request["chunk"].as_u64().expect("chunk"),
-        written: Vec::new(),
-        imported: Vec::new(),
-        engine: None,
-        broken: None,
-        authored: &[],
-        authored_written: Vec::new(),
-        left: None,
-        packs: Vec::new(),
-        spelled: request["spelled"].as_str().map(PathBuf::from),
-    };
+    home.home = request.home;
+    home.root = request.root;
+    let mut delivery = Delivery::new(&home, &[], &[], request.chunk);
+    delivery.spelled = request.spelled;
     delivery.engine();
-    let skip = request["skip"].as_u64().expect("skip") as u32;
-    fault::arm(point, "", Action::StopProcess, skip, 1);
-    if let Some(export) = request["import"].as_str() {
-        delivery.engine().import(&[export.into()]).ok();
-    } else if let Some(pack) = request["pack"].as_str() {
-        let since = request["since"].as_array().into_iter().flatten();
-        let since = since.map(|path| path.as_str().expect("a path").into());
-        write_pack(delivery.engine(), pack.as_ref(), since.collect()).ok();
-    } else if request["fill"] == true {
-        delivery.engine = None;
-        run(&mut delivery.filling_engine().0, Run::Loop);
-    } else if request["new_index"] == true {
-        run(delivery.engine(), Run::NewIndex);
-    } else {
-        delivery.engine().run_until_idle().ok();
+    fault::arm(&request.point, "", Action::StopProcess, request.skip, 1);
+    match request.action {
+        CrashAction::Import(export) => {
+            delivery
+                .engine()
+                .import(&[export])
+                .expect("import before the kill point");
+        }
+        CrashAction::Pack { path, since } => {
+            write_pack(delivery.engine(), &path, since).expect("export before the kill point");
+        }
+        CrashAction::Fill => {
+            delivery.engine = None;
+            run(&mut delivery.filling_engine().0, Run::Loop);
+        }
+        CrashAction::NewIndex => {
+            run(delivery.engine(), Run::NewIndex);
+        }
+        CrashAction::Store => {
+            run(delivery.engine(), Run::Store);
+        }
     }
-    // The parent kills the process before this.
-    std::process::exit(NOT_REACHED)
+    fault::missed_stop();
 }
 
 /// Writes a pack of the engine's archive beside it, with fixed facts about
@@ -341,9 +351,6 @@ fn write_pack(engine: &Engine, path: &Path, since: Vec<PathBuf>) -> polylogue_st
         .export_pack(path, &selection, "test", 1_790_000_000_000, &|| Ok(()))
         .map(drop)
 }
-
-/// The child's exit status when its store never reached the point.
-const NOT_REACHED: i32 = 88;
 
 impl Schedule {
     /// Every file written whole, in order, then stored once; exports
@@ -537,7 +544,24 @@ struct PackFile {
     imported: bool,
 }
 
-impl Delivery<'_> {
+impl<'a> Delivery<'a> {
+    fn new(home: &'a ClaudeHome, files: &'a [File], authored: &'a [Authored], chunk: u64) -> Self {
+        Self {
+            home,
+            files,
+            chunk,
+            written: vec![0; files.len()],
+            imported: vec![false; files.len()],
+            engine: None,
+            broken: None,
+            authored,
+            authored_written: vec![false; authored.len()],
+            left: None,
+            packs: Vec::new(),
+            spelled: None,
+        }
+    }
+
     fn engine(&mut self) -> &mut Engine {
         if self.engine.is_none() {
             self.engine = Some(self.engine_of(None));
@@ -705,7 +729,7 @@ impl Delivery<'_> {
             ScheduleStep::FillKilledAt { point, skip } => {
                 self.engine = None;
                 delete_index(&self.home.root);
-                self.killed_at(point, skip, serde_json::json!({"fill": true}));
+                self.killed_at(point, skip, CrashAction::Fill);
             }
             ScheduleStep::Fill => {
                 self.engine = None;
@@ -773,15 +797,15 @@ impl Delivery<'_> {
                 self.disarm();
             }
             ScheduleStep::KilledAt { point, skip } => {
-                self.killed_at(point, skip, serde_json::json!({}));
+                self.killed_at(point, skip, CrashAction::Store);
             }
             ScheduleStep::NewIndexKilledAt { point, skip } => {
-                self.killed_at(point, skip, serde_json::json!({"new_index": true}));
+                self.killed_at(point, skip, CrashAction::NewIndex);
                 authored::defect_after_a_killed_index(self.home);
             }
             ScheduleStep::ImportKilledAt { file, point, skip } => {
                 let path = self.place_export(file);
-                self.killed_at(point, skip, serde_json::json!({"import": path}));
+                self.killed_at(point, skip, CrashAction::Import(path));
             }
             ScheduleStep::SeedVectors => authored::seed_vectors(self.engine()),
             ScheduleStep::CheckVectors => authored::check_vectors(self.engine()),
@@ -1043,7 +1067,7 @@ impl Delivery<'_> {
     /// Begins to import `path` and is stopped at a fault point.
     fn import_stopped(&mut self, path: &Path, (stop, point): (Stop, &'static str)) {
         if stop == Stop::Killed {
-            return self.killed_at(point, 0, serde_json::json!({"import": path}));
+            return self.killed_at(point, 0, CrashAction::Import(path.to_owned()));
         }
         fault::arm(point, "", Action::Fail, 0, 1);
         self.engine().import(&[path.to_owned()]).ok();
@@ -1077,7 +1101,14 @@ impl Delivery<'_> {
             None => write_pack(self.engine(), &path, since).expect("write a pack"),
             Some((stop, point)) => {
                 if stop == Stop::Killed {
-                    self.killed_at(point, 0, serde_json::json!({"pack": path, "since": since}));
+                    self.killed_at(
+                        point,
+                        0,
+                        CrashAction::Pack {
+                            path: path.clone(),
+                            since,
+                        },
+                    );
                 } else {
                     fault::arm(point, "", Action::Fail, 0, 1);
                     write_pack(self.engine(), &path, since).expect_err("a stopped export");
@@ -1106,49 +1137,36 @@ impl Delivery<'_> {
         }
     }
 
-    /// Runs a store in a child process and kills it at `point`. `instead`
-    /// asks for other work: `import` of a file, or a `new_index`.
-    #[allow(unsafe_code)]
-    fn killed_at(&mut self, point: &str, skip: u32, instead: serde_json::Value) {
-        use std::os::unix::process::ExitStatusExt as _;
+    /// Reopen in a child and kill it at the declared point of the action.
+    fn killed_at(&mut self, point: &str, skip: u32, action: CrashAction) {
         self.engine = None;
         let arguments = CHILD_ARGUMENTS.locked().clone();
         assert!(
             !arguments.is_empty(),
             "this executable names no store child (store_children_run_as)"
         );
-        let mut request = instead;
-        request["home"] = serde_json::json!(self.home.home);
-        request["root"] = serde_json::json!(self.home.root);
-        request["spelled"] = serde_json::json!(self.spelled);
-        request["chunk"] = self.chunk.into();
-        request["point"] = point.into();
-        request["skip"] = skip.into();
-        let mut child = polylogue_sandbox::die_with_parent(
+        let request = CrashRequest {
+            home: self.home.home.clone(),
+            root: self.home.root.clone(),
+            spelled: self.spelled.clone(),
+            chunk: self.chunk,
+            point: point.to_owned(),
+            skip,
+            action,
+        };
+        let child = polylogue_sandbox::die_with_parent(
             std::process::Command::new(std::env::current_exe().expect("this executable"))
                 .args(arguments)
-                .env(STORE_CHILD, request.to_string())
+                .env(
+                    STORE_CHILD,
+                    serde_json::to_string(&request).expect("the store request"),
+                )
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null()),
         )
         .spawn()
         .expect("start the store child");
-        let mut status = 0;
-        let pid = child.id() as libc::pid_t;
-        // SAFETY: waits for this process's own child and writes its status.
-        let waited = unsafe { libc::waitpid(pid, &raw mut status, libc::WUNTRACED) };
-        assert_eq!(waited, pid, "wait for the store child");
-        assert!(
-            !(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == NOT_REACHED),
-            "the store never reached {point}"
-        );
-        assert!(
-            libc::WIFSTOPPED(status),
-            "the store child ended before {point}: status {status}"
-        );
-        child.kill().expect("kill the store child");
-        let ended = child.wait().expect("reap the store child");
-        assert_eq!(ended.signal(), Some(libc::SIGKILL));
+        fault::kill_at(child, point);
     }
 
     /// The path of an export, which is written there when it is not yet.
@@ -1274,20 +1292,8 @@ pub(crate) fn deliver_all(
     broken: Option<&str>,
 ) -> (Engine, ArchiveLock) {
     {
-        let mut delivery = Delivery {
-            home,
-            files,
-            chunk: schedule.chunk,
-            written: vec![0; files.len()],
-            imported: vec![false; files.len()],
-            engine: None,
-            broken,
-            authored,
-            authored_written: vec![false; authored.len()],
-            left: None,
-            packs: Vec::new(),
-            spelled: None,
-        };
+        let mut delivery = Delivery::new(home, files, authored, schedule.chunk);
+        delivery.broken = broken;
         delivery.disarm();
         if let Some(broken) = broken {
             home.append(

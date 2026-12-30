@@ -8,7 +8,8 @@ publish.workspace = true
 
 # Files outside the package that named tests read (docs/testing.md).
 [package.metadata.devkit.read-by-tests]
-"../../examples/cases" = ["every_case_file_gives_its_facts"]
+"../../examples/cases" = ["every_case_file_gives_its_facts", "serving_an_unfinished_index_fails_its_case"]
+"../../examples/cases/interrupted-stores.toml" = ["a_missed_kill_fails_the_delivery_that_requested_it"]
 
 [dependencies]
 hex.workspace = true

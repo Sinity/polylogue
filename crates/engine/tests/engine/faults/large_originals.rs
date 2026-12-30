@@ -56,7 +56,7 @@ fn large_original_child() {
         .import_with_options(&[base.join("large.jsonl")], &options())
         .expect("import failed before the kill point");
     // Killed by the parent before this.
-    std::process::exit(88);
+    fault::missed_stop();
 }
 
 fn staged_bytes(root: &std::path::Path) -> u64 {
@@ -69,9 +69,8 @@ fn staged_bytes(root: &std::path::Path) -> u64 {
         .sum()
 }
 
-#[allow(unsafe_code)]
 fn kill_at(w: &ClaudeHome, point: &str) {
-    let mut child = polylogue_sandbox::die_with_parent(
+    let child = polylogue_sandbox::die_with_parent(
         std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -84,21 +83,13 @@ fn kill_at(w: &ClaudeHome, point: &str) {
     )
     .spawn()
     .unwrap();
-    let mut status = 0;
-    assert_eq!(
-        unsafe { libc::waitpid(child.id() as libc::pid_t, &mut status, libc::WUNTRACED) },
-        child.id() as libc::pid_t
-    );
-    assert!(
-        libc::WIFSTOPPED(status),
-        "child exited before {point}: {status}"
-    );
     if point == "staging.before_finish" {
-        assert!(staged_bytes(&w.root) >= 1 << 20);
+        let bytes = fault::kill_on_stop(child, point, || staged_bytes(&w.root))
+            .unwrap_or_else(|| panic!("child never reached {point}"));
+        assert!(bytes >= 1 << 20);
+    } else {
+        fault::kill_at(child, point);
     }
-    child.kill().unwrap();
-    use std::os::unix::process::ExitStatusExt;
-    assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
 }
 
 /// How many inputs, revisions, extents and blobs the whole archive has

@@ -123,6 +123,52 @@ mod armed {
     use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
     use std::sync::{Condvar, Mutex};
 
+    const NOT_REACHED: i32 = 87;
+
+    /// A child that finishes without hitting its stop point must be
+    /// distinguishable from a failed assertion or an unrelated crash.
+    pub fn missed_stop() -> ! {
+        std::process::exit(NOT_REACHED)
+    }
+
+    /// Wait for a child armed with [`Action::StopProcess`], then kill and
+    /// reap it without letting the writer unwind or flush anything.
+    #[track_caller]
+    pub fn kill_at(child: std::process::Child, point: &str) {
+        assert!(
+            kill_on_stop(child, point, || ()).is_some(),
+            "child never reached {point}"
+        );
+    }
+
+    /// Like [`kill_at`], but take a reading while the writer is stopped.
+    /// Assert on the reading after the child has been reaped. Only a child
+    /// reporting [`missed_stop`] can yield `None`.
+    #[track_caller]
+    pub fn kill_on_stop<T>(
+        mut child: std::process::Child,
+        point: &str,
+        observe: impl FnOnce() -> T,
+    ) -> Option<T> {
+        use rustix::process::{Pid, WaitOptions, waitpid};
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let pid = Pid::from_child(&child);
+        let (_, status) = rustix::io::retry_on_intr(|| waitpid(Some(pid), WaitOptions::UNTRACED))
+            .expect("wait for the writer")
+            .expect("blocking wait");
+        if status.exit_status() == Some(NOT_REACHED) {
+            return None;
+        }
+        assert!(status.stopped(), "child failed before {point}: {status:?}");
+        let reading = observe();
+        child.kill().expect("kill the stopped writer");
+        let exit = child.wait().expect("reap the writer");
+        assert_eq!(exit.signal(), Some(libc::SIGKILL), "{exit}");
+        assert_eq!(status.stopping_signal(), Some(libc::SIGSTOP), "{status:?}");
+        Some(reading)
+    }
+
     /// `(point, subject substring, action, reaches to let pass, hits left)`.
     #[allow(clippy::type_complexity)]
     static POINTS: Mutex<Vec<(String, String, Action, u32, u32)>> = Mutex::new(Vec::new());
@@ -345,8 +391,8 @@ mod armed {
 
 #[cfg(any(test, feature = "faults"))]
 pub use armed::{
-    Pause, ReleaseOnDrop, arm, clear, held, pause, recorded, release, release_held, wait_held,
-    wait_held_within, wait_recorded,
+    Pause, ReleaseOnDrop, arm, clear, held, kill_at, kill_on_stop, missed_stop, pause, recorded,
+    release, release_held, wait_held, wait_held_within, wait_recorded,
 };
 
 /// Reaching `point` for `subject` (a path, a table): fails, panics, stops the

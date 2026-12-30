@@ -23,7 +23,7 @@ fn failed_write_child() {
     if std::env::var("POLYLOGUE_WRITE_ACTION").unwrap() == "stop" {
         fault::arm(&point, "", Action::StopProcess, 0, 1);
         engine.run_until_idle().unwrap();
-        panic!("the configured crash point was not reached: {point}");
+        fault::missed_stop();
     }
     // Every attempt fails, including the writer's attempts to split a group.
     fault::arm(&point, "", Action::Fail, 0, u32::MAX);
@@ -52,7 +52,6 @@ fn failed_write_child() {
     std::process::exit(86);
 }
 
-#[allow(unsafe_code)]
 pub(super) fn interrupt_write(w: &ClaudeHome, point: &str, fail: bool) {
     let mut child = polylogue_sandbox::die_with_parent(
         std::process::Command::new(std::env::current_exe().unwrap())
@@ -76,20 +75,7 @@ pub(super) fn interrupt_write(w: &ClaudeHome, point: &str, fail: bool) {
         );
         return;
     }
-    let mut status = 0;
-    // The child stops the whole process at the write boundary; no destructor runs.
-    assert_eq!(
-        unsafe { libc::waitpid(child.id() as libc::pid_t, &mut status, libc::WUNTRACED) },
-        child.id() as libc::pid_t
-    );
-    assert_eq!(
-        (libc::WIFSTOPPED(status), libc::WSTOPSIG(status)),
-        (true, libc::SIGSTOP),
-        "child exited before {point}: {status}"
-    );
-    child.kill().unwrap();
-    use std::os::unix::process::ExitStatusExt;
-    assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+    fault::kill_at(child, point);
 }
 
 fn stored_inputs(w: &ClaudeHome) -> Vec<(String, Vec<u8>)> {
@@ -410,7 +396,7 @@ fn killed_child() {
         run_kill_scenario(&mut engine, &export);
     }
     // The scenario does not reach this point.
-    std::process::exit(87);
+    fault::missed_stop();
 }
 
 // Partition every declared point, including new ones, so nextest can
@@ -536,7 +522,6 @@ fn restart_after_kill_at_other_points() {
 /// A process killed at any declared point the loop reaches leaves an
 /// archive and index the next start continues from: running the scenario
 /// again gives what an uninterrupted run gives.
-#[allow(unsafe_code)]
 fn check_restarts(group: Area, expected: &[&str]) {
     let clean = ClaudeHome::new();
     let export = kill_scenario(&clean);
@@ -576,7 +561,7 @@ fn check_restarts(group: Area, expected: &[&str]) {
             tempfile::tempdir_in(polylogue_sandbox::disk_scratch()).unwrap(),
         );
         let export = kill_scenario(&w);
-        let mut child = polylogue_sandbox::die_with_parent(
+        let child = polylogue_sandbox::die_with_parent(
             std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -591,18 +576,9 @@ fn check_restarts(group: Area, expected: &[&str]) {
         )
         .spawn()
         .unwrap();
-        let mut status = 0;
-        assert_eq!(
-            unsafe { libc::waitpid(child.id() as libc::pid_t, &mut status, libc::WUNTRACED) },
-            child.id() as libc::pid_t
-        );
-        if libc::WIFEXITED(status) {
-            assert_eq!(libc::WEXITSTATUS(status), 87, "{point}: child failed");
+        if fault::kill_on_stop(child, point, || ()).is_none() {
             continue;
         }
-        assert!(libc::WIFSTOPPED(status), "{point}: {status}");
-        child.kill().unwrap();
-        assert!(!child.wait().expect("reap killed child").success());
         reached.push(point);
         if point == "summary.before_apply" {
             let records = w.export("chatgpt:c2");

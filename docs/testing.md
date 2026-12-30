@@ -83,6 +83,8 @@ The mixed generator records Codex answer IDs and text, copied answers in prefix 
 
 Crash tests stop the writer after each of append, sync and commit, and check that the next open resumes each state a crash can leave, losing only the uncommitted group ([architecture.md#durability](architecture.md#durability) owns the states).
 
+A crash test arms `Action::StopProcess` in the child and calls `fault::kill_at` in the parent. The parent must witness the stop, kill the child and confirm its exit by signal before reopening the archive. A child that finishes the action calls `fault::missed_stop`. That fails a named case and is distinct from a child that panicked. The restart tests use `fault::kill_on_stop` to collect the points their scenario actually reaches and compare that set with the expected points.
+
 Store unit tests always include the fault registry. The `faults` feature exposes it to tests in other crates. Only a test's own call to arm a named point activates it, in that process. The names checked by product code are declared in `crates/store/src/fault.rs`. Arming or checking an undeclared name is an error. Points sit at write steps (between commits, inside a group, during migration and catch-up) and at readers whose deadlines a test exercises. Shipped builds never enable the feature. Tests that check durability use a real filesystem.
 
 ## Scenarios

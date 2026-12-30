@@ -129,13 +129,12 @@ fn authored_crash_child() {
     let report = engine.import(&[base.join("records.jsonl")]).unwrap();
     assert!(report.refused.is_empty(), "{report:?}");
     assert!(report.work.errors.is_empty(), "{report:?}");
-    panic!("the configured crash point was not reached");
+    polylogue_store::fault::missed_stop();
 }
 
 #[cfg(feature = "faults")]
-#[allow(unsafe_code)]
 fn interrupt_authored_import(w: &ClaudeHome, point: &str) {
-    let mut child = polylogue_sandbox::die_with_parent(
+    let child = polylogue_sandbox::die_with_parent(
         std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -148,17 +147,7 @@ fn interrupt_authored_import(w: &ClaudeHome, point: &str) {
     )
     .spawn()
     .unwrap();
-    let mut status = 0;
-    assert_eq!(
-        unsafe { libc::waitpid(child.id() as libc::pid_t, &mut status, libc::WUNTRACED) },
-        child.id() as libc::pid_t
-    );
-    assert!(
-        libc::WIFSTOPPED(status),
-        "child exited before {point}: {status}"
-    );
-    child.kill().unwrap();
-    assert!(!child.wait().unwrap().success());
+    polylogue_store::fault::kill_at(child, point);
 }
 
 #[cfg(feature = "faults")]

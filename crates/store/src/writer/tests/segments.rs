@@ -107,12 +107,12 @@ fn segment_crash_child() {
         crate::fault::arm(&point, "", crate::fault::Action::StopProcess, 0, 1);
         let writer = Writer::start(&archive).unwrap();
         writer.flush_rows().unwrap();
-        panic!("the suffix publication boundary was not reached");
+        crate::fault::missed_stop();
     }
     let writer = Writer::start(&archive).unwrap();
     crate::fault::arm(&point, "", crate::fault::Action::StopProcess, 0, 1);
     append(&archive, &writer, "second", b"second immutable source\n").unwrap();
-    panic!("the configured durability boundary was not reached");
+    crate::fault::missed_stop();
 }
 
 /// The rows an uninterrupted run leaves, apart from observation identities.
@@ -233,26 +233,8 @@ fn crash_leaves_only_a_tail_at_each_product_commit_boundary() {
     }
 }
 
-#[allow(unsafe_code)]
-fn wait_stopped(pid: libc::pid_t) -> i32 {
-    let mut status = 0;
-    // This test owns pid; status is a live, uniquely borrowed output cell.
-    loop {
-        let result = unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED) };
-        if result == pid {
-            return status;
-        }
-        let error = std::io::Error::last_os_error();
-        assert_eq!(
-            error.kind(),
-            std::io::ErrorKind::Interrupted,
-            "waitpid: {error}"
-        );
-    }
-}
-
 fn kill_at(root: &std::path::Path, point: &str) {
-    let mut child = polylogue_sandbox::die_with_parent(&mut std::process::Command::new(
+    let child = polylogue_sandbox::die_with_parent(&mut std::process::Command::new(
         std::env::current_exe().unwrap(),
     ))
     .args([
@@ -266,14 +248,7 @@ fn kill_at(root: &std::path::Path, point: &str) {
     .stderr(std::process::Stdio::null())
     .spawn()
     .unwrap();
-    let pid = child.id() as libc::pid_t;
-    let status = wait_stopped(pid);
-    assert!(
-        libc::WIFSTOPPED(status),
-        "child exited before {point}: {status}"
-    );
-    child.kill().unwrap();
-    assert!(!child.wait().unwrap().success());
+    crate::fault::kill_at(child, point);
 }
 
 /// The first serving index commits its newest suffix before taking in

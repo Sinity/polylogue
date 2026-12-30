@@ -63,7 +63,7 @@ fn killed_handoff_child() {
     fault::arm(&point, "", Action::StopProcess, 0, 1);
     hand_off(&mut engine, &spool);
     // The armed point stops the process before this.
-    std::process::exit(87);
+    fault::missed_stop();
 }
 
 /// The bytes the archive stores for the published prompt.
@@ -86,7 +86,6 @@ fn archived(engine: &crate::Engine, prompt: &Path) -> Vec<u8> {
 }
 
 #[test]
-#[allow(unsafe_code)]
 fn a_killed_handoff_loses_no_spooled_byte() {
     let original = super::body("kept until archived");
     for point in [
@@ -108,7 +107,7 @@ fn a_killed_handoff_loses_no_spooled_byte() {
             c.publish(&kept).unwrap();
             (spool, kept.body)
         };
-        let mut child = polylogue_sandbox::die_with_parent(
+        let child = polylogue_sandbox::die_with_parent(
             std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -123,17 +122,7 @@ fn a_killed_handoff_loses_no_spooled_byte() {
         )
         .spawn()
         .unwrap();
-        let mut status = 0;
-        assert_eq!(
-            unsafe { libc::waitpid(child.id() as libc::pid_t, &mut status, libc::WUNTRACED) },
-            child.id() as libc::pid_t
-        );
-        assert!(
-            libc::WIFSTOPPED(status),
-            "{point}: the child did not stop there: {status}"
-        );
-        child.kill().unwrap();
-        assert!(!child.wait().expect("reap killed child").success());
+        fault::kill_at(child, point);
 
         assert_eq!(
             std::fs::read(&pending).unwrap(),

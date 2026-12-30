@@ -46,6 +46,27 @@ fn case_part(part: usize) {
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
 
+/// The store succeeds, but cannot possibly reach the requested occurrence.
+#[test]
+fn a_missed_kill_fails_the_delivery_that_requested_it() {
+    use polylogue_testkit::cases::Case;
+    use polylogue_testkit::schedule::{Schedule, ScheduleStep};
+    store_children_run_as(&["--exact", "cases::case_store_child", "--ignored"]);
+    let mut case = Case::read(&case_dir().join("interrupted-stores.toml")).unwrap();
+    let mut way = Schedule::whole(&case.files);
+    way.steps.push(ScheduleStep::KilledAt {
+        point: "write.archive_commit",
+        skip: u32::MAX,
+    });
+    case.ways = vec![("missed commit".into(), way)];
+    let failure = case.run().expect_err("no child stopped at the commit");
+    assert_eq!(failure.way, "missed commit");
+    assert!(
+        failure.what.contains("never reached write.archive_commit"),
+        "{failure}"
+    );
+}
+
 /// The case of a killed index fails when the unfinished one is served.
 #[test]
 fn serving_an_unfinished_index_fails_its_case() {
