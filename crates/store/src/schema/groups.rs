@@ -293,25 +293,38 @@ pub fn check_groups(conn: &Connection) -> Result<GroupCheck> {
         .map(|g| g.name)
         .filter(|name| recompute.contains(name))
         .collect();
-    let kept: BTreeMap<&str, u32> = GROUPS
+    let mut kept: BTreeMap<&str, u32> = GROUPS
         .iter()
         .filter(|group| !recompute.contains(&group.name))
         .filter_map(|group| Some((group.name, reachable(group)?.steps)))
         .collect();
+    // Search 3 replaced the numbered output files only. The catalog,
+    // pending work and tool-call postings have exactly the same rules.
+    // Replace the files and queue their refill in this transaction as
+    // usual, without tokenizing every command before the first read.
+    if stored.get("search") == Some(&GroupVersion { rule: 2, steps: 1 })
+        && group("search").version() == (GroupVersion { rule: 3, steps: 1 })
+    {
+        kept.insert("search", 1);
+    }
     for name in recompute.iter().rev() {
-        drop_group(&tx, group(name))?;
+        if !kept.contains_key(name) {
+            drop_group(&tx, group(name))?;
+        }
     }
     for group in GROUPS {
         group.run(&tx, kept.get(group.name).copied().unwrap_or(0))?;
     }
     drop_undeclared(&tx)?;
-    if recompute.contains(&"search") {
+    if !kept.contains_key("search") {
         // The triggers can run as soon as catch-up begins. Their deletes
         // require postings for the calls, even before text refill.
         tx.execute(
             "INSERT INTO tool_call_trigram(tool_call_trigram) VALUES ('rebuild')",
             [],
         )?;
+    }
+    if recompute.contains(&"search") {
         // The full-text entries are keyed by text rows, and a recreated
         // text table numbers its rows from the start: the entries of the
         // rows before would name other texts. The group starts with an

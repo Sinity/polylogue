@@ -367,7 +367,7 @@ fn a_capture_facts_recompute_equals_a_fresh_fill() {
 }
 
 #[test]
-fn an_older_search_rule_refolds_existing_output() {
+fn numbered_output_files_are_replaced_without_rebuilding_command_postings() {
     let w = filled();
     let output = |w: &TestArchive| {
         let conn = crate::archive::open_read(&w.archive.index_db()).unwrap();
@@ -378,16 +378,25 @@ fn an_older_search_rule_refolds_existing_output() {
     // Leave their directory in place until the catalog selects a new set.
     let w = w.reopen_after(|index| {
         std::fs::rename(&old, old.with_file_name("0.db")).unwrap();
-        rusqlite::Connection::open(index)
-            .unwrap()
-            .execute(
-                "UPDATE meta SET value = json_set(value, '$.search.rule', 2)
-             WHERE key = 'group_versions'",
-                [],
-            )
-            .unwrap();
+        let conn = rusqlite::Connection::open(index).unwrap();
+        // A non-default FTS setting identifies the original trigram table.
+        conn.execute_batch(
+            "INSERT INTO tool_call_trigram(tool_call_trigram, rank) VALUES ('automerge', 8);
+             UPDATE meta SET value = json_set(value, '$.search.rule', 2)
+             WHERE key = 'group_versions';",
+        )
+        .unwrap();
     });
     let selected = output(&w);
+    let automerge: i64 = crate::archive::open_read(&w.archive.index_db())
+        .unwrap()
+        .query_row(
+            "SELECT v FROM tool_call_trigram_config WHERE k = 'automerge'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(automerge, 8);
     // A stop after selection, before any refill, keeps the pending work.
     let w = w.reopen_after(|_| {});
     assert_eq!(output(&w), selected);
