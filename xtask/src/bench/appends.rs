@@ -20,6 +20,7 @@
 //! traced files cut again before each run) and its archive is cloned by
 //! reflink for each run; the sample still gives the appended bytes.
 use super::cold::{self, Run};
+use super::foreground;
 use super::results::{self, Figures, Results};
 use super::sample::Sample;
 use super::unit::{Accounting, Limits, Wrapper};
@@ -88,7 +89,7 @@ pub struct AppendsArgs {
     /// directory as a base for `--base`, and replay nothing.
     #[arg(long)]
     pub settle_only: bool,
-    /// Reads (a listing, a session read and a search, in turn) per minute
+    /// Reads (listing, session read, search and session-start brief) per minute
     /// during the replay, timed as reads under load; 0 for none.
     #[arg(long, default_value_t = 0)]
     pub reads_per_minute: u32,
@@ -608,11 +609,7 @@ pub fn run(
             failure
         })
     };
-    let (finish_reads, until) = mpsc::channel();
-    let reader = (args.reads_per_minute > 0).then(|| {
-        let (client, per_minute) = (run.client.clone(), args.reads_per_minute);
-        thread::spawn(move || cold::read_load(client, per_minute, until))
-    });
+    let reads = foreground::Load::start(&run.client, args.reads_per_minute, started);
     let replay_started = Instant::now();
     let mut first_write = None;
     let mut appended = 0u64;
@@ -646,12 +643,7 @@ pub fn run(
     drop(stop);
     drop(db);
     let exited = !unit.running();
-    drop(finish_reads);
-    let timings = reader
-        .map(|reader| reader.join())
-        .transpose()
-        .map_err(|panic| format!("read load panicked: {panic:?}"))?
-        .unwrap_or_default();
+    let timings = reads.finish()?;
     // Sample both boundaries on the same replay. A second replay would
     // change cache state and the timing of background writeback.
     let unflushed = unit.accounting().since(before);
@@ -725,7 +717,7 @@ pub fn run(
     }
     writer_figures(&mut figures, &before_append, &after_append);
     cold::counter_figures(&mut figures, &after_append);
-    let reads = cold::read_figures(&mut figures, &timings);
+    let reads = foreground::read_figures(&mut figures, &timings);
     let (p50, p95, max) = results::percentiles(seen)
         .map_or((None, None, None), |(a, b, c)| (Some(a), Some(b), Some(c)));
     figures.time("append_to_indexed.p50_seconds", p50);

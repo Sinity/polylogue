@@ -28,11 +28,11 @@
 pub(super) mod measurement;
 use measurement::Observation;
 
-use super::answers;
 use super::daemon::{self, Client};
 use super::results::{self, Figures, Results};
 use super::sample::Sample;
 use super::unit::{self, Accounting, Limits, MemoryEvents, Unit, Wrapper};
+use super::{answers, foreground};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -45,7 +45,6 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, RecvTimeoutError},
     },
     thread,
     time::{Duration, Instant},
@@ -97,7 +96,7 @@ pub struct ColdArgs {
     pub priority: super::unit::Priority,
     #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..))]
     pub poll_seconds: u64,
-    /// Reads (a listing, a session read and a search, in turn) per minute
+    /// Reads (listing, session read, search and session-start brief) per minute
     /// during the run, timed as reads under load; 0 for none.
     #[arg(long, default_value_t = 0)]
     pub reads_per_minute: u32,
@@ -787,6 +786,12 @@ impl Run {
         if let (Some(base), Some(extra)) = (conditions.as_object_mut(), extra.as_object()) {
             base.extend(extra.clone());
         }
+        if conditions["reads_per_minute"]
+            .as_u64()
+            .is_some_and(|n| n > 0)
+        {
+            conditions["read_mix"] = json!(foreground::MIX);
+        }
         conditions
     }
 }
@@ -964,116 +969,6 @@ pub fn mark_parsed_by_another_parser(index: &Path, origins: &[String]) -> Result
         .trim()
         .parse()
         .map_err(|e| format!("sqlite3 counted no changed chains: {e}"))
-}
-
-/// A word worth searching for in a title: its longest alphabetic run of
-/// five letters or more.
-pub fn search_word(title: &str) -> Option<String> {
-    title
-        .split(|c: char| !c.is_alphabetic())
-        .filter(|w| w.chars().count() >= 5)
-        .max_by_key(|w| w.chars().count())
-        .map(str::to_lowercase)
-}
-
-pub(super) struct ReadTiming {
-    class: &'static str,
-    seconds: f64,
-    failure: Option<Value>,
-}
-
-impl ReadTiming {
-    pub(super) fn from_reply(class: &'static str, reply: daemon::Reply) -> Self {
-        let failure = (!reply.answered()).then(|| {
-            json!({
-                "exit_code": reply.code,
-                "error": reply.value.as_ref().and_then(|v| v.get("error")),
-                "notes": reply.value.as_ref().and_then(|v| v.get("notes")),
-                "stderr": reply.error,
-            })
-        });
-        Self {
-            class,
-            seconds: reply.seconds,
-            failure,
-        }
-    }
-}
-
-/// Reads at a fixed rate: a listing, a read of its first session, a search
-/// for a title word (or "test" without one), in turn.
-pub(super) fn read_load(client: Client, per_minute: u32, until: Receiver<()>) -> Vec<ReadTiming> {
-    let mut timings = Vec::new();
-    let interval = Duration::from_secs_f64(60.0 / f64::from(per_minute));
-    let mut session: Option<(String, Option<String>)> = None;
-    let mut delay = Duration::ZERO;
-    while let Err(RecvTimeoutError::Timeout) = until.recv_timeout(delay) {
-        let began = Instant::now();
-        let (class, reply) = match (timings.len() % 3, &session) {
-            (1, Some((id, _))) => (
-                "read",
-                client.request(&[format!("session:{id}").as_str(), "read", "--budget", "4000"]),
-            ),
-            (2, _) => {
-                let word = session
-                    .as_ref()
-                    .and_then(|(_, word)| word.as_deref())
-                    .unwrap_or("test");
-                (
-                    "search",
-                    client.request(&[
-                        format!("messages where \"{word}\"").as_str(),
-                        "--page-size",
-                        "5",
-                    ]),
-                )
-            }
-            _ => {
-                let reply = client.request(&["sessions", "--page-size", "20"]);
-                if let Some(row) = reply
-                    .value
-                    .as_ref()
-                    .and_then(daemon::rows)
-                    .and_then(|rows| rows.first())
-                    && let Some(id) = row["id"].as_str()
-                {
-                    session = Some((id.to_owned(), row["title"].as_str().and_then(search_word)));
-                }
-                ("list", reply)
-            }
-        };
-        timings.push(ReadTiming::from_reply(class, reply));
-        delay = interval.saturating_sub(began.elapsed());
-    }
-    timings
-}
-
-/// Read latency figures by class: p50, p95 and largest.
-pub(super) fn read_figures(figures: &mut Figures, timings: &[ReadTiming]) -> Value {
-    let mut by_class: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
-    let mut failed: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut failures = Vec::new();
-    for (turn, timing) in timings.iter().enumerate() {
-        if let Some(reason) = &timing.failure {
-            *failed.entry(timing.class).or_default() += 1;
-            failures.push(json!({
-                "probe": turn + 1, "class": timing.class, "seconds": timing.seconds, "reason": reason
-            }));
-        } else {
-            by_class
-                .entry(timing.class)
-                .or_default()
-                .push(timing.seconds);
-        }
-    }
-    for (class, values) in &by_class {
-        let (p50, p95, max) = results::percentiles(values).expect("a class has values");
-        figures.time(format!("read.{class}.p50_seconds"), Some(p50));
-        figures.time(format!("read.{class}.p95_seconds"), Some(p95));
-        figures.time(format!("read.{class}.max_seconds"), Some(max));
-    }
-    json!({"answered": by_class.iter().map(|(k, v)| (k.to_string(), v.len())).collect::<BTreeMap<_, _>>(),
-           "failed": failed, "failures": failures})
 }
 
 /// Where the daemon's time went and what it held, from its own counters in
@@ -1371,12 +1266,7 @@ pub fn run(
         );
         thread::spawn(move || import_all(client, exports, started, stop, imports, done))
     });
-    let (finish_reads, until) = mpsc::channel();
-    let reader = (args.reads_per_minute > 0).then(|| {
-        let client = run.client.clone();
-        let per_minute = args.reads_per_minute;
-        thread::spawn(move || read_load(client, per_minute, until))
-    });
+    let reads = foreground::Load::start(&run.client, args.reads_per_minute, started);
     let mut progress =
         fs::File::create(run.dir.join("progress.jsonl")).map_err(|e| e.to_string())?;
     let mut observations: Vec<Observation> = Vec::new();
@@ -1530,8 +1420,7 @@ pub fn run(
     stop.store(true, Ordering::Relaxed);
     // Close the measurement window before requesting shutdown. Finish any
     // probe already in flight on the serving daemon and keep its result.
-    drop(finish_reads);
-    let timings = reader.map(thread::JoinHandle::join).transpose();
+    let timings = reads.finish();
     let last_launch = unit.log_start;
     let log_mark = unit::log_length(&run.log);
     unit_pressure = unit_pressure + unit.pressure().unwrap_or_default();
@@ -1555,9 +1444,7 @@ pub fn run(
             .join()
             .map_err(|panic| format!("import worker panicked: {panic:?}"))?;
     }
-    let timings = timings
-        .map_err(|panic| format!("read load panicked: {panic:?}"))?
-        .unwrap_or_default();
+    let timings = timings?;
     let load = load.finish()?;
     let imports_done = *imports_done.lock().expect("import end");
     let imports = imports.lock().expect("import log").clone();

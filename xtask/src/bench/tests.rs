@@ -1246,7 +1246,8 @@ fn nested_reports_get_a_short_private_socket_directory() {
 fn reads_under_load_report_percentiles_and_failures_by_class() {
     let mut figures = results::Figures::default();
     let timing = |class, seconds, code, value| {
-        cold::ReadTiming::from_reply(
+        foreground::ReadTiming::from_reply(
+            0.0,
             class,
             daemon::Reply {
                 code,
@@ -1256,7 +1257,7 @@ fn reads_under_load_report_percentiles_and_failures_by_class() {
             },
         )
     };
-    let detail = cold::read_figures(
+    let detail = foreground::read_figures(
         &mut figures,
         &[
             timing("list", 0.1, Some(0), Some(json!({"value": []}))),
@@ -1285,10 +1286,10 @@ fn reads_under_load_report_percentiles_and_failures_by_class() {
         "stopped during read composition after 123 SQLite steps"
     );
     assert_eq!(
-        cold::search_word("Fix the parser: offsets").as_deref(),
+        foreground::search_word("Fix the parser: offsets").as_deref(),
         Some("offsets")
     );
-    assert_eq!(cold::search_word("a b c"), None);
+    assert_eq!(foreground::search_word("a b c"), None);
 }
 
 #[test]
@@ -1298,7 +1299,8 @@ fn paired_read_latency_shows_deadlines_and_classes_with_no_answers() {
         let mut figures = results::Figures::default();
         let timings: Vec<_> = (0..10)
             .map(|i| {
-                cold::ReadTiming::from_reply(
+                foreground::ReadTiming::from_reply(
+                    0.0,
                     "search",
                     daemon::Reply {
                         code: Some(if i < answered { 0 } else { 4 }),
@@ -1313,7 +1315,7 @@ fn paired_read_latency_shows_deadlines_and_classes_with_no_answers() {
                 )
             })
             .collect();
-        let reads = cold::read_figures(&mut figures, &timings);
+        let reads = foreground::read_figures(&mut figures, &timings);
         let path = results::Results {
             workload: "cold",
             run: label.into(),

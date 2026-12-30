@@ -73,7 +73,7 @@ pub(super) struct Trace<'a> {
     pub imports: &'a [Value],
     pub imports_done: Option<f64>,
     pub restarts: &'a [Value],
-    pub timings: &'a [ReadTiming],
+    pub timings: &'a [foreground::ReadTiming],
     pub first_status_seconds: f64,
     pub end_seconds: f64,
     pub accounting: Accounting,
@@ -256,7 +256,7 @@ impl Trace<'_> {
             "max_parse_wait_seconds",
             max_wait.map(|ms| ms as f64 / 1000.0),
         );
-        let reads = read_figures(&mut figures, timings);
+        let reads = foreground::read_figures(&mut figures, timings);
         let time_left = time_left_check(observations, converged);
         for (point, check) in time_left["at"].as_object().into_iter().flatten() {
             figures.time(
