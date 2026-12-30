@@ -26,6 +26,7 @@ mod archive_sample;
 mod case;
 mod cold;
 mod compare;
+mod foreground;
 mod growth;
 mod hook;
 mod inventory;
