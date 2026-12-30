@@ -4,13 +4,44 @@
 use polylogue_testkit::cases::{case_dir, cases};
 use polylogue_testkit::schedule::{store_child, store_children_run_as};
 
-#[test]
-fn every_case_file_gives_its_facts() {
+// Keep the full set selectable by its name. Each part discovers the same
+// sorted case files at run time, so new cases need no change to the tests.
+mod every_case_file_gives_its_facts {
+    use super::case_part;
+
+    #[test]
+    fn first() {
+        case_part(0);
+    }
+
+    #[test]
+    fn second() {
+        case_part(1);
+    }
+
+    #[test]
+    fn third() {
+        case_part(2);
+    }
+
+    #[test]
+    fn fourth() {
+        case_part(3);
+    }
+}
+
+fn case_part(part: usize) {
     store_children_run_as(&["--exact", "cases::case_store_child", "--ignored"]);
     let cases = cases(&case_dir()).unwrap_or_else(|errors| panic!("{}", errors.join("\n")));
     let failures: Vec<String> = cases
         .iter()
-        .filter_map(|case| case.run().err().map(|failure| failure.to_string()))
+        .skip(part)
+        .step_by(4)
+        .filter_map(|case| {
+            case.run()
+                .err()
+                .map(|failure| format!("{}: {failure}", case.name))
+        })
         .collect();
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
