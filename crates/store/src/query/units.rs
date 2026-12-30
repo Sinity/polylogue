@@ -511,31 +511,9 @@ macro_rules! search {
     };
 }
 
-macro_rules! unit_specs {
-    ($(
-        $unit:ident $name:literal {
-            in_session: $in_session:literal,
-            main_time: $main_time:expr,
-            identity: [$(($term:literal, $identity:literal),)*],
-            tie_breakers: [$($tie:literal),*],
-            order_by_identity: $by_identity:literal,
-            columns: [$(($column:literal, $kind:ident, $expression:expr $(,)?),)*],
-            words: $words:ident $(($($search:tt)*))?,
-            relations: [$(($prefix:literal, $target:ident, $via:expr $(,)?),)*],
-            store: { $($member:ident : $value:expr,)* },
-        },
-    )*) => {
-        static UNITS: &[UnitSpec] = &[$({
-            const IDENTITY: &[&str] = &[$($identity,)* $($tie,)*];
-            UnitSpec {
-                identity: IDENTITY,
-                columns: &[$(($column, $expression, ColKind::$kind),)*],
-                order_by_identity: $by_identity,
-                search: search!($words $(($($search)*))?),
-                relations: &[$(rel($prefix, Unit::$target, $via),)*],
-                $($member: $value,)*
-            }
-        },)*];
+macro_rules! store_units {
+    ($($unit:ident $query:tt $store:tt)*) => {
+        static UNITS: &[UnitSpec] = &[$(UnitSpec $store,)*];
     };
 }
 
@@ -937,4 +915,4 @@ pub(crate) fn link_page(a: &Aliases) -> String {
 /// listing.
 pub(crate) const PAGE_SLOT_COUNT: &str = "(SELECT count(*) FROM authored.annotation_link sl JOIN authored.revision_standing sc ON sc.kind='annotation' AND sc.id=sl.annotation AND sc.state='current' WHERE sl.role='slot_of' AND sl.ref=pl_reference('page',{r}.root))";
 
-polylogue_query::polylogue_unit_declarations!(unit_specs);
+polylogue_query::polylogue_unit_declarations!(store_units);

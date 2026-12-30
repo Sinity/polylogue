@@ -4,8 +4,44 @@
 #[doc(hidden)]
 #[macro_export]
 macro_rules! polylogue_unit_declarations {
-    ($declare:ident) => {
+    // Match the declaration once. Each callback receives the variant and
+    // two field lists. Only the selected list expands, so SQL names resolve
+    // in Store alone.
+    (@project $declare:ident; $(
+        $unit:ident $name:literal {
+            in_session: $in_session:literal,
+            main_time: $main_time:expr,
+            identity: [$(($term:literal, $identity:literal),)*],
+            tie_breakers: [$($tie:literal),*],
+            order_by_identity: $by_identity:literal,
+            columns: [$(($column:literal, $kind:ident, $expression:expr $(,)?),)*],
+            words: $words:ident $(($($search:tt)*))?,
+            relations: [$(($prefix:literal, $target:ident, $via:expr $(,)?),)*],
+            store: { $($member:ident : $value:expr,)* },
+        },
+    )*) => {
         $declare! {
+            $($unit {
+                unit: Unit::$unit,
+                name: $name,
+                in_session: $in_session,
+                main_time: $main_time,
+                identity: &[$($term,)*],
+                columns: &[$(ColumnSpec { name: $column, kind: ColKind::$kind },)*],
+                words: words!($words $(($($search)*))?),
+                relations: &[$(Relation { prefix: $prefix, target: Unit::$target },)*],
+            } {
+                identity: &[$($identity,)* $($tie,)*],
+                columns: &[$(($column, $expression, ColKind::$kind),)*],
+                order_by_identity: $by_identity,
+                search: search!($words $(($($search)*))?),
+                relations: &[$(rel($prefix, Unit::$target, $via),)*],
+                $($member: $value,)*
+            })*
+        }
+    };
+    ($declare:ident) => {
+        $crate::polylogue_unit_declarations! { @project $declare;
             Sessions "sessions" {
                 in_session: false,
                 main_time: Some("last_active"),
