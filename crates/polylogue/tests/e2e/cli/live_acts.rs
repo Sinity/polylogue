@@ -42,7 +42,7 @@ fn cli(env: &crate::Fixture, args: &[&str]) -> Output {
     command.args(args).output().unwrap()
 }
 
-fn printed_cli(env: &crate::Fixture, line: &str) -> Output {
+pub(super) fn printed_cli(env: &crate::Fixture, line: &str) -> Output {
     let mut shell = Command::new("sh");
     env.environment(&mut shell);
     as_agent(env, &mut shell);
