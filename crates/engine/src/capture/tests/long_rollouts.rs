@@ -98,11 +98,17 @@ impl Long {
         self.running = Some(engine_of(&self.home));
     }
 
-    /// Five minutes pass, and nothing happens to the file.
+    /// Expire the original timer. The ordinary capture step must notice
+    /// it and queue the comparison itself.
     fn time_passes(&mut self) {
-        self.engine()
-            .capture
-            .compare_whole_at(Instant::now() + COMPARED_WITHIN);
+        let path = self.path.clone();
+        let capture = &mut self.engine().capture;
+        let due = Instant::now();
+        *capture
+            .to_compare
+            .get_mut(&path)
+            .expect("a pending comparison") = due;
+        assert!(capture.wakes_at().is_some_and(|wake| wake <= due));
     }
 
     fn due_at(&mut self) -> Option<Instant> {
@@ -206,8 +212,13 @@ fn a_long_rollout_at_rest_is_compared_whole_without_an_event() {
     assert_eq!(long.pass().file_capture.provider_prefix_bytes, 0);
     assert!(long.engine().capture.quiet());
     long.time_passes();
-    assert!(!long.engine().capture.quiet());
-    let report = long.pass();
+    // No watch event, no requested walk. Start from idle as the daemon
+    // does when its wait for the next comparison ends.
+    let mut report = Report::default();
+    long.engine()
+        .drive(&mut report, None, crate::Engine::quiet)
+        .unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(report.file_capture.provider_prefix_bytes, long.length());
     assert!(report.file_capture.prefix_encoded_bytes > 0);
     assert_eq!(report.bytes_stored, 0);
