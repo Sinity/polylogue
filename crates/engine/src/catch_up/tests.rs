@@ -467,7 +467,7 @@ fn a_wanted_session_goes_first_and_the_end_of_the_list_has_its_share() {
     let session = polylogue_model::SessionId::parse("claude-code:s8").unwrap();
     let files = {
         let reader = catch.reads.reader().unwrap();
-        crate::want::missing(&reader, &session).unwrap()
+        crate::want::missing(&reader, [&session]).unwrap()
     };
     let files: Vec<String> = files.into_keys().collect();
     assert_eq!(files.len(), 1);
@@ -501,6 +501,86 @@ fn a_wanted_session_goes_first_and_the_end_of_the_list_has_its_share() {
     ));
     engine.run_until_idle().unwrap();
     assert_eq!(home.texts("s8"), ["m8"]);
+}
+
+/// A reader can reach the far end of an unplanned list even when the
+/// serving index has used up its share. Only the requested file moves.
+#[test]
+fn an_old_reference_keeps_its_wait_and_opens_before_the_fill_resumes() {
+    open_old_session(true);
+    open_old_session(false);
+}
+
+fn open_old_session(request_first: bool) {
+    let home = ClaudeHome::new();
+    let (mut engine, _lock) = crate::import::tests::engine_with_workers(&home, 1 << 20, 1);
+    engine.capture_line(&home, "old", "harbour", 1);
+    engine.capture_line(&home, "newer", "lantern", 100_000);
+    let catch = &mut engine.catch_up;
+    catch.walk_again();
+    catch.share_list(Some(0));
+    if !request_first {
+        catch.begin_walk().unwrap();
+        let Walk::Listed { since, .. } = &mut catch.walk else {
+            panic!("no pending files")
+        };
+        // Place discovery before the request without sleeping.
+        *since -= Duration::from_secs(30);
+    }
+    let session = polylogue_model::SessionId::parse("claude-code:old").unwrap();
+    let pending = |catch: &CatchUp| {
+        let reader = catch.reads.reader().unwrap();
+        crate::want::pending_ranges(&reader, std::iter::once(&session)).unwrap()
+    };
+    let ranges = pending(catch);
+    let [range] = &ranges[..] else {
+        panic!("expected the old input")
+    };
+    assert_eq!(range.parse_from, 0);
+    assert_eq!(
+        range.stored,
+        std::fs::metadata(home.file("old.jsonl")).unwrap().len()
+    );
+    let wants = crate::want::Wants::default();
+    let want = wants.ask(vec![range.input.clone()], |msg| {
+        let crate::LoopMsg::Wanted { want, inputs } = msg else {
+            unreachable!()
+        };
+        catch.want(want, inputs);
+    });
+    let first = catch.waits_longest().unwrap().0;
+    catch.begin_walk().unwrap();
+    let Walk::Listed { since: listed, .. } = &catch.walk else {
+        panic!("no backlog")
+    };
+    let listed = *listed;
+    assert_eq!(catch.waits_longest(), Some((first, "reader")));
+    let mut report = Report::default();
+    let before = first.elapsed().as_millis();
+    engine
+        .drive_catch_up(
+            &mut report,
+            Some(Instant::now() + Duration::from_secs(30)),
+            |engine| Ok(engine.catch_up.wants.is_empty()),
+        )
+        .unwrap();
+    let after = first.elapsed().as_millis();
+    assert!(
+        want.wait(Instant::now(), RETRY_AFTER, || Ok::<_, ()>(()))
+            .unwrap()
+    );
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.max_parse_wait_reason.as_deref(), Some("reader"));
+    assert!((before..=after).contains(&u128::from(report.max_parse_wait_ms.unwrap())));
+    assert!(pending(&engine.catch_up).is_empty());
+    assert_eq!(home.texts("old"), ["harbour"]);
+    assert_eq!(home.count("SELECT count(*) AS n FROM session"), 1);
+    assert_eq!(engine.catch_up.waits_longest(), Some((listed, "backlog")));
+    assert!(matches!(&engine.catch_up.walk, Walk::Listed { left, .. } if left.len() == 1));
+    engine.catch_up.share_list(None);
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
+    assert_eq!(home.texts("newer"), ["lantern"]);
+    assert_eq!(engine.catch_up.waits_longest(), None);
 }
 
 /// A wait counts from the list or the first request, whatever becomes of the
@@ -647,7 +727,7 @@ fn a_known_transcript_brings_forward_an_append_under_an_unrelated_filename() {
     let id = polylogue_model::SessionId::parse("claude-code:actual").unwrap();
     let pending = |engine: &Engine| {
         let reader = engine.catch_up.reads.reader().unwrap();
-        crate::want::missing(&reader, &id).unwrap()
+        crate::want::missing(&reader, [&id]).unwrap()
     };
     assert_eq!(
         pending(&engine),

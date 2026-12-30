@@ -565,8 +565,10 @@ rules for what is pending and how sources are read.
   it. Work that waits in the pool already moves up. A read waits, holding no
   reader, only for a session that is absent or has unread new lines. Rows of
   an earlier parser are answered at once, and a later page never waits.
-  After publication check again for newly revealed parents. When the last
-  reader leaves, unfinished inputs stay due.
+  When several references share a file, the reader waits if any of them
+  needs unread bytes. Later lines of a parent do not hold up a fork that
+  only inherits its prefix. After publication check again for newly revealed
+  parents. When the last reader leaves, unfinished inputs stay due.
 - During catch-up a listing of a project, a repository or a past period may
   promote up to eight inputs before its first page: the newest unread ones
   of the period, or those of the sessions known in that place. The newest

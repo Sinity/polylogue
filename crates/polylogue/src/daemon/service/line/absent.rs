@@ -8,7 +8,7 @@ use crate::daemon::handler::Call;
 use crate::protocol::line::{Rows, Step};
 use polylogue_model::{Reference, SessionId};
 use polylogue_store::read::limit::ReadLimit;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 /// The longest a read waits for a session's files, within its deadline.
@@ -72,13 +72,10 @@ pub(super) fn prioritize(rows: &Rows, given: &LineSubject, call: &Call<'_>) -> R
     let mut asked = BTreeSet::new();
     let until = wait::until(LONGEST, limit.as_ref());
     while !sessions.is_empty() {
-        let mut files = BTreeMap::new();
-        {
+        let mut files = {
             let reader = call.reader()?;
-            for session in &sessions {
-                files.extend(polylogue_engine::want::missing(&reader, session)?);
-            }
-        }
+            polylogue_engine::want::missing(&reader, sessions.iter().copied())?
+        };
         // A failed input stays due on the ordinary retry schedule.
         files.retain(|file, _| asked.insert(file.clone()));
         let (unread, again): (Vec<_>, Vec<_>) = files.into_iter().partition(|(_, unread)| *unread);

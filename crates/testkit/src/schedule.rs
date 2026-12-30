@@ -900,7 +900,7 @@ impl Delivery<'_> {
         if let Some(session) = opens {
             assert_eq!(shown(session), 0, "{session} is not in the index yet");
             let id = polylogue_model::SessionId::parse(session).expect("a session ID");
-            let files = home.read(|reader| polylogue_engine::want::missing(reader, &id));
+            let files = home.read(|reader| polylogue_engine::want::missing(reader, [&id]));
             let wants = polylogue_engine::want::Wants::default();
             let want = wants.ask(files.into_keys().collect(), |message| {
                 inbox.send(message).expect("the loop runs");

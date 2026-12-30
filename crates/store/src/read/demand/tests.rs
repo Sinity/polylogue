@@ -48,7 +48,7 @@ fn a_session_a_catalog_names_still_brings_its_own_file_forward() {
     let own = "codex:rollout:old-thread@host".to_owned();
     assert_eq!(
         reader
-            .pending_for_session(&contract("synthetic=1"), &sid("old-thread"))
+            .pending_for_sessions(&contract("synthetic=1"), [&sid("old-thread")])
             .unwrap(),
         BTreeMap::from([(own.clone(), true)])
     );
@@ -79,7 +79,7 @@ fn the_checkout_identifies_an_opaque_input_only_while_it_needs_work() {
     // Its rows can be read, so a reader has nothing to wait for.
     assert_eq!(
         reader
-            .pending_for_session(&contract("new-parser"), &sid("opaque"))
+            .pending_for_sessions(&contract("new-parser"), [&sid("opaque")])
             .unwrap(),
         BTreeMap::from([("opaque-source".to_owned(), false)])
     );
@@ -136,5 +136,60 @@ fn a_period_brings_forward_its_newest_unread_files_and_no_page_of_read_ones() {
     // Catch-up's own order serves these.
     for query in ["sessions", "error since:2026-01-01", "sessions | count"] {
         assert!(pending(&reader, query, "new-parser").is_empty());
+    }
+}
+
+/// Reading just a fork need not wait for later lines of its parent.
+/// Reading both, or unread lines of the fork in the same file, does.
+#[test]
+fn an_inherited_prefix_never_downgrades_unread_lines_in_a_named_session() {
+    use crate::fixture::writer::link;
+    use polylogue_model::LinkKind;
+
+    for shared in [false, true] {
+        let mut archive = WriterArchive::new();
+        let parent = sid("a-parent");
+        let child = sid("b-child");
+        archive.write_from(
+            "source",
+            Session::new(parent.clone(), SessionKind::Main),
+            vec![prompt_in("claude-code:a-parent", "claude-code:start", YEAR)],
+        );
+        let mut fork = link(LinkKind::Fork, &parent.to_string(), &child.to_string());
+        fork.branch_point = Some(MessageId::parse("claude-code:start").unwrap());
+        archive.links.push(fork);
+        archive.write_from(
+            if shared { "source" } else { "other" },
+            Session::new(child.clone(), SessionKind::Main),
+            vec![prompt_in(
+                "claude-code:b-child",
+                "claude-code:answer",
+                YEAR + DAY,
+            )],
+        );
+        let from = archive.next_byte("source");
+        archive.store_step(SourceStep {
+            input: "source",
+            format: "claude-code",
+            change: crate::Change::Appended { from },
+            observation: Some(seen("m", "/p/a-parent", YEAR + 2 * DAY)),
+            bytes: b"x",
+            length: from + 1,
+        });
+        let pool = archive.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let pending = |sessions: &[&SessionId]| {
+            reader
+                .pending_for_sessions(&contract("synthetic=1"), sessions.iter().copied())
+                .unwrap()
+        };
+        let unread = BTreeMap::from([("source".to_owned(), true)]);
+        assert_eq!(
+            pending(&[&child]),
+            BTreeMap::from([("source".to_owned(), shared)])
+        );
+        assert_eq!(pending(&[&parent]), unread);
+        assert_eq!(pending(&[&parent, &child]), unread);
+        assert_eq!(pending(&[&child, &parent]), unread);
     }
 }

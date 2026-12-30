@@ -415,7 +415,7 @@ fn a_new_archive_shows_files_newest_first_whatever_tool_wrote_them() {
             .root_pending
     );
     assert_eq!(
-        polylogue_engine::want::missing(&reader, &codex_new)
+        polylogue_engine::want::missing(&reader, [&codex_new])
             .unwrap()
             .len(),
         1

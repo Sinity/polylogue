@@ -87,19 +87,23 @@ impl Reader<'_> {
         Ok(inputs)
     }
 
-    /// The pending inputs of a session and of the sessions it inherits
+    /// The pending inputs of named sessions and those they inherit
     /// from, each with whether the reading lacks bytes no parser has read. Only
     /// an input that holds messages of a session identifies it: a catalog
     /// (the Codex thread database) names sessions whose files are still
     /// unread, and until one is read its name is the only hint. Attachment
     /// metadata of the same import can still be due after the transcript.
-    pub fn pending_for_session(
+    pub fn pending_for_sessions<'s>(
         &self,
         contracts: &[ParserContract],
-        session: &SessionId,
+        sessions: impl IntoIterator<Item = &'s SessionId>,
     ) -> Result<BTreeMap<String, bool>> {
+        let named: HashSet<_> = sessions.into_iter().collect();
+        if named.is_empty() {
+            return Ok(BTreeMap::new());
+        }
         let conn = self.conn()?;
-        let mut todo = vec![session.clone()];
+        let mut todo: Vec<_> = named.iter().map(|&id| id.clone()).collect();
         let mut visited = HashSet::new();
         let mut files = BTreeMap::new();
         let lagging = crate::stored_chains::lagging(conn, contracts)?;
@@ -138,8 +142,11 @@ impl Reader<'_> {
                     })?;
                 for row in rows {
                     let (input, unread) = row?;
-                    // New lines of a parent follow what is inherited.
-                    files.insert(input, unread && (id == *session || known.is_empty()));
+                    // A parent's later lines follow the inherited prefix.
+                    // Another reference or session in this same input can
+                    // still need those lines. Keep the strongest demand.
+                    *files.entry(input).or_insert(false) |=
+                        unread && (named.contains(&id) || known.is_empty());
                 }
             }
             let assets: Vec<String> = conn.values(
