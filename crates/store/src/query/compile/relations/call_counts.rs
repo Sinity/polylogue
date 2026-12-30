@@ -54,6 +54,7 @@ pub(super) struct CallCount<'q> {
     tools: Vec<&'q Filter>,
     window: Vec<&'q Filter>,
     failures: bool,
+    groups_outcomes: bool,
     visible: bool,
     keys: Option<&'q [query_language::ast::Column]>,
     aggregates: &'q [Aggregate],
@@ -120,11 +121,15 @@ impl Compiler<'_> {
             [aggregate] => (None, counts(aggregate)?, aggregate.span.start),
             _ => return None,
         };
+        let mut groups_outcomes = false;
         if let Some(keys) = keys {
             let mut trial = self.nested(self.text);
             for key in keys {
                 trial
-                    .sql_expression_with(&key.expression, at, &mut count_field)
+                    .sql_expression_with(&key.expression, at, &mut |compiler, name, at| {
+                        groups_outcomes |= name == "outcome";
+                        count_field(compiler, name, at)
+                    })
                     .ok()?;
             }
         }
@@ -133,6 +138,7 @@ impl Compiler<'_> {
             tools,
             window,
             failures: !errors.is_empty(),
+            groups_outcomes,
             visible,
             keys,
             aggregates,
@@ -208,10 +214,25 @@ impl Compiler<'_> {
         } else {
             ""
         };
+        // A live call changes unknown to pending. Neither is an error, and
+        // both count once toward the tool. Only outcome keys need that split.
+        let (live, closed, outcome) = if counting.groups_outcomes {
+            (
+                format!(", {s}.live_facts"),
+                format!(" AND json_extract({s}.live_facts,'$.open_call.call_id') IS NULL"),
+                fields::Aliases::plain().expand(fields::CALL_OUTCOME_VALUE),
+            )
+        } else {
+            (
+                String::new(),
+                String::new(),
+                "nullif(t.outcome,'unknown')".into(),
+            )
+        };
         let sql = format!(
             "WITH shown AS MATERIALIZED (
-                SELECT {s}.pk AS _session, {s}.tool_counts AS counts, {s}.live_facts,
-                       ({current} AND json_extract({s}.live_facts,'$.open_call.call_id') IS NULL) AS ready,
+                SELECT {s}.pk AS _session, {s}.tool_counts AS counts{live},
+                       ({current}{closed}) AS ready,
                        {ended} AS ended
                 FROM session {s} WHERE {where_shown}
              ), matching AS (
@@ -219,7 +240,7 @@ impl Compiler<'_> {
                 SELECT s._session, json_extract(entry.value,'$[0]') AS tool,
                        nullif(json_extract(entry.value,'$[1]'),'unknown') AS outcome,
                        json_extract(entry.value,'$[2]') AS _count
-                FROM shown s CROSS JOIN json_each(s.counts) entry WHERE s.ready AND NOT s.ended
+                FROM shown s CROSS JOIN jsonb_each(s.counts) entry WHERE s.ready AND NOT s.ended
                 ) t WHERE {tool}
              ), calls AS (
                 {totals}
@@ -230,7 +251,6 @@ impl Compiler<'_> {
              ) SELECT * FROM calls{restrict}",
             current = crate::session_sql::current(s, "tool_counts"),
             where_shown = and_all(&conditions),
-            outcome = fields::Aliases::plain().expand(fields::CALL_OUTCOME_VALUE),
             counted = fields::counts_as_action("t"),
             own = fields::own_messages("m", None),
         );

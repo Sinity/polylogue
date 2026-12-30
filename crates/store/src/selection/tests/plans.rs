@@ -565,6 +565,52 @@ fn pending_outcome_matches_open_live_call() {
     running.data = serde_json::json!({"tool_name": "Bash", "tool_use_id": "test:open-call"});
     f.events = vec![running];
     f.write_session(session_of("test:calls"), messages);
+    f.writer.summarize().unwrap();
+    {
+        let mut group_options = options();
+        group_options.page_size = Some(10);
+        group_options.fields.clear();
+        let pool = f.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        for query in [
+            "tool_calls | group by tool | count",
+            "tool_calls where outcome:error | group by tool | count",
+            "tool_calls where tool:Bash since:1d | count",
+        ] {
+            let program = crate::query::compile(query, &group_options).unwrap();
+            let steps = plan(&reader, &program.statements.selected);
+            assert!(
+                steps
+                    .iter()
+                    .any(|step| step.contains("COVERING INDEX session_call_counts")),
+                "{query}: {steps:#?}"
+            );
+        }
+        let grouped = |query: &str| {
+            let program = crate::query::compile(query, &group_options).unwrap();
+            let mut rows = reader.query_page(&program, None).unwrap().rows;
+            for row in &mut rows {
+                crate::query::execute::present(&program, row).unwrap();
+            }
+            rows
+        };
+        assert_eq!(grouped("tool_calls | group by tool | count")[0]["count"], 4);
+        assert_eq!(
+            grouped("tool_calls where outcome:error | group by tool | count")[0]["count"],
+            1
+        );
+        let groups = grouped("tool_calls | group by outcome | count");
+        assert!(
+            groups
+                .iter()
+                .any(|row| row["outcome"] == "pending" && row["count"] == 1)
+        );
+        assert!(
+            groups
+                .iter()
+                .any(|row| row["outcome"].is_null() && row["count"] == 1)
+        );
+    }
     let messages = |text: &str| {
         let mut found = ids(&f, text, "message");
         found.sort();

@@ -85,7 +85,10 @@ pub const GROUPS: &[Group] = &[
     },
     Group {
         name: "work_indexes",
-        steps: &[include_str!("index/work_indexes/0001.sql")],
+        steps: &[
+            include_str!("index/work_indexes/0001.sql"),
+            include_str!("index/work_indexes/0002-call-counts.sql"),
+        ],
         rule: 1,
         depends_on: &["summary"],
     },
