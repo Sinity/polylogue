@@ -413,11 +413,10 @@ fn a_summary_upgrade_logs_its_population_once_and_recomputes_after_reopen() {
     assert!(elapsed.strip_suffix('s').unwrap().parse::<f64>().unwrap() >= 0.0);
 }
 
-#[test]
-fn adding_tool_counts_reuses_ordered_checkpoints_and_reads_calls_until_publication() {
+fn upgrade_tool_counts(unrelated: u32) -> u64 {
     let mut w = WriterArchive::new();
     let mut messages = bash("a", 1, 1_000, "exit 1", false, "failed");
-    for n in 0..1200 {
+    for n in 0..unrelated {
         messages.extend(prose("a", n, 2_000 + i64::from(n) * 20, "later"));
     }
     w.write("a", messages);
@@ -457,13 +456,105 @@ fn adding_tool_counts_reuses_ordered_checkpoints_and_reads_calls_until_publicati
     drop(index);
     read();
     let mut index = crate::archive::open_write(&w.archive.index_db(), 64).unwrap();
+    let versions = super::builtin_versions();
+    let prepared = super::Prepared::at(&index, 1, 16, &versions)
+        .unwrap()
+        .unwrap();
+    assert!(prepared.tools_only);
+    assert_eq!(prepared.kib, 1, "charge the one call, not the transcript");
+    for invalidate in [
+        "DELETE FROM transcript_state",
+        "DELETE FROM summary_state WHERE name='ordered'",
+    ] {
+        index.execute_batch("SAVEPOINT partial").unwrap();
+        index.execute(invalidate, []).unwrap();
+        let partial = super::Prepared::read(&index, 1, 16, &versions)
+            .unwrap()
+            .unwrap();
+        assert!(!partial.tools_only, "{invalidate}");
+        index
+            .execute_batch("ROLLBACK TO partial; RELEASE partial")
+            .unwrap();
+    }
+    // Even losing all resumable states must not cause a replay.
+    index.execute("DELETE FROM summary_resume", []).unwrap();
     let before = super::rows_summarized();
-    assert_eq!(super::run(&mut index).unwrap(), 1);
-    let folded = super::rows_summarized() - before;
-    assert!(folded <= super::ordered::EVERY, "folded {folded} rows");
+    let (_, steps) = crate::fixture::steps(&mut index, |conn| {
+        assert_eq!(super::run(conn).unwrap(), 1);
+    });
+    assert_eq!(super::rows_summarized(), before);
     assert_eq!(one(&w, query), expected);
     read();
     assert_eq!(super::run(&mut index).unwrap(), 0);
+    steps
+}
+
+#[test]
+fn adding_tool_counts_skips_the_ordered_fold_and_reads_calls_until_publication() {
+    let short = upgrade_tool_counts(0);
+    let long = upgrade_tool_counts(1200);
+    println!(
+        "tool-only upgrade, one call with 0 and 1,200 unrelated messages: {short} and {long} SQLite steps"
+    );
+    assert!(long <= short * 2, "{short} -> {long}");
+}
+
+/// A stale grouped-call result cannot clear an edit or expose the old
+/// pairs as triples. A real mark at the end is also distinct from a
+/// version-only mark, even if neither has been marked a second time.
+#[test]
+fn a_tool_counts_refresh_loses_to_a_concurrent_change() {
+    let mut w = WriterArchive::new();
+    w.write("a", bash("a", 1, 1_000, "exit 1", false, "failed"));
+    w.writer.stop();
+    let mut index = crate::archive::open_write(&w.archive.index_db(), 64).unwrap();
+    let versions = super::builtin_versions();
+    index
+        .execute_batch(
+            "DELETE FROM summary_state WHERE name='tool_counts';
+         UPDATE meta SET value=json_remove(value,'$.tool_counts') WHERE key='summary_versions';
+         UPDATE session SET tool_counts=NULL;",
+        )
+        .unwrap();
+    super::mark_moved_versions(&mut index, &versions).unwrap();
+    let mut pending = None;
+    let interrupted = super::Pass::new(&versions).run(
+        &index,
+        &mut |write| {
+            assert!(write.finishes());
+            assert!(write.sessions[0].folded.is_none());
+            pending = Some(write);
+            Err(crate::StoreError::WriterGone)
+        },
+        &|| false,
+        true,
+        &mut || Ok(()),
+    );
+    assert!(matches!(interrupted, Err(crate::StoreError::WriterGone)));
+    let current = || {
+        let pool = w.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        super::is_current(reader.conn().unwrap(), "tool_counts", 1).unwrap()
+    };
+    assert!(!current());
+    super::mark(&index, 1, &super::Key::start(), None).unwrap();
+    let stale = super::apply(&index, &pending.unwrap(), &versions).unwrap();
+    assert_eq!(stale.accepted, [false]);
+    assert!(!current());
+    assert_eq!(super::run(&mut index).unwrap(), 1);
+    assert!(current());
+
+    index
+        .execute("DELETE FROM summary_state WHERE name='tool_counts'", [])
+        .unwrap();
+    super::mark(&index, 1, &super::Key::past_every_row(), None).unwrap();
+    let prepared = super::Prepared::at(&index, 1, 16, &versions)
+        .unwrap()
+        .unwrap();
+    assert_eq!(prepared.token.marked, 0);
+    assert!(!prepared.tools_only);
+    assert_eq!(super::run(&mut index).unwrap(), 1);
+    assert!(current());
 }
 
 /// Two inputs about one session, written in the given order.

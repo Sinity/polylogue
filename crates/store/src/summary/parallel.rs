@@ -214,6 +214,7 @@ struct Folding {
 /// after a fill are on storage: charges are read ahead on spare workers.
 pub(super) struct Rolling<'p, 'v> {
     pass: &'p Pass<'v>,
+    versions: Arc<Versions>,
     workers: &'p FoldWorkers,
     due: VecDeque<(i64, Charge)>,
     folding: HashMap<i64, Folding>,
@@ -240,6 +241,7 @@ impl<'p, 'v> Rolling<'p, 'v> {
         let (done, finished) = channel();
         Self {
             pass,
+            versions: Arc::new(pass.versions.clone()),
             workers,
             due: VecDeque::new(),
             folding: HashMap::new(),
@@ -357,7 +359,7 @@ impl<'p, 'v> Rolling<'p, 'v> {
                     continue;
                 }
                 Charge::Unread if !idle => break,
-                Charge::Unread => Prepared::at(read, pk, self.pass.work_kib)?,
+                Charge::Unread => Prepared::at(read, pk, self.pass.work_kib, self.pass.versions)?,
                 Charge::Read(prepared) => match prepared.take() {
                     // A charge covers the cut it was read at.
                     Some(prepared)
@@ -366,7 +368,7 @@ impl<'p, 'v> Rolling<'p, 'v> {
                     {
                         Some(prepared)
                     }
-                    _ => Prepared::at(read, pk, self.pass.work_kib)?,
+                    _ => Prepared::at(read, pk, self.pass.work_kib, self.pass.versions)?,
                 },
             };
             let Some(prepared) = prepared else {
@@ -491,8 +493,9 @@ impl<'p, 'v> Rolling<'p, 'v> {
             let answer = self.answer(pk);
             let ticket = answer.ticket;
             let work_kib = self.pass.work_kib;
+            let versions = self.versions.clone();
             let lent = (self.workers.submit)(self.workers.job(move |read| {
-                let charge = read.and_then(|read| Prepared::at(read, pk, work_kib));
+                let charge = read.and_then(|read| Prepared::at(read, pk, work_kib, &versions));
                 answer.send(Done::Charged(charge));
             }));
             if !lent {
