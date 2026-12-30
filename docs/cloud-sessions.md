@@ -79,3 +79,17 @@ A writer avoids this by giving a restored store a new random `store` ID and
 keeping the IDs of its turns. The histories then join as those of two stores
 do: the revisions no longer collide, and a turn both have counts once.
 Raising the revision above any exported before works too.
+
+### Rendered conversations
+
+A Markdown export gives no message IDs or timestamps. Its headings are
+inferred boundaries. A heading inside a fenced code block stays in the text.
+An unchanged prefix of another export keeps the same names, even when two
+successive sections say the same thing.
+
+When typed history also exists, the reading shows its messages once if the
+export's user and assistant prose matches a single consecutive exchange.
+The roles and texts must agree, the sequence must begin with a prompt and
+include an answer, and matching from either end must select the same items.
+The duplicate mark records that this was inferred. An ambiguous exchange
+remains visible. Both files and their descriptions remain in the archive.

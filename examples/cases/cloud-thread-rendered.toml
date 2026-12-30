@@ -1,0 +1,60 @@
+about = "A Markdown conversation echoes a typed exchange including two identical requests"
+
+[[file]]
+name = "history"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000a7/history.jsonl"
+text = '''
+{"schema":"codex-typed-history/1","provider":"codex","session_id":"019b8d99-6900-7000-8000-0000000000a7","version":"rust-v0.180.0",
+ "turns":[{"id":"turn-1","status":"Completed","started_at":1772611200,"completed_at":1772611260,"duration_ms":60000,"error":null}],
+ "items":[
+  {"turn_id":"turn-1","item":{"type":"user","id":"item-1","content":[{"text":"Again."}]}},
+  {"turn_id":"turn-1","item":{"type":"user","id":"item-2","content":[{"text":"Again."}]}},
+  {"turn_id":"turn-1","item":{"type":"assistant","id":"item-4","text":"Done again.","phase":"FinalAnswer"}}]}'''
+
+[[file]]
+name = "history, described"
+describes = { record = "history", retrieved_at = "2026-03-04T08:05:00Z" }
+
+[[file]]
+name = "rendered"
+at = ".local/state/polylogue/cloud/snapshots/codex/019b8d99-6900-7000-8000-0000000000a7/conversation.md"
+text = '''
+# Codex conversation
+
+## User
+
+Again.
+
+## User
+
+Again.
+
+## Assistant
+
+Done again.
+'''
+
+[[file]]
+name = "rendered, described"
+describes = { record = "rendered", retrieved_at = "2026-03-04T08:06:00Z" }
+
+[[way]]
+name = "history first"
+steps = [
+  { write = { file = "history" } }, { write = { file = "history, described" } }, "store",
+  { write = { file = "rendered" } }, { write = { file = "rendered, described" } }, "store",
+]
+
+[[way]]
+name = "rendering first"
+steps = [
+  { write = { file = "rendered" } }, { write = { file = "rendered, described" } }, "store",
+  { write = { file = "history" } }, { write = { file = "history, described" } }, "store",
+]
+
+[facts]
+sessions = ["codex:019b8d99-6900-7000-8000-0000000000a7"]
+
+[[facts.session]]
+id = "codex:019b8d99-6900-7000-8000-0000000000a7"
+holds = ["user: Again.", "user: Again.", "assistant: Done again."]

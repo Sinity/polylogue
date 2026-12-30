@@ -232,7 +232,7 @@ fn prompts(conn: &Connection, assembly: &Assembly) -> Result<Vec<Prompt>> {
     let row = |pk| &assembly.rows[&Item::Message(pk)];
     found
         .into_iter()
-        .filter(|&pk| !cloud::is_submission(&row(pk).id))
+        .filter(|&pk| !cloud::is_submission(&row(pk).id) && !assembly.marks.contains_key(&pk))
         .map(|pk| {
             Ok(Prompt {
                 pk,

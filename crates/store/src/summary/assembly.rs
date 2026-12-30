@@ -73,7 +73,8 @@ impl Assembly {
         let entries = lists.entries()?;
         let submissions = submissions::of(&rows);
         let order = lists.order(&entries, &submissions)?;
-        let marks = entries.marks(&rows);
+        let mut marks = entries.marks(&rows);
+        lists.rendered(&order, &mut marks)?;
         let mut assembly = Self {
             session_pk,
             marks,
