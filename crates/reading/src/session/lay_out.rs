@@ -182,25 +182,14 @@ pub(super) fn lead_items(
 /// cleared, an excerpt from the retained prose would describe the wrong thing.
 pub(super) fn removed(reader: &Reader<'_>, source: &Source) -> Result<ReadItem, Error> {
     let (unit, detail) = if let Some(id) = &source.message {
-        let (message, selection) = reader
-            .message_with_block_selection(id)?
+        let (attribution, text) = reader
+            .transcript_excerpt(id, source.block)?
             .ok_or_else(|| Error::not_found(format!("no message {id}")))?;
-        let time = message
+        let time = attribution
+            .time
             .at
             .map_or_else(|| "time unknown".into(), |at| at.to_string());
-        let speaker = polylogue_model::WrittenBy::of(&message).as_str();
-        let text = selection
-            .block_ordinals
-            .iter()
-            .zip(&message.blocks)
-            .find_map(|(n, block)| match block {
-                polylogue_model::Block::Text { text }
-                    if source.block.is_none_or(|which| which == *n) =>
-                {
-                    Some(text.as_str())
-                }
-                _ => None,
-            });
+        let speaker = attribution.author.as_str();
         let excerpt = text.map_or_else(
             || "no prose".into(),
             |text| {

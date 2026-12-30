@@ -67,6 +67,35 @@ macro_rules! block_ids_at_source_position {
 }
 pub(crate) use block_ids_at_source_position;
 
+/// A preview quotes prose only, never thinking, tool arguments or results.
+pub(crate) fn prose(
+    conn: &Connection,
+    message: i64,
+    ordinal: Option<u64>,
+) -> Result<Option<String>> {
+    let found: Option<i64> = match ordinal {
+        None => conn.scalar_optional(
+            "SELECT pk FROM block WHERE message_pk=?1 AND kind='text' ORDER BY position LIMIT 1",
+            [message],
+        )?,
+        Some(n) => conn.scalar_optional(
+            concat!(
+                "SELECT pk FROM block WHERE kind='text' AND pk IN (",
+                block_ids_at_source_position!("?1"),
+                ")"
+            ),
+            rusqlite::params![message, n.to_string(), i64::try_from(n).ok()],
+        )?,
+    };
+    match found.map(|pk| one(conn, pk)).transpose()? {
+        Some(Block::Text { text }) => Ok(Some(text)),
+        None => Ok(None),
+        _ => Err(StoreError::stored_data(
+            "prose block has a different stored kind",
+        )),
+    }
+}
+
 /// A cited block keeps its original coordinate and source count. Do not
 /// decode unrelated bodies, including structured tool results.
 pub(crate) fn selected_block(

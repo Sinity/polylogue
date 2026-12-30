@@ -201,6 +201,12 @@ fn compatible_partials_union_without_downgrading_full_or_pinned_readings() {
         pinned.message_with_block_selection(&message.id).unwrap(),
         Some(first)
     );
+    let before = crate::ordered_blocks::BLOCKS_DECODED.get();
+    let credit = pinned.source_attribution(&message.id).unwrap().unwrap();
+    assert_eq!(credit.author, polylogue_model::WrittenBy::Tool);
+    assert_eq!(credit.session, message.session);
+    assert_eq!(credit.time.at, message.at);
+    assert_eq!(crate::ordered_blocks::BLOCKS_DECODED.get(), before);
     drop(pinned);
     let full = selected(&message, &[0, 1, 2, 3]);
     assert_eq!(current(&w, &message.id), full);
@@ -213,6 +219,23 @@ fn compatible_partials_union_without_downgrading_full_or_pinned_readings() {
     assert_eq!(current(&w, &message.id), full);
     super::items::assert_entry_kinds(&w, "s", &all);
     let reader = pool.reader().unwrap();
+    let before = crate::ordered_blocks::BLOCKS_DECODED.get();
+    let (credit, removed) = reader
+        .transcript_excerpt(&message.id, Some(2))
+        .unwrap()
+        .unwrap();
+    assert_eq!(credit.author, polylogue_model::WrittenBy::Model);
+    assert!(
+        removed.is_none(),
+        "a cleared result cannot quote retained text"
+    );
+    assert_eq!(crate::ordered_blocks::BLOCKS_DECODED.get(), before);
+    let (_, text) = reader
+        .transcript_excerpt(&message.id, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(text.as_deref(), Some("first source text"));
+    assert_eq!(crate::ordered_blocks::BLOCKS_DECODED.get() - before, 1);
     assert_eq!(
         reader
             .query(
