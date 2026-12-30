@@ -380,18 +380,24 @@ fn compare(profile: &Value, sessions: &Distributions) -> Result<Vec<Value>, Stri
             rows.push(json!({"measure": name, "verdict": "absent"}));
             continue;
         };
-        // Values as the profile rounds and caps them.
-        let (low, high) = (expected.at(0.0), expected.max());
+        // A sample outside a constant profile's range must still be
+        // distinguishable. Cap only the quantiles we disclose, never
+        // the observations used to test the distribution.
         let found = Weighted(
             values
                 .0
                 .iter()
-                .map(|(v, w, u)| (round2(v.clamp(low, high)), *w, *u))
+                .map(|(v, w, u)| (round2(*v), *w, *u))
                 .collect(),
         );
         let distance = ks_distance(&drawn_from(&expected), &found);
         let limit = limit(found.effective_size(), units);
-        let ends = |q: f64| json!([round2(expected.at(q)), found.quantile(q)]);
+        let bounds = supported(values);
+        let ends = |q: f64| {
+            let value = bounds
+                .and_then(|(low, high)| found.quantile(q).map(|v| round2(v.clamp(low, high))));
+            json!([round2(expected.at(q)), value])
+        };
         rows.push(json!({
             "measure": name, "verdict": verdict(distance, limit), "distance": round2(distance),
             "limit": round2(limit), "units": [units, round2(found.effective_size())],

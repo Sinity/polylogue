@@ -56,27 +56,34 @@ pub fn command(rng: &mut Rng, bytes: usize) -> String {
     command
 }
 
-/// The tool a coding agent calls for an action, with an input whose text
-/// has `bytes` bytes; `None` for an action done by a shell command.
+/// Claude Code indexes the new file or replacement text separately.
+/// The census counts just that text for writes and edits, and the whole
+/// record for other calls. Shell commands are written by the caller.
 pub fn tool(rng: &mut Rng, action: &str, bytes: usize) -> Option<(&'static str, Value)> {
     if !["file_read", "file_write", "file_edit", "search", "other"].contains(&action) {
         return None;
     }
     let word = |rng: &mut Rng| WORDS[rng.below(WORDS.len() as u64) as usize];
     let path = format!("/home/op/work/{}/{}.rs", word(rng), word(rng));
-    let text = prose(rng, bytes.saturating_sub(path.len()));
     Some(match action {
         "file_read" => ("Read", json!({"file_path": path})),
-        "file_write" => ("Write", json!({"file_path": path, "content": text})),
+        "file_write" => (
+            "Write",
+            json!({"file_path": path, "content": prose(rng, bytes)}),
+        ),
         "file_edit" => {
-            let (old, new) = text.split_at(text.len() / 2);
+            let old = prose(rng, bytes);
+            let new = prose(rng, bytes);
             (
                 "Edit",
                 json!({"file_path": path, "old_string": old, "new_string": new}),
             )
         }
         "search" => ("Grep", json!({"pattern": word(rng), "path": path})),
-        _ => ("TodoWrite", json!({"todos": [{"content": text}]})),
+        _ => (
+            "TodoWrite",
+            json!({"todos": [{"content": prose(rng, bytes.saturating_sub(134))}]}),
+        ),
     })
 }
 

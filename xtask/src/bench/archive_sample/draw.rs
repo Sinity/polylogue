@@ -650,16 +650,25 @@ impl Distributions {
         for (&s, &w) in &selection.sessions {
             let session = &census.sessions[s];
             let unit = units.of_session[s];
+            let mut per_session: BTreeMap<&str, Weighted> = BTreeMap::new();
             for &(m, value, n) in &session.steps {
-                let (name, categories) = steps::MEASURES[usize::from(m)];
-                let name = format!("{}:{name}", session.origin);
+                let (measure, categories) = steps::MEASURES[usize::from(m)];
+                let name = format!("{}:{measure}", session.origin);
                 let weight = w * f64::from(n);
                 if categories.is_empty() {
-                    self.numeric.entry(name).or_default().0.push((
-                        steps::representative(value),
-                        weight,
-                        unit,
-                    ));
+                    let v = steps::representative(value);
+                    self.numeric
+                        .entry(name)
+                        .or_default()
+                        .0
+                        .push((v, weight, unit));
+                    if let Some(step) = measure.strip_prefix("step.") {
+                        per_session
+                            .entry(step)
+                            .or_default()
+                            .0
+                            .push((v, f64::from(n), unit));
+                    }
                     continue;
                 }
                 let category = categories[usize::from(value)].to_owned();
@@ -681,6 +690,17 @@ impl Distributions {
                     .or_default()
                     .entry(category)
                     .or_default() += weight;
+            }
+            // One vote per session with an observation. Keep its family
+            // for the effective count, even when many sessions share it.
+            for (step, values) in per_session {
+                if let Some(median) = values.quantile(0.5) {
+                    self.numeric
+                        .entry(format!("{}:session.median.{step}", session.origin))
+                        .or_default()
+                        .0
+                        .push((median, w, unit));
+                }
             }
         }
         for &(u, w) in &selection.units {

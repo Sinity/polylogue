@@ -85,7 +85,7 @@ pub(super) fn write(plan: &Plan, out: &mut Out) -> Result<(), String> {
                         };
                         let mut tool = json!({"tool_index":i,"tool_call_id":format!("call_{}", rng.hex(24)),"tool_name":name});
                         if name == "Bash" {
-                            let bytes = draws.input_bytes(&mut rng);
+                            let bytes = draws.command_bytes(&mut rng);
                             if bytes > 0 {
                                 tool["command_skeleton"] =
                                     json!(super::text::command(&mut rng, bytes));
