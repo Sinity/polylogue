@@ -98,9 +98,10 @@ pub(super) fn recall_brief(
         )
         .expect("writing to a String");
     }
-    let pull = format!(
-        "{} --budget none",
-        brief_command(text_in.trim(), cwd, recipient)
+    let pull = super::page_command(
+        &brief_command(text_in.trim(), cwd, recipient),
+        cursor,
+        u64::MAX,
     );
     let mut fit = Fitter::new(budget, opening);
     for &what in &found.late {
@@ -131,7 +132,7 @@ fn collect(
         .collect();
     let text = text_in.trim();
     let excluded_sessions = recipient
-        .map(|session| reader.logical_sessions(session))
+        .map(|session| reader.recorded_logical_sessions(session))
         .transpose()?
         .unwrap_or_default();
     // Similarity reads from the best vectors by itself, and only when no

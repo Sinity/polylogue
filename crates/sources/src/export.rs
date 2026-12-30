@@ -259,55 +259,27 @@ pub fn parse_item(
     range: Range<u64>,
     first_sessions: &mut dyn ExportState,
 ) -> Result<crate::parse::ParseStep, String> {
-    let mut output = crate::parse::Output::default();
-    let mut records = crate::Records::default();
-    parser.item(
-        bytes,
-        &mut crate::document::Sink::new(&mut output, &mut records, range.clone()),
-        first_sessions,
-    )?;
-    if let Some(path) = scan::first_repeated_key(bytes) {
-        records.repeated_key("export item", &path);
-    }
-    Ok(crate::parse::ParseStep {
-        output,
-        counts: records.finish().map_err(|e| e.to_string())?,
-        start: range.start,
-        consumed: range.end,
-        repeats_whole_conversations: false,
+    crate::parse::ParseStep::read(range, crate::Records::default(), |sink| {
+        parser.item(bytes, sink, first_sessions)?;
+        if let Some(path) = scan::first_repeated_key(bytes) {
+            sink.records.repeated_key("export item", &path);
+        }
+        Ok(())
     })
 }
 
 /// One export element the parser could not read: counted as unreadable,
 /// with no rows, over that element's byte range.
 pub fn unreadable_item(error: String, range: Range<u64>) -> crate::parse::ParseStep {
-    let mut records = crate::Records::default();
-    records.record(
-        "export item",
-        &polylogue_model::RecordOutcome::unreadable(error),
-    );
-    crate::parse::ParseStep {
-        output: Default::default(),
-        counts: records.finish().expect("unreadable item counted"),
-        start: range.start,
-        consumed: range.end,
-        repeats_whole_conversations: false,
-    }
+    crate::parse::ParseStep::unreadable("export item", error, range)
+        .expect("unreadable item counted")
 }
 
 /// The whole export is refused as malformed JSON: counted as one unreadable
 /// record over `length` bytes, with no rows.
 pub fn refused(error: String, length: u64) -> crate::parse::ParseStep {
-    let mut records = crate::Records::default();
-    records.record(
-        "export",
-        &polylogue_model::RecordOutcome::unreadable(format!("malformed JSON: {error}")),
-    );
-    crate::parse::ParseStep::whole(
-        Default::default(),
-        records.finish().expect("refusal counted"),
-        length,
-    )
+    crate::parse::ParseStep::unreadable("export", format!("malformed JSON: {error}"), 0..length)
+        .expect("refusal counted")
 }
 
 #[cfg(test)]

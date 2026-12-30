@@ -552,6 +552,19 @@ fn tag_receipt_reports_original_skipped_targets_on_retry() {
             resolved: vec![first.clone(), second.clone()],
         },
     );
+    // Existing archives hash the unpopulated caller request.
+    let mut intended = request.write.clone();
+    let UserWrite::AssertQuery { resolved, .. } = &mut intended else {
+        unreachable!()
+    };
+    resolved.clear();
+    let canonical =
+        canonical_json::canonical_json(&(&request.machine, &request.authorship, &intended))
+            .unwrap();
+    assert_eq!(
+        crate::authored_records::request_hash(&request).unwrap(),
+        *blake3::hash(&canonical).as_bytes()
+    );
     let accepted = world
         .writer
         .archive()

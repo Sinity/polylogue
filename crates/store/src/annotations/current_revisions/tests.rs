@@ -189,6 +189,40 @@ fn a_command_on_a_stale_base_is_refused_and_a_forking_channel_makes_a_visible_co
 }
 
 #[test]
+fn revision_receipt_keeps_stale_bases_in_request_order_on_retry() {
+    let mut world = World::new();
+    let first = world.note("first");
+    let middle = world.note("middle");
+    let last = world.note("last");
+    world.revise(&first, &first, "edited").unwrap();
+    world.revise(&last, &last, "edited").unwrap();
+    let original = |root: &String| RevisionReference::exact(root.clone(), root.clone());
+    let request = operator_request(
+        world.id(),
+        UserWrite::ReviseAnnotations {
+            bases: vec![original(&last), original(&middle), original(&first)],
+            patch: AnnotationPatch {
+                value: Change::Set("bulk edit".into()),
+                ..Default::default()
+            },
+            patches: Vec::new(),
+            additions: Vec::new(),
+        },
+    );
+    let writer = world.archive.writer.archive();
+    let accepted = writer.submit(request.clone(), None).unwrap().outcome;
+    assert_eq!(accepted.written.len(), 1);
+    assert_eq!(
+        accepted.unrevised,
+        Some(vec![original(&last), original(&first)])
+    );
+    let replay = writer.submit(request, None).unwrap().outcome;
+    assert!(replay.outcome.repeat);
+    assert_eq!(replay.written, accepted.written);
+    assert_eq!(replay.unrevised, accepted.unrevised);
+}
+
+#[test]
 fn a_second_write_into_a_held_slot_revises_and_an_equal_tag_is_already_there() {
     let mut world = World::new();
     let title = |text: &str| UserWrite::Assert {

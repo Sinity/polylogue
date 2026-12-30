@@ -273,8 +273,8 @@ pub fn prepare(
                 .as_ref()
                 .map(|(command, cursor)| {
                     escape(&format!(
-                        "\nMore sessions: `{command} --cursor {cursor} --budget {}`\n",
-                        budget_arg(budget)
+                        "\nMore sessions: `{}`\n",
+                        page_command(command, Some(cursor), budget)
                     ))
                 })
                 .unwrap_or_default();
@@ -418,12 +418,19 @@ pub(crate) fn brief_command(
     command
 }
 
-fn budget_arg(budget: u64) -> String {
-    if budget == u64::MAX {
-        "none".to_owned()
-    } else {
-        budget.to_string()
+/// Expand this page or request the next one, keeping its selection and scope.
+fn page_command(command: &str, cursor: Option<&str>, budget: u64) -> String {
+    let mut line = command.to_owned();
+    if let Some(cursor) = cursor {
+        write!(line, " --cursor {}", polylogue_render::shell_quote(cursor))
+            .expect("writing to a String");
     }
+    if budget == u64::MAX {
+        line.push_str(" --budget none");
+    } else {
+        write!(line, " --budget {budget}").expect("writing to a String");
+    }
+    line
 }
 
 mod directory;

@@ -341,15 +341,12 @@ fn a_bound_append_follows_its_root_through_name_reuse_and_refuses_withdrawal() {
 fn of_two_edits_to_one_page_revision_the_first_is_kept_and_restored() {
     use crate::authored_records::{restore, stored_request};
     use crate::fixture::authored::operator_request;
-    use crate::user_writes::tests::apply;
+    use crate::fixture::writer::WriterArchive;
     use polylogue_model::annotation::{AnnotationPatch, Change};
     use polylogue_model::user::UserWrite;
-    let accept = |conn: &Connection, id: &str, write: UserWrite, seq| {
-        let tx = conn.unchecked_transaction().unwrap();
-        let outcome = apply(&tx, &operator_request(id.into(), write), seq)?;
-        tx.commit().unwrap();
-        Ok::<_, StoreError>(outcome)
-    };
+    let world = WriterArchive::new();
+    let writer = world.writer.archive();
+    let accept = |id: &str, write| writer.user(operator_request(id.into(), write));
     let rename = |base: &str, name: &str| UserWrite::ReviseAnnotations {
         bases: vec![RevisionReference::exact("page".into(), base.into())],
         patch: AnnotationPatch {
@@ -359,29 +356,38 @@ fn of_two_edits_to_one_page_revision_the_first_is_kept_and_restored() {
         patches: Vec::new(),
         additions: Vec::new(),
     };
-    let conn = archive(&[]);
     let made = UserWrite::Assert {
         annotations: vec![polylogue_model::page::default_page("draft")],
     };
-    accept(&conn, "page", made, 1).unwrap();
-    accept(&conn, "left", rename("page", "left"), 2).unwrap();
-    let late = accept(&conn, "right", rename("page", "right"), 3);
-    assert!(
-        matches!(&late, Err(StoreError::Stale { current, .. })
-            if *current == ["annotation:page@left"]),
-        "{late:?}"
-    );
-    assert!(stored_request(&conn, "right").unwrap().is_none());
+    accept("page", made).unwrap();
+    let start = std::sync::Barrier::new(2);
+    let edit = |name| {
+        start.wait();
+        accept(name, rename("page", name))
+    };
+    let (left, right) = std::thread::scope(|scope| {
+        let left = scope.spawn(|| edit("left"));
+        let right = edit("right");
+        (left.join().unwrap(), right)
+    });
+    let (winner, loser, current) = match (left, right) {
+        (Ok(accepted), Err(StoreError::Stale { current, .. })) => (accepted.id, "right", current),
+        (Err(StoreError::Stale { current, .. }), Ok(accepted)) => (accepted.id, "left", current),
+        results => panic!("expected exactly one accepted edit and one stale edit: {results:?}"),
+    };
+    assert_eq!(current, [format!("annotation:page@{winner}")]);
+    let conn = crate::authored_records::test_db::writer(&world.archive.paths);
+    assert!(stored_request(&conn, loser).unwrap().is_none());
     assert!(matches!(
-        accept(&conn, "absent", rename("never", "x"), 3),
+        accept("absent", rename("never", "x")),
         Err(StoreError::NotFound(_))
     ));
-    let again = accept(&conn, "left", rename("page", "left"), 4).unwrap();
+    let again = accept(&winner, rename("page", &winner)).unwrap();
     assert!(again.repeat);
-    assert_eq!(again.id, "left");
+    assert_eq!(again.id, winner);
 
     let copy = archive(&[]);
-    for (id, seq) in [("left", 1), ("page", 2)] {
+    for (id, seq) in [(winner.as_str(), 1), ("page", 2)] {
         let tx = copy.unchecked_transaction().unwrap();
         restore(&tx, &stored_request(&conn, id).unwrap().unwrap(), seq).unwrap();
         tx.commit().unwrap();
@@ -397,6 +403,6 @@ fn of_two_edits_to_one_page_revision_the_first_is_kept_and_restored() {
     };
     let (root, current, _) = page(&conn);
     assert_eq!(root, "page");
-    assert_eq!(current.key.as_deref(), Some("left"));
+    assert_eq!(current.key.as_deref(), Some(winner.as_str()));
     assert_eq!(page(&copy), page(&conn));
 }
