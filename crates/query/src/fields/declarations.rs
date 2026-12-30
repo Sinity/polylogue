@@ -1348,6 +1348,36 @@ macro_rules! polylogue_field_declarations {
             FilesEdits = f(Files, "edits", Number, "") => Rule::NONE.sql("{r}.edits"),
             FilesFirstAt = f(Files, "first_at", Time, "") => Rule::NONE.sql("{r}.first_at"),
             FilesLastAt = f(Files, "last_at", Time, "") => Rule::NONE.sql("{r}.last_at"),
+            PastesEvent = f(Pastes, "event", Prefix, "the prompt history event").reference(Events)
+                => Rule::NONE.sql("{r}.id"),
+            PastesSlot = f(Pastes, "slot", Match, "the source entry key within the event")
+                => Rule::NONE.sql("{r}x.key"),
+            PastesHash = f(Pastes, "hash", Prefix, "the namespaced digest of the pasted text")
+                => Rule::NONE.sql("json_extract({r}x.value,'$.hash')"),
+            PastesState = v(Pastes, "state", &["exact", "hash_only"], "whether the history supplied text or only a provider hash")
+                => Rule::NONE.sql("json_extract({r}x.value,'$.state')"),
+            PastesAt = f(Pastes, "at", Time, "the history event time")
+                => Rule::NONE.sql("{r}.at"),
+            DriftOrigin = f(Drift, "origin", Match, "the source format")
+                => Rule::NONE.sql("json_extract({r}.value,'$.field.format')"),
+            DriftParseVersion = f(Drift, "parse_version", Match, "the parser version")
+                => Rule::NONE.sql("json_extract({r}.value,'$.field.parse_version')"),
+            DriftRecordKind = f(Drift, "record_kind", Match, "the source record kind")
+                => Rule::NONE.sql("json_extract({r}.value,'$.field.record_kind')"),
+            DriftSourceTable = f(Drift, "source_table", Match, "the source table when known")
+                => Rule::NONE.sql("json_extract({r}.value,'$.field.table')"),
+            DriftPath = f(Drift, "path", Match, "the field path")
+                => Rule::NONE.sql("json_extract({r}.value,'$.field.path')"),
+            DriftKind = f(Drift, "kind", Match, "the kind of format change")
+                => Rule::NONE.sql("json_extract({r}.value,'$.kind')"),
+            DriftReason = f(Drift, "reason", Match, "the evidence for the change")
+                => Rule::NONE.sql("json_extract({r}.value,'$.reason')"),
+            DriftCoverage = f(Drift, "coverage", Match, "how completely the source was read")
+                => Rule::NONE.sql("json_extract({r}.value,'$.coverage')"),
+            DriftParses = f(Drift, "parses", Number, "the number of chains holding the field")
+                => Rule::NONE.sql("json_extract({r}.value,'$.field.parses')"),
+            DriftInput = f(Drift, "input", Match, "last input holding this field")
+                => Rule::NONE.sql("json_extract({r}.value,'$.field.last.input')"),
             EventsId = f(Events, "id", Prefix, "the observation ID or its prefix").reference(Events)
                 => Rule::NONE.sql("{r}.id"),
             EventsText = sp(

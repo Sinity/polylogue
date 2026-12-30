@@ -17,6 +17,7 @@ fn sessionless_units_keep_explicit_association_or_independence() {
                 unit,
                 Unit::Sessions
                     | Unit::Documents
+                    | Unit::Drift
                     | Unit::Alternates
                     | Unit::Queries
                     | Unit::Runs

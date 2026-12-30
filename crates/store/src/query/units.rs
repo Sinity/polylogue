@@ -599,6 +599,15 @@ fn not_withdrawn(a: &Aliases) -> String {
 
 /// Finding a slot's stored file takes several lookups. Only the blocks that
 /// carry a file, which few tool results do, are asked for theirs.
+fn pastes_from(a: &Aliases) -> String {
+    a.expand(&format!(
+        "(SELECT * FROM event WHERE kind='prompt_history') {{r}}
+         JOIN event_parse {{r}}p ON {{r}}p.pk={{r}}.statement_pk
+         JOIN session {{s}} ON {{s}}.pk={{r}}.session_pk AND {{s}}.origin='claude-code'
+         CROSS JOIN json_each(pl_pastes({EVENT_DATA_SQL})) {{r}}x"
+    ))
+}
+
 fn attachments_from(a: &Aliases) -> String {
     a.expand(&format!(
         "message {{m}} CROSS JOIN block {{b}} ON {{b}}.message_pk={{m}}.pk AND {}

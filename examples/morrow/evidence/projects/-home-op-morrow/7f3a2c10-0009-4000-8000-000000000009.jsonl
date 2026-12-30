@@ -1,0 +1,1 @@
+{"type":"user","uuid":"c9000000-0000-4000-8000-000000000001","sessionId":"7f3a2c10-0009-4000-8000-000000000009","timestamp":"2026-10-07T10:10:01Z","message":{"role":"user","content":[{"type":"text","text":"next Friday or next Friday"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}]},"calendarFormat":"experimental"}

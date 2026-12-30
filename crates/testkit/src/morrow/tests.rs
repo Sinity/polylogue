@@ -88,3 +88,61 @@ fn a_continuation_reads_its_inherited_prefix_logically() {
     assert_eq!(expected.len(), 29);
     assert_eq!(ids(4, true), expected);
 }
+
+#[test]
+fn evidence_units_on_the_demo_archive() {
+    use crate::authored::Authored;
+    use polylogue_store::{fixture::options::query_options, query::compile};
+
+    let demo = Morrow::lay_out(MorrowSet::Main);
+    super::copy(
+        &super::morrow_dir().join("evidence"),
+        &demo.home.join(".claude"),
+    )
+    .unwrap();
+    let (mut engine, _lock) = demo.engine();
+    let pass = engine.run_until_idle().unwrap();
+    assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+    demo.import_exports(&mut engine).unwrap();
+    Authored::Translation {
+        message: "claude-code:c1000000-0000-4000-8000-000000000001".into(),
+        original: "Set up a new Rust library crate called morrow for parsing human-written dates."
+            .into(),
+        from: "en".into(),
+        to: "pl".into(),
+        text: "Utwórz bibliotekę morrow do rozpoznawania dat zapisanych przez ludzi.".into(),
+    }
+    .write(&engine, 1);
+    let pool = demo.reads();
+    let reader = pool.reader().unwrap();
+    let options = query_options("2026-10-08T12:00:00Z", "Etc/UTC", 0, &["claude-code"]);
+    let query = |text| {
+        let mut rows = Vec::new();
+        reader
+            .visit_query_values(&compile(text, &options).unwrap(), |row| {
+                rows.push(row);
+                Ok::<_, polylogue_store::StoreError>(std::ops::ControlFlow::Continue(()))
+            })
+            .unwrap();
+        rows
+    };
+    let groups = query("pastes | group by hash");
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["count"], 2);
+    let images = query("attachments where size = 8");
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0]["availability"], "present");
+    let changes = reader.unexpected_fields(Some("claude-code")).unwrap();
+    assert!(
+        changes
+            .drift
+            .iter()
+            .any(|d| d.field.path.contains("calendarFormat"))
+    );
+    assert_eq!(
+        query("drift where origin:claude-code").len(),
+        changes.drift.len()
+    );
+    assert_eq!(query("alternates where to_lang:pl").len(), 1);
+    assert!(query("alternates where withdrawn:true to_lang:pl").is_empty());
+}

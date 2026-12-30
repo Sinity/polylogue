@@ -10,6 +10,7 @@ use polylogue_model::{HeldFields, UnexpectedField};
 use rusqlite::{Connection, OptionalExtension, params};
 
 mod read;
+pub(crate) use read::read;
 pub use read::{
     Drift, DriftKind, DriftReason, Field, LastSeen, ParseStatus, ParseTotals, Report, TypeSeen,
 };

@@ -362,3 +362,11 @@ was a sign-off); #5 `solved` accepted. Agreement for the pass: 2 of 3.
 The Claude Code file for #2 contains one record of a type Polylogue does not
 know, `type: "atis-latch"` (empty). It is counted under unrecognized, not
 dropped.
+
+## Query evidence
+
+The query case overlays `evidence/` on the main set's Claude Code home.
+The two prompt history slots for session ending 0009 contain identical
+text. An earlier entry has the same text and no session ID. The transcript
+records one eight-byte image and an undeclared `calendarFormat` field.
+The case also translates the first prompt of session #1 into Polish.

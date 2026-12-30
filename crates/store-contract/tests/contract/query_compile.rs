@@ -299,22 +299,24 @@ mod documents;
 /// (docs/interfaces.md, the selection word).
 #[test]
 fn a_bare_unbuilt_unit_name_is_refused_and_a_quoted_one_searched() {
-    for (text, unit) in [("pastes", "pastes"), ("commits since:1d", "commits")] {
+    for (text, unit) in [("commits", "commits"), ("commits since:1d", "commits")] {
         match compile(text, &opts()) {
             Err(QueryError::UnbuiltUnit { unit: refused, .. }) => assert_eq!(refused, unit),
             other => panic!("{text}: expected the unbuilt unit, got {other:?}"),
         }
     }
-    let error = compile("pastes", &opts()).unwrap_err();
+    let error = compile("commits", &opts()).unwrap_err();
     assert_eq!(error.kind(), polylogue_model::Code::NotBuilt);
     assert!(
-        error.to_string().contains("quote it: \"pastes\""),
+        error.to_string().contains("quote it: \"commits\""),
         "{error}"
     );
     for text in [
         "\"pastes\"",
         "sessions where \"pastes\"",
         "  prices",
+        "pastes where hash:abc",
+        "drift where kind:type_changed",
         "attachments | count",
         "attachments where supplied_by:model",
         "prices where name:claude-opus-4-1",
@@ -327,10 +329,10 @@ fn a_bare_unbuilt_unit_name_is_refused_and_a_quoted_one_searched() {
 
 #[test]
 fn a_unit_without_a_producer_is_an_unknown_unit() {
-    let error = compile("pastes where hash:abc", &opts()).unwrap_err();
+    let error = compile("commits where hash:abc", &opts()).unwrap_err();
     assert!(!matches!(error, QueryError::NotBuilt { .. }));
     assert!(
-        error.to_string().contains("`pastes` is not a unit"),
+        error.to_string().contains("`commits` is not a unit"),
         "{error}"
     );
     // A misspelt built unit is corrected from the units that exist.

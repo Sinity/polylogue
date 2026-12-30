@@ -253,7 +253,7 @@ pub(crate) fn stored_time(unit: Unit, field: &str, a: &Aliases) -> Option<Stored
                 .to_owned(),
             TimeStorage::Latest,
         ),
-        (Events, "at") => (
+        (Events | Pastes, "at") => (
             "{r}.at",
             "{r}.at_until",
             "{r}.at_precision",

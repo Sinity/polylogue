@@ -123,6 +123,7 @@ pub fn declared(unit: Unit) -> &'static [DefaultId] {
         Unit::ToolCalls => &[NotDuplicate, OnActivePath, CountedCalls, Visible],
         Unit::Files
         | Unit::Events
+        | Unit::Pastes
         | Unit::Turns
         | Unit::Orders
         | Unit::Intervals
@@ -133,6 +134,7 @@ pub fn declared(unit: Unit) -> &'static [DefaultId] {
         Unit::Feed => &[NotSeen],
         Unit::Deliveries => &[VisibleIfSession],
         Unit::Documents
+        | Unit::Drift
         | Unit::SessionLinks
         | Unit::Queries
         | Unit::Runs
