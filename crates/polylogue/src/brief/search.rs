@@ -1,7 +1,7 @@
 //! The brief of a search: what is already known that bears on a text.
 
 use super::directory::scope_dirs;
-use super::fit::{Fitter, Item};
+use super::fit::Fitter;
 use super::notes::{note_item, unjudged_other_annotations};
 use super::{
     BriefContext, PreparedBrief, SEARCH_PAGE, SearchSummary, brief_command, delivered, first_line,
@@ -623,7 +623,7 @@ fn passages(reader: &Reader<'_>, found: &Collected) -> Result<Vec<recall::Candid
 fn session_evidence(
     brief: &BriefContext<'_, '_>,
     entries: &mut [recall::Entry],
-) -> Result<(Vec<Item<'static>>, u64), StoreError> {
+) -> Result<(Vec<recall::Note>, u64), StoreError> {
     let BriefContext {
         reader, context, ..
     } = *brief;
@@ -658,18 +658,21 @@ fn session_evidence(
     } else {
         Vec::new()
     };
-    let mut notes = Vec::new();
-    for session in &sessions {
-        for note in &found {
-            if !note.fact.about().any(|reference| reference == session) {
-                continue;
+    let accepted: HashSet<_> = accepted.into_iter().filter_map(|r| r.revision).collect();
+    let mut by_session: HashMap<_, Vec<_>> = sessions.iter().map(|s| (s, Vec::new())).collect();
+    for note in &found {
+        let judged = accepted.contains(&note.fact.id);
+        let item = recall::Note(note_item(reader, note, judged, context)?.into());
+        for target in note.fact.about().collect::<HashSet<_>>() {
+            if let Some(group) = by_session.get_mut(target) {
+                group.push(item.clone());
             }
-            let judged = accepted
-                .iter()
-                .any(|r| r.revision.as_ref() == Some(&note.fact.id));
-            notes.push(note_item(reader, note, judged, context)?);
         }
     }
+    let notes = sessions
+        .iter()
+        .flat_map(|s| by_session.remove(s).unwrap_or_default())
+        .collect();
     Ok((
         notes,
         unjudged_other_annotations(reader, &sessions, context)?,

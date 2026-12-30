@@ -386,6 +386,9 @@ pub struct Reader<'a> {
             Option<polylogue_model::BlobHash>,
         )>,
     >,
+    /// A hit can also be another hit's prompt or neighbouring turn.
+    /// Share prose only while an entry still needs it in this snapshot.
+    pub(crate) live_passages: std::cell::RefCell<HashMap<i64, std::rc::Weak<crate::Passage>>>,
     /// Sessions whose resident lines this read checked, and what it found.
     pub(crate) resident_seen:
         std::cell::RefCell<HashMap<i64, Option<Arc<crate::resident::ResidentSession>>>>,
@@ -747,6 +750,7 @@ impl ReadPool {
             functions,
             annotation_history_ready: std::cell::RefCell::new(Default::default()),
             alternate_session: Default::default(),
+            live_passages: Default::default(),
             resident_seen: Default::default(),
             ended: std::cell::Cell::new(false),
             open_read: Default::default(),
@@ -1408,6 +1412,7 @@ impl Reader<'_> {
             self.search_position.borrow_mut().take();
             self.annotation_history_ready.borrow_mut().clear();
             self.alternate_session.replace(None);
+            self.live_passages.borrow_mut().clear();
             self.resident_seen.borrow_mut().clear();
         }
         Ok(())
