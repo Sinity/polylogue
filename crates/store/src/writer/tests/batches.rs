@@ -886,6 +886,30 @@ fn store_waited(w: &TestArchive, name: &str) -> Receiver<Vec<crate::Result<Commi
         .unwrap()
 }
 
+#[test]
+fn a_routine_checkpoint_does_not_stop_catch_up() {
+    let w = archive_with_log_limit(64 << 20, Duration::from_secs(60));
+    fault::arm("index.log_copy", "", Action::Hold, 0, 1);
+    store_waited(&w, "first")
+        .recv_timeout(Duration::from_secs(30))
+        .unwrap();
+    assert!(fault::wait_held_within(Duration::from_secs(30)));
+    drop(
+        w.writer
+            .enqueue_group(group(&w, &["background"]), Waits::Nobody)
+            .unwrap(),
+    );
+    // An unwaited group's reply can precede the idle batch commit. Check
+    // what another connection can actually read before resuming the copy.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while messages_seen(&w) < 2 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let visible = messages_seen(&w);
+    fault::release();
+    assert_eq!(visible, 2, "catch-up stalled behind the passive checkpoint");
+}
+
 /// Stops the log's copy before it begins and writes until the log is past
 /// `LIMIT`; how many inputs that took.
 fn grow_past_the_limit(w: &TestArchive) -> usize {

@@ -1,28 +1,13 @@
-//! Copying the index's write-ahead log into the index
-//! (docs/architecture.md, index commits). After a batch commits with the
-//! log grown past [`crate::archive::LOG_RESTART_BYTES`], this thread copies
-//! the log on a connection of its own while the writer holds back the work
-//! nobody waits for. The copy leaves the write lock available
-//! for work somebody waits for. The writer then truncates the wholly copied log
-//! on its own connection ([`truncate_copied`]), so its next batch appends
-//! to an empty file: written again from its start in place, a log of a
-//! gigabyte that has left memory is read back from the drive, since a frame
-//! (a page and its header) never covers whole pages of the file and each
-//! write fills part of a page the file system must read first. This thread
-//! does not truncate: starting the log over rewrites its header, and a
-//! connection that finds the header rewritten by another drops its whole
-//! page cache, up to 2 GiB while the index fills. A reader on the
-//! log keeps it from being truncated; while it stays, the next batch
-//! appends.
-//! Work somebody waits for (a live capture, a flush) is written at once all
-//! the same: the log then starts over after a later batch. A reader still on
-//! an earlier state of the log keeps the copy from reaching its end; the
-//! copy then takes what it can and returns, and waits for such readers only
-//! once the log holds [`crate::archive::LOG_LIMIT_BYTES`], and then at most
-//! [`crate::archive::LOG_RESTART_WAIT`] per copy: a reader that lasts longer
-//! leaves the log growing until it ends.
+//! Passive checkpoints run alongside index writes. SQLite restarts a
+//! fully copied log on a subsequent write when readers allow it. Only at
+//! the pressure limit does the writer hold background work and try to
+//! truncate the log itself. Doing this on the writer preserves its page
+//! cache. Truncating a large cold log avoids reading back partial pages
+//! when the writer would otherwise overwrite them.
+//! A reader can pin earlier frames. Only past the limit does the copier
+//! wait, up to [`crate::archive::LOG_RESTART_WAIT`] per copy.
 //! The copy starts after a commit leaves the log at 64 MiB or more. From
-//! 1 GiB the writer keeps holding back unwaited work and copies again until
+//! 1 GiB the writer holds back unwaited work and copies again until
 //! the log is truncated, so beyond 1 GiB it takes in only the open batch,
 //! what somebody waits for and what following the archive writes; after a
 //! minute it goes on and logs why. After that, each copy triggered by new
@@ -34,8 +19,8 @@
 //! the copy it was for did: how long a copy and its sync take is up to the
 //! drive. Holding writes gains nothing against a reader, so a copy that one
 //! kept waiting or stopped short never lengthens it and ends it at once.
-//! The writer counts copies a reader cut
-//! short, truncations a reader refused, the largest log a batch left and the
+//! The writer counts copies that stopped
+//! short, refused truncations, the largest log a batch left and the
 //! time it held work back. Each full-text file's thread copies and
 //! truncates its own log with the same wait, holding back only its own
 //! work.
@@ -98,7 +83,7 @@ impl Drop for LogCopier {
     }
 }
 
-/// Tells the writer a copy ended, however it ended: the writer holds work
+/// Tells the writer a copy ended, however it ended: the writer can hold work
 /// back until it hears.
 struct Done<'q> {
     queue: &'q WriterQueue,
@@ -220,7 +205,7 @@ impl AllHeld {
                     self.next = (self.next * 2).min(ALL_HELD_MOST);
                 }
             }
-            Some(Kept::Reader | Kept::ReaderAtEnd) => {
+            Some(Kept::Short | Kept::TruncateBusy) => {
                 self.until = self.until.map(|until| until.min(now));
             }
             Some(Kept::Failed) => {}
@@ -253,10 +238,10 @@ impl Copied {
 /// What kept a log from being truncated after a copy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kept {
-    /// A reader on an earlier state of the log stopped the copy short.
-    Reader,
-    /// A reader is still on the last frame of a wholly copied log.
-    ReaderAtEnd,
+    /// The checkpoint was busy or only copied a prefix.
+    Short,
+    /// SQLite refused immediate truncation of the copied log.
+    TruncateBusy,
     /// The writer committed while the log was copied.
     Written,
     /// The writer has a batch open.
@@ -278,8 +263,8 @@ impl KeptCounts {
 impl std::fmt::Display for KeptCounts {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         const WHY: [&str; 5] = [
-            "stopped short by a reader",
-            "followed by a reader still on its end",
+            "stopped short",
+            "busy at truncation",
             "overtaken by a commit",
             "ended with a batch open",
             "failed",
@@ -369,12 +354,7 @@ fn sync(conn: &Connection) -> Result<()> {
 /// can still hold the last frame after a complete copy. Waiting inside
 /// TRUNCATE would stall live writes queued behind it.
 pub(super) fn truncate_copied(conn: &Connection) -> Result<bool> {
-    crate::activity::statements::busy_timeout(conn, Duration::ZERO)?;
-    let busy = conn.query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |row| {
-        row.get::<_, i64>(0)
-    });
-    crate::activity::statements::busy_timeout(conn, crate::archive::BUSY_TIMEOUT)?;
-    Ok(busy? == 0)
+    crate::archive::copy_and_truncate_log(conn, "main", Duration::ZERO)
 }
 
 /// How long the writer waits to hear of a copy before it stops holding

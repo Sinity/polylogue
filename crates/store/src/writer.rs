@@ -314,16 +314,11 @@ const BYTES_PER_TRANSACTION: u64 = 128 << 20;
 /// groups, their input bytes, and how long its first group has waited. A
 /// batch is one index transaction and, past
 /// [`crate::archive::LOG_RESTART_BYTES`] of log, one copy of that log into
-/// the index ([`crate::archive::copy_and_truncate_log`]), so a page many groups write is
+/// the index ([`log_copy`]), so a page many groups write is
 /// written to the log once per batch and copied once per batch.
 const BATCH_ROWS: usize = 200_000;
 const BATCH_BYTES: u64 = 512 << 20;
 const BATCH_AGE: std::time::Duration = std::time::Duration::from_secs(20);
-
-/// After how long of every copy stopping short of the index log's end the
-/// writer logs it, and at most how often.
-const COPIES_SHORT_LOGGED_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
-const COPIES_SHORT_LOGGED_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The log a batch is expected to write before it commits, from its rows
 /// and the pages per row the batch before it wrote. A commit writes every
@@ -659,7 +654,6 @@ impl IndexWriter {
             log_copier: log_copy::LogCopier::start(path.clone(), queue.clone())?,
             page_bytes,
             copying: None,
-            overtaken: false,
             all_held: log_copy::AllHeld::default(),
             copied_bytes: 0,
             log_per_row: 0.0,
@@ -669,11 +663,7 @@ impl IndexWriter {
                 archive.index_log_limit()
             },
             unread_fill,
-            log_held: None,
-            log_kept: log_copy::KeptCounts::default(),
-            log_hold_spent: false,
-            copies_short: None,
-            copies_short_logged: None,
+            log_hold: LogHold::Clear,
             follow,
             archive_behind: false,
             behind_since: None,
@@ -1092,12 +1082,8 @@ struct IndexWriterThread {
     log_copier: log_copy::LogCopier,
     /// The index's page size.
     page_bytes: u64,
-    /// When the copy in progress was asked for. Until it ends, work nobody
-    /// waits for is held back, so the log is not written while it is copied.
+    /// When the copy in progress was requested, for its timeout.
     copying: Option<std::time::Instant>,
-    /// A commit overtook the last copy of a log past its limit: the next
-    /// copy starts once this turn's work is done, and holds everything.
-    overtaken: bool,
     /// The copies that hold back also the work somebody waits for.
     all_held: log_copy::AllHeld,
     /// The index is in a fill nobody reads ([`crate::summary::unread_fill`]).
@@ -1110,16 +1096,18 @@ struct IndexWriterThread {
     /// When it holds its work back for its log, and since when it has
     /// ([`Self::after_log_copy`]).
     log_limit: crate::archive::IndexLogLimit,
-    log_held: Option<std::time::Instant>,
-    /// What kept the log after each copy since it was last truncated.
-    log_kept: log_copy::KeptCounts,
-    /// The hold ran out with the log still past its limit. Resume background
-    /// work between copies, even if the last retry could not empty the log.
-    log_hold_spent: bool,
-    /// Since when every copy has stopped short of the log's end, and when
-    /// that was last logged.
-    copies_short: Option<std::time::Instant>,
-    copies_short_logged: Option<std::time::Instant>,
+    log_hold: LogHold,
+}
+
+/// One hold per excursion past the limit. Once spent, ordinary growth can
+/// trigger another copy but cannot start another minute of waiting.
+enum LogHold {
+    Clear,
+    Holding {
+        since: std::time::Instant,
+        kept: log_copy::KeptCounts,
+    },
+    Spent,
 }
 
 /// What becomes true for others once the index commits, done at once after
@@ -1512,52 +1500,18 @@ impl IndexWriterThread {
         }
     }
 
-    /// After a copy of the index log: truncates a wholly copied log before
-    /// the next write would start it over in place, unless a reader is
-    /// still on it; with nothing committed since the copy, only the
-    /// truncation is left to do ([`log_copy`]). While the log stays past
-    /// its limit ([`crate::archive::IndexLogLimit`]; a reader on an earlier state of
-    /// it stopped the copy short, or kept it from being truncated), the
-    /// writer goes on holding back the work nobody waits for and copies
-    /// again, each copy waiting up to
-    /// [`crate::archive::LOG_RESTART_WAIT`] for such readers, so beyond
-    /// the limit the log takes in only the open batch, what somebody waits
-    /// for and what following the archive's commits writes.
-    /// The readers it waits for are the summary folds and search batches,
-    /// which hold their snapshot while they read one session or batch and
-    /// never wait for the writer while they hold it, and readers' queries;
-    /// status names the read open longest ([`crate::timing::oldest_read`]). A
-    /// commit made while the log was copied leaves only what it wrote for the
-    /// next copy, which therefore holds everything back for a moment, from
-    /// [`log_copy::ALL_HELD`] to [`log_copy::ALL_HELD_MOST`]: small files
-    /// captured one after another are all waited for, and would overtake every
-    /// copy. After the limit's `hold`
-    /// the writer goes on and says why.
-    fn after_log_copy(&mut self, done: log_copy::Copied) {
-        if done.busy {
-            let since = *self
-                .copies_short
-                .get_or_insert_with(std::time::Instant::now);
-            if since.elapsed() > COPIES_SHORT_LOGGED_AFTER
-                && self
-                    .copies_short_logged
-                    .is_none_or(|at| at.elapsed() > COPIES_SHORT_LOGGED_EVERY)
-            {
-                crate::log!(
-                    info,
-                    "writer: a reader on an earlier state of the index log has kept every copy \
-                     short of its end for {:.0} s; the log holds {} bytes{}",
-                    since.elapsed().as_secs_f64(),
-                    crate::archive::log_bytes(self.page_bytes),
-                    oldest_read_named()
-                );
-                self.copies_short_logged = Some(std::time::Instant::now());
-            }
-        } else {
-            self.copies_short = None;
-        }
-        let kept = if done.busy {
-            Some(log_copy::Kept::Reader)
+    /// Finish a passive checkpoint. SQLite can reuse a copied log on the
+    /// next write. Only intervene at the pressure limit, where rewriting a
+    /// large, cold file in place would also read its pages back from disk.
+    /// Return whether to protect a retry after this turn's writes.
+    fn after_log_copy(&mut self, done: log_copy::Copied) -> bool {
+        self.copying = None;
+        facts::log_copied(done.busy);
+        let mut log = crate::archive::log_bytes(self.page_bytes);
+        let kept = if log < self.log_limit.bytes {
+            None
+        } else if done.busy {
+            Some(log_copy::Kept::Short)
         } else if !done.whole() {
             Some(log_copy::Kept::Failed)
         } else if !self.index.is_autocommit() {
@@ -1566,10 +1520,14 @@ impl IndexWriterThread {
             Some(log_copy::Kept::Written)
         } else {
             match log_copy::truncate_copied(&self.index) {
-                Ok(true) => None,
+                Ok(true) => {
+                    // The WAL hook runs on commit, not on truncation.
+                    log = 0;
+                    None
+                }
                 Ok(false) => {
                     facts::truncation_refused();
-                    Some(log_copy::Kept::ReaderAtEnd)
+                    Some(log_copy::Kept::TruncateBusy)
                 }
                 Err(error) => {
                     crate::log!(warning, "writer: truncating the index log: {error}");
@@ -1577,65 +1535,58 @@ impl IndexWriterThread {
                 }
             }
         };
-        let truncated = kept.is_none();
-        let overtaken = matches!(kept, Some(log_copy::Kept::Written | log_copy::Kept::Batch));
-        let can_retry = self.all_held.can_retry();
-        self.all_held
-            .copy_ended(kept, done.waited_for_reader, std::time::Instant::now());
-        match kept {
-            Some(kept) => self.log_kept.add(kept),
-            None => self.log_kept = log_copy::KeptCounts::default(),
-        }
-        // The WAL hook runs on commit, not on truncation.
-        let log = if truncated {
-            0
-        } else {
-            crate::archive::log_bytes(self.page_bytes)
-        };
         crate::timing::set_index_log_bytes(log);
-        self.copied_bytes = log;
-        if truncated {
-            self.log_hold_spent = false;
+        // A whole copy may restart at any frame count, even the same one.
+        // For a pinned prefix, wait for another interval of growth.
+        self.copied_bytes =
+            if kept.is_none() && done.whole() && done.log == crate::archive::log_bytes(1) {
+                0
+            } else {
+                log
+            };
+        let now = std::time::Instant::now();
+        let can_retry = self.all_held.can_retry();
+        self.all_held.copy_ended(kept, done.waited_for_reader, now);
+        let Some(reason) = kept.filter(|_| !self.stop.is_cancelled()) else {
+            if let LogHold::Holding { since, .. } = self.log_hold {
+                facts::log_held(since.elapsed());
+            }
+            self.log_hold = LogHold::Clear;
+            return false;
+        };
+
+        let overtaken = matches!(reason, log_copy::Kept::Written | log_copy::Kept::Batch);
+        if matches!(self.log_hold, LogHold::Clear) {
+            self.log_hold = LogHold::Holding {
+                since: now,
+                kept: Default::default(),
+            };
         }
-        let past_limit = !truncated && log >= self.log_limit.bytes && !self.stop.is_cancelled();
-        if past_limit && !self.log_hold_spent {
-            let since = *self.log_held.get_or_insert_with(std::time::Instant::now);
+        if let LogHold::Holding { since, kept } = &mut self.log_hold {
+            kept.add(reason);
             if since.elapsed() < self.log_limit.hold {
-                if overtaken {
-                    self.overtaken = true;
-                } else {
+                if !overtaken {
                     self.start_log_copy(true);
                 }
-                return;
+                return overtaken;
             }
-            self.log_hold_spent = true;
+            facts::log_held(since.elapsed());
             crate::log!(
                 warning,
                 "writer: the index log holds {log} bytes and could not be truncated for {:.0} s \
-                 after {}; writing goes on until the log is truncated{}",
+                 after {kept}, resuming background writes{}",
                 since.elapsed().as_secs_f64(),
-                self.log_kept,
                 oldest_read_named()
             );
+            self.log_hold = LogHold::Spent;
         }
-        // A stream of waited writes can still overtake every growth copy
-        // after the background hold expires. Protect one retry, then let
-        // background work go on until the next interval of growth.
-        if past_limit && overtaken && can_retry {
-            self.overtaken = true;
-        }
-        if let Some(since) = self.log_held.take() {
-            facts::log_held(since.elapsed());
-        }
+        // Protect one retry per growth copy after the hold expires.
+        overtaken && can_retry
     }
 
-    /// What waits for the log's copy. In a fill nobody reads, batches go on
-    /// beside the copy while the log is under its limit: a longer log slows
-    /// only readers.
     fn holds_back(&self) -> turn::Hold {
         if self.copying.is_none()
-            || (self.unread_fill
-                && crate::archive::log_bytes(self.page_bytes) < self.log_limit.bytes)
+            || crate::archive::log_bytes(self.page_bytes) < self.log_limit.bytes
         {
             turn::Hold::Nothing
         } else if self.all_held.holds(std::time::Instant::now()) {
@@ -1671,7 +1622,7 @@ impl IndexWriterThread {
         }
         let past_limit = log >= self.log_limit.bytes;
         if log - self.copied_bytes >= self.log_limit.copy_after
-            || (past_limit && !self.log_hold_spent)
+            || (past_limit && !matches!(self.log_hold, LogHold::Spent))
         {
             self.start_log_copy(past_limit);
         }
@@ -1718,11 +1669,10 @@ impl IndexWriterThread {
                 ROWS_PER_TRANSACTION
             };
             turn.fill(first, most_rows, rx, &mut held_back);
-            if let Some(done) = turn.copied.take() {
-                self.copying = None;
-                facts::log_copied(done.busy);
-                self.after_log_copy(done);
-            }
+            let retry = turn
+                .copied
+                .take()
+                .is_some_and(|done| self.after_log_copy(done));
             if !turn.group.is_empty() {
                 self.write_group(std::mem::take(&mut turn.group));
             }
@@ -1734,7 +1684,7 @@ impl IndexWriterThread {
             if turn.stopping {
                 break;
             }
-            if std::mem::take(&mut self.overtaken) {
+            if retry {
                 self.copy_overtaken_log();
             }
         }

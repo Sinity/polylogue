@@ -665,13 +665,13 @@ pub(crate) fn copy_and_truncate_log(
 ) -> Result<bool> {
     let _doing: crate::activity::ActivityGuard =
         crate::activity::doing("copying a SQLite log into its database");
-    conn.busy_timeout(wait)?;
+    crate::activity::statements::busy_timeout(conn, wait)?;
     let busy = conn.query_row(
         &format!("PRAGMA {schema}.wal_checkpoint(TRUNCATE)"),
         [],
         |row| row.get::<_, i64>(0),
     );
-    conn.busy_timeout(BUSY_TIMEOUT)?;
+    crate::activity::statements::busy_timeout(conn, BUSY_TIMEOUT)?;
     Ok(busy? == 0)
 }
 
