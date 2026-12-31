@@ -83,3 +83,85 @@ fn an_annotation_read_as_of_a_time_stands_as_it_stood_then() {
     assert_eq!(q(&w, &format!("{then} current:true"))["count"], 1);
     assert_eq!(q(&w, &format!("{then} withdrawn:true"))["outcome"], "empty");
 }
+
+#[test]
+fn old_wording_keeps_its_hit_and_attaches_only_reachable_current_links() {
+    use polylogue_model::{
+        RevisionReference,
+        annotation::{
+            AnnotationKind, AnnotationPatch, Change, LinkRole, NewAnnotation, NewAnnotationLink,
+        },
+        user::UserWrite,
+    };
+    let w = morrow();
+    let target = "session:claude-code:7f3a2c10-0002-4000-8000-000000000002";
+    w.note("note", None, Some("retired wording"), target);
+    let initial = q(&w, "annotations where kind:note");
+    let note = &initial["rows"][0];
+    let id = note["id"].as_str().unwrap();
+    let written = note["created_at"].as_str().unwrap();
+    let revise = |base: &str, text: &str| {
+        w.user(UserWrite::ReviseAnnotations {
+            bases: vec![RevisionReference::exact(id.to_owned(), base.to_owned())],
+            patch: AnnotationPatch {
+                value: Change::Set(Value::String(text.to_owned())),
+                ..Default::default()
+            },
+            patches: Vec::new(),
+            additions: Vec::new(),
+        })
+        .unwrap()
+    };
+    let middle = revise(id, "intermediate");
+    let last = revise(&middle, "adopted");
+    w.note("note", None, Some("independent"), target);
+    let selection = "annotations where kind:note current:* value:retired";
+    let related = "with links(record,role,target)";
+    let hit = q(&w, selection);
+    let enriched = q(&w, &format!("{selection} {related}"));
+    assert_eq!(enriched["count"], hit["count"]);
+    assert_eq!(enriched["rows"][0]["id"], id);
+    assert_eq!(
+        enriched["rows"][0]["links"],
+        json!([{
+            "record": format!("annotation:{id}@{last}"),
+            "role":"revises",
+            "target": format!("annotation:{id}@{middle}")
+        }]),
+        "{enriched}"
+    );
+    let current = format!("annotation:{id}@{last}");
+    let objection = w
+        .user(UserWrite::Assert {
+            annotations: vec![NewAnnotation {
+                kind: AnnotationKind::Note,
+                key: None,
+                value: Some("contrary evidence".into()),
+                valid_until: None,
+                links: vec![NewAnnotationLink {
+                    role: LinkRole::Challenges,
+                    reference: polylogue_model::Reference::parse(&current).unwrap(),
+                }],
+            }],
+        })
+        .unwrap();
+    let both = q(&w, &format!("{selection} {related}"));
+    let links = both["rows"][0]["links"].as_array().unwrap();
+    assert_eq!(links.len(), 2);
+    assert!(links.contains(&enriched["rows"][0]["links"][0]));
+    let objection = format!("annotation:{objection}@{objection}");
+    assert!(links.contains(&json!({"record":objection,"role":"challenges","target":current})));
+    w.user(UserWrite::WithdrawAnnotations {
+        targets: vec![polylogue_model::Reference::parse(&objection).unwrap()],
+        reason: None,
+    })
+    .unwrap();
+    let after = q(&w, &format!("{selection} {related}"));
+    assert_eq!(after["rows"], enriched["rows"]);
+    let then = q(
+        &w,
+        &format!("annotations where kind:note seen_by:{written} {related}"),
+    );
+    assert_eq!(then["rows"][0]["id"], id);
+    assert_eq!(then["rows"][0]["links"], json!([]), "{then}");
+}
