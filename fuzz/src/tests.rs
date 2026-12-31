@@ -21,15 +21,15 @@ fn replay(target: &str, property: fn(&[u8])) -> usize {
 
 #[test]
 fn seeds_replay_without_panic() {
-    for (target, property) in [
-        ("import_bytes", import_bytes as fn(&[u8])),
-        ("reference", reference),
-        ("line", line),
-    ] {
-        assert!(replay(target, property) > 0, "{target} has seeds");
-    }
+    #[cfg(feature = "import_bytes")]
+    assert!(replay("import_bytes", import_bytes) > 0);
+    #[cfg(feature = "reference")]
+    assert!(replay("reference", reference) > 0);
+    #[cfg(feature = "line")]
+    assert!(replay("line", line) > 0);
 }
 
+#[cfg(feature = "import_bytes")]
 /// Each golden seed names the place its case's input lives, so the seeds
 /// reach every origin's recognition.
 #[test]

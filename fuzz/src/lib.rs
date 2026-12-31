@@ -2,10 +2,14 @@
 //! the command line never panic, and a refusal is an error value. The
 //! targets in `fuzz_targets/` call these; `seeds/<target>/` holds their
 //! starting inputs, which the ordinary tests replay.
+#[cfg(feature = "import_bytes")]
 use polylogue_engine::{Config, Engine};
-use polylogue_model::{Cause, HasCause, Reference};
+#[cfg(feature = "import_bytes")]
+use polylogue_model::{Cause, HasCause};
+#[cfg(feature = "import_bytes")]
 use polylogue_store::Archive;
 
+#[cfg(feature = "import_bytes")]
 /// The file names an import input is given, chosen by its first byte: the
 /// places the golden cases' inputs live (`examples/sources/*/*/path`) and
 /// an export package.
@@ -46,6 +50,7 @@ const NAMES: &[&str] = &[
     "Downloads/export.zip",
 ];
 
+#[cfg(feature = "import_bytes")]
 /// The first byte names the file, the rest is its content, imported into a
 /// new archive: recognition, every origin's parser and bundle import. A
 /// parse that panics is reported as a bug, so a bug fails here too.
@@ -92,9 +97,11 @@ pub fn import_bytes(bytes: &[u8]) {
     }
 }
 
+#[cfg(feature = "reference")]
 /// Text through the reference parser: what parses prints and parses back
 /// to an equal reference.
 pub fn reference(bytes: &[u8]) {
+    use polylogue_model::Reference;
     let Ok(text) = std::str::from_utf8(bytes) else {
         return;
     };
@@ -106,6 +113,7 @@ pub fn reference(bytes: &[u8]) {
     }
 }
 
+#[cfg(feature = "line")]
 /// Words (one per line, standard input after a NUL) through the command
 /// line's parser: a request it makes prints as a command line that reads
 /// back to the same request.

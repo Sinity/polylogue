@@ -9,16 +9,24 @@ publish.workspace = true
 [package.metadata]
 cargo-fuzz = true
 
+# Ordinary tests replay every seed. A sanitizer run enables just the
+# selected binary's required features through the same xtask.
+[features]
+default = ["import_bytes", "reference", "line"]
+import_bytes = ["dep:jiff", "dep:polylogue-engine", "dep:polylogue-store", "dep:tempfile"]
+reference = []
+line = ["dep:polylogue"]
+
 [dependencies]
 # libFuzzer (a C++ build) is linked only under cargo-fuzz, which sets
 # `--cfg fuzzing`; ordinary builds type-check the targets without it.
 libfuzzer-sys = { version = "0.4", default-features = false }
-jiff.workspace = true
-polylogue = { path = "../crates/polylogue" }
-polylogue-engine = { workspace = true, features = ["fixture"] }
+jiff = { workspace = true, optional = true }
+polylogue = { path = "../crates/polylogue", optional = true }
+polylogue-engine = { workspace = true, features = ["fixture"], optional = true }
 polylogue-model.workspace = true
-polylogue-store = { workspace = true, features = ["fixture"] }
-tempfile.workspace = true
+polylogue-store = { workspace = true, features = ["fixture"], optional = true }
+tempfile = { workspace = true, optional = true }
 workspace-hack = { version = "0.1", path = "../crates/workspace-hack" }
 
 [target.'cfg(fuzzing)'.dependencies]
@@ -26,6 +34,7 @@ libfuzzer-sys = { version = "0.4", features = ["link_libfuzzer"] }
 
 [[bin]]
 name = "import_bytes"
+required-features = ["import_bytes"]
 path = "fuzz_targets/import_bytes.rs"
 test = false
 doc = false
@@ -33,6 +42,7 @@ bench = false
 
 [[bin]]
 name = "reference"
+required-features = ["reference"]
 path = "fuzz_targets/reference.rs"
 test = false
 doc = false
@@ -40,6 +50,7 @@ bench = false
 
 [[bin]]
 name = "line"
+required-features = ["line"]
 path = "fuzz_targets/line.rs"
 test = false
 doc = false
