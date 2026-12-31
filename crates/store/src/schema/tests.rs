@@ -546,6 +546,10 @@ fn an_index_from_before_the_status_totals_is_kept_and_counts_at_once() {
                 "capture_facts",
                 include_str!("index/capture_facts/0002-side_file_totals.sql"),
             ),
+            (
+                "parse",
+                include_str!("index/parse/0010-session-headers.sql"),
+            ),
             ("parse", include_str!("index/parse/0005-quota_reports.sql")),
         ] {
             take_back(&conn, &mut versions, group, step);
@@ -643,12 +647,12 @@ fn existing_shared_messages_keep_their_parent_dependencies_on_upgrade() {
             [],
         )
         .unwrap();
-        take_back(
-            &conn,
-            &mut versions,
-            "parse",
+        for step in [
+            include_str!("index/parse/0010-session-headers.sql"),
             include_str!("index/parse/0008-parent_readers.sql"),
-        );
+        ] {
+            take_back(&conn, &mut versions, "parse", step);
+        }
     });
     assert_eq!(claims(&w), before);
     let pool = w.reads().unwrap();
