@@ -60,12 +60,12 @@ impl Reader<'_> {
     /// cannot create temporary objects, attach databases or set pragmas on
     /// the shared reader connection that later reads would see.
     pub fn query_untrusted(
-        &self,
+        &mut self,
         sql: &str,
     ) -> Result<Vec<serde_json::Map<String, serde_json::Value>>> {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
         crate::fault::check("read.query", sql)?;
-        let conn = self.conn()?;
+        let conn = self.conn_mut()?;
         conn.authorizer(Some(|context: AuthContext<'_>| match context.action {
             AuthAction::Read { .. }
             | AuthAction::Select
@@ -73,15 +73,19 @@ impl Reader<'_> {
             | AuthAction::Function { .. } => Authorization::Allow,
             _ => Authorization::Deny,
         }))?;
-        let prepared = conn.prepare(sql);
+        let result = conn
+            .prepare(sql)
+            .map_err(StoreError::from)
+            .and_then(|mut stmt| {
+                let mut out = Vec::new();
+                visit_rows(&mut stmt, &[], |row| {
+                    out.push(row);
+                    Ok::<_, StoreError>(())
+                })?;
+                Ok(out)
+            });
         conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
-        let mut stmt = prepared?;
-        let mut out = Vec::new();
-        visit_rows(&mut stmt, &[], |row| {
-            out.push(row);
-            Ok::<_, StoreError>(())
-        })?;
-        Ok(out)
+        result
     }
 }
 
@@ -101,11 +105,7 @@ fn visit_rows<E>(
 where
     E: From<StoreError>,
 {
-    let names: Vec<String> = stmt
-        .column_names()
-        .iter()
-        .map(|s| (*s).to_owned())
-        .collect();
+    let names: Vec<String> = stmt.column_names().map(str::to_owned).collect();
     for (i, p) in params.iter().take(stmt.parameter_count()).enumerate() {
         stmt.raw_bind_parameter(i + 1, p)
             .map_err(StoreError::from)?;

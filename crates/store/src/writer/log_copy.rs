@@ -356,7 +356,7 @@ fn sync(conn: &Connection) -> Result<()> {
 /// Try once on the writing connection to preserve its page cache. A reader
 /// can still hold the last frame after a complete copy. Waiting inside
 /// TRUNCATE would stall live writes queued behind it.
-pub(super) fn truncate_copied(conn: &Connection) -> Result<bool> {
+pub(super) fn truncate_copied(conn: &mut Connection) -> Result<bool> {
     crate::archive::copy_and_truncate_log(conn, "main", Duration::ZERO)
 }
 

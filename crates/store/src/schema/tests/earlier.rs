@@ -399,7 +399,7 @@ fn no_space_for_the_call_index_leaves_the_purchases_for_the_next_open() {
     let error = vectors.finish(&id()).unwrap_err();
     assert!(
         matches!(&error, StoreError::Sqlite(rusqlite::Error::SqliteFailure(code, _))
-        if code.extended_code == rusqlite::ffi::SQLITE_FULL),
+        if code.extended_code.get() == rusqlite::ffi::SQLITE_FULL),
         "{error}"
     );
     let conn = Connection::open(&path).unwrap();

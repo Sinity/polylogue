@@ -6,8 +6,8 @@ use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 fn field_only_upgrades_do_not_read_messages() {
     let archive = WriterArchive::new();
     let pool = archive.reads().unwrap();
-    let reader = pool.reader().unwrap();
-    let conn = reader.conn().unwrap();
+    let mut reader = pool.reader().unwrap();
+    let conn = reader.conn_mut().unwrap();
     conn.authorizer(Some(|context: AuthContext<'_>| match context.action {
         AuthAction::Read {
             table_name: "message" | "message_parse",

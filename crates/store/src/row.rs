@@ -14,7 +14,7 @@
 
 use crate::{Result, StoreError};
 use polylogue_model::{StoredName, Timestamp};
-use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, Value, ValueRef};
+use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ValueRef};
 use std::borrow::Cow;
 use std::marker::PhantomData;
 use std::ops::ControlFlow;
@@ -160,7 +160,7 @@ impl<R> Statement<R> {
 /// How a field's column is read, bound and written in the byte form.
 pub trait Column: Sized {
     fn from_sql(value: ValueRef<'_>) -> FromSqlResult<Self>;
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>>;
+    fn to_sql(&self, out: rusqlite::types::Assign) -> rusqlite::Result<()>;
     fn put(&self, out: &mut Vec<u8>);
     fn take(input: &mut &[u8]) -> Option<Self>;
 }
@@ -285,7 +285,7 @@ pub(crate) fn check_reads<R: Row>(
     name: &str,
     prepared: &rusqlite::Statement<'_>,
 ) -> std::result::Result<(), String> {
-    let columns = prepared.column_names();
+    let columns: Vec<_> = prepared.column_names().collect();
     if columns != R::FIELDS {
         return Err(format!(
             "{name} reads columns {columns:?}, but its row has fields {:?}",
@@ -555,8 +555,8 @@ pub(crate) fn decode_time(column: usize, ms: i64) -> rusqlite::Result<Timestamp>
 struct BoundColumn<'a, T>(&'a T);
 
 impl<T: Column> ToSql for BoundColumn<'_, T> {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        self.0.to_sql()
+    fn to_sql(&self, out: rusqlite::types::Assign) -> rusqlite::Result<()> {
+        self.0.to_sql(out)
     }
 }
 
@@ -635,8 +635,8 @@ macro_rules! integer_columns {
             fn from_sql(value: ValueRef<'_>) -> FromSqlResult<Self> {
                 <$type as FromSql>::column_result(value)
             }
-            fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-                ToSql::to_sql(self)
+            fn to_sql(&self, out: rusqlite::types::Assign) -> rusqlite::Result<()> {
+                ToSql::to_sql(self, out)
             }
             fn put(&self, out: &mut Vec<u8>) {
                 $put($wide(*self), out);
@@ -660,8 +660,8 @@ impl Column for bool {
     fn from_sql(value: ValueRef<'_>) -> FromSqlResult<Self> {
         bool::column_result(value)
     }
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        ToSql::to_sql(self)
+    fn to_sql(&self, out: rusqlite::types::Assign) -> rusqlite::Result<()> {
+        ToSql::to_sql(self, out)
     }
     fn put(&self, out: &mut Vec<u8>) {
         out.push(u8::from(*self));
@@ -681,8 +681,8 @@ impl Column for f64 {
     fn from_sql(value: ValueRef<'_>) -> FromSqlResult<Self> {
         f64::column_result(value)
     }
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        ToSql::to_sql(self)
+    fn to_sql(&self, out: rusqlite::types::Assign) -> rusqlite::Result<()> {
+        ToSql::to_sql(self, out)
     }
     fn put(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.to_le_bytes());
@@ -698,8 +698,8 @@ impl Column for String {
     fn from_sql(value: ValueRef<'_>) -> FromSqlResult<Self> {
         String::column_result(value)
     }
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        ToSql::to_sql(self)
+    fn to_sql(&self, out: rusqlite::types::Assign) -> rusqlite::Result<()> {
+        ToSql::to_sql(self, out)
     }
     fn put(&self, out: &mut Vec<u8>) {
         put_bytes(self.as_bytes(), out);
@@ -713,8 +713,8 @@ impl Column for Vec<u8> {
     fn from_sql(value: ValueRef<'_>) -> FromSqlResult<Self> {
         Vec::column_result(value)
     }
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        ToSql::to_sql(self)
+    fn to_sql(&self, out: rusqlite::types::Assign) -> rusqlite::Result<()> {
+        ToSql::to_sql(self, out)
     }
     fn put(&self, out: &mut Vec<u8>) {
         put_bytes(self, out);
@@ -729,8 +729,8 @@ impl Column for [u8; 32] {
     fn from_sql(value: ValueRef<'_>) -> FromSqlResult<Self> {
         stored_hash(value)
     }
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok(ToSqlOutput::Borrowed(ValueRef::Blob(self)))
+    fn to_sql(&self, out: rusqlite::types::Assign) -> rusqlite::Result<()> {
+        out.assign_transient_blob(self)
     }
     fn put(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(self);
@@ -749,10 +749,10 @@ impl<T: Column> Column for Option<T> {
             value => T::from_sql(value).map(Some),
         }
     }
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+    fn to_sql(&self, out: rusqlite::types::Assign) -> rusqlite::Result<()> {
         match self {
-            None => Ok(ToSqlOutput::Owned(Value::Null)),
-            Some(value) => value.to_sql(),
+            None => out.assign_null(),
+            Some(value) => value.to_sql(out),
         }
     }
     fn put(&self, out: &mut Vec<u8>) {
@@ -780,8 +780,8 @@ impl Column for Timestamp {
     fn from_sql(value: ValueRef<'_>) -> FromSqlResult<Self> {
         stored_time(value)
     }
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok(ToSqlOutput::Owned(Value::Integer(self.unix_ms())))
+    fn to_sql(&self, out: rusqlite::types::Assign) -> rusqlite::Result<()> {
+        out.assign_int(self.unix_ms())
     }
     fn put(&self, out: &mut Vec<u8>) {
         put_signed(self.unix_ms(), out);
@@ -801,10 +801,10 @@ impl<T: serde::Serialize + serde::de::DeserializeOwned> Column for Json<T> {
             .map(Json)
             .map_err(other)
     }
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+    fn to_sql(&self, out: rusqlite::types::Assign) -> rusqlite::Result<()> {
         serde_json::to_string(&self.0)
-            .map(|text| ToSqlOutput::Owned(Value::Text(text)))
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+            .and_then(|text| out.assign_transient_text(text))
     }
     fn put(&self, out: &mut Vec<u8>) {
         let text = serde_json::to_vec(&self.0).expect("a JSON column's value serializes");
@@ -822,8 +822,8 @@ macro_rules! text_columns {
             fn from_sql(value: ValueRef<'_>) -> FromSqlResult<Self> {
                 stored_id(value)
             }
-            fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-                Ok(ToSqlOutput::Owned(Value::Text(self.to_string())))
+            fn to_sql(&self, out: rusqlite::types::Assign) -> rusqlite::Result<()> {
+                out.assign_transient_text(self.to_string())
             }
             fn put(&self, out: &mut Vec<u8>) {
                 put_bytes(self.to_string().as_bytes(), out);
@@ -848,8 +848,8 @@ macro_rules! name_columns {
             fn from_sql(value: ValueRef<'_>) -> FromSqlResult<Self> {
                 stored_name(value)
             }
-            fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-                Ok(ToSqlOutput::Borrowed(ValueRef::Text(StoredName::as_str(*self).as_bytes())))
+            fn to_sql(&self, out: rusqlite::types::Assign) -> rusqlite::Result<()> {
+                out.assign_transient_text(StoredName::as_str(*self))
             }
             fn put(&self, out: &mut Vec<u8>) {
                 put_bytes(StoredName::as_str(*self).as_bytes(), out);
@@ -903,8 +903,8 @@ macro_rules! keys {
             }
         }
         impl ToSql for $name {
-            fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-                Ok(ToSqlOutput::Owned(Value::Integer(self.0)))
+            fn to_sql(&self, out: rusqlite::types::Assign) -> rusqlite::Result<()> {
+                out.assign_int(self.0)
             }
         }
         impl FromSql for $name {
@@ -916,8 +916,8 @@ macro_rules! keys {
             fn from_sql(value: ValueRef<'_>) -> FromSqlResult<Self> {
                 value.as_i64().map($name)
             }
-            fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-                ToSql::to_sql(self)
+            fn to_sql(&self, out: rusqlite::types::Assign) -> rusqlite::Result<()> {
+                ToSql::to_sql(self, out)
             }
             fn put(&self, out: &mut Vec<u8>) {
                 put_signed(self.0, out);

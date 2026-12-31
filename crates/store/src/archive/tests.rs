@@ -503,7 +503,7 @@ fn opening_clears_prepared_output_left_by_a_stop() {
 fn the_log_stays_near_its_limit_while_readers_follow_every_commit() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("log.db");
-    let writer = open_write(&path, cache::SETUP).unwrap();
+    let mut writer = open_write(&path, cache::SETUP).unwrap();
     writer
         .execute_batch("CREATE TABLE row(n INTEGER PRIMARY KEY, body BLOB)")
         .unwrap();
@@ -527,7 +527,7 @@ fn the_log_stays_near_its_limit_while_readers_follow_every_commit() {
             .execute("INSERT INTO row(n, body) VALUES (?1, zeroblob(8192))", [n])
             .unwrap();
         reader.execute_batch("COMMIT").unwrap();
-        if restart_full_log(&writer, "main", &path, limit, wait).unwrap() {
+        if restart_full_log(&mut writer, "main", &path, limit, wait).unwrap() {
             restarts += 1;
         }
         largest = largest.max(std::fs::metadata(&log).unwrap().len());
@@ -552,7 +552,7 @@ fn the_log_stays_near_its_limit_while_readers_follow_every_commit() {
 fn a_log_in_use_is_kept_until_its_reader_finishes() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("log.db");
-    let writer = open_write(&path, cache::SETUP).unwrap();
+    let mut writer = open_write(&path, cache::SETUP).unwrap();
     writer
         .execute_batch("CREATE TABLE row(n INTEGER PRIMARY KEY, body BLOB)")
         .unwrap();
@@ -570,10 +570,10 @@ fn a_log_in_use_is_kept_until_its_reader_finishes() {
     let log = dir.path().join("log.db-wal");
     let before = std::fs::metadata(&log).unwrap().len();
     let wait = std::time::Duration::from_millis(50);
-    assert!(!restart_full_log(&writer, "main", &path, 4, wait).unwrap());
+    assert!(!restart_full_log(&mut writer, "main", &path, 4, wait).unwrap());
     assert_eq!(std::fs::metadata(&log).unwrap().len(), before);
     reader.execute_batch("COMMIT").unwrap();
-    assert!(restart_full_log(&writer, "main", &path, 4, wait).unwrap());
+    assert!(restart_full_log(&mut writer, "main", &path, 4, wait).unwrap());
     assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
     let rows: i64 = reader
         .query_row("SELECT count(*) FROM row", [], |r| r.get(0))
@@ -690,7 +690,7 @@ fn serving_archive_setup_keeps_committed_wal_until_normal_checkpoint() {
 
     let (archive, lock) = Archive::open_or_create(&root).unwrap();
     let mut writer = open_archive_writer(&archive, ArchiveSchema::Inputs).unwrap();
-    assert!(restart_full_log(&writer, "inputs", &path, 0, std::time::Duration::ZERO).unwrap());
+    assert!(restart_full_log(&mut writer, "inputs", &path, 0, std::time::Duration::ZERO).unwrap());
     assert_eq!(fs::metadata(&log).unwrap().len(), 0);
     assert_eq!(read(&path).as_deref(), Some("committed"));
 

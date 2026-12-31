@@ -11,7 +11,7 @@ use super::{Prose, Snapshot};
 use crate::{Result, StoreError};
 use polylogue_model::LockExt as _;
 use rusqlite::Connection;
-use rusqlite::fallible_iterator::FallibleIterator as _;
+use rusqlite::fallible_streaming_iterator::FallibleStreamingIterator;
 use rusqlite::ffi;
 use rusqlite::types::ValueRef;
 use rusqlite::vtab::{
@@ -112,7 +112,7 @@ impl Attached {
 /// the connection reads.
 pub(crate) fn attach(conn: &Connection, index: Arc<Prose>) -> Result<()> {
     use rusqlite::functions::FunctionFlags;
-    const MODULE: Module<'_, Table> = Module::eponymous_only_module();
+    const MODULE: Module<Table> = Module::eponymous_only_module();
     let attached = Attached(Arc::new((index, Mutex::default())));
     conn.create_module(NAME_C, &MODULE, Some(attached.clone()))?;
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DIRECTONLY;
@@ -144,18 +144,27 @@ struct Table {
     db: *mut ffi::sqlite3,
 }
 
+// SAFETY: SQLite owns the table and moves it only with its connection.
+// The raw handle is that same connection, used only inside its callbacks.
+// All shared search state is behind Arc and the pinned state is locked.
+unsafe impl Send for Table {}
+
+// Connecting only clones the attachment. It cannot leave a partial change
+// to the shared index or pinned read if the callback unwinds.
+impl std::panic::RefUnwindSafe for Attached {}
+
 // SAFETY: `Table` is `repr(C)` and starts with its base.
-unsafe impl<'vtab> VTab<'vtab> for Table {
+unsafe impl VTab for Table {
     type Aux = Attached;
-    type Cursor = Cursor<'vtab>;
+    type Cursor<'a> = Cursor<'a>;
 
     fn connect(
         db: &mut VTabConnection,
         aux: Option<&Attached>,
-        _module: &[u8],
-        _database: &[u8],
-        _table: &[u8],
-        _arguments: &[&[u8]],
+        _module: &str,
+        _database: &str,
+        _table: &str,
+        _arguments: &[&str],
     ) -> rusqlite::Result<(Cow<'static, CStr>, Self)> {
         db.config(VTabConfig::Innocuous)?;
         let attached = aux
@@ -236,7 +245,7 @@ unsafe impl<'vtab> VTab<'vtab> for Table {
             // is not an integer by its own rules.
             usage.set_omit(argument == 0);
         }
-        info.set_idx_str(&plan);
+        info.set_idx_str(&plan)?;
         let ranked = ordered || info.col_used() & (1 << RANK) != 0;
         info.set_idx_num(c_int::from(ranked) | (c_int::from(ordered) << 1));
         // Every search reads the postings again, so it is cheaper to read
@@ -246,7 +255,7 @@ unsafe impl<'vtab> VTab<'vtab> for Table {
         Ok(true)
     }
 
-    fn open(&'vtab mut self) -> rusqlite::Result<Cursor<'vtab>> {
+    fn open(&self) -> rusqlite::Result<Cursor<'_>> {
         Ok(Cursor {
             base: ffi::sqlite3_vtab_cursor::default(),
             attached: self.attached.clone(),
@@ -398,20 +407,20 @@ unsafe impl VTabCursor for Cursor<'_> {
     fn filter(
         &mut self,
         reads: c_int,
-        plan: Option<&str>,
+        plan: Option<&CStr>,
         arguments: &Filters<'_>,
     ) -> rusqlite::Result<()> {
         self.rows = Rows::Listed(Arc::default(), 0);
         let mut conditions = Vec::new();
         let mut sets = Vec::new();
-        for (at, pair) in plan.unwrap_or_default().as_bytes().chunks(2).enumerate() {
+        for (at, pair) in plan.unwrap_or_default().to_bytes().chunks(2).enumerate() {
             let name = COLUMNS[usize::from(pair[0] - b'a')];
             if pair[1] == b'@' {
                 let mut values = HashSet::new();
                 let mut listed = arguments.in_values(at + 1)?;
                 while let Some(value) = listed.next()? {
                     // SQLite compares again, and no column holds the others.
-                    if let ValueRef::Integer(value) = value {
+                    if let ValueRef::Integer(value) = value.get_raw() {
                         values.insert(value);
                     }
                 }

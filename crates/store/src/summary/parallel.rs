@@ -77,7 +77,7 @@ impl FoldWorkers {
                 let mut slot = slot.borrow_mut();
                 let opened = (|| -> Result<()> {
                     if slot.as_ref().is_none_or(|(open, ..)| *open != path) {
-                        let conn = archive.open_index_connection(&path)?;
+                        let mut conn = archive.open_index_connection(&path)?;
                         let stop = stop.clone();
                         conn.progress_handler(10_000, Some(move || stop.is_cancelled()))?;
                         *slot = Some((path, 0, conn));

@@ -3,10 +3,6 @@
 
 use super::*;
 use crate::fixture::writer::many_sessions;
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
 
 /// SQLite virtual machine steps for the first page of `text` over an
 /// archive of `sessions` sessions of three messages each.
@@ -40,33 +36,24 @@ fn page_steps(text: &str, sessions: usize, embeddings: bool) -> (u64, u64, u64) 
         embeddings && text.contains("similar:"),
         "{text}"
     );
-    let steps = Arc::new(AtomicU64::new(0));
-    let counted = Arc::clone(&steps);
-    let conn = reader.conn().unwrap();
-    conn.progress_handler(
-        1,
-        Some(move || {
-            counted.fetch_add(1, Ordering::Relaxed);
-            false
-        }),
-    )
-    .unwrap();
-    let mut rows = 0;
-    reader
-        .visit_page(
-            &program,
-            None,
-            None,
-            false,
-            i64::try_from(program.page_size + 1).unwrap(),
-            |_| {
-                rows += 1;
-                Ok::<_, StoreError>(ControlFlow::Continue(()))
-            },
-        )
-        .unwrap();
-    conn.progress_handler(0, None::<fn() -> bool>).unwrap();
-    (rows, steps.load(Ordering::Relaxed), program.page_size)
+    let (rows, steps) = crate::fixture::steps(reader.conn().unwrap(), |_| {
+        let mut rows = 0;
+        reader
+            .visit_page(
+                &program,
+                None,
+                None,
+                false,
+                i64::try_from(program.page_size + 1).unwrap(),
+                |_| {
+                    rows += 1;
+                    Ok::<_, StoreError>(ControlFlow::Continue(()))
+                },
+            )
+            .unwrap();
+        rows
+    });
+    (rows, steps, program.page_size)
 }
 
 #[test]

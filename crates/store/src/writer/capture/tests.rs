@@ -296,7 +296,7 @@ fn kept() -> Connection {
 
 #[test]
 fn stored_reading_validation_uses_logical_lengths_without_archive_writes() {
-    let conn = kept();
+    let mut conn = kept();
     // Empty, incomplete-prefix and incomplete-tail inputs are valid register
     // states. Their parser diagnosis must not require full byte coverage.
     for (number, chain, length) in [(1, 1, 0), (2, 2, 100), (3, 2, 200), (4, 4, 10)] {

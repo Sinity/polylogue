@@ -237,7 +237,7 @@ fn metadata_order_has_an_id_tiebreak_and_never_reads_message_bodies() {
         ),
     );
     let pool = ReadPool::open(&w.archive).unwrap();
-    let reader = pool.reader().unwrap();
+    let mut reader = pool.reader().unwrap();
     let equal: bool = reader.conn().unwrap().query_row(
         "SELECT count(*)=2 AND count(DISTINCT session_order)=1 FROM message WHERE id IN ('claude-code:a', 'claude-code:z')",
         [],
@@ -245,7 +245,7 @@ fn metadata_order_has_an_id_tiebreak_and_never_reads_message_bodies() {
     ).unwrap();
     assert!(equal);
     reader
-        .conn()
+        .conn_mut()
         .unwrap()
         .authorizer(Some(|context: AuthContext<'_>| match context.action {
             AuthAction::Read {
@@ -264,7 +264,7 @@ fn metadata_order_has_an_id_tiebreak_and_never_reads_message_bodies() {
         Some(1)
     );
     reader
-        .conn()
+        .conn_mut()
         .unwrap()
         .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
         .unwrap();

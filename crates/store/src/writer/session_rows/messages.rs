@@ -8,7 +8,7 @@ use crate::encoding::ParseLayout;
 use polylogue_model::IdKind;
 use polylogue_model::bundle::BlockUnion;
 use polylogue_model::read::{MessagePlace, measured_message_entries};
-use rusqlite::types::{ToSql, ToSqlOutput};
+use rusqlite::types::{Value, ValueRef};
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::rc::Rc;
@@ -550,29 +550,31 @@ const STATED: [&str; 20] = [
 
 impl MessageStatement {
     /// The columns a restatement writes again, then its ID.
-    fn stated(&self) -> Result<[ToSqlOutput<'_>; STATED.len()]> {
-        Ok([
-            self.session.to_sql()?,
-            self.start.to_sql()?,
-            self.length.to_sql()?,
-            self.position.to_sql()?,
-            self.record_position.to_sql()?,
-            self.order_time.to_sql()?,
-            self.at.to_sql()?,
-            ToSqlOutput::from(self.route.as_str()),
-            ToSqlOutput::from(self.completion.as_str()),
-            ToSqlOutput::from(self.id_kind.as_str()),
-            self.hash.to_sql()?,
-            self.response_key.to_sql()?,
-            self.content_name.to_sql()?,
-            self.stored.group.to_sql()?,
-            self.stored.start.to_sql()?,
-            self.stored.length.to_sql()?,
-            self.text_keys.to_sql()?,
-            ToSqlOutput::Owned(self.layout.value()?),
-            self.blocks_hash.to_sql()?,
-            self.id.to_sql()?,
-        ])
+    fn stated<'a>(&'a self, layout: &'a Value) -> [ValueRef<'a>; STATED.len()] {
+        use ValueRef::Integer;
+        let optional = |value: Option<i64>| value.map_or(ValueRef::Null, Integer);
+        [
+            self.session.as_str().into(),
+            Integer(self.start),
+            Integer(self.length),
+            Integer(self.position),
+            Integer(self.record_position),
+            optional(self.order_time),
+            optional(self.at),
+            self.route.as_str().into(),
+            self.completion.as_str().into(),
+            self.id_kind.as_str().into(),
+            self.hash.as_slice().into(),
+            self.response_key.as_deref().into(),
+            self.content_name.as_deref().into(),
+            Integer(self.stored.group),
+            Integer(self.stored.start),
+            Integer(self.stored.length),
+            self.text_keys.as_str().into(),
+            layout.into(),
+            self.blocks_hash.as_deref().into(),
+            self.id.as_str().into(),
+        ]
     }
 
     /// Writes what the chain now states over its statement `pk`.
@@ -583,12 +585,13 @@ impl MessageStatement {
                 STATED[..STATED.len() - 1].join("=?,")
             )
         });
-        let stated = self.stated()?;
+        let layout = self.layout.value()?;
+        let stated = self.stated(&layout);
         tx.prepare_cached(&UPDATE)?
             .execute(rusqlite::params_from_iter(
                 stated[..STATED.len() - 1]
                     .iter()
-                    .chain(std::iter::once(&ToSqlOutput::from(pk))),
+                    .chain(std::iter::once(&ValueRef::Integer(pk))),
             ))?;
         Ok(())
     }
@@ -624,15 +627,21 @@ fn store_first(
     let replaced = touched.replaced.contains_key(&source);
     let mut pks = Vec::with_capacity(firsts.len());
     for chunk in firsts.chunks(parses::ROWS_PER_INSERT) {
+        let layouts = chunk
+            .iter()
+            .map(|first| first.statement.layout.value())
+            .collect::<Result<Vec<_>>>()?;
         let rows = chunk
             .iter()
-            .map(|first| {
-                let mut row = Vec::with_capacity(STATED.len() + 2);
-                row.extend(first.statement.stated()?);
-                row.extend([ToSqlOutput::from(source.0), ToSqlOutput::from(source.1)]);
-                Ok(row)
+            .zip(&layouts)
+            .map(|(first, layout)| {
+                let mut row = [ValueRef::Null; STATED.len() + 2];
+                row[..STATED.len()].copy_from_slice(&first.statement.stated(layout));
+                row[STATED.len()..]
+                    .copy_from_slice(&[ValueRef::Integer(source.0), ValueRef::Integer(source.1)]);
+                row
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Vec<_>>();
         parses::insert_rows(tx, &INSERT, STATED.len() + 2, &rows)?;
         let after_last = tx.last_insert_rowid() + 1;
         pks.extend(after_last - chunk.len() as i64..after_last);

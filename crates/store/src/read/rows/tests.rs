@@ -77,7 +77,7 @@ fn counts_read_aggregate_columns_by_position() {
 fn caller_sql_may_only_read() {
     let fixture = crate::fixture::writer::WriterArchive::new();
     let pool = fixture.reads().unwrap();
-    let reader = pool.reader().unwrap();
+    let mut reader = pool.reader().unwrap();
     assert_eq!(
         reader
             .query_untrusted("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<3) SELECT count(*) AS c, upper('a') AS u FROM n")
@@ -129,7 +129,7 @@ fn caller_sql_may_only_read() {
 fn unrepresentable_cells_never_become_null_or_replacement_text() {
     let fixture = crate::fixture::writer::WriterArchive::new();
     let pool = fixture.reads().unwrap();
-    let reader = pool.reader().unwrap();
+    let mut reader = pool.reader().unwrap();
     for sql in ["SELECT 1e999 AS n", "SELECT CAST(x'ff' AS TEXT) AS word"] {
         assert!(reader.query_untrusted(sql).is_err(), "{sql}");
     }

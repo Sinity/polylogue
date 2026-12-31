@@ -249,8 +249,9 @@ fn adjacent_messages_read_each_shared_content_group_once() {
     world.write_underived("session", messages);
     pause.wait().unwrap();
 
-    let conn = crate::archive::open_write(&world.archive.index_db(), crate::archive::cache::SETUP)
-        .unwrap();
+    let mut conn =
+        crate::archive::open_write(&world.archive.index_db(), crate::archive::cache::SETUP)
+            .unwrap();
     let (session, messages): (i64, i64) = conn
         .query_row(
             "SELECT min(session_pk), count(DISTINCT message_pk) FROM block",
@@ -274,7 +275,7 @@ fn adjacent_messages_read_each_shared_content_group_once() {
     GROUP_LOADS.set(0);
     conn.trace_v2(
         TraceEventCodes::SQLITE_TRACE_STMT,
-        Some(|event| {
+        Some(|event: TraceEvent<'_>| {
             if let TraceEvent::Stmt(statement, _) = event
                 && statement.sql()
                     == "SELECT pl_group_body(body,at,length) FROM content_group WHERE id=?1"
@@ -282,7 +283,8 @@ fn adjacent_messages_read_each_shared_content_group_once() {
                 GROUP_LOADS.set(GROUP_LOADS.get() + 1);
             }
         }),
-    );
+    )
+    .unwrap();
     let expected = crate::summary::lines::computed_entries(&conn, session).unwrap();
     assert_eq!(GROUP_LOADS.get(), groups);
     assert_eq!(actual, expected);

@@ -303,7 +303,7 @@ impl WriterThread {
                     // An explicit row rejection belongs to this source.
                     // Other SQL failures invalidate the whole transaction.
                     StoreError::Sqlite(rusqlite::Error::SqliteFailure(code, Some(reason)))
-                        if code.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER =>
+                        if code.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER =>
                     {
                         StoreError::Conflict(reason)
                     }

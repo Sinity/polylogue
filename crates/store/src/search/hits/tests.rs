@@ -1,10 +1,6 @@
 use super::*;
 use crate::fixture::writer::{WriterArchive, message_in, result_block};
 use polylogue_model::{Message, Role, Session, SessionId, SessionKind, ToolOutcome};
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
 
 fn session(id: &str) -> Session {
     Session::new(SessionId::parse(id).unwrap(), SessionKind::Main)
@@ -94,27 +90,18 @@ fn scoped_snippets_read_the_in_scope_blocks_once() {
                 "needle",
                 &serde_json::to_string(&[(0, session, true)]).unwrap()
             ));
-            let steps = Arc::new(AtomicU64::new(0));
-            let counter = Arc::clone(&steps);
-            conn.progress_handler(
-                1,
-                Some(move || {
-                    counter.fetch_add(1, Ordering::Relaxed);
-                    false
-                }),
-            )
-            .unwrap();
-            let snippets = reader
-                .snippets(
-                    &[SnippetQuery {
-                        index: SnippetIndex::Output,
-                        terms: &terms,
-                    }],
-                    &[HitScope::Session(session)],
-                )
-                .unwrap();
-            conn.progress_handler(0, None::<fn() -> bool>).unwrap();
-            measured.push(steps.load(Ordering::Relaxed));
+            let (snippets, steps) = crate::fixture::steps(conn, |_| {
+                reader
+                    .snippets(
+                        &[SnippetQuery {
+                            index: SnippetIndex::Output,
+                            terms: &terms,
+                        }],
+                        &[HitScope::Session(session)],
+                    )
+                    .unwrap()
+            });
+            measured.push(steps);
             let snippet = snippets[0].as_ref().unwrap();
             assert_eq!(
                 snippet.message,

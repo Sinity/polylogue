@@ -43,13 +43,13 @@ fn log_size(dir: &tempfile::TempDir) -> u64 {
 /// then copied whole and truncated (docs/architecture.md, index commits).
 #[test]
 fn the_copy_takes_what_no_reader_holds_and_never_holds_the_writer() {
-    let (dir, writer, reader, copier) = connections();
+    let (dir, mut writer, reader, copier) = connections();
     write(&writer, 50);
     let whole = copy(&copier, Duration::ZERO).unwrap();
     assert!(!whole.busy);
     assert!(whole.log > 0);
     assert!(whole.whole());
-    assert!(super::truncate_copied(&writer).unwrap());
+    assert!(super::truncate_copied(&mut writer).unwrap());
     assert_eq!(log_size(&dir), 0);
 
     // The next commit appends to the empty log.
@@ -87,7 +87,7 @@ fn the_copy_takes_what_no_reader_holds_and_never_holds_the_writer() {
     let after = copy(&copier, Duration::ZERO).unwrap();
     assert!(!after.busy);
     assert_eq!((after.log, after.frames), (grown.log, grown.log));
-    assert!(super::truncate_copied(&writer).unwrap());
+    assert!(super::truncate_copied(&mut writer).unwrap());
     assert_eq!(log_size(&dir), 0);
 }
 
@@ -95,7 +95,7 @@ fn the_copy_takes_what_no_reader_holds_and_never_holds_the_writer() {
 /// write and a reader go on, and neither loses the locks it holds.
 #[test]
 fn a_sync_leaves_the_locks_of_a_writer_and_a_reader_alone() {
-    let (dir, writer, reader, copier) = connections();
+    let (dir, mut writer, reader, copier) = connections();
     write(&writer, 50);
     reader
         .execute_batch("BEGIN; SELECT count(*) FROM t;")
@@ -105,14 +105,14 @@ fn a_sync_leaves_the_locks_of_a_writer_and_a_reader_alone() {
         .unwrap();
     copy(&copier, Duration::ZERO).unwrap();
     super::sync(&copier).unwrap();
-    let other = Connection::open(dir.path().join("index.db")).unwrap();
+    let mut other = Connection::open(dir.path().join("index.db")).unwrap();
     other.busy_timeout(Duration::ZERO).unwrap();
     assert!(other.execute_batch("BEGIN IMMEDIATE").is_err());
     writer.execute_batch("COMMIT").unwrap();
-    assert!(!super::truncate_copied(&other).unwrap());
+    assert!(!super::truncate_copied(&mut other).unwrap());
     reader.execute_batch("COMMIT").unwrap();
     copy(&copier, Duration::ZERO).unwrap();
-    assert!(super::truncate_copied(&writer).unwrap());
+    assert!(super::truncate_copied(&mut writer).unwrap());
 }
 
 /// A reader on the latest state of the log lets the copy take the whole log
@@ -120,7 +120,7 @@ fn a_sync_leaves_the_locks_of_a_writer_and_a_reader_alone() {
 /// readable, and is truncated once that reader has gone.
 #[test]
 fn a_wholly_copied_log_a_reader_is_on_is_truncated_once_it_has_gone() {
-    let (dir, writer, reader, copier) = connections();
+    let (dir, mut writer, reader, copier) = connections();
     write(&writer, 50);
     reader
         .execute_batch("BEGIN; SELECT count(*) FROM t;")
@@ -133,7 +133,7 @@ fn a_wholly_copied_log_a_reader_is_on_is_truncated_once_it_has_gone() {
     assert!(size > 0);
     // While the reader stays, the writer's attempt leaves the log.
     let started = std::time::Instant::now();
-    assert!(!super::truncate_copied(&writer).unwrap());
+    assert!(!super::truncate_copied(&mut writer).unwrap());
     assert!(started.elapsed() < Duration::from_millis(100));
     assert_eq!(log_size(&dir), size);
     write(&writer, 1);
@@ -143,7 +143,7 @@ fn a_wholly_copied_log_a_reader_is_on_is_truncated_once_it_has_gone() {
     assert_eq!(count, 50);
     reader.execute_batch("COMMIT").unwrap();
     assert!(copy(&copier, Duration::ZERO).unwrap().whole());
-    assert!(super::truncate_copied(&writer).unwrap());
+    assert!(super::truncate_copied(&mut writer).unwrap());
     assert_eq!(log_size(&dir), 0);
     let count: i64 = reader
         .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
@@ -175,7 +175,7 @@ fn cache_misses(conn: &Connection) -> i32 {
 /// header under the writer, which then drops every page it holds.
 #[test]
 fn the_writer_keeps_its_page_cache_across_the_truncation() {
-    let (_dir, writer, _reader, copier) = connections();
+    let (_dir, mut writer, _reader, mut copier) = connections();
     writer.execute_batch("PRAGMA cache_size = -65536").unwrap();
     write(&writer, 200);
     let scan = |conn: &Connection| -> i64 {
@@ -185,7 +185,7 @@ fn the_writer_keeps_its_page_cache_across_the_truncation() {
     scan(&writer);
     cache_misses(&writer);
     assert!(copy(&copier, Duration::ZERO).unwrap().whole());
-    assert!(super::truncate_copied(&writer).unwrap());
+    assert!(super::truncate_copied(&mut writer).unwrap());
     scan(&writer);
     assert_eq!(cache_misses(&writer), 0);
 
@@ -195,7 +195,7 @@ fn the_writer_keeps_its_page_cache_across_the_truncation() {
     scan(&writer);
     cache_misses(&writer);
     assert!(copy(&copier, Duration::ZERO).unwrap().whole());
-    assert!(super::truncate_copied(&copier).unwrap());
+    assert!(super::truncate_copied(&mut copier).unwrap());
     scan(&writer);
     assert!(cache_misses(&writer) > 100);
 }

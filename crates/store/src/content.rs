@@ -444,7 +444,7 @@ fn sync_appended(path: &std::path::Path) -> std::io::Result<()> {
 /// Makes every commit of `conn`, a connection that writes the index at
 /// `index_db`, sync the content file first. A sync that fails turns the
 /// commit into a rollback.
-pub(crate) fn sync_before_commits(conn: &Connection) -> rusqlite::Result<()> {
+pub(crate) fn sync_before_commits(conn: &mut Connection) -> rusqlite::Result<()> {
     let Some(path) = file_of(conn) else {
         return Ok(());
     };

@@ -983,14 +983,14 @@ impl ReadPool {
         let idle = idle.filter(|(_, files)| {
             reuse_idle && self.index_identity().is_ok_and(|now| now == files.identity)
         });
-        let (conn, files) = match idle {
+        let (mut conn, files) = match idle {
             Some(connection) => connection,
             None => match open_new(&reader, connect)? {
                 Some(connection) => connection,
                 None => reader.open()?,
             },
         };
-        reader.prepare(&conn)?;
+        reader.prepare(&mut conn)?;
         let mut state = self.state.lock().map_err(pool_poisoned)?;
         if state.closed {
             return Err(StoreError::ReadPoolClosed);
@@ -1050,13 +1050,15 @@ impl Drop for Reader<'_> {
         }
         let conn = latest
             .or_else(|| self.opened.get_mut().take())
-            .filter(|(conn, _)| {
-                conn.progress_handler(0, None::<fn() -> bool>).is_ok()
+            .and_then(|mut slot| {
+                let conn = &mut slot.0;
+                (conn.progress_handler(0, None::<fn() -> bool>).is_ok()
                     && conn
                         .busy_timeout(std::time::Duration::from_secs(30))
                         .is_ok()
                     && conn.execute_batch("ROLLBACK").is_ok()
-                    && crate::search::publication::release(conn).is_ok()
+                    && crate::search::publication::release(conn).is_ok())
+                .then_some(slot)
             });
         let mut state = self.pool.state.locked();
         if let Some(held) = state.holders.get_mut(&holder) {
@@ -1105,14 +1107,13 @@ pub enum SqlValue {
 }
 
 impl rusqlite::ToSql for SqlValue {
-    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
-        use rusqlite::types::{ToSqlOutput, ValueRef};
-        Ok(match self {
-            SqlValue::Int(n) => ToSqlOutput::Borrowed(ValueRef::Integer(*n)),
-            SqlValue::Real(f) => ToSqlOutput::Borrowed(ValueRef::Real(*f)),
-            SqlValue::Text(s) => ToSqlOutput::Borrowed(ValueRef::Text(s.as_bytes())),
-            SqlValue::Null => ToSqlOutput::Borrowed(ValueRef::Null),
-        })
+    fn to_sql(&self, out: rusqlite::types::Assign) -> rusqlite::Result<()> {
+        match self {
+            SqlValue::Int(n) => out.assign_int(*n),
+            SqlValue::Real(f) => out.assign_real(*f),
+            SqlValue::Text(s) => out.assign_transient_text(s),
+            SqlValue::Null => out.assign_null(),
+        }
     }
 }
 
@@ -1196,6 +1197,16 @@ impl Reader<'_> {
         &self.pool.counts
     }
 
+    /// Installing a connection hook requires exclusive access to this snapshot.
+    pub(crate) fn conn_mut(&mut self) -> Result<&mut Connection> {
+        self.conn()?;
+        let mut current = self.started.get_mut().expect("started reader");
+        while let Some(next) = current.next.get_mut() {
+            current = next;
+        }
+        Ok(&mut current.conn)
+    }
+
     pub(crate) fn conn(&self) -> Result<&Connection> {
         self.check()?;
         if let Some(started) = self.started.get() {
@@ -1209,8 +1220,8 @@ impl Reader<'_> {
                     self.ended.set(false);
                     return Ok(&latest.conn);
                 }
-                let reopened = self.open()?;
-                self.prepare(&reopened.0)?;
+                let mut reopened = self.open()?;
+                self.prepare(&mut reopened.0)?;
                 if latest.next.set(StartedRead::new(reopened)).is_err() {
                     return Err(StoreError::internal(
                         "read already reopened while preparing its replacement",
@@ -1230,8 +1241,8 @@ impl Reader<'_> {
             }
             // The index was replaced before this read started: it starts on
             // the installed one.
-            let (conn, files) = self.open()?;
-            self.prepare(&conn)?;
+            let (mut conn, files) = self.open()?;
+            self.prepare(&mut conn)?;
             *self.opened.borrow_mut() = Some((conn, files));
         }
     }
@@ -1266,7 +1277,7 @@ impl Reader<'_> {
     /// Every reader observes the process's stop and the access scope; a
     /// request's reader also its own deadline and cancellation. The read
     /// transaction is begun and takes its snapshot at the first statement.
-    fn prepare(&self, conn: &Connection) -> Result<()> {
+    fn prepare(&self, conn: &mut Connection) -> Result<()> {
         if let Some(limit) = &self.limit {
             limit.install(conn)?;
         } else if crate::activity::keeps_statements() {

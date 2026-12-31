@@ -594,7 +594,7 @@ pub(crate) const WAL_AUTOCHECKPOINT: i64 = 262_144;
 /// the log. The writer calls it between its transactions; a log still in use
 /// stays and is tried again after the next one.
 pub(crate) fn restart_full_log(
-    conn: &Connection,
+    conn: &mut Connection,
     schema: &str,
     path: &Path,
     limit: i64,
@@ -626,15 +626,15 @@ thread_local! {
 /// how much it holds. Each thread that writes a database writes one, so one
 /// count per thread is enough. Call it after setting `wal_autocheckpoint`,
 /// which replaces the hook.
-pub(crate) fn count_log_frames(conn: &Connection) {
+pub(crate) fn count_log_frames(conn: &mut Connection) -> rusqlite::Result<()> {
     conn.wal_hook(Some(
-        |wal: &rusqlite::hooks::Wal, frames: std::ffi::c_int| {
+        |wal: &mut rusqlite::hooks::Wal, frames: std::ffi::c_int| {
             if wal.name() == c"main" {
                 LOG_FRAMES.with(|held| held.set(i64::from(frames)));
             }
             Ok(())
         },
-    ));
+    ))
 }
 
 /// The bytes the log of the database this thread writes held after its
@@ -659,7 +659,7 @@ pub(crate) fn log_bytes(page: u64) -> u64 {
 /// pages of the file, so overwriting one fills part of a page the file
 /// system must read first.
 pub(crate) fn copy_and_truncate_log(
-    conn: &Connection,
+    conn: &mut Connection,
     schema: &str,
     wait: std::time::Duration,
 ) -> Result<bool> {
@@ -774,7 +774,7 @@ pub fn open_write(path: &Path, cache_mib: i64) -> Result<Connection> {
 }
 
 fn write_connection(path: &Path, cache_mib: i64) -> Result<Connection> {
-    let conn = Connection::open_with_flags(
+    let mut conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
@@ -784,8 +784,8 @@ fn write_connection(path: &Path, cache_mib: i64) -> Result<Connection> {
     tune(&conn)?;
     crate::activity::trace_statements(&conn, crate::activity::Connection::Writer);
     crate::sql_functions::register_index(&conn)?;
-    crate::content::sync_before_commits(&conn)?;
-    crate::row_keys::watch_inserts(&conn)?;
+    crate::content::sync_before_commits(&mut conn)?;
+    crate::row_keys::watch_inserts(&mut conn)?;
     writer_settings(&conn, cache_mib)?;
     conn.pragma_update(None, "wal_autocheckpoint", WAL_AUTOCHECKPOINT)?;
     Ok(conn)
@@ -884,7 +884,7 @@ pub fn open_read(path: &Path) -> Result<Connection> {
 }
 
 fn open_read_connection(path: &Path, prices: std::sync::Arc<Prices>) -> Result<Connection> {
-    let conn = Connection::open_with_flags(
+    let mut conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
@@ -897,7 +897,7 @@ fn open_read_connection(path: &Path, prices: std::sync::Arc<Prices>) -> Result<C
     conn.busy_timeout(BUSY_TIMEOUT)?;
     crate::activity::trace_statements(&conn, crate::activity::Connection::Reader);
     if let Some(limit) = crate::read::limit::ReadLimit::current() {
-        limit.install(&conn)?;
+        limit.install(&mut conn)?;
     }
     // One-off readers use the setup allocation; pools override every
     // database from their aggregate budget after attaching the archive files.

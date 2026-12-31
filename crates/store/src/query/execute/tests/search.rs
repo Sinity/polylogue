@@ -534,20 +534,7 @@ fn ranked_message_count_keeps_visible_messages_once_across_pages() {
 }
 
 pub(super) fn counted<T>(reader: &Reader<'_>, run: impl FnOnce() -> T) -> (T, u64) {
-    let steps = Arc::new(AtomicU64::new(0));
-    let counter = Arc::clone(&steps);
-    let conn = reader.conn().unwrap();
-    conn.progress_handler(
-        1,
-        Some(move || {
-            counter.fetch_add(1, Ordering::Relaxed);
-            false
-        }),
-    )
-    .unwrap();
-    let rows = run();
-    conn.progress_handler(0, None::<fn() -> bool>).unwrap();
-    (rows, steps.load(Ordering::Relaxed))
+    crate::fixture::steps(reader.conn().unwrap(), |_| run())
 }
 
 fn read(fixture: &WriterArchive, analyzed: bool) -> (u64, u64) {
@@ -2013,30 +2000,36 @@ fn snippet_reuse_does_not_rescan_many_hit_sessions() {
     for blocks in [128, 512] {
         let fixture = many_hits(blocks, false);
         let pool = fixture.reads().unwrap();
-        let reader = pool.reader().unwrap();
+        let mut reader = pool.reader().unwrap();
         let program = crate::query::compile("needle", &options_for_search()).unwrap();
         let rows = reader.query_rows(&program).unwrap();
         let mut fallback = rows.clone();
         for row in &mut fallback {
             row.as_object_mut().unwrap().remove("_hit_block");
         }
-        let conn = reader.conn().unwrap();
-        conn.authorizer(Some(|context: AuthContext<'_>| {
-            if matches!(context.action,AuthAction::Read { table_name, .. }
+
+        reader
+            .conn_mut()
+            .unwrap()
+            .authorizer(Some(|context: AuthContext<'_>| {
+                if matches!(context.action,AuthAction::Read { table_name, .. }
                 if table_name == "prose" || table_name.starts_with("output_fts"))
-            {
-                Authorization::Deny
-            } else {
-                Authorization::Allow
-            }
-        }))
-        .unwrap();
+                {
+                    Authorization::Deny
+                } else {
+                    Authorization::Allow
+                }
+            }))
+            .unwrap();
         let (reused, steps) = counted(&reader, || {
             let mut rows = rows;
             crate::query::execute::snippets(&reader, &program, &mut rows).unwrap();
             rows
         });
-        conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+        reader
+            .conn_mut()
+            .unwrap()
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
             .unwrap();
         let (fallback, old_steps) = counted(&reader, || {
             crate::query::execute::snippets(&reader, &program, &mut fallback).unwrap();
@@ -2131,25 +2124,32 @@ fn a_search_stopped_inside_the_index_is_a_stopped_read() {
         let cancellation = Cancellation::default();
         let limit = ReadLimit::without_deadline(cancellation.clone());
         let outcome = limit.scope(|| {
-            let reader = pool.reader().unwrap();
+            let mut reader = pool.reader().unwrap();
             let steps = Arc::new(AtomicU64::new(0));
             let (counter, stop) = (Arc::clone(&steps), cancellation.clone());
-            let conn = reader.conn().unwrap();
-            conn.progress_handler(
-                1,
-                Some(move || {
-                    let reached = counter.fetch_add(1, Ordering::Relaxed) + 1 == stop_at;
-                    if reached {
-                        stop.cancel();
-                    }
-                    reached
-                }),
-            )
-            .unwrap();
+
+            reader
+                .conn_mut()
+                .unwrap()
+                .progress_handler(
+                    1,
+                    Some(move || {
+                        let reached = counter.fetch_add(1, Ordering::Relaxed) + 1 == stop_at;
+                        if reached {
+                            stop.cancel();
+                        }
+                        reached
+                    }),
+                )
+                .unwrap();
             let outcome = reader
                 .query_page(&program, None)
                 .map(|page| page.rows.len());
-            conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+            reader
+                .conn_mut()
+                .unwrap()
+                .progress_handler(0, None::<fn() -> bool>)
+                .unwrap();
             (outcome, steps.load(Ordering::Relaxed))
         });
         match outcome {

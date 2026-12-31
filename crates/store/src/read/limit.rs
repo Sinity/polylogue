@@ -637,7 +637,7 @@ impl ReadLimit {
 
     /// Makes a connection the store opens observe what this thread's work
     /// runs under: its stop request and its request's limit, if any.
-    pub(crate) fn observe_current(conn: &Connection) -> Result<()> {
+    pub(crate) fn observe_current(conn: &mut Connection) -> Result<()> {
         let limit = Self::current();
         match crate::cancellation::thread_stop() {
             None => {
@@ -648,7 +648,7 @@ impl ReadLimit {
             Some(stop) => {
                 if let Some(limit) = &limit {
                     limit.wait_while_within(conn)?;
-                    limit.trace_statements(conn);
+                    limit.trace_statements(conn)?;
                 }
                 stop.check()?;
                 crate::cancellation::interrupt_on(conn, move || {
@@ -660,9 +660,9 @@ impl ReadLimit {
         Ok(())
     }
 
-    pub(crate) fn install(&self, conn: &Connection) -> Result<()> {
+    pub(crate) fn install(&self, conn: &mut Connection) -> Result<()> {
         self.wait_while_within(conn)?;
-        self.trace_statements(conn);
+        self.trace_statements(conn)?;
         let limit = self.clone();
         crate::cancellation::interrupt_on(conn, move || limit.count_and_check())
     }
@@ -674,7 +674,7 @@ impl ReadLimit {
 
     /// Fails when the limit is already exceeded, and makes a busy database
     /// wait only while it stays within the limit.
-    fn wait_while_within(&self, conn: &Connection) -> Result<()> {
+    fn wait_while_within(&self, conn: &mut Connection) -> Result<()> {
         self.check()?;
         conn.busy_handler(Some(|attempt| {
             let start = Instant::now();
@@ -689,18 +689,22 @@ impl ReadLimit {
         Ok(())
     }
 
-    fn trace_statements(&self, conn: &Connection) {
+    fn trace_statements(&self, conn: &mut Connection) -> Result<()> {
         use rusqlite::trace::TraceEventCodes;
         if self.statements.is_some() {
             conn.trace_v2(
                 TraceEventCodes::SQLITE_TRACE_STMT | TraceEventCodes::SQLITE_TRACE_PROFILE,
                 Some(trace_statement),
-            );
+            )?;
         } else if crate::activity::keeps_statements() {
             crate::activity::trace_statements(conn, crate::activity::Connection::Reader);
         } else {
-            conn.trace_v2(TraceEventCodes::empty(), None);
+            conn.trace_v2(
+                TraceEventCodes::empty(),
+                None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+            )?;
         }
+        Ok(())
     }
 }
 #[cfg(test)]

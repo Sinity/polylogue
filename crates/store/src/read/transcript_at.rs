@@ -255,7 +255,7 @@ impl Reader<'_> {
             self.limit.clone(),
             Default::default(),
         );
-        let conn = Connection::open_in_memory()?;
+        let mut conn = Connection::open_in_memory()?;
         crate::schema::create_index(&conn)?;
         crate::sql_functions::register_with_prices(
             &conn,
@@ -263,7 +263,7 @@ impl Reader<'_> {
         )?;
         replay.functions.register(&conn, self.archive().clone())?;
         crate::source::attach(&conn, &self.archive().paths, ARCHIVE_SCHEMAS)?;
-        replay.prepare(&conn)?;
+        replay.prepare(&mut conn)?;
         crate::meta_set(&conn, "index_instance", &position.index_instance)?;
         crate::meta_set(&conn, "commit_number", position.index.to_string())?;
         replay

@@ -219,7 +219,7 @@ pub fn check_current() -> Result<()> {
 /// interrupts the running statement, and that error, not SQLite's
 /// interruption, becomes the statement's error.
 pub(crate) fn interrupt_on(
-    conn: &Connection,
+    conn: &mut Connection,
     check: impl Fn() -> Result<()> + Send + 'static,
 ) -> Result<()> {
     // A single SQLite step can scan the whole archive without yielding a row.

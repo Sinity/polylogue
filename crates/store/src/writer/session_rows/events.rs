@@ -6,7 +6,7 @@ use crate::content::ContentPiece;
 use crate::encoding::TimeColumns;
 use crate::row_keys::Keyed;
 use rusqlite::params_from_iter;
-use rusqlite::types::ToSqlOutput;
+use rusqlite::types::ValueRef;
 
 /// Number of displayed event IDs to choose statements for together.
 static EVENTS_PER_PAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1024);
@@ -201,37 +201,30 @@ const INSERT: &str = "INSERT INTO event_parse(input_pk,chain,event_id,session_id
      content_start,content_length,data_length,at_until,at_precision,without_id_key)";
 
 impl EventStatement {
-    fn values(&self) -> [ToSqlOutput<'_>; COLUMNS] {
-        fn text(value: &str) -> ToSqlOutput<'_> {
-            ToSqlOutput::from(value)
-        }
-        fn some_text(value: Option<&str>) -> ToSqlOutput<'_> {
-            value.map_or(ToSqlOutput::Owned(Value::Null), text)
-        }
-        fn integer(value: impl Into<Value>) -> ToSqlOutput<'static> {
-            ToSqlOutput::Owned(value.into())
-        }
+    fn values(&self) -> [ValueRef<'_>; COLUMNS] {
+        use ValueRef::Integer;
+        let optional = |value: Option<i64>| value.map_or(ValueRef::Null, Integer);
         [
-            integer(self.input_pk),
-            integer(self.chain),
-            text(&self.id),
-            some_text(self.session.as_deref()),
-            text(self.route.as_str()),
-            integer(self.position),
-            integer(self.start),
-            integer(self.length),
-            some_text(self.after.as_deref()),
-            text(&self.kind),
-            integer(self.time.at),
-            ToSqlOutput::from(self.hash.as_slice()),
-            text(&self.imported),
-            integer(self.piece.group),
-            integer(self.piece.start),
-            integer(self.piece.length),
-            integer(self.piece.data_length),
-            integer(self.time.until),
-            some_text(self.time.precision_name()),
-            integer(self.without_id),
+            Integer(self.input_pk),
+            Integer(self.chain),
+            self.id.as_str().into(),
+            self.session.as_deref().into(),
+            self.route.as_str().into(),
+            Integer(self.position),
+            optional(self.start),
+            optional(self.length),
+            self.after.as_deref().into(),
+            self.kind.as_str().into(),
+            optional(self.time.at),
+            ValueRef::from(self.hash.as_slice()),
+            self.imported.as_str().into(),
+            Integer(self.piece.group),
+            Integer(self.piece.start),
+            Integer(self.piece.length),
+            optional(self.piece.data_length),
+            optional(self.time.until),
+            self.time.precision_name().into(),
+            optional(self.without_id),
         ]
     }
 }
