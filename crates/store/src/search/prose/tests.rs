@@ -318,6 +318,86 @@ fn a_replacement_that_is_the_first_write_of_a_reopened_index_survives_a_merge() 
     assert_eq!(blocks("\"birch\""), [11]);
 }
 
+/// Long fields have lossy field norms. Merging segments with deleted
+/// entries must not change any score, even below the page boundary.
+#[test]
+fn live_lengths_and_postings_survive_a_merge_with_deletes() {
+    let (conn, mut writer) = searched();
+    writer
+        .writer
+        .set_merge_policy(Box::new(tantivy::indexer::NoMergePolicy));
+    for n in 0..96 {
+        let mut text = "common ".repeat(53 + (n as usize * 97) % 521);
+        if n % 11 == 0 {
+            text.push_str("rare ");
+        }
+        if n % 5 == 0 {
+            text.push_str("rare ");
+        }
+        writer.replace(Owner::Block(n), &[entry(n, &text)]).unwrap();
+        if n % 32 == 31 {
+            writer.commit(n as u64, None).unwrap();
+        }
+    }
+    let expressions = [
+        r#""common""#,
+        r#""rare" AND "common""#,
+        r#""common" AND "rare""#,
+        r#""common" OR "rare""#,
+        r#""rare" OR "rare""#,
+        r#""absent" AND "rare""#,
+        r#""common rare""#,
+        r#""rar"*"#,
+    ];
+    let read = || expressions.map(|e| found(&conn, e, ""));
+    let original = read();
+    for n in (0..96).step_by(7) {
+        writer.replace(Owner::Block(n), &[]).unwrap();
+    }
+    writer.commit(100, None).unwrap();
+    let live = read();
+    assert_eq!(live[0].len(), 82);
+    assert_ne!(original[0][0].1, live[0][0].1);
+    assert_eq!(live[1], live[2]);
+    assert!(live[5].is_empty());
+    let segments = writer.prose.index.searchable_segment_ids().unwrap();
+    assert!(segments.len() >= 3);
+    writer.writer.merge(&segments).wait().unwrap();
+    writer.writer.wait_merging_threads().unwrap();
+    assert_eq!(read(), live);
+}
+
+/// More than two ordered batches, with ties across all three segments.
+/// Exercise both residual SQL filters and the virtual table's IN filter.
+#[test]
+fn ranked_refills_keep_the_exact_order_after_filters() {
+    let (conn, mut writer) = searched();
+    writer
+        .writer
+        .set_merge_policy(Box::new(tantivy::indexer::NoMergePolicy));
+    for n in 0..1200 {
+        let text = if n % 23 == 0 { "amber amber" } else { "amber" };
+        writer.replace(Owner::Block(n), &[entry(n, text)]).unwrap();
+        if n % 400 == 399 {
+            writer.commit(n as u64, None).unwrap();
+        }
+    }
+    for n in (0..1200).step_by(19) {
+        writer.replace(Owner::Block(n), &[]).unwrap();
+    }
+    writer.commit(1201, None).unwrap();
+    let mut ids: Vec<_> = (0..1200)
+        .filter(|n| n % 19 != 0 && n % 5 != 2 && n % 3 != 1)
+        .collect();
+    ids.sort_by_key(|n| (n % 23 != 0, *n));
+    let hits = found(
+        &conn,
+        r#""amber""#,
+        " AND session IN (0,1,3,4) AND block%3 != 1",
+    );
+    assert_eq!(hits.iter().map(|h| h.0).collect::<Vec<_>>(), ids);
+}
+
 /// The best entries come first whatever SQL asks of them besides, and a set
 /// of values keeps the entries that have one of them.
 #[test]

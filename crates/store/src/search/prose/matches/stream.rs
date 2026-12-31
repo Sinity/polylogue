@@ -2,16 +2,21 @@
 //! scores and minimum-match briefs still use the phrase evaluator.
 use super::*;
 use std::collections::HashSet;
+use std::sync::Arc;
 
+/// One fast field across the segments of the pinned searcher.
+type Columns = Vec<Column<i64>>;
+
+#[derive(Clone)]
 pub(in crate::search::prose) struct Stream {
     all: bool,
     postings: Vec<Vec<SegmentPostings>>,
     weights: Vec<f64>,
     average: f64,
     segment: usize,
-    filters: Vec<(Vec<Column<i64>>, Test)>,
-    sets: Vec<(Vec<Column<i64>>, HashSet<i64>)>,
-    lengths: Vec<Column<i64>>,
+    filters: Vec<(Columns, Test)>,
+    sets: Vec<(Columns, Arc<HashSet<i64>>)>,
+    lengths: Columns,
 }
 
 impl Stream {
@@ -35,9 +40,10 @@ impl Stream {
             }
             _ => return Ok(None),
         };
-        if phrases
-            .iter()
-            .any(|p| p.words.len() != 1 || p.prefix || p.needs_text())
+        if phrases.is_empty()
+            || phrases
+                .iter()
+                .any(|p| p.words.len() != 1 || p.prefix || p.needs_text())
         {
             return Ok(None);
         }
@@ -95,7 +101,7 @@ impl Stream {
             .collect::<Result<_>>()?;
         let sets = sets
             .drain(..)
-            .map(|(name, values)| Ok((columns(name)?, values)))
+            .map(|(name, values)| Ok((columns(name)?, Arc::new(values))))
             .collect::<Result<_>>()?;
         Ok(Some(Self {
             all,
@@ -119,7 +125,7 @@ impl Stream {
             let segment = snapshot.searcher.segment_reader(i as u32);
             loop {
                 skipped += 1;
-                if skipped % 1024 == 0 {
+                if skipped.is_multiple_of(1024) {
                     crate::cancellation::check_current()?;
                 }
                 let mut doc = lists[0].doc();
@@ -128,6 +134,9 @@ impl Stream {
                     // furthest candidate, retaining expression order for BM25.
                     let mut aligned = true;
                     for p in &mut lists[1..] {
+                        if doc == TERMINATED {
+                            break;
+                        }
                         if p.doc() < doc {
                             p.seek(doc);
                         }
@@ -160,11 +169,12 @@ impl Stream {
                         .sets
                         .iter()
                         .all(|(cols, set)| cols[i].first(doc).is_some_and(|v| set.contains(&v)));
+                let length = (keep && !self.weights.is_empty())
+                    .then(|| self.lengths[i].first(doc).unwrap_or(0) as f64);
                 let mut score = 0.;
                 for (n, p) in lists.iter_mut().enumerate() {
                     if p.doc() == doc {
-                        if keep && !self.weights.is_empty() {
-                            let len = self.lengths[i].first(doc).unwrap_or(0) as f64;
+                        if let Some(len) = length {
                             score += contribution(
                                 self.weights[n],
                                 f64::from(p.term_freq()),
