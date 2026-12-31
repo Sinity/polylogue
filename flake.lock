@@ -3,11 +3,11 @@
     "common": {
       "flake": false,
       "locked": {
-        "lastModified": 1798698099,
-        "narHash": "sha256-hGKko0vErFblR9RajSiWT/m/pT4/RiFV/EsVLCX4QNo=",
+        "lastModified": 1798699252,
+        "narHash": "sha256-w06u4RN79yag8BziOiT1L6wluZ93wq9yJ5e0ZjgGC5Y=",
         "owner": "Sinity",
         "repo": "polylogue-sinex-common",
-        "rev": "8bd0ef0300a8f200009f0763bd9e0cc3160dd7d0",
+        "rev": "061f2ac5468c36b6050a9ada547c42561b8edf64",
         "type": "github"
       },
       "original": {
