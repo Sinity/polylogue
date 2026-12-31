@@ -369,3 +369,6 @@ fn merge(inputs: &[Input]) -> Session {
 fn content(s: &Session) -> String {
     serde_json::to_string(s).unwrap_or_default()
 }
+
+#[cfg(test)]
+mod tests;
