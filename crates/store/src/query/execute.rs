@@ -736,14 +736,13 @@ impl Reader<'_> {
     ) -> Result<String, StoreError> {
         for candidates in &program.statements.candidates {
             let probe = format!(
-                "SELECT count(*) AS n, ?{} FROM (SELECT 1 FROM ({}) LIMIT {})",
+                "SELECT 1, ?{} FROM ({}) LIMIT 1 OFFSET {}",
                 // Every bound parameter needs a place up to the last.
                 program.params.len(),
                 candidates.named,
-                FEW_CANDIDATES + 1
+                FEW_CANDIDATES
             );
-            let rows = self.query(&probe, &program.params)?;
-            if rows[0]["n"].as_i64().is_some_and(|n| n <= FEW_CANDIDATES) {
+            if self.query(&probe, &program.params)?.is_empty() {
                 page = candidates.drive(&page);
             }
         }
