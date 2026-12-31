@@ -298,6 +298,19 @@ fn a_source_parsed_again_with_another_block_shows_that_block() {
         ),
         [json!({"position": 0, "source_position": "1"})]
     );
+    use crate::query::fields::{Aliases, FieldId, expr};
+    let aliases = Aliases {
+        cb: "b".into(),
+        ..Aliases::plain()
+    };
+    for field in [FieldId::BlocksId, FieldId::ToolCallsBlock] {
+        let reference = expr(field, &aliases, 0).unwrap();
+        let rows = query(
+            &w,
+            &format!("SELECT {reference} AS ref FROM block b JOIN message m ON m.pk=b.message_pk"),
+        );
+        assert!(rows[0]["ref"].as_str().unwrap().ends_with("#1"));
+    }
 }
 
 /// A message of the session names its parent and a call by names of the

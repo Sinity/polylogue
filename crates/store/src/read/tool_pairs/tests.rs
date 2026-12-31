@@ -489,13 +489,17 @@ fn a_failed_call_shows_its_first_output_line() {
 
 #[test]
 fn a_result_gets_the_calls_visibility_without_counting_earlier_messages() {
-    use crate::fixture::{steps, writer::message};
+    use crate::fixture::steps;
     let measure = |prefix| {
         let mut archive = WriterArchive::new();
         let (mut call, result) = pair("s", 1, "output");
         call.prompt_kind = Some(PromptKind::Harness);
+        // Empty messages do not exercise a scan of unrelated call blocks.
         let mut messages: Vec<_> = (0..prefix)
-            .map(|n| message(&format!("before-{n}"), "s", Role::User, 1, vec![]))
+            .flat_map(|n| {
+                let (call, result) = pair("s", n + 2, "other");
+                [call, result]
+            })
             .collect();
         messages.extend([call.clone(), result.clone()]);
         archive.write("s", messages);
@@ -522,9 +526,14 @@ fn a_result_gets_the_calls_visibility_without_counting_earlier_messages() {
                 }
             }))
             .unwrap();
-        let (sources, cost) = steps(reader.conn().unwrap(), |_| {
-            reader.select_tool_pair(&result.id, 0).unwrap().unwrap()
+        let ((sources, from_call), cost) = steps(reader.conn().unwrap(), |_| {
+            (
+                reader.select_tool_pair(&result.id, 0).unwrap().unwrap(),
+                reader.select_tool_pair(&call.id, 0).unwrap().unwrap(),
+            )
         });
+        assert_eq!(from_call.result(), sources.result());
+        assert_eq!(from_call.call(), sources.call());
         let (source, role, kind) = sources.call();
         assert_eq!(role, Role::Assistant);
         assert_eq!(kind, Some(PromptKind::Harness));

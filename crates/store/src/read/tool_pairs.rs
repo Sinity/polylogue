@@ -222,6 +222,8 @@ row! {
         reported_duration_ms: Option<u64>,
     }
     statements {
+        // Find both directions by key before joining the evidence. An OR
+        // across the two keys lets SQLite start by scanning every block.
         const OF_BLOCK = concat!(
             "SELECT ",
             block_columns!("cb", "cm", "cs", "cp", ""),
@@ -240,8 +242,11 @@ row! {
             LEFT JOIN message_parse rp ON rp.pk=rm.statement_pk
             LEFT JOIN block rb ON rb.message_pk=rm.pk AND rb.position=t.result_position
             LEFT JOIN session rs ON rs.pk=rm.session_pk
-            WHERE (t.call_block_pk=?1 OR t.pk IN (SELECT t2.pk FROM block b2 JOIN message m2 ON m2.pk=b2.message_pk
-                JOIN tool_call t2 ON t2.result_message_id=m2.id AND t2.result_position=b2.position WHERE b2.pk=?1))
+            WHERE t.pk IN (
+                SELECT pk FROM tool_call WHERE call_block_pk=?1
+                UNION ALL
+                SELECT t2.pk FROM block b2 JOIN message m2 ON m2.pk=b2.message_pk
+                JOIN tool_call t2 ON t2.result_message_id=m2.id AND t2.result_position=b2.position WHERE b2.pk=?1)
               AND cm.duplicate_of IS NULL AND t.call_id IS cb.call_id"
         );
     }
