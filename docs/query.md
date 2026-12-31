@@ -202,12 +202,14 @@ carry the declared columns in order.
 `QUERY with messages(id, role, text)[role:assistant, last:2], tool_calls(…)` returns each parent row with one list per child spec. Inside the brackets, conditions filter first, then `first:` and `last:` take that many per parent in the child's order. An empty field list, `with messages()`, attaches the child unit's own columns. A page's attached rows are read in one statement per child spec over that page's parents. Attaching never changes which parents are returned. A parent row repeated by a join carries the same list on each copy, and a column named like an attached list (`fields title as messages`) is refused. There is no page-wide ceiling, and attached text is never cut.
 
 To follow a decision from earlier wording, try
-`annotations where kind:decision current:* value:parser with links(record,role,target)`.
+`annotations where kind:decision current:* value:parser with links(record,role,target,record_value)`.
 The hit stays at its exact revision. For that revision and each reachable
 non-withdrawn revision, the list gives current replies, challenges, corrections,
 qualifications, support, revisions and withdrawals that name it exactly.
 Each `record` names the revision making the link, and `target` is the revision
-it actually names. Several branches can stand at once. A challenge does not
+it actually names. Ask for `record_value` to read what the writer said in
+that revision. It is omitted by default. Several branches can stand at once.
+A challenge does not
 replace a decision. A `seen_by:` cutoff applies to this traversal too.
 
 ### Combining queries
