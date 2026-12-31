@@ -7,7 +7,7 @@
 //! ends the search.
 #![allow(unsafe_code)]
 
-use super::matches::{Condition, Match, Test, column, find};
+use super::matches::{Condition, Match, Stream, Test, column, find};
 use super::{Prose, Snapshot};
 use crate::{Result, StoreError};
 use polylogue_model::LockExt as _;
@@ -227,7 +227,7 @@ unsafe impl<'vtab> VTab<'vtab> for Table {
             .map(|by| (by.column(), by.is_order_by_desc()))
             .collect();
         let best_first = matches!(order[..], [(RANK, false)] | [(RANK, false), (BLOCK, false)]);
-        info.set_order_by_consumed(best_first);
+        info.set_order_by_consumed(false);
         let narrowed = taken.len() as i32;
         for (argument, at) in std::iter::once(expression).chain(taken).enumerate() {
             let mut usage = info.constraint_usage(at);
@@ -238,7 +238,7 @@ unsafe impl<'vtab> VTab<'vtab> for Table {
         }
         info.set_idx_str(&plan);
         let ranked = best_first || info.col_used() & (1 << RANK) != 0;
-        info.set_idx_num(c_int::from(ranked) | c_int::from(best_first) << 1);
+        info.set_idx_num(c_int::from(ranked) | 0);
         // Every search reads the postings again, so it is cheaper to read
         // them once and look each row up than to search once for each row.
         info.set_estimated_cost(100_000.0);
@@ -265,6 +265,7 @@ type Column = tantivy::columnar::Column<i64>;
 /// The rows a cursor has left, the one it stands at first.
 enum Rows {
     Listed(Arc<Vec<Match>>, usize),
+    Streaming(Box<Stream>, Option<Match>),
     /// Best first. Taking a few of many costs no sorting of the rest.
     Best(BinaryHeap<Best>),
 }
@@ -273,6 +274,7 @@ impl Rows {
     fn first(&self) -> Option<&Match> {
         match self {
             Self::Listed(rows, at) => rows.get(*at),
+            Self::Streaming(_, row) => row.as_ref(),
             Self::Best(rows) => rows.peek().map(|best| &best.found),
         }
     }
@@ -389,6 +391,26 @@ unsafe impl VTabCursor for Cursor<'_> {
                 .optional()?;
             text.map(|id| crate::text_rows::read(&conn, id)).transpose()
         };
+        self.columns = snapshot
+            .searcher
+            .segment_readers()
+            .iter()
+            .map(|_| Default::default())
+            .collect();
+        if let Some(mut stream) = Stream::open(
+            &snapshot,
+            search.expression.as_deref(),
+            &search.conditions,
+            &mut sets,
+            search.ranked,
+        )
+        .map_err(sql_error)?
+        {
+            let first = stream.advance(&snapshot).map_err(sql_error)?;
+            self.rows = Rows::Streaming(Box::new(stream), first);
+            self.snapshot = Some(snapshot);
+            return Ok(());
+        }
         let mut found = self
             .attached
             .find(&snapshot, search, read)
@@ -419,12 +441,7 @@ unsafe impl VTabCursor for Cursor<'_> {
         } else {
             Rows::Listed(found, 0)
         };
-        self.columns = snapshot
-            .searcher
-            .segment_readers()
-            .iter()
-            .map(|_| Default::default())
-            .collect();
+
         self.snapshot = Some(snapshot);
         Ok(())
     }
@@ -433,6 +450,15 @@ unsafe impl VTabCursor for Cursor<'_> {
         self.passed += 1;
         match &mut self.rows {
             Rows::Listed(_, at) => *at += 1,
+            Rows::Streaming(stream, row) => {
+                *row = stream
+                    .advance(
+                        self.snapshot
+                            .as_ref()
+                            .expect("an open stream pins its segments"),
+                    )
+                    .map_err(sql_error)?;
+            }
             Rows::Best(rows) => {
                 rows.pop();
             }

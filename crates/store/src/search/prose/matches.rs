@@ -162,10 +162,17 @@ fn joined(mut parts: Vec<Expression>, many: fn(Vec<Expression>) -> Expression) -
     }
 }
 
-/// The entries and words present in each segment as of its last removals,
-/// kept while the index is open.
+/// Merges with deletions can estimate Tantivy's token total. Keep the
+/// exact length sum of each immutable segment across changes to its live set.
 #[derive(Debug, Default)]
-pub(super) struct Statistics(Mutex<HashMap<(SegmentId, u32), (u64, u64)>>);
+pub(super) struct Statistics(Mutex<HashMap<SegmentId, Lengths>>);
+
+#[derive(Debug, Clone, Copy)]
+struct Lengths {
+    all: u64,
+    deleted: u32,
+    live: u64,
+}
 
 impl Statistics {
     fn of(&self, snapshot: &Snapshot) -> Result<(u64, u64)> {
@@ -173,26 +180,41 @@ impl Statistics {
         let mut kept = HashMap::new();
         let mut total = (0, 0);
         for segment in snapshot.searcher.segment_readers() {
-            let key = (segment.segment_id(), segment.num_deleted_docs());
+            let key = segment.segment_id();
+            let deleted = segment.num_deleted_docs();
             let counted = match known.get(&key) {
-                Some(counted) => *counted,
-                None => {
+                Some(previous) if previous.deleted == deleted => *previous,
+                previous => {
                     let lengths = column(segment, "length")?;
-                    let words = segment
-                        .doc_ids_alive()
-                        .map(|doc| lengths.first(doc).unwrap_or(0) as u64)
-                        .sum();
-                    (u64::from(segment.num_docs()), words)
+                    let length = |doc| lengths.first(doc).unwrap_or(0) as u64;
+                    let all = previous.map_or_else(
+                        || (0..segment.max_doc()).map(length).sum(),
+                        |prior| prior.all,
+                    );
+                    let removed = segment.alive_bitset().map_or(0, |mask| {
+                        (0..segment.max_doc())
+                            .filter(|&doc| mask.is_deleted(doc))
+                            .map(length)
+                            .sum::<u64>()
+                    });
+                    Lengths {
+                        all,
+                        deleted,
+                        live: all - removed,
+                    }
                 }
             };
             kept.insert(key, counted);
-            total.0 += counted.0;
-            total.1 += counted.1;
+            total.0 += u64::from(segment.num_docs());
+            total.1 += counted.live;
         }
         *known = kept;
         Ok(total)
     }
 }
+
+mod stream;
+pub(super) use stream::Stream;
 
 pub(super) fn column(segment: &SegmentReader, name: &str) -> Result<Column<i64>> {
     segment.fast_fields().i64(name).map_err(failed)
