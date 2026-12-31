@@ -7,17 +7,22 @@ use crate::{Format, html::escape};
 use polylogue_model::price::UNPRICED_BESIDE;
 use serde_json::Value;
 use std::io::{self, Write};
+use unicode_width::UnicodeWidthStr;
 
-/// The numbered terminal table. The caller decides `color` (a terminal and
-/// no `NO_COLOR`); with it, snippet matches are wrapped in bold ANSI.
-pub fn terminal_with_color(data: &Value, color: bool, out: &mut dyn Write) -> io::Result<()> {
+/// A CLI listing. Only a terminal that will remember the rows supplies a width.
+pub fn listing(
+    data: &Value,
+    color: bool,
+    width: Option<usize>,
+    out: &mut dyn Write,
+) -> io::Result<()> {
     render_table(
         data,
         Format::Terminal,
         out,
         false,
         color,
-        RowLabels::Numbers,
+        RowLabels::Cli(width),
         &[],
     )
 }
@@ -40,8 +45,8 @@ pub fn referenced(data: &Value, out: &mut dyn Write) -> io::Result<()> {
 /// What starts each row of a terminal table.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RowLabels {
-    /// `@N`, which names row N of this list in this terminal's next command.
-    Numbers,
+    /// A width means this terminal remembers `@N`. Pipes use full references.
+    Cli(Option<usize>),
     /// The row's reference, where its cells do not already show it.
     References,
 }
@@ -64,7 +69,7 @@ pub fn linked_html(
         out,
         counted,
         false,
-        RowLabels::Numbers,
+        RowLabels::References,
         shown_notes,
     )
 }
@@ -198,7 +203,9 @@ fn render_table(
     let references = data["references"]
         .as_array()
         .filter(|refs| refs.len() == rows.len());
-    if let (Some(references), Some(short)) = (references, data["short_references"].as_array()) {
+    if labels != RowLabels::Cli(None)
+        && let (Some(references), Some(short)) = (references, data["short_references"].as_array())
+    {
         for (n, label) in short.iter().enumerate().take(rows.len()) {
             let Some(label) = label.as_str() else {
                 continue;
@@ -224,15 +231,134 @@ fn render_table(
             html(data, &columns, &cells, &rows, out)?;
         }
     } else {
-        let labels = match labels {
-            RowLabels::Numbers => references
+        let starts = match labels {
+            RowLabels::Cli(Some(_)) => references
                 .is_some_and(|refs| refs.iter().all(Value::is_string))
                 .then(|| (1..=cells.len()).map(|n| format!("@{n}")).collect()),
+            RowLabels::Cli(None) => references
+                .and_then(|refs| refs.iter().map(|r| r.as_str().map(str::to_owned)).collect()),
             RowLabels::References => row_references(data, &cells),
         };
-        terminal(&columns, &cells, &rows, out, color, labels.as_deref())?;
+        let tools = data["unit"] == "tool_calls";
+        let widths = column_widths(&columns, &cells, labels);
+        if let RowLabels::Cli(width) = labels
+            && (tools
+                || has_snippets(&rows)
+                || !fits(&widths, starts.as_deref(), width.unwrap_or(100)))
+        {
+            for (n, row) in rows.iter().enumerate() {
+                let number = starts
+                    .as_ref()
+                    .filter(|_| width.is_some())
+                    .map(|labels| &labels[n]);
+                let reference = references
+                    .and_then(|refs| refs[n].as_str())
+                    .filter(|_| tools || number.is_none());
+                let mut parts = Vec::new();
+                if let Some(number) = number {
+                    parts.push(number.clone());
+                }
+                let (open, close) = if color {
+                    ("\x1b[1m", "\x1b[0m")
+                } else {
+                    ("", "")
+                };
+                if let Some(hit) = marked(&row["snippet"], open, close, crate::terminal::escape) {
+                    parts.push(hit);
+                }
+                let priority: &[&str] = if tools {
+                    &["tool", "command", "outcome", "exit_code"]
+                } else {
+                    &["title"]
+                };
+                for &key in priority {
+                    if let Some(i) = columns.iter().position(|name| name == key) {
+                        let value = &cells[n][i];
+                        parts.push(if key == "exit_code" {
+                            format!("exit {value}")
+                        } else {
+                            value.clone()
+                        });
+                    }
+                }
+                if let Some(reference) = reference {
+                    parts.push(crate::terminal::escape(reference));
+                }
+                for (key, value) in columns.iter().zip(&cells[n]) {
+                    let repeats_id = key == "id"
+                        && reference.is_some_and(|r| {
+                            r == value.as_str()
+                                || r.split_once(':')
+                                    .is_some_and(|(_, id)| id == value.as_str())
+                        });
+                    if priority.contains(&key.as_str()) || repeats_id {
+                        continue;
+                    }
+                    parts.push(format!("{}={value}", crate::terminal::escape(key)));
+                }
+                write_fields(out, &parts, width.unwrap_or(100))?;
+                attached(row, out, "    ")?;
+            }
+        } else {
+            terminal(
+                &columns,
+                &cells,
+                &rows,
+                out,
+                color,
+                starts.as_deref(),
+                (&widths, labels),
+            )?;
+        }
     }
-    footer(data, format, out, counted, shown_notes)
+    footer(data, format, out, counted, shown_notes, labels)
+}
+
+/// Whole fields move together. Leave a long reference intact for copying.
+fn write_fields(out: &mut dyn Write, fields: &[String], width: usize) -> io::Result<()> {
+    let mut used = 0;
+    for (i, field) in fields.iter().enumerate() {
+        let mut line = crate::LineWidth::default();
+        for c in field.chars() {
+            line.push(c);
+        }
+        if i > 0 {
+            if used + 2 + line.cells > width {
+                write!(out, "\n  ")?;
+                used = 0;
+            } else {
+                write!(out, "  ")?;
+            }
+            used += 2;
+        }
+        write!(out, "{field}")?;
+        used += line.cells;
+    }
+    writeln!(out)
+}
+
+fn column_widths(columns: &[String], cells: &[Vec<String>], labels: RowLabels) -> Vec<usize> {
+    let width = |s: &str| match labels {
+        RowLabels::Cli(_) => s.width(),
+        RowLabels::References => s.chars().count(),
+    };
+    columns
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            cells
+                .iter()
+                .map(|row| width(&row[i]))
+                .fold(width(&crate::terminal::escape(name)), usize::max)
+        })
+        .collect()
+}
+
+fn fits(widths: &[usize], labels: Option<&[String]>, width: usize) -> bool {
+    let prefix = labels.map_or(0, |labels| {
+        labels.iter().map(|l| l.width()).max().unwrap_or(0) + 2
+    });
+    prefix + widths.iter().sum::<usize>() + 2 * widths.len().saturating_sub(1) <= width
 }
 
 /// Each row's reference as a later call writes it (a session's short
@@ -351,27 +477,19 @@ fn terminal(
     out: &mut dyn Write,
     color: bool,
     labels: Option<&[String]>,
+    (widths, mode): (&[usize], RowLabels),
 ) -> io::Result<()> {
     let columns: Vec<String> = columns.iter().map(|s| crate::terminal::escape(s)).collect();
     if cells.is_empty() {
         return Ok(());
     }
-    let widths: Vec<usize> = columns
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            cells
-                .iter()
-                .map(|r| r[i].chars().count())
-                .chain([c.chars().count()])
-                .max()
-                .unwrap_or(0)
-        })
-        .collect();
     let line = |vals: &[String]| -> String {
         vals.iter()
-            .zip(&widths)
-            .map(|(v, w)| format!("{v:<w$}"))
+            .zip(widths)
+            .map(|(v, w)| match mode {
+                RowLabels::References => format!("{v:<w$}"),
+                RowLabels::Cli(_) => format!("{v}{}", " ".repeat(w.saturating_sub(v.width()))),
+            })
             .collect::<Vec<_>>()
             .join("  ")
             .trim_end()
@@ -758,6 +876,7 @@ fn footer(
     out: &mut dyn Write,
     counted: bool,
     shown_notes: &[String],
+    labels: RowLabels,
 ) -> io::Result<()> {
     let mut lines = vec![];
     // How much was shown and the calls that page on are the answer's own
@@ -779,7 +898,7 @@ fn footer(
             serde_json::from_value(registration.clone())?;
         if format == Format::Html {
             registration_detail = Some(evidence);
-        } else {
+        } else if labels == RowLabels::References || evidence.pre_registered() {
             lines.push(evidence.to_string());
         }
     }

@@ -27,7 +27,7 @@ pub fn json<T: Serialize>(answer: &T, _style: TextStyle) -> String {
 /// A query's rows as a table, or a measurement in its
 /// own text view.
 pub fn query(answer: &protocol::query::Answer, style: TextStyle) -> String {
-    query_for(answer, style, command_surface::Via::Cli)
+    listing(answer, style, None)
 }
 
 /// A query's answer for `via`: off the command line rows start with their
@@ -46,6 +46,16 @@ fn query_for(
         polylogue_render::results::referenced(&data, &mut out).expect("writing to a byte vector");
         return String::from_utf8_lossy(&out).into_owned();
     }
+    listing(answer, style, None)
+}
+
+/// Only a listing remembered by this terminal can offer row numbers.
+pub(crate) fn listing(
+    answer: &protocol::query::Answer,
+    style: TextStyle,
+    width: Option<usize>,
+) -> String {
+    use protocol::query::Answer;
     match answer {
         Answer::PagedMeasure(measure) => measurement(
             &measure.measure,
@@ -57,18 +67,14 @@ fn query_for(
             &measure.data,
             &measure.resolved.context.clock.day.zone,
         ),
-        Answer::Rows(found) => rows(found, style),
+        Answer::Rows(found) => {
+            let data = serde_json::to_value(found).expect("query rows serialize");
+            let mut out = Vec::new();
+            polylogue_render::results::listing(&data, style == TextStyle::Ansi, width, &mut out)
+                .expect("writing to a byte vector");
+            String::from_utf8_lossy(&out).into_owned()
+        }
     }
-}
-
-/// Query rows as a table numbered for `@N`.
-pub fn rows(found: &protocol::query::Rows, style: TextStyle) -> String {
-    let data = serde_json::to_value(found).expect("query rows serialize");
-    let mut out = Vec::new();
-
-    polylogue_render::results::terminal_with_color(&data, style == TextStyle::Ansi, &mut out)
-        .expect("writing to a byte vector");
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// A measurement in its measure's text view.
