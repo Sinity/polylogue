@@ -15,8 +15,9 @@ pub fn select_corpus(selector: &str) {
     TARGET.get_or_init(|| Target::Corpus(selector.to_owned()));
 }
 
-/// The demo runs in its own process and serves a standalone archive.
-pub fn select_demo(archive: &str) {
+/// Called after configuration resolves relative paths and rejects
+/// conflicting archive and corpus selectors.
+pub fn select_archive(archive: &str) {
     TARGET.get_or_init(|| Target::Archive(archive.to_owned()));
 }
 

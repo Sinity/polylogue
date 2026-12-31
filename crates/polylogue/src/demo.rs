@@ -77,7 +77,7 @@ fn run(directory: &Path, startup: &crate::config::Startup) -> Result<Tour, Strin
     // Archive identity is resolved separately by its owning configuration.
     let directory = std::path::absolute(directory).map_err(|e| e.to_string())?;
     let archive = directory.join("archive");
-    polylogue_render::commands::select_demo(archive.to_str().ok_or("tour path must be UTF-8")?);
+    polylogue_render::commands::select_archive(archive.to_str().ok_or("tour path must be UTF-8")?);
     let home = directory.join("home");
     for (name, bytes) in files::FILES {
         let path = home.join(name);

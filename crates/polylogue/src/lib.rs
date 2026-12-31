@@ -308,6 +308,15 @@ fn load_client(
     let client = configured(process, invocation)
         .map_err(|error| start.failed(&error.failure()))?
         .0;
+    if invocation.overrides.archive.is_some() {
+        let path = client.archive.to_str().ok_or_else(|| {
+            start.failed(&protocol::failure(
+                polylogue_model::Code::BadRequest,
+                "cannot print a non-UTF-8 archive path in follow-up commands",
+            ))
+        })?;
+        polylogue_render::commands::select_archive(path);
+    }
     crate::client::remember_this_process(&process.environment);
     Ok(client)
 }

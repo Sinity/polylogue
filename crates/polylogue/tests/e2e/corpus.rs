@@ -481,3 +481,66 @@ fn creating_a_corpus_again_changes_nothing_and_keeps_its_dataset() {
     let listed = success(&lab.run(&["corpus", "list", "--json"]));
     assert_eq!(listed.as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn a_renamed_export_reopens_with_one_metadata_owner() {
+    let lab = Lab::new();
+    let dir = lab.create("renamed");
+    let file = lab.path("supplied label.jsonl");
+    let title =
+        serde_json::json!({"type":"ai-title", "sessionId":SESSION, "aiTitle":"Parser lesson"});
+    let snapshot =
+        serde_json::json!({"type":"file-history-snapshot","messageId":"u1","snapshot":{}});
+    std::fs::write(
+        &file,
+        format!("{snapshot}\n{title}\n{}", line("u1", SESSION, "hello")),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        success(&lab.corpus(
+            "renamed",
+            &["import", file.to_str().unwrap(), "--origin", "claude-code"],
+        ));
+        unused(&dir);
+        let sessions = lab.rows("renamed", "sessions where kind:*");
+        assert_eq!(sessions.len(), 1, "{sessions:?}");
+        assert!(sessions[0].to_string().contains(SESSION), "{sessions:?}");
+        assert_eq!(lab.rows("renamed", "messages").len(), 1);
+    }
+}
+
+#[test]
+fn a_printed_command_keeps_an_explicit_archive_with_spaces() {
+    let mut lab = Lab::new();
+    let archive = lab.path("reader's archive");
+    lab.env = Fixture::new(&archive, &lab.path("home"), &lab.path("config"));
+    let lines: String = (0..40)
+        .map(|n| line(&format!("u{n}"), SESSION, &"fixture ".repeat(200)))
+        .collect();
+    std::fs::write(
+        lab.path(&format!("home/.claude/projects/-p/{SESSION}.jsonl")),
+        lines,
+    )
+    .unwrap();
+    let _daemon = start_daemon(&lab.env);
+    let read = lab.run(&[
+        "--archive",
+        archive.to_str().unwrap(),
+        &format!("session:claude-code:{SESSION}"),
+        "read",
+        "--budget",
+        "500",
+    ]);
+    let text = String::from_utf8_lossy(&read.stderr);
+    let next = text
+        .lines()
+        .find_map(|s| s.strip_prefix("continue: "))
+        .unwrap_or_else(|| panic!("{read:?}"));
+    assert!(next.contains("polylogue --archive "), "{next}");
+    let out = lab.shell(next, Path::new(crate::BIN).parent().unwrap());
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("fixture"),
+        "{out:?}"
+    );
+    assert!(!lab.path("archive").exists());
+}

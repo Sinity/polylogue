@@ -7,7 +7,7 @@ fn demo_steps_run_through_rows() {
     let alias = temp.path().join("b");
     std::fs::create_dir(&actual).unwrap();
     std::os::unix::fs::symlink(&actual, &alias).unwrap();
-    let directory = alias.join("t\u{9b}\x7f\u{202e}");
+    let directory = alias.join("tour 's t\u{9b}\x7f\u{202e}");
     let operator_archive = temp.path().join("operator-archive");
     let output = crate::Fixture::new(
         &operator_archive,
@@ -168,7 +168,7 @@ fn demo_steps_run_through_rows() {
             .lines()
             .filter(|line| line.contains("annotations by other authors, not yet accepted"))
             .collect::<Vec<_>>(),
-        [pointer.as_str()],
+        [polylogue_render::terminal::escape(&pointer).as_str()],
         "{takeover}"
     );
     assert!(
