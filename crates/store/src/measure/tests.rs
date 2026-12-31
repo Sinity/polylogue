@@ -394,6 +394,16 @@ fn usage_counts_each_response_once() {
     let pool = w.reads().unwrap();
     let r = pool.reader().unwrap();
     let u = usage(&r, &Selection::default()).unwrap();
+    assert_eq!(
+        (u.sessions, u.child_sessions, u.compaction_sessions),
+        (2, 1, 0)
+    );
+    assert_eq!(u.session_scope, "all");
+    let child = usage(&r, &only(&w, "claude-code:c")).unwrap();
+    assert_eq!(
+        (child.sessions, child.child_sessions, child.session_scope),
+        (1, 1, "selected")
+    );
     assert_eq!(u.messages, Some(2));
     assert_eq!(u.tokens.input.tokens, 11);
     assert_eq!(u.tokens.cached_input.tokens, 102);

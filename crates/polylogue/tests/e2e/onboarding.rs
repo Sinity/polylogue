@@ -225,6 +225,15 @@ fn demo_steps_run_through_rows() {
     assert_eq!(status["store"]["sessions_physical"], 8);
     assert_eq!(status["store"]["stored_bytes"], before.stored_bytes);
     assert_eq!(status["store"]["disk_bytes"], before.disk_bytes);
+    let usage = |query: &str| super::cli::query_rows(&env, &["--json", query])["data"].clone();
+    let all = usage("sessions | measure usage");
+    assert_eq!(all["sessions"], 8);
+    assert_eq!(all["child_sessions"], 2);
+    assert_eq!(all["session_scope"], "all");
+    let main = usage("sessions where kind:main | measure usage");
+    assert_eq!(main["session_scope"], "selected_with_descendants");
+    assert_eq!(main["sessions"], 8);
+    assert_eq!(main["api_cost"], all["api_cost"]);
     let reading = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reading.md"),
     )
