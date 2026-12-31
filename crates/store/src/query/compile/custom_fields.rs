@@ -1298,7 +1298,10 @@ pub(crate) fn rests_on(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<Str
     Ok(format!(
         "{}.id IN ({})",
         x.row(),
-        crate::annotations::sql::built_on(&names)
+        crate::annotations::sql::built_on(
+            &names,
+            &crate::annotations::sql::revisions(c.annotations_as_of)
+        )
     ))
 }
 
@@ -1310,7 +1313,10 @@ pub(crate) fn basis_of(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<Str
     Ok(format!(
         "{}.id IN ({})",
         x.row(),
-        crate::annotations::sql::basis_of(&target)
+        crate::annotations::sql::basis_of(
+            &target,
+            &crate::annotations::sql::revisions(c.annotations_as_of)
+        )
     ))
 }
 

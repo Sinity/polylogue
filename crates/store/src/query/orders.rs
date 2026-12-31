@@ -16,7 +16,8 @@ use crate::session_sql;
 
 /// Whether the message `m` is an instruction to its session's agent.
 fn instruction(m: &str) -> String {
-    // The first three conditions are those of the index `message_told`.
+    // Keep the predicate of message_told. Only model turns can be peer
+    // messages. A person may quote the very same notification verbatim.
     let text = format!(
         "(SELECT pl_text_at(pl_group_body(og.body,og.at,og.length),ot.start,ot.length)
           FROM block ob JOIN text ot ON ot.id=ob.text_id JOIN content_group og ON og.id=ot.group_id
@@ -27,7 +28,7 @@ fn instruction(m: &str) -> String {
         crate::content::sql_for(crate::content::BODY_SQL, "pb")
     );
     format!(
-        "({m}.role='user' AND {m}.written_by IN ('human','model') AND {m}.duplicate_of IS NULL AND NOT pl_from_peer({text},{parties}))"
+        "({m}.role='user' AND {m}.written_by IN ('human','model') AND {m}.duplicate_of IS NULL AND CASE WHEN {m}.written_by='human' THEN 1 ELSE NOT pl_from_peer({text},{parties}) END)"
     )
 }
 

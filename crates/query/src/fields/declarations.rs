@@ -46,11 +46,11 @@ macro_rules! polylogue_field_declarations {
             AnnotationsBasisOf = sp(Annotations,"basis_of","what a record rests on, directly or through other records").reference_argument()
                 => Rule::NONE.custom(custom::basis_of),
             AnnotationsStanding = v(Annotations,"standing",&STANDINGS,"stands; undermined: it rests on a record that was withdrawn, rejected or challenged; challenged, rejected, withdrawn or replaced itself")
-                => Rule::NONE.sql_fn(|a| annotation_sql::standing(&a.row)),
+                => Rule::NONE.sql_fn(|a| annotation_sql::standing(&a.row, &annotation_sql::revisions(a.as_of))),
             AnnotationsAnswered = f(Annotations,"answered",Bool,"")
-                => Rule::NONE.sql_fn(|a| session_sql::answered(&a.row)),
+                => Rule::NONE.sql_fn(|a| session_sql::answered(&a.row, &annotation_sql::revisions(a.as_of))),
             AnnotationsOpen = f(Annotations,"open",Bool,"")
-                => Rule::NONE.sql_fn(|a| session_sql::open_annotation(&a.row)),
+                => Rule::NONE.sql_fn(|a| session_sql::open_annotation(&a.row, &annotation_sql::revisions(a.as_of))),
             SessionsMonthDay = f(Sessions,"month_day",Match,MONTH_DAY_HELP)
                 => Rule::NONE.sql("pl_month_day({s}.last_active_at)"),
             DocumentsMonthDay = f(Documents,"month_day",Match,MONTH_DAY_HELP)
@@ -1545,7 +1545,7 @@ macro_rules! polylogue_field_declarations {
                     Bool,
                     "the family has multiple current heads",
                 )
-                => Rule::NONE.sql_fn(|a| annotation_sql::in_conflict(&a.row)),
+                => Rule::NONE.sql_fn(|a| annotation_sql::in_conflict(&a.row, &annotation_sql::revisions(a.as_of))),
             AnnotationsWithdrawn = f(Annotations, "withdrawn", Bool, "a withdrawal names it")
                 => Rule::NONE.sql_fn(notes_withdrawn),
             AnnotationsSince = sp(Annotations, "since", "created at or after the time")

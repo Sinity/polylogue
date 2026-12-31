@@ -484,28 +484,28 @@ fn annotations_about(s: &str, condition: &str) -> String {
 // SQLite walks every current revision instead, for each row it asks about.
 
 /// A current reply names the question's root or one exact revision.
-pub fn answered(r: &str) -> String {
+pub fn answered(r: &str, revisions: &str) -> String {
     format!(
-        "({r}.kind='question' AND EXISTS(SELECT 1 FROM authored.annotation_link al CROSS JOIN authored.annotation aa ON aa.id=al.annotation CROSS JOIN authored.revision_standing ar ON ar.kind='annotation' AND ar.id=aa.id AND ar.state='current' WHERE al.role='replies_to' AND {}))",
+        "({r}.kind='question' AND EXISTS(SELECT 1 FROM authored.annotation_link al CROSS JOIN authored.annotation aa ON aa.id=al.annotation CROSS JOIN {revisions} ar ON ar.kind='annotation' AND ar.id=aa.id AND ar.state='current' WHERE al.role='replies_to' AND {}))",
         names_record("al.ref", &format!("pl_reference('annotation',{r}.root)"))
     )
 }
 
 /// Open work follows current authored answers, decisions, judgments and blockers.
-pub fn open_annotation(r: &str) -> String {
+pub fn open_annotation(r: &str, revisions: &str) -> String {
     let root = format!("pl_reference('annotation',{r}.root)");
     let reply = names_record("rl.ref", &root);
     let blocks = names_record("bl.ref", &root);
     let blocker_answered = names_record("repl.ref", "pl_reference('annotation',ba.root)");
     let closed = format!(
-        "EXISTS(SELECT 1 FROM authored.annotation_link rl CROSS JOIN authored.annotation ra ON ra.id=rl.annotation CROSS JOIN authored.revision_standing rr ON rr.kind='annotation' AND rr.id=ra.id AND rr.state='current' WHERE {reply} AND ((rl.role='about' AND ra.kind='decision') OR (rl.role ='replies_to' AND EXISTS(SELECT 1 FROM authored.annotation_link jl CROSS JOIN authored.annotation ja ON ja.id=jl.annotation AND ja.kind='judgment' AND ja.author='operator' AND ja.key='accepted' CROSS JOIN authored.revision_standing jr ON jr.kind='annotation' AND jr.id=ja.id AND jr.state='current' WHERE jl.role='about' AND (jl.ref=pl_reference('annotation',ra.root) OR jl.ref=pl_reference('annotation',ra.root,ra.id))))))"
+        "EXISTS(SELECT 1 FROM authored.annotation_link rl CROSS JOIN authored.annotation ra ON ra.id=rl.annotation CROSS JOIN {revisions} rr ON rr.kind='annotation' AND rr.id=ra.id AND rr.state='current' WHERE {reply} AND ((rl.role='about' AND ra.kind='decision') OR (rl.role ='replies_to' AND EXISTS(SELECT 1 FROM authored.annotation_link jl CROSS JOIN authored.annotation ja ON ja.id=jl.annotation AND ja.kind='judgment' AND ja.author='operator' AND ja.key='accepted' CROSS JOIN {revisions} jr ON jr.kind='annotation' AND jr.id=ja.id AND jr.state='current' WHERE jl.role='about' AND (jl.ref=pl_reference('annotation',ra.root) OR jl.ref=pl_reference('annotation',ra.root,ra.id))))))"
     );
     let blocked = format!(
-        "EXISTS(SELECT 1 FROM authored.annotation_link bl CROSS JOIN authored.annotation ba ON ba.id=bl.annotation CROSS JOIN authored.revision_standing br ON br.kind='annotation' AND br.id=ba.id AND br.state='current' WHERE bl.role='blocks' AND {blocks} AND NOT EXISTS(SELECT 1 FROM authored.annotation_link repl CROSS JOIN authored.revision_standing repls ON repls.kind='annotation' AND repls.id=repl.annotation AND repls.state='current' WHERE repl.role ='replies_to' AND {blocker_answered}))"
+        "EXISTS(SELECT 1 FROM authored.annotation_link bl CROSS JOIN authored.annotation ba ON ba.id=bl.annotation CROSS JOIN {revisions} br ON br.kind='annotation' AND br.id=ba.id AND br.state='current' WHERE bl.role='blocks' AND {blocks} AND NOT EXISTS(SELECT 1 FROM authored.annotation_link repl CROSS JOIN {revisions} repls ON repls.kind='annotation' AND repls.id=repl.annotation AND repls.state='current' WHERE repl.role ='replies_to' AND {blocker_answered}))"
     );
     format!(
-        "(EXISTS(SELECT 1 FROM authored.revision_standing os WHERE os.kind='annotation' AND os.id={r}.id AND os.state='current') AND (({r}.kind IN ('question','goal','problem') AND NOT {} AND NOT {closed}) OR {blocked}))",
-        answered(r)
+        "(EXISTS(SELECT 1 FROM {revisions} os WHERE os.kind='annotation' AND os.id={r}.id AND os.state='current') AND (({r}.kind IN ('question','goal','problem') AND NOT {} AND NOT {closed}) OR {blocked}))",
+        answered(r, revisions)
     )
 }
 
@@ -556,7 +556,7 @@ pub fn open_items(s: &str) -> String {
         s,
         &format!(
             "a.kind IN ('question','problem') AND {}",
-            open_annotation("a")
+            open_annotation("a", &crate::annotations::sql::revisions(None))
         ),
     )
 }

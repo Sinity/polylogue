@@ -429,7 +429,10 @@ pub const SESSION_HAS: [HasValue; 8] = [
                 "EXISTS (SELECT 1 FROM authored.annotation hn JOIN authored.annotation_link ht ON ht.annotation = hn.id AND ht.role = 'about' \
                  WHERE ht.ref = 'session:' || {s}.id AND {} AND {})",
                 current_annotation("hn"),
-                crate::annotations::sql::in_conflict("hn")
+                crate::annotations::sql::in_conflict(
+                    "hn",
+                    &crate::annotations::sql::revisions(None)
+                )
             )
         },
     },
@@ -1021,7 +1024,7 @@ fn notes_judged(a: &Aliases) -> String {
     format!(
         "(SELECT CASE WHEN count(DISTINCT j.key) > 1 THEN 'conflict' ELSE min(j.key) END FROM authored.annotation j JOIN authored.annotation_link jt ON jt.annotation=j.id AND jt.role='about' WHERE jt.ref=pl_reference('annotation',{r}.root,{r}.id) AND j.kind='judgment' AND j.author='operator' AND {live})",
         r = a.row,
-        live = current_annotation("j"),
+        live = annotation_sql::has_state("j", "current", &annotation_sql::revisions(a.as_of)),
     )
 }
 
@@ -1032,14 +1035,7 @@ fn notes_withdrawn(a: &Aliases) -> String {
 /// Whether the annotation row stands in `state`: today, or as of the
 /// selection's `seen_by:` cutoff, as its membership is read.
 fn standing(a: &Aliases, state: &str) -> String {
-    match a.as_of {
-        Some(cutoff) => format!(
-            "EXISTS(SELECT 1 FROM temp.annotation_history ah WHERE ah.cutoff={cutoff} AND ah.id={r}.id AND ah.root={r}.root AND ah.state='{state}')",
-            r = a.row
-        ),
-        None if state == "current" => current_annotation(&a.row),
-        None => withdrawn_annotation(&a.row),
-    }
+    annotation_sql::has_state(&a.row, state, &annotation_sql::revisions(a.as_of))
 }
 
 pub use crate::annotations::sql::{current_annotation, withdrawn_annotation};

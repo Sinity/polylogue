@@ -702,7 +702,7 @@ fn the_annotation_view_and_queries_agree_on_conflicts() {
     let view = read("SELECT id, conflict FROM v1_annotations ORDER BY id");
     let query = read(&format!(
         "SELECT a.id, {} FROM authored.annotation a ORDER BY a.id",
-        sql::in_conflict("a")
+        sql::in_conflict("a", &crate::annotations::sql::revisions(None))
     ));
     assert_eq!(view, query);
     let conflicting: Vec<&str> = view
@@ -724,7 +724,7 @@ fn a_conflict_check_finds_a_revisions_keys_through_an_index() {
     let plan: Vec<String> = conn
         .prepare(&format!(
             "EXPLAIN QUERY PLAN SELECT a.id FROM authored.annotation a WHERE {}",
-            sql::in_conflict("a")
+            sql::in_conflict("a", &crate::annotations::sql::revisions(None))
         ))
         .unwrap()
         .query_map([], |row| row.get(3))

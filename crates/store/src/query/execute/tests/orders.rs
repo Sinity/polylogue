@@ -38,6 +38,10 @@ fn each_instruction_to_a_subagent_is_one_order_and_they_add_up_to_its_cost() {
     let peer = "Another Claude session sent a message while you were working:\nMy part is done.";
     let coordinator =
         "The coordinator sent a message while you were working:\nNow the second part.";
+    // A person quotes the same sibling update in a later instruction.
+    // The quote must neither hide the order nor charge it to the coordinator.
+    let mut quote = told(helper, "test:third", 7_000, peer);
+    quote.prompt_kind = Some(PromptKind::Prose);
     f.write_session(
         session(helper, SessionKind::Subagent),
         vec![
@@ -54,7 +58,7 @@ fn each_instruction_to_a_subagent_is_one_order_and_they_add_up_to_its_cost() {
             answered(helper, "test:b", 4_000, 2),
             told(helper, "test:second", 5_000, coordinator),
             answered(helper, "test:c", 6_000, 4),
-            told(helper, "test:third", 7_000, "Do the third part."),
+            quote,
             answered(helper, "test:d", 8_000, 8),
         ],
     );
