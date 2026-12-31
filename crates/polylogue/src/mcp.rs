@@ -339,6 +339,30 @@ fn attachment_image(answer: &Answer<Value>) -> Option<Value> {
     Some(serde_json::json!({"type":"image","mimeType":mime,"data":page.content_base64}))
 }
 
+/// Row cursors travel once, in the runnable calls. Paged measures require
+/// their own `next` field, even when a ready call is available.
+fn compact_listing(mut answer: Answer<Value>) -> Answer<Value> {
+    use crate::protocol::query::paging;
+
+    answer.outcome = answer.outcome.map(|mut value| {
+        if value["kind"] == "listing"
+            && let Some(reply) = value.get_mut("reply").and_then(Value::as_object_mut)
+            && reply.get("rows").is_some_and(Value::is_array)
+        {
+            for (field, label) in [("next", paging::NEXT), ("previous", paging::PREVIOUS)] {
+                if let Some(call) = paging::call(&answer.envelope.next, label)
+                    && let Some(cursor) = call.cursor.as_deref()
+                    && reply.get(field).and_then(Value::as_str) == Some(cursor)
+                {
+                    reply.remove(field);
+                }
+            }
+        }
+        value
+    });
+    answer
+}
+
 /// A tool answer as the MCP result ([`command_surface::mcp_tool_result`]).
 /// A call refused before it reached an operation is a `bad_request` answer
 /// carrying the same text.
@@ -350,6 +374,10 @@ fn tool_result(answer: Result<Reply, String>, format: command_surface::Format) -
         ));
         (text, answer)
     });
+    let answer = match format {
+        command_surface::Format::Json => compact_listing(answer),
+        _ => answer,
+    };
     let result = command_surface::mcp_tool_result(format, text, &answer);
     let mut blocks = result["content"].clone();
     if !answer.is_error()

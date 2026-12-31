@@ -48,25 +48,41 @@ fn mcp_listing_pages_carry_their_offset_and_previous_cursor() {
         2,
         2,
     );
-    let page = |cursor: Option<&str>| {
-        let mut call = json!({"arguments":{"selection":"sessions | sort by id","fields":["id"],"page_size":2}});
-        if let Some(cursor) = cursor {
-            call["cursor"] = json!(cursor);
-        }
-        let (text, answer, failed) = invoke(daemon.daemon.archive.paths(), ToolAccess::Read, call);
-        assert!(!failed, "{text}");
-        answer.value().unwrap()["reply"].clone()
+    use crate::protocol::query::paging;
+    let archive = daemon.daemon.archive.paths();
+    let mut request = command_surface::RunnableRequest::new(
+        "rows",
+        json!({"selection":"sessions | sort by id","fields":["id"],"page_size":2}),
+        "listing",
+    );
+    request.budget_tokens = command_surface::TokenBudget::Tokens(400);
+    let follow = |answer: &Answer<Value>, label| {
+        let call = paging::call(&answer.envelope.next, label).unwrap();
+        assert_eq!(call.budget_tokens, request.budget_tokens);
+        let cursor = call.cursor.as_deref().unwrap();
+        assert_eq!(
+            serde_json::to_string(answer)
+                .unwrap()
+                .matches(cursor)
+                .count(),
+            1
+        );
+        structured_request(archive, call)
     };
-    let first = page(None);
-    assert_eq!(first["offset"], 0);
-    assert!(first["previous"].is_null(), "{first}");
-    let second = page(first["next"].as_str());
-    assert_eq!(second["rows"], json!([{"id":"claude-code:s3"}]));
-    assert_eq!(second["offset"], 2);
-    let back = page(second["previous"].as_str());
-    assert_eq!(back["rows"], first["rows"]);
-    assert_eq!(back["offset"], 0);
-    assert!(back["previous"].is_null(), "{back}");
+    let first = structured_request(archive, &request);
+    let page = &first.value().unwrap()["reply"];
+    assert_eq!(page["offset"], 0);
+    assert_eq!(page["count"], 3);
+    assert!(page["previous"].is_null());
+    let second = follow(&first, paging::NEXT);
+    let last = &second.value().unwrap()["reply"];
+    assert_eq!(last["rows"], json!([{"id":"claude-code:s3"}]));
+    assert_eq!(last["offset"], 2);
+    let back = follow(&second, paging::PREVIOUS);
+    let returned = &back.value().unwrap()["reply"];
+    assert_eq!(returned["rows"], page["rows"]);
+    assert_eq!(returned["offset"], 0);
+    assert!(returned["previous"].is_null());
 }
 
 /// An MCP listing says how much it showed and pages by calls an agent runs
