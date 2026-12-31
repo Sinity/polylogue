@@ -1946,6 +1946,72 @@ fn caught_while_written(partial: &[Block], whole: &[Block]) -> bool {
         })
 }
 
+#[derive(Default)]
+struct Conversation {
+    members: Vec<usize>,
+    copied_from: BTreeSet<String>,
+}
+
+/// An origin must explain every other conversation directly. A prefix
+/// witness can already have been resolved through a session alias, so
+/// keep it alongside the edges under the literal conversation names.
+fn copy_origin(tx: &Connection, by: &mut BTreeMap<String, Conversation>) -> Result<Option<String>> {
+    if by.len() < 2 {
+        return Ok(None);
+    }
+    let mut names = by.keys();
+    if let (Some(a), Some(b), None) = (names.next(), names.next(), names.next()) {
+        // For a pair, at most two point probes, often just one.
+        let copied = |child: &str, parent: &str| -> Result<bool> {
+            Ok(by[child].copied_from.contains(parent)
+                || tx.exists(
+                    "SELECT EXISTS(SELECT 1 FROM link_parse WHERE child_id=?1 AND parent_id=?2
+                                 AND kind<>'reference')
+                     OR EXISTS(SELECT 1 FROM shared_prefix WHERE child_id=?1 AND parent_id=?2)",
+                    params![child, parent],
+                )?)
+        };
+        return Ok(match (copied(b, a)?, copied(a, b)?) {
+            (true, false) => Some(a.clone()),
+            (false, true) => Some(b.clone()),
+            _ => None,
+        });
+    }
+    let names = serde_json::to_string(&by.keys().collect::<Vec<_>>())?;
+    let mut edges = tx.prepare_cached(
+        "SELECT l.child_id,l.parent_id FROM json_each(?1) i
+         CROSS JOIN link_parse l ON l.child_id=i.value WHERE l.kind<>'reference'
+         UNION ALL
+         SELECT p.child_id,p.parent_id FROM json_each(?1) i
+         CROSS JOIN shared_prefix p ON p.child_id=i.value",
+    )?;
+    let mut rows = edges.query([names])?;
+    while let Some(row) = rows.next()? {
+        let parent: String = row.get(1)?;
+        if by.contains_key(&parent) {
+            let child: String = row.get(0)?;
+            if let Some(record) = by.get_mut(&child) {
+                record.copied_from.insert(parent);
+            }
+        }
+    }
+    let mut counts = BTreeMap::new();
+    for (child, record) in by.iter() {
+        for parent in &record.copied_from {
+            if parent != child && by.contains_key(parent) {
+                *counts.entry(parent).or_insert(0usize) += 1;
+            }
+        }
+    }
+    let mut origins = counts
+        .into_iter()
+        .filter(|(_, count)| *count == by.len() - 1);
+    Ok(match (origins.next(), origins.next()) {
+        (Some((origin, _)), None) => Some(origin.clone()),
+        _ => None,
+    })
+}
+
 /// The ID of a conversation's own message for a shown ID its origin shows
 /// with other content: `<origin>:<conversation>~<hash>`, the hash the first
 /// sixteen hex digits of the BLAKE3 of the shown ID, a newline and the
@@ -2348,7 +2414,7 @@ impl<'c> Reducer<'c> {
             return Ok(vec![(None, candidates)]);
         }
         // conversation -> (members, the sessions its copies came from)
-        let mut by: BTreeMap<String, (Vec<usize>, BTreeSet<String>)> = BTreeMap::new();
+        let mut by = BTreeMap::<String, Conversation>::new();
         let mut shared = Vec::new();
         for &i in &candidates {
             let existing = &standing[i];
@@ -2385,43 +2451,18 @@ impl<'c> Reducer<'c> {
                 None => (self.ids.session(&existing.session)?, None),
             };
             let entry = by.entry(conversation).or_default();
-            entry.0.push(i);
-            entry.1.extend(from);
+            entry.members.push(i);
+            entry.copied_from.extend(from);
         }
-        if by.len() < 2 {
-            return Ok(vec![(None, candidates)]);
-        }
-        let names: Vec<String> = by.keys().cloned().collect();
-        let mut origins = Vec::new();
-        for origin in &names {
-            let mut all = true;
-            for other in names.iter().filter(|other| *other != origin) {
-                let copied = by[other].1.contains(origin);
-                if !copied
-                    && !tx.exists(
-                        "SELECT EXISTS(SELECT 1 FROM link_parse WHERE child_id=?1 AND parent_id=?2
-                                         AND kind<>'reference')
-                             OR EXISTS(SELECT 1 FROM shared_prefix WHERE child_id=?1 AND parent_id=?2)",
-                        params![other, origin],
-                    )?
-                {
-                    all = false;
-                    break;
-                }
-            }
-            if all {
-                origins.push(origin.clone());
-            }
-        }
-        // Without one recorded origin the conversations are not known to
-        // copy one another, and their statements compose one message.
-        let [origin] = origins.as_slice() else {
+        let Some(origin) = copy_origin(tx, &mut by)? else {
             return Ok(vec![(None, candidates)]);
         };
-        let origin = origin.clone();
-        let (mut kept, _) = by.remove(&origin).expect("the origin is a conversation");
+        let mut kept = by
+            .remove(&origin)
+            .expect("the origin is a conversation")
+            .members;
         let mut groups = Vec::new();
-        for (conversation, (members, _)) in by {
+        for (conversation, Conversation { members, .. }) in by {
             if self.agrees(standing, &kept, &members)? {
                 kept.extend(members);
             } else {

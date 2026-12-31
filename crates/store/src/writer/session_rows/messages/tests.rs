@@ -409,3 +409,70 @@ fn equal_message_bytes_with_a_different_response_key_can_unlock_compaction() {
     );
     check(&archive, "Hi", "z");
 }
+
+#[test]
+fn one_origin_must_directly_explain_every_other_conversation() {
+    let conn = Connection::open_in_memory().unwrap();
+    crate::schema::create_index(&conn).unwrap();
+    conn.execute("INSERT INTO input_key(pk,id) VALUES(1,'fixture')", [])
+        .unwrap();
+    let link = |parent: &str, child: &str, kind: &str| {
+        conn.execute("INSERT INTO link_parse(input_pk,chain,statement,parent_id,child_id,kind,route,hash,link_json)
+          VALUES(1,1,randomblob(16),?1,?2,?3,'live',x'',x'')",params![parent,child,kind]).unwrap();
+    };
+    let choose = |ids: &[&str]| {
+        let mut group: BTreeMap<_, _> = ids
+            .iter()
+            .map(|id| (id.to_string(), Conversation::default()))
+            .collect();
+        if let Some(record) = group.get_mut("b") {
+            record.copied_from.insert("a".into());
+        }
+        copy_origin(&conn, &mut group).unwrap()
+    };
+    let all = ["a", "b", "c", "d"];
+    assert_eq!(choose(&all), None);
+    assert_eq!(choose(&["b", "a"]).as_deref(), Some("a"));
+    link("a", "c", "fork");
+    link("a", "c", "fork");
+    link("b", "d", "fork");
+    link("c", "d", "fork");
+    link("a", "d", "reference");
+    link("outside", "d", "fork");
+    link("a", "a", "fork");
+    assert_eq!(choose(&all), None);
+    conn.execute("INSERT INTO shared_prefix(input_pk,chain,parent_id,child_id,mode,source_input,source_chain,source_version)
+        VALUES(1,1,'a','d','from_chain','fixture',1,'v')",[]).unwrap();
+    assert_eq!(choose(&all).as_deref(), Some("a"));
+    link("b", "a", "fork");
+    assert_eq!(choose(&["a", "b"]), None);
+    assert_eq!(choose(&all).as_deref(), Some("a"));
+    link("b", "c", "fork");
+    assert_eq!(choose(&all), None);
+}
+
+#[test]
+fn a_wide_group_visits_edges_between_candidates_once() {
+    let conn = Connection::open_in_memory().unwrap();
+    crate::schema::create_index(&conn).unwrap();
+    conn.execute("INSERT INTO input_key(pk,id) VALUES(1,'fixture')", [])
+        .unwrap();
+    conn.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1024)
+        INSERT INTO link_parse(input_pk,chain,statement,parent_id,child_id,kind,route,hash,link_json)
+        SELECT 1,1,CAST(i AS BLOB),'root','child-'||i,'fork','live',x'',x'' FROM n").unwrap();
+    let choose = |count: usize| {
+        let mut group = BTreeMap::from([("root".to_owned(), Conversation::default())]);
+        for i in 1..=count {
+            group.insert(format!("child-{i}"), Conversation::default());
+        }
+        let (origin, steps) =
+            crate::fixture::steps(&conn, |_| copy_origin(&conn, &mut group).unwrap());
+        assert_eq!(origin.as_deref(), Some("root"));
+        steps
+    };
+    let small = choose(32);
+    let large = choose(256);
+    // Eight times as many candidates. A scan of unrelated edges per
+    // candidate or a lookup for every ordered pair breaks these bounds.
+    assert!(large < small * 10 && large < 20_000, "{small} -> {large}");
+}
