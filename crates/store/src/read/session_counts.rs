@@ -31,13 +31,12 @@ impl Reader<'_> {
             .ok_or_else(|| StoreError::internal("linked sessions exceed the session count"))?;
         static HIDDEN_COUNTS: LazyLock<String> = LazyLock::new(|| {
             let hidden_ids = fields::hidden_session_ids();
-            let hidden = fields::hidden("s");
             format!(
                 "WITH hidden_candidate(id) AS ({hidden_ids})
                  SELECT {}
                  FROM (SELECT DISTINCT id FROM hidden_candidate) h
                  CROSS JOIN main.session s ON s.id=h.id
-                 WHERE s.has_transcript=1 AND {hidden}",
+                 WHERE s.has_transcript=1",
                 classification()
             )
         });

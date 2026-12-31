@@ -240,12 +240,9 @@ impl<'a> Compiler<'a> {
             .iter()
             .map(|&id| {
                 let sql = if purpose.message_group.is_some() && id == units::DefaultId::Visible {
-                    // Start with the hidden notes. Resolve and verify those few targets
-                    // once, including the exact reference test used by listings.
                     format!(
-                        "m.session_pk NOT IN (SELECT hs.pk FROM session hs WHERE hs.id IN ({}) AND {})",
-                        fields::hidden_session_ids(),
-                        fields::hidden("hs")
+                        "m.session_pk NOT IN (SELECT hs.pk FROM session hs WHERE hs.id IN ({}))",
+                        fields::hidden_session_ids()
                     )
                 } else {
                     units::default_sql(id, &scope.a)

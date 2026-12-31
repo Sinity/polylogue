@@ -424,11 +424,8 @@ pub(crate) fn hidden_sessions(reader: &Reader<'_>, selection: &Selection) -> Res
     let (cond, params) = selection.condition();
     let sql = format!(
         "SELECT count(DISTINCT s.pk) FROM message m JOIN session s ON s.pk = m.session_pk
-         WHERE {cond} AND EXISTS (
-           SELECT 1 FROM authored.annotation hn JOIN authored.annotation_link ht ON ht.annotation = hn.id AND ht.role = 'about'
-           WHERE hn.kind = 'hidden' AND ht.ref = 'session:' || s.id
-             AND {} )",
-        crate::annotations::sql::current_annotation("hn")
+         WHERE {cond} AND {}",
+        crate::query::fields::hidden("s")
     );
     let n: i64 = reader
         .conn()?

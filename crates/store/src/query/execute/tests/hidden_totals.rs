@@ -195,3 +195,19 @@ fn message_groups_count_visible_rows() {
     .unwrap();
     check(32);
 }
+
+#[test]
+fn hidden_membership_is_exact_and_false_for_a_missing_session() {
+    let f = WriterArchive::new();
+    f.note("hidden", None, None, "session:test:two");
+    let pool = f.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let sql = format!(
+        "WITH s(id) AS (VALUES(NULL),('test:two'),('test:two-longer'),('test:tw'))
+         SELECT {} AS hidden FROM s",
+        crate::query::fields::hidden("s")
+    );
+    let rows = reader.query(&sql, &[]).unwrap();
+    let hidden: Vec<_> = rows.iter().map(|r| r["hidden"].as_i64()).collect();
+    assert_eq!(hidden, [Some(0), Some(1), Some(0), Some(0)]);
+}

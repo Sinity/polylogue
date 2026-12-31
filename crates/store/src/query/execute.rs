@@ -561,6 +561,8 @@ impl Reader<'_> {
         let result = match program.statements.hydrate(program.params.len()) {
             Some(hydrate) => {
                 let search = program.statements.search.as_ref().filter(|_| plans);
+                let mut prefix = limit;
+                let mut proven = None;
                 let driver = if limit != 0
                     && let Some(search) = search
                     && let Some(scope) = &search.scope
@@ -571,23 +573,24 @@ impl Reader<'_> {
                         search.index,
                         &search.expression,
                         scope.recent.is_some() && !reverse && limit > 0,
+                        || {
+                            // A single output text can expand to arbitrarily
+                            // many blocks. Only prose has one hit per block.
+                            if search.index == SnippetIndex::Prose
+                                && !reverse
+                                && after.is_none()
+                                && limit > 0
+                                && scope.recent.is_none()
+                            {
+                                proven =
+                                    self.ranked_prefix(program, search, after, limit, &mut prefix)?;
+                            }
+                            Ok(proven.is_some())
+                        },
                     )
                     .map_err(E::from)?
                 } else {
                     SearchDriver::Index
-                };
-                let page = match (driver, search.and_then(|search| search.scope.as_ref())) {
-                    (SearchDriver::Scope, Some(scope)) => page_of(
-                        &scope.by_scope,
-                        &program.order,
-                        program.params.len(),
-                        after.map(|after| super::compile::in_second_part(&program.order, after)),
-                        reverse,
-                        PageColumns::All,
-                    ),
-                    _ => self
-                        .start_from_few_candidates(program, page)
-                        .map_err(E::from)?,
                 };
                 let selected = search.filter(|search| {
                     driver == SearchDriver::Recency
@@ -607,11 +610,25 @@ impl Reader<'_> {
                     .similar
                     .as_ref()
                     .filter(|_| plans && !reverse && limit > 0 && search.is_none());
-                let driven = match similar {
-                    Some(plan) => self
-                        .similar_keys(program, plan, after, limit)
-                        .map_err(E::from)?,
-                    None => None,
+                let driven = if let Some(plan) = similar {
+                    self.similar_keys(program, plan, after, limit)
+                        .map_err(E::from)?
+                } else if let Some(search) = selected {
+                    if driver == SearchDriver::Recency {
+                        Some(
+                            self.recent_keys(program, search, after, limit)
+                                .map_err(E::from)?,
+                        )
+                    } else {
+                        while proven.is_none() {
+                            proven = self
+                                .ranked_prefix(program, search, after, limit, &mut prefix)
+                                .map_err(E::from)?;
+                        }
+                        proven
+                    }
+                } else {
+                    None
                 };
                 if let Some(keys) = driven {
                     let mut keys = keys.into_iter();
@@ -626,24 +643,21 @@ impl Reader<'_> {
                             break Err(error);
                         }
                     }
-                } else if let Some(search) = selected {
-                    let keys = if driver == SearchDriver::Recency {
-                        self.recent_keys(program, search, after, limit)
-                    } else {
-                        self.ranked_keys(program, search, after, limit)
-                    };
-                    keys.map_err(StreamError::Selection).and_then(|keys| {
-                        let mut keys = keys.into_iter();
-                        loop {
-                            let chunk = keys.by_ref().take(HYDRATE_BATCH).collect::<Vec<_>>();
-                            if chunk.is_empty() {
-                                break;
-                            }
-                            self.visit_hydrated(program, &hydrate, chunk, &mut visit)?;
-                        }
-                        Ok(())
-                    })
                 } else {
+                    let page = match (driver, search.and_then(|search| search.scope.as_ref())) {
+                        (SearchDriver::Scope, Some(scope)) => page_of(
+                            &scope.by_scope,
+                            &program.order,
+                            program.params.len(),
+                            after
+                                .map(|after| super::compile::in_second_part(&program.order, after)),
+                            reverse,
+                            PageColumns::All,
+                        ),
+                        _ => self
+                            .start_from_few_candidates(program, page)
+                            .map_err(E::from)?,
+                    };
                     let mut keys = Vec::new();
                     // An open-ended visit reads its first rows in batches
                     // growing from one, so a visitor that stops early reads
@@ -810,18 +824,19 @@ impl Reader<'_> {
         Ok(rows)
     }
 
-    /// Enlarge the ranked text prefix until no unseen score can enter this
+    /// Return a proven page, or enlarge the prefix for another attempt at this
     /// page. Each row's best score is chosen in SQL before the cursor applies,
     /// so weaker duplicate hits never bring back an earlier row.
-    fn ranked_keys(
+    fn ranked_prefix(
         &self,
         program: &Program,
         search: &super::compile::TextSearch,
         after: Option<&[Value]>,
         limit: i64,
-    ) -> Result<Vec<Value>, StoreError> {
+        next: &mut i64,
+    ) -> Result<Option<Vec<Value>>, StoreError> {
         if limit == 0 {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
         let page = page_of(
             &search.by_index,
@@ -831,41 +846,40 @@ impl Reader<'_> {
             false,
             PageColumns::All,
         );
-        let mut prefix = limit.max(1);
-        loop {
-            let mut params = program.params.clone();
-            params.push(SqlValue::Int(prefix));
-            if let Some(after) = after {
-                params.extend(after.iter().map(sql_value));
-            }
-            params.push(SqlValue::Int(limit));
-            let rows = self.query(&page, &params)?;
-            if prefix < 0 {
-                return Ok(rows);
-            }
-            if let Some(last) = rows.last() {
-                let Some(next_rank) = last["_next_rank"].as_f64() else {
-                    return Ok(rows);
-                };
-                if rows.len() as u64 >= limit as u64
-                    && last["_rank"].as_f64().is_some_and(|rank| next_rank > rank)
-                {
-                    return Ok(rows);
-                }
-            } else {
-                let mut inputs = program.params.clone();
-                inputs.push(SqlValue::Int(prefix));
-                if self.query(&search.more, &inputs)?.is_empty() {
-                    return Ok(rows);
-                }
-            }
-            // Each pass ranks every hit again, so the next prefix follows
-            // from the share of this one the conditions kept. Overflow
-            // selects the complete index, rather than imposing a
-            // correctness limit on a large valid result.
-            let short = limit / (rows.len() as i64).max(1);
-            prefix = prefix.checked_mul(short.clamp(4, 64)).unwrap_or(-1);
+        let prefix = *next;
+        let mut params = program.params.clone();
+        params.push(SqlValue::Int(prefix));
+        if let Some(after) = after {
+            params.extend(after.iter().map(sql_value));
         }
+        params.push(SqlValue::Int(limit));
+        let rows = self.query(&page, &params)?;
+        if prefix < 0 {
+            return Ok(Some(rows));
+        }
+        if let Some(last) = rows.last() {
+            let Some(next_rank) = last["_next_rank"].as_f64() else {
+                return Ok(Some(rows));
+            };
+            if rows.len() as u64 >= limit as u64
+                && last["_rank"].as_f64().is_some_and(|rank| next_rank > rank)
+            {
+                return Ok(Some(rows));
+            }
+        } else {
+            let mut inputs = program.params.clone();
+            inputs.push(SqlValue::Int(prefix));
+            if self.query(&search.more, &inputs)?.is_empty() {
+                return Ok(Some(rows));
+            }
+        }
+        // Each pass ranks every hit again, so the next prefix follows
+        // from the share of this one the conditions kept. Overflow
+        // selects the complete index, rather than imposing a
+        // correctness limit on a large valid result.
+        let short = limit / (rows.len() as i64).max(1);
+        *next = prefix.checked_mul(short.clamp(4, 64)).unwrap_or(-1);
+        Ok(None)
     }
 
     /// A page ranked by similarity alone, read from the best texts: the

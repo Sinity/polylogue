@@ -54,6 +54,7 @@ impl Reader<'_> {
                     terms.index,
                     &fts,
                     false,
+                    || Ok(false),
                 )?;
                 if driver == SearchDriver::Scope {
                     let scope = scope_ctes(true);
@@ -100,6 +101,7 @@ impl Reader<'_> {
         index: SnippetIndex,
         fts: &str,
         recent: bool,
+        first_page: impl FnOnce() -> Result<bool>,
     ) -> Result<SearchDriver> {
         let conn = self.conn()?;
         // Every block holding a matching text, read from the index on
@@ -137,6 +139,11 @@ impl Reader<'_> {
                 return Ok(SearchDriver::Scope);
             }
             blocks += 1;
+        }
+        // Both sources are substantial. A proven page ends the decision
+        // here. Otherwise continue the same two cursors, without restarting.
+        if first_page()? {
+            return Ok(SearchDriver::Index);
         }
         // Probe the two sources together, without keeping their prefixes.
         // A shared indexed text counts once for every block it expands to.
