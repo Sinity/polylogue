@@ -1,21 +1,30 @@
-//! The command lines written for a reader to run. Inside a corpus each names
-//! it, because without `--corpus` the same line reads the personal archive.
+//! The command lines written for a reader to run. A tour or corpus must never
+//! send a reader to the personal archive when they copy a command.
 
 use command_surface::{Failure, OperationDeclarations, RunnableRequest, Via};
 use std::sync::OnceLock;
 
-/// How `--corpus` names the corpus this process works on. The binary sets it
-/// once, when it reads its options.
-static CORPUS: OnceLock<String> = OnceLock::new();
-
-/// Every command line written from here on names the corpus `selector`.
-pub fn select_corpus(selector: &str) {
-    CORPUS.get_or_init(|| selector.to_owned());
+enum Target {
+    Corpus(String),
+    Archive(String),
 }
 
-/// The corpus the written commands name.
+static TARGET: OnceLock<Target> = OnceLock::new();
+
+pub fn select_corpus(selector: &str) {
+    TARGET.get_or_init(|| Target::Corpus(selector.to_owned()));
+}
+
+/// The demo runs in its own process and serves a standalone archive.
+pub fn select_demo(archive: &str) {
+    TARGET.get_or_init(|| Target::Archive(archive.to_owned()));
+}
+
 pub fn corpus() -> Option<&'static str> {
-    CORPUS.get().map(String::as_str)
+    match TARGET.get()? {
+        Target::Corpus(name) => Some(name),
+        Target::Archive(_) => None,
+    }
 }
 
 /// `request` as a shell line.
@@ -40,19 +49,20 @@ pub fn follow_up(
     })
 }
 
-/// A `polylogue` shell line, naming the corpus this process works on.
+/// A `polylogue` shell line, naming the selected archive.
 pub fn in_this_archive(line: String) -> String {
-    match corpus() {
-        Some(corpus) => naming(&line, corpus),
+    match TARGET.get() {
+        Some(Target::Corpus(name)) => naming(&line, "--corpus", name),
+        Some(Target::Archive(path)) => naming(&line, "--archive", path),
         None => line,
     }
 }
 
-/// `line` with `--corpus` after each `polylogue` that is a command's name:
+/// `line` with the selector after each `polylogue` that is a command's name:
 /// the line's first word, or the first after a pipe. Quoted text is data.
-fn naming(line: &str, corpus: &str) -> String {
+fn naming(line: &str, option: &str, selector: &str) -> String {
     const PROGRAM: &str = "polylogue";
-    let mut named = String::with_capacity(line.len() + corpus.len() + 12);
+    let mut named = String::with_capacity(line.len() + selector.len() + 12);
     let mut quoted = false;
     let mut command = true;
     let mut rest = line;
@@ -63,8 +73,10 @@ fn naming(line: &str, corpus: &str) -> String {
                 .is_some_and(|after| after.is_empty() || after.starts_with(' '))
         {
             named.push_str(PROGRAM);
-            named.push_str(" --corpus ");
-            named.push_str(&crate::shell_quote(corpus));
+            named.push(' ');
+            named.push_str(option);
+            named.push(' ');
+            named.push_str(&crate::shell_quote(selector));
             rest = &rest[PROGRAM.len()..];
             command = false;
             continue;

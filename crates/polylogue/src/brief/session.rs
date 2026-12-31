@@ -240,12 +240,12 @@ pub(super) fn takeover(
         let about = serde_json::to_string(&reference.to_string()).expect("reference serializes");
         fit.unjudged(
             others,
-            &format!(
+            &polylogue_render::commands::in_this_archive(format!(
                 "polylogue {}",
                 polylogue_render::shell_quote(&format!(
                     "annotations where NOT author:operator judged:unknown about:{about}"
                 ))
-            ),
+            )),
         );
     }
     let absent = |what: &str| format!("{what}: none recorded");

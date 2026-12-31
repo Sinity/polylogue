@@ -53,8 +53,11 @@ claude.ai data export) are brought in with `polylogue import`.
 Morrow is a synthetic week of work on a fictional Rust library, in Claude Code,
 Codex, ChatGPT and claude.ai, built-in with Polylogue for examples and tests
 ([`examples/morrow/`](examples/morrow/)). `demo` builds a separate archive
-from it in a new directory and prints a ten-step walkthrough of it
-(also written to `transcript.md` there). It refuses a directory that exists,
+from it in a new directory and writes a ten-step walkthrough to
+`transcript.md` there. A terminal shows the first commands. A pipe receives
+the full walkthrough. Run the printed daemon command in a second terminal.
+The commands select the example archive, including the step that writes a
+note. The tour refuses a directory that exists,
 so skip this line if you ran `demo` above:
 
 ```sh

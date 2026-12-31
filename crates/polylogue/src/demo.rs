@@ -46,6 +46,15 @@ pub fn tour(
         Ok(tour) => {
             if json {
                 println!("{}", polylogue_render::terminal::json(&tour, true));
+            } else if startup.client.output.stdout_terminal {
+                let transcript = Path::new(&arguments.directory).join("transcript.md");
+                let preview = format!(
+                    "# Morrow tour\n\nRead the ten worked examples in {}.\n\nStart the example archive in another terminal\n{}\n\nFind the date decision here\n{}",
+                    transcript.display(),
+                    daemon_line(),
+                    tour.steps[0].command_line
+                );
+                println!("{}", polylogue_render::terminal::escape(&preview));
             } else {
                 print!("{}", polylogue_render::terminal::escape(&tour.transcript));
             }
@@ -67,6 +76,8 @@ fn run(directory: &Path, startup: &crate::config::Startup) -> Result<Tour, Strin
     // Keep a declared short alias usable by the daemon's Unix socket.
     // Archive identity is resolved separately by its owning configuration.
     let directory = std::path::absolute(directory).map_err(|e| e.to_string())?;
+    let archive = directory.join("archive");
+    polylogue_render::commands::select_demo(archive.to_str().ok_or("tour path must be UTF-8")?);
     let home = directory.join("home");
     for (name, bytes) in files::FILES {
         let path = home.join(name);
@@ -95,7 +106,7 @@ fn run(directory: &Path, startup: &crate::config::Startup) -> Result<Tour, Strin
     .map_err(|e| e.to_string())?;
     let deployment = startup
         .config
-        .standalone_for_archive(directory.join("archive"), day)
+        .standalone_for_archive(archive, day)
         .map_err(|e| e.to_string())?;
     let mut runtime = service::start(
         deployment,
@@ -184,8 +195,9 @@ fn run(directory: &Path, startup: &crate::config::Startup) -> Result<Tour, Strin
         });
     }
     let first_query_seconds = steps.first().ok_or("tour has no steps")?.seconds;
+    let daemon = daemon_line();
     let mut transcript = format!(
-        "# Morrow tour\n\nSynthetic work on a date parser. Preparation: {preparation_seconds:.3}s. First query: {first_query_seconds:.3}s.\n\n"
+        "# Morrow tour\n\nSynthetic work on a date parser. Preparation: {preparation_seconds:.3}s. First query: {first_query_seconds:.3}s.\n\nTo try the examples, run this in another terminal and leave it open.\n\n{daemon}\n\n"
     );
     for step in &steps {
         use std::fmt::Write;
@@ -204,6 +216,10 @@ fn run(directory: &Path, startup: &crate::config::Startup) -> Result<Tour, Strin
         steps,
         transcript,
     })
+}
+
+fn daemon_line() -> String {
+    polylogue_render::commands::in_this_archive("polylogue daemon --no-sources".into())
 }
 
 /// The line a reader types for `request`. The tour has used the request's ID

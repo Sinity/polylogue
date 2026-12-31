@@ -28,8 +28,23 @@ fn demo_steps_run_through_rows() {
     let directory = directory.canonicalize().unwrap();
     let steps = tour["steps"].as_array().unwrap();
     assert_eq!(steps.len(), 10);
+    let archive = declared_directory.join("archive");
+    let prefix = format!(
+        "polylogue --archive {} ",
+        polylogue_render::shell_quote(archive.to_str().unwrap())
+    );
+    assert!(
+        tour["transcript"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("{prefix}daemon --no-sources"))
+    );
     for (index, step) in steps.iter().enumerate() {
         assert_eq!(step["command"], "rows", "step {index}");
+        assert!(
+            step["command_line"].as_str().unwrap().starts_with(&prefix),
+            "step {index}"
+        );
         assert!(step["arguments"]["selection"].is_string(), "step {index}");
         if let Some(reports) = step["result"]["reply"]["steps"].as_array() {
             for report in reports {
@@ -146,7 +161,7 @@ fn demo_steps_run_through_rows() {
         .as_str()
         .unwrap();
     let pointer = format!(
-        "- 1 annotations by other authors, not yet accepted: `polylogue 'annotations where NOT author:operator judged:unknown about:\"{session}\"'`"
+        "- 1 annotations by other authors, not yet accepted: `{prefix}'annotations where NOT author:operator judged:unknown about:\"{session}\"'`"
     );
     assert_eq!(
         takeover
