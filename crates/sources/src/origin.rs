@@ -718,6 +718,9 @@ impl OriginSpec {
         chain: i64,
         imported: bool,
     ) -> Option<Parse> {
+        if imported && self.name == crate::claude_code::ORIGIN {
+            return crate::claude_code::open_import(path);
+        }
         if imported && self.name == crate::hook_spool::ORIGIN {
             return crate::hook_spool::open_spool(path, true);
         }
@@ -987,8 +990,8 @@ const IMPORTED: OriginSpec = OriginSpec {
 
 const CLAUDE_CODE: OriginSpec = OriginSpec {
     name: crate::claude_code::ORIGIN,
-    parts: parts!(crate::claude_code::PART, crate::inline_bytes::PART),
-    narrow_changes: &[crate::claude_code::COPIED_OUT_CHANGE],
+    parts: parts!(crate::claude_code::FILE_PART, crate::inline_bytes::PART),
+    narrow_changes: &[crate::claude_code::EXPORT_CHANGE],
     root: crate::claude_code::ROOT,
     locations: crate::claude_code::LOCATIONS,
     recognize: crate::claude_code::recognize,

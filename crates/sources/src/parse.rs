@@ -162,27 +162,7 @@ pub(crate) fn run_to<P: Parser>(
     let mut sink = Records::lines(records.len() as u64);
     for record in records {
         match serde_json::from_slice::<Json>(record.bytes) {
-            Ok(value) => {
-                let kind = parser.kind(&value);
-                sink.read_to(record.range().1);
-                let field_checks = sink.field_checks();
-                let event_start = output.events.len();
-                let outcome =
-                    parser.parse_record(parser_state, record, &value, &mut output, &mut sink);
-                // An event that states no range of its own cites its record.
-                for row in &mut output.events[event_start..] {
-                    row.event.range.get_or_insert(record.range());
-                }
-                if sink.field_checks() == field_checks {
-                    let events = &output.events[event_start..];
-                    let root_kept = events.iter().any(|row| row.event.data == value);
-                    let payload_kept = value
-                        .get("payload")
-                        .is_some_and(|payload| events.iter().any(|row| &row.event.data == payload));
-                    sink.remaining_fields(&kind, &value, root_kept, payload_kept);
-                }
-                sink.record(&kind, &outcome);
-            }
+            Ok(value) => read_record(parser, parser_state, record, &value, &mut output, &mut sink),
             Err(e) => sink.record(
                 "?",
                 &RecordOutcome::unreadable(format!("malformed JSON: {e}")),
@@ -192,6 +172,35 @@ pub(crate) fn run_to<P: Parser>(
     parser.flush(parser_state, &mut output, finished);
     let counts = sink.finish()?;
     Ok(ParseStep::whole(output, counts, consumed as u64))
+}
+
+/// Line readers and staged exports share the same record accounting.
+pub(crate) fn read_record<P: Parser>(
+    parser: &P,
+    parser_state: &mut P::ParserState,
+    record: lines::Record<'_>,
+    value: &Json,
+    output: &mut Output,
+    sink: &mut Records,
+) {
+    let kind = parser.kind(value);
+    sink.read_to(record.range().1);
+    let field_checks = sink.field_checks();
+    let event_start = output.events.len();
+    let outcome = parser.parse_record(parser_state, record, value, output, sink);
+    // An event that states no range of its own cites its record.
+    for row in &mut output.events[event_start..] {
+        row.event.range.get_or_insert(record.range());
+    }
+    if sink.field_checks() == field_checks {
+        let events = &output.events[event_start..];
+        let root_kept = events.iter().any(|row| &row.event.data == value);
+        let payload_kept = value
+            .get("payload")
+            .is_some_and(|payload| events.iter().any(|row| &row.event.data == payload));
+        sink.remaining_fields(&kind, value, root_kept, payload_kept);
+    }
+    sink.record(&kind, &outcome);
 }
 
 /// A parser with its parser state stored as JSON, so the engine can drive any

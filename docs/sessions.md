@@ -4,6 +4,13 @@ The parsed model every other area reads: sessions and what identifies them, mess
 
 Designs not built are in [unbuilt.md](unbuilt.md#sessions).
 
+A Claude Code transcript imported outside the native project layout can be renamed.
+Its filename supplies neither a session ID nor a copy edge. A title names its
+session explicitly or follows its leaf message. A history snapshot may precede
+the message it names. Without a link, file metadata belongs to the sole declared
+session, if there is one. An unresolved record keeps its source range without
+creating a conversation. Native project files retain their copy relationships.
+
 ## Sessions
 
 - **A message ID is `origin:native`** with the source's own ID where it gives one, otherwise a content ID ([archive.md](archive.md#parses)); authored records name messages by these IDs, so an unchanged message keeps its notes through a rewrite (for repeated equal messages, see the numbering rule there).

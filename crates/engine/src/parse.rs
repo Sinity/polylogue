@@ -806,7 +806,7 @@ impl<'p> ChainParse<'p> {
             });
             polylogue_store::fault::check("reparse.prepare", &chain.input.id)?;
         }
-        if let Some(Parse::Export(parser)) = (chain.origin.open)(chain.path()) {
+        if let Some(Parse::Export(parser)) = chain.parser() {
             let stored =
                 context
                     .archive

@@ -53,7 +53,11 @@ fn plan_for(
 }
 
 fn parser(plan: &Stored) -> Box<dyn ExportParser> {
-    let Some(polylogue_sources::Parse::Export(parser)) = (plan.due.origin.open)(plan.path()) else {
+    let Some(polylogue_sources::Parse::Export(parser)) =
+        plan.due
+            .origin
+            .open_input(plan.path(), &plan.due.input.id, plan.due.chain, true)
+    else {
         panic!("native export parser missing")
     };
     parser
@@ -537,4 +541,45 @@ fn changed_executable_extends_the_committed_export_prefix_without_recounting() {
         home.count("SELECT sum(used+skipped+unreadable) AS n FROM parse_state"),
         4
     );
+}
+
+#[test]
+fn renamed_transcript_replays_the_same_deliveries_after_each_cut() {
+    let home = ClaudeHome::new();
+    let mut raw = Vec::new();
+    let mut push = |v| {
+        serde_json::to_writer(&mut raw, &v).unwrap();
+        raw.push(b'\n');
+    };
+    push(json!({"type":"file-history-snapshot","messageId":"u255","snapshot":{}}));
+    push(json!({"type":"ai-title","aiTitle":"Unresolved"}));
+    for n in 0..256 {
+        push(
+            json!({"type":"user","uuid":format!("u{n}"),"sessionId":if n==255 {"b"} else {"a"},"message":{"role":"user","content":"start"}}),
+        );
+    }
+    push(json!({"type":"file-history-snapshot","messageId":"u0","snapshot":{}}));
+    push(json!({"type":"ai-title","sessionId":"a","aiTitle":"Explicit"}));
+    let (engine, _lock, plan) = plan_for(&home, &raw, "renamed.jsonl", "claude-code");
+    fs::remove_file(plan.path()).unwrap();
+    let expected = collect(&engine, &plan);
+    assert_eq!(
+        expected
+            .iter()
+            .map(|p| p.output().messages.len())
+            .sum::<usize>(),
+        256
+    );
+    let mut delivered = Vec::new();
+    for cut in [1, 16, 128, 257, expected.len()] {
+        let mut reader = parser(&plan);
+        let mut scan = ExportScan::of(&plan.due, &plan.chain, &mut *reader, &engine.blobs).unwrap();
+        for n in 0..cut {
+            let item = scan.next(&mut *reader).unwrap().unwrap();
+            if n >= delivered.len() {
+                delivered.push(item.into_parse(&plan.due));
+            }
+        }
+        assert_eq!(delivered, &expected[..cut]);
+    }
 }

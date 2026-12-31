@@ -134,14 +134,16 @@ impl Repeating {
 /// A parent transcript can repeat a subagent response in progress
 /// records. Skip the message walk when only one chain states the child.
 fn response_parts(conn: &Connection, session_pk: i64) -> Result<HashMap<i64, Mark>> {
-    let (id, child): (String, bool) = conn
-        .prepare_cached(
-            "SELECT id, origin = 'claude-code' AND kind = 'subagent' FROM session WHERE pk = ?1",
-        )?
+    // The projected session kind is published after these marks. Use the
+    // current statements, including on the first write and during rebuild.
+    let (id, claude): (String, bool) = conn
+        .prepare_cached("SELECT id, origin = 'claude-code' FROM session WHERE pk = ?1")?
         .query_row([session_pk], |row| <(_, _)>::try_from(row))?;
-    if child
+    if claude
         && conn.exists(
-            "SELECT EXISTS(SELECT 1 FROM session_parse WHERE session_id=?1 LIMIT 1 OFFSET 1)",
+            "SELECT EXISTS(SELECT 1 FROM session_parse WHERE session_id=?1 LIMIT 1 OFFSET 1)
+               AND EXISTS(SELECT 1 FROM session_parse WHERE session_id=?1
+                          AND json_extract(session_json, '$.kind')='subagent')",
             [&id],
         )?
     {

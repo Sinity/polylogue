@@ -32,10 +32,23 @@ pub(crate) const COPIED_OUT_CHANGE: crate::origin::NarrowChange = crate::origin:
         ("summary", &fields::MESSAGE_FIELDS),
     ],
 };
+// Only the file reader accepts arbitrary export labels. The embedded
+// readers keep their own contracts. The index migration marks imported
+// chains for reparse before unchanged native chains can take this version.
+pub(crate) const FILE_PART: crate::origin::ParserPart =
+    crate::origin::ParserPart::new("claude-code", 16);
+pub(crate) const EXPORT_CHANGE: crate::origin::NarrowChange = crate::origin::NarrowChange {
+    part: FILE_PART,
+    from: &[15],
+    retry_unreadable: false,
+    prompt: None,
+    fields: &[],
+};
 pub const ORIGIN: &str = "claude-code";
 
 pub mod blocks;
 pub(crate) mod cloud_copy;
+mod export;
 mod fields;
 pub mod instructions;
 pub(crate) mod workflow_run;
@@ -80,9 +93,20 @@ pub fn open(path: &Path) -> Option<Parse> {
     File::from_path(path).map(|file| Parse::Lines(Box::new(ClaudeCode { file })))
 }
 
+/// Only a native directory layout gives the filename authority over
+/// records. A user can name a standalone export even `agent-anything`.
+pub(crate) fn open_import(path: &Path) -> Option<Parse> {
+    Some(match File::at(path, true)? {
+        File::Export { .. } => Parse::Export(Box::<export::Transcript>::default()),
+        file => Parse::Lines(Box::new(ClaudeCode { file })),
+    })
+}
+
 /// Which kind of file is being read, from its place in the directory tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum File {
+    /// A supplied filename is a label, never a session or copy target.
+    Export { owner: Option<String> },
     /// A session's own transcript. `stem` is the session ID the file name
     /// carries (an `.orphaned-…` suffix removed).
     Main { stem: String },
@@ -98,6 +122,10 @@ pub enum File {
 
 impl File {
     pub fn from_path(path: &Path) -> Option<Self> {
+        Self::at(path, false)
+    }
+
+    fn at(path: &Path, imported: bool) -> Option<Self> {
         if path.extension()? != "jsonl" {
             return None;
         }
@@ -126,6 +154,13 @@ impl File {
         if dir(0) == "subagents" || in_workflow {
             return None;
         }
+        let in_tree = path
+            .ancestors()
+            .skip(1)
+            .any(|p| p.file_name().is_some_and(|n| n == "projects"));
+        if imported && !in_tree {
+            return Some(Self::Export { owner: None });
+        }
         if agent {
             // The older layout kept subagent transcripts beside the session.
             return Some(Self::Subagent {
@@ -138,10 +173,6 @@ impl File {
         // of the same session, and any other file there is not a
         // transcript. An exported file brought in by `import` can sit
         // anywhere.
-        let in_tree = path
-            .ancestors()
-            .skip(1)
-            .any(|p| p.file_name().is_some_and(|n| n == "projects"));
         if in_tree && dir(1) != "projects" && dir(0) != stem {
             return None;
         }
@@ -386,7 +417,7 @@ impl ClaudeCode {
                 kind: SessionKind::Main,
                 sidechain_start: false,
             },
-            File::Main { .. } | File::Retrieved { .. } => {
+            File::Main { .. } | File::Export { .. } | File::Retrieved { .. } => {
                 let base = self.main_session(v).unwrap_or_default().into_owned();
                 if v.bool("isSidechain") == Some(true) {
                     let uuid = v
@@ -422,6 +453,7 @@ impl ClaudeCode {
     fn local_session<'a>(&'a self, v: &'a Json) -> Option<&'a str> {
         v.text("sessionId").or(match &self.file {
             File::Main { stem } | File::Subagent { stem } => Some(stem.as_str()),
+            File::Export { owner } => owner.as_deref(),
             File::Journal { .. } | File::Retrieved { .. } => None,
         })
     }
@@ -571,7 +603,9 @@ impl ClaudeCode {
             File::Main { stem } => (stem.into(), SessionKind::Main),
             File::Journal { session, .. } => (session.into(), SessionKind::Main),
             File::Subagent { stem } => (stem.into(), agent_kind(stem)),
-            File::Retrieved { .. } => (self.main_session(v)?, SessionKind::Main),
+            File::Export { .. } | File::Retrieved { .. } => {
+                (self.main_session(v)?, SessionKind::Main)
+            }
         };
         let id = session_id(&native)?;
         let mut s = Session::new(id.clone(), kind);
@@ -650,14 +684,14 @@ impl ClaudeCode {
             Some(_) => self.session(parser_state, v, record_session, out),
             None => self.own_session(v, out),
         };
-        let Some(session) = session else {
+        if session.is_none() && !matches!(self.file, File::Export { .. }) {
             return RecordOutcome::unreadable("session ID is empty");
-        };
+        }
         out.push_event(Event {
-            after: parser_state.last.clone(),
+            after: session.as_ref().and(parser_state.last.clone()),
             range: Some(record.range()),
             ..Event::new(
-                Some(session),
+                session,
                 kind.to_owned(),
                 v.get("timestamp").and_then(time::rfc3339),
                 context_boundary(kind, v),
