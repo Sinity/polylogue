@@ -20,6 +20,12 @@ pub(super) struct Transcript {
 }
 
 impl ExportParser for Transcript {
+    // When a later fragment extends a response it keeps the first
+    // fragment's offset, even across intervening deliveries.
+    fn ordered_by_source_offset(&self) -> bool {
+        true
+    }
+
     fn scan(
         &mut self,
         _: &str,

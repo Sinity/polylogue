@@ -208,6 +208,12 @@ pub enum Header {
 
 /// Splits an export into records, then parses each in staged order.
 pub trait ExportParser: Send {
+    /// A transcript's original byte ranges already encode reading order.
+    /// Other exports use the order established by the scan.
+    fn ordered_by_source_offset(&self) -> bool {
+        false
+    }
+
     fn scan(
         &mut self,
         input: &str,
