@@ -521,3 +521,30 @@ fn a_common_tool_over_a_short_period_leaves_its_history_alone() {
         }],
     );
 }
+
+/// Only one annotation changed since the cursor. The other sessions
+/// should cost no more than looking up its target by ID.
+#[test]
+fn moved_session_checks_seek_changed_keys() {
+    let measure = |size| {
+        let mut fixture = WriterArchive::new();
+        fixture.write_many(many_sessions("/synthetic", size, 1, 0, LAST));
+        fixture.note("hidden", None, None, "session:test:many-0");
+        let pool = fixture.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let (keys, steps) = crate::fixture::steps(reader.conn().unwrap(), |_| {
+            reader.changed_session_keys(i64::MAX, 0).unwrap()
+        });
+        assert_eq!(keys.len(), 1);
+        assert!(
+            reader
+                .changed_session_keys(i64::MAX, i64::MAX)
+                .unwrap()
+                .is_empty()
+        );
+        steps
+    };
+    let small = measure(16);
+    let large = measure(512);
+    assert!(large < small + 256, "{small} -> {large}");
+}
