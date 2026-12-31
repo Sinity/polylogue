@@ -244,8 +244,8 @@ fn readme_examples_run_against_morrow() {
 
 /// The session IDs in a printed list, in row order.
 fn listed_ids(list: &str) -> Vec<&str> {
-    list.lines()
-        .filter_map(|line| line.strip_prefix('@')?.split_whitespace().nth(1))
+    list.split_whitespace()
+        .filter_map(|field| field.strip_prefix("id="))
         .collect()
 }
 
