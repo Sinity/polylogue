@@ -148,7 +148,7 @@ impl Request {
             wall_us: wall.as_micros() as u64,
             cpu_us,
             parts_us,
-            sqlite_steps: timed.map(|(limit, _)| limit.sqlite_steps()),
+            sqlite_steps: timed.map(|(limit, _)| limit.statement_steps()),
             busy_us: timed.map(|(limit, _)| limit.busy_time().as_micros() as u64),
             intervals_us: timed
                 .map(|(limit, _)| {
