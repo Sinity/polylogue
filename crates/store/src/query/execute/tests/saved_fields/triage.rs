@@ -508,11 +508,12 @@ fn interrupted_comparisons_reuse_only_finished_pending_members() {
     let (direct, full) = read(&Cache::default());
     assert_eq!(*direct, std::collections::HashSet::from([last]));
     {
-        let reader = pool.reader().unwrap();
-        let conn = reader.conn().unwrap();
+        let mut reader = pool.reader().unwrap();
+        let scope = reader.scope_token();
+        let conn = reader.conn_mut().unwrap();
         conn.progress_handler(i32::try_from(full * 3 / 4).unwrap(), Some(|| true))
             .unwrap();
-        let result = cache.compare(conn, &reader.scope_token());
+        let result = cache.compare(conn, &scope);
         conn.progress_handler(0, None::<fn() -> bool>).unwrap();
         assert!(result.is_err());
     }

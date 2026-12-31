@@ -278,8 +278,8 @@ fn absolute_deadline_stops_a_sqlite_busy_wait() {
         Default::default(),
     );
     let result: Result<i64> = limit.scope(|| {
-        let reader = Connection::open(&database)?;
-        limit.install(&reader)?;
+        let mut reader = Connection::open(&database)?;
+        limit.install(&mut reader)?;
         Ok(reader.query_row("SELECT value FROM sample", [], |row| row.get(0))?)
     });
     assert!(matches!(result, Err(StoreError::ReadDeadlineExceeded)));
@@ -370,11 +370,11 @@ fn work_within_steps_is_deferred_past_its_allowance_and_whole_without_a_deadline
 
 #[test]
 fn short_cached_statements_charge_only_their_own_request() {
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
-    let run = |times| {
+    let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+    let mut run = |times| {
         let limit = ReadLimit::without_deadline(Default::default()).with_statement_costs();
         limit.scope(|| {
-            limit.install(&conn).unwrap();
+            limit.install(&mut conn).unwrap();
             for _ in 0..times {
                 let mut statement = conn.prepare_cached("SELECT 42").unwrap();
                 assert_eq!(
@@ -397,10 +397,10 @@ fn reserved_read_reports_work_without_spending_the_reply_deadline() {
     let start = Instant::now();
     parent.record_timeline();
     let child = parent.child_until(Instant::now() + Duration::from_secs(10));
-    let conn = Connection::open_in_memory().unwrap();
+    let mut conn = Connection::open_in_memory().unwrap();
     child.scope(|| {
         ReadLimit::set_stage("brief details");
-        child.install(&conn).unwrap();
+        child.install(&mut conn).unwrap();
         let sum: i64 = conn.query_row(
             "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<10000) SELECT sum(x) FROM n",
             [],
@@ -448,10 +448,10 @@ fn a_part_that_runs_out_of_its_time_leaves_the_request_its_own() {
 
 #[test]
 fn active_capture_limits_texts_and_bytes_but_keeps_counting_known_queries() {
-    let conn = Connection::open_in_memory().unwrap();
+    let mut conn = Connection::open_in_memory().unwrap();
     let limit = ReadLimit::tracing(true, || ReadLimit::without_deadline(Default::default()));
     limit.scope(|| {
-        limit.install(&conn).unwrap();
+        limit.install(&mut conn).unwrap();
         let run = |sql: &str| {
             assert_eq!(
                 conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap(),

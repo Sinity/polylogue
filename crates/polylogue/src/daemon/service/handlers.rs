@@ -104,7 +104,7 @@ impl Operation for Sql {
         Ok(Policy::READ)
     }
     fn run(arguments: Self::Arguments, call: &Call<'_>) -> Result<Answer<Self::Reply>, Failure> {
-        let reader = call.reader()?;
+        let mut reader = call.reader()?;
         Ok(
             // Compiled under a read-only authorizer: a statement that writes,
             // creates temporary objects, attaches databases or sets pragmas is

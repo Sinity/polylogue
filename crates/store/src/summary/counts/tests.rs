@@ -414,7 +414,7 @@ fn recomputing_counts_reuses_queries_and_binds_each_session() {
         fixture.session_pk("codex:first"),
         fixture.session_pk("codex:second"),
     );
-    let connection = crate::archive::open_write(&fixture.archive.index_db(), 64).unwrap();
+    let mut connection = crate::archive::open_write(&fixture.archive.index_db(), 64).unwrap();
     connection.flush_prepared_statement_cache();
     let preparations = Arc::new(AtomicU64::new(0));
     let observed = preparations.clone();

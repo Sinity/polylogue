@@ -1,7 +1,7 @@
-//! BM25 over distinct live tool outputs. In bundled SQLite 3.53.2,
-//! contentless-delete removes postings but leaves the deleted documents
-//! in BM25's row and token totals. Use the live totals committed with
-//! the postings and SQLite's own phrase counts and document lengths.
+//! BM25 over distinct live tool outputs. Contentless-delete indexes made
+//! by SQLite 3.53 retain deleted row and token totals even after opening
+//! and optimizing in 3.55. Use the live totals committed with the postings
+//! and SQLite’s own phrase counts and document lengths.
 #![allow(unsafe_code)]
 
 use crate::{Result, StoreError};

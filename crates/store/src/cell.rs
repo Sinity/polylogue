@@ -2,7 +2,7 @@
 //! kept in maps by their key. The order is SQLite's own: NULL, numbers,
 //! texts by their bytes, blobs.
 
-use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
+use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ValueRef};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Cell {
@@ -13,13 +13,14 @@ pub(crate) enum Cell {
 }
 
 impl ToSql for Cell {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok(ToSqlOutput::Borrowed(match self {
+    fn to_sql(&self, out: rusqlite::types::Assign) -> rusqlite::Result<()> {
+        match self {
             Self::Null => ValueRef::Null,
             Self::Integer(value) => ValueRef::Integer(*value),
             Self::Text(value) => ValueRef::Text(value.as_bytes()),
             Self::Blob(value) => ValueRef::Blob(value),
-        }))
+        }
+        .to_sql(out)
     }
 }
 

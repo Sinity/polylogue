@@ -29,7 +29,7 @@ use polylogue_model::read::{
     EntryKey, IndexEntry, ItemCounts, MessagePlace, entry_classes, event_entry, message_entries,
 };
 use polylogue_model::{Message, MessageId, PromptKind, Role, SessionId, Timestamp, Usage};
-use rusqlite::types::{Null, ToSqlOutput};
+use rusqlite::ToSql;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, VecDeque};
 use std::io::Write as _;
@@ -201,15 +201,15 @@ fn insert_lines(tx: &Connection, session_pk: i64, lines: &[Line]) -> Result<()> 
     for chunk in lines.chunks(ROWS_PER_INSERT) {
         rows.extend(chunk.iter().map(|line| {
             [
-                ToSqlOutput::from(session_pk),
-                ToSqlOutput::from(line.seq),
-                line.unit.as_deref().map_or(Null.into(), Into::into),
-                line.message_pk.map_or(Null.into(), Into::into),
-                line.event_pk.map_or(Null.into(), Into::into),
-                line.entry.as_slice().into(),
-                line.class.into(),
-                line.call_id.as_deref().map_or(Null.into(), Into::into),
-                line.counts.as_deref().map_or(Null.into(), Into::into),
+                &session_pk as &dyn ToSql,
+                &line.seq,
+                &line.unit,
+                &line.message_pk,
+                &line.event_pk,
+                &line.entry,
+                &line.class,
+                &line.call_id,
+                &line.counts,
             ]
         }));
         insert_rows(

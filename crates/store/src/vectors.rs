@@ -392,7 +392,7 @@ impl Vectors {
         let _lease = writable.then(|| owner.write_lease()).transpose()?;
         // Main is `:memory:` and the file is attached as `vectors`, as on
         // every connection that names an archive table.
-        let conn = Connection::open_with_flags(
+        let mut conn = Connection::open_with_flags(
             ":memory:",
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
                 | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
@@ -412,7 +412,7 @@ impl Vectors {
             crate::activity::trace_statements(&conn, crate::activity::Connection::Reader);
             crate::source::attach(&conn, paths, &[crate::source::ArchiveSchema::Vectors])?;
             if let Some(limit) = limit {
-                limit.install(&conn)?;
+                limit.install(&mut conn)?;
             }
         }
         conn.pragma_update(Some("vectors"), "cache_size", -cache_kib)?;

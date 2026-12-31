@@ -1481,7 +1481,7 @@ impl WriterThread {
             return;
         }
         if let Err(error) = crate::archive::restart_full_log(
-            &self.conn,
+            &mut self.conn,
             self.schema.name(),
             &self.schema.path(&self.shared.location.paths),
             limit,

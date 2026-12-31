@@ -36,6 +36,36 @@ fn index(texts: &[String], removed: &[String]) -> Connection {
 }
 
 #[test]
+fn nested_output_alternatives_count_every_matching_phrase() {
+    let texts = [
+        "Łódź ΟΔΟΣ delta naïve".into(),
+        "e\u{301}tude delta ΟΔΟΣ delta".into(),
+        "amber amber amber amber".into(),
+        "amber étude x y".into(),
+    ];
+    for removed in [vec![], vec!["amber".into()]] {
+        let conn = index(&texts, &removed);
+        // All four live outputs have equal length. Each matched word
+        // occurs in two, so all IDFs floor to 1e-6.
+        // Two delta hits contribute 1.375, étude contributes one more.
+        let flat = ranked(&conn, r#""delta" AND "étude""#, None);
+        assert_eq!(flat, [(2, -2.375e-6)]);
+        for other in ["zzz", "Lódź naïve"] {
+            let nested = format!(r#""amber" OR ("delta" AND ("étude" OR "{other}"))"#);
+            let result = ranked(&conn, &nested, None);
+            // Dropping étude would let four repetitions of amber win
+            // the excerpt instead of the two delta hits and étude.
+            assert_eq!(
+                result.first(),
+                flat.first(),
+                "{} {nested} {removed:?}",
+                rusqlite::version()
+            );
+        }
+    }
+}
+
+#[test]
 fn publishing_mixed_output_changes_counts_only_the_final_entries() {
     let conn = index(&["amber birch".into(), "cedar".into()], &[]);
     let file = crate::search::files::OUTPUT;

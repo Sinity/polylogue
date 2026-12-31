@@ -315,9 +315,9 @@ fn document_spans_share_original_body_offsets_without_loading_structured_results
         1,
     );
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
-    let reader = pool.reader().unwrap();
+    let mut reader = pool.reader().unwrap();
     reader
-        .conn()
+        .conn_mut()
         .unwrap()
         .authorizer(Some(|context: AuthContext<'_>| {
             if matches!(

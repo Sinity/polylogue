@@ -124,11 +124,11 @@ fn storage_code(error: &StoreError) -> Option<c_int> {
     match error {
         StoreError::Sqlite(rusqlite::Error::SqliteFailure(failure, _))
             if matches!(
-                failure.extended_code & 0xff,
+                failure.extended_code.get() & 0xff,
                 ffi::SQLITE_FULL | ffi::SQLITE_IOERR
             ) =>
         {
-            Some(failure.extended_code)
+            Some(failure.extended_code.get())
         }
         _ => None,
     }

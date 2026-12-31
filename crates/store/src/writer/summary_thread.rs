@@ -456,7 +456,7 @@ impl Worker {
 
     fn open(&mut self) -> Result<()> {
         if self.conn.is_none() {
-            let conn = self
+            let mut conn = self
                 .queue
                 .location
                 .open_index_connection(&self.files.path)?;

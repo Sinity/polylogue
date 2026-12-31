@@ -244,7 +244,7 @@ impl ExtentRow {
 /// A read-only handle with `inputs.db` attached as `inputs`, under the
 /// reading request's limit when there is one.
 pub(super) fn open(catalog: &Path) -> Result<Connection> {
-    let conn = Connection::open_with_flags(
+    let mut conn = Connection::open_with_flags(
         ":memory:",
         OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
@@ -255,7 +255,7 @@ pub(super) fn open(catalog: &Path) -> Result<Connection> {
     conn.execute_batch(&format!(
         "PRAGMA inputs.cache_size=-{CATALOG_CACHE_KIB}; PRAGMA mmap_size=0"
     ))?;
-    ReadLimit::observe_current(&conn)?;
+    ReadLimit::observe_current(&mut conn)?;
     Ok(conn)
 }
 

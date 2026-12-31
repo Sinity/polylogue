@@ -372,7 +372,7 @@ fn busy(attempt: i32) -> bool {
     });
     true
 }
-pub(crate) fn busy_timeout(conn: &Connection, limit: Duration) -> rusqlite::Result<()> {
+pub(crate) fn busy_timeout(conn: &mut Connection, limit: Duration) -> rusqlite::Result<()> {
     if WRITER.get().is_none() {
         return conn.busy_timeout(limit);
     }

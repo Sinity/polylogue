@@ -181,9 +181,9 @@ fn metadata_and_collapsed_view_skip_remote_output_and_data() {
     .unwrap();
     drop(conn);
     let pool = ReadPool::open(&archive.archive).unwrap();
-    let reader = pool.reader().unwrap();
+    let mut reader = pool.reader().unwrap();
     reader
-        .conn()
+        .conn_mut()
         .unwrap()
         .authorizer(Some(|context: AuthContext<'_>| {
             if matches!(
@@ -237,7 +237,7 @@ fn metadata_and_collapsed_view_skip_remote_output_and_data() {
     ));
     assert!(reader.message_tool_pair(&call.id, 0).is_err());
     reader
-        .conn()
+        .conn_mut()
         .unwrap()
         .authorizer(Some(|context: AuthContext<'_>| {
             if matches!(
@@ -500,7 +500,28 @@ fn a_result_gets_the_calls_visibility_without_counting_earlier_messages() {
         messages.extend([call.clone(), result.clone()]);
         archive.write("s", messages);
         let pool = ReadPool::open(&archive.archive).unwrap();
-        let reader = pool.reader().unwrap();
+        let mut reader = pool.reader().unwrap();
+        let deny = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let selected = deny.clone();
+        reader
+            .conn_mut()
+            .unwrap()
+            .authorizer(Some(move |context: AuthContext<'_>| {
+                if selected.load(std::sync::atomic::Ordering::Relaxed)
+                    && matches!(
+                        context.action,
+                        AuthAction::Read {
+                            table_name: "tool_call",
+                            ..
+                        }
+                    )
+                {
+                    Authorization::Deny
+                } else {
+                    Authorization::Allow
+                }
+            }))
+            .unwrap();
         let (sources, cost) = steps(reader.conn().unwrap(), |_| {
             reader.select_tool_pair(&result.id, 0).unwrap().unwrap()
         });
@@ -509,23 +530,8 @@ fn a_result_gets_the_calls_visibility_without_counting_earlier_messages() {
         assert_eq!(kind, Some(PromptKind::Harness));
         assert_eq!(source.message.as_ref(), Some(&call.id));
         // Once selected, neither pagination nor rendering reopens the relation.
-        reader
-            .conn()
-            .unwrap()
-            .authorizer(Some(|context: AuthContext<'_>| {
-                if matches!(
-                    context.action,
-                    AuthAction::Read {
-                        table_name: "tool_call",
-                        ..
-                    }
-                ) {
-                    Authorization::Deny
-                } else {
-                    Authorization::Allow
-                }
-            }))
-            .unwrap();
+        deny.store(true, std::sync::atomic::Ordering::Relaxed);
+        reader.conn().unwrap().flush_prepared_statement_cache();
         assert!(reader.select_tool_pair(&result.id, 0).is_err());
         assert_eq!(sources.result_shape().unwrap(), Some((false, 0)));
         assert_eq!(sources.read(PairDetail::Full).unwrap().call.source, source);

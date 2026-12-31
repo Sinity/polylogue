@@ -16,26 +16,35 @@ use crate::Result;
 use crate::archive::{Archive, open_write};
 use rusqlite::Connection;
 use std::borrow::Borrow;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Runs `work` and counts the SQLite virtual machine steps `conn` takes for
 /// it, to bound how work grows with stored rows. Unlike time, steps do not
 /// depend on the machine or its load. A reader's
 /// [`sqlite_steps`](crate::read::limit::ReadLimit::sqlite_steps) counts in
 /// thousands, too coarse for a lookup.
+#[allow(unsafe_code)]
 pub fn steps<C: Borrow<Connection>, T>(mut conn: C, work: impl FnOnce(&mut C) -> T) -> (T, u64) {
-    let steps = Arc::new(AtomicU64::new(0));
-    let counted = Arc::clone(&steps);
-    let count = move || {
-        counted.fetch_add(1, Ordering::Relaxed);
-        false
-    };
-    conn.borrow().progress_handler(1, Some(count)).unwrap();
+    use rusqlite::ffi;
+    use std::cell::Cell;
+    thread_local! { static STEPS: Cell<u64> = const { Cell::new(0) }; }
+    unsafe extern "C" fn count(_: *mut std::ffi::c_void) -> std::ffi::c_int {
+        STEPS.set(STEPS.get().saturating_add(1));
+        0
+    }
+    STEPS.set(0);
+    // SAFETY: the fixture borrows the open SQLite handle only for each
+    // registration call. The static callback holds no reference to the
+    // connection or measurement, even if a test panics. SQLite runs it
+    // synchronously on the thread executing the measured statements.
+    unsafe {
+        ffi::sqlite3_progress_handler(conn.borrow().handle(), 1, Some(count), std::ptr::null_mut());
+    }
     let value = work(&mut conn);
-    let conn: &Connection = conn.borrow();
-    conn.progress_handler(0, None::<fn() -> bool>).unwrap();
-    (value, steps.load(Ordering::Relaxed))
+    // SAFETY: the same open-handle requirement applies when removing it.
+    unsafe {
+        ffi::sqlite3_progress_handler(conn.borrow().handle(), 0, None, std::ptr::null_mut());
+    }
+    (value, STEPS.get())
 }
 
 /// Every session whose summaries are current has the figures that computing

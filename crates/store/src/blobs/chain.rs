@@ -131,11 +131,11 @@ impl crate::Archive {
             limit.bind_scope(scope.clone())?;
         }
         let catalog = self.paths.inputs_db();
-        let conn = crate::timing::time(crate::timing::TimedStage::BlobCatalog, || {
+        let mut conn = crate::timing::time(crate::timing::TimedStage::BlobCatalog, || {
             extents::open(&catalog)
         })?;
         let read_scope = scope.clone();
-        crate::cancellation::interrupt_on(&conn, move || {
+        crate::cancellation::interrupt_on(&mut conn, move || {
             stop.check()?;
             read_scope.check()?;
             limit

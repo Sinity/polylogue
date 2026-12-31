@@ -102,7 +102,7 @@ fn digest(bytes: &[u8]) -> String {
 /// The schema of the index at `path` and how many rows its tables hold.
 fn index(path: &Path) -> Result<(Value, Value), String> {
     let error = |e: rusqlite::Error| format!("reading the measured index: {e}");
-    let conn =
+    let mut conn =
         Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(error)?;
     let mut statement = conn
         .prepare("SELECT type, name, coalesce(sql, '') FROM sqlite_schema ORDER BY name")
@@ -111,6 +111,7 @@ fn index(path: &Path) -> Result<(Value, Value), String> {
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
         .and_then(Iterator::collect)
         .map_err(error)?;
+    drop(statement);
     let digests: BTreeMap<&str, String> = objects
         .iter()
         .map(|(_, name, sql)| (name.as_str(), digest(sql.as_bytes())))

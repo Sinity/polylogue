@@ -349,7 +349,7 @@ pub(crate) static HOLD_INDEX_SIZE: std::sync::atomic::AtomicBool =
 /// Opens one index for writing, with the archive files attached read-only,
 /// and its page cache sized for whether it fills from empty.
 fn open_index_writer(archive: &Archive, files: &IndexFiles) -> Result<(Connection, u64)> {
-    let index = archive
+    let mut index = archive
         .open_index_writer_at(files, crate::memory::mib(crate::memory::INDEX_WRITER_CACHE))?;
     let cache = crate::memory::size_index_writer(&index)?;
     #[cfg(test)]
@@ -364,9 +364,9 @@ fn open_index_writer(archive: &Archive, files: &IndexFiles) -> Result<(Connectio
     // The log is copied between two batches
     // ([`IndexWriterThread::copy_index_log`]).
     index.pragma_update(None, "wal_autocheckpoint", 0)?;
-    crate::archive::count_log_frames(&index);
+    crate::archive::count_log_frames(&mut index)?;
     attach_archive(&index, archive)?;
-    crate::activity::statements::busy_timeout(&index, crate::archive::BUSY_TIMEOUT)?;
+    crate::activity::statements::busy_timeout(&mut index, crate::archive::BUSY_TIMEOUT)?;
     Ok((index, cache))
 }
 
@@ -1519,7 +1519,7 @@ impl IndexWriterThread {
         } else if crate::archive::log_bytes(1) != done.log {
             Some(log_copy::Kept::Written)
         } else {
-            match log_copy::truncate_copied(&self.index) {
+            match log_copy::truncate_copied(&mut self.index) {
                 Ok(true) => {
                     // The WAL hook runs on commit, not on truncation.
                     log = 0;
@@ -1890,23 +1890,25 @@ impl IndexWriterThread {
         if self.stop.is_cancelled() {
             return;
         }
-        let index = &self.index;
+        let index = &mut self.index;
         let wait = std::time::Duration::from_millis(100);
         // Observed at once: the connection keeps only its last error number.
-        let checkpoint = |file: &str, schema: &str, path: &std::path::Path| {
-            let step = format!("checkpoint of the {file} log");
-            let result = crate::archive::restart_full_log(index, schema, path, limit, wait);
-            if let Err(error) = &result {
-                crate::write_failure::observe(index, INDEX_WRITER, &step, error);
-            }
-            (step, result)
-        };
-        let mut results = vec![checkpoint("index", "main", &self.files.path)];
+        let checkpoint =
+            |index: &mut Connection, file: &str, schema: &str, path: &std::path::Path| {
+                let step = format!("checkpoint of the {file} log");
+                let result = crate::archive::restart_full_log(index, schema, path, limit, wait);
+                if let Err(error) = &result {
+                    crate::write_failure::observe(index, INDEX_WRITER, &step, error);
+                }
+                (step, result)
+            };
+        let mut results = vec![checkpoint(index, "index", "main", &self.files.path)];
         if !self.stop.is_cancelled()
             && crate::search::files::attached(index).unwrap_or(false)
             && let Ok(Some(path)) = crate::search::files::output_path(index)
         {
             results.push(checkpoint(
+                index,
                 "search file",
                 crate::search::files::OUTPUT,
                 &path,

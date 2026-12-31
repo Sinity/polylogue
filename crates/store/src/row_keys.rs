@@ -206,7 +206,7 @@ fn with_all<T>(work: impl FnOnce(&mut HashMap<(String, Keyed), Unmerged>) -> T) 
 /// Makes `conn`, a connection that writes an index, tell when it inserts a
 /// row under a number the rows held in memory already passed. A row number
 /// from a rolled-back transaction can be reused and must be read again.
-pub(crate) fn watch_inserts(conn: &Connection) -> rusqlite::Result<()> {
+pub(crate) fn watch_inserts(conn: &mut Connection) -> rusqlite::Result<()> {
     let Some(path) = conn.path().filter(|path| !path.is_empty()) else {
         return Ok(());
     };

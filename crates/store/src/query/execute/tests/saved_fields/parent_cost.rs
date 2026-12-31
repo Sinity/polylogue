@@ -329,12 +329,12 @@ fn a_deadline_in_the_parent_walk_interrupts_the_calling_query() {
         vec![response("test:c", "test:own", 7)],
     );
     let pool = f.reads().unwrap();
-    let reader = pool.reader().unwrap();
+    let mut reader = pool.reader().unwrap();
     let sql = format!(
         "SELECT {} AS cost FROM session s WHERE s.id='test:c'",
         crate::session_sql::cost_with_parents("s")
     );
-    crate::cancellation::interrupt_on(reader.conn().unwrap(), || {
+    crate::cancellation::interrupt_on(reader.conn_mut().unwrap(), || {
         Err(StoreError::ReadDeadlineExceeded)
     })
     .unwrap();

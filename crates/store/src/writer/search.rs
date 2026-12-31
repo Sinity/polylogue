@@ -448,10 +448,10 @@ impl Worker {
             }
             self.opened = None;
         }
-        let index = self.queue.location.open_index_connection(&self.index_db)?;
+        let mut index = self.queue.location.open_index_connection(&self.index_db)?;
         index.pragma_update(None, "cache_size", -(self.cache_mib * 1024))?;
         let stop = self.stop.clone();
-        crate::cancellation::interrupt_on(&index, move || stop.check())?;
+        crate::cancellation::interrupt_on(&mut index, move || stop.check())?;
         let snapshot = index.unchecked_transaction()?;
         self.set = crate::search::files::named(&snapshot)?
             .ok_or_else(|| StoreError::internal("the index names no search set"))?;
@@ -466,13 +466,13 @@ impl Worker {
         let path = crate::search::files::output_path(&index)?
             .ok_or_else(|| StoreError::internal("the index names no full-text file on disk"))?;
         snapshot.finish()?;
-        let file = crate::archive::open_write(&path, self.cache_mib)?;
+        let mut file = crate::archive::open_write(&path, self.cache_mib)?;
         file.busy_timeout(crate::archive::BUSY_TIMEOUT)?;
         // This thread copies its file's log itself, between two of its
         // transactions ([`crate::archive::copy_and_truncate_log`]).
         file.pragma_update(None, "wal_autocheckpoint", 0)?;
         let page: u64 = file.query_row("PRAGMA main.page_size", [], |row| row.get(0))?;
-        crate::archive::count_log_frames(&file);
+        crate::archive::count_log_frames(&mut file)?;
         self.opened = Some((index, Target::Output(file, page)));
         Ok(())
     }
@@ -609,7 +609,7 @@ impl Worker {
         through: SearchKey,
         kind: &str,
     ) -> Result<Option<(SearchKey, crate::text_rows::WrittenEntries)>> {
-        let Some((index, Target::Output(file, page))) = self.opened.as_ref() else {
+        let Some((index, Target::Output(file, page))) = self.opened.as_mut() else {
             return Err(StoreError::internal("a search file was not opened"));
         };
         let entries = crate::text_rows::pending_entries(

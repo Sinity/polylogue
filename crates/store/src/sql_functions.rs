@@ -116,7 +116,7 @@ pub(crate) fn register_index(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 #[allow(unsafe_code)]
-fn composed_keys(ctx: &Context<'_>) -> rusqlite::Result<Option<String>> {
+fn composed_keys(ctx: &mut Context<'_>) -> rusqlite::Result<Option<String>> {
     let pk = ctx.get(0)?;
     let id: String = ctx.get(1)?;
     // SAFETY: only synchronous reads on the calling thread, confined to
@@ -134,7 +134,7 @@ fn composed_keys(ctx: &Context<'_>) -> rusqlite::Result<Option<String>> {
 
 /// Keep the provider's entry keys, even when two slots have the same
 /// bytes. A cache key alone cannot attest to the bytes of a known paste.
-fn pastes(ctx: &Context<'_>) -> rusqlite::Result<Option<String>> {
+fn pastes(ctx: &mut Context<'_>) -> rusqlite::Result<Option<String>> {
     let Some(data) = ctx.get::<Option<String>>(0)? else {
         return Ok(None);
     };
@@ -162,7 +162,7 @@ fn pastes(ctx: &Context<'_>) -> rusqlite::Result<Option<String>> {
 }
 
 #[allow(unsafe_code)]
-fn drift(ctx: &Context<'_>) -> rusqlite::Result<String> {
+fn drift(ctx: &mut Context<'_>) -> rusqlite::Result<String> {
     // SAFETY: only synchronous SELECTs on the calling thread, confined to
     // this callback so the report reads the query's pinned transaction.
     let conn = unsafe { ctx.get_connection()? };

@@ -67,7 +67,7 @@ fn selections_and_donors_must_belong_to_the_displayed_message_at_commit() {
         let error = tx.commit().unwrap_err();
         assert!(
             matches!(&error, rusqlite::Error::SqliteFailure(code, _)
-                if code.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY),
+                if code.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY),
             "{invalid}: {error}"
         );
     }

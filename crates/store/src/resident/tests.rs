@@ -83,11 +83,12 @@ fn only_demanded_groups_are_used_by_another_reader() {
     thread_local! { static GROUP_READS: Cell<usize> = const { Cell::new(0) }; }
     let (fixture, session) = archive_with(1);
     let reads = fixture.reads().unwrap();
-    let read = |reader: &Reader<'_>| {
-        GROUP_READS.set(0);
-        reader.conn().unwrap().trace_v2(
+    let read =
+        |reader: &mut Reader<'_>| {
+            GROUP_READS.set(0);
+            reader.conn_mut().unwrap().trace_v2(
             TraceEventCodes::SQLITE_TRACE_STMT,
-            Some(|event| {
+            Some(|event: TraceEvent<'_>| {
                 if let TraceEvent::Stmt(statement, _) = event
                     && statement.sql()
                         == "SELECT pl_group_body(body,at,length) FROM content_group WHERE id=?1"
@@ -95,29 +96,30 @@ fn only_demanded_groups_are_used_by_another_reader() {
                     GROUP_READS.set(GROUP_READS.get() + 1);
                 }
             }),
-        );
-        let messages = reader.messages(&session, false).unwrap();
-        reader
-            .conn()
-            .unwrap()
-            .trace_v2(TraceEventCodes::empty(), None);
-        (messages, GROUP_READS.get())
-    };
+        ).unwrap();
+            let messages = reader.messages(&session, false).unwrap();
+            reader
+                .conn_mut()
+                .unwrap()
+                .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+                .unwrap();
+            (messages, GROUP_READS.get())
+        };
     let view = reads
         .reader()
         .unwrap()
         .set_resident_budget(64 << 20)
         .unwrap();
     assert_eq!(view.summary().unwrap().groups, 0);
-    let (cold, loads) = read(&reads.reader().unwrap());
+    let (cold, loads) = read(&mut reads.reader().unwrap());
     assert_eq!(cold.len(), 1);
     assert!(loads > 0);
-    let (warm, loads) = read(&reads.reader().unwrap());
+    let (warm, loads) = read(&mut reads.reader().unwrap());
     assert_eq!(warm, cold);
     assert_eq!(loads, 0);
     reads.reader().unwrap().set_resident_budget(0).unwrap();
     assert_eq!(view.summary().unwrap().group_bytes, 0);
-    let (uncached, loads) = read(&reads.reader().unwrap());
+    let (uncached, loads) = read(&mut reads.reader().unwrap());
     assert_eq!(uncached, cold);
     assert!(loads > 0);
 }

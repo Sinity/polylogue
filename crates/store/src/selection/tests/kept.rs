@@ -575,32 +575,16 @@ fn a_late_page_of_a_saved_result_costs_as_much_as_the_first() {
     assert_eq!(every.len(), 3000);
     assert_eq!(every[2001].values, json!({"id": "test:row-02001"}));
     let steps = |from: crate::read::VisitFrom<&OrderPosition>| {
-        let counted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counter = std::sync::Arc::clone(&counted);
-        reader
-            .conn()
-            .unwrap()
-            .progress_handler(
-                10,
-                Some(move || {
-                    counter.fetch_add(10, std::sync::atomic::Ordering::Relaxed);
-                    false
-                }),
-            )
-            .unwrap();
-        let mut first = None;
-        reader
-            .visit_selection::<StoreError>(&prepared, from, |row| {
-                first = Some(row.values);
-                Ok(ControlFlow::Break(()))
-            })
-            .unwrap();
-        reader
-            .conn()
-            .unwrap()
-            .progress_handler(0, None::<fn() -> bool>)
-            .unwrap();
-        (first, counted.load(std::sync::atomic::Ordering::Relaxed))
+        crate::fixture::steps(reader.conn().unwrap(), |_| {
+            let mut first = None;
+            reader
+                .visit_selection::<StoreError>(&prepared, from, |row| {
+                    first = Some(row.values);
+                    Ok(ControlFlow::Break(()))
+                })
+                .unwrap();
+            first
+        })
     };
     let (page_one, early) = steps(crate::read::VisitFrom::First);
     let (late_page, late) = steps(crate::read::VisitFrom::After(&every[2000].position));

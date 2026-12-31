@@ -46,7 +46,11 @@ fn each_view_keeps_its_columns() {
         ),
     ] {
         let stmt = conn.prepare(&format!("SELECT * FROM {view}")).unwrap();
-        assert_eq!(stmt.column_names().join(" "), columns, "{view}");
+        assert_eq!(
+            stmt.column_names().collect::<Vec<_>>().join(" "),
+            columns,
+            "{view}"
+        );
     }
 }
 

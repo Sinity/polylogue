@@ -645,7 +645,7 @@ fn query_commit_positions_share_the_source_cursor() {
         .query_objects(vec![second.clone()], None)
         .unwrap_err();
     assert!(
-        matches!(&error,StoreError::Sqlite(rusqlite::Error::SqliteFailure(code,Some(message))) if code.extended_code==rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER && message=="stop query"),
+        matches!(&error,StoreError::Sqlite(rusqlite::Error::SqliteFailure(code,Some(message))) if code.extended_code.get()==rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER && message=="stop query"),
         "{error:?}"
     );
     assert_eq!(reads.reader().unwrap().read_position().unwrap(), after);

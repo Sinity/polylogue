@@ -53,9 +53,9 @@ fn structural_comparison_does_not_read_bodies_usage_or_parents() {
         f.write_session(session(id), vec![said(id, Role::Assistant, id, Some(0))]);
     }
     let pool = f.reads().unwrap();
-    let reader = pool.reader().unwrap();
+    let mut reader = pool.reader().unwrap();
     reader
-        .conn()
+        .conn_mut()
         .unwrap()
         .authorizer(Some(|context: AuthContext<'_>| match context.action {
             AuthAction::Read {

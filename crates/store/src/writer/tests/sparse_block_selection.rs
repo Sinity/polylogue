@@ -86,7 +86,7 @@ fn sparse_original_positions_survive_reopen_and_streaming_reads() {
     drop(_lock);
     let (archive, _lock) = Archive::open_or_create(&root).unwrap();
     let pool = ReadPool::open(&archive).unwrap();
-    let reader = pool.reader().unwrap();
+    let mut reader = pool.reader().unwrap();
     assert_eq!(
         reader.message_with_block_selection(&message.id).unwrap(),
         Some(expected.clone())
@@ -103,7 +103,7 @@ fn sparse_original_positions_survive_reopen_and_streaming_reads() {
         seq: 2,
     };
     reader
-        .conn()
+        .conn_mut()
         .unwrap()
         .authorizer(Some(|context: AuthContext<'_>| match context.action {
             AuthAction::Read {
@@ -122,7 +122,7 @@ fn sparse_original_positions_survive_reopen_and_streaming_reads() {
     assert_eq!((one, parse.blocks), selected(&message, &[3]));
     assert_eq!((parse.owner, parse.ordinal), (sid("s"), 0));
     reader
-        .conn()
+        .conn_mut()
         .unwrap()
         .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
         .unwrap();
