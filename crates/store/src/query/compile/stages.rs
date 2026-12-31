@@ -400,23 +400,20 @@ impl<'a> Compiler<'a> {
                 reference: Self::field_reference(f, &sc),
             });
         }
-        let session = if parent.unit == Unit::Sessions {
-            Ok("_parents.value".to_owned())
-        } else {
-            Err(not_built(&format!(
-                "attaching {} to {}",
-                unit.name(),
-                parent.unit.name()
-            )))
-        };
-        let parent_link = self.under_parent(parent.unit, &sc, "_parents.value", session)?;
-        w.push(parent_link);
+        let incoming = parent.unit == Unit::Annotations && unit == Unit::Links;
+        if !incoming {
+            let session = if parent.unit == Unit::Sessions {
+                Ok("_parents.value".to_owned())
+            } else {
+                Err(not_built(&format!(
+                    "attaching {} to {}",
+                    unit.name(),
+                    parent.unit.name()
+                )))
+            };
+            w.push(self.under_parent(parent.unit, &sc, "_parents.value", session)?);
+        }
         self.sessions_within_bounds(&sc, defaults, &mut w, true);
-        let ctes = if self.ctes.is_empty() {
-            String::new()
-        } else {
-            format!("WITH {} ", self.ctes.join(", "))
-        };
         let (first, last) = (child.first, child.last);
         // `[first:n]` keeps each parent's first n children and `[last:n]` the
         // last n of those.
@@ -444,14 +441,45 @@ impl<'a> Compiler<'a> {
             .map(|column| column_sql(&column.name))
             .collect::<Vec<_>>()
             .join(", ");
-        // The page's parents drive the join, so each parent's children are
-        // read through its key.
+        let from = if incoming {
+            let revisions = crate::annotations::sql::revisions(parent.a.as_of);
+            // Follow only replacement edges from the exact selected revision.
+            // UNION visits a revision once per hit, even across a diamond or cycle.
+            self.ctes.push(format!(
+                "_revisions(value,ref) AS (
+                   SELECT p.value,pl_reference('annotation',a.root,a.id)
+                   FROM json_each(?{n}) p CROSS JOIN authored.annotation a ON a.rowid=p.value
+                   UNION
+                   SELECT v.value,pl_reference('annotation',a.root,a.id)
+                   FROM _revisions v CROSS JOIN authored.annotation_link l ON l.ref=v.ref AND l.role='revises'
+                   CROSS JOIN authored.annotation a ON a.id=l.annotation
+                   JOIN {revisions} h ON h.kind='annotation' AND h.id=a.id AND h.state<>'withdrawn'
+                 )"
+            ));
+            // Keep each current writer's actual target, not the original hit
+            // substituted for an intermediate revision.
+            sc.a.expand(&format!(
+                "_revisions _parents CROSS JOIN authored.annotation_link {{r}} ON {{r}}.ref=_parents.ref
+                   AND {{r}}.role IN ('revises','withdraws','corrects','challenges','qualifies','supports','replies_to')
+                 CROSS JOIN authored.annotation {{r}}a ON {{r}}a.id={{r}}.annotation AND {{r}}a.kind<>'seen'
+                 JOIN {revisions} {{r}}c ON {{r}}c.kind='annotation' AND {{r}}c.id={{r}}.annotation AND {{r}}c.state='current'"
+            ))
+        } else {
+            format!(
+                "json_each(?{n}) _parents CROSS JOIN {}",
+                self.base_from(unit, &sc.a)
+            )
+        };
+        let ctes = if self.ctes.is_empty() {
+            String::new()
+        } else {
+            format!("WITH RECURSIVE {} ", self.ctes.join(", "))
+        };
         let sql = format!(
             "{ctes}SELECT _parent, {shown} FROM (SELECT _parents.value AS _parent, {select}, \
              row_number() OVER (PARTITION BY _parents.value ORDER BY {order}) AS _ordinal, \
              count(*) OVER (PARTITION BY _parents.value) AS _sibling_count \
-             FROM json_each(?{n}) _parents CROSS JOIN {} WHERE {}) WHERE {kept} ORDER BY _parent, _ordinal",
-            self.base_from(unit, &sc.a),
+             FROM {from} WHERE {}) WHERE {kept} ORDER BY _parent, _ordinal",
             and_all(&w),
         );
         Ok(AttachedRowsPlan {
