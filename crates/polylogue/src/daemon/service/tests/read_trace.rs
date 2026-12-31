@@ -401,6 +401,14 @@ fn trace_of_one_failed_call_keeps_its_listed_block_and_full_source_chain() {
         ),
         "{item}"
     );
+    let listed = crate::test_answers::listing(
+        Call::new(
+            "rows",
+            json!({"selection":"tool_calls where outcome:error | limit 1 | fields block"}),
+        )
+        .answer(&d.daemon),
+    );
+    assert_eq!(listed.value().unwrap()["rows"][0]["block"], item);
     let direct = crate::test_answers::read(read(&item).answer(&d.daemon));
     assert_eq!(selected.document.header.target, item);
     assert_eq!(card(&direct), card(&selected));

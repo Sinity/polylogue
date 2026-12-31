@@ -1143,6 +1143,8 @@ macro_rules! polylogue_field_declarations {
             AttachmentsSeenBy = sp(Attachments, "seen_by", "its message first seen by the time") => Rule::NONE.custom(custom::seen_by),
             ToolCallsId = f(ToolCalls, "id", Special, "the call as a reference").reference_argument()
                 => Rule::NONE.sql("pl_reference('tool',{s}.id,{t}.call_id)").custom(custom::tool_call_id),
+            ToolCallsBlock = f(ToolCalls, "block", Match, "the exact call block for read and trace").reference_argument()
+                => Rule::NONE.sql("pl_reference('block',{m}.id,{cb}.position)"),
             ToolCallsMessage = f(
                     ToolCalls,
                     "message",
