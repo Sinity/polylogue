@@ -346,37 +346,48 @@ pub(crate) fn unparsed_naming(
     conn: &Connection,
     lagging: &str,
     origin: &str,
-    id: &str,
+    ids: &[String],
 ) -> Result<Vec<String>> {
     use std::os::unix::ffi::OsStrExt as _;
-    let files = conn
-        .prepare_cached(&format!(
-            "SELECT input, path FROM (
-                 SELECT c.input, (SELECT o.path_bytes FROM inputs.observation o
-                     WHERE o.input = c.input AND o.path_bytes IS NOT NULL
-                     ORDER BY o.number DESC LIMIT 1) AS path
-                 FROM (SELECT DISTINCT c.input FROM main.stored_chain c WHERE c.format = ?3 AND {ALIKE}) c)
-             WHERE instr(input, ?2) > 0 OR instr(path, CAST(?2 AS BLOB)) > 0
-             ORDER BY input"
-        ))?
-        .query_map(rusqlite::params![lagging, id, origin], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })?
-        .collect::<rusqlite::Result<Vec<(String, Option<Vec<u8>>)>>>()?;
-    let named_after = |(input, path): &(String, Option<Vec<u8>>)| {
-        input.contains(id)
-            || path.as_ref().is_some_and(|path| {
-                std::path::Path::new(std::ffi::OsStr::from_bytes(path))
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT i.key, c.input, c.path FROM (
+             SELECT c.input, (SELECT o.path_bytes FROM inputs.observation o
+                 WHERE o.input = c.input AND o.path_bytes IS NOT NULL
+                 ORDER BY o.number DESC LIMIT 1) AS path
+             FROM (SELECT DISTINCT c.input FROM main.stored_chain c WHERE c.format = ?3 AND {ALIKE}) c
+             LIMIT -1
+         ) c CROSS JOIN json_each(?2) i
+         WHERE instr(c.input, i.value) > 0 OR instr(c.path, CAST(i.value AS BLOB)) > 0"
+    ))?;
+    let mut rows = statement.query(rusqlite::params![
+        lagging,
+        serde_json::to_string(ids)?,
+        origin
+    ])?;
+    // A direct filename for one session must not hide another session's
+    // only hint, which can be a directory name.
+    let mut matches = vec![(false, Vec::new()); ids.len()];
+    while let Some(row) = rows.next()? {
+        let slot: usize = row.get(0)?;
+        let id = ids[slot].as_str();
+        let input: String = row.get(1)?;
+        let path: Option<Vec<u8>> = row.get(2)?;
+        let direct = input.contains(id)
+            || path.is_some_and(|path| {
+                std::path::Path::new(std::ffi::OsStr::from_bytes(&path))
                     .file_name()
                     .is_some_and(|name| name.to_string_lossy().contains(id))
-            })
-    };
-    let any = files.iter().any(named_after);
-    Ok(files
-        .into_iter()
-        .filter(|file| !any || named_after(file))
-        .map(|(input, _)| input)
-        .collect())
+            });
+        let (has_direct, files) = &mut matches[slot];
+        if direct && !*has_direct {
+            files.clear();
+            *has_direct = true;
+        }
+        if direct || !*has_direct {
+            files.push(input);
+        }
+    }
+    Ok(matches.into_iter().flat_map(|(_, files)| files).collect())
 }
 
 /// Whether everything inputs.db commits through `through` is parsed: no

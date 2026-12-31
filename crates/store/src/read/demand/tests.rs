@@ -193,3 +193,73 @@ fn an_inherited_prefix_never_downgrades_unread_lines_in_a_named_session() {
         assert_eq!(pending(&[&child, &parent]), unread);
     }
 }
+
+#[test]
+fn a_frontier_of_sessions_finds_the_same_inputs_as_individual_requests() {
+    use crate::read::limit::ReadLimit;
+    let mut archive = WriterArchive::new();
+    let mut ids = Vec::new();
+    for n in 0..16 {
+        let session = sid(&format!("known-{n:02}"));
+        archive.write_from(
+            &format!("source-{n}"),
+            Session::new(session.clone(), SessionKind::Main),
+            vec![prompt_in(
+                &session.to_string(),
+                &format!("claude-code:m-{n}"),
+                YEAR,
+            )],
+        );
+        ids.push(session);
+    }
+    for (input, path) in [
+        ("alpha", "/a/one.jsonl"),
+        ("beta", "/a/one/child.jsonl"),
+        ("gamma", "/a/two/child.jsonl"),
+        ("delta", "/a/else.jsonl"),
+    ] {
+        archive.store_step(SourceStep {
+            input,
+            format: "claude-code",
+            change: crate::Change::First,
+            observation: Some(seen("host", path, YEAR)),
+            bytes: b"{}\n",
+            length: 3,
+        });
+    }
+    ids.extend([sid("one"), sid("two"), sid("absent")]);
+    let pool = archive.reads().unwrap();
+    let limit = ReadLimit::without_deadline(Default::default()).with_statement_costs();
+    limit.scope(|| {
+        let reader = pool.reader().unwrap();
+        reader.conn().unwrap();
+        let runs = || limit.statement_costs().iter().map(|s| s.runs).sum::<u64>();
+        let pending = |sessions: &[SessionId]| {
+            reader
+                .pending_for_sessions(&contract("new-parser"), sessions)
+                .unwrap()
+        };
+        let before = limit.statement_steps();
+        let expected: BTreeMap<_, _> = ids
+            .iter()
+            .flat_map(|id| pending(std::slice::from_ref(id)))
+            .collect();
+        let separate = limit.statement_steps() - before;
+        assert_eq!(expected.len(), 18);
+        assert_eq!(expected.get("alpha"), Some(&true));
+        assert_eq!(expected.get("gamma"), Some(&true));
+        let before = limit.statement_steps();
+        let prior = runs();
+        assert_eq!(pending(&ids), expected);
+        let batch = limit.statement_steps() - before;
+        let statements = runs() - prior;
+        assert!(
+            (1..=6).contains(&statements),
+            "{statements} statements for one frontier"
+        );
+        assert!(
+            batch < separate,
+            "{batch} VM steps batched vs {separate} separately"
+        );
+    });
+}
