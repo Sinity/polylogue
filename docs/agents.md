@@ -1,10 +1,21 @@
 # Agents
 
-How Polylogue reaches agents: [context](agent-context.md) (`brief` in its forms, deliveries and advisories), the skill file, the MCP server with its three tools, its resources and waiting, how retries and next calls behave, how an agent gets going, [live sessions](live-sessions.md) (live state and control channels) and [session control](session-control.md) (`send`, `answer`, `interrupt`, `resume`, `start`, roles and notices to sessions).
+Start with the question the agent needs to answer. Use a [brief](agent-context.md#brief) to hand over work, a [query](query.md) to find relevant conversations or a [trace](reading.md#trace) to check a claim against the recorded input.
 
-Designs not built are in [unbuilt.md](unbuilt.md#agents).
+For example, to inspect a failed tool call, send this request to `polylogue_read` on an archive containing tool activity.
 
-Neighbouring facts live elsewhere: who wrote a record and how the author is computed is [annotations.md](annotations.md#authorship); what hooks record is [capture.md#hooks](capture.md#hooks), and installing them is [installing.md#installing](installing.md#installing); the memory-tool adapter is [annotations.md#memory](annotations.md#memory); chat actions are [extension.md#chat-actions](extension.md#chat-actions); the web Running view and the live-session control panel are [web.md](web.md); the grammar, verbs and commands are [interfaces.md](interfaces.md).
+```json
+{
+  "arguments": {
+    "selection": "tool_calls where outcome:error | limit 1",
+    "steps": [{"verb": "read", "view": "trace"}]
+  }
+}
+```
+
+A trace is evidence about the selected call. It does not establish that a later retry passed. Keep the block reference if you need to return to this failure after new activity arrives. The terminal shortcut `@1` has no meaning in MCP.
+
+See [connecting the server](#mcp-server), [choosing a tool](#three-tools-nested-by-access) and [continuing a page](#next-calls). Before retrying a write, check the [request ID rules](#retries-never-write-twice). [Proposals](unbuilt.md#agents) live separately.
 
 ## Purpose and principles
 
@@ -106,7 +117,14 @@ polylogue_act   {"arguments": {"selection": "self", "steps": [{"verb": "resume",
 
 The envelope stays nested rather than flattening the arguments into it, so envelope names (`cursor`, `deadline`, `budget_tokens`) and argument names never share one namespace; the shared `parse_mcp_call` reads this shape for Polylogue and Sinex alike.
 
-**Replies** in the default `format: "text"` are text alone: the operation's own text view (a listing's table with each row's reference, a read's Markdown, the `status` view, the prepared text of a `brief`), then the failure, coverage, notes and the ready calls in `next:` lines. They carry no `structuredContent`, because hosts that find one hand the model that instead of the text. With `format: "json"` the typed reply envelope is the `structuredContent`, and its compact JSON is the text for a client that reads only text. Tools carry no `outputSchema`; `help capabilities` publishes every operation's reply schema once, with the arguments the tool list leaves out. Replies print the shortest unique prefix of each ID, and any unique prefix of at least eight characters is accepted as input. An error carries its failure kind ([interfaces.md#exit-codes](interfaces.md#exit-codes)) and one corrected call in `next`. Completion is the protocol's `completion/complete`, not an operation.
+**Choose one representation of the reply.**
+
+| Requested format | What the client receives |
+| --- | --- |
+| `text` (default) | Rendered output, coverage, notes and follow-up calls in text. The server omits `structuredContent`. |
+| `json` | A typed envelope in `structuredContent` and the same JSON as text for clients that only consume text. Read one copy. |
+
+Tools omit `outputSchema`. Use `help capabilities` for the operation schemas. A reference can use a unique prefix of at least eight characters. For a refusal, inspect the [failure kind](interfaces.md#exit-codes) and any correction in `next`. Completion uses the protocol's `completion/complete` method.
 
 ### The tools as they ship
 
@@ -152,7 +170,7 @@ Every reply carries at most three ready calls in `next` chosen from the verb's d
 
 ## Examples parse
 
-MCP row listings budget 4,000 estimated tokens for projected rows by default. The cost uses compact JSON before formatting, excluding the envelope, references and continuation calls. A single oversized row travels intact. In JSON, find the `next page` or `previous page` entry in the envelope's `next` array and pass its `request` unchanged to the same tool. The daemon leaves the matching row cursor in `value.reply` null for MCP callers because the request already carries it.
+The default row budget is 4,000 estimated tokens. A smaller budget can still produce a larger wire response because the budget applies to the projected rows. The cost uses compact JSON before formatting, excluding the envelope, references and continuation calls. A single oversized row travels intact. In JSON, find the `next page` or `previous page` entry in the envelope's `next` array and pass its `request` unchanged to the same tool. The daemon leaves the matching row cursor in `value.reply` null for MCP callers because the request already carries it.
 
 Every MCP call printed anywhere (the server instructions, the tool descriptions, `help` and `help --all`, these pages, footers, and the `next` arrays the end-to-end tasks produce) is parsed by the shared `parse_mcp_call` in one test, and every CLI line printed anywhere by the real line parser. Each operation row's examples (one to four, on the Morrow archive) are the source that help screens and tool descriptions quote.
 
