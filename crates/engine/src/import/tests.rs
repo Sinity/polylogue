@@ -265,17 +265,20 @@ fn multipart_import_rolls_back_both_parts_and_retries_with_a_ready_summary() {
     use crate::parse::End;
     use polylogue_store::fault::{self, Action};
     use polylogue_store::writer::PublicationOutcome;
-    use polylogue_testkit::{ClaudeHome, claude_user};
+    use polylogue_testkit::ClaudeHome;
 
     let home = ClaudeHome::new();
-    let first = claude_user("one", "multipart", "first");
+    // Codex imports stream at record boundaries. Claude exports need
+    // the complete file to resolve ownership before publication.
+    let (thread, name, first, last) = codex_parts();
+    let session = polylogue_model::SessionId::parse(&format!("codex:{thread}")).unwrap();
     let (mut engine, _lock) = engine_with_workers(&home, first.len() as u64, 1);
-    let original = first + &claude_user("two", "multipart", "last");
+    let original = first + &last;
     let captured = engine.archive.prepare_bytes(original.as_bytes()).unwrap();
     let due = engine
         .import_pending(
-            &home.dir.path().join("multipart.jsonl"),
-            polylogue_sources::origin::by_name("claude-code").unwrap(),
+            &home.dir.path().join(name),
+            polylogue_sources::origin::by_name("codex").unwrap(),
             captured,
             &mut ImportReport::default(),
         )
@@ -299,7 +302,7 @@ fn multipart_import_rolls_back_both_parts_and_retries_with_a_ready_summary() {
     ));
     assert_eq!(report.errors.len(), 1);
     assert_eq!(engine.pending(&input).unwrap().unwrap().from, 0);
-    assert!(home.texts("multipart").is_empty());
+    assert!(home.count("SELECT count(*) AS n FROM message") == 0);
 
     // The terminal part makes this session eligible for immediate
     // summarization even though its prefix was background work.
@@ -308,7 +311,10 @@ fn multipart_import_rolls_back_both_parts_and_retries_with_a_ready_summary() {
     engine.finish_catch_up(&mut retry).unwrap();
     assert!(retry.errors.is_empty(), "{retry:?}");
     assert!(engine.pending(&input).unwrap().is_none());
-    assert_eq!(home.texts("multipart"), ["first", "last"]);
+    let messages = home.read(|reader| reader.messages(&session, false));
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].blocks[0].text(), Some("original prompt"));
+    assert_eq!(messages[1].blocks[0].text(), Some("continued answer"));
     assert_eq!(
         home.count("SELECT count(*) AS n FROM summary_pending WHERE waiting_since IS NULL"),
         1
@@ -538,9 +544,7 @@ fn interrupted_claude(name: &str, deliveries: u32) {
 }
 
 #[cfg(feature = "faults")]
-#[test]
-fn a_codex_import_retry_reads_only_after_its_committed_checkpoint() {
-    let home = polylogue_testkit::ClaudeHome::new();
+fn codex_parts() -> (&'static str, String, String, String) {
     let thread = "019a0000-0000-7000-8000-000000000001";
     let name = format!("rollout-2026-03-01T10-00-00-{thread}.jsonl");
     let record = |kind, payload| {
@@ -563,6 +567,14 @@ fn a_codex_import_retry_reads_only_after_its_committed_checkpoint() {
         "response_item",
         serde_json::json!({"type":"message","id":"after","role":"assistant","content":[{"type":"output_text","text":"continued answer"}]}),
     );
+    (thread, name, prefix, suffix)
+}
+
+#[cfg(feature = "faults")]
+#[test]
+fn a_codex_import_retry_reads_only_after_its_committed_checkpoint() {
+    let home = polylogue_testkit::ClaudeHome::new();
+    let (thread, name, prefix, suffix) = codex_parts();
     let cursor = prefix.len() as u64;
     let original = prefix + &suffix;
     let path = home.dir.path().join(name);

@@ -160,21 +160,27 @@ fn changed_import_finishes_its_summaries_after_an_unrelated_wave_in_progress() {
     let (mut engine, _lock) = engine(&home, 4096);
     let initial = import(&mut engine, &path);
     assert!(initial.work.errors.is_empty(), "{initial:?}");
-    // The unrelated step is held while it is computed, then released after
-    // a while, as a slow step would be.
+    // A background pass can defer a fresh reading until it settles.
+    // Start the pass explicitly and hold its computation until the new
+    // import publishes content, so the two really do overlap.
     let pause = engine.writer.pause_summary_for_test();
-    let slow_wave = std::thread::spawn(move || {
-        pause.wait().expect("derivation reached its computed step");
-        std::thread::sleep(Duration::from_millis(200));
-        pause.release();
-    });
     unrelated_reading(&engine, &home);
+    let writer = engine.writer.sender();
+    let wave = std::thread::spawn(move || writer.summarize());
+    pause.wait().expect("derivation reached its computed step");
+    let commits = engine.writer.content_and_authored_commits();
+    let slow_wave = std::thread::spawn(move || {
+        let published = commits.recv_timeout(Duration::from_secs(5));
+        pause.release();
+        published.expect("import published content during the unrelated wave");
+    });
     let first_input = polylogue_model::BlobHash::of(first.as_bytes()).to_string();
     let changed_bytes = first + &claude_user("two", "selected", "second");
     let second_input = polylogue_model::BlobHash::of(changed_bytes.as_bytes()).to_string();
     std::fs::write(&path, &changed_bytes).unwrap();
     let changed = import(&mut engine, &path);
     slow_wave.join().unwrap();
+    wave.join().unwrap().unwrap();
     assert!(changed.work.errors.is_empty(), "{changed:?}");
     assert_eq!(
         changed.work.bytes_read,

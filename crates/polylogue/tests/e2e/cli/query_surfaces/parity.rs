@@ -112,13 +112,18 @@ fn morrow_totals_references_and_continuations_agree_across_transports() {
             if offset == 4 {
                 assert!(page["next"].is_null(), "{via}");
             } else {
-                let cursor = page["next"].as_str().unwrap();
                 let next = answer
                     .envelope
                     .next
                     .iter()
-                    .find(|n| n.request.cursor.as_deref() == Some(cursor))
+                    .find(|n| n.label == "next page")
                     .unwrap_or_else(|| panic!("{via}: {answer:?}"));
+                let cursor = next.request.cursor.as_deref().unwrap();
+                if via == "mcp" {
+                    assert!(page["next"].is_null());
+                } else {
+                    assert_eq!(page["next"], cursor, "{via}");
+                }
                 assert_eq!(next.request.arguments, first.arguments, "{via}");
                 assert_eq!(next.request.deadline, first.deadline, "{via}");
                 continuation = Some(next.request.clone());
@@ -464,12 +469,25 @@ fn mcp_listing_budget_pages_at_whole_rows_in_both_directions() {
     let mut page = |mut call: Value| {
         call["format"] = json!("json");
         let answer = tool_answer(&mut mcp, "polylogue_read", call);
-        listing(value(answer).unwrap())
+        let follow = |label: &str| {
+            answer
+                .envelope
+                .next
+                .iter()
+                .find(|n| n.label == label)
+                .map(|n| serde_json::to_value(&n.request).unwrap())
+        };
+        let next = follow("next page");
+        let previous = follow("previous page");
+        let rows = listing(value(answer).unwrap());
+        assert!(rows["next"].is_null() && rows["previous"].is_null());
+        (rows, next, previous)
     };
-    let mut call = json!({"arguments":{"selection":"sessions | sort by id", "fields":["cwd"]}});
+    let first_call = json!({"arguments":{"selection":"sessions | sort by id", "fields":["cwd"]}});
+    let mut call = Some(first_call.clone());
     let mut pages = Vec::new();
     for offset in [0, 2, 4] {
-        let reply = page(call.clone());
+        let (reply, next, previous) = page(call.take().unwrap());
         assert_eq!(reply["offset"], offset);
         let rows = reply["rows"].as_array().unwrap();
         assert_eq!(
@@ -483,19 +501,19 @@ fn mcp_listing_budget_pages_at_whole_rows_in_both_directions() {
         for (i, row) in rows.iter().enumerate() {
             assert_eq!(row["cwd"], path(offset + i + 1));
         }
-        call["cursor"] = reply["next"].clone();
-        pages.push(reply);
+        call = next;
+        pages.push((reply, previous));
     }
-    assert!(call["cursor"].is_null());
+    assert!(call.is_none());
     for i in [2, 1] {
-        call["cursor"] = pages[i]["previous"].clone();
-        assert_eq!(page(call.clone())["rows"], pages[i - 1]["rows"]);
+        let prior = pages[i].1.clone().unwrap();
+        assert_eq!(page(prior).0["rows"], pages[i - 1].0["rows"]);
     }
-    call["cursor"] = Value::Null;
+    let mut call = first_call;
     call["budget_tokens"] = json!(1);
-    let first = page(call);
+    let (first, next, _) = page(call);
     assert_eq!(first["rows"], json!([{"cwd":path(1)}]));
-    assert!(first["next"].is_string());
+    assert!(next.is_some());
 }
 
 #[test]

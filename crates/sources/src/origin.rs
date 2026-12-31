@@ -752,13 +752,17 @@ impl OriginSpec {
     /// each combination only with the checks for all parts it skipped.
     pub fn narrow_predecessors(&self) -> impl Iterator<Item = (String, Vec<&NarrowChange>)> {
         let mut versions = vec![Vec::new()];
-        for change in self.narrow_changes {
+        // A chain has exactly one previous version per part. Different
+        // predecessors of that part can require different checks.
+        for alternatives in self.narrow_changes.chunk_by(|a, b| a.part == b.part) {
             let count = versions.len();
-            for &previous in change.from {
-                for n in 0..count {
-                    let mut earlier = versions[n].clone();
-                    earlier.push((change, previous));
-                    versions.push(earlier);
+            for change in alternatives {
+                for &previous in change.from {
+                    for n in 0..count {
+                        let mut earlier = versions[n].clone();
+                        earlier.push((change, previous));
+                        versions.push(earlier);
+                    }
                 }
             }
         }
@@ -991,7 +995,13 @@ const IMPORTED: OriginSpec = OriginSpec {
 const CLAUDE_CODE: OriginSpec = OriginSpec {
     name: crate::claude_code::ORIGIN,
     parts: parts!(crate::claude_code::FILE_PART, crate::inline_bytes::PART),
-    narrow_changes: &[crate::claude_code::EXPORT_CHANGE],
+    narrow_changes: &[
+        NarrowChange {
+            part: crate::claude_code::FILE_PART,
+            ..crate::claude_code::COPIED_OUT_CHANGE
+        },
+        crate::claude_code::EXPORT_CHANGE,
+    ],
     root: crate::claude_code::ROOT,
     locations: crate::claude_code::LOCATIONS,
     recognize: crate::claude_code::recognize,

@@ -30,7 +30,7 @@ pub const ROLLOUT_PART: crate::origin::ParserPart =
 /// after it, and reads the fields of completed items that show it.
 pub(crate) const ROLLOUT_CHANGE: crate::origin::NarrowChange = crate::origin::NarrowChange {
     part: ROLLOUT_PART,
-    from: &[13, 12],
+    from: &[12, 13],
     retry_unreadable: false,
     prompt: Some(names_delivery),
     fields: &[(ITEM_COMPLETED, &fields::ITEM_COMPLETED)],
