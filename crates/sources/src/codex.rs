@@ -24,12 +24,13 @@ use polylogue_model::JsonExt;
 pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("codex", 9);
 /// Codex file interpretation, independent of the SQLite dump reader.
 pub const ROLLOUT_PART: crate::origin::ParserPart =
-    crate::origin::ParserPart::new("codex-rollout", 13);
+    crate::origin::ParserPart::new("codex-rollout", 14);
+/// Version 14 leaves an unconfirmed delivery header unattributed.
 /// Version 13 takes the sender of a delivered prompt from the completed item
 /// after it, and reads the fields of completed items that show it.
 pub(crate) const ROLLOUT_CHANGE: crate::origin::NarrowChange = crate::origin::NarrowChange {
     part: ROLLOUT_PART,
-    from: &[12],
+    from: &[13, 12],
     retry_unreadable: false,
     prompt: Some(names_delivery),
     fields: &[(ITEM_COMPLETED, &fields::ITEM_COMPLETED)],
@@ -38,7 +39,7 @@ pub(crate) const ROLLOUT_CHANGE: crate::origin::NarrowChange = crate::origin::Na
 const ITEM_COMPLETED: &str = "event_msg/item_completed";
 
 /// Whether a prompt begins with the header of a delivered message.
-fn names_delivery(text: &str) -> bool {
+pub(crate) fn names_delivery(text: &str) -> bool {
     text.lines()
         .next()
         .and_then(polylogue_model::delivery::message_header_parts)
@@ -1653,7 +1654,7 @@ impl Prompt {
         }
         let item = &p["item"];
         let message = &mut self.row.message;
-        if message.prompt_kind != Some(PromptKind::Prose)
+        if message.prompt_kind.is_some()
             || p.str("thread_id") != Some(message.session.native().as_str())
             || p.str("turn_id") != Some(turn)
             || item.str("type") != Some("UserMessage")
@@ -1667,8 +1668,8 @@ impl Prompt {
         };
         if author.is_agent() {
             message.prompt_kind = Some(PromptKind::Model);
-        } else if author != polylogue_model::Author::Operator {
-            message.prompt_kind = None;
+        } else if author == polylogue_model::Author::Operator {
+            message.prompt_kind = Some(PromptKind::Prose);
         }
         message.attrs.insert("delivery_id".into(), Json::from(id));
         message
@@ -1844,14 +1845,22 @@ impl Rollout {
             }
             let d = self.response_item(parser_state, record, item, at, copied, out);
             if d == RecordOutcome::Used {
-                let delivery_turn = if !copied
+                let row = out.messages.last_mut().expect("new prompt");
+                // A pasted queue header is neither human nor sender evidence.
+                // Keep the text, but wait for the matching native completion.
+                let pending =
+                    row.message.prompt_kind == Some(PromptKind::Prose) && names_delivery(&text);
+                if pending {
+                    row.message.prompt_kind = None;
+                }
+                let delivery_turn = if pending
+                    && !copied
                     && !from_event
                     && parser_state
                         .session
                         .as_ref()
                         .is_some_and(|s| s.kind == SessionKind::Main)
                     && matches!(content.as_array().map(Vec::as_slice),Some([part]) if part.str("type")==Some("input_text"))
-                    && names_delivery(&text)
                 {
                     item_turn(item).map(str::to_owned)
                 } else {
@@ -1861,7 +1870,7 @@ impl Rollout {
                     from_event,
                     delivery_turn,
                     text,
-                    row: out.messages.last().expect("new prompt").clone(),
+                    row: row.clone(),
                 });
             }
             return d;
