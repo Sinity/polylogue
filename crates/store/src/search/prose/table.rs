@@ -2,12 +2,11 @@
 //! expression, for the statements the query compiler writes, or every entry
 //! for NULL. Comparisons of its columns with values, and whether they are
 //! among a set of values, are applied here rather than row by row in SQL.
-//! `rank` is computed only for a statement that reads it, and one that asks
-//! for the best entries first receives them in that order, so its LIMIT
-//! ends the search.
+//! Ordered reads select a bounded prefix. SQLite can ask for more as it
+//! applies visibility, groups parents and checks the score boundary.
 #![allow(unsafe_code)]
 
-use super::matches::{Condition, Match, Test, column, find};
+use super::matches::{Condition, Match, Stream, Test, column, find};
 use super::{Prose, Snapshot};
 use crate::{Result, StoreError};
 use polylogue_model::LockExt as _;
@@ -222,12 +221,13 @@ unsafe impl<'vtab> VTab<'vtab> for Table {
             // The whole set at once, not one search for each of its values.
             info.set_in_constraint(at, true)?;
         }
-        let order: Vec<_> = info
+        let mut order = info
             .order_bys()
-            .map(|by| (by.column(), by.is_order_by_desc()))
-            .collect();
-        let best_first = matches!(order[..], [(RANK, false)] | [(RANK, false), (BLOCK, false)]);
-        info.set_order_by_consumed(best_first);
+            .map(|by| (by.column(), by.is_order_by_desc()));
+        let ordered = order.next() == Some((RANK, false))
+            && matches!(order.next(), None | Some((BLOCK, false)))
+            && order.next().is_none();
+        info.set_order_by_consumed(ordered);
         let narrowed = taken.len() as i32;
         for (argument, at) in std::iter::once(expression).chain(taken).enumerate() {
             let mut usage = info.constraint_usage(at);
@@ -237,8 +237,8 @@ unsafe impl<'vtab> VTab<'vtab> for Table {
             usage.set_omit(argument == 0);
         }
         info.set_idx_str(&plan);
-        let ranked = best_first || info.col_used() & (1 << RANK) != 0;
-        info.set_idx_num(c_int::from(ranked) | c_int::from(best_first) << 1);
+        let ranked = ordered || info.col_used() & (1 << RANK) != 0;
+        info.set_idx_num(c_int::from(ranked) | (c_int::from(ordered) << 1));
         // Every search reads the postings again, so it is cheaper to read
         // them once and look each row up than to search once for each row.
         info.set_estimated_cost(100_000.0);
@@ -265,44 +265,117 @@ type Column = tantivy::columnar::Column<i64>;
 /// The rows a cursor has left, the one it stands at first.
 enum Rows {
     Listed(Arc<Vec<Match>>, usize),
-    /// Best first. Taking a few of many costs no sorting of the rest.
-    Best(BinaryHeap<Best>),
+    Ordered(Box<Ordered>),
+    Streaming(Box<Stream>, Option<Match>),
 }
 
 impl Rows {
     fn first(&self) -> Option<&Match> {
         match self {
             Self::Listed(rows, at) => rows.get(*at),
-            Self::Best(rows) => rows.peek().map(|best| &best.found),
+            Self::Ordered(page) => page.rows.last().map(|item| &item.found),
+            Self::Streaming(_, row) => row.as_ref(),
         }
     }
 }
 
-/// Greatest for the lowest rank, then the lowest block.
-struct Best {
+// A block can repeat across owners. Keep a strict tie key within this
+// pinned snapshot so seeking past a batch loses no occurrences.
+#[derive(Clone, Copy)]
+struct Hit {
     found: Match,
     block: i64,
 }
 
-impl Ord for Best {
+impl Ord for Hit {
     fn cmp(&self, other: &Self) -> Ordering {
-        (other.found.rank.total_cmp(&self.found.rank)).then(other.block.cmp(&self.block))
+        self.found.rank.total_cmp(&other.found.rank).then_with(|| {
+            (self.block, self.found.segment, self.found.doc).cmp(&(
+                other.block,
+                other.found.segment,
+                other.found.doc,
+            ))
+        })
     }
 }
-
-impl PartialOrd for Best {
+impl PartialOrd for Hit {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
-
-impl PartialEq for Best {
+impl PartialEq for Hit {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other).is_eq()
     }
 }
+impl Eq for Hit {}
 
-impl Eq for Best {}
+// Residual SQL predicates can reject any prefix. Refill only when the
+// caller actually exhausts it. Larger requests amortize the repeated scan
+// by growing the batch, without preallocating from an untrusted LIMIT.
+struct Ordered {
+    rows: Vec<Hit>,
+    more: Option<Stream>,
+    blocks: Vec<Column>,
+    width: usize,
+}
+
+impl Ordered {
+    fn new(snapshot: &Snapshot, stream: Option<Stream>) -> rusqlite::Result<Self> {
+        let blocks = snapshot
+            .searcher
+            .segment_readers()
+            .iter()
+            .map(|s| column(s, "block").map_err(sql_error))
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(Self {
+            rows: vec![],
+            more: stream,
+            blocks,
+            width: 64,
+        })
+    }
+
+    fn hit(&self, found: Match) -> Hit {
+        Hit {
+            found,
+            block: self.blocks[found.segment as usize]
+                .first(found.doc)
+                .unwrap_or(0),
+        }
+    }
+
+    fn refill(&mut self, snapshot: &Snapshot, after: Option<Hit>) -> Result<()> {
+        let Some(mut stream) = self.more.clone() else {
+            return Ok(());
+        };
+        let mut heap = BinaryHeap::new();
+        let mut overflow = false;
+        while let Some(found) = stream.advance(snapshot)? {
+            let item = self.hit(found);
+            if after.is_some_and(|last| item <= last) {
+                continue;
+            }
+            if heap.len() < self.width {
+                heap.push(item);
+            } else {
+                overflow = true;
+                if let Some(mut worst) = heap.peek_mut()
+                    && item < *worst
+                {
+                    *worst = item;
+                }
+            }
+        }
+        self.rows = heap.into_vec();
+        self.rows.sort_unstable_by(|a, b| b.cmp(a));
+        if !overflow {
+            self.more = None;
+        }
+        self.width = self.width.saturating_mul(4);
+        Ok(())
+    }
+}
 
 #[repr(C)]
 struct Cursor<'vtab> {
@@ -368,7 +441,7 @@ unsafe impl VTabCursor for Cursor<'_> {
         let search = Search {
             expression,
             conditions,
-            ranked: reads & 1 != 0,
+            ranked: reads != 0,
         };
         let read = |kind, message, block| {
             use rusqlite::OptionalExtension as _;
@@ -389,6 +462,32 @@ unsafe impl VTabCursor for Cursor<'_> {
                 .optional()?;
             text.map(|id| crate::text_rows::read(&conn, id)).transpose()
         };
+        self.columns = snapshot
+            .searcher
+            .segment_readers()
+            .iter()
+            .map(|_| Default::default())
+            .collect();
+        if let Some(mut stream) = Stream::open(
+            &snapshot,
+            search.expression.as_deref(),
+            &search.conditions,
+            &mut sets,
+            search.ranked,
+        )
+        .map_err(sql_error)?
+        {
+            self.rows = if reads & 2 != 0 {
+                let mut page = Ordered::new(&snapshot, Some(stream))?;
+                page.refill(&snapshot, None).map_err(sql_error)?;
+                Rows::Ordered(Box::new(page))
+            } else {
+                let first = stream.advance(&snapshot).map_err(sql_error)?;
+                Rows::Streaming(Box::new(stream), first)
+            };
+            self.snapshot = Some(snapshot);
+            return Ok(());
+        }
         let mut found = self
             .attached
             .find(&snapshot, search, read)
@@ -410,21 +509,13 @@ unsafe impl VTabCursor for Cursor<'_> {
             found = Arc::new(kept.collect());
         }
         self.rows = if reads & 2 != 0 {
-            let blocks = of_each("block")?;
-            let best = found.iter().map(|&found| Best {
-                found,
-                block: blocks[found.segment as usize].first(found.doc).unwrap_or(0),
-            });
-            Rows::Best(best.collect::<Vec<_>>().into())
+            let mut page = Ordered::new(&snapshot, None)?;
+            page.rows = found.iter().map(|&m| page.hit(m)).collect();
+            page.rows.sort_unstable_by(|a, b| b.cmp(a));
+            Rows::Ordered(Box::new(page))
         } else {
             Rows::Listed(found, 0)
         };
-        self.columns = snapshot
-            .searcher
-            .segment_readers()
-            .iter()
-            .map(|_| Default::default())
-            .collect();
         self.snapshot = Some(snapshot);
         Ok(())
     }
@@ -433,8 +524,26 @@ unsafe impl VTabCursor for Cursor<'_> {
         self.passed += 1;
         match &mut self.rows {
             Rows::Listed(_, at) => *at += 1,
-            Rows::Best(rows) => {
-                rows.pop();
+            Rows::Ordered(page) => {
+                let last = page.rows.pop();
+                if page.rows.is_empty() && page.more.is_some() {
+                    page.refill(
+                        self.snapshot
+                            .as_ref()
+                            .expect("an ordered search pins its segments"),
+                        last,
+                    )
+                    .map_err(sql_error)?;
+                }
+            }
+            Rows::Streaming(stream, row) => {
+                *row = stream
+                    .advance(
+                        self.snapshot
+                            .as_ref()
+                            .expect("an open stream pins its segments"),
+                    )
+                    .map_err(sql_error)?;
             }
         }
         Ok(())
