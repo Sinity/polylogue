@@ -522,7 +522,7 @@ fn a_printed_command_keeps_an_explicit_archive_with_spaces() {
         lines,
     )
     .unwrap();
-    let _daemon = start_daemon(&lab.env);
+    let daemon = start_daemon(&lab.env);
     let read = lab.run(&[
         "--archive",
         archive.to_str().unwrap(),
@@ -542,5 +542,6 @@ fn a_printed_command_keeps_an_explicit_archive_with_spaces() {
         out.status.success() && String::from_utf8_lossy(&out.stdout).contains("fixture"),
         "{out:?}"
     );
+    drop(daemon);
     assert!(!lab.path("archive").exists());
 }
