@@ -1131,13 +1131,6 @@ pub(crate) fn tool_call_text(
     if let Some(presence) = x.presence(|| format!("{t}.{name} IS NULL")) {
         return Ok(presence);
     }
-    let mut exact = vec![];
-    for v in x.values() {
-        // The postings only narrow the candidates. Compare the same
-        // lowercased text even for a short or NUL-containing needle.
-        let lowered = c.text_param(&v.to_lowercase());
-        exact.push(format!("instr(pl_lower({t}.{name}), {lowered}) > 0"));
-    }
     // Under a time window the window's calls are few: testing them
     // directly reads them alone, where the trigram list would be built
     // for every call in the archive's history.
@@ -1146,23 +1139,33 @@ pub(crate) fn tool_call_text(
     } else {
         calls_holding(c, &x.values())
     };
+    let mut exact = vec![];
+    for v in x.values() {
+        // The postings only narrow the candidates. Compare the same
+        // lowercased text even for a short or NUL-containing needle.
+        let lowered = c.text_param(&v.to_lowercase());
+        exact.push(format!("instr(pl_lower({t}.{name}), {lowered}) > 0"));
+    }
     let exact = any_of(x, exact)?;
     let Some(named) = named else {
         return Ok(exact);
     };
     let holds = format!("{t}.pk IN ({named}) AND {exact}");
-    // Without the field this stays unknown under NOT. CASE also keeps SQLite
-    // from starting at the named calls, or from sorting every call because
-    // it takes them to be few.
-    let testing = format!("(CASE WHEN {t}.{name} IS NOT NULL THEN {holds} END)");
-    if x.cx.answer().is_some() {
+    if x.cx.is_answer() {
+        // The probe already established whether the postings are few.
+        // On a common term, read in order and test just the calls visited.
+        // Building an IN list here would still read every posting.
         c.candidates.push(Candidates {
             named,
-            testing: testing.clone(),
+            testing: exact.clone(),
             driving: format!("({holds})"),
         });
+        return Ok(exact);
     }
-    Ok(testing)
+    // A missing field stays unknown under NOT.
+    Ok(format!(
+        "(CASE WHEN {t}.{name} IS NOT NULL THEN {holds} END)"
+    ))
 }
 
 pub(crate) fn input(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {

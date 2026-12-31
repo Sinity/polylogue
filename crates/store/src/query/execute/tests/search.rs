@@ -276,6 +276,7 @@ fn few_and_many_calls_holding_a_command_are_listed_alike() {
         })
         .collect();
     fixture.write("many", calls);
+    analyze(&fixture);
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let mut options = options_for_search();
@@ -297,7 +298,12 @@ fn few_and_many_calls_holding_a_command_are_listed_alike() {
     ] {
         let program = crate::query::compile(query, &options).unwrap();
         assert!(!program.statements.candidates.is_empty(), "{query}");
-        let page = reader.query_page(&program, None).unwrap();
+        let (page, steps) = counted(&reader, || reader.query_page(&program, None).unwrap());
+        if count == 5000 {
+            // The common case probes a bounded prefix. Do not materialize
+            // all matches just to read the first two calls.
+            assert!(steps < 25_000, "{steps} steps for {query}");
+        }
         let shown: Vec<_> = page.rows.iter().map(|row| row["command"].clone()).collect();
         assert_eq!(shown, first, "{query}");
         assert_eq!(
@@ -2145,11 +2151,9 @@ fn a_search_stopped_inside_the_index_is_a_stopped_read() {
             let outcome = reader
                 .query_page(&program, None)
                 .map(|page| page.rows.len());
-            reader
-                .conn_mut()
-                .unwrap()
-                .progress_handler(0, None::<fn() -> bool>)
-                .unwrap();
+            // Reader::drop removes the handler before returning the
+            // connection. Reopening a cancelled read here is itself refused.
+            drop(reader);
             (outcome, steps.load(Ordering::Relaxed))
         });
         match outcome {

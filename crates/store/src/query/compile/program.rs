@@ -813,7 +813,26 @@ impl<'a> Compiler<'a> {
                 &select,
                 &units::spec(scope.unit).page_from(&scope.a),
             );
-            let keys_sql = self.keys_statement(ctes, (&from, &wh), &pk, &hidden, ranking);
+            let mut candidates = candidates;
+            // For a single common command or path, walk the time index
+            // and stop at the page boundary. SQLite otherwise sorts the
+            // whole table, even with statistics. A rare term still starts
+            // at its postings, as do the count and membership statements.
+            let page_from = if scope.unit == Unit::ToolCalls
+                && parts.explicit_order.is_none()
+                && selection.conjuncts().len() == 1
+                && let [candidate] = candidates.as_mut_slice()
+            {
+                let ordered = from
+                    .replacen(" JOIN ", " INDEXED BY tool_call_time JOIN ", 1)
+                    .replace(" JOIN ", " CROSS JOIN ");
+                candidate.driving = candidate.drive(&format!("FROM {from} WHERE {wh}"));
+                candidate.testing = format!("FROM {ordered} WHERE {wh}");
+                ordered
+            } else {
+                from
+            };
+            let keys_sql = self.keys_statement(ctes, (&page_from, &wh), &pk, &hidden, ranking);
             (
                 RowSql::Keyed(Box::new(Statements {
                     selected: keys_sql,

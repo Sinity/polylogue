@@ -553,7 +553,7 @@ const WITHOUT_A_VALUE: &[(&str, &str)] = &[
     ),
     ("deliveries", "chat left_out recipient refs"),
     ("session_links", "child parent"),
-    ("links", "page since until"),
+    ("links", "page record_value since until"),
     ("pages", "shows since until"),
     ("runs", "outcome since until"),
     ("turns", "source_errors"),
