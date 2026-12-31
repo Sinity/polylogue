@@ -150,7 +150,7 @@ Seen marks contain `{position: {item, at}}`, where `item` is the last displayed 
 - **Grain is strict.** An annotation about a session does not match its messages or tool calls. A session-level `correction` marks no tool call corrected.
 - **History and links are queries.** A note's history is `polylogue 'annotations where root:annotation:01JB7Q2M withdrawn:*'`: revisions, withdrawals, judgments and conflicts in the order of the `revises` graph, ties shown by `(created_at, id)`. The undo command carries the exact revisions a request created.
 - **Backlinks.** What links to a reference is a query: `annotations where links_to:REF`, or the `links` unit with each link's role ([query.md](query.md#units-and-fields)).
-- **As-of.** `seen_by:T` reads each annotation at the revision current among records with `created_at ≤ T`. Its `current` and `withdrawn` fields and conditions read that same standing. `created_at` is the writer's clock, so as-of reads across machines are approximate and say so.
+- **As-of.** `seen_by:T` reads each annotation at the revision current among records with `created_at ≤ T`. Its standing, conflicts, judgments, answers, open work and evidence links use that same cutoff. A later acceptance cannot close a goal in an earlier reading. `created_at` is the writer's clock, so as-of reads across machines are approximate and say so.
 
 **Target state.** Each link to a target (`about`, `evidence`, `mentions`, `cites`, `embeds`) is shown in one of six states, computed when read and never stored:
 - **current**: the target exists and its text hash equals `seen_hash`. It is shown `✓`;

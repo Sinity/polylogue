@@ -1085,6 +1085,10 @@ fn goal_stays_open_until_a_current_reply_is_accepted() {
         rows(&f, "annotations where kind:goal open:true", &["id"])[0]["id"],
         goal
     );
+    let then = rows(&f, "annotations where kind:note", &["created_at"])[0]["created_at"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     f.user(UserWrite::Assert {
         annotations: vec![NewAnnotation {
             kind: AnnotationKind::Judgment,
@@ -1099,6 +1103,17 @@ fn goal_stays_open_until_a_current_reply_is_accepted() {
     })
     .unwrap();
     assert!(rows(&f, "annotations where kind:goal open:true", &["id"]).is_empty());
+    let before = format!("annotations where kind:goal seen_by:{then} open:true");
+    assert_eq!(
+        rows(&f, &before, &["id", "open"])[0],
+        serde_json::json!({"id":goal,"open":true})
+    );
+    let before = format!("annotations where kind:note seen_by:{then} judged:unknown");
+    assert_eq!(rows(&f, &before, &["id"])[0]["id"], reply);
+    assert_eq!(
+        rows(&f, "annotations where kind:note judged:accepted", &["id"])[0]["id"],
+        reply
+    );
 }
 
 #[test]

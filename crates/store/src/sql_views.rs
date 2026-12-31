@@ -68,7 +68,10 @@ pub(crate) fn filled(query: &str) -> String {
     query
         .replace("{title}", &crate::session_sql::display_title("s"))
         .replace("{repo}", &crate::places::attribution::session("s", "repo"))
-        .replace("{conflict}", &crate::annotations::sql::in_conflict("a"))
+        .replace(
+            "{conflict}",
+            &crate::annotations::sql::in_conflict("a", &crate::annotations::sql::revisions(None)),
+        )
         .replace("{cost}", crate::cost::COST)
 }
 
