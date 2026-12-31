@@ -269,12 +269,18 @@ pub(super) fn resolve_read_paths(parsed: &mut Line) {
     if rows.explain || rows.dry_run {
         return;
     }
+    // A single attachment uses verified byte ranges, including when
+    // publishing a file. The stream encoder only handles documents.
+    let attachment = rows.steps.len() == 1 && rows.selects_attachment();
     for (step, written) in rows.steps.iter_mut().zip(&mut parsed.written) {
         let Step::Read(read) = step else { continue };
         if let Some(Destination::File(path)) = &mut written.to
             && path.is_dir()
         {
             written.to = Some(Destination::Dir(std::mem::take(path)));
+        }
+        if attachment {
+            continue;
         }
         let to = written.to.as_ref().unwrap_or(&Destination::Stdout);
         read.delivery = match to {
@@ -775,7 +781,7 @@ fn deliver(
     if !delivery.explained_locally()
         && !delivery.rows.dry_run
         && matches!(delivery.rows.steps.as_slice(), [Step::Read(_)])
-        && crate::protocol::selects_attachment(&request.arguments)
+        && delivery.rows.selects_attachment()
         && let Some(destination) = delivery
             .destination(0)
             .filter(|destination| **destination != Destination::Stdout)

@@ -110,6 +110,14 @@ impl Candidate {
 pub use super::verbs::Step;
 
 impl Rows {
+    pub(crate) fn selects_attachment(&self) -> bool {
+        let single = match self.references.as_slice() {
+            [r] => Some(r.as_str()),
+            _ => None,
+        };
+        super::selects_attachment(self.selection.as_deref(), single)
+    }
+
     /// Candidate discovery does not resume a session. Keep it out of
     /// the authored line journal even though a selected resume is an act.
     pub(crate) fn resume_listing(&self) -> bool {

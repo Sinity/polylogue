@@ -565,20 +565,13 @@ pub fn notes<T>(answer: &Answer<T>) -> impl Iterator<Item = &String> {
 }
 
 /// A single attachment selects byte ranges for both printing and file output.
-pub(crate) fn selects_attachment(arguments: &serde_json::Value) -> bool {
-    fn attachment_selection(text: &str) -> bool {
+pub(crate) fn selects_attachment(selection: Option<&str>, single_reference: Option<&str>) -> bool {
+    selection.into_iter().chain(single_reference).any(|text| {
         matches!(
             polylogue_model::Reference::parse(text.trim()),
             Ok(polylogue_model::Reference::Attachment { .. })
         )
-    }
-
-    arguments["selection"]
-        .as_str()
-        .is_some_and(attachment_selection)
-        || arguments["references"].as_array().is_some_and(
-            |refs| matches!(refs.as_slice(),[r] if r.as_str().is_some_and(attachment_selection)),
-        )
+    })
 }
 
 /// The request as a client that prints its readings sends it: a page read
@@ -591,7 +584,14 @@ pub fn printing(
     let mut request = request.clone();
     // Attachment reads choose byte ranges. A presentation default would
     // override the byte format before the daemon resolves the reference.
-    if selects_attachment(&request.arguments) {
+    let single = match request.arguments["references"]
+        .as_array()
+        .map(Vec::as_slice)
+    {
+        Some([r]) => r.as_str(),
+        _ => None,
+    };
+    if selects_attachment(request.arguments["selection"].as_str(), single) {
         return request;
     }
     let steps = request
