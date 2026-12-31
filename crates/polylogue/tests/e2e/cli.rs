@@ -1111,7 +1111,10 @@ fn terminal_resume_without_recorded_directory_is_refused_with_exit_3() {
     );
     assert_eq!(
         fallback,
-        format!("polylogue session:claude-code:{S1} brief")
+        format!(
+            "polylogue --archive {} session:claude-code:{S1} brief",
+            env.archive().display()
+        )
     );
 }
 
@@ -1234,10 +1237,16 @@ fn verb_alone_refused_off_terminal_with_lines() {
     assert_eq!(
         candidates,
         [
-            "polylogue --request-id choose --json -- session:claude-code:s1 read",
-            "polylogue --request-id choose --json -- session:claude-code:s2 read",
-            "polylogue SESSION read",
-            "polylogue latest read"
+            format!(
+                "polylogue --archive {} --request-id choose --json -- session:claude-code:s1 read",
+                env.archive().display()
+            ),
+            format!(
+                "polylogue --archive {} --request-id choose --json -- session:claude-code:s2 read",
+                env.archive().display()
+            ),
+            "polylogue SESSION read".to_owned(),
+            "polylogue latest read".to_owned()
         ]
     );
     let output = cli(
@@ -1258,8 +1267,14 @@ fn verb_alone_refused_off_terminal_with_lines() {
     assert_eq!(
         failure.candidates(),
         [
-            "polylogue --request-id pick-row --json -- session:claude-code:s1 read",
-            "polylogue --request-id pick-row --json -- session:claude-code:s2 read"
+            format!(
+                "polylogue --archive {} --request-id pick-row --json -- session:claude-code:s1 read",
+                env.archive().display()
+            ),
+            format!(
+                "polylogue --archive {} --request-id pick-row --json -- session:claude-code:s2 read",
+                env.archive().display()
+            )
         ]
     );
     let proposed: Vec<_> = failure.candidates()[1].split_whitespace().skip(1).collect();
@@ -2327,9 +2342,12 @@ fn grammar_and_feed_failures_show_the_correction_and_exit_two() {
     assert_eq!(output.status.code(), Some(2));
     assert_eq!(
         String::from_utf8(output.stderr).unwrap(),
-        concat!(
-            "polylogue: not_a_verb: \"claude-code:ID\" is not a verb; read takes no words\n",
-            "polylogue: did you mean: polylogue claude-code:ID read\n"
+        format!(
+            concat!(
+                "polylogue: not_a_verb: \"claude-code:ID\" is not a verb; read takes no words\n",
+                "polylogue: did you mean: polylogue --archive {} claude-code:ID read\n"
+            ),
+            env.archive().display()
         )
     );
     let output = cli(&env, &["dev", "feed", "--after", "bogus"]);
@@ -2378,7 +2396,10 @@ fn streamed_read_deadline_prints_its_hint_and_next_command() {
         .unwrap();
     assert_eq!(
         next,
-        "polylogue --request-id follow-deadline --deadline none -- session:claude-code:s1 read --follow"
+        format!(
+            "polylogue --archive {} --request-id follow-deadline --deadline none -- session:claude-code:s1 read --follow",
+            env.archive().display()
+        )
     );
 }
 

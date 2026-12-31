@@ -346,6 +346,7 @@ pub(in crate::writer) fn statement_session<'a>(id: &str, session: &'a str) -> &'
 pub(crate) struct ReplacedChain {
     pub(super) rows: Restated,
     pub(super) missing_aliases: BTreeSet<String>,
+    pub(super) aliases_written: bool,
     owners: Owners,
 }
 
@@ -383,6 +384,7 @@ impl ReplacedChain {
             Self {
                 rows,
                 missing_aliases,
+                aliases_written: false,
                 owners,
             },
         );
@@ -396,6 +398,7 @@ impl ReplacedChain {
         chain: i64,
         touched: &mut ChangedNames,
     ) -> Result<()> {
+        let aliases_changed = self.aliases_written || !self.missing_aliases.is_empty();
         for name in self.missing_aliases {
             tx.prepare_cached(
                 "DELETE FROM message_alias WHERE input_pk=?1 AND chain=?2 AND name=?3",
@@ -408,7 +411,10 @@ impl ReplacedChain {
         for (id, (rank, facts)) in after.sessions {
             // The alias for a joined response can appear or disappear
             // without changing the displayed body of either message.
-            if rank.0 == SessionKind::Subagent && id.starts_with("claude-code:") {
+            if (aliases_changed || touched.sessions.contains(&id))
+                && rank.0 == SessionKind::Subagent
+                && id.starts_with("claude-code:")
+            {
                 touched.remarked.insert(id.clone());
             }
             let prior = before.sessions.remove(&id);

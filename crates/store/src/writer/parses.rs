@@ -312,10 +312,7 @@ pub(crate) fn write(
     super::session_rows::write_events(tx, chain, step, &mut groups, touched)?;
     for alias in &step.rows.aliases {
         let name = alias.name.to_string();
-        if let Some(prior) = touched.replaced.get_mut(&(chain.input_pk, chain.chain)) {
-            prior.missing_aliases.remove(&name);
-        }
-        tx.prepare_cached(
+        let changed = tx.prepare_cached(
             "INSERT INTO message_alias(input_pk,chain,name,target,source_start,source_length) VALUES (?1,?2,?3,?4,?5,?6-?5)
              ON CONFLICT(input_pk,chain,name) DO UPDATE SET target=excluded.target,source_start=excluded.source_start,source_length=excluded.source_length
              WHERE target IS NOT excluded.target OR source_start<>excluded.source_start
@@ -329,6 +326,10 @@ pub(crate) fn write(
             position(alias.offset)?,
             position(alias.end)?
         ])?;
+        if let Some(prior) = touched.replaced.get_mut(&(chain.input_pk, chain.chain)) {
+            prior.missing_aliases.remove(&name);
+            prior.aliases_written |= changed != 0;
+        }
     }
     write_links(tx, chain, step, touched)?;
     write_copies(tx, chain, step, touched)?;

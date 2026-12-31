@@ -116,6 +116,12 @@ fn parser_versions_are_declared_names_and_numbers() {
                 origin.name,
                 part.name
             );
+            if part.name == crate::claude_code::PART.name
+                && origin.name == crate::claude_code::ORIGIN
+            {
+                assert_eq!(*part, crate::claude_code::FILE_PART);
+                continue;
+            }
             let version = names.entry(part.name).or_insert(part.version);
             assert_eq!(*version, part.version, "two parts are named {}", part.name);
         }
@@ -142,16 +148,27 @@ fn parser_versions_are_declared_names_and_numbers() {
 #[test]
 fn a_narrow_change_is_the_latest_one_of_a_part_its_origin_reads_with() {
     for origin in ORIGINS {
-        for change in origin.narrow_changes {
-            assert!(change.from.is_sorted(), "{}", origin.name);
+        for alternatives in origin.narrow_changes.chunk_by(|a, b| a.part == b.part) {
+            let from = alternatives
+                .iter()
+                .flat_map(|change| change.from)
+                .copied()
+                .collect::<Vec<_>>();
+            assert!(
+                from.windows(2).all(|pair| pair[0] < pair[1]),
+                "{}",
+                origin.name
+            );
             assert_eq!(
-                change.from.last().unwrap() + 1,
-                change.part.version,
+                from.last().unwrap() + 1,
+                alternatives[0].part.version,
                 "{}",
                 origin.name
             );
         }
+        let mut versions = std::collections::BTreeSet::new();
         for (before, changes) in origin.narrow_predecessors() {
+            assert!(versions.insert(before.clone()), "{}: {before}", origin.name);
             assert!(
                 changes
                     .iter()
@@ -162,6 +179,21 @@ fn a_narrow_change_is_the_latest_one_of_a_part_its_origin_reads_with() {
             assert_ne!(before, origin.parse_version(), "{}", origin.name);
         }
     }
+}
+
+#[test]
+fn native_claude_carry_checks_only_the_parts_skipped() {
+    let origin = by_name("claude-code").unwrap();
+    let mut previous = origin.narrow_predecessors();
+    let (version, copied) = previous.next().unwrap();
+    assert!(version.contains("claude-code=14,"));
+    assert_eq!(copied.len(), 1);
+    assert!(!copied[0].fields.is_empty());
+    let (version, export) = previous.next().unwrap();
+    assert!(version.contains("claude-code=15,"));
+    assert_eq!(export.len(), 1);
+    assert!(export[0].fields.is_empty());
+    assert!(previous.next().is_none());
 }
 
 /// The extension's checked-in provider table is the registry's current output;
