@@ -197,6 +197,8 @@ macro_rules! polylogue_field_declarations {
                 => Rule::NONE.sql("pl_reference('annotation',{r}a.root,{r}a.id)"),
             LinksRecordKind = f(Links,"record_kind",Match,"the kind of that annotation")
                 => Rule::NONE.sql("{r}a.kind"),
+            LinksRecordValue = f(Links,"record_value",Substring,"the value of the exact annotation revision making the link").json()
+                => Rule::NONE.sql("{r}a.value"),
             LinksRole = v(Links,"role",LinkRole::NAMES,"what the link says: about, evidence, mentions, cites, embeds, slot_of, …")
                 => Rule::NONE.sql("{r}.role"),
             LinksTarget = f(Links,"target",Match,"the reference linked to").reference_argument()

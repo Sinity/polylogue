@@ -116,7 +116,7 @@ fn old_wording_keeps_its_hit_and_attaches_only_reachable_current_links() {
     let last = revise(&middle, "adopted");
     w.note("note", None, Some("independent"), target);
     let selection = "annotations where kind:note current:* value:retired";
-    let related = "with links(record,role,target)";
+    let related = "with links(record,role,target,record_value)";
     let hit = q(&w, selection);
     let enriched = q(&w, &format!("{selection} {related}"));
     assert_eq!(enriched["count"], hit["count"]);
@@ -125,6 +125,7 @@ fn old_wording_keeps_its_hit_and_attaches_only_reachable_current_links() {
         enriched["rows"][0]["links"],
         json!([{
             "record": format!("annotation:{id}@{last}"),
+            "record_value":"adopted",
             "role":"revises",
             "target": format!("annotation:{id}@{middle}")
         }]),
@@ -150,7 +151,7 @@ fn old_wording_keeps_its_hit_and_attaches_only_reachable_current_links() {
     assert_eq!(links.len(), 2);
     assert!(links.contains(&enriched["rows"][0]["links"][0]));
     let objection = format!("annotation:{objection}@{objection}");
-    assert!(links.contains(&json!({"record":objection,"role":"challenges","target":current})));
+    assert!(links.contains(&json!({"record":objection,"role":"challenges","target":current,"record_value":"contrary evidence"})));
     w.user(UserWrite::WithdrawAnnotations {
         targets: vec![polylogue_model::Reference::parse(&objection).unwrap()],
         reason: None,
@@ -164,4 +165,88 @@ fn old_wording_keeps_its_hit_and_attaches_only_reachable_current_links() {
     );
     assert_eq!(then["rows"][0]["id"], id);
     assert_eq!(then["rows"][0]["links"], json!([]), "{then}");
+}
+
+#[test]
+fn old_wording_shows_both_current_branches_and_the_targets_of_a_resolution() {
+    use polylogue_model::{
+        RevisionReference, Timestamp,
+        annotation::{AnnotationPatch, Change},
+        authorship::Channel,
+        user::UserWrite,
+    };
+    let w = morrow();
+    let root = w.note(
+        "note",
+        None,
+        Some("retired wording"),
+        "session:claude-code:7f3a2c10-0002-4000-8000-000000000002",
+    );
+    let selection = "annotations where kind:note current:* value:retired";
+    let related = format!("{selection} with links(record,role,target,record_value)");
+    let revise = |bases: &[&str], value: &str| UserWrite::ReviseAnnotations {
+        bases: bases
+            .iter()
+            .map(|base| RevisionReference::exact(root.clone(), (*base).to_owned()))
+            .collect(),
+        patch: AnnotationPatch {
+            value: Change::Set(value.into()),
+            ..Default::default()
+        },
+        patches: Vec::new(),
+        additions: Vec::new(),
+    };
+    let first = w.user(revise(&[&root], "keep")).unwrap();
+    // An independently edited markup document can legitimately fork.
+    let mut request = polylogue_store::fixture::authored::operator_request(
+        "other-branch".into(),
+        revise(&[&root], "remove"),
+    );
+    request.authorship.via = Channel::Markup;
+    request.at = Timestamp::from_unix_ms(3).unwrap();
+    let second = w.writer.archive().user(request).unwrap().id;
+    let edge = |from: &str, to: &str, value: &str| {
+        json!({
+            "record": format!("annotation:{root}@{from}"),
+            "role": "revises",
+            "target": format!("annotation:{root}@{to}"),
+            "record_value": value
+        })
+    };
+    let branches = q(&w, &related);
+    let links = branches["rows"][0]["links"].as_array().unwrap();
+    assert_eq!(branches["count"], 1);
+    assert_eq!(links.len(), 2);
+    for (id, value) in [(&first, "keep"), (&second, "remove")] {
+        assert!(links.contains(&edge(id, &root, value)), "{branches}");
+    }
+    let keep = || {
+        let pool = w.reads().unwrap();
+        save_rows(&pool.reader().unwrap(), ask(&related)).unwrap()
+    };
+    let saved = keep();
+    let final_id = w.user(revise(&[&first, &second], "replace")).unwrap();
+    let resolved = q(&w, &related);
+    let links = resolved["rows"][0]["links"].as_array().unwrap();
+    assert_eq!(links.len(), 2);
+    for id in [&first, &second] {
+        assert!(
+            links.contains(&edge(&final_id, id, "replace")),
+            "{resolved}"
+        );
+    }
+    // The parent and count are unchanged, but each saved answer must
+    // retain the exact evidence at its own cut.
+    let later = keep();
+    assert_eq!(saved["rows"], branches["rows"]);
+    assert_eq!(later["rows"], resolved["rows"]);
+    assert_ne!(saved["rows"], later["rows"]);
+    let compact = q(&w, &format!("{selection} with links()"));
+    assert!(
+        compact["rows"][0]["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|l| l.get("record_value").is_none())
+    );
 }
