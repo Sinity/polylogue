@@ -18,11 +18,7 @@ fn authored_rows(conn: &Connection) -> Vec<(String, Vec<String>)> {
             let mut statement = conn
                 .prepare(&format!("SELECT * FROM authored.\"{table}\""))
                 .unwrap();
-            let names: Vec<String> = statement
-                .column_names()
-                .into_iter()
-                .map(str::to_owned)
-                .collect();
+            let names: Vec<String> = statement.column_names().map(str::to_owned).collect();
             let mut rows: Vec<String> = statement
                 .query_map([], |row| {
                     let mut kept = Vec::new();

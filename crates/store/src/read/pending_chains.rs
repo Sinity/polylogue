@@ -103,52 +103,60 @@ impl Reader<'_> {
             return Ok(BTreeMap::new());
         }
         let conn = self.conn()?;
-        let mut todo: Vec<_> = named.iter().map(|&id| id.clone()).collect();
-        let mut visited = HashSet::new();
-        let mut files = BTreeMap::new();
         let lagging = crate::stored_chains::lagging(conn, contracts)?;
-        while let Some(id) = todo.pop() {
-            if !visited.insert(id.clone()) {
-                continue;
-            }
+        let mut frontier: Vec<_> = named.iter().map(|&id| id.clone()).collect();
+        let mut visited: HashSet<_> = frontier.iter().cloned().collect();
+        let mut inputs = BTreeMap::<String, bool>::new();
+        let mut unknown = BTreeMap::<String, Vec<String>>::new();
+        while !frontier.is_empty() {
             self.check()?;
-            let key = id.to_string();
-            let known: Vec<String> = conn.values(
-                "SELECT DISTINCT k.id FROM session_parse s JOIN input_key k ON k.pk = s.input_pk
-                 WHERE s.session_id = ?1 AND EXISTS (SELECT 1 FROM message_parse m
-                     WHERE m.session_id = s.session_id AND m.input_pk = s.input_pk)",
-                [&key],
+            let keys = serde_json::to_string(
+                &frontier.iter().map(ToString::to_string).collect::<Vec<_>>(),
             )?;
-            if let Some(lagging) = &lagging {
-                let inputs = if known.is_empty() {
-                    crate::stored_chains::unparsed_naming(
-                        conn,
-                        lagging,
-                        id.origin().as_str(),
-                        id.native().as_str(),
-                    )?
-                } else {
-                    known.clone()
-                };
-                let mut pending = conn.prepare_cached(&format!(
-                    "SELECT c.input, max(c.grew OR NOT c.parsed) FROM json_each(?2) i
-                     CROSS JOIN stored_chain c ON c.input = i.value
-                     WHERE {} GROUP BY c.input",
-                    crate::stored_chains::ALIKE
-                ))?;
-                let rows = pending
-                    .query_map(params![lagging, serde_json::to_string(&inputs)?], |row| {
-                        Ok((row.get(0)?, row.get(1)?))
-                    })?;
-                for row in rows {
-                    let (input, unread) = row?;
-                    // A parent's later lines follow the inherited prefix.
-                    // Another reference or session in this same input can
-                    // still need those lines. Keep the strongest demand.
-                    *files.entry(input).or_insert(false) |=
-                        unread && (named.contains(&id) || known.is_empty());
+            let mut found = vec![false; frontier.len()];
+            let mut known = conn.prepare_cached(
+                "SELECT DISTINCT i.key, k.id FROM json_each(?1) i
+                 CROSS JOIN session_parse s ON s.session_id=i.value
+                 JOIN input_key k ON k.pk = s.input_pk
+                 WHERE EXISTS (SELECT 1 FROM message_parse m
+                     WHERE m.session_id = s.session_id AND m.input_pk = s.input_pk)",
+            )?;
+            let mut rows = known.query([&keys])?;
+            while let Some(row) = rows.next()? {
+                let index: usize = row.get(0)?;
+                found[index] = true;
+                // Later lines in a parent follow the inherited prefix. A
+                // named session in the same file still needs those lines.
+                *inputs.entry(row.get(1)?).or_default() |= named.contains(&frontier[index]);
+            }
+            if lagging.is_some() {
+                for (id, known) in frontier.drain(..).zip(found) {
+                    if !known {
+                        unknown
+                            .entry(id.origin().as_str().to_owned())
+                            .or_default()
+                            .push(id.native().as_str().to_owned());
+                    }
+                }
+            } else {
+                frontier.clear();
+            }
+            let parents: Vec<String> = conn.values(
+                "SELECT DISTINCT parent_id FROM session_prefix
+                 WHERE child_id IN (SELECT value FROM json_each(?1))",
+                [&keys],
+            )?;
+            for parent in parents {
+                if let Ok(id) = SessionId::parse(&parent)
+                    && visited.insert(id.clone())
+                {
+                    frontier.push(id);
                 }
             }
+        }
+        let mut files = BTreeMap::new();
+        // Only a known transcript identifies the import whose assets it needs.
+        if !inputs.is_empty() {
             let assets: Vec<String> = conn.values(
                 &format!(
                     "SELECT DISTINCT m.input FROM import_member m
@@ -157,15 +165,29 @@ impl Reader<'_> {
                         CROSS JOIN import_member source ON source.input = i.value)
                        AND {DUE_SIDECAR}"
                 ),
-                params![serde_json::to_string(&known)?, crate::assets::RULES],
+                params![
+                    serde_json::to_string(&inputs.keys().collect::<Vec<_>>())?,
+                    crate::assets::RULES
+                ],
             )?;
-            for asset in assets {
-                files.entry(asset).or_insert(false);
-            }
-            for (parent, _, _) in crate::lineage::inherited_prefixes(conn, &key)? {
-                if let Ok(parent) = SessionId::parse(&parent) {
-                    todo.push(parent);
+            files.extend(assets.into_iter().map(|input| (input, false)));
+        }
+        if let Some(lagging) = lagging {
+            for (origin, ids) in unknown {
+                self.check()?;
+                for input in crate::stored_chains::unparsed_naming(conn, &lagging, &origin, &ids)? {
+                    inputs.insert(input, true);
                 }
+            }
+            let mut pending = conn.prepare_cached(&format!(
+                "SELECT c.input, max(i.value AND (c.grew OR NOT c.parsed)) FROM json_each(?2) i
+                 CROSS JOIN stored_chain c ON c.input = i.key
+                 WHERE {} GROUP BY c.input",
+                crate::stored_chains::ALIKE
+            ))?;
+            let mut rows = pending.query(params![lagging, serde_json::to_string(&inputs)?])?;
+            while let Some(row) = rows.next()? {
+                files.insert(row.get(0)?, row.get(1)?);
             }
         }
         Ok(files)
