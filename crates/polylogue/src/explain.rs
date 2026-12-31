@@ -291,7 +291,10 @@ fn view_help(view: polylogue_model::read::View) -> (&'static str, &'static str) 
         ),
         View::Contents => ("page", "list slots without running embedded queries"),
         View::Compare => ("sessions or messages", "align answers by prompt"),
-        View::Trace => ("a message, span, block or tool call", "where it came from"),
+        View::Trace => (
+            "a message, span, block, tool call, file line or single matching message or block",
+            "where it came from",
+        ),
     }
 }
 

@@ -345,6 +345,9 @@ fn help_for_a_unit_opens_its_field_catalog() {
 #[test]
 fn help_topics_print_declared_registries() {
     for (topic, expected) in [
+        ("read", "tools:full"),
+        ("read", "spawns:card|full|N"),
+        ("read", "dialogue"),
         ("origins", "codex"),
         ("derived", "session_span"),
         ("settings", "browser.actions"),

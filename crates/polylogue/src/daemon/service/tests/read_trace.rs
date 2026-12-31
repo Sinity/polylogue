@@ -379,3 +379,29 @@ fn derived_trace_sets_rebuild_identically() {
     d.wait_for(|status| status["store"]["messages"] == 4 && status["store"]["search_pending"] == 0);
     assert_eq!(traces(&d), before);
 }
+
+#[test]
+fn trace_of_one_failed_call_keeps_its_listed_block_and_full_source_chain() {
+    let d = test_daemon::start_over_morrow(&|_| {});
+    let query = "tool_calls where outcome:error";
+    let multiple = crate::test_answers::refusal(read(query).answer(&d.daemon));
+    assert_eq!(multiple.code.as_deref(), Some("invalid_query"));
+    let empty =
+        crate::test_answers::refusal(read("tool_calls where tool:NoSuchTool").answer(&d.daemon));
+    assert_eq!(empty.code.as_deref(), Some("not_found"));
+    let selected = crate::test_answers::read(
+        read("tool_calls where outcome:error | limit 1").answer(&d.daemon),
+    );
+    let item = card(&selected).item.to_string();
+    assert!(
+        matches!(
+            item.as_str(),
+            "block:claude-code:c2000000-0000-4000-8000-000000000008#0"
+                | "block:claude-code:c4000000-0000-4000-8000-000000000004#0"
+        ),
+        "{item}"
+    );
+    let direct = crate::test_answers::read(read(&item).answer(&d.daemon));
+    assert_eq!(selected.document.header.target, item);
+    assert_eq!(card(&direct), card(&selected));
+}
