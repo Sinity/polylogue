@@ -523,6 +523,23 @@ pub(crate) fn in_query_archive(unit: Unit) -> bool {
     matches!(unit, Unit::Queries | Unit::Runs)
 }
 
+/// Dense positions preserve ordering. Membership, citations and saved rows
+/// identify the original block, even after the gaps in an export are filled.
+/// Keep the ordinary integer key whenever the ordinal fits SQLite, otherwise
+/// use its exact decimal representation instead of saturating at i64::MAX.
+pub(super) fn identity_value(unit: Unit, part: usize, expression: &str, a: &Aliases) -> String {
+    let block = match (unit, part) {
+        (Unit::Blocks, 1) => &a.b,
+        (Unit::ToolCalls, 1) => &a.cb,
+        _ => return a.expand(expression),
+    };
+    format!(
+        "CASE WHEN {block}.source_position IS NULL THEN {block}.position
+             WHEN CAST(CAST({block}.source_position AS INTEGER) AS TEXT) = {block}.source_position
+             THEN CAST({block}.source_position AS INTEGER) ELSE {block}.source_position END"
+    )
+}
+
 /// Whether NULL is a value of this part of a row's identity. The writer
 /// keeps one link for each reason, branch point and spawning call, none
 /// included. Any other part is always known: without it two rows could be

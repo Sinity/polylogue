@@ -1460,7 +1460,10 @@ fn identity_target(unit: Unit, values: &[Value]) -> Option<ReadTarget> {
         Unit::Deliveries => Some(ReadTarget::Delivery(text(0)?.to_owned())),
         Unit::Blocks | Unit::ToolCalls => Some(ReadTarget::Block {
             message: MessageId::parse(text(0)?).ok()?,
-            n: values.get(1)?.as_u64()?,
+            n: match values.get(1)? {
+                Value::String(n) => crate::encoding::source_ordinal(n).ok()?,
+                value => value.as_u64()?,
+            },
         }),
         _ => None,
     }
