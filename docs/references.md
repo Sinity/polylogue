@@ -1,8 +1,14 @@
 # References
 
-A reference names one thing in the archive, or one thing outside it, in a form every surface accepts: the CLI, MCP, HTTP, hooks, markup in transcripts, the web reader and the import of user state. One grammar and one parser serve all of them. A reference is one form of a line's selection ([query.md](query.md#selections)); how references appear inside query text is [query.md](query.md#references-inside-queries); row numbers (`@3`, `@3.2`, `@2-5`, `@1,4`, `@all`) are the command line's own and are [terminal.md](terminal.md#row-numbers). The command line resolves `@N.M` to the `span:` of hit M of row N as printed, so a search hit can be placed or cited exactly.
+A reference lets a person or agent reopen a target without reconstructing the search that found it. Choose the most specific target you need. A session gives context, a message identifies a contribution, and a block can identify one tool call within a message.
 
-Designs not built are in [unbuilt.md](unbuilt.md#references).
+For example, the [Morrow failure query](query.md) returns `block:claude-code:c2000000-0000-4000-8000-000000000008#0` for the failed `cargo test`. With the sample daemon running, use this from the demo directory.
+
+```sh
+polylogue --archive ./archive 'block:claude-code:c2000000-0000-4000-8000-000000000008#0' read --view trace
+```
+
+Keep a full reference in scripts and notes. A short prefix must remain unambiguous. [Row numbers](terminal.md#row-numbers) are temporary shortcuts for the current terminal. See [proposals](unbuilt.md#references) for other forms under consideration.
 
 ## Forms
 

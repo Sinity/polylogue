@@ -1,10 +1,10 @@
 # Terminal interface
 
-What a person sees in a terminal: what bare `polylogue` prints, the picker, the editor, row numbers, footers and next lines, refusals, output, the cheatsheet and help topics, `--explain`, and the defaults a person would guess. The grammar these present is [interfaces.md](interfaces.md); completion is [completion.md](completion.md).
+Run `polylogue` to see the current archive, then type a word to search. In a terminal, `polylogue chrono` lists matching sessions and `polylogue @1 read` opens the first one. Run both in the same terminal. A later list replaces the [row numbers](#row-numbers).
 
-The designed start screen is in [unbuilt.md](unbuilt.md#terminal-interface).
+For a script, keep the [reference](references.md) from the result. Row numbers require a terminal on both input and output. Use `--json` for machine values, especially when a command or reference wraps on screen.
 
-Nothing here needs a manual. Every mechanism teaches the same grammar in the same words and shows a runnable line, never a description of one; every line any of them prints is parsed by the real line parser in a test.
+See [the picker](#the-picker) for interactive selection, [output](#output) for pipes and files, and [refusals](#refusals) when a command needs correction. The [Morrow tour](../README.md#a-tour-on-the-morrow-archive) gives you an isolated archive to try these features. Proposed changes to the start screen are in [unbuilt designs](unbuilt.md#terminal-interface).
 
 ## The start screen
 

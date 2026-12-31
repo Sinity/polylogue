@@ -1,8 +1,12 @@
 # Agent context
 
-How Polylogue packages context for an agent: the one `brief` verb and its forms, the brief for a directory that hooks inject at session start, the brief of a session (its takeover), of a search (its recall) and of a page, budgets, deliveries, and advisories. Briefs use the [trust rendering](agents.md#trust-rendering) of the agent pages and the shared [reading pipeline](reading.md); sending text to a session is `send` ([session-control.md](session-control.md#send)), and continuing a session's work in another harness is `resume --in` ([session-control.md](session-control.md#resume)).
+Choose a brief by what the next agent needs to know.
 
-Designs not built are in [unbuilt.md](unbuilt.md#agent-context).
+- **Where should I start in this directory?** Run `polylogue brief` for local work, notes and recent activity.
+- **What did the previous session leave unfinished?** Run `polylogue latest brief`, or supply a [session reference](references.md#forms) to name the session explicitly.
+- **What do we already know about this topic?** Run `polylogue 'date parsing' brief` to collect evidence across conversations.
+
+Check [budgets](#budgets) for omissions and [deliveries](#deliveries) to distinguish preparation from delivery. See [agents](agents.md) for MCP calls and [proposals](unbuilt.md#agent-context) for future designs.
 
 ## Brief
 
