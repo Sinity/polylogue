@@ -458,3 +458,58 @@ fn identical_side_files_keep_their_own_calls_as_the_transcript_grows() {
         );
     });
 }
+
+/// The parent saw only the tool part of a response. A later call with
+/// the same ID and input belongs to a different response and still counts.
+#[test]
+fn copied_agent_progress_counts_the_call_once_in_either_order() {
+    let call =
+        json!({"type":"tool_use","id":"again","name":"Bash","input":{"command":"cargo test"}});
+    let reply = |uuid: &str, response: &str, block: Value| {
+        json!({
+            "type":"assistant", "uuid":uuid, "agentId":"worker", "sessionId":"root",
+            "timestamp":"2026-03-01T10:00:01Z",
+            "message":{"role":"assistant","id":response,"content":[block]}
+        })
+    };
+    let first = reply("first", "one", json!({"type":"text","text":"Checking."}));
+    let second = reply("second", "one", call.clone());
+    let independent = reply("third", "two", call);
+    let progress = json!({
+        "type":"progress","uuid":"event","sessionId":"root","parentToolUseID":"spawn",
+        "timestamp":"2026-03-01T10:00:01Z",
+        "data":{"type":"agent_progress","agentId":"worker","message":second}
+    });
+    let files = [
+        claude_file("root.jsonl", &format!("{progress}\n")),
+        claude_file(
+            "root/subagents/agent-worker.jsonl",
+            &format!("{first}\n{second}\n{independent}\n"),
+        ),
+    ];
+    check_in_parts(&files, 128, &|home| {
+        assert_eq!(
+            home.count(
+                "SELECT tool_call_count AS n FROM session WHERE id='claude-code:agent-worker'"
+            ),
+            2
+        );
+        // Keep both source ranges and the independently repeated call.
+        assert_eq!(
+            home.count("SELECT count(*) AS n FROM tool_call WHERE call_id='again'"),
+            3
+        );
+        assert_eq!(
+            home.count(
+                "SELECT count(*) AS n FROM message m JOIN message_parse p ON p.pk=m.statement_pk
+             JOIN message_alias a ON a.name=m.id AND a.target=m.duplicate_of
+             WHERE m.id='claude-code:second' AND m.duplicate_of='claude-code:first'
+             AND p.input_pk<>a.input_pk AND p.source_length>0 AND a.source_length>0"
+            ),
+            1
+        );
+        assert_eq!(home.count(
+            "SELECT count(*) AS n FROM message WHERE id='claude-code:third' AND duplicate_of IS NULL"
+        ), 1);
+    });
+}

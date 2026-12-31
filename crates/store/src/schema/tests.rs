@@ -667,3 +667,72 @@ fn existing_shared_messages_keep_their_parent_dependencies_on_upgrade() {
     w.write_snapshot_at("s", 1, vec![first]);
     assert_eq!(claims(&w)[0], now[1]);
 }
+
+#[test]
+fn claude_copy_upgrade_rereads_only_imports_and_chains_with_overlapping_responses() {
+    use crate::fixture::writer::{WriterArchive, message, row, shell_block, sid};
+    use polylogue_model::{Alias, Output, Role, Session, SessionKind};
+    use serde_json::json;
+
+    let mut archive = WriterArchive::new();
+    let statement = |name: &str| {
+        let mut record = row(
+            0,
+            message(
+                name,
+                "agent-child",
+                Role::Assistant,
+                1000,
+                vec![shell_block("check", "cargo test")],
+            ),
+        );
+        record.response = Some("response".into());
+        record.end = 1;
+        Output {
+            sessions: vec![Session::new(sid("agent-child"), SessionKind::Subagent)],
+            messages: vec![record],
+            ..Default::default()
+        }
+    };
+    let partial = statement("part");
+    let mut whole = statement("first");
+    whole.aliases.push(Alias {
+        offset: 1,
+        end: 2,
+        name: partial.messages[0].message.id.clone(),
+        target: Some(whole.messages[0].message.id.clone()),
+    });
+    let count = |archive: &WriterArchive| {
+        archive
+            .rows("SELECT tool_call_count AS calls FROM session WHERE id='claude-code:agent-child'")
+    };
+    archive.write_output("parent", "claude-code", "/p/parent", partial, 1);
+    archive.write_output("child", "claude-code", "/p/child", whole.clone(), 2);
+    assert_eq!(count(&archive), [json!({"calls":1})]);
+    {
+        let conn = crate::archive::open_write(&archive.archive.index_db(), 64).unwrap();
+        conn.execute_batch(
+            "INSERT INTO input_key(id,origin,route) VALUES ('import','claude-code','copy'),('unrelated','codex','copy');
+             INSERT INTO parse_state(input_pk,chain,state,parser_version,parsed_length,waiting)
+             SELECT pk,1,'parsed','previous',20,0 FROM input_key WHERE route='copy';"
+        ).unwrap();
+        conn.execute_batch(include_str!("index/parse/0009-claude_copies.sql"))
+            .unwrap();
+        let pending: Vec<String> = conn
+            .prepare(
+                "SELECT k.id FROM parse_state p JOIN input_key k ON k.pk=p.input_pk
+             WHERE p.force_reparse=1 ORDER BY k.id",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(pending, ["child", "import"]);
+    }
+    // A replacement may change only the alias, leaving both bodies intact.
+    archive.reparse_output("child", statement("first"), true);
+    assert_eq!(count(&archive), [json!({"calls":2})]);
+    archive.reparse_output("child", whole, true);
+    assert_eq!(count(&archive), [json!({"calls":1})]);
+}

@@ -1,4 +1,4 @@
-//! A response of a cloud session of which one copy holds only a part.
+//! A cloud transcript or a parent’s agent progress may hold only part of a response.
 //!
 //! A transcript has a record for each part of a response, and the message
 //! they make has the name of the first. A copy that begins inside a response
@@ -20,7 +20,11 @@ struct Whole {
     id: String,
 }
 
-pub(super) fn parts(conn: &Connection, session_pk: i64) -> Result<HashMap<i64, Mark>> {
+pub(super) fn parts(
+    conn: &Connection,
+    session_pk: i64,
+    child: Option<&str>,
+) -> Result<HashMap<i64, Mark>> {
     let mut statement = conn.prepare_cached(
         "SELECT DISTINCT part.pk, whole.pk, whole.id
          FROM message part
@@ -29,10 +33,17 @@ pub(super) fn parts(conn: &Connection, session_pk: i64) -> Result<HashMap<i64, M
          CROSS JOIN message_parse p ON p.pk = part.statement_pk
          CROSS JOIN message_parse w ON w.pk = whole.statement_pk
          WHERE part.session_pk = ?1 AND p.response_key = w.response_key
+           AND (?2 IS NULL OR ((p.input_pk, p.chain) <> (a.input_pk, a.chain)
+           AND EXISTS (
+               SELECT 1 FROM message_parse witness
+               WHERE witness.message_id = a.target AND witness.input_pk = a.input_pk
+                 AND witness.chain = a.chain AND witness.session_id = ?2
+                 AND witness.response_key = p.response_key
+           )))
          ORDER BY part.pk, whole.id",
     )?;
     let mut candidates = BTreeMap::<i64, Vec<Whole>>::new();
-    let mut rows = statement.query([session_pk])?;
+    let mut rows = statement.query(rusqlite::params![session_pk, child])?;
     while let Some(row) = rows.next()? {
         candidates.entry(row.get(0)?).or_default().push(Whole {
             pk: row.get(1)?,
