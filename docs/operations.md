@@ -1,6 +1,8 @@
 # Operations
 
-Running Polylogue: the daemon's lifetime, its idle and steady-state work, the halt state, latency classes and deadlines, the daemon's cache, `status` with its stages and time left, the check of every stored byte, notices, and the change feed. Setting up and keeping an archive (installing, configuration and `set`, `embed`, `demo`, deployment, upgrades, backup and restore) is [installing.md](installing.md).
+Start with `polylogue status`. If the daemon is unavailable, check [how it starts and stops](#the-daemon). If it answers but a conversation is missing, compare [capture status](capture.md#capture-status) with [processing progress](#status). A captured input can still be waiting for parsing or search indexing.
+
+For a slow query, see [deadlines](#latency-classes-and-deadlines). For repeated failures, check [notices](#notices). See [installation and maintenance](installing.md) before upgrading or restoring an archive.
 
 Neighbouring facts live elsewhere: the durability order and pipeline are [architecture.md#durability](architecture.md#durability) and [architecture.md#pipeline](architecture.md#pipeline); the command forms and exit codes are [interfaces.md](interfaces.md#commands); the start screen is [terminal.md](terminal.md#the-start-screen); the schema tools are [archive.md#schema-tools](archive.md#schema-tools); Polylogue on Sinex is in [primary mode](primary-mode.md); the notice rule schema and its evaluator are common's [signals](https://github.com/Sinity/polylogue-sinex-common/blob/master/crates/signals/README.md); the web views of status, notices and settings are [web.md](web.md).
 

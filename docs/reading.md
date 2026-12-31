@@ -1,10 +1,20 @@
 # Reading
 
-How `read` turns selected rows into text a person or a model acts on: what can be read, views, show and hide, ranges, paging and budgets, formats and destinations, writing a selection out to a directory, attachment bytes, alternates, neutral names, the compare view, and the trace view. How a transcript is composed and rendered (parents, branches, compaction, headers, tool calls, thinking, value states, text as stored, rendering for models) is [transcripts.md](transcripts.md). What is stored is [sessions.md](sessions.md); the line grammar and the `read` verb's options are [interfaces.md](interfaces.md#verb-words); selections are [query.md](query.md); derived figures a reading shows are [measures.md](measures.md); `read --follow` is [session-control.md](session-control.md#following); `brief`, which uses this page's budgets and token estimator, is [agent-context.md](agent-context.md#brief); reading a page (its layouts, forms, contents, changes and past states) is [pages.md](pages.md#reading), and the links, citations, embeds and inclusions in its text are [page-text.md](page-text.md); web pages are [web.md](web.md).
+Use `read` after a selection to open the result. In a terminal, `polylogue @1 read` opens the first row of the previous list. For a durable citation, keep the [reference](references.md) printed with the result.
 
-Designs not built are in [unbuilt.md](unbuilt.md#reading).
+To see where a failed tool call came from, run this from the [Morrow demo directory](../README.md#a-tour-on-the-morrow-archive) with its daemon running.
 
-Reading shows what was asked, what the model did, which commands ran and how they ended, what the model had in context, and which session grew out of which. Tool outcomes, lineage and cost are records to cite, not summaries.
+```sh
+polylogue --archive ./archive 'tool_calls where outcome:error | limit 1' read --view trace
+```
+
+The [trace](#trace) follows the selected block to the invocation and stored input bytes. A new search can select a different row as the archive changes. To revisit the same call, use its block reference in place of the quoted selection.
+
+- Choose a [view](#views) and a [range](#ranges) to control what appears. [Transcripts](transcripts.md) explains how branches and compactions affect the result.
+- See [paging and budgets](#paging-and-budgets) for continuing a long read and [formats and destinations](#formats-and-destinations) for writing one to a file.
+- To watch an active session, use [follow](session-control.md#following). For a handover, request a [brief](agent-context.md#brief). See [reading a page](pages.md#reading) for authored material.
+
+See [proposed changes](unbuilt.md#reading) for designs outside the current build.
 
 ## Principles
 

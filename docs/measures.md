@@ -1,12 +1,10 @@
 # Derived data and measures
 
-Everything Polylogue computes from parsed sessions: the rules every derived product follows, the catalog of products, and the measures over them (usage and cost, quota and plans, time, tool behaviour, comparison, reports, rankings and agreement). The parsed rows these products read are [sessions.md](sessions.md); query grammar and paging are [query.md](query.md), `group by` and `agg` are [query.md](query.md#related-rows-and-transforms); saved results, figures and findings are [saved-queries.md](saved-queries.md) and judgment notes [annotations.md](annotations.md), and how rankings and agreement are used in judging [judging.md](judging.md); semantic ranking is [search.md](search.md#semantic-ranking); how figures appear in a read is [reading.md](reading.md); chart and page layout is [web.md](web.md); the brief is [agent-context.md](agent-context.md#brief).
+Put `| measure NAME` at the end of a query. For example, run `polylogue 'sessions since:30d | measure usage'` for recorded usage in a recent selection. Run `polylogue help transforms` to see available measures. Quote an option containing commas as one value, as in `sessions | measure "contrast:origin,words"`.
 
-Designs not built are in [unbuilt.md](unbuilt.md#measures).
+Choose [cost and usage](#cost-and-usage) for tokens and pricing, [time](#time) for elapsed work or [tool behaviour](#tool-behaviour) for command outcomes. A figure includes its unit and the coverage of the underlying records. An API-equivalent price estimates what the recorded work would cost at list prices. It cannot tell you what a subscription charged.
 
-Measurement addresses four questions for someone who runs many agents on subscriptions: how much of the subscription is left and when it runs out; what something cost, and would have cost at API prices; where an agent's time went and how agents behave; what one set of sessions looks like beside another. Every figure is computed from records, never guessed from prose, and says what it counts and what it could not count.
-
-A measure is the last transform of a query, `| measure NAME`, so every measure, report, day and cost figure is a query: `polylogue 'repo:sinex since:30d | measure usage'`. Options follow the name after colons, and the whole is one query scalar: quote an option containing commas, for example `sessions | measure "contrast:origin,words"`. `help transforms` lists the measures with their options.
+See [session structure](#session-structure) for how related sessions count, [query transforms](query.md#related-rows-and-transforms) for grouping and [judging](judging.md) for comparisons. [Proposed measures](unbuilt.md#measures) are described separately.
 
 ## Principles
 
@@ -246,6 +244,20 @@ Two parts are joined when a query reads, because one change would otherwise rewr
 - **`outlier`** is true when the session's cost or wall span is at least three times the median of its repository's sessions last active in the 30 days before it. The repositories are those the session worked in (the remote, or the root commit where there is none); in several, one is enough. A query computes the set of outliers once, in one pass over the sessions in time order, and prices each session's own responses once for it, as the field `cost` does. Stored, each session's change would rewrite the answer of every session in the next 30 days.
 
 ## Cost and usage
+
+### Why a list of six sessions can measure eight
+
+With the [Morrow demo](../README.md#a-tour-on-the-morrow-archive) running, compare the ordinary list with `polylogue --archive ./archive 'sessions | measure usage'` from the demo directory.
+
+| Selection | Listed | Sessions contributing to usage |
+| --- | ---: | ---: |
+| `sessions` | 6 | 8 |
+| `sessions where kind:main` | 7 | 8 |
+| `sessions where kind:*` | 8 | 8 |
+
+The default list groups related sessions. Usage includes all eight physical sessions. The explicit main-session selection also reaches eight because usage follows structural descendants and counts each session once. Two sessions have a parent. Adding that count to the seven listed rows would count a child twice.
+
+For JSON, inspect `session_scope` and `sessions` together. The child, compaction and hidden counts can overlap. Morrow also has nine items with unknown response boundaries, so its response total is unknown even though the number of sessions is exact.
 
 ### Token kinds and populations
 
