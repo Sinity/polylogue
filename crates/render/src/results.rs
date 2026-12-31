@@ -7,7 +7,6 @@ use crate::{Format, html::escape};
 use polylogue_model::price::UNPRICED_BESIDE;
 use serde_json::Value;
 use std::io::{self, Write};
-use unicode_width::UnicodeWidthStr;
 
 /// A CLI listing. Only a terminal that will remember the rows supplies a width.
 pub fn listing(
@@ -168,56 +167,41 @@ fn render_table(
             .filter(|count| *count > 0)
     };
     let columns: Vec<String> = described.iter().map(|(name, _)| name.clone()).collect();
-    let cells: Vec<Vec<String>> = rows
-        .iter()
-        .map(|r| {
-            described
-                .iter()
-                .map(|(c, kind)| {
-                    let value = &r[c.as_str()];
-                    if let ("money", Value::Number(n)) = (*kind, value)
-                        && let Some(text) = polylogue_model::money::nusd_from_usd(&n.to_string())
-                            .map(polylogue_model::money::usd_display)
-                    {
-                        match left_out(r, c) {
-                            Some(unpriced) => format!("≥ {text} ({unpriced} unpriced)"),
-                            None if is_lower_bound(r, c) => format!("≥ {text}"),
-                            None => text,
-                        }
-                    } else if let (Some(unit), Value::Number(_)) = (duration_unit(kind), value) {
-                        // A duration keeps its unit: milliseconds and seconds
-                        // are both plain numbers in the reply.
-                        format!("{} {unit}", cell(value))
-                    } else if format == Format::Terminal {
-                        terminal_cell(value)
-                    } else {
-                        cell(value)
-                    }
-                })
-                .collect()
-        })
-        .collect();
-    // A short label describes the occurrence, never a different session
-    // projected into one of its cells.
-    let mut cells = cells;
     let references = data["references"]
         .as_array()
         .filter(|refs| refs.len() == rows.len());
-    if labels != RowLabels::Cli(None)
-        && let (Some(references), Some(short)) = (references, data["short_references"].as_array())
-    {
-        for (n, label) in short.iter().enumerate().take(rows.len()) {
-            let Some(label) = label.as_str() else {
-                continue;
-            };
-            let Some(session) = session_id(&references[n]) else {
-                continue;
-            };
-            for (at, (name, _)) in described.iter().enumerate() {
-                if data["columns"][at]["reference"] == "session"
-                    && rows[n][name.as_str()] == session
+    let row_cells = |(n, &r): (usize, &&Value)| {
+        let mut cells: Vec<String> = described
+            .iter()
+            .map(|(c, kind)| {
+                let value = &r[c.as_str()];
+                if let ("money", Value::Number(n)) = (*kind, value)
+                    && let Some(text) = polylogue_model::money::nusd_from_usd(&n.to_string())
+                        .map(polylogue_model::money::usd_display)
                 {
-                    cells[n][at] = if format == Format::Terminal {
+                    match left_out(r, c) {
+                        Some(unpriced) => format!("≥ {text} ({unpriced} unpriced)"),
+                        None if is_lower_bound(r, c) => format!("≥ {text}"),
+                        None => text,
+                    }
+                } else if let (Some(unit), Value::Number(_)) = (duration_unit(kind), value) {
+                    // A duration keeps its unit: milliseconds and seconds
+                    // are both plain numbers in the reply.
+                    format!("{} {unit}", cell(value))
+                } else if format == Format::Terminal {
+                    terminal_cell(value)
+                } else {
+                    cell(value)
+                }
+            })
+            .collect();
+        if labels != RowLabels::Cli(None)
+            && let Some(label) = data["short_references"][n].as_str()
+            && let Some(session) = references.and_then(|refs| session_id(&refs[n]))
+        {
+            for (at, (name, _)) in described.iter().enumerate() {
+                if data["columns"][at]["reference"] == "session" && r[name.as_str()] == session {
+                    cells[at] = if format == Format::Terminal {
                         crate::terminal::escape(label)
                     } else {
                         label.to_owned()
@@ -225,28 +209,58 @@ fn render_table(
                 }
             }
         }
-    }
+        cells
+    };
+    let cell_rows = || rows.iter().enumerate().map(row_cells);
     if format == Format::Html {
         if !rows.is_empty() {
-            html(data, &columns, &cells, &rows, out)?;
+            html(data, &columns, &cell_rows().collect::<Vec<_>>(), &rows, out)?;
         }
-    } else {
-        let starts = match labels {
-            RowLabels::Cli(Some(_)) => references
+    } else if let RowLabels::Cli(width) = labels {
+        let starts: Option<Vec<String>> = match width {
+            Some(_) => references
                 .is_some_and(|refs| refs.iter().all(Value::is_string))
-                .then(|| (1..=cells.len()).map(|n| format!("@{n}")).collect()),
-            RowLabels::Cli(None) => references
+                .then(|| (1..=rows.len()).map(|n| format!("@{n}")).collect()),
+            None => references
                 .and_then(|refs| refs.iter().map(|r| r.as_str().map(str::to_owned)).collect()),
-            RowLabels::References => row_references(data, &cells),
         };
         let tools = data["unit"] == "tool_calls";
-        let widths = column_widths(&columns, &cells, labels);
-        if let RowLabels::Cli(width) = labels
-            && (tools
-                || has_snippets(&rows)
-                || !fits(&widths, starts.as_deref(), width.unwrap_or(100)))
-        {
-            for (n, row) in rows.iter().enumerate() {
+        let mut widths: Vec<_> = columns
+            .iter()
+            .map(|name| display_width(&crate::terminal::escape(name)))
+            .collect();
+        let prefix = starts.as_ref().map_or(0, |labels| {
+            labels.iter().map(|l| display_width(l)).max().unwrap_or(0) + 2
+        });
+        let separators = 2 * columns.len().saturating_sub(1);
+        let limit = width.unwrap_or(100);
+        // Hits and tools are records from the start. Abandon the table as
+        // soon as one row makes its columns wider than the available space.
+        let mut table = Vec::new();
+        if !tools && !has_snippets(&rows) {
+            for cells in cell_rows() {
+                for (col, value) in widths.iter_mut().zip(&cells) {
+                    *col = (*col).max(display_width(value));
+                }
+                if prefix + widths.iter().sum::<usize>() + separators > limit {
+                    break;
+                }
+                table.push(cells);
+            }
+        }
+        if table.len() == rows.len() {
+            terminal(
+                &columns,
+                &table,
+                &rows,
+                out,
+                color,
+                starts.as_deref(),
+                (&widths, labels),
+            )?;
+        } else {
+            drop(table);
+            for (n, (row, cells)) in rows.iter().zip(cell_rows()).enumerate() {
                 let number = starts
                     .as_ref()
                     .filter(|_| width.is_some())
@@ -273,7 +287,7 @@ fn render_table(
                 };
                 for &key in priority {
                     if let Some(i) = columns.iter().position(|name| name == key) {
-                        let value = &cells[n][i];
+                        let value = &cells[i];
                         parts.push(if key == "exit_code" {
                             format!("exit {value}")
                         } else {
@@ -284,7 +298,7 @@ fn render_table(
                 if let Some(reference) = reference {
                     parts.push(crate::terminal::escape(reference));
                 }
-                for (key, value) in columns.iter().zip(&cells[n]) {
+                for (key, value) in columns.iter().zip(&cells) {
                     let repeats_id = key == "id"
                         && reference.is_some_and(|r| {
                             r == value.as_str()
@@ -296,34 +310,54 @@ fn render_table(
                     }
                     parts.push(format!("{}={value}", crate::terminal::escape(key)));
                 }
-                write_fields(out, &parts, width.unwrap_or(100))?;
+                write_fields(out, &parts, width)?;
                 attached(row, out, "    ")?;
             }
-        } else {
-            terminal(
-                &columns,
-                &cells,
-                &rows,
-                out,
-                color,
-                starts.as_deref(),
-                (&widths, labels),
-            )?;
         }
+    } else {
+        let cells = cell_rows().collect::<Vec<_>>();
+        let starts = row_references(data, &cells);
+        let widths = columns
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                cells
+                    .iter()
+                    .map(|row| row[i].chars().count())
+                    .fold(crate::terminal::escape(name).chars().count(), usize::max)
+            })
+            .collect::<Vec<_>>();
+        terminal(
+            &columns,
+            &cells,
+            &rows,
+            out,
+            color,
+            starts.as_deref(),
+            (&widths, labels),
+        )?;
     }
     footer(data, format, out, counted, shown_notes, labels)
 }
 
-/// Whole fields move together. Leave a long reference intact for copying.
-fn write_fields(out: &mut dyn Write, fields: &[String], width: usize) -> io::Result<()> {
+/// Measure the same display cells as the pager, including marked hits.
+fn display_width(text: &str) -> usize {
+    let mut line = crate::LineWidth::default();
+    for c in text.chars() {
+        line.push(c);
+    }
+    line.cells
+}
+
+/// Move a field together when possible. A shell continuation keeps a long
+/// reference usable by copy and paste. Redirected fields stay intact.
+fn write_fields(out: &mut dyn Write, fields: &[String], width: Option<usize>) -> io::Result<()> {
+    let limit = width.unwrap_or(100);
     let mut used = 0;
     for (i, field) in fields.iter().enumerate() {
-        let mut line = crate::LineWidth::default();
-        for c in field.chars() {
-            line.push(c);
-        }
+        let size = display_width(field);
         if i > 0 {
-            if used + 2 + line.cells > width {
+            if used + 2 + size > limit {
                 write!(out, "\n  ")?;
                 used = 0;
             } else {
@@ -331,34 +365,28 @@ fn write_fields(out: &mut dyn Write, fields: &[String], width: usize) -> io::Res
             }
             used += 2;
         }
-        write!(out, "{field}")?;
-        used += line.cells;
+        if width.is_none() || used + size <= limit {
+            write!(out, "{field}")?;
+            used += size;
+            continue;
+        }
+        let mut line = crate::LineWidth {
+            cells: used,
+            ..Default::default()
+        };
+        let mut start = 0;
+        for (at, c) in field.char_indices() {
+            if line.push(c) >= limit && at > start && !line.in_sequence {
+                writeln!(out, "{}\\", &field[start..at])?;
+                start = at;
+                line = crate::LineWidth::default();
+                line.push(c);
+            }
+        }
+        write!(out, "{}", &field[start..])?;
+        used = line.cells;
     }
     writeln!(out)
-}
-
-fn column_widths(columns: &[String], cells: &[Vec<String>], labels: RowLabels) -> Vec<usize> {
-    let width = |s: &str| match labels {
-        RowLabels::Cli(_) => s.width(),
-        RowLabels::References => s.chars().count(),
-    };
-    columns
-        .iter()
-        .enumerate()
-        .map(|(i, name)| {
-            cells
-                .iter()
-                .map(|row| width(&row[i]))
-                .fold(width(&crate::terminal::escape(name)), usize::max)
-        })
-        .collect()
-}
-
-fn fits(widths: &[usize], labels: Option<&[String]>, width: usize) -> bool {
-    let prefix = labels.map_or(0, |labels| {
-        labels.iter().map(|l| l.width()).max().unwrap_or(0) + 2
-    });
-    prefix + widths.iter().sum::<usize>() + 2 * widths.len().saturating_sub(1) <= width
 }
 
 /// Each row's reference as a later call writes it (a session's short
@@ -488,7 +516,9 @@ fn terminal(
             .zip(widths)
             .map(|(v, w)| match mode {
                 RowLabels::References => format!("{v:<w$}"),
-                RowLabels::Cli(_) => format!("{v}{}", " ".repeat(w.saturating_sub(v.width()))),
+                RowLabels::Cli(_) => {
+                    format!("{v}{}", " ".repeat(w.saturating_sub(display_width(v))))
+                }
             })
             .collect::<Vec<_>>()
             .join("  ")

@@ -150,6 +150,32 @@ fn cli_tool_listing_fits_fields_and_only_offers_usable_references() {
 }
 
 #[test]
+fn narrow_terminal_wraps_long_fields_and_redirects_preserve_them() {
+    use unicode_width::UnicodeWidthStr;
+    let command = format!("echo {}", "界e\u{301}🙂".repeat(24));
+    let target = format!("block:claude-code:{}#12", "abcd".repeat(20));
+    let data = json!({
+        "unit":"tool_calls", "columns":[{"name":"command"}],
+        "rows":[{"command":command}], "references":[target],
+    });
+    let render = |width| {
+        let mut bytes = vec![];
+        listing(&data, false, width, &mut bytes).unwrap();
+        String::from_utf8(bytes).unwrap()
+    };
+    let narrow = render(Some(48));
+    for line in narrow.lines() {
+        assert!(line.width() <= 48, "{line}");
+        assert!(!line.starts_with('\u{301}'));
+    }
+    assert_eq!(
+        narrow.replace("\\\n", ""),
+        format!("@1\n  {command}\n  {target}\n")
+    );
+    assert_eq!(render(None), format!("{command}\n  {target}\n"));
+}
+
+#[test]
 fn an_empty_answer_says_no_rows_unless_a_part_failed() {
     let empty = json!({
         "columns": [], "rows": [], "count": 0, "next": null,
