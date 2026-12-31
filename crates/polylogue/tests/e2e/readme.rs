@@ -127,13 +127,13 @@ fn readme_examples_run_against_morrow() {
         readme_examples(),
         [
             "polylogue demo ./morrow",
-            "polylogue daemon",
-            "polylogue",
-            "polylogue 'repo:morrow since:2026-10-05'",
-            "polylogue chrono",
-            "polylogue @1 read",
-            "polylogue @1 note 'chrono parsing fixed' --as decision",
-            "polylogue sources",
+            "polylogue --archive ./archive daemon --no-sources",
+            "polylogue --archive ./archive",
+            "polylogue --archive ./archive 'repo:morrow since:2026-10-05'",
+            "polylogue --archive ./archive chrono",
+            "polylogue --archive ./archive @1 read",
+            "polylogue --archive ./archive @1 note 'We reject ambiguous dates.' --as decision",
+            "polylogue --archive ./archive sources",
         ]
     );
     let temp = tempfile::tempdir().unwrap();
@@ -235,7 +235,7 @@ fn readme_examples_run_against_morrow() {
             ),
             (
                 "decision".to_owned(),
-                "chrono parsing fixed".to_owned(),
+                "We reject ambiguous dates.".to_owned(),
                 "session:claude-ai:0b9d4e6c-0008-4000-8000-000000000008".to_owned()
             ),
         ]
