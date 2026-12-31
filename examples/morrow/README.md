@@ -16,7 +16,9 @@ tests read an archive built by the real parsers and writer.
 
 ## Tour
 
-Run `polylogue demo tour ./morrow-tour` from an installed binary or this
+The examples in [tour.json](tour.json) give the words after `polylogue` as an array for each step. The same CLI parser runs them and the transcript quotes them for the shell.
+
+Run `polylogue demo ./morrow-tour` from an installed binary or this
 checkout's build. The directory must be new. It holds the synthetic home,
 archive and `transcript.md`; everyday commands provide every displayed
 answer. The public CLI test checks the search matches, two tool failures,
