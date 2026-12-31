@@ -63,6 +63,7 @@ const CAPTURE_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Default)]
 struct Statements {
+    steps: u64,
     costs: Vec<StatementCost>,
     bounded: bool,
     bytes: usize,
@@ -429,17 +430,12 @@ impl ReadLimit {
         work()
     }
 
-    /// VM steps of completed statements, including short and cached runs.
-    #[cfg(any(test, feature = "fixture"))]
+    /// Completed VM steps when profiling, including statements whose text
+    /// was omitted. Ordinary reads only have the progress callback estimate.
     pub fn statement_steps(&self) -> u64 {
         self.statements
             .as_ref()
-            .expect("enable statement costs before reading")
-            .locked()
-            .costs
-            .iter()
-            .map(|cost| cost.counters.steps)
-            .sum()
+            .map_or_else(|| self.sqlite_steps(), |s| s.locked().steps)
     }
 
     /// Recorded statements, most steps first, each statement text once.
@@ -465,6 +461,7 @@ impl ReadLimit {
             return;
         };
         let mut statements = statements.locked();
+        statements.steps += counters.steps;
         match statements.costs.iter_mut().find(|cost| cost.sql == sql) {
             Some(cost) => {
                 cost.runs += 1;

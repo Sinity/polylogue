@@ -92,7 +92,7 @@ pub(crate) fn describe_stop(
     };
     failure.hint = Some(hint.into());
     failure.retryable = true;
-    let steps = limit.sqlite_steps();
+    let steps = limit.statement_steps();
     let mut notes = vec![format!(
         "stopped during {stage} after {steps} SQLite steps; rows scanned are unknown"
     )];
@@ -187,7 +187,7 @@ fn slow_read(
         degraded: outcome.degraded,
         failed: outcome.failed,
         milliseconds: elapsed.as_secs_f64() * 1000.0,
-        sqlite_steps: limit.sqlite_steps(),
+        sqlite_steps: limit.statement_steps(),
         stages: stages
             .into_iter()
             .map(|(name, spent)| crate::protocol::status::StageTime {

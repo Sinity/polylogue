@@ -467,6 +467,14 @@ fn active_capture_limits_texts_and_bytes_but_keeps_counting_known_queries() {
     });
     let (costs, omitted) = limit.statement_profile();
     assert_eq!(omitted, 2);
+    // Each comment changes the retained text but not the VM program.
+    let one = costs
+        .iter()
+        .find(|row| row.runs == 1)
+        .unwrap()
+        .counters
+        .steps;
+    assert_eq!(limit.statement_steps(), (CAPTURE_TEXTS as u64 + 3) * one);
     assert_eq!(costs.len(), CAPTURE_TEXTS);
     assert_eq!(
         costs.iter().map(|row| row.runs).sum::<u64>(),
