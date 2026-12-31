@@ -105,7 +105,7 @@ fn codex_delivery_changes_only_the_completed_submission_across_reopen_and_rebuil
         prompt("queued")
     )
     .unwrap();
-    let read = |capture, human: u64| {
+    let read = |capture, sends: u64| {
         let (mut engine, _lock) = home.engine(1 << 20);
         engine.config.captures = capture;
         let result = engine.run_until_idle().unwrap();
@@ -117,14 +117,15 @@ fn codex_delivery_changes_only_the_completed_submission_across_reopen_and_rebuil
             )?;
             assert_eq!(
                 counts,
-                [json!({"message_count":2,"human_prompt_count":human})]
+                [json!({"message_count":2,"human_prompt_count":0})]
             );
+            assert_eq!(reader.query("SELECT count(*) AS n FROM session_link WHERE reason='send' AND parent_id='codex:peer' AND child_id='codex:inbox'", &[])?, [json!({"n":sends})]);
             reader.messages(&session, false)
         })
     };
-    let early = read(true, 2);
+    let early = read(true, 0);
     assert_eq!(early.len(), 2);
-    assert!(early.iter().all(|m| WrittenBy::of(m) == WrittenBy::Human));
+    assert!(early.iter().all(|m| WrittenBy::of(m) == WrittenBy::Unknown));
     writeln!(file, "{}", completion("note-0")).unwrap();
     let after = read(true, 1);
     assert_eq!(after.len(), 2);
@@ -134,7 +135,7 @@ fn codex_delivery_changes_only_the_completed_submission_across_reopen_and_rebuil
     assert_eq!(after[1].attrs["delivery_id"], "note-0");
     assert_eq!(
         after.iter().map(WrittenBy::of).collect::<Vec<_>>(),
-        [WrittenBy::Human, WrittenBy::Model]
+        [WrittenBy::Unknown, WrittenBy::Model]
     );
     delete_index(&home.root);
     assert_eq!(read(false, 1), after);

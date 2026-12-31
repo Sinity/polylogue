@@ -2261,11 +2261,7 @@ fn codex_delivery_requires_the_native_recipient_turn_client_and_whole_text() {
         *other["payload"].pointer_mut(field).unwrap() = value;
         let bytes = jsonl(&[meta(json!({})), prompt.clone(), other]);
         let step = run(&rollout(), &mut ParserState::default(), &bytes, 0).unwrap();
-        assert_eq!(
-            final_messages(&[step])[0].prompt_kind,
-            Some(PromptKind::Prose),
-            "{field}"
-        );
+        assert_eq!(final_messages(&[step])[0].prompt_kind, None, "{field}");
     }
 }
 

@@ -1,9 +1,10 @@
 //! What a session's text says about other sessions: the ones a message
-//! mentions, and the ones a Polylogue delivery came from. Both are read from
-//! the recorded text alone, so a link is the same whether or not the session
+//! mentions, and the ones a Polylogue delivery came from. Both use the local
+//! recorded evidence, so a link is the same whether or not the session
 //! it names has arrived.
 //!
-//! Its output is versioned by [`crate::content_ids::PART`].
+//! Shared rules are versioned by [`crate::content_ids::PART`]. Codex delivery
+//! confirmation belongs to [`crate::codex::ROLLOUT_PART`].
 
 use crate::origin::{Support, by_name, conversation_reference, conversation_session};
 use polylogue_model::delivery::{HandedOver, handed_over};
@@ -72,6 +73,14 @@ pub(crate) fn links(message: &Message) -> Vec<Link> {
         }
         (Role::User, None | Some(PromptKind::Prose | PromptKind::Model)) => {
             let opening = texts.clone().next().unwrap_or_default();
+            // Codex can emit the prompt in a step before the completed item.
+            // Never publish a link that a later mismatch would have to undo.
+            if message.session.origin().as_str() == "codex"
+                && crate::codex::names_delivery(opening)
+                && !message.attrs.contains_key("delivery_id")
+            {
+                return Vec::new();
+            }
             // Claude Code puts a line of its own over another process's message.
             let under_heading = opening
                 .split_once('\n')

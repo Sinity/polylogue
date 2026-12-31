@@ -124,7 +124,12 @@ fn chains_stating(
     // Statements of one content group are decompressed once.
     statements.sort_unstable();
     let mut reader = crate::content::Reader::with_group_cache();
-    let mut found = HashSet::new();
+    // A previous parser may have accepted a sender link even on an
+    // unattributed prompt, outside the human/model partial index above.
+    let mut found: HashSet<Chain> = tx
+        .prepare("SELECT input_pk, source_chain FROM session_link WHERE reason='send'")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
     for (_, statement, chain) in statements {
         if found.contains(&chain) {
             continue;
