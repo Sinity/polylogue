@@ -41,8 +41,19 @@ pub(super) fn register(conn: &Connection) -> rusqlite::Result<()> {
                 return Ok(Some(Reference::ToolCall(session, call).to_string()));
             }
             Some(ReferenceKind::Block) => {
-                let Some(n) = ctx.get::<Option<u64>>(2)? else {
+                // Sparse exports retain the original unsigned ordinal as
+                // decimal text, including values above SQLite's i64 range.
+                if ctx.len() < 3 {
                     return Ok(None);
+                }
+                let n = match ctx.get_raw(2) {
+                    rusqlite::types::ValueRef::Null => return Ok(None),
+                    rusqlite::types::ValueRef::Text(_) => {
+                        crate::encoding::source_ordinal(&ctx.get::<String>(2)?).map_err(
+                            |error| rusqlite::Error::UserFunctionError(error.to_string().into()),
+                        )?
+                    }
+                    _ => ctx.get::<u64>(2)?,
                 };
                 let message = MessageId::parse(&id).map_err(|error| {
                     rusqlite::Error::UserFunctionError(error.to_string().into())

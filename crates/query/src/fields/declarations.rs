@@ -1065,7 +1065,7 @@ macro_rules! polylogue_field_declarations {
             MessagesThinking = sp(Messages, "thinking", "words in thinking")
                 => Rule::NONE.custom(custom::thinking),
             BlocksId = f(Blocks, "id", Special, "the block as a reference").reference_argument()
-                => Rule::NONE.sql("pl_reference('block',{m}.id,{b}.position)").custom(custom::block_id),
+                => Rule::NONE.sql("pl_reference('block',{m}.id,coalesce({b}.source_position,{b}.position))").custom(custom::block_id),
             BlocksMessage = f(
                     Blocks,
                     "message",
@@ -1144,7 +1144,7 @@ macro_rules! polylogue_field_declarations {
             ToolCallsId = f(ToolCalls, "id", Special, "the call as a reference").reference_argument()
                 => Rule::NONE.sql("pl_reference('tool',{s}.id,{t}.call_id)").custom(custom::tool_call_id),
             ToolCallsBlock = f(ToolCalls, "block", Match, "the exact call block for read and trace").reference_argument()
-                => Rule::NONE.sql("pl_reference('block',{m}.id,{cb}.position)"),
+                => Rule::NONE.sql("pl_reference('block',{m}.id,coalesce({cb}.source_position,{cb}.position))"),
             ToolCallsMessage = f(
                     ToolCalls,
                     "message",

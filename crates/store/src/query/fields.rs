@@ -513,17 +513,17 @@ pub fn expr(id: FieldId, a: &Aliases, now: i64) -> Option<String> {
 /// for `name.why` the reason it has one or none. The row's cells are found
 /// by the reference an answer is stored under.
 pub(crate) fn answer(unit: Unit, name: &str, a: &Aliases) -> Option<String> {
-    let target = a.expand(match unit {
-        Unit::Sessions => "'session:' || {s}.id",
-        Unit::Messages => "pl_reference('message', {m}.id)",
-        Unit::Orders => "pl_reference('message', {r}.id)",
-        Unit::ToolCalls => "pl_reference('block', {m}.id, {cb}.position)",
-        Unit::Blocks => "pl_reference('block', {m}.id, {b}.position)",
-        Unit::Documents => "pl_reference('document', {r}.id)",
-        Unit::Annotations => "pl_reference('annotation', {r}.root)",
-        Unit::Deliveries => "pl_reference('delivery', {r}.id)",
+    let target = match unit {
+        Unit::ToolCalls => rule(FieldId::ToolCallsBlock).expr(a, 0)?,
+        Unit::Blocks => rule(FieldId::BlocksId).expr(a, 0)?,
+        Unit::Sessions => a.expand("'session:' || {s}.id"),
+        Unit::Messages => a.expand("pl_reference('message', {m}.id)"),
+        Unit::Orders => a.expand("pl_reference('message', {r}.id)"),
+        Unit::Documents => a.expand("pl_reference('document', {r}.id)"),
+        Unit::Annotations => a.expand("pl_reference('annotation', {r}.root)"),
+        Unit::Deliveries => a.expand("pl_reference('delivery', {r}.id)"),
         _ => return None,
-    });
+    };
     let base = name
         .strip_suffix(polylogue_query::asked::WHY)
         .unwrap_or(name);
