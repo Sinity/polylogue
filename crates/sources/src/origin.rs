@@ -1401,6 +1401,7 @@ pub static ORIGINS: &[OriginSpec] = &[
         },
         name: "chatgpt",
         parts: parts!(crate::chatgpt::PART, crate::chatgpt::EXPORT_PART),
+        narrow_changes: &[crate::chatgpt::EXPORT_CHANGE],
         recognize: crate::chatgpt::recognize,
         open: crate::chatgpt::open,
         web: Some(WebChat {

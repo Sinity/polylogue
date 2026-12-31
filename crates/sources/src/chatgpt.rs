@@ -21,7 +21,14 @@ use polylogue_model::JsonExt;
 /// change here changes the rows a parser yields.
 pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("chatgpt", 12);
 pub const EXPORT_PART: crate::origin::ParserPart =
-    crate::origin::ParserPart::new("chatgpt-export", 2);
+    crate::origin::ParserPart::new("chatgpt-export", 3);
+pub(crate) const EXPORT_CHANGE: crate::origin::NarrowChange = crate::origin::NarrowChange {
+    part: EXPORT_PART,
+    from: &[2],
+    retry_unreadable: true,
+    prompt: None,
+    fields: &[],
+};
 
 use crate::fields::ExpectedType as T;
 pub mod assets;
@@ -51,7 +58,9 @@ pub const ORIGIN: &str = "chatgpt";
 pub fn recognize(path: &Path, head: &crate::document::Head<'_>) -> bool {
     use crate::document::{Kind, ShapeKey};
     if head.shape.is_some()
-        && head.holds(ShapeKey::Mapping, Kind::Object)
+        && (head.holds(ShapeKey::Mapping, Kind::Object)
+            || (head.holds(ShapeKey::AllMappingNodes, Kind::Array)
+                && head.holds(ShapeKey::AllMessages, Kind::Array)))
         && head.has(ShapeKey::CurrentNode)
         && head.holds(ShapeKey::ConversationId, Kind::String)
     {
@@ -109,6 +118,8 @@ fn activity_at(raw: &[u8]) -> Option<i64> {
         create_time: Option<Json>,
         #[serde(default)]
         mapping: std::collections::HashMap<String, Node>,
+        #[serde(default)]
+        all_messages: Vec<Timed>,
     }
     let header = serde_json::from_slice::<Header>(raw).ok()?;
     let at = header
@@ -127,6 +138,12 @@ fn activity_at(raw: &[u8]) -> Option<i64> {
             .mapping
             .values()
             .filter_map(|node| node.message.as_ref()?.create_time.as_ref())
+            .chain(
+                header
+                    .all_messages
+                    .iter()
+                    .filter_map(|m| m.create_time.as_ref()),
+            )
             .filter_map(time_of)
             .map(crate::time::SourceTime::unix_ms)
             .max()
@@ -172,10 +189,113 @@ impl crate::export::ExportParser for Export {
         sink: &mut Sink<'_>,
         first_sessions: &mut dyn crate::export::ExportState,
     ) -> Result<(), String> {
-        let value: Json = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-        let value = &value;
-        conversation_with_sessions(value, sink, Some(first_sessions))
+        let mut value: Json = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        if value.get("mapping").is_none()
+            && value.get("all_mapping_nodes").is_some()
+            && native_mapping(&mut value).is_none()
+        {
+            sink.records.record(
+                "conversation",
+                &RecordOutcome::unreadable("incomplete or inconsistent native export"),
+            );
+            return Ok(());
+        }
+        conversation_with_sessions(&value, sink, Some(first_sessions))
     }
+}
+
+/// The v2 transcript and the node previews are lossy projections. Join
+/// the native messages to their nodes once, including inactive branches.
+fn native_mapping(value: &mut Json) -> Option<()> {
+    #[derive(serde::Deserialize)]
+    struct Node {
+        node_id: String,
+        parent_node_id: Option<String>,
+        provider_id: Option<String>,
+        has_message: bool,
+    }
+
+    if value.text("schema")? != "sinnix-chatgpt-conversation-v2"
+        || value.text("fidelity")? != "native"
+        || value["provenance"].text("source")? != "chatgpt_backend_api"
+        || value["provenance"]["complete"] != true
+    {
+        return None;
+    }
+    let obj = value.as_object_mut()?;
+    obj.remove("messages");
+    let nodes: Vec<Node> = serde_json::from_value(obj.remove("all_mapping_nodes")?).ok()?;
+    let Json::Array(messages) = obj.remove("all_messages")? else {
+        return None;
+    };
+    if obj.get("mapping_node_count")?.as_u64()? != nodes.len() as u64
+        || obj.get("all_message_count")?.as_u64()? != messages.len() as u64
+    {
+        return None;
+    }
+
+    let mut by_node = HashMap::new();
+    for mut message in messages {
+        let fields = message.as_object_mut()?;
+        let id = fields.remove("node_id")?;
+        let children = fields.remove("children_node_ids")?;
+        children.as_array()?;
+        let parent = fields.remove("parent_node_id")?;
+        let provider = fields.remove("provider_id")?;
+        if provider.as_str()?.is_empty() {
+            return None;
+        }
+        fields.insert("id".into(), provider);
+        if by_node
+            .insert(id.as_str()?.to_owned(), (parent, children, message))
+            .is_some()
+        {
+            return None;
+        }
+    }
+
+    let mut mapping = serde_json::Map::new();
+    for node in nodes {
+        let id = node.node_id;
+        let mut entry = serde_json::json!({"id": id, "parent": node.parent_node_id});
+        if node.has_message {
+            let (parent, children, message) = by_node.remove(&id)?;
+            if entry["parent"] != parent
+                || message["id"].as_str()? != node.provider_id.as_deref().unwrap_or(&id)
+            {
+                return None;
+            }
+            entry["children"] = children;
+            entry["message"] = message;
+        }
+        if id.is_empty() || mapping.insert(id, entry).is_some() {
+            return None;
+        }
+    }
+    if !by_node.is_empty()
+        || mapping.iter().any(|(id, node)| {
+            node["parent"]
+                .as_str()
+                .is_some_and(|parent| !mapping.contains_key(parent))
+                || node.array("children").is_some_and(|children| {
+                    children.iter().any(|child| {
+                        child
+                            .as_str()
+                            .and_then(|key| mapping.get(key))
+                            .and_then(|entry| entry["parent"].as_str())
+                            != Some(id.as_str())
+                    })
+                })
+        })
+    {
+        return None;
+    }
+    let current = obj.get("current_node")?;
+    if !current.is_null() && !mapping.contains_key(current.as_str()?) {
+        return None;
+    }
+    obj.insert("mapping".into(), Json::Object(mapping));
+    Some(())
 }
 
 /// A mapping node's own fields.

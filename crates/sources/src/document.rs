@@ -321,6 +321,8 @@ pub enum Kind {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ShapeKey {
     Agent,
+    AllMappingNodes,
+    AllMessages,
     Characters,
     ChatMessages,
     #[serde(rename = "chunkedPrompt")]
