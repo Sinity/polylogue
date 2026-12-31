@@ -39,6 +39,9 @@ jobs:
         # build, before libFuzzer starts. Split large LLVM modules and
         # keep them separate through linking. Keep sanitizer locations.
         env:
+          # Limit simultaneous instrumented rustc and LLVM workers on
+          # the hosted VM, including while the final crates overlap.
+          CARGO_BUILD_JOBS: "2"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "64"
           CARGO_PROFILE_RELEASE_LTO: "off"
           DEVKIT_FUZZ_RUSTFLAGS: "-Cdebuginfo=line-tables-only -Copt-level=1"
