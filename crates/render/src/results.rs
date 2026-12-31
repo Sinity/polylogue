@@ -256,7 +256,7 @@ fn render_table(
                 out,
                 color,
                 starts.as_deref(),
-                (&widths, labels),
+                &widths,
             )?;
         } else {
             drop(table);
@@ -323,8 +323,8 @@ fn render_table(
             .map(|(i, name)| {
                 cells
                     .iter()
-                    .map(|row| row[i].chars().count())
-                    .fold(crate::terminal::escape(name).chars().count(), usize::max)
+                    .map(|row| display_width(&row[i]))
+                    .fold(display_width(&crate::terminal::escape(name)), usize::max)
             })
             .collect::<Vec<_>>();
         terminal(
@@ -334,19 +334,34 @@ fn render_table(
             out,
             color,
             starts.as_deref(),
-            (&widths, labels),
+            &widths,
         )?;
     }
     footer(data, format, out, counted, shown_notes, labels)
 }
 
-/// Measure the same display cells as the pager, including marked hits.
+/// Grapheme boundaries safe for a terminal line break. The only control
+/// sequences in these escaped fields are the renderer's own SGR marks.
+fn display_clusters(text: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+    let mut in_mark = false;
+    text.grapheme_indices(true)
+        .filter_map(move |(offset, cluster)| {
+            if in_mark || cluster == "\x1b" {
+                in_mark = cluster != "m";
+                None
+            } else {
+                Some((offset, cluster.width()))
+            }
+        })
+}
+
 fn display_width(text: &str) -> usize {
-    let mut line = crate::LineWidth::default();
-    for c in text.chars() {
-        line.push(c);
+    if text.is_ascii() && !text.contains('\x1b') {
+        return text.len();
     }
-    line.cells
+    display_clusters(text).map(|(_, width)| width).sum()
 }
 
 /// Move a field together when possible. A shell continuation keeps a long
@@ -370,21 +385,16 @@ fn write_fields(out: &mut dyn Write, fields: &[String], width: Option<usize>) ->
             used += size;
             continue;
         }
-        let mut line = crate::LineWidth {
-            cells: used,
-            ..Default::default()
-        };
         let mut start = 0;
-        for (at, c) in field.char_indices() {
-            if line.push(c) >= limit && at > start && !line.in_sequence {
+        for (at, cells) in display_clusters(field) {
+            if used + cells >= limit && at > start && used > 0 {
                 writeln!(out, "{}\\", &field[start..at])?;
                 start = at;
-                line = crate::LineWidth::default();
-                line.push(c);
+                used = 0;
             }
+            used += cells;
         }
         write!(out, "{}", &field[start..])?;
-        used = line.cells;
     }
     writeln!(out)
 }
@@ -505,7 +515,7 @@ fn terminal(
     out: &mut dyn Write,
     color: bool,
     labels: Option<&[String]>,
-    (widths, mode): (&[usize], RowLabels),
+    widths: &[usize],
 ) -> io::Result<()> {
     let columns: Vec<String> = columns.iter().map(|s| crate::terminal::escape(s)).collect();
     if cells.is_empty() {
@@ -514,12 +524,7 @@ fn terminal(
     let line = |vals: &[String]| -> String {
         vals.iter()
             .zip(widths)
-            .map(|(v, w)| match mode {
-                RowLabels::References => format!("{v:<w$}"),
-                RowLabels::Cli(_) => {
-                    format!("{v}{}", " ".repeat(w.saturating_sub(display_width(v))))
-                }
-            })
+            .map(|(v, w)| format!("{v}{}", " ".repeat(w.saturating_sub(display_width(v)))))
             .collect::<Vec<_>>()
             .join("  ")
             .trim_end()
@@ -528,7 +533,7 @@ fn terminal(
     let num = labels.map_or(0, |labels| {
         labels
             .iter()
-            .map(|label| label.chars().count())
+            .map(|label| display_width(&crate::terminal::escape(label)))
             .max()
             .unwrap_or(0)
     });
@@ -543,7 +548,8 @@ fn terminal(
     };
     for (n, (r, row)) in cells.iter().zip(rows).enumerate() {
         if let Some(label) = labels.and_then(|labels| labels.get(n)) {
-            write!(out, "{:<num$}  ", crate::terminal::escape(label))?;
+            let label = crate::terminal::escape(label);
+            write!(out, "{label}  {}", " ".repeat(num - display_width(&label)))?;
         }
         writeln!(out, "{}", line(r))?;
         if let Some(s) = marked(&row["snippet"], open, close, crate::terminal::escape) {

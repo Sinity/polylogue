@@ -264,16 +264,46 @@ pub(super) fn reading(answer: Answer<Value>) -> Result<ReadPage, super::Stop> {
 /// Bind the kind of local read before sending any part of the line. Publication
 /// still checks the destination, but later changes must not switch protocols.
 pub(super) fn resolve_read_paths(parsed: &mut Line) {
-    let rows = &parsed.request.arguments;
+    use polylogue_model::read::ReadDelivery;
+    let rows = &mut parsed.request.arguments;
     if rows.explain || rows.dry_run {
         return;
     }
-    for (step, written) in rows.steps.iter().zip(&mut parsed.written) {
-        if matches!(step, Step::Read(_))
-            && let Some(Destination::File(path)) = &mut written.to
+    for (step, written) in rows.steps.iter_mut().zip(&mut parsed.written) {
+        let Step::Read(read) = step else { continue };
+        if let Some(Destination::File(path)) = &mut written.to
             && path.is_dir()
         {
             written.to = Some(Destination::Dir(std::mem::take(path)));
+        }
+        let to = written.to.as_ref().unwrap_or(&Destination::Stdout);
+        read.delivery = match to {
+            Destination::Dir(_) => ReadDelivery::Bundle,
+            Destination::File(_) | Destination::Browser | Destination::Clipboard => {
+                ReadDelivery::Stream
+            }
+            Destination::Stdout | Destination::Pager => match read.format.as_deref() {
+                Some("csv" | "citation") => ReadDelivery::Stream,
+                _ => continue,
+            },
+        };
+        // Keep explicitly written options on the wire. Add only the local
+        // delivery choices, before a picker can divide or retry this line.
+        written.step["delivery"] = json!(read.delivery);
+        if read.delivery == ReadDelivery::Bundle
+            && !read
+                .options
+                .hide
+                .iter()
+                .chain(&read.options.show)
+                .any(|word| word == "inherited")
+        {
+            read.options.show.push("inherited".into());
+            written.step["show"] = json!(read.options.show);
+        }
+        if read.format.is_none() {
+            read.format = Some(super::write_out::default_format(Some(to)).name().to_owned());
+            written.step["format"] = json!(read.format);
         }
     }
 }
@@ -650,13 +680,6 @@ impl<'a> Delivery<'a> {
     pub(crate) fn words(request: &'a RunnableRequest, rows: &'a Rows, line: &'a Line) -> Self {
         let mut delivery = Self::new(request, rows, line.json());
         delivery.line = Some(line);
-        delivery.streaming = !rows.explain
-            && !rows.dry_run
-            && rows.steps.iter().enumerate().any(|(index, step)| {
-                matches!(step, Step::Read(read) if read.follow || matches!(read.format.as_deref(),Some("csv"|"citation"))
-                    || matches!(delivery.destination(index),
-                        Some(Destination::File(_) | Destination::Dir(_) | Destination::Browser | Destination::Clipboard)))
-            });
         delivery.may_rank = !matches!(
             line.first,
             FirstWord::Nothing
