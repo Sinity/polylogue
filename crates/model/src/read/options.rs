@@ -138,7 +138,7 @@ pub enum Expansion {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReadOptions {
-    /// The reading view
+    #[schemars(transform = describe_views)]
     #[serde(default)]
     pub view: View,
     /// Match answers on their prompt
@@ -150,7 +150,7 @@ pub struct ReadOptions {
     /// Reproduce the blind label order
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,
-    /// Expand items in this view, e.g. tools:full for tool input and output, thinking:full or inherited
+    #[schemars(transform = describe_show)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub show: Vec<String>,
     /// Item kinds to hide, from the same table as show
@@ -193,6 +193,18 @@ pub struct ReadOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<String>")]
     pub at: Option<ReadAt>,
+}
+
+fn describe_views(schema: &mut schemars::Schema) {
+    let names = View::ALL.map(View::name).join(", ");
+    schema.insert(
+        "description".into(),
+        format!("Reading view ({names}). See help views for targets").into(),
+    );
+}
+
+fn describe_show(schema: &mut schemars::Schema) {
+    schema.insert("description".into(), format!("Expand items with KIND or KIND:LEVEL. Use tools:full for tool input and output. Choices are {}", ShowKind::choices()).into());
 }
 
 /// Head and tail lines of a tool's output when `tools` names no number.
@@ -244,6 +256,21 @@ show_hide_table! {
     Context "context" ["meter"] false;
 }
 impl ShowKind {
+    fn choices() -> String {
+        ShowKind::ALL
+            .iter()
+            .map(|kind| {
+                format!(
+                    "{}:{}{}",
+                    kind.name(),
+                    kind.levels().join("|"),
+                    if kind.takes_number() { "|N" } else { "" }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
     pub fn parse(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|kind| kind.name() == name)
     }
@@ -379,18 +406,7 @@ impl ReadOptions {
     fn check_words(&self) -> Result<(), ReadError> {
         let unknown = |word: &str| ReadError::UnknownShowWord {
             word: word.into(),
-            kinds: ShowKind::ALL
-                .iter()
-                .map(|kind| {
-                    format!(
-                        "{}:{}{}",
-                        kind.name(),
-                        kind.levels().join("|"),
-                        if kind.takes_number() { "|N" } else { "" }
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(", "),
+            kinds: ShowKind::choices(),
         };
         for word in &self.show {
             let (name, level) = word

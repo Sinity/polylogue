@@ -274,7 +274,7 @@ The blind reading labels the rows `A`, `B` (`1…k` beyond two) in an order draw
 
 ## Trace
 
-The `trace` view says where an item came from. It takes a message, span, block or tool call, or a file line (`file:PATH#Ln`), and shows:
+The `trace` view says where an item came from. For example, `polylogue 'tool_calls where outcome:error | limit 1' read --view trace` follows the selected call block. For several matches, pick the block reference from the listing to trace that exact call. It takes a message, span, block or tool call, or a file line (`file:PATH#Ln`), and shows:
 
 - for a file line, a recorded read at a specific commit and any matching writes, or the last recorded write at that position when no revision is known. The source reference opens the resolved commit and line or the writing call.
 - for any item, the chain from the record to the input record it was parsed from, the stored bytes and the available reader checkpoint.

@@ -3,6 +3,33 @@ use super::*;
 use polylogue_model::Reason;
 use polylogue_model::{BlobHash, Reference};
 
+/// The bound row already carries the call block. Stop at a second
+/// occurrence, even if it happens to point at the same item.
+fn selected_item(
+    reader: &Reader<'_>,
+    selection: &ReadSelection<'_>,
+    target: &str,
+) -> Result<Reference, Error> {
+    use polylogue_store::read::VisitFrom;
+    let mut selected = None;
+    selection.visit(reader, VisitFrom::First, |row| {
+        if selected.is_some() {
+            return Err(Error::invalid_query(
+                "trace needs one row. Select its block or message reference, or add | limit 1",
+            ));
+        }
+        let item = row
+            .target
+            .as_ref()
+            .map(ReadTarget::reference)
+            .filter(Reference::is_message_item)
+            .ok_or_else(|| Error::invalid_query("trace needs a message, block or tool call"))?;
+        selected = Some(item);
+        Ok(ControlFlow::Continue(()))
+    })?;
+    selected.ok_or_else(|| Error::not_found(target))
+}
+
 fn prepare<T>(
     reader: &Reader<'_>,
     services: &impl ReadServices,
@@ -35,7 +62,29 @@ fn prepare<T>(
             .file_line_trace(path, commit, line)?
             .ok_or_else(|| Error::not_found(&request.target))?
     } else {
-        let item = request.reference()?;
+        let item = match request.reference() {
+            Ok(item) => item,
+            Err(error) if request.references.is_some() => return Err(error),
+            Err(_) => {
+                return prepared(
+                    reader,
+                    services,
+                    operation,
+                    request,
+                    |compiled, snapshot, mut header| {
+                        let item = selected_item(reader, compiled.selection, &request.target)?;
+                        let card = reader
+                            .record_chain(&item)?
+                            .ok_or_else(|| Error::not_found(&item))?;
+                        header.target = item.to_string();
+                        header.kind = HeaderKind::Record {
+                            record_type: "trace".into(),
+                        };
+                        show(compiled, snapshot, header, card)
+                    },
+                );
+            }
+        };
         if !item.is_message_item() {
             return Err(Error::invalid_query(format!(
                 "trace reads a message, block, tool call, text span or file line, not {item}"
