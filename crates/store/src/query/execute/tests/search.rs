@@ -1059,7 +1059,8 @@ fn recency_scope_and_index_agree_across_batches_shared_children_and_unknown_time
                                 SnippetIndex::Prose
                             },
                             "\"needle\"",
-                            true
+                            true,
+                            || Ok(false),
                         )
                         .unwrap(),
                     SearchDriver::Recency
@@ -1284,6 +1285,7 @@ fn a_search_runs_each_plan_as_its_own_statement() {
                     search.index,
                     &search.expression,
                     scope.recent.is_some(),
+                    || Ok(false),
                 )
                 .unwrap(),
             plan,
@@ -2431,4 +2433,58 @@ fn prose_conjunction_requires_one_block_even_in_one_message() {
         );
         assert_eq!(reader.query_count(&program).unwrap(), Some((1, 0)));
     }
+}
+
+#[test]
+fn a_proven_first_prose_page_stops_the_scope_probe() {
+    let mut f = WriterArchive::new();
+    let id = "test:rank";
+    f.write_session(
+        session_of(id, SessionKind::Main),
+        (0..512)
+            .map(|i| {
+                let text = format!("needle {}item{i}", "extra ".repeat(i.min(10)));
+                search_message(id, &format!("test:item-{i}"), Some(1000), &text, false)
+            })
+            .collect(),
+    );
+    let pool = f.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let visits = Arc::new(AtomicU64::new(0));
+    let calls = visits.clone();
+    reader
+        .conn()
+        .unwrap()
+        .create_scalar_function(
+            "visit_scope",
+            0,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+            move |_| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Ok(true)
+            },
+        )
+        .unwrap();
+    let mut program = crate::query::compile(
+        "messages where needle role:assistant",
+        &options_for_search(),
+    )
+    .unwrap();
+    program.page_size = 2;
+    let scope = program
+        .statements
+        .search
+        .as_mut()
+        .unwrap()
+        .scope
+        .as_mut()
+        .unwrap();
+    scope.units = format!("SELECT * FROM ({}) WHERE visit_scope()", scope.units);
+    let mut exhaustive = program.clone();
+    exhaustive.statements.search = None;
+    let actual = reader.query_page(&program, None).unwrap();
+    let expected = reader.query_page(&exhaustive, None).unwrap();
+    assert_eq!(result(&actual.rows), result(&expected.rows));
+    assert!(actual.more);
+    assert_eq!(visits.load(Ordering::Relaxed), 257);
 }

@@ -1107,22 +1107,33 @@ pub fn event_first_seen(a: &Aliases) -> String {
     )
 }
 
-/// A current `hidden` note targets the session.
-pub fn hidden(s: &str) -> String {
+/// Read current targets once per statement, starting at the few hidden
+/// notes. The complete reference matters: a link into a session is not
+/// a link to the session itself.
+fn hidden_targets() -> String {
     format!(
-        "EXISTS (SELECT 1 FROM authored.annotation hn JOIN authored.annotation_link ht ON ht.annotation = hn.id AND ht.role = 'about' \
-         WHERE hn.kind = 'hidden' AND ht.ref = 'session:' || {s}.id AND {})",
+        "SELECT ht.ref FROM authored.annotation hn CROSS JOIN authored.annotation_link ht
+         ON ht.annotation = hn.id AND ht.role = 'about'
+         WHERE hn.kind = 'hidden' AND ht.ref >= 'session:' AND ht.ref < 'session;' AND {}",
         current_annotation("hn")
     )
 }
 
-/// The IDs of the hidden sessions, read from their annotations: the few
-/// sessions [`hidden`] holds for, without visiting every session.
+/// A missing session has no hidden note, even in a positive projection.
+pub fn hidden(s: &str) -> String {
+    format!(
+        "coalesce(('session:' || {s}.id) IN ({}), 0)",
+        hidden_targets()
+    )
+}
+
+/// Status and grouped listings start at the same targets. Keep only exact
+/// session references, even when a more specific reference parses to an ID.
 pub fn hidden_session_ids() -> String {
     format!(
-        "SELECT pl_reference_session(ht.ref) FROM authored.annotation hn JOIN authored.annotation_link ht ON ht.annotation = hn.id AND ht.role = 'about' \
-         WHERE hn.kind = 'hidden' AND ht.ref >= 'session:' AND ht.ref < 'session;' AND {}",
-        current_annotation("hn")
+        "SELECT pl_reference_session(ref) FROM ({})
+         WHERE ref = 'session:' || pl_reference_session(ref)",
+        hidden_targets()
     )
 }
 

@@ -34,6 +34,7 @@ fn scope_drives(reader: &Reader<'_>, fts: &str, wanted: &str) -> bool {
             SnippetIndex::Output,
             fts,
             false,
+            || Ok(false),
         )
         .unwrap()
         == SearchDriver::Scope
