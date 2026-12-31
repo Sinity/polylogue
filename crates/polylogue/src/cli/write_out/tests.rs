@@ -707,3 +707,42 @@ fn written_and_exit_agree_on_empty_and_incomplete_readings() {
         assert!(file.is_file());
     }
 }
+
+#[test]
+fn document_encoding_and_destination_bind_delivery_before_sending() {
+    use super::super::{line::parse, run_line::resolve_read_paths};
+    use crate::daemon::service::line::streams;
+    use crate::protocol::line::Rows;
+    for (options, expected) in [
+        ("--format citation", ReadDelivery::Stream),
+        ("--format csv", ReadDelivery::Stream),
+        ("--format json", ReadDelivery::Page),
+        ("--to sample.md", ReadDelivery::Stream),
+        ("--to .", ReadDelivery::Bundle),
+        ("--dry-run --format citation", ReadDelivery::Page),
+    ] {
+        for machine in [false, true] {
+            let mut args = vec!["sessions".to_owned(), "read".to_owned()];
+            args.extend(options.split_whitespace().map(str::to_owned));
+            if machine {
+                args.push("--json".into());
+            }
+            let mut parsed = parse(&args, true).unwrap();
+            resolve_read_paths(&mut parsed);
+            let request = parsed.sent().unwrap();
+            let rows: Rows = serde_json::from_value(request.arguments.clone()).unwrap();
+            let delivery = Delivery::words(&request, &parsed.request.arguments, &parsed);
+            let read = delivery.read(0).unwrap();
+            assert_eq!(read.delivery, expected, "{args:?}");
+            assert_eq!(streams(&rows), expected.streams(), "{args:?}");
+            assert_eq!(streams(&parsed.request.arguments), streams(&rows));
+            if expected == ReadDelivery::Bundle {
+                assert!(read.options.show.iter().any(|name| name == "inherited"));
+                assert_eq!(
+                    request.arguments["steps"][0]["show"],
+                    serde_json::json!(read.options.show)
+                );
+            }
+        }
+    }
+}

@@ -65,7 +65,7 @@ pub(crate) fn line_page(
             .unwrap_or_else(|| crate::protocol::protocol_mismatch("rows", "missing reading"))
     })
 }
-fn default_format(to: Option<&super::line::Destination>) -> Format {
+pub(super) fn default_format(to: Option<&super::line::Destination>) -> Format {
     use super::line::Destination;
     match to {
         Some(Destination::File(path)) => Format::for_file(path),
@@ -80,41 +80,6 @@ pub(crate) fn line_stream(
     delivery: &super::run_line::Delivery<'_>,
     state: &mut super::run_line::OutputState,
 ) -> u8 {
-    use super::line::Destination;
-    let mut call = delivery.request.clone();
-    for index in 0..delivery.rows.steps.len() {
-        let Some(read) = delivery.read(index) else {
-            continue;
-        };
-        let to = delivery.destination(index).unwrap_or(&Destination::Stdout);
-        let directory = match to {
-            Destination::File(_) | Destination::Browser | Destination::Clipboard => false,
-            Destination::Stdout | Destination::Pager
-                if matches!(read.format.as_deref(), Some("csv" | "citation")) =>
-            {
-                false
-            }
-            Destination::Dir(_) => true,
-            Destination::Stdout | Destination::Pager => continue,
-        };
-        let wire = &mut call.arguments["steps"][index];
-        wire["delivery"] = serde_json::json!(if directory {
-            ReadDelivery::Bundle
-        } else {
-            ReadDelivery::Stream
-        });
-        // Bundles carry the bytes of their attachments, and preserve
-        // inherited prefixes unless explicitly hidden.
-        let named = |words: &[String]| words.iter().any(|word| word == "inherited");
-        if directory && !named(&read.options.hide) && !named(&read.options.show) {
-            let mut show = read.options.show.clone();
-            show.push("inherited".into());
-            wire["show"] = serde_json::json!(show);
-        }
-        if read.format.is_none() {
-            wire["format"] = serde_json::json!(default_format(Some(to)).name());
-        }
-    }
     let daemon = crate::client::Address::of(&client.paths, &client.archive);
     // Reconnect at most once, using the exact admitted request. The daemon
     // journal owns the resolution and every completed effect. Suppress only
@@ -128,37 +93,39 @@ pub(crate) fn line_stream(
         let mut delivered = state.offset;
         let mut skip_document = published;
         let result = write_read_stream(client, delivery, state, &mut io::stdout(), |callback| {
-            connection.exchange(&call).stream(&daemon, |frame| {
-                if (delivered > 0 || skip_document) && frame.event != "steps" {
-                    if matches!(
-                        frame.event.as_str(),
-                        "begin" | "record" | "blob" | "complete"
-                    ) {
+            connection
+                .exchange(delivery.request)
+                .stream(&daemon, |frame| {
+                    if (delivered > 0 || skip_document) && frame.event != "steps" {
+                        if matches!(
+                            frame.event.as_str(),
+                            "begin" | "record" | "blob" | "complete"
+                        ) {
+                            return Ok(false);
+                        }
+                        return Err(invalid("missing replayed step receipts"));
+                    }
+                    if delivered > 0 {
+                        let answer = serde_json::from_str(&frame.data).map_err(invalid)?;
+                        let crate::protocol::line::LineAnswer::Steps(batch) =
+                            super::run_line::decoded(&answer)
+                                .map_err(|error| invalid(error.message))?
+                        else {
+                            return Err(invalid("invalid replayed step receipts"));
+                        };
+                        delivered = delivered
+                            .checked_sub(batch.steps.len())
+                            .ok_or_else(|| invalid("unexpected replayed step count"))?;
                         return Ok(false);
                     }
-                    return Err(invalid("missing replayed step receipts"));
-                }
-                if delivered > 0 {
-                    let answer = serde_json::from_str(&frame.data).map_err(invalid)?;
-                    let crate::protocol::line::LineAnswer::Steps(batch) =
-                        super::run_line::decoded(&answer)
-                            .map_err(|error| invalid(error.message))?
-                    else {
-                        return Err(invalid("invalid replayed step receipts"));
-                    };
-                    delivered = delivered
-                        .checked_sub(batch.steps.len())
-                        .ok_or_else(|| invalid("unexpected replayed step count"))?;
-                    return Ok(false);
-                }
-                skip_document = false;
-                let complete = frame.event == "complete";
-                // An output or decoding failure came from this client,
-                // including a broken stdout pipe. Never replay it.
-                let stop = callback(frame).map_err(invalid)?;
-                published = complete;
-                Ok(stop)
-            })
+                    skip_document = false;
+                    let complete = frame.event == "complete";
+                    // An output or decoding failure came from this client,
+                    // including a broken stdout pipe. Never replay it.
+                    let stop = callback(frame).map_err(invalid)?;
+                    published = complete;
+                    Ok(stop)
+                })
         });
         if retry
             && state.local_exit.is_none()

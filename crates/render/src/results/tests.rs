@@ -476,3 +476,35 @@ fn linked_rows_keep_only_notes_the_page_has_not_shown() {
     assert!(!html.contains("visible above"));
     assert!(html.contains("only in rows"));
 }
+
+#[test]
+fn both_table_modes_and_colored_wraps_keep_graphemes_whole() {
+    let rows = json!({
+        "columns":[{"name":"x"},{"name":"y"}],
+        "rows":[{"x":"👩‍💻","y":"1"},{"x":"界","y":"2"},{"x":"e\u{301}","y":"3"}]
+    });
+    for labels in [RowLabels::References, RowLabels::Cli(Some(48))] {
+        let mut bytes = Vec::new();
+        render_table(
+            &rows,
+            Format::Terminal,
+            &mut bytes,
+            false,
+            false,
+            labels,
+            &[],
+        )
+        .unwrap();
+        assert!(
+            String::from_utf8(bytes)
+                .unwrap()
+                .starts_with("x   y\n👩‍💻  1\n界  2\ne\u{301}   3\n")
+        );
+    }
+    let field = format!("\x1b[1m{}👩‍💻e\u{301}\x1b[0m", "a".repeat(46));
+    let mut out = Vec::new();
+    write_fields(&mut out, std::slice::from_ref(&field), Some(48)).unwrap();
+    let wrapped = String::from_utf8(out).unwrap();
+    assert!(wrapped.contains("\\\n👩‍💻e\u{301}"));
+    assert_eq!(wrapped.replace("\\\n", ""), format!("{field}\n"));
+}
