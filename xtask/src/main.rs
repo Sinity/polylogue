@@ -451,9 +451,7 @@ fn main() -> ExitCode {
         Cli::Check { base } => run("check", &base_arguments(base.reference()), |run| {
             // Only the host supplies this base. Devkit intersects it with our
             // filter and clears it for children and isolated retries.
-            let merge = std::env::var("DEVKIT_TEST_BASE")
-                .ok()
-                .filter(|base| !base.is_empty())
+            let merge = devkit::merge_base()
                 .map(|base| {
                     Changes::capture(&run.root, &base, &run.tree)
                         .map(|changes| merge_tests(changes.files()))
