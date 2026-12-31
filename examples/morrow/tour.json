@@ -1,0 +1,85 @@
+[
+  {
+    "title": "Find the date decision",
+    "description": "Search human messages for chrono. Morrow has two matches: the parser decision and a README request.",
+    "args": [
+      "messages where written_by:human chrono"
+    ]
+  },
+  {
+    "title": "Read the parser session",
+    "description": "Read the session around the decision, including the assistant's account of its work.",
+    "args": [
+      "session:claude-code:7f3a2c10-0002-4000-8000-000000000002",
+      "read",
+      "--format",
+      "markdown"
+    ]
+  },
+  {
+    "title": "Check recorded tool failures",
+    "description": "Structured outcomes record two failures: cargo test exited 101 and cargo clippy exited 1. An assistant's claim is prose; the outcome comes from the tool result.",
+    "args": [
+      "tool_calls where outcome:error"
+    ]
+  },
+  {
+    "title": "Follow parent and child work",
+    "description": "The parser session has a subagent and a later continuation. Include every session kind when following its children.",
+    "args": [
+      "sessions where kind:* parent:claude-code:7f3a2c10-0002-4000-8000-000000000002"
+    ]
+  },
+  {
+    "title": "Read the continuation with its parents",
+    "description": "Inherited messages appear with the continuation when requested.",
+    "args": [
+      "session:claude-code:7f3a2c10-0004-4000-8000-000000000004",
+      "read",
+      "--format",
+      "markdown",
+      "--show",
+      "inherited"
+    ]
+  },
+  {
+    "title": "Keep unknown costs visible",
+    "description": "Four top-level sessions have unknown total cost, including both Codex sessions. Recorded token observations alone do not establish complete costs.",
+    "args": [
+      "sessions where cost:unknown"
+    ]
+  },
+  {
+    "title": "Inspect usage",
+    "description": "Usage and cost come from the current catalog. The historical example price table is a separate illustration; unknown figures stay unknown.",
+    "args": [
+      "sessions where kind:* | measure usage"
+    ]
+  },
+  {
+    "title": "Add a decision note",
+    "description": "Write a note only in this tour's archive.",
+    "args": [
+      "session:claude-code:7f3a2c10-0002-4000-8000-000000000002",
+      "note",
+      "Use chrono for date parsing.",
+      "--as",
+      "decision"
+    ]
+  },
+  {
+    "title": "Read the note",
+    "description": "Notes can be retrieved independently of the conversation.",
+    "args": [
+      "annotations where about:\"session:claude-code:7f3a2c10-0002-4000-8000-000000000002\""
+    ]
+  },
+  {
+    "title": "Prepare takeover context",
+    "description": "Takeover carries the session's prompts and last answer for the next reader. It names the annotation without quoting it, because another author wrote it and the operator has not accepted it; the previous step still reads it.",
+    "args": [
+      "session:claude-code:7f3a2c10-0002-4000-8000-000000000002",
+      "brief"
+    ]
+  }
+]

@@ -27,8 +27,9 @@ fn parsed_by_shell_and_cli(line: &str) -> RunnableRequest {
 
 #[test]
 fn tour_commands_run_again_as_new_requests() {
-    for (_, _, request) in walkthrough() {
-        let line = typed_line(&request);
+    for example in walkthrough().unwrap() {
+        let request = example.request().unwrap();
+        let line = example.command_line();
         let typed = parsed_by_shell_and_cli(&line);
         assert_eq!(typed.operation, request.operation, "{line}");
         assert_eq!(typed.arguments, request.arguments, "{line}");

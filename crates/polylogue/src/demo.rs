@@ -13,13 +13,10 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-const PARSER: &str = "claude-code:7f3a2c10-0002-4000-8000-000000000002";
-const RESUME: &str = "claude-code:7f3a2c10-0004-4000-8000-000000000004";
-
 #[derive(Serialize)]
 struct TourStep {
-    title: &'static str,
-    description: &'static str,
+    title: String,
+    description: String,
     command: String,
     command_line: String,
     arguments: Value,
@@ -49,9 +46,11 @@ pub fn tour(
             } else if startup.client.output.stdout_terminal {
                 let transcript = Path::new(&arguments.directory).join("transcript.md");
                 let preview = format!(
-                    "# Morrow tour\n\nRead the ten worked examples in {}.\n\nStart the example archive in another terminal\n{}\n\nFind the date decision here\n{}",
+                    "# Morrow tour\n\nRead the {} worked examples in {}.\n\nStart the example archive in another terminal\n{}\n\n{}\n{}",
+                    tour.steps.len(),
                     transcript.display(),
                     daemon_line(),
+                    tour.steps[0].title,
                     tour.steps[0].command_line
                 );
                 println!("{}", polylogue_render::terminal::escape(&preview));
@@ -171,11 +170,12 @@ fn run(directory: &Path, startup: &crate::config::Startup) -> Result<Tour, Strin
     }
     let preparation_seconds = preparing.elapsed().as_secs_f64();
     let mut steps = Vec::new();
-    for (title, description, request) in walkthrough() {
+    for example in walkthrough()? {
+        let request = example.request()?;
+        let command_line = example.command_line();
         let started = Instant::now();
         let result = invoke(&request)?;
         let seconds = started.elapsed().as_secs_f64();
-        let command_line = typed_line(&request);
         let text = commands::declarations()
             .render_text(
                 &request.operation,
@@ -184,8 +184,8 @@ fn run(directory: &Path, startup: &crate::config::Startup) -> Result<Tour, Strin
             )
             .map_err(|failure| failure.message)?;
         steps.push(TourStep {
-            title,
-            description,
+            title: example.title,
+            description: example.description,
             command: request.operation,
             command_line,
             arguments: request.arguments,
@@ -222,78 +222,35 @@ fn daemon_line() -> String {
     polylogue_render::commands::in_this_archive("polylogue daemon --no-sources".into())
 }
 
-/// The line a reader types for `request`. The tour has used the request's ID
-/// for its own write, so the line carries none and each run is a new request.
-fn typed_line(request: &RunnableRequest) -> String {
-    crate::protocol::person_line(request).replacen(
-        &format!(" --request-id {} --", request.request_id),
-        "",
-        1,
-    )
+/// The fixture supplies ordinary CLI words. Parse them once as a new
+/// invocation, and print those same words with the demo archive selected.
+#[derive(serde::Deserialize)]
+struct Example {
+    title: String,
+    description: String,
+    args: Vec<String>,
 }
 
-fn walkthrough() -> impl Iterator<Item = (&'static str, &'static str, RunnableRequest)> {
-    [
-        (
-        "Find the date decision",
-        "Search human messages for chrono. Morrow has two matches: the parser decision and a README request.",
-        json!({"selection": "messages where written_by:human chrono"}),
-        ),
-        (
-        "Read the parser session",
-        "Read the session around the decision, including the assistant's account of its work.",
-        json!({"selection": format!("session:{PARSER}"), "steps": [{"verb": "read", "format": "markdown"}]}),
-        ),
-        (
-        "Check recorded tool failures",
-        "Structured outcomes record two failures: cargo test exited 101 and cargo clippy exited 1. An assistant's claim is prose; the outcome comes from the tool result.",
-        json!({"selection": "tool_calls where outcome:error"}),
-        ),
-        (
-        "Follow parent and child work",
-        "The parser session has a subagent and a later continuation. Include every session kind when following its children.",
-        json!({"selection": format!("sessions where kind:* parent:{PARSER}")}),
-        ),
-        (
-        "Read the continuation with its parents",
-        "Inherited messages appear with the continuation when requested.",
-        json!({"selection": format!("session:{RESUME}"), "steps": [{"verb": "read", "show": ["inherited"], "format": "markdown"}]}),
-        ),
-        (
-        "Keep unknown costs visible",
-        "Four top-level sessions have unknown total cost, including both Codex sessions. Recorded token observations alone do not establish complete costs.",
-        json!({"selection": "sessions where cost:unknown"}),
-        ),
-        (
-        "Inspect usage",
-        "Usage and cost come from the current catalog. The historical example price table is a separate illustration; unknown figures stay unknown.",
-        json!({"selection": "sessions where kind:* | measure usage"}),
-        ),
-        (
-        "Add a decision note",
-        "Write a note only in this tour's archive.",
-        json!({"selection": format!("session:{PARSER}"), "steps": [{"verb": "note", "as": "decision", "text": "Use chrono for date parsing."}]}),
-        ),
-        (
-        "Read the note",
-        "Notes can be retrieved independently of the conversation.",
-        json!({"selection":format!("annotations where about:\"session:{PARSER}\"")}),
-        ),
-        (
-        "Prepare takeover context",
-        "Takeover carries the session's prompts and last answer for the next reader. It names the annotation without quoting it, because another author wrote it and the operator has not accepted it; the previous step still reads it.",
-        json!({"selection": format!("session:{PARSER}"), "steps": [{"verb": "brief"}]}),
-        ),
-    ]
-    .into_iter()
-    .map(|(title, description, arguments)| {
-        let request = RunnableRequest::new(
-            "rows",
-            arguments,
-            polylogue_store::user_writes::new_request_id(),
-        );
-        (title, description, request)
-    })
+impl Example {
+    fn request(&self) -> Result<RunnableRequest, String> {
+        crate::cli::line::parse(&self.args, false)
+            .and_then(|line| line.sent())
+            .map_err(|error| format!("{}: {}", self.title, error.message))
+    }
+
+    fn command_line(&self) -> String {
+        let words = self
+            .args
+            .iter()
+            .map(|arg| polylogue_render::shell_quote(arg))
+            .collect::<Vec<_>>();
+        polylogue_render::commands::in_this_archive(format!("polylogue {}", words.join(" ")))
+    }
+}
+
+fn walkthrough() -> Result<Vec<Example>, String> {
+    serde_json::from_str(include_str!("../../../examples/morrow/tour.json"))
+        .map_err(|error| format!("Morrow tour: {error}"))
 }
 
 #[cfg(test)]
