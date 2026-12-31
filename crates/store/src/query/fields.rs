@@ -1126,10 +1126,14 @@ pub fn hidden(s: &str) -> String {
 /// Status and grouped listings start at the same targets. Keep only exact
 /// session references, even when a more specific reference parses to an ID.
 pub fn hidden_session_ids() -> String {
+    exact_session_ids(&hidden_targets())
+}
+
+/// Only a whole-session target can change the session's own annotations.
+pub(super) fn exact_session_ids(targets: &str) -> String {
     format!(
-        "SELECT pl_reference_session(ref) FROM ({})
-         WHERE ref = 'session:' || pl_reference_session(ref)",
-        hidden_targets()
+        "SELECT pl_reference_session(ref) FROM ({targets})
+         WHERE ref = 'session:' || pl_reference_session(ref)"
     )
 }
 

@@ -343,14 +343,18 @@ impl Reader<'_> {
                 }
             }
         }
+        // Seek every change by commit or by session ID. Constructing a
+        // reference for each session forces even an empty delta to scan.
+        let targets = super::fields::exact_session_ids(
+            "SELECT l.ref FROM json_each(?2) f
+             JOIN authored.annotation a ON a.root = f.value
+             JOIN authored.annotation_link l ON l.annotation = a.id AND l.role = 'about'",
+        );
         let root = super::fields::logical_root("s");
         let mut statement = conn.prepare_cached(&format!(
-            "SELECT s.pk, {root} FROM session s \
-             WHERE s.commit_number > ?1 OR s.live_commit_number > ?1 \
-             OR s.summary_commit_number > ?1 \
-             OR 'session:' || s.id IN (SELECT l.ref FROM json_each(?2) f \
-               JOIN authored.annotation a ON a.root = f.value \
-               JOIN authored.annotation_link l ON l.annotation = a.id AND l.role = 'about')"
+            "SELECT s.pk, {root} FROM session s
+             WHERE s.commit_number > ?1 OR s.live_commit_number > ?1
+             OR s.summary_commit_number > ?1 OR s.id IN ({targets})"
         ))?;
         let families = Value::Array(families.into_iter().map(Value::from).collect()).to_string();
         let rows = statement.query_map(rusqlite::params![index, families], |row| {
