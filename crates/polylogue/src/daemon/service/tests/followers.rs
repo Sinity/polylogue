@@ -89,18 +89,23 @@ fn write_old_rows(paths: &polylogue_store::paths::HomePaths) {
     );
 }
 
-/// The SQLite steps of the three threads since they started.
+/// Only notices and status follow commits. The one-shot vector preload
+/// can exit before the first sample, and demand reads run on their callers.
 fn steps() -> (u64, Vec<KeptStatements>) {
-    const THREADS: [&str; 3] = ["polylogue-notices", "polylogue-status", "polylogue-warm"];
+    const THREADS: [&str; 2] = ["polylogue-notices", "polylogue-status"];
     let kept: Vec<_> = kept_statements()
         .into_iter()
         .filter(|thread| THREADS.contains(&thread.thread.as_str()))
         .collect();
-    assert_eq!(kept.len(), THREADS.len(), "{kept:?}");
+    assert_eq!(
+        kept.iter().map(|t| t.thread.as_str()).collect::<Vec<_>>(),
+        THREADS,
+        "{kept:?}"
+    );
     (kept.iter().map(|thread| thread.steps).sum(), kept)
 }
 
-/// Notices, the status snapshot and the resident set together stay within
+/// Notices and the status snapshot together stay within
 /// 10 million steps for 600 commits a minute and within 20,000 for a minute
 /// without one. A twentieth of that minute is run; a busy machine makes the
 /// threads do less in it, never more.
