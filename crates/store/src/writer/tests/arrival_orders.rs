@@ -2066,3 +2066,62 @@ fn a_repeat_of_the_shown_message_counts_for_the_sessions_title() {
         );
     }
 }
+
+#[test]
+fn three_distinct_copies_keep_their_own_contents_when_links_arrive_last() {
+    let mut previous = None;
+    for links_first in [true, false] {
+        let w = test_archive();
+        let mut edges = batch(
+            "edges",
+            Route::Live,
+            0,
+            vec![],
+            &["zebra", "apple", "berry"],
+        );
+        for child in ["apple", "berry"] {
+            edges.parse[0].output.links.push(Link {
+                parent: sid("zebra"),
+                child: sid(child),
+                kind: LinkKind::Continuation,
+                copies_prefix: false,
+                reason: None,
+                branch_point: None,
+                call_id: None,
+                evidence: "synthetic continuation".into(),
+            });
+        }
+        let mut batches = vec![edges];
+        for name in ["zebra", "apple", "berry"] {
+            batches.push(batch(
+                name,
+                Route::Live,
+                0,
+                vec![row(0, text_message("common", name, Role::User, name, None))],
+                &[name],
+            ));
+        }
+        if !links_first {
+            batches.reverse();
+        }
+        for file in batches {
+            w.store_reading(file, Some(&SOURCE_RECORD)).unwrap();
+            assert!(w.writer.flush().unwrap().errors.is_empty());
+        }
+        for name in ["zebra", "apple", "berry"] {
+            assert_eq!(texts(&w, name), [name]);
+        }
+        let rows = query(
+            &w,
+            "SELECT s.id AS session, m.id, m.copy_of FROM message m JOIN session s ON s.pk=m.session_pk ORDER BY s.id",
+        );
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2]["id"], "claude-code:common");
+        assert!(
+            rows[..2]
+                .iter()
+                .all(|row| row["copy_of"] == "claude-code:common")
+        );
+        assert_eq!(previous.get_or_insert_with(|| rows.clone()), &rows);
+    }
+}
