@@ -1,6 +1,17 @@
 # Query
 
-Polylogue asks every query through one query language: listings, reports, the searches inside briefs, watches and facets are all queries, and every surface replies to the same query the same way. This page owns selections, Polylogue's catalog and compiler (units, fields, defaults, times, transforms), paging, deadlines, replies, facets and read-only SQL.
+Start with the kind of result you want. A word like `chrono` finds sessions. Start with `messages` to see who wrote something, or `tool_calls` to see what ran. Quote the selection so your shell passes filters and pipes to Polylogue together.
+
+Try these from the [Morrow demo directory](../README.md#a-tour-on-the-morrow-archive) with its daemon running.
+
+```sh
+polylogue --archive ./archive 'messages where written_by:human chrono'
+polylogue --archive ./archive 'tool_calls where outcome:error | fields command,exit_code,block'
+```
+
+The first query finds the human decision to use chrono. The second separates two failures. An early `cargo test` exited with 101. A later `cargo clippy -- -D warnings` exited with 1 in another session. Follow the [block reference](reading.md#trace) to see the evidence for one call.
+
+Use [defaults](#defaults) to understand which sessions are included, [paging](#paging) to continue a list and [deadlines](#deadlines) to tell a partial answer from an empty one. Reports, briefs, watches and facets use the same query language.
 
 Designs not built are in [unbuilt.md](unbuilt.md#query-language).
 

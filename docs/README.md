@@ -1,60 +1,41 @@
 # Polylogue documentation
 
-These pages describe the current build of Polylogue: its behaviour, model
-and formats, and the reasons for them. [unbuilt.md](unbuilt.md) holds the
-designs that are not built, grouped by the page they extend, and
-[primary-mode.md](primary-mode.md) describes a mode that is not built. How work
-is done in this repository is in [`AGENTS.md`](../AGENTS.md).
-
-Use `polylogue help --all` for the operation reference and `polylogue help
-derived` for the products calculated from stored data. The agent instructions
-and guide live with [the help renderer](../crates/polylogue/src/explain/).
+Try the [Morrow tour](../README.md#a-tour-on-the-morrow-archive) on synthetic conversations. To use your own history, [start the daemon](installing.md#getting-started) and check [which files it reads](capture.md#locations).
 
 ## Pages
 
-| Page | Covers |
-|---|---|
-| [architecture](architecture.md) | purpose, principles, the terms with a fixed meaning, the two modes, data flow, the three directories and the archive files, durability as the states a stop can leave, the pipeline (the archive and the index, parses, pure parsers, composition, one path: catch-up newest first, the index's table groups and what a change costs) and its targets, configuration and clocks, the store boundary, deletion |
-| [capture](capture.md) | where inputs come from: locations, origins, side files and their sessions, hooks, tool databases, import and how exports are parsed, AI Studio through Drive, capture status |
-| [corpora](corpora.md) | separate archives for public datasets and other people's traces: `--corpus`, what is kept apart, pinned sources, the TraceLab and ATIF formats |
-| [extension](extension.md) | the browser extension: live capture, provider import, its own UI, chat actions |
-| [archive](archive.md) | the archive files and what each row is, stored inputs and their chains, parses, text, how formats change, parsers and parser versions, goldens, field accounting, format drift and `dev schema`, trace data |
-| [sessions](sessions.md) | the parsed model: sessions and what identifies them, messages, names and references, message authorship, times, session links, compaction, attachments, logical sessions |
-| [references](references.md) | the one reference grammar and its rules |
-| [interfaces](interfaces.md) | the operation table, the line grammar, verb words, chains, the verbs and commands, option names and exit codes |
-| [terminal](terminal.md) | the picker, row numbers, footers, refusals, output, help and `--explain` |
-| [completion](completion.md) | completion at every position, where its values come from, and shell registration |
-| [query](query.md) | selections, Polylogue's units and fields, defaults, times, related rows and transforms, attached rows, combining queries, paging, deadlines, replies, facets, read-only SQL |
-| [saved queries](saved-queries.md) | query objects, runs, `save`, saved names, built-in saved queries, saved results, figures, findings, watches |
-| [search](search.md) | full-text search, semantic ranking and `embed`, fusion, the brief of a search |
-| [reading](reading.md) | `read`: views (including a page's contents and trace), show and hide, ranges and seen marks, paging, formats and destinations, alternates, compare and blind |
-| [transcripts](transcripts.md) | how a transcript is composed and rendered: branches, compaction, headers, tool calls, thinking, attachments, value states, rendering for models |
-| [annotations](annotations.md) | everything authored: the record, kinds, links, current revisions, the write path, `note`, `tag`, `edit`, `withdraw`, annotation lines, checked claims, memory and methods, alternates, markup written inside messages, authorship |
-| [pages](pages.md) | pages: slots, sections, forms, writing and reading pages, query cells, authorship and proposals, names and renames, finding pages, members |
-| [page text](page-text.md) | Markdown with references; links and citations; cite by quote; when a source changes |
-| [page working copy](page-working-copy.md) | a page as one Markdown file: editing in your editor, the format, check-in, importing Markdown |
-| [studies](studies.md) | a question worked on over many sessions: its records, what rests on what, its outline and brief; fields asked of rows and their answers |
-| [judging](judging.md) | `judge`: verdicts, comparisons, blind judging, rankings, agreement, sampled judging, forecasts |
-| [measures](measures.md) | session summaries and measures, and the catalog of derived products |
-| [agents](agents.md) | the agent contract, trust rendering, the skill file, the three MCP tools |
-| [live sessions](live-sessions.md) | live state, the process watcher, peers, tasks, control channels |
-| [agent context](agent-context.md) | `brief` and its forms, budgets, deliveries and advisories |
-| [cloud sessions](cloud-sessions.md) | coding sessions that run at a provider: the exchange file, which session it names, what several lines say together |
-| [session control](session-control.md) | `send`, `answer`, `interrupt`, `resume`, `read --follow`, `start`, roles, hosted sessions, notices to sessions, delegations |
-| [web](web.md) | the web UI's frame, keys, access and routes, performance targets, and where the drawings of its look are |
-| [web views](web-views.md) | home, search, cost, a day, session reading, and document, message and note pages |
-| [operations](operations.md) | the daemon, storage failure, idle work, latency classes and deadlines, the daemon's cache, `status` with its stages and time left, `--verify`, notices, the change feed |
-| [installing](installing.md) | `install`, configuration and `set`, `embed`, `demo`, several machines, deployment, upgrades, rebuilding the index, moving to a new layout, backup and restore |
-| [primary mode](primary-mode.md) | Polylogue on Sinex (not built): one archive in both modes, bytes kept in Sinex's store, the archive rows shipped, the reader of Sinex's log, several machines, and the move to it |
-| [unbuilt designs](unbuilt.md) | designs that are not built, by the page they extend |
-| [testing](testing.md) | test archives, properties tested, fault and crash tests, fuzzing, benchmarks |
-| [development](development.md) | building, the dev shell, xtask, CI, the deployment modules |
+### Find an answer and check the evidence
 
-The shared mechanics (blobs and segments, the query grammar, the operation and
-failure types, the web shell, notices) are documented in
-[polylogue-sinex-common](https://github.com/Sinity/polylogue-sinex-common),
-one README per crate. Sinex's pages are in
-[Sinex's docs](https://github.com/Sinity/sinex/blob/master/docs/README.md).
+| Question | Guide |
+| --- | --- |
+| Where did we discuss this? | [Search](search.md) for words or related text. [Query](query.md) by repository, author, date or tool outcome. |
+| Did the command actually run? | [Read the conversation](reading.md) and follow a [trace](reading.md#trace) back to its source. |
+| Which conversation am I looking at? | [Sessions](sessions.md) explains forks, copies and compaction. [Transcripts](transcripts.md) explains which branch you see. |
+| How can I get back here? | Keep an item's [reference](references.md) or save the [query](saved-queries.md) to run again as the archive changes. |
+| Why do the totals differ? | Check [session structure](measures.md#session-structure) and [cost and usage](measures.md#cost-and-usage) for the population counted and what remains unknown. |
+
+### Choose an interface
+
+- In a shell, learn [row numbers and the picker](terminal.md), then [enable completion](completion.md).
+- For scripts, use the [command and exit code reference](interfaces.md) or the [Python client](../clients/python/README.md).
+- For an agent, connect the [MCP server](agents.md#mcp-server), choose [what context to supply](agent-context.md) and check [which sessions are live](live-sessions.md). See [session control](session-control.md) for sending work and [cloud sessions](cloud-sessions.md) for hosted runs.
+- In a browser, start with [the web interface](web.md) and its [views](web-views.md). The [browser extension](extension.md) captures conversations from providers.
+
+### Record what you learned
+
+[Annotations](annotations.md) attach decisions and corrections to evidence. [Pages](pages.md) combine text and live query results. See [page text](page-text.md) for syntax and [working copies](page-working-copy.md) for editing in files. For comparisons across many sessions, use [studies](studies.md) and [judgments](judging.md).
+
+### Run an archive
+
+- **Bring in history.** Check [capture and import](capture.md) for each tool. Use a [separate corpus](corpora.md) for public datasets or someone else's traces.
+- **Investigate missing results.** Check [source coverage](capture.md#capture-status), [daemon status](operations.md#status) and [query deadlines](query.md#deadlines) before concluding there are no matches.
+- **Maintain the archive.** See [configuration](installing.md#configuration), [backup and restore](installing.md#backup-and-restore) and [upgrades](installing.md#upgrades). The [archive format](archive.md) explains what survives an index rebuild.
+
+### Develop Polylogue
+
+Start with [architecture](architecture.md), then [development](development.md), [testing](testing.md) and [repository instructions](../AGENTS.md). For commands in your build, run `polylogue help --all`. For data calculated from stored records, run `polylogue help derived`.
+
+[Primary mode](primary-mode.md) describes proposed integration with [Sinex](https://github.com/Sinity/sinex/blob/master/docs/README.md). [Other proposals](unbuilt.md) are grouped by the feature they would change. Shared storage and query primitives are documented in [Common](https://github.com/Sinity/polylogue-sinex-common).
 
 ## Conventions
 

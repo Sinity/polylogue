@@ -1,12 +1,12 @@
 # Installing and configuring
 
-Setting Polylogue up and keeping it: getting the package, installing into harnesses, Chrome, shells and Google Drive, configuration and `set`, embedding with `embed`, the `demo` archive, several archives and machines, deployment, upgrades and moving to a new layout, and backup and restore. Running the daemon, `status`, notices and the change feed are [operations.md](operations.md); the command forms are [interfaces.md](interfaces.md#commands) and exit codes [interfaces.md#exit-codes](interfaces.md#exit-codes).
+Choose a [package](#getting-the-package), then decide whether to [try the sample archive](#demo) or [collect your own sessions](#getting-started). If you already run Polylogue, see [status](operations.md#status), [upgrades](#upgrades) and [backup and restore](#backup-and-restore).
 
 ## Getting the package
 
 Install the package by one of three paths. Each puts a `polylogue` command on `PATH` and leads to the same first run ([Getting started](#getting-started)). Polylogue also runs `git` from `PATH` when it records which repository a session worked in.
 
-The two published GitHub releases (v0.2.0 and v0.3.0, Python wheels) are of the earlier Python Polylogue, not this one.
+The Python wheels in releases v0.2.0 and v0.3.0 contain the earlier Python implementation.
 
 ### With Cargo
 
@@ -76,15 +76,13 @@ The daemon then runs as the user service `polylogue-main.service`. The options a
 
 ## Getting started
 
-Build the demo archive and walk through it, see what wiring Claude Code would write, and wire it:
+A personal daemon reads files from [the locations for your tools](capture.md#locations). Review those locations before starting it. For a trial with synthetic data only, use [the demo](#demo).
 
-```sh
-polylogue demo ~/morrow
-polylogue install claude-code --dry-run
-polylogue install claude-code
-```
+1. Start the user service [below](#running-the-daemon-without-nix), or use the service created by [Home Manager](#with-home-manager).
+2. Run `polylogue status` to check readiness and `polylogue sources` to see which sources contributed. Check [capture status](capture.md#capture-status) if an expected conversation is missing.
+3. Add an integration if you want hooks, shell completion or MCP. Preview the changes first. For example, `polylogue install claude-code --dry-run` shows the files and entries for Claude Code. Run `polylogue install claude-code` to apply them.
 
-The demo prints ten command lines against its own archive in `~/morrow` ([Demo](#demo)). The preview prints each file the install writes, with its content, and writes nothing. The install then writes exactly those files ([Installing](#installing)).
+For downloaded exports, follow [Import](capture.md#import). See [Installing](#installing) for each integration's files and removal options.
 
 ### Running the daemon without Nix
 
@@ -217,7 +215,17 @@ Use a bound in the query to select a finite set, for example `polylogue embed --
 
 ## Demo
 
-`polylogue demo DIR` builds the Morrow sample archive ([testing.md#morrow](testing.md#morrow)) in a new directory `DIR` and walks through it. It creates `DIR`, refusing a directory that exists, lays out Morrow's tool files under `DIR/home`, reads them (only `DIR/home`: the tools' root variables in the caller's environment are not consulted) and imports Morrow's exports into the archive `DIR/archive` with the real engine, runs a daemon on that archive for the walk, and stops it. The walk is ten steps (a search, reading a session, tool failures, parent and child sessions, unknown costs, a usage measure, a note, reading the note and a takeover brief), each shown with its command line and output. The transcript is printed and also written to `DIR/transcript.md`; with `--json` the steps and their timings are printed instead. The demo archive is an ordinary archive; deleting `DIR` removes it.
+Run `polylogue demo ./morrow` from a directory where `morrow` does not yet exist. Polylogue creates a [synthetic project](testing.md#morrow), reads only its sample home and imports the bundled exports. It starts a temporary daemon, runs the examples and stops it. The CLI refuses an existing destination.
+
+| Output | What to do with it |
+| --- | --- |
+| `morrow/transcript.md` | Read the worked examples with their commands and results. |
+| `morrow/archive` | Reopen this archive to run your own queries or write sample notes. |
+| `morrow/home` | Inspect the tool files behind the examples. |
+
+A terminal shows a short introduction and the first commands. Redirect standard output for the full walkthrough, or use `--json` for the steps and timings. To continue, follow the [README tour](../README.md#a-tour-on-the-morrow-archive). Its daemon uses `--no-sources` so your own sessions stay out of the example.
+
+Any notes you write in this archive live inside the demo directory. Keep them if you want to retain them when you remove the example.
 
 ## Several archives and machines
 

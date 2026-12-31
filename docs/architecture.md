@@ -1,29 +1,14 @@
 # Architecture
 
-Polylogue is an archive and web UI for AI work. This page says what it is
-for, the principles every area follows, the words with a fixed meaning, the
-two modes it runs in, how data flows from a file on disk to a reply, where it
-is stored, what a stop can leave behind, what the path from stored bytes to
-index rows guarantees, and how configuration and time reach the code. Each
-area's behaviour is on its own page (see the [index](README.md)); the crates
-are in [`AGENTS.md`](../AGENTS.md) and how to build them is in
-[development.md](development.md).
+Polylogue keeps the evidence behind a conversation separate from the index that makes it searchable. If a parser learns to recognise another kind of message, it can read the stored input again. A rebuild must preserve both the source bytes and the notes people wrote about them.
 
 ## Purpose and users
 
-Polylogue captures every session its user has with AI tools (coding agents
-such as Claude Code, Codex and Gemini CLI; web chats such as ChatGPT and
-claude.ai; AI Studio), keeps the original bytes, parses them into one model of
-sessions and their lineage, and lets people and agents search, read, measure
-and annotate that history. On top of the parsed sessions it holds what its
-users author about them: notes, tags, judgments, claims, saved queries,
-watches and saved results.
+A developer may remember a conversation about a parser. An agent taking over the work needs the exact command, its output and the revision it ran against. Both start with the same [query](query.md) and can follow a [trace](reading.md#trace) back to a source record. A missing record limits what either caller can establish.
 
-It has two kinds of users with the same powers:
-- **the operator**, the person whose sessions these are, who works mostly in
-  the web UI and the CLI;
-- **agents**, who work mostly through MCP and the CLI, start every session
-  with a brief from the archive, and write into it as they work.
+[Capture](capture.md) collects files and exports from supported tools. [Sessions](sessions.md) connects messages, tool calls and related conversations across those inputs. Users can add [annotations](annotations.md), save a query or preserve a result. A saved query runs against changing data. A saved result records what the query returned at a particular point.
+
+To follow a write, start with [data flow](#data-flow). For recovery, see [stores](#stores) and [durability](#durability). For implementation details, see the [pipeline](#pipeline), [crate layout](../AGENTS.md) and [development guide](development.md).
 
 ## Principles
 
@@ -123,18 +108,9 @@ words of Polylogue on Sinex are defined in [primary mode](primary-mode.md).
 
 ## Modes
 
-**Standalone**: Polylogue alone, on SQLite and its own segment files. It is a
-complete product: capture, archive, index, authored records, every surface.
+The current build runs **standalone**. SQLite databases and local segment files hold the archive. Capture, indexing and reads all work without Sinex.
 
-**Primary** (not built): Polylogue on Sinex. Polylogue keeps the same archive
-files and the same index, written by the same code. Three parts are added
-beside them: its bytes are handed to Sinex's store and read from there, so
-they exist once; its archive rows are shipped to Sinex in commit order and can
-be restored from it; and one reader of Sinex's committed log applies what
-other hosts recorded and what Sinex's lifecycle decided. Every operation is
-the same in both modes; what differs is listed in
-[primary-mode.md](primary-mode.md#the-rule). This build refuses to start in
-primary mode.
+[Primary mode](primary-mode.md#the-rule) is a proposal to store bytes in Sinex, replicate archive rows in commit order and apply changes from other hosts. The current build refuses to start in that mode.
 
 ## Data flow
 

@@ -1,6 +1,15 @@
 # Capture
 
-Where Polylogue's inputs come from: the location model and every live origin, side files and the sessions they belong to, hooks, tool databases, exports imported by hand and how they are parsed, AI Studio through Drive, and capture status. What happens to the bytes once collected is in [archive.md](archive.md); the parsed model is in [sessions.md](sessions.md). The browser extension's capture and provider import are in [extension.md](extension.md). Capture is the same code in both modes; where the collected bytes are kept in primary mode is in [primary-mode.md](primary-mode.md#bytes).
+A running daemon looks for sessions in [tool-specific locations](#locations). Check `polylogue sources` to see which sources it found. If a conversation is missing, check [capture status](#capture-status) before changing any files.
+
+| What you have | Where to start |
+| --- | --- |
+| Local agent sessions | Check [locations](#locations) and [side files](#side-files). [Hooks](#hooks) can report new activity while you work. |
+| A downloaded export or copied transcript | [Import](#import) the files. For third-party data, consider a [separate corpus](corpora.md). |
+| A conversation in a browser | Check the [extension](extension.md) for live capture and provider import. |
+| AI Studio history in Drive | See [Drive access and capture](#ai-studio-through-drive). |
+
+The [archive](archive.md) preserves the input bytes. [Sessions](sessions.md) explains how Polylogue identifies the conversations in them.
 
 Designs not built are in [unbuilt.md](unbuilt.md#capture).
 
@@ -264,6 +273,20 @@ Provider imports need the daemon. An internal claim returns the accepted job, a 
 The host can store and inspect captures and receive files while the daemon is offline. A setting read supplies the extension's daemon and chat-action state. `internal reader-url` supplies the running reader's authenticated address for Open in Polylogue, at the conversation's page where the reader needs no sign-in. When no reader is served, it refuses with `reader_unavailable` and the typed reason `reader_not_running`; the extension shows the refusal's sentence.
 
 ## Import
+
+For a standalone Claude Code transcript with an arbitrary filename, specify the origin explicitly.
+
+```sh
+polylogue import ./conversation.jsonl --origin claude-code
+```
+
+The example imports into your configured archive. For a public dataset, [create a separate corpus](corpora.md) first.
+
+**Renaming an export does not rename its sessions.** An explicit session ID determines ownership. If the file contains only one session, records without an owner can inherit it. In a mixed export, a snapshot can refer to a message before or after it in the file. If different sessions claim the same message ID, the snapshot stays unassigned. Polylogue keeps ambiguous titles as source evidence without applying them to a session.
+
+Polylogue scans the stored export before delivering records. It uses temporary disk space for message links when a mixed file needs them. On restart it can rescan the same bytes and skip committed deliveries. Importing an appended file supplies new bytes. For a native project tree, preserve the original directories so the reader can recognise subagent and copy relationships.
+
+### Recognition and delivery
 
 `polylogue import PATH… [--origin NAME]` takes files, directories, ZIPs and tar, tgz and tar.zst archives, including nested containers and multi-part Takeouts (each part is its own container; members join by path). The CLI, MCP (`import` with `paths`, in `polylogue_write`) and HTTP all take paths on the daemon's host. Every member streams; there is no size limit. A provider name instead of a path (`polylogue import chatgpt`) has the browser extension fetch that web chat's history ([extension.md#importing-a-provider](extension.md#importing-a-provider)); a file literally named like a provider is written `./chatgpt`, and `--wait D` returns when that job finishes or the time passes (`polylogue import chatgpt --wait 10m`; [interfaces.md](interfaces.md#steps)). Files of annotation lines are imported the same way ([annotations.md#annotation-lines](annotations.md#annotation-lines)). A page's working copy (`flaky-ci.md`, written by `read --format markdown`) is checked in with `polylogue import flaky-ci.md` ([page-working-copy.md](page-working-copy.md#check-in)).
 
