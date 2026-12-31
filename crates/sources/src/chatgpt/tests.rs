@@ -1231,3 +1231,88 @@ fn hazard_unrecognized_result_status_is_unknown() {
         ToolOutcome::Unknown { .. }
     ));
 }
+
+#[test]
+fn native_export_reads_all_branches_once_and_rejects_conflicting_projections() {
+    let mut snapshot = json!({
+        "schema":"sinnix-chatgpt-conversation-v2","fidelity":"native",
+        "provenance":{"source":"chatgpt_backend_api","complete":true},
+        "conversation_id":"c1","title":"T","current_node":"b",
+        "messages":[{"text":"lossy preview"}], "mapping_node_count":4,"all_message_count":3,
+        "all_mapping_nodes":[{"node_id":"root","has_message":false}],
+        "all_messages":[]
+    });
+    for (n, provider, parent, role, time) in [
+        ("q", "question", "root", "user", 1.0),
+        ("a", "first", "q", "assistant", 2.0),
+        ("b", "second", "q", "assistant", 3.0),
+    ] {
+        let mut m = msg(provider, role, time, text(&["complete"]));
+        m.as_object_mut().unwrap().remove("id");
+        m["node_id"] = json!(n);
+        m["provider_id"] = json!(provider);
+        m["parent_node_id"] = json!(parent);
+        m["children_node_ids"] = if n == "q" {
+            json!(["a", "b"])
+        } else {
+            json!([])
+        };
+        if n == "q" {
+            m["metadata"]["attachments"] = json!([{"id":"file-Doc","name":"notes.pdf"}]);
+        }
+        snapshot["all_messages"].as_array_mut().unwrap().push(m);
+        snapshot["all_mapping_nodes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "node_id":n,"provider_id":provider,"parent_node_id":parent,"has_message":true
+            }));
+    }
+    let step = export(std::slice::from_ref(&snapshot));
+    assert_eq!(ids(&step), ["question", "first", "second"]);
+    assert!(
+        matches!(step.output.messages[0].message.blocks.last(),Some(Block::File(file)) if file.source_id.as_deref()==Some("file-Doc"))
+    );
+    assert_eq!(
+        step.output.messages[2]
+            .message
+            .parent
+            .as_ref()
+            .unwrap()
+            .native()
+            .as_str(),
+        "question"
+    );
+    let leaf = step
+        .output
+        .events
+        .iter()
+        .find(|e| e.event.kind == "active_leaf")
+        .unwrap();
+    assert_eq!(
+        leaf.event.after.as_ref().unwrap().native().as_str(),
+        "second"
+    );
+    assert_eq!(
+        activity_at(&serde_json::to_vec(&snapshot).unwrap()),
+        Some(3000)
+    );
+    for (path, replacement) in [
+        ("/provenance/complete", json!(false)),
+        ("/all_message_count", json!(4)),
+        ("/all_messages/0/children_node_ids/1", json!("unknown")),
+        ("/all_messages/1/node_id", json!("q")),
+        ("/all_messages/1/provider_id", json!("other")),
+        ("/all_mapping_nodes/1/parent_node_id", json!("other")),
+        ("/current_node", json!("other")),
+    ] {
+        let mut broken = snapshot.clone();
+        *broken.pointer_mut(path).unwrap() = replacement;
+        let step = export(&[broken]);
+        assert!(step.output.sessions.is_empty(), "{path}");
+        assert_eq!(
+            step.counts.unreadable["conversation: incomplete or inconsistent native export"],
+            1
+        );
+    }
+}

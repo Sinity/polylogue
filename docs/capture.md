@@ -298,7 +298,7 @@ A mistyped `--origin` gives one `bad_value` error listing the importable origins
 |---|---|---|
 | Polylogue [pack](archive.md#packs) | its first bytes | as each input states |
 | ChatGPT export, every vintage | `conversations.json` or `conversations-NNN.json` shards, with `chat.html`, `user.json`, asset members, `conversation_asset_file_names.json`, `library_files.json`, `codex.json` | `chatgpt`, `codex-cloud` |
-| ChatGPT single conversation | the conversation API shape (`mapping`, `current_node`, `conversation_id`) | `chatgpt` |
+| ChatGPT single conversation | the conversation API shape (`mapping`, `current_node`, `conversation_id`) or a complete native `sinnix-chatgpt-conversation-v2` export. The latter uses all message nodes, including inactive branches, and ignores the duplicate display transcript. | `chatgpt` |
 | ChatGPT Space connector capture | a `*.chatgpt-space.json` file with the versioned response envelope described below | `chatgpt-space` |
 | claude.ai export | `conversations.json`, `users.json`, `projects/`, `memories.json`, `design_chats/` | `claude-ai`, `claude-design` |
 | claude.ai single conversation | the `chat_messages` and `uuid` shape | `claude-ai` |
