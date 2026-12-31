@@ -49,12 +49,18 @@ fn mcp_listing_pages_carry_their_offset_and_previous_cursor() {
         2,
     );
     use crate::protocol::query::paging;
-    let archive = daemon.daemon.archive.paths();
+    // The test process itself is a CLI peer on the daemon socket.
+    let serve = |request: &command_surface::RunnableRequest| {
+        test_daemon::Call::from_request(request)
+            .channel(command_surface::Via::Mcp)
+            .answer(&daemon.daemon)
+    };
     let mut request = command_surface::RunnableRequest::new(
         "rows",
         json!({"selection":"sessions | sort by id","fields":["id"],"page_size":2}),
         "listing",
     );
+    request.format = command_surface::Format::Json;
     request.budget_tokens = command_surface::TokenBudget::Tokens(400);
     let follow = |answer: &Answer<Value>, label| {
         let call = paging::call(&answer.envelope.next, label).unwrap();
@@ -67,9 +73,10 @@ fn mcp_listing_pages_carry_their_offset_and_previous_cursor() {
                 .count(),
             1
         );
-        structured_request(archive, call)
+        assert_eq!(call.format, request.format);
+        serve(call)
     };
-    let first = structured_request(archive, &request);
+    let first = serve(&request);
     let page = &first.value().unwrap()["reply"];
     assert_eq!(page["offset"], 0);
     assert_eq!(page["count"], 3);

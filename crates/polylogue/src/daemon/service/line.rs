@@ -1543,7 +1543,8 @@ fn rows_page<'daemon>(
                 }
                 let mut next = None;
                 let mut links = Vec::new();
-                if let Some(accepted) = context.invocation().accepted_request() {
+                let accepted = context.invocation().accepted_request();
+                if let Some(accepted) = accepted {
                     let ready = |cursor: Option<&str>, toggle| {
                         let mut request = accepted.clone();
                         request.cursor = cursor.map(str::to_owned);
@@ -1614,7 +1615,22 @@ fn rows_page<'daemon>(
                             });
                             found.envelope.shown = shown;
                             found.envelope.next.extend(links);
-                            found.map(|found| LineAnswer::Listing(Box::new(found)))
+                            found.map(|mut listing| {
+                                // Only after classifying the outcome: an empty page
+                                // with a continuation is not an empty selection.
+                                if call.caller.channel() == Channel::Mcp
+                                    && let Some(request) = accepted
+                                    && request.format == command_surface::Format::Json
+                                    && let Listing::Rows(page) = &mut listing
+                                {
+                                    // The ready calls above carry the row cursors.
+                                    page.next = None;
+                                    if request.cursor.is_some() {
+                                        page.previous = None;
+                                    }
+                                }
+                                LineAnswer::Listing(Box::new(listing))
+                            })
                         },
                         wait_again,
                     ),
