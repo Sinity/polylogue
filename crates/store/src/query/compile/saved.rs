@@ -65,7 +65,9 @@ impl Compiler<'_> {
                     sql
                 }
             };
-            row.push(key(scope.a.expand(term)));
+            row.push(key(units::identity_value(
+                scope.unit, index, term, &scope.a,
+            )));
             kept.push(key(saved_key(scope.unit, "k", index)));
         }
         format!(

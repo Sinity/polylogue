@@ -897,7 +897,8 @@ impl<'a> Compiler<'a> {
                 .iter()
                 .enumerate()
                 .map(|(index, expression)| {
-                    format!("{} AS _identity{index}", scope.a.expand(expression))
+                    let key = units::identity_value(scope.unit, index, expression, &scope.a);
+                    format!("{key} AS _identity{index}")
                 }),
         )
         .collect()

@@ -87,6 +87,28 @@ fn sparse_original_positions_survive_reopen_and_streaming_reads() {
     let (archive, _lock) = Archive::open_or_create(&root).unwrap();
     let pool = ReadPool::open(&archive).unwrap();
     let mut reader = pool.reader().unwrap();
+    let opts = crate::fixture::options::query_options(
+        "2026-10-29T12:00:00Z",
+        "Etc/UTC",
+        0,
+        &["claude-code"],
+    );
+    for (query, field) in [
+        ("blocks | fields id", "id"),
+        ("tool_calls | fields block", "block"),
+    ] {
+        let listing = crate::query::compile(query, &opts).unwrap();
+        let rows = reader.query_rows(&listing).unwrap();
+        assert!(!rows.is_empty(), "{query}");
+        for row in rows {
+            let target = crate::selection::row_reference(&listing, &row).unwrap();
+            assert_eq!(
+                row[listing.column_slot(field)],
+                target.to_string(),
+                "{query}"
+            );
+        }
+    }
     assert_eq!(
         reader.message_with_block_selection(&message.id).unwrap(),
         Some(expected.clone())
@@ -414,6 +436,15 @@ fn sparse_unsigned_ordinals_are_not_renumbered_by_attachment_or_tool_reads() {
         0,
         &["claude-code"],
     );
+    let calls = crate::query::compile("tool_calls | fields block", &opts).unwrap();
+    let rows = reader.query_rows(&calls).unwrap();
+    assert_eq!(rows.len(), 1);
+    let target = crate::selection::row_reference(&calls, &rows[0]).unwrap();
+    assert_eq!(
+        target.to_string(),
+        format!("block:{}#{}", message.id, ordinals[1])
+    );
+    assert_eq!(rows[0][calls.column_slot("block")], target.to_string());
     let listing = crate::query::compile("attachments", &opts).unwrap();
     let rows = reader.query_rows(&listing).unwrap();
     assert_eq!(rows.len(), 1);
