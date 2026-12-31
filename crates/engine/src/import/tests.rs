@@ -322,9 +322,10 @@ fn commit_import_prefix(
     origin: &str,
     original: &str,
     cursor: u64,
+    deliveries: u32,
 ) {
     use polylogue_store::fault::{self, Action};
-    let (mut engine, _lock) = engine(home, cursor);
+    let (mut engine, _lock) = engine(home, cursor - u64::from(deliveries));
     let origin = polylogue_sources::origin::by_name(origin).unwrap();
     let captured = engine.archive.prepare_bytes(original.as_bytes()).unwrap();
     let due = engine
@@ -332,8 +333,15 @@ fn commit_import_prefix(
         .unwrap()
         .unwrap();
     let (input, chain) = (due.input.id.clone(), due.chain);
-    // The parse ends after its first range, as a stopped daemon's does.
-    fault::arm("parse", &path.to_string_lossy(), Action::Fail, 1, 1);
+    // The first batch ends at a byte offset for native lines, or after
+    // complete export records (the staged ranges exclude their LF).
+    fault::arm(
+        "parse",
+        &path.to_string_lossy(),
+        Action::Fail,
+        deliveries.max(1),
+        1,
+    );
     let parsed = engine.parse_now(due, None);
     fault::clear();
     assert!(
@@ -345,7 +353,15 @@ fn commit_import_prefix(
     let reader = engine.reads.reader().unwrap();
     let state = reader.chain_state(&input, chain).unwrap();
     assert_eq!(state.version(), Some(origin.parse_version().as_str()));
-    assert_eq!(state.parsed_to(), cursor);
+    if deliveries == 0 {
+        assert_eq!(state.parsed_to(), cursor);
+    } else {
+        assert_eq!(state.parsed_to(), 0);
+        assert_eq!(
+            state.deliveries(original.len() as u64),
+            u64::from(deliveries)
+        );
+    }
     assert!(state.resume().is_some());
 }
 
@@ -430,11 +446,23 @@ fn reimport_replaces_the_parse_written_by_an_older_parser() {
 #[cfg(feature = "faults")]
 #[test]
 fn a_claude_import_reopens_its_response_from_the_exact_committed_offset() {
+    interrupted_claude("projects/work/import-response.jsonl", 0);
+}
+
+#[cfg(feature = "faults")]
+#[test]
+fn a_renamed_claude_import_reopens_after_the_last_committed_delivery() {
+    interrupted_claude("interrupted-response.jsonl", 2);
+}
+
+#[cfg(feature = "faults")]
+fn interrupted_claude(name: &str, deliveries: u32) {
     use polylogue_model::{BlobHash, MessageId, SessionId};
     use serde_json::json;
 
     let home = polylogue_testkit::ClaudeHome::new();
-    let path = home.dir.path().join("interrupted-response.jsonl");
+    let path = home.dir.path().join(name);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let fragment = |uuid, key, text| {
         format!(
             "{}\n",
@@ -449,7 +477,9 @@ fn a_claude_import_reopens_its_response_from_the_exact_committed_offset() {
     let cursor = prefix.len() as u64;
     let original = prefix + &suffix;
     std::fs::write(&path, &original).unwrap();
-    commit_import_prefix(&home, &path, "claude-code", &original, cursor);
+    commit_import_prefix(&home, &path, "claude-code", &original, cursor, deliveries);
+    let unchanged = MessageId::parse("claude-code:other").unwrap();
+    let committed = home.read(|r| r.message_commit(&unchanged)).unwrap();
 
     let (mut engine, _lock) = engine(&home, cursor);
     let retry = engine
@@ -466,9 +496,15 @@ fn a_claude_import_reopens_its_response_from_the_exact_committed_offset() {
         "{retry:?}"
     );
     assert_eq!(retry.already_stored.as_slice(), std::slice::from_ref(&path));
-    assert_eq!(retry.work.bytes_read, suffix.len() as u64);
+    let read = if deliveries == 0 {
+        suffix.len()
+    } else {
+        original.len()
+    };
+    assert_eq!(retry.work.bytes_read, read as u64);
     assert_eq!(retry.work.bytes_stored, 0);
     let reader = engine.reads.reader().unwrap();
+    assert_eq!(reader.message_commit(&unchanged).unwrap(), Some(committed));
     let messages = reader
         .messages(
             &SessionId::parse("claude-code:import-response").unwrap(),
@@ -535,7 +571,7 @@ fn a_codex_import_retry_reads_only_after_its_committed_checkpoint() {
         origin: Some("codex".into()),
         ..Default::default()
     };
-    commit_import_prefix(&home, &path, "codex", &original, cursor);
+    commit_import_prefix(&home, &path, "codex", &original, cursor, 0);
 
     let (mut engine, _lock) = engine(&home, cursor);
     let retry = engine

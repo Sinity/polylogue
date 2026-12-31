@@ -150,7 +150,7 @@ pub struct ReadOptions {
     /// Reproduce the blind label order
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,
-    /// Item kinds to show, beyond the view's own
+    /// Expand items in this view, e.g. tools:full for tool input and output, thinking:full or inherited
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub show: Vec<String>,
     /// Item kinds to hide, from the same table as show

@@ -70,6 +70,7 @@ pub const GROUPS: &[Group] = &[
             include_str!("index/parse/0006-drop_script_index.sql"),
             include_str!("index/parse/0007-tool_counts.sql"),
             include_str!("index/parse/0008-parent_readers.sql"),
+            include_str!("index/parse/0009-claude_copies.sql"),
         ],
         rule: PARSE_ROWS_VERSION,
         depends_on: &["base"],

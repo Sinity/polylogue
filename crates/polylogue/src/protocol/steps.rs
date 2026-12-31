@@ -29,7 +29,7 @@ pub struct ReadStep {
     /// (the command line only: a model reads again to continue)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub follow: bool,
-    /// The document encoding
+    /// Document encoding, e.g. markdown, json or citation. CLI --json alone gives the reply envelope
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,
     /// Tokens in one page; none lifts the token cap while transfer bounds remain

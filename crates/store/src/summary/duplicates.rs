@@ -131,12 +131,30 @@ impl Repeating {
     }
 }
 
-/// Whether the session can have several copies that name its records alike.
-fn is_claude_cloud_session(conn: &Connection, session_pk: i64) -> Result<bool> {
-    let id: String = conn.scalar("SELECT id FROM session WHERE pk = ?1", [session_pk])?;
+/// A parent transcript can repeat a subagent response in progress
+/// records. Skip the message walk when only one chain states the child.
+fn response_parts(conn: &Connection, session_pk: i64) -> Result<HashMap<i64, Mark>> {
+    // The projected session kind is published after these marks. Use the
+    // current statements, including on the first write and during rebuild.
+    let (id, claude): (String, bool) = conn
+        .prepare_cached("SELECT id, origin = 'claude-code' FROM session WHERE pk = ?1")?
+        .query_row([session_pk], |row| <(_, _)>::try_from(row))?;
+    if claude
+        && conn.exists(
+            "SELECT EXISTS(SELECT 1 FROM session_parse WHERE session_id=?1 LIMIT 1 OFFSET 1)
+               AND EXISTS(SELECT 1 FROM session_parse WHERE session_id=?1
+                          AND json_extract(session_json, '$.kind')='subagent')",
+            [&id],
+        )?
+    {
+        return responses::parts(conn, session_pk, Some(&id));
+    }
     let id = SessionId::parse(&id).ok();
     let provider = id.as_ref().and_then(cloud::Provider::of);
-    Ok(provider.is_some_and(|(provider, _)| provider == cloud::Provider::Claude))
+    if provider.is_some_and(|(provider, _)| provider == cloud::Provider::Claude) {
+        return responses::parts(conn, session_pk, None);
+    }
+    Ok(HashMap::new())
 }
 
 /// The session's messages whose repeat mark changes, each with its new one,
@@ -158,9 +176,7 @@ pub(super) fn compute(
         assembly = Assembly::of(conn, session_pk)?;
         wanted.extend(assembly.iter_mut().flat_map(Assembly::take_marks));
     }
-    if is_claude_cloud_session(conn, session_pk)? {
-        wanted.extend(responses::parts(conn, session_pk)?);
-    }
+    wanted.extend(response_parts(conn, session_pk)?);
     if formats.hermes_snapshot {
         let pairs = hermes(conn, session_pk)?.into_iter();
         wanted.extend(pairs.map(|(pk, of)| (pk, (of, HERMES_REASON))));

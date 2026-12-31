@@ -135,7 +135,7 @@ impl ExportState for StateLookup<'_> {
 pub(crate) struct ExportStep {
     pub(crate) output: Output,
     counts: RecordCounts,
-    order_from: u64,
+    order_from: Option<u64>,
     /// Which delivery this is, counted from 0. The same bytes under the same
     /// parser version always give the same deliveries in the same order.
     pub(crate) number: u64,
@@ -153,7 +153,7 @@ impl ExportStep {
     pub(crate) fn into_parse(self, due: &crate::parse::Pending) -> ParsePart {
         let end = if self.done { due.stored } else { 0 };
         let mut step = ParsePart::new(self.output, self.counts, 0..end, self.done);
-        step.order_from = Some(self.order_from);
+        step.order_from = self.order_from;
         step.repeats_whole_conversations = self.repeats;
         step.reset = self.number == 0;
         step.parse_version = due.origin.parse_version();
@@ -190,7 +190,7 @@ pub(crate) struct ExportScan {
     size: u64,
     refusal: Option<String>,
     next: Option<ExportRecord>,
-    order_from: u64,
+    order_from: Option<u64>,
     repeats_whole_conversations: bool,
     /// The number of the next delivery.
     number: u64,
@@ -266,7 +266,7 @@ impl ExportScan {
             size: source.size,
             refusal,
             next,
-            order_from: 0,
+            order_from: (!parser.ordered_by_source_offset()).then_some(0),
             repeats_whole_conversations: false,
             number: 0,
             began: false,
@@ -370,7 +370,9 @@ impl ExportScan {
             refused: None,
             newest: self.newest,
         };
-        self.order_from += messages.max(1);
+        if let Some(position) = &mut self.order_from {
+            *position += messages.max(1);
+        }
         self.number += 1;
         step
     }

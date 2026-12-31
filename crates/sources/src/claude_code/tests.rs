@@ -2465,3 +2465,129 @@ fn hazard_malformed_server_counts_leave_a_diagnostic() {
 }
 
 mod growth;
+
+#[test]
+fn export_labels_do_not_make_sessions_or_copy_edges() {
+    let own = json!({"type":"user","uuid":"one","sessionId":"actual","message":{"role":"user","content":"start"}});
+    let title = json!({"type":"ai-title","aiTitle":"Parser","sessionId":"actual"});
+    let snapshot = json!({"type":"file-history-snapshot","messageId":"one","snapshot":{}});
+    for label in ["export.jsonl", "actual.jsonl", "agent-renamed.jsonl"] {
+        for first in [true, false] {
+            let parser = crate::origin::by_name(ORIGIN)
+                .unwrap()
+                .open_input(Path::new(label), "example", 1, true)
+                .unwrap();
+            let metadata = jsonl(&[title.clone(), snapshot.clone()]);
+            let messages = jsonl(std::slice::from_ref(&own));
+            let (a, b) = if first {
+                (&metadata, &messages)
+            } else {
+                (&messages, &metadata)
+            };
+            let input = [a.as_slice(), b.as_slice()].concat();
+            let step = crate::export::fixture::parse(&mut { parser }, &input).unwrap();
+            let id = session_id("actual").unwrap();
+            assert!(step.output.copies.is_empty());
+            assert!(step.output.sessions.iter().all(|s| s.id == id));
+            let event = &step
+                .output
+                .events
+                .iter()
+                .find(|e| e.event.kind == "file_history")
+                .unwrap()
+                .event;
+            assert_eq!(event.session.as_ref(), Some(&id));
+            let (from, to) = event.range.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Json>(&input[from as usize..to as usize]).unwrap(),
+                snapshot
+            );
+            assert!(
+                step.output
+                    .sessions
+                    .iter()
+                    .any(|s| s.title.as_ref().is_some_and(|t| t.text == "Parser"))
+            );
+            assert_eq!(step.output.messages.len(), 1);
+        }
+    }
+}
+
+#[test]
+fn mixed_exports_keep_unowned_records_and_exact_message_links() {
+    let input = jsonl(&[
+        json!({"type":"file-history-snapshot","messageId":"later","snapshot":{}}),
+        json!({"type":"ai-title","aiTitle":"Ambiguous"}),
+        json!({"type":"user","uuid":"one","sessionId":"a","message":{"role":"user","content":"alpha"}}),
+        json!({"type":"user","uuid":"later","sessionId":"b","message":{"role":"user","content":"beta"}}),
+        json!({"type":"file-history-snapshot","messageId":"one","snapshot":{}}),
+    ]);
+    let parser = open_import(Path::new("other.jsonl")).unwrap();
+    let step = crate::export::fixture::parse(&mut { parser }, &input).unwrap();
+    let out = &step.output;
+    assert!(
+        out.sessions
+            .iter()
+            .all(|s| matches!(s.id.native().as_str(), "a" | "b"))
+    );
+    assert!(out.copies.is_empty());
+    assert!(
+        out.sessions
+            .iter()
+            .all(|s| s.title.as_ref().is_none_or(|t| t.text != "Ambiguous"))
+    );
+    assert!(
+        out.events.iter().any(|e| e.event.session.is_none()
+            && e.event.range.is_some()
+            && e.event.kind == "title")
+    );
+    let owners = out
+        .events
+        .iter()
+        .filter(|e| e.event.kind == "file_history")
+        .map(|e| e.event.session.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(owners, [session_id("b"), session_id("a")]);
+    let native = Path::new("projects/work/copy.jsonl");
+    assert_eq!(File::at(native, true), File::from_path(native));
+}
+
+#[test]
+fn a_late_conflict_does_not_assign_a_contested_snapshot() {
+    let snapshot = json!({"type":"file-history-snapshot","messageId":"x","snapshot":{}});
+    let title = json!({"type":"ai-title","aiTitle":"First"});
+    let explicit = json!({"type":"ai-title","aiTitle":"Explicit","sessionId":"a"});
+    let a =
+        json!({"type":"user","uuid":"x","sessionId":"a","message":{"role":"user","content":"a"}});
+    let b =
+        json!({"type":"user","uuid":"x","sessionId":"ab","message":{"role":"user","content":"b"}});
+    let mut bytes = jsonl(&[snapshot, title, a.clone(), explicit]);
+    let read = |bytes: &[u8]| {
+        crate::export::fixture::parse(&mut open_import(Path::new("renamed.jsonl")).unwrap(), bytes)
+            .unwrap()
+            .output
+    };
+    let first = read(&bytes);
+    assert!(
+        first
+            .events
+            .iter()
+            .any(|e| e.event.kind == "file_history" && e.event.session == session_id("a"))
+    );
+    bytes.extend(jsonl(&[b, a]));
+    let later = read(&bytes);
+    for kind in ["title", "file_history"] {
+        assert!(
+            later.events.iter().any(|e| e.event.kind == kind
+                && e.event.session.is_none()
+                && e.event.range.is_some())
+        );
+    }
+    assert!(
+        later
+            .sessions
+            .iter()
+            .any(|s| s.id == session_id("a").unwrap()
+                && s.title.as_ref().is_some_and(|t| t.text == "Explicit"))
+    );
+}

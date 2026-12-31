@@ -884,7 +884,14 @@ pub(crate) fn output(
             if eligible {
                 crate::row_numbers::invalidate(&client.paths, &client.archive);
             }
-            let text = crate::print::query(found, super::style(client.output));
+            let width = eligible.then(|| {
+                rustix::termios::tcgetwinsize(io::stdout())
+                    .ok()
+                    .map(|size| usize::from(size.ws_col))
+                    .filter(|&width| width > 0)
+                    .unwrap_or(80)
+            });
+            let text = crate::print::listing(found, super::style(client.output), width);
             let displayed = match text_output(&text, delivery.listing(), client) {
                 Ok(displayed) => displayed,
                 Err(error) => {

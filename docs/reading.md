@@ -173,7 +173,9 @@ A format encodes a reading or a row table. It never selects content, and it esca
 | `json` | directory bundles, one file per session ([Writing out](#writing-out)) |
 | `bytes` | attachments, hash-checked ([Attachments](#attachments)) |
 
-`--json` on any line is the typed reply itself; `--format json` is the bundle encoding. `help` states the two meanings.
+For a finite transcript page, `polylogue --json REF read` returns the typed reply envelope. Use `polylogue REF read --format json` for the document alone. To quote two messages, run `polylogue REF read --first 2 --format citation`. Combining global `--json` with a streaming encoding such as `citation` or `csv` produces one JSON event per line, from `begin` through the final answer.
+
+To inspect failures, run `polylogue 'tool_calls where outcome:error' read`. Each selected block gives you a reference for `polylogue BLOCK read --view trace`. For complete tool inputs and outputs in a session, use `polylogue SESSION read --show tools:full`.
 
 **Destinations** (`--to`, CLI only; MCP and HTTP refuse it with a typed error). A format a destination cannot carry is refused with the reason, never silently re-rendered. `--to` works on the listing too: rows to a file. Use `--to clipboard` for local clipboard tools (wl-copy, xclip or pbcopy) or `--to browser` for a private local HTML file opened with xdg-open. The preview path is printed on stderr and stays available after the viewer starts. The CLI passes no archive text as shell commands.
 

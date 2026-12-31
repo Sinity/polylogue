@@ -406,6 +406,11 @@ impl ReplacedChain {
         let after = Owners::read(tx, input_pk, chain)?;
         // Compare the completed parse, never the transient headers between parts.
         for (id, (rank, facts)) in after.sessions {
+            // The alias for a joined response can appear or disappear
+            // without changing the displayed body of either message.
+            if rank.0 == SessionKind::Subagent && id.starts_with("claude-code:") {
+                touched.remarked.insert(id.clone());
+            }
             let prior = before.sessions.remove(&id);
             if prior.as_ref().map(|(rank, _)| rank) != Some(&rank) {
                 touched.compose_whole(tx, &id)?;

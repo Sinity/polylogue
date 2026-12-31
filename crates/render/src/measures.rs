@@ -92,20 +92,36 @@ fn token_count(l: &Value) -> String {
 fn usage_at(u: &Value, indent: &str) -> String {
     let l = &u["tokens"];
     let mut out = format!(
-        "{indent}{} responses in {} sessions · input {} · cached {} · cache write {} · output {} · reasoning {}\n\
-         {indent}API-equivalent {} · tool-reported {}",
-        u["messages"]
-            .as_u64()
-            .map_or_else(|| "unknown".into(), |n| n.to_string()),
-        u["sessions"],
-        token_count(&l["input"]),
-        token_count(&l["cached_input"]),
-        token_count(&l["cache_write"]),
-        token_count(&l["output"]),
-        token_count(&l["reasoning"]),
+        "{indent}API-equivalent {} · tool-reported {}\n",
         money(&u["api_cost"]),
-        money(&u["reported_cost"]),
+        money(&u["reported_cost"])
     );
+    let api = &u["api_cost"];
+    if api["response_total_unknown"].as_bool() == Some(true)
+        && let Some(n) = api["unpriced_messages"].as_u64().filter(|n| *n > 0)
+    {
+        out.push_str(&format!("{indent}{n} known responses also lack a price\n"));
+    }
+    let scope = match u["session_scope"].as_str() {
+        Some("all") => "All session kinds within the filters",
+        Some("selected_with_descendants") => "Selected sessions and their descendants",
+        _ => "Selected sessions",
+    };
+    out.push_str(&format!("{indent}{scope}\n"));
+    if let (Some(children), Some(compactions)) = (
+        u["child_sessions"].as_u64(),
+        u["compaction_sessions"].as_u64(),
+    ) {
+        out.push_str(&format!(
+            "{indent}With a parent {children} · compaction sessions {compactions}\n"
+        ));
+    }
+    out.push_str(&format!(
+        "{indent}{} responses in {} sessions · input {} · cached {}\n{indent}cache write {} · output {} · reasoning {}",
+        u["messages"].as_u64().map_or_else(|| "unknown".into(), |n| n.to_string()),
+        u["sessions"], token_count(&l["input"]),token_count(&l["cached_input"]),
+        token_count(&l["cache_write"]),token_count(&l["output"]),token_count(&l["reasoning"]),
+    ));
     if let Some(h) = u["hidden_sessions"].as_u64().filter(|&h| h > 0) {
         out.push_str(&format!(" · includes {h} hidden session(s)"));
     }

@@ -152,7 +152,7 @@ Every reply carries at most three ready calls in `next` chosen from the verb's d
 
 ## Examples parse
 
-MCP row listings budget 4,000 estimated tokens for projected rows by default. The cost uses compact JSON before formatting, excluding the envelope, references and continuation calls. A single oversized row travels intact. Follow the returned cursor to get the next whole row.
+MCP row listings budget 4,000 estimated tokens for projected rows by default. The cost uses compact JSON before formatting, excluding the envelope, references and continuation calls. A single oversized row travels intact. In JSON, find the `next page` or `previous page` entry in the envelope's `next` array and pass its `request` unchanged to the same tool. The daemon leaves the matching row cursor in `value.reply` null for MCP callers because the request already carries it.
 
 Every MCP call printed anywhere (the server instructions, the tool descriptions, `help` and `help --all`, these pages, footers, and the `next` arrays the end-to-end tasks produce) is parsed by the shared `parse_mcp_call` in one test, and every CLI line printed anywhere by the real line parser. Each operation row's examples (one to four, on the Morrow archive) are the source that help screens and tool descriptions quote.
 

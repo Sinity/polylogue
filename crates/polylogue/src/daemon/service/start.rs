@@ -145,7 +145,11 @@ impl Runtime {
             return Ok(());
         }
         self.stop_accepting();
-        let mut steps = self.progress.steps(LifecycleStage::Stopping);
+        let mut steps = if self.local_owner.is_some() {
+            self.progress.embedded_steps(LifecycleStage::Stopping)
+        } else {
+            self.progress.steps(LifecycleStage::Stopping)
+        };
         // Transports have stopped; queued requests are refused and running
         // ones end (the closed reader pool ends any still waiting for a read).
         // Work that ignores its cancellation is left behind after the bound,
@@ -254,7 +258,7 @@ pub fn start(
         deployment,
         config,
         &run,
-        &mut progress.steps(LifecycleStage::Opening),
+        &mut progress.embedded_steps(LifecycleStage::Opening),
         &mut lock,
         None,
         programs,

@@ -261,10 +261,29 @@ impl Progress {
     }
 
     pub(crate) fn steps(&self, phase: LifecycleStage) -> StageTracker {
+        self.track(
+            phase,
+            polylogue_store::activity::StageHandle::start(phase.name()),
+        )
+    }
+
+    /// Keep normal start and stop timings out of an embedded client's output.
+    pub(super) fn embedded_steps(&self, phase: LifecycleStage) -> StageTracker {
+        self.track(
+            phase,
+            polylogue_store::activity::StageHandle::start_recurring(phase.name()),
+        )
+    }
+
+    fn track(
+        &self,
+        phase: LifecycleStage,
+        stage: polylogue_store::activity::StageHandle,
+    ) -> StageTracker {
         StageTracker {
             progress: self.clone(),
             phase,
-            stage: polylogue_store::activity::StageHandle::start(phase.name()),
+            stage,
             current: None,
         }
     }

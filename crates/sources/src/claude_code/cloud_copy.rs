@@ -107,7 +107,10 @@ impl Before {
 impl ClaudeCode {
     /// Whether the file can hold records of a cloud session.
     pub(super) fn holds_copies(&self) -> bool {
-        matches!(self.file, File::Main { .. } | File::Retrieved { .. })
+        matches!(
+            self.file,
+            File::Main { .. } | File::Export { .. } | File::Retrieved { .. }
+        )
     }
 
     /// Relates the rows of one record to the copy its file holds: the cloud

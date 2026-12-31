@@ -35,11 +35,15 @@ jobs:
       # The corpus and any crash are kept outside the checkout: the run
       # fails when the checkout changes underneath it.
       - name: Fuzz ${{ matrix.target }} from its seeds
-        # Keep source locations for sanitizer reports without linking full type
-        # information, and optimize lightly: at the release level the hosted
-        # machine ended about one build in four while it compiled the fuzz
-        # target, before any input ran.
+        # Hosted runners have shut down during the final instrumented
+        # build, before libFuzzer starts. Split large LLVM modules and
+        # keep them separate through linking. Keep sanitizer locations.
         env:
+          # Limit simultaneous instrumented rustc and LLVM workers on
+          # the hosted VM, including while the final crates overlap.
+          CARGO_BUILD_JOBS: "2"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "64"
+          CARGO_PROFILE_RELEASE_LTO: "off"
           DEVKIT_FUZZ_RUSTFLAGS: "-Cdebuginfo=line-tables-only -Copt-level=1"
           TARGET: ${{ matrix.target }}
           SECONDS_PER_TARGET: ${{ inputs.seconds || '1200' }}

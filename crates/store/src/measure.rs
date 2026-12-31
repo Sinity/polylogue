@@ -39,7 +39,6 @@ pub use usage::{
     UnpricedModel, UsageMeasure, sessions, unpriced_models_since, usage,
 };
 
-use crate::ConnExt as _;
 use crate::{Reader, Result, SqlValue};
 
 /// Whether a consumer reuses its input across statements.
@@ -416,21 +415,6 @@ impl Reader<'_> {
         self.check()?;
         Ok(value)
     }
-}
-
-/// Sessions in `selection` that a current `hidden` note hides. They stay in
-/// every figure; this says how many figures include.
-pub(crate) fn hidden_sessions(reader: &Reader<'_>, selection: &Selection) -> Result<u64> {
-    let (cond, params) = selection.condition();
-    let sql = format!(
-        "SELECT count(DISTINCT s.pk) FROM message m JOIN session s ON s.pk = m.session_pk
-         WHERE {cond} AND {}",
-        crate::query::fields::hidden("s")
-    );
-    let n: i64 = reader
-        .conn()?
-        .scalar(&sql, rusqlite::params_from_iter(params.iter()))?;
-    Ok(n as u64)
 }
 
 #[cfg(test)]

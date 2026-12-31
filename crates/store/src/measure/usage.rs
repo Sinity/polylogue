@@ -1,8 +1,9 @@
 //! Usage and API-equivalent cost over a selection's own model responses,
 //! plus recorded usage parses and per-session totals at the own and
 //! with-parents grains.
-use super::{Selection, hidden_sessions};
+use super::{Members, Selection};
 use crate::ConnExt as _;
+use crate::query::fields::{STRUCTURAL_KINDS, hidden};
 use crate::row::Columns;
 use crate::{Reader, Result, SqlValue};
 use polylogue_model::money::Amount;
@@ -80,7 +81,14 @@ pub struct UsageMeasure {
     pub grain: &'static str,
     /// Time bounds select source record times, not API spend times.
     pub timed_by: &'static str,
+    /// Physical sessions with messages or events in the selected window.
     pub sessions: u64,
+    /// How membership was obtained before applying time and origin bounds.
+    pub session_scope: &'static str,
+    /// Included sessions with at least one structural parent. These can
+    /// be selected directly too, and can overlap the compaction count.
+    pub child_sessions: u64,
+    pub compaction_sessions: u64,
     /// Response total, unknown when source items lack response boundaries.
     pub messages: Option<u64>,
     /// Known response rows; this subset is not the total when messages is None.
@@ -359,14 +367,33 @@ pub fn usage(reader: &Reader<'_>, selection: &Selection) -> Result<UsageMeasure>
         || unknown_scope(reader, selection)?;
     mark_unknown(&mut total.tokens, &mut total.api, unknown);
     total.reported.response_total_unknown = unknown;
+    // Collapse timed records before looking up links, kind and visibility.
+    // Event-only sessions belong to the same denominator for all four counts.
+    let (sessions, child_sessions, compaction_sessions, hidden_sessions) = conn.query_row(
+        &format!(
+            "SELECT count(*),
+                    count(*) FILTER (WHERE EXISTS (
+                        SELECT 1 FROM session_link l WHERE l.child_id=s.id AND l.kind IN ({STRUCTURAL_KINDS}))),
+                    count(*) FILTER (WHERE s.kind='compaction'),
+                    count(*) FILTER (WHERE {})
+             FROM (SELECT DISTINCT m.session_pk FROM {SESSION_TIMES} m WHERE {cond}) selected
+             CROSS JOIN session s ON s.pk=selected.session_pk",
+            hidden("s")
+        ),
+        rusqlite::params_from_iter(params.iter()),
+        |r| <(u64,u64,u64,u64)>::try_from(r),
+    )?;
     Ok(UsageMeasure {
         grain: "own",
         timed_by: "source_record_time",
-        sessions: conn.query_row(
-            &format!("SELECT count(DISTINCT m.session_pk) FROM {SESSION_TIMES} m WHERE {cond}"),
-            rusqlite::params_from_iter(params.iter()),
-            |r| r.get::<_, i64>(0).map(|n| n as u64),
-        )?,
+        sessions,
+        session_scope: match selection.members {
+            Members::Archive => "all",
+            Members::One(_) | Members::Ordered { .. } => "selected",
+            Members::Stored | Members::Query(..) => "selected_with_descendants",
+        },
+        child_sessions,
+        compaction_sessions,
         messages: (!unknown).then_some(total.messages),
         known_response_messages: total.messages,
         unknown_boundary_items,
@@ -380,7 +407,7 @@ pub fn usage(reader: &Reader<'_>, selection: &Selection) -> Result<UsageMeasure>
         price_catalog: catalog.version.clone(),
         by_model,
         unpriced_models,
-        hidden_sessions: hidden_sessions(reader, selection)?,
+        hidden_sessions,
     })
 }
 

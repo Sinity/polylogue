@@ -20,7 +20,7 @@ fn answer() -> Value {
 
 fn terminal(data: &Value) -> String {
     let mut out = vec![];
-    terminal_with_color(data, false, &mut out).unwrap();
+    listing(data, false, Some(100), &mut out).unwrap();
     String::from_utf8(out).unwrap()
 }
 
@@ -106,26 +106,73 @@ fn a_session_hit_is_headed_by_its_linked_title() {
 }
 
 #[test]
-fn terminal_numbers_rows_and_indents_the_snippet() {
+fn terminal_leads_with_the_hit_and_marks_matches() {
     assert_eq!(
         terminal(&answer()),
-        "    id             cost\n\
-         @1  claude-code:a  $1.50\n\
-         \x20   let's use chrono, not time\n\
-         @2  codex:b        –\n\
-         a note\n"
+        "@1  let's use chrono, not time  id=claude-code:a  cost=$1.50\n@2  id=codex:b  cost=–\na note\n"
+    );
+    let mut out = vec![];
+    listing(&answer(), true, Some(100), &mut out).unwrap();
+    let t = String::from_utf8(out).unwrap();
+    assert!(
+        t.starts_with("@1  let's use \x1b[1mchrono\x1b[0m, not time"),
+        "{t:?}"
     );
 }
 
 #[test]
-fn terminal_with_color_bolds_the_match() {
-    let mut out = vec![];
-    terminal_with_color(&answer(), true, &mut out).unwrap();
-    let t = String::from_utf8(out).unwrap();
-    assert!(
-        t.contains("\n    let's use \x1b[1mchrono\x1b[0m, not time\n"),
-        "{t:?}"
+fn cli_tool_listing_fits_fields_and_only_offers_usable_references() {
+    let data = json!({
+        "unit": "tool_calls",
+        "columns": [{"name":"session"}, {"name":"tool"}, {"name":"command"}, {"name":"outcome"}, {"name":"exit_code"}],
+        "rows": [{"session":"test:example", "tool":"Bash", "command":"cargo test", "outcome":"error", "exit_code":101}],
+        "references": ["block:test:example#0"],
+        "resolved": {"registration":{"question":format!("query:{}", "a".repeat(64)), "registered_by":null}}
+    });
+    let render = |width| {
+        let mut out = vec![];
+        listing(&data, false, width, &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    };
+    let narrow = render(Some(48));
+    assert_eq!(
+        narrow,
+        "@1  Bash  cargo test  error  exit 101\n  block:test:example#0  session=test:example\n"
     );
+    assert_eq!(
+        render(Some(152)),
+        "@1  Bash  cargo test  error  exit 101  block:test:example#0  session=test:example\n"
+    );
+    assert_eq!(
+        render(None),
+        "Bash  cargo test  error  exit 101  block:test:example#0  session=test:example\n"
+    );
+}
+
+#[test]
+fn narrow_terminal_wraps_long_fields_and_redirects_preserve_them() {
+    use unicode_width::UnicodeWidthStr;
+    let command = format!("echo {}", "界e\u{301}🙂".repeat(24));
+    let target = format!("block:claude-code:{}#12", "abcd".repeat(20));
+    let data = json!({
+        "unit":"tool_calls", "columns":[{"name":"command"}],
+        "rows":[{"command":command}], "references":[target],
+    });
+    let render = |width| {
+        let mut bytes = vec![];
+        listing(&data, false, width, &mut bytes).unwrap();
+        String::from_utf8(bytes).unwrap()
+    };
+    let narrow = render(Some(48));
+    for line in narrow.lines() {
+        assert!(line.width() <= 48, "{line}");
+        assert!(!line.starts_with('\u{301}'));
+    }
+    assert_eq!(
+        narrow.replace("\\\n", ""),
+        format!("@1\n  {command}\n  {target}\n")
+    );
+    assert_eq!(render(None), format!("{command}\n  {target}\n"));
 }
 
 #[test]

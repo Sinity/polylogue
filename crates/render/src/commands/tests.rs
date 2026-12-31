@@ -15,10 +15,10 @@ fn a_command_names_its_corpus_and_quoted_text_stays() {
         ),
         ("polylogue-other x", "polylogue-other x"),
     ] {
-        assert_eq!(naming(line, "lab"), expected);
+        assert_eq!(naming(line, "--corpus", "lab"), expected);
     }
     assert_eq!(
-        naming("polylogue sessions", "/data/my lab"),
+        naming("polylogue sessions", "--corpus", "/data/my lab"),
         "polylogue --corpus '/data/my lab' sessions"
     );
 }
