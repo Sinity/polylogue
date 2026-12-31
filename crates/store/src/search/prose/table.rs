@@ -564,13 +564,13 @@ unsafe impl VTabCursor for Cursor<'_> {
 
     fn column(&self, context: &mut Context, at: c_int) -> rusqlite::Result<()> {
         let Some(found) = self.rows.first() else {
-            return context.set_result(&rusqlite::types::Null);
+            return context.set_result(rusqlite::types::Null);
         };
         if at == RANK {
-            return context.set_result(&found.rank);
+            return context.set_result(found.rank);
         }
         let (Some(name), Some(snapshot)) = (COLUMNS.get(at as usize), &self.snapshot) else {
-            return context.set_result(&rusqlite::types::Null);
+            return context.set_result(rusqlite::types::Null);
         };
         let cell = &self.columns[found.segment as usize][at as usize];
         let values = match cell.get() {
@@ -581,7 +581,7 @@ unsafe impl VTabCursor for Cursor<'_> {
                 cell.get_or_init(|| opened)
             }
         };
-        context.set_result(&values.first(found.doc))
+        context.set_result(values.first(found.doc))
     }
 
     fn rowid(&self) -> rusqlite::Result<i64> {
