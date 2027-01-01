@@ -247,6 +247,104 @@ fn a_kept_state_holds_only_the_latest_rows_unsettled() {
 }
 
 #[test]
+fn replay_discards_the_unused_settlement_even_from_an_older_checkpoint() {
+    use super::{OrderedSummary, SessionSpan};
+
+    let generated = (0..256)
+        .map(|i| Generated {
+            author: (i % 3) as u8,
+            back: Some(0),
+            calls: Vec::new(),
+        })
+        .collect::<Vec<_>>();
+    let mut legacy = State::default();
+    for row in rows(&generated) {
+        assert!(add(&mut legacy, &row));
+    }
+    legacy.with_code.settle();
+    assert!(!legacy.can_resume(0), "an ordinary fold must rewind");
+    legacy.whole_from = Some(Key(order(1)));
+    let before = serde_json::to_vec(&legacy).unwrap();
+    let mut restored: State = serde_json::from_slice(&before).unwrap();
+    assert!(restored.can_resume(0));
+    SessionSpan::rest(&mut restored);
+    let after = serde_json::to_vec(&restored).unwrap();
+    let mut previous: State = serde_json::from_slice(&after).unwrap();
+    assert_eq!(previous.whole_from, legacy.whole_from);
+    assert!(previous.with_code.prefix.is_empty());
+    assert_eq!(previous.with_code.pending.len(), 1);
+    assert!(previous.with_code.has_messages());
+    // An older reader continues the ordinary calculation. The replay
+    // trigger still determines its answer, even after it settles again.
+    for row in rows(&generated) {
+        assert!(add(&mut previous, &row));
+    }
+    previous.with_code.settle();
+    assert!(previous.whole_from.is_some());
+    assert!(previous.with_code.has_messages());
+    eprintln!(
+        "replayed span checkpoint {} -> {} bytes",
+        before.len(),
+        after.len()
+    );
+    assert!(after.len() < before.len());
+}
+
+#[test]
+fn a_late_start_does_not_restart_the_other_folds_during_timing_replay() {
+    use crate::fixture::writer::{WriterArchive, event, prose};
+    use crate::summary::ordered::{OrderedSummaryDriver, RunStart};
+
+    let mut w = WriterArchive::new();
+    w.events.push(event(
+        "claude-code:s",
+        "task_complete",
+        1005,
+        Some("claude-code:s-p0"),
+    ));
+    w.write(
+        "s",
+        (0..512)
+            .flat_map(|i| prose("s", i, 1000 + i64::from(i) * 20, "prompt"))
+            .collect(),
+    );
+    let pk = w.session_pk("claude-code:s");
+    w.writer.stop();
+    let db = crate::archive::open_write(&w.archive.index_db(), 1).unwrap();
+    // Move just the last clock before every settled message, keeping the
+    // order and the full timing replay requirement at the checkpoint.
+    let from = db
+        .query_row(
+            "UPDATE message SET at=1 WHERE id='claude-code:s-p511' RETURNING session_order,id",
+            [],
+            |r| {
+                Ok(Key::message(
+                    &r.get::<_, Vec<u8>>(0)?,
+                    &r.get::<_, String>(1)?,
+                ))
+            },
+        )
+        .unwrap();
+    let driver = OrderedSummaryDriver {
+        conn: &db,
+        end_states: None,
+    };
+    let (tail, fast) = crate::fixture::steps(&db, |_| driver.session(pk, &from).unwrap());
+    let (full, all) = crate::fixture::steps(&db, |_| driver.session(pk, &Key::start()).unwrap());
+    eprintln!(
+        "ordered rows {} -> {}, VM {all} -> {fast}",
+        full.read, tail.read
+    );
+    assert_eq!(tail.began, RunStart::Kept { rows: 512 });
+    assert_eq!((full.read, tail.read), (513, 1));
+    assert!(full.output.whole_intervals.is_some());
+    assert_eq!(tail.output.whole_intervals, full.output.whole_intervals);
+    assert_eq!(tail.output.counts, full.output.counts);
+    assert_eq!(tail.output.span, full.output.span);
+    assert!(fast < all);
+}
+
+#[test]
 fn interval_replay_reads_only_own_messages_across_pages() {
     use crate::fixture::writer::{WriterArchive, prose};
     use crate::summary::ordered::Rows;
