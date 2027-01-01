@@ -397,25 +397,6 @@ impl Reader<'_> {
         Ok(None)
     }
 
-    /// Which of these sessions a current `hidden` note hides.
-    pub fn hidden_sessions(&self, ids: &[String]) -> Result<Vec<String>> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let conn = self.conn()?;
-        let mut stmt = conn.prepare_cached(&format!(
-            "SELECT {} FROM (SELECT ?1 AS id) s",
-            crate::query::fields::hidden("s")
-        ))?;
-        let mut out = Vec::new();
-        for id in ids {
-            if stmt.query_row([id], |r| r.get::<_, bool>(0))? {
-                out.push(id.clone());
-            }
-        }
-        Ok(out)
-    }
-
     /// Prompts people typed in a session, oldest first: the messages
     /// [`Self::latest_prompt`] chooses from (own active path, no duplicate
     /// copies, harness text and slash commands left out), a user message of
@@ -468,12 +449,10 @@ impl Reader<'_> {
     /// message's text blocks are read. Harness injections and commands are not
     /// requests. A user role with unknown authorship stays explicitly unknown.
     pub fn latest_prompt(&self, session: &str) -> Result<Option<Prompt>> {
-        if !self.hidden_sessions(&[session.to_owned()])?.is_empty() {
-            return Ok(None);
-        }
         let conn = self.conn()?;
         let selected = conn.prepare_cached(&format!(
-            "SELECT m.pk,m.id,m.at,m.written_by FROM session s JOIN message m INDEXED BY message_session ON m.session_pk=s.pk WHERE s.id=?1 AND {} AND (m.written_by='human' OR (m.role='user' AND m.written_by='unknown')) AND COALESCE(m.prompt_kind,'prose')='prose' ORDER BY m.session_order DESC,m.id DESC LIMIT 1",
+            "SELECT m.pk,m.id,m.at,m.written_by FROM session s JOIN message m INDEXED BY message_session ON m.session_pk=s.pk WHERE s.id=?1 AND NOT {} AND {} AND (m.written_by='human' OR (m.role='user' AND m.written_by='unknown')) AND COALESCE(m.prompt_kind,'prose')='prose' ORDER BY m.session_order DESC,m.id DESC LIMIT 1",
+            crate::query::fields::hidden("s"),
             crate::session_sql::own_messages("m", None)
         ))?.query_row([session], |row| Ok((row.get::<_,i64>(0)?,row.get::<_,String>(1)?,row.optional_time_ms(2)?,row.get::<_,String>(3)?))).optional()?;
         let Some((pk, message_id, at, written_by)) = selected else {

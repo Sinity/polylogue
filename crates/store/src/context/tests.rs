@@ -148,6 +148,33 @@ fn latest_request_keeps_unknown_authorship_and_skips_injection_commands_and_old_
         prompt.text,
         "current observed user text\nPreserve these spaces.  "
     );
+    drop(reader);
+    let hidden = fixture.note("hidden", None, None, "session:codex:requests");
+    assert!(
+        pool.reader()
+            .unwrap()
+            .latest_prompt(session)
+            .unwrap()
+            .is_none()
+    );
+    fixture
+        .user(UserWrite::WithdrawAnnotations {
+            targets: vec![
+                polylogue_model::Reference::parse(&format!("annotation:{hidden}@{hidden}"))
+                    .unwrap(),
+            ],
+            reason: None,
+        })
+        .unwrap();
+    assert_eq!(
+        pool.reader()
+            .unwrap()
+            .latest_prompt(session)
+            .unwrap()
+            .unwrap()
+            .message_id,
+        prompt.message_id
+    );
 }
 
 #[test]
