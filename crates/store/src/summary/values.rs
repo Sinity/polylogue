@@ -16,8 +16,9 @@ pub(crate) struct Value {
     pub(super) counts: BTreeMap<String, BTreeMap<String, i64>>,
 }
 
-/// Only instant times prove a whole session lies on one side of a
-/// window boundary. A coarse or missing clock leaves it to the row query.
+/// A time filter excludes undated messages. For the rest, keep the
+/// outer bounds of all possible times. Only exact extrema can also
+/// establish which days contained activity.
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub(crate) struct State {
     values: Value,
@@ -32,18 +33,19 @@ impl State {
             *self
                 .values
                 .counts
-                .entry("own".into())
+                .entry(if m.at.is_some() { "own" } else { "own_undated" }.into())
                 .or_default()
                 .entry(key)
                 .or_default() += 1;
-            if let (Some(at), Some("instant"), None) = (m.at, m.at_precision.as_deref(), m.at_until)
-            {
-                let (lo, hi) = self.range.get_or_insert((at, at));
+            if let Some(at) = m.at {
+                let last = m.at_until.map_or(at, |until| until - 1);
+                let (lo, hi) = self.range.get_or_insert((at, last));
                 *lo = (*lo).min(at);
-                *hi = (*hi).max(at);
-            } else {
-                self.uncertain = true;
+                *hi = (*hi).max(last);
             }
+            self.uncertain |= m.at.is_none()
+                || m.at_precision.as_deref() != Some("instant")
+                || m.at_until.is_some();
         }
         let model = m.model.as_deref().filter(|m| !m.is_empty());
         // A call whose tool the source does not name counts under no name.
@@ -65,9 +67,14 @@ impl State {
     }
 
     pub(super) fn finish(mut self) -> Result<Value> {
-        if let Some(range) = self.range.filter(|_| !self.uncertain) {
+        if let Some(range) = self.range {
             self.values.counts.insert(
-                "own_span".into(),
+                if self.uncertain {
+                    "own_window"
+                } else {
+                    "own_span"
+                }
+                .into(),
                 BTreeMap::from([(serde_json::to_string(&range)?, 1)]),
             );
         }
@@ -75,10 +82,37 @@ impl State {
     }
 }
 
+/// Version 3 emitted own_span only when every own message was an
+/// instant. For those sessions every prefix has identical state under
+/// version 4, including the serialized range and role/model keys. Never
+/// transfer that proof across an edit or another rule or codec change.
+pub(super) fn retain_exact(tx: &Connection, current: &super::Versions) -> Result<()> {
+    use super::ordered;
+    if Values::VERSION != 4 || current.get(ordered::NAME) != Some(&ordered::version()) {
+        return Ok(());
+    }
+    let previous: Vec<_> = ordered::DECLARED
+        .iter()
+        .map(|&(name, v)| (name, if name == Values::NAME { 3 } else { v }))
+        .collect();
+    tx.execute(
+        "UPDATE summary_state AS d SET version=?1
+         WHERE d.name='ordered' AND d.version=?2
+           AND NOT EXISTS(SELECT 1 FROM summary_pending p WHERE p.session_pk=d.session_pk)
+           AND EXISTS(SELECT 1 FROM session_field_count v
+                      WHERE v.session_pk=d.session_pk AND v.field='own_span')",
+        params![
+            current[ordered::NAME],
+            ordered::version_of(&previous, ordered::CODEC_VERSION)
+        ],
+    )?;
+    Ok(())
+}
+
 impl OrderedSummary for Values {
     type State = State;
     const NAME: &'static str = "values";
-    const VERSION: i64 = 3;
+    const VERSION: i64 = 4;
 
     fn step(
         state: &mut State,

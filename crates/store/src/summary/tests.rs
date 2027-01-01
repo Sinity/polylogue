@@ -347,6 +347,42 @@ fn write_plain_checkpoints(conn: &rusqlite::Connection, edit: impl Fn(&mut Json)
 }
 
 #[test]
+fn only_complete_instant_counts_survive_the_clock_rule_change() {
+    let mut w = WriterArchive::new();
+    for name in ["exact", "uncertain", "edited"] {
+        w.write(name, prose(name, 1, 1000, "row"));
+    }
+    w.write_underived("edited", prose("edited", 2, 2000, "append"));
+    w.writer.stop();
+    let mut index =
+        crate::archive::open_write(&w.archive.index_db(), crate::archive::cache::SETUP).unwrap();
+    age_ordered_rule(&index, "values", 3);
+    index
+        .execute(
+            "DELETE FROM session_field_count WHERE field='own_span'
+        AND session_pk=(SELECT pk FROM session WHERE native_id='uncertain')",
+            [],
+        )
+        .unwrap();
+    super::mark_moved_versions(&mut index, &super::VERSIONS).unwrap();
+    let pending: String = index.query_row(
+        "SELECT group_concat(s.native_id, ',' ORDER BY s.native_id) FROM summary_pending p JOIN session s ON s.pk=p.session_pk",
+        [], |row| row.get(0)).unwrap();
+    assert_eq!(pending, "edited,uncertain");
+    drop(index);
+    w.restart();
+    w.writer.summarize().unwrap();
+    w.write("exact", prose("exact", 2, 3000, "append after restart"));
+    assert_eq!(
+        one(
+            &w,
+            "SELECT sum(count) AS n FROM session_field_count WHERE field='own'"
+        )["n"],
+        5
+    );
+}
+
+#[test]
 fn older_completion_checkpoints_cannot_supply_message_groups() {
     let mut w = WriterArchive::new();
     w.write("a", prose("a", 1, 1_000, "A prompt"));

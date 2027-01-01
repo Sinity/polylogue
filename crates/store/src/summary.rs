@@ -467,6 +467,7 @@ pub(crate) fn mark_moved_versions(index: &mut Connection, current: &Versions) ->
     if !moved.is_empty() {
         let started = std::time::Instant::now();
         let tx = index.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        values::retain_exact(&tx, current)?;
         // A session is behind when one of its stamps is not the current
         // one; a session already computed under every current stamp stays
         // as it is.
