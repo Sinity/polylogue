@@ -704,7 +704,7 @@ impl<'c> CompositionWork<'_, 'c> {
             replaced: _,
             counter: _,
             storing: _,
-            // Composed with each chain (`rows::Pending::finish_chains`).
+            // Composed once per transaction (`rows::Pending::finish`).
             directories: _,
         } = touched;
         self.reducer.prepared = prepared;
