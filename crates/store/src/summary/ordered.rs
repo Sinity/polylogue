@@ -898,6 +898,7 @@ pub(crate) fn keep(
 /// message's blocks, calls and parses only when it is reached.
 pub(super) struct Rows {
     session_pk: i64,
+    timing_only: bool,
     messages: Suffix<(MessageRow, Option<lines::Header>)>,
     events: Suffix<EventRow>,
     transcript: Option<lines::First>,
@@ -907,9 +908,19 @@ impl Rows {
     pub(super) fn after(session_pk: i64, after: &Key) -> Self {
         Self {
             session_pk,
+            timing_only: false,
             transcript: None,
             messages: Suffix::new(session_pk, after, false),
             events: Suffix::new(session_pk, after, false),
+        }
+    }
+
+    /// Replaying intervals has no input attribution to publish. Select the
+    /// active messages before reading their blocks and calls.
+    pub(super) fn for_timing(session_pk: i64) -> Self {
+        Self {
+            timing_only: true,
+            ..Self::after(session_pk, &Key::start())
         }
     }
 
@@ -923,23 +934,30 @@ impl Rows {
         } else {
             String::new()
         };
-        // One statement is enough for the usual input span. Test for a
-        // second via the covering index in both initial and resumed folds.
+        let own = crate::session_sql::own_messages("m", None);
+        let (input, join, filter) = if self.timing_only {
+            ("NULL", "", format!(" AND {own}"))
+        } else {
+            // One statement is enough for the usual input span. Test for a
+            // second via the covering index in both initial and resumed folds.
+            (
+                "CASE WHEN m.at IS NOT NULL AND NOT EXISTS (
+                     SELECT 1 FROM message_parse p WHERE p.message_pk = m.pk
+                     LIMIT 1 OFFSET 1
+                 ) THEN s.input_pk END",
+                "JOIN message_parse s ON s.pk=m.statement_pk",
+                String::new(),
+            )
+        };
         self.messages.fill(
             conn,
             &format!(
                 "SELECT m.pk, m.id, m.session_order, m.written_by, m.prompt_kind, m.model,
                             m.at, m.words, m.stop_reason, m.duplicate_of IS NOT NULL,
-                            {},
-                            m.at_until, m.at_precision, m.output_tokens,
-                            CASE WHEN m.at IS NOT NULL AND NOT EXISTS (
-                                SELECT 1 FROM message_parse p WHERE p.message_pk = m.pk
-                                LIMIT 1 OFFSET 1
-                            ) THEN s.input_pk END, m.role{columns}
-                     FROM message m INDEXED BY message_session
-                     JOIN message_parse s ON s.pk=m.statement_pk
-                     WHERE m.session_pk = ?1",
-                crate::session_sql::own_messages("m", None)
+                            {own}, m.at_until, m.at_precision, m.output_tokens,
+                            {input}, m.role{columns}
+                     FROM message m INDEXED BY message_session {join}
+                     WHERE m.session_pk = ?1{filter}"
             ),
             "m",
             |r| {

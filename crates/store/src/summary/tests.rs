@@ -2135,12 +2135,31 @@ fn a_moved_ordered_rule_marks_each_behind_session_once_and_skips_a_current_one()
             .collect::<rusqlite::Result<_>>()
             .unwrap()
     };
+    // Existing work must retain both its token and its earlier starting
+    // point. The version move only has to add b.
+    index
+        .execute(
+            "INSERT INTO summary_pending(session_pk, from_order, marked)
+         SELECT pk, X'01', 3 FROM session WHERE id='claude-code:a'",
+            [],
+        )
+        .unwrap();
     super::mark_moved_versions(&mut index, &super::builtin_versions()).unwrap();
     let marked = vec![
-        ("claude-code:a".to_owned(), 0),
+        ("claude-code:a".to_owned(), 3),
         ("claude-code:b".to_owned(), 0),
     ];
     assert_eq!(pending(&index), marked);
+    assert_eq!(
+        index
+            .query_row(
+                "SELECT hex(from_order) FROM summary_pending WHERE marked=3",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+        "01"
+    );
     // Recording the move again marks nothing more.
     super::mark_moved_versions(&mut index, &super::builtin_versions()).unwrap();
     assert_eq!(pending(&index), marked);
