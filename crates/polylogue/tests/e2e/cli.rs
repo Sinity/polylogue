@@ -735,9 +735,20 @@ fn named_session_tail_attributes_work_in_the_daemon_read_record() {
         .unwrap()
         .parse()
         .unwrap();
-    // Counted by the thousand: a read this small may not reach the first.
-    assert_eq!(steps % 1000, 0);
     let stages = fields.next().unwrap();
+    // The profiled total includes short statements and those outside the
+    // displayed sample. This read consults more than the displayed set.
+    let sampled: u64 = fields
+        .filter_map(|field| field.strip_prefix("statement: "))
+        .map(|cost| {
+            cost.split_once(" steps,")
+                .unwrap()
+                .0
+                .parse::<u64>()
+                .unwrap()
+        })
+        .sum();
+    assert!(sampled > 0 && steps > sampled, "{record}");
     for stage in [
         "read resolve",
         "read composition",
