@@ -199,6 +199,11 @@ fn unfollowed(conn: &Connection) -> Result<Option<(u64, u64)>> {
     Ok((last.saturating_sub(after) <= UNFOLLOWED_COMMITS).then_some((after, last)))
 }
 
+/// Whether stored_chain covers all capture commits visible in this read.
+pub(crate) fn current(conn: &Connection) -> Result<bool> {
+    Ok(unfollowed(conn)?.is_some_and(|(after, last)| after >= last))
+}
+
 /// Every stored file's state by origin, judged against `contracts`, in
 /// `conn`'s snapshot: the totals, with the chains of the last commits the
 /// index has not taken in yet in place of what the totals hold of them.

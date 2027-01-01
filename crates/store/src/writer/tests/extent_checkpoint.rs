@@ -319,6 +319,17 @@ fn checking_a_parse_after_an_unrelated_append_does_not_walk_previous_revisions()
              UPDATE recorder SET sequence=(SELECT max(sequence) FROM revision) WHERE pk=1",
         )
         .unwrap();
+        // A final real append makes the current length visible in the
+        // followed index regardless of when the first byte was indexed.
+        w.store_step(crate::fixture::writer::SourceStep {
+            input: "input",
+            format: "claude-code",
+            change: Change::Appended { from: length },
+            observation: batch("input", Route::Live, length, vec![], &[]).observation,
+            bytes: b"x",
+            length: length + 1,
+        });
+        let length = length + 1;
         let reads = ReadPool::open(&w.archive).unwrap();
         let part = batch("input", Route::Live, 0, vec![], &[]);
         let checkpoint = reads
@@ -326,6 +337,15 @@ fn checking_a_parse_after_an_unrelated_append_does_not_walk_previous_revisions()
             .unwrap()
             .parse_checkpoint(&part.input, 1, length, "synthetic=1")
             .unwrap();
+        let reader = reads.reader().unwrap();
+        let versions = [("claude-code".to_owned(), "synthetic=1".to_owned())];
+        let (plans, planning) = crate::fixture::steps(reader.conn().unwrap(), |_| {
+            reader.pending_chains_for(&["input"], &versions).unwrap()
+        });
+        assert_eq!(plans.len(), 1);
+        assert!(plans[0].current && !plans[0].imported);
+        assert_eq!(plans[0].stored, length);
+        drop(reader);
         let mut other = bytes(&w.archive, 0, b"y");
         other.batch_mut().input.id = "other".into();
         store(&w, other).unwrap();
@@ -354,10 +374,12 @@ fn checking_a_parse_after_an_unrelated_append_does_not_walk_previous_revisions()
             checkpoint.check_source(reader.conn().unwrap()),
             Err(StoreError::SourceChanged(_))
         ));
-        steps
+        [planning, steps]
     };
     let short = measure(32);
     let long = measure(16_384);
-    eprintln!("checking queued and publishing checkpoints: {short} vs {long} VM steps");
-    assert!(long < short * 2, "{short} vs {long}");
+    eprintln!("planning and validating checkpoints: {short:?} vs {long:?} VM steps");
+    for (small, big) in short.into_iter().zip(long) {
+        assert!(big < small * 2, "{small} vs {big}");
+    }
 }

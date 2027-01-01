@@ -357,25 +357,49 @@ impl Reader<'_> {
         }
         let token = self.scope_token();
         let state = crate::parse_state::PLANNED_COLUMNS;
-        let sql = format!(
-            "WITH chosen AS MATERIALIZED (
-                 SELECT min(key) AS slot, value AS input FROM json_each(?1) GROUP BY value
+        let conn = self.conn()?;
+        // A followed chain already has its exact length and import state.
+        // Its last revision tells which chain is current, even on a return
+        // to an older chain. A single seen time at least as late as the
+        // activity proves the cap below cannot change it. With an earlier
+        // or missing clock we still need the maximum over the history.
+        let chains = if crate::stored_chains::current(conn)? {
+            "chains AS MATERIALIZED (
+                 SELECT x.slot, c.chain, c.stored AS length, c.chain AS head
+                 FROM chosen x CROSS JOIN stored_chain c ON c.input = x.input
              ),
-             -- Sort narrow integers once per revision. Carry the input name
-             -- and its paths once per selected input, never once per append.
-             chains AS MATERIALIZED (
-                 SELECT x.slot, r.chain, max(r.length) AS length, max(r.number) AS number,
+             latest AS (
+                 SELECT x.slot, r.chain AS head,
+                     EXISTS (SELECT 1 FROM stored_chain c WHERE c.input=x.input AND c.finished) AS imported,
+                     CASE WHEN w.observed_at IS NULL OR w.observed_at <= r.seen_at THEN r.seen_at
+                          ELSE (SELECT max(seen_at) FROM inputs.revision WHERE input=x.input) END AS seen_at
+                 FROM chosen x CROSS JOIN inputs.revision r ON r.input=x.input
+                     AND r.number=(SELECT number FROM inputs.revision
+                                   WHERE input=x.input ORDER BY number DESC LIMIT 1)
+                 LEFT JOIN catch_up_order w ON w.input=x.input
+             )"
+        } else {
+            // While capture facts are behind, group the archive's original
+            // revisions. The largest revision number marks the current chain.
+            "chains AS MATERIALIZED (
+                 SELECT x.slot, r.chain, max(r.length) AS length, max(r.number) AS head,
                      max(r.kind = 'imported') AS imported, max(r.seen_at) AS seen_at
                  FROM chosen x CROSS JOIN inputs.revision r ON r.input = x.input
                  GROUP BY x.slot, r.chain
              ),
              latest AS (
-                 SELECT slot, max(number) AS number, max(imported) AS imported,
+                 SELECT slot, max(head) AS head, max(imported) AS imported,
                      max(seen_at) AS seen_at
                  FROM chains GROUP BY slot
+             )"
+        };
+        let sql = format!(
+            "WITH chosen AS MATERIALIZED (
+                 SELECT min(key) AS slot, value AS input FROM json_each(?1) GROUP BY value
              ),
+             {chains},
              facts AS MATERIALIZED (
-                 SELECT x.slot, x.input, s.number, s.imported, i.format,
+                 SELECT x.slot, x.input, s.head, s.imported, i.format,
                      COALESCE(i.path_bytes, (SELECT o.path_bytes FROM inputs.observation o
                          WHERE o.input = x.input ORDER BY o.id LIMIT 1)) AS path_bytes,
                      (SELECT max(seen_at) FROM (
@@ -386,7 +410,7 @@ impl Reader<'_> {
                  FROM chosen x JOIN latest s ON s.slot = x.slot
                  CROSS JOIN inputs.input_reading i ON i.id = x.input
              )
-             SELECT f.input, c.chain, c.length, f.number = c.number, f.imported,
+             SELECT f.input, c.chain, c.length, f.head = c.head, f.imported,
                  f.format, f.path_bytes,
                  CASE WHEN w.observed_at > f.seen_at THEN f.seen_at ELSE w.observed_at END,
                  {state}
@@ -395,9 +419,8 @@ impl Reader<'_> {
              LEFT JOIN input_key ir ON ir.id = f.input
              LEFT JOIN parse_state p ON p.input_pk = ir.pk AND p.chain = c.chain
              WHERE c.length > 0
-             ORDER BY w.observed_at DESC, f.input DESC, f.number = c.number DESC, c.chain DESC"
+             ORDER BY w.observed_at DESC, f.input DESC, f.head = c.head DESC, c.chain DESC"
         );
-        let conn = self.conn()?;
         let mut statement = conn.prepare_cached(&sql)?;
         let selected = serde_json::to_string(selected)?;
         let mut rows = statement.query([selected])?;
