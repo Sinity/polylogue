@@ -983,6 +983,17 @@ fn a_session_over_half_the_allowance_by_row_count_alone_skips_payloads() {
     let second = measure();
     eprintln!("fold admission 17000 vs 34000 events: {first} vs {second} VM steps");
     assert_eq!(first, second);
+    // A prior large publication needs no second population walk. An
+    // underestimate, including one made stale by growth, still counts.
+    index
+        .execute("UPDATE session SET message_count=17000 WHERE pk=1", [])
+        .unwrap();
+    let solo = measure();
+    assert!(solo * 100 < second, "{solo} vs {second}");
+    index
+        .execute("UPDATE session SET message_count=1 WHERE pk=1", [])
+        .unwrap();
+    assert!(measure() > solo * 100);
 }
 
 /// Writes sessions `from..to` from one input of their own, each a prompt and
@@ -2410,6 +2421,15 @@ fn triage_uses_one_command_history_for_open_and_longest_failures() {
     let order = |at: i64| {
         conn.query_row("SELECT session_order FROM message WHERE session_pk=?1 ORDER BY session_order DESC LIMIT 1 OFFSET ?2",rusqlite::params![pk,at],|r|r.get::<_,Vec<u8>>(0)).unwrap()
     };
+    let earlier = order(600);
+    let later = order(64);
+    let moved = super::triage::Prefix::read(&conn, pk, &earlier)
+        .unwrap()
+        .unwrap()
+        .advance(&conn, pk, &earlier, &later)
+        .unwrap()
+        .unwrap();
+    assert_eq!(moved.finish(&conn, pk, &later).unwrap().unwrap().0, before);
     let dirty = order(8);
     let mut prefix = super::ordered::recent(&conn, pk, &dirty, None)
         .unwrap()
