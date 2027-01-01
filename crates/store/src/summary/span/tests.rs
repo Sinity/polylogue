@@ -284,3 +284,58 @@ fn interval_replay_reads_only_own_messages_across_pages() {
     assert_eq!(all, active);
     assert!(replay < full, "timing {replay} vs all {full}");
 }
+
+#[test]
+fn timing_script_bounds_match_the_independent_call_population() {
+    use crate::fixture::writer::{WriterArchive, bash};
+    use crate::summary::ordered::Rows;
+
+    let mut w = WriterArchive::new();
+    w.write(
+        "s",
+        (0..256)
+            .flat_map(|i| bash("s", i, 1000 + 10 * i64::from(i), "echo ok", true, "ok"))
+            .collect(),
+    );
+    w.write(
+        "other",
+        crate::fixture::writer::prose("other", 0, 8000, "later"),
+    );
+    let pk = w.session_pk("claude-code:s");
+    w.writer.stop();
+    let db = crate::archive::open_write(&w.archive.index_db(), 64).unwrap();
+    // Alternate calls are scripts. Every other script has its inner
+    // command between the call and result. A missing result and a result
+    // belonging to another session must leave the script counted.
+    db.execute_batch(
+        "UPDATE tool_call SET action='code',
+             result_message_id='claude-code:s-r'||(cast(substr(call_id,2) AS INTEGER)+1)
+         WHERE cast(substr(call_id,2) AS INTEGER)%2=0;
+         UPDATE tool_call SET run_by_script=1 WHERE cast(substr(call_id,2) AS INTEGER)%4=1;
+         UPDATE tool_call SET result_message_id='absent' WHERE call_id='t254';
+         UPDATE tool_call SET result_message_id='claude-code:other-p0' WHERE call_id='t2';",
+    )
+    .unwrap();
+    let expected = db
+        .prepare(&format!(
+            "SELECT t.pk, {} FROM tool_call t ORDER BY t.pk",
+            crate::session_sql::counts_as_action("t")
+        ))
+        .unwrap()
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(expected.iter().filter(|(_, counted)| !counted).count(), 64);
+    let (mut actual, steps) = crate::fixture::steps(&db, |conn| {
+        let mut rows = Rows::for_timing(pk);
+        let mut calls = Vec::new();
+        while let Some(m) = rows.next_message(conn).unwrap() {
+            calls.extend(m.calls.into_iter().map(|c| (c.pk, c.counted)));
+        }
+        calls
+    });
+    actual.sort_unstable();
+    assert_eq!(actual, expected);
+    eprintln!("timing script walk: {steps} steps");
+}
