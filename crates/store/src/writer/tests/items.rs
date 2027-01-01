@@ -1371,5 +1371,20 @@ fn exchanging_two_calls_preserves_later_lines_and_moves_the_spawn_card() {
         assert_eq!((removed, counted[3]), (deleted, inserted));
         db.execute("DELETE FROM line_deletions", []).unwrap();
     }
+    db.execute_batch("DROP TRIGGER count_lines; DROP TABLE line_deletions;")
+        .unwrap();
+    let fresh = test_archive();
+    fresh
+        .store_reading(reading(true, 64), Some(&SOURCE_RECORD))
+        .unwrap();
+    assert!(fresh.writer.flush().unwrap().errors.is_empty());
+    fresh.writer.summarize().unwrap();
+    let compared =
+        crate::index_rows::compare(&w.archive.index_db(), &fresh.archive.index_db(), 2).unwrap();
+    assert!(
+        compared.differences.is_empty(),
+        "{:?}",
+        compared.differences
+    );
     assert!(stored(&w, "s").rewrite_version > before.rewrite_version);
 }
