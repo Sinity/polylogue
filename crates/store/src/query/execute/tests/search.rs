@@ -1228,6 +1228,11 @@ fn a_search_runs_each_plan_as_its_own_statement() {
     for (shared, query, plan) in [
         (
             0,
+            "messages where id:test:hit-000032 needle",
+            SearchDriver::Index,
+        ),
+        (
+            0,
             "sessions where id:test:new output:needle",
             SearchDriver::Index,
         ),
@@ -1309,6 +1314,9 @@ fn a_search_runs_each_plan_as_its_own_statement() {
         // A full ranking has no unseen text at its boundary.
         for row in &mut whole {
             row["_next_rank"] = serde_json::Value::Null;
+            if query.starts_with("messages") && !output && plan != SearchDriver::Recency {
+                row["_next_older"] = serde_json::Value::Null;
+            }
         }
         assert_eq!(by_index, whole, "{query}");
     }

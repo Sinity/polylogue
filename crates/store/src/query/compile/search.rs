@@ -227,12 +227,15 @@ impl Compiler<'_> {
             "CASE WHEN {input}>=0 THEN (SELECT rank FROM {prefix} \
              ORDER BY rank,{hit} LIMIT 1 OFFSET {input}) END AS _next_rank"
         );
-        if scope.unit == Unit::Messages && leg.prose.is_some() {
+        if scope.unit == Unit::Messages
+            && leg.prose.is_some()
+            && search_scope.is_none_or(|scope| scope.recent.is_none())
+        {
             // Every prose hit of a message has its source time. An output
             // text, in contrast, can expand to messages at different times.
             boundary.push_str(&format!(
-                ", {}.at AS _message_at, (SELECT at FROM {prefix}
-                 ORDER BY rank,{hit} LIMIT 1 OFFSET {input}) AS _next_at",
+                ", CASE WHEN {input}>=0 THEN {}.at > (SELECT at FROM {prefix}
+                 ORDER BY rank,{hit} LIMIT 1 OFFSET {input}) END AS _next_older",
                 scope.a.m
             ));
         }

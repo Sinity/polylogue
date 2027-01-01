@@ -866,10 +866,7 @@ impl Reader<'_> {
             };
             if rows.len() as u64 >= limit as u64
                 && last["_rank"].as_f64().is_some_and(|rank| {
-                    next_rank > rank
-                        || (rank == next_rank
-                            && matches!((last["_message_at"].as_i64(), last["_next_at"].as_i64()),
-                            (Some(at), Some(next)) if at > next))
+                    next_rank > rank || (rank == next_rank && last["_next_older"] == 1)
                 })
             {
                 return Ok(Some(rows));
