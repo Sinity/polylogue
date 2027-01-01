@@ -169,6 +169,9 @@ pub(crate) struct CapturedFile {
     /// The input's newest revision, once the archive answered for any of
     /// the file's bytes.
     pub reached: Option<RevisionPoint>,
+    /// When the writer confirmed an end-only append. A delayed capture
+    /// loop must not start the idle interval again when it takes the reply.
+    pub provisional_at: Option<Instant>,
     pub result: Result<FileOutcome<()>, EngineError>,
     /// The answer to the last write.
     reply: Option<CaptureWrite>,
@@ -286,6 +289,7 @@ impl FileWork {
             stored: self.stored + self.collected.stored,
             times,
             reached: self.reached,
+            provisional_at: None,
             result,
             reply,
         }
@@ -808,6 +812,13 @@ impl CapturedFile {
             self.result = reply
                 .answer(&mut self.stored, &mut self.times)
                 .map(|reached| {
+                    if let Some(end) = self.file.end_only
+                        && end.compared.is_some()
+                        && end.chain == reached.chain
+                        && reached.length > self.file.held
+                    {
+                        self.provisional_at = Some(Instant::now());
+                    }
                     self.reached = Some(reached);
                     FileOutcome::Stored(())
                 });
