@@ -1046,7 +1046,12 @@ impl OrderedSummaryDriver<'_> {
             let locked = polylogue_model::LockExt::locked(cache);
             let saved = locked.published(session_pk, resume_at);
             let prior = saved.and_then(|saved| saved.messages_before(from));
-            let mut commands = saved.and_then(|s| s.commands.clone());
+            // Even a full replay can have a previously published end.
+            // Never carry its old command prefix into the new publication.
+            let mut commands = saved
+                .and_then(|s| s.commands.as_ref())
+                .filter(|prefix| !from.is_start() && prefix.precedes(from.order()))
+                .cloned();
             let messages = match (prior, last_message.as_deref()) {
                 (Some(old), Some(new)) if old == new => MessageChange::Unchanged,
                 (Some(old), Some(new)) if old < new => MessageChange::Appended {
