@@ -48,11 +48,11 @@ row! {
         blob_offset: u64,
     }
     statements {
-        const COVERING = "SELECT e.blob, b.length AS size, e.chain_offset AS offset, e.length, e.blob_offset
-            FROM inputs.extent e JOIN inputs.blob b ON b.hash=e.blob
-            WHERE e.input=?1 AND e.chain=?2 AND e.chain_offset<?3 AND e.chain_offset+e.length>?4
-              AND e.chain_offset>=coalesce((SELECT max(prior.chain_offset) FROM inputs.extent prior WHERE prior.input=?1 AND prior.chain=?2 AND prior.chain_offset<=?4),?4)
-            ORDER BY e.chain_offset";
+        const COVERING = concat!(
+            "SELECT e.blob, b.length AS size, e.chain_offset AS offset, e.length, e.blob_offset
+            FROM inputs.extent e JOIN inputs.blob b ON b.hash=e.blob ",
+            include_str!("../blobs/chain/overlap.sql")
+        );
     }
 }
 

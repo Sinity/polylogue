@@ -12,22 +12,32 @@ use std::path::{Path, PathBuf};
 /// accept both layouts before a later writer can install the index.
 const LONG_EXTENT: &str = include_str!("long_extent.sql");
 
-fn layout_difference(
+fn query_index(file: &ArchiveFile) -> Option<&'static str> {
+    (file.schema == crate::source::ArchiveSchema::Inputs).then_some(LONG_EXTENT)
+}
+
+/// Both writer and verifier inspect the same declaration. Only a writer
+/// uses the returned SQL, and only after all files have passed.
+fn layout(
     file: &ArchiveFile,
     version: u32,
     mut stored: Vec<(String, String, String)>,
-) -> Result<String> {
-    if file.schema == crate::source::ArchiveSchema::Inputs && version >= 2 {
-        // Only this exact, non-unique definition is optional. A different
-        // predicate, a uniqueness constraint or a namesake still fails.
-        stored.retain(|(kind, name, sql)| {
-            !(kind == "index" && name == "extent_long_end" && *sql == super::statement(LONG_EXTENT))
-        });
+) -> Result<(String, Option<&'static str>)> {
+    let mut missing = query_index(file);
+    if version >= 2
+        && let Some(expected) = missing
+    {
+        // A different predicate, a uniqueness constraint or a namesake
+        // stays in the inventory and fails the normal comparison.
+        if let Some(at) = stored.iter().position(|(kind, name, sql)| {
+            kind == "index" && name == "extent_long_end" && *sql == super::statement(expected)
+        }) {
+            stored.swap_remove(at);
+            missing = None;
+        }
     }
-    Ok(difference(
-        &stored,
-        &declared_rows(&file.steps[..version as usize])?,
-    ))
+    let declared = declared_rows(&file.steps[..version as usize])?;
+    Ok((difference(&stored, &declared), missing))
 }
 
 /// An archive file this build opens, or one still to be created.
@@ -60,13 +70,12 @@ pub fn inspect<'a>(
              put archive/ back from the backup it was taken with"
         ))
     };
-    let index = (file.schema == crate::source::ArchiveSchema::Inputs).then_some(LONG_EXTENT);
     let new = |conn| Inspected {
         file,
         path: path.to_path_buf(),
         conn,
         version: 0,
-        missing_index: index,
+        missing_index: query_index(file),
     };
     if !path.try_exists()? {
         return if listed {
@@ -98,9 +107,7 @@ pub fn inspect<'a>(
             current: file.version(),
         });
     }
-    let missing_index =
-        index.filter(|_| !stored.iter().any(|(_, name, _)| name == "extent_long_end"));
-    let difference = layout_difference(file, version, stored)?;
+    let (difference, missing_index) = layout(file, version, stored)?;
     if !difference.is_empty() {
         return Err(StoreError::SchemaDiffers {
             database,
@@ -230,7 +237,7 @@ pub fn check(conn: &Connection, file: &ArchiveFile) -> Result<Option<String>> {
             file.version()
         )));
     }
-    let difference = layout_difference(file, found, schema_rows(conn, schema)?)?;
+    let (difference, _) = layout(file, found, schema_rows(conn, schema)?)?;
     Ok((!difference.is_empty()).then_some(difference))
 }
 
