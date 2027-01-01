@@ -74,6 +74,38 @@ fn model_message(session: &str, id: &str, model: &str, at: i64, u: &Usage) -> Me
     message
 }
 
+#[test]
+fn usage_keeps_the_unnamed_model_and_distinguishes_zero_from_unreported() {
+    let mut w = WriterArchive::new();
+    let id = "claude-code:usage";
+    let mut unnamed = model_message(id, "claude-code:first", "", T0, &tokens(3, 0, None, 2));
+    unnamed.model = None;
+    unnamed.reported_cost_usd = Some(0.into());
+    let free = model_message(
+        id,
+        "claude-code:second",
+        "claude-3-haiku-20240307",
+        T0 + 1,
+        &tokens(0, 0, Some(0), 0),
+    );
+    w.write_session(session(id), vec![unnamed, free]);
+    let pool = w.reads().unwrap();
+    let r = pool.reader().unwrap();
+    let selected = only(&w, id);
+    let u = usage(&r, &selected).unwrap();
+    assert_eq!(u.by_model.len(), 2);
+    assert!(u.by_model[1].model.is_none());
+    assert_eq!(u.tokens.input.tokens, 3);
+    assert_eq!(u.tokens.cache_write.unknown_messages, 1);
+    for amount in [&u.api_cost, &u.reported_cost] {
+        assert_eq!(amount.known.unwrap().nusd(), 0);
+        assert_eq!((amount.priced_messages, amount.unpriced_messages), (1, 1));
+    }
+    let one = &super::sessions(&r, &selected).unwrap()[0].own;
+    assert_eq!(u.tokens, one.tokens);
+    assert_eq!(u.api_cost, one.api_cost);
+}
+
 /// Costs are priced when read: two owners of one written archive under
 /// different catalogs report different costs, a reopen under another
 /// catalog changes the reported cost without writing the index, and a
