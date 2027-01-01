@@ -622,8 +622,7 @@ fn archived_text_is_escaped_in_the_view() {
     );
 }
 
-/// The view shows the newest warnings, errors and long work; `--details` shows every
-/// record.
+/// Log history is available separately from current issues.
 #[test]
 fn recent_shows_warnings_and_points_at_the_rest() {
     let mut status = answer();
@@ -634,20 +633,9 @@ fn recent_shows_warnings_and_points_at_the_rest() {
             record(today(13, 8, 0), Priority::Info, "a stage took 1.000 s"),
         ])
         .collect();
-    assert!(
-        plain(&status, &[]).ends_with(
-            "\
-RECENT     3 earlier in `polylogue status --log`
-           13:03:00  ⚠ record 3
-           13:04:00  ⚠ record 4
-           13:05:00  ⚠ record 5
-           13:06:00  ⚠ record 6
-           13:07:00  importing took 3 min
-"
-        ),
-        "{}",
-        plain(&status, &[])
-    );
+    let brief = plain(&status, &[]);
+    assert!(brief.contains("7 warning or error records · `polylogue status --log`"));
+    assert!(!brief.contains("record 6"));
     let all = render(
         &status,
         &[],

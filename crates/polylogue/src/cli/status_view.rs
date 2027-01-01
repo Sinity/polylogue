@@ -1568,16 +1568,23 @@ fn counters(status: &Answer, now_ms: i64) -> Vec<String> {
     lines
 }
 
-/// The newest warnings and errors from the log, and when long work started
-/// and ended; every record with `--log`
-/// or `--details`. The stages' own lines are in `NOW`. Without `--log` the
-/// newest [`RECENT`] are shown, with a pointer to the rest.
+/// Keep historical warnings separate from the current verdict. Repeated
+/// retries of a single failure can occupy the entire log window.
 fn recent(status: &Answer, view: &View<'_>) -> Vec<String> {
-    let shown: Vec<_> = status
-        .recent_log
-        .iter()
-        .filter(|record| view.whole_log || view.details || record.priority != Priority::Info)
-        .collect();
+    let shown = &status.recent_log;
+    if !view.whole_log && !view.details {
+        let warnings = shown
+            .iter()
+            .filter(|record| matches!(record.priority, Priority::Warning | Priority::Error))
+            .count();
+        return if warnings == 0 {
+            Vec::new()
+        } else {
+            vec![format!(
+                "{warnings} warning or error records · `polylogue status --log`"
+            )]
+        };
+    }
     let skipped = if view.whole_log {
         0
     } else {
