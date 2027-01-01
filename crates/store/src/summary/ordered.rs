@@ -110,6 +110,12 @@ struct SessionEnd {
 }
 
 impl SessionEnd {
+    fn messages_before(&self, from: &Key) -> Option<&[u8]> {
+        self.last_message
+            .as_deref()
+            .filter(|old| *old < from.order())
+    }
+
     fn size(&self) -> usize {
         self.states.iter().map(|s| s.state.len()).sum::<usize>()
             + self.timing.size()
@@ -902,13 +908,18 @@ impl OrderedSummaryDriver<'_> {
                     // Only the exact end of the prior publication excludes a
                     // removed clock or message. A durable checkpoint alone
                     // cannot prove there used to be nothing after it.
-                    let appended = cache
-                        .published(session_pk, resume_at)
+                    let published = cache.published(session_pk, resume_at);
+                    let messages_intact = published.and_then(|s| s.messages_before(from)).is_some();
+                    let appended = published
                         .and_then(|saved| saved.states.last())
                         .is_some_and(|end| end.after == after);
                     let mut timing = cache.take_timing(session_pk);
                     cx.timing_unchanged = appended && events_only;
-                    timing.resume(appended.then_some(&clocks));
+                    if !appended && messages_intact {
+                        timing.resume_messages();
+                    } else {
+                        timing.resume(appended.then_some(&clocks));
+                    }
                     *cx.timing.borrow_mut() = Some(timing);
                 }
                 let candidates = open
@@ -945,8 +956,7 @@ impl OrderedSummaryDriver<'_> {
             let mut cache = polylogue_model::LockExt::locked(cache);
             let prior = cache
                 .published(session_pk, resume_at)
-                .and_then(|saved| saved.last_message.as_deref())
-                .filter(|old| *old < from.order());
+                .and_then(|saved| saved.messages_before(from));
             let messages = match (prior, last_message.as_deref()) {
                 (Some(old), Some(new)) if old == new => MessageChange::Unchanged,
                 (Some(old), Some(new)) if old < new => MessageChange::Appended {

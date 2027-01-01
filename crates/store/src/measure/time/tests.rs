@@ -1226,6 +1226,10 @@ fn timing_replay_applies_late_clocks_to_published_messages_and_reads_the_new_tai
     let mut saved = intervals::ReplayData::default();
 
     let initial = derive(&db, pk, CLUSTER_GAP_MS, Some(&mut saved)).unwrap();
+    // A replay from before the final clock loses the event membership
+    // proof, but retains all message inputs from this publication.
+    let mut messages_only = intervals::ReplayData::default();
+    derive(&db, pk, CLUSTER_GAP_MS, Some(&mut messages_only)).unwrap();
     let mut late = event("claude-code:s", "item_time", 30000, None);
     late.data = json!({"item_id":"t2","started_at_ms":2100,"completed_at_ms":2222});
     w.events.push(late);
@@ -1247,6 +1251,13 @@ fn timing_replay_applies_late_clocks_to_published_messages_and_reads_the_new_tai
     let (expected, full) =
         crate::fixture::steps(&db, |_| derive(&db, pk, CLUSTER_GAP_MS, None).unwrap());
     let replayed = start.elapsed();
+    messages_only.resume_messages();
+    let (rediscovered, steps) = crate::fixture::steps(&db, |_| {
+        derive(&db, pk, CLUSTER_GAP_MS, Some(&mut messages_only)).unwrap()
+    });
+    assert_eq!(rediscovered, expected);
+    eprintln!("rediscover clocks {steps} vs full {full}");
+    assert!(steps < full / 3);
     assert_ne!(initial, expected);
     assert_eq!(actual, expected);
     assert!(

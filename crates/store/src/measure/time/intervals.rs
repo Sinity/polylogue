@@ -15,8 +15,16 @@ pub(crate) struct ReplayData {
     // Membership is reusable only across the ordered fold's published cut.
     // The byte ranges above have their own, independent identity check.
     members: Option<Vec<i64>>,
-    appended: bool,
+    reuse: Reuse,
     pub(crate) messages: ClockMessages,
+}
+
+#[derive(Default)]
+enum Reuse {
+    #[default]
+    Neither,
+    Messages,
+    MessagesAndClocks,
 }
 
 impl ReplayData {
@@ -36,15 +44,22 @@ impl ReplayData {
     /// The caller folded precisely the rows following this publication.
     /// No earlier timing input disappeared, moved, or changed kind.
     pub(crate) fn resume(&mut self, tail: Option<&[i64]>) {
-        self.appended = false;
+        self.reuse = Reuse::Neither;
         if let (Some(ids), Some(tail)) = (&mut self.members, tail) {
             if ids.len() + tail.len() <= Self::MAX_MEMBERS {
                 ids.extend_from_slice(tail);
-                self.appended = true;
+                self.reuse = Reuse::MessagesAndClocks;
             } else {
                 self.members = None;
             }
         }
+    }
+
+    /// A change after the last published message can still precede a
+    /// published clock. Rediscover events, including removals and new links.
+    pub(crate) fn resume_messages(&mut self) {
+        self.members = None;
+        self.reuse = Reuse::Messages;
     }
 
     pub(crate) const MAX_MEMBERS: usize = 1 << 17;
@@ -100,13 +115,17 @@ impl Events {
         let mut content = crate::content::Reader::with_group_cache();
         // A task can name a message which arrived later. Even on an append,
         // resolve that link, its turn and every statement in this snapshot.
-        let members = saved.as_deref_mut().and_then(|cache| {
-            if std::mem::take(&mut cache.appended) {
-                cache.members.as_deref()
-            } else {
-                None
-            }
-        });
+        let members =
+            saved
+                .as_deref_mut()
+                .and_then(|cache| match std::mem::take(&mut cache.reuse) {
+                    Reuse::MessagesAndClocks => cache.members.as_deref(),
+                    Reuse::Messages => None,
+                    Reuse::Neither => {
+                        cache.messages = ClockMessages::default();
+                        None
+                    }
+                });
         let (source, order) = if members.is_some() {
             (
                 "json_each(?2) ids CROSS JOIN event e ON e.pk=ids.value",
@@ -180,7 +199,6 @@ impl Events {
         if let Some(cache) = saved {
             cache.truncate(count);
             if discover {
-                cache.messages = ClockMessages::default();
                 cache.members = found;
             }
         }

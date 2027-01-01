@@ -2546,6 +2546,25 @@ fn an_event_append_preserves_message_intervals_only_at_a_published_end() {
             .resume(pk, &key("task_complete"), Some(3), None)
             .unwrap();
         assert!(next.output.whole_intervals.is_some());
+
+        // The new event precedes the published tail but follows every
+        // message. Rediscover the clocks without rebuilding message inputs.
+        cache.lock().unwrap().publish(pk, next.end.unwrap(), 4);
+        w.events
+            .push(event("claude-code:s", "item_time", 35_000, None));
+        w.write_from("late", Session::new(sid("s"), SessionKind::Main), vec![]);
+        let (late, kept) =
+            crate::fixture::steps(&db, |_| driver.resume(pk, &from, Some(4), None).unwrap());
+        let (whole, rebuilt) =
+            crate::fixture::steps(&db, |_| driver.resume(pk, &from, None, None).unwrap());
+        assert!(late.output.whole_intervals.is_some());
+        assert_eq!(late.output.whole_intervals, whole.output.whole_intervals);
+        assert_eq!(
+            serde_json::to_value(late.output.span).unwrap(),
+            serde_json::to_value(whole.output.span).unwrap()
+        );
+        eprintln!("late event, published messages {kept} vs {rebuilt} steps");
+        assert!(kept < rebuilt);
     }
 }
 
