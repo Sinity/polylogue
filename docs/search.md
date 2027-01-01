@@ -39,7 +39,7 @@ The compiler emits the non-text conditions as a filter plan plus a **search leg*
 A word with at most 256 hits (blocks holding it) uses the index directly. For more, the store chooses among three plans:
 
 - **scope drives** when the non-text scope is at most 256 units, or at most 4,096 and 8 times their number is below the word's hits. A unit is a session or message of the scope for prose, and one of its text blocks for tool output. A larger scope never drives: its plan reads every unit, while the index stops at a full page;
-- **the index drives** otherwise: take the best hits, filter them by the scope, and take four times as many until the page is full, reading ties through;
+- **the index drives** otherwise: take the best hits, filter them by the scope, and take four times as many until the page is full, reading ties through. For messages ranked by prose, an equally scored next hit with an older timestamp also proves the page complete. Equal or unknown times still require reading through the tie;
 - **recency drives** for a search under a sort with a frequent word: walk the candidate rows in the sort's order (newest first is the common one), looking up the hits of each batch.
 
 All three return the same rows in the same order. Rows are joined to blocks, messages and sessions only for the page and what fills it. The index prefix is combined into each parent row's best score before the cursor applies, so weaker later hits cannot reintroduce an earlier row. Prefix aggregation uses bounded temporary storage; cursors carry only order values.

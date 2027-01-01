@@ -2492,3 +2492,37 @@ fn a_proven_first_prose_page_stops_the_scope_probe() {
     assert!(actual.more);
     assert_eq!(visits.load(Ordering::Relaxed), 257);
 }
+
+#[test]
+fn ranked_prose_can_finish_inside_a_score_tie_only_with_an_older_boundary() {
+    let mut f = WriterArchive::new();
+    let messages = (0..640)
+        .map(|i| {
+            let at = match i {
+                0..=4 => None,
+                500..=510 => Some(500),
+                _ => Some(i),
+            };
+            search_message("test:s", &format!("test:t{i:03}"), at, "needle", false)
+        })
+        .collect();
+    f.write_session(session_of("test:s", SessionKind::Main), messages);
+    let pool = f.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let mut page = crate::query::compile("messages where needle", &options_for_search()).unwrap();
+    page.page_size = 100;
+    let mut full = page.clone();
+    assert!(full.statements.search.take().is_some());
+    let (first, short_steps) = counted(&reader, || reader.query_page(&page, None).unwrap());
+    let (expected, full_steps) = counted(&reader, || reader.query_page(&full, None).unwrap());
+    assert_eq!(result(&first.rows), result(&expected.rows));
+    assert!(
+        short_steps < full_steps,
+        "prefix {short_steps} vs full {full_steps}"
+    );
+    // Cut through an exact score/time tie: identity still decides the page,
+    // including the final untimed messages and every following cursor.
+    page.page_size = 133;
+    let all = reader.query_rows(&full).unwrap();
+    assert_eq!(result(&pages(&reader, &page)), result(&all));
+}

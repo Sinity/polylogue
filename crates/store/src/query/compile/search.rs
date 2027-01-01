@@ -223,10 +223,19 @@ impl Compiler<'_> {
              SELECT * FROM {prefix} ORDER BY rank,{hit} LIMIT {input})",
             leg.name,
         );
-        let boundary = format!(
+        let mut boundary = format!(
             "CASE WHEN {input}>=0 THEN (SELECT rank FROM {prefix} \
              ORDER BY rank,{hit} LIMIT 1 OFFSET {input}) END AS _next_rank"
         );
+        if scope.unit == Unit::Messages && leg.prose.is_some() {
+            // Every prose hit of a message has its source time. An output
+            // text, in contrast, can expand to messages at different times.
+            boundary.push_str(&format!(
+                ", {}.at AS _message_at, (SELECT at FROM {prefix}
+                 ORDER BY rank,{hit} LIMIT 1 OFFSET {input}) AS _next_at",
+                scope.a.m
+            ));
+        }
         TextSearch {
             index: leg.index,
             expression: leg.expression.clone(),

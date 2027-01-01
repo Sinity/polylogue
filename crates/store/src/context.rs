@@ -803,7 +803,7 @@ impl Reader<'_> {
 
     /// The message with its prose; `None` for an unknown message.
     pub fn passage(&self, message: &str) -> Result<Option<Rc<Passage>>> {
-        self.passage_where("m.id = ?1", "", message)
+        self.passage_where("message_id", "m.id = ?1", "", message)
     }
 
     /// The turn next to `message` in its session, in session order: tool
@@ -815,24 +815,31 @@ impl Reader<'_> {
         message: &str,
         which: Neighbour,
     ) -> Result<Option<Rc<Passage>>> {
-        let (side, order, written) = match which {
+        let (side, order, index, written) = match which {
             Neighbour::Before => (
                 "<",
                 "DESC",
+                "message_session",
                 "m.written_by IN ('human','model','unknown') AND COALESCE(m.prompt_kind,'prose') IN ('prose','model')",
             ),
             Neighbour::After => (
                 ">",
                 "ASC",
+                "message_session",
                 "m.written_by IN ('human','model','unknown') AND COALESCE(m.prompt_kind,'prose') IN ('prose','model')",
             ),
             Neighbour::PromptBefore => (
                 "<",
                 "DESC",
-                "m.written_by = 'human' AND COALESCE(m.prompt_kind,'prose') = 'prose'",
+                "message_told",
+                // Human prose is a user turn. State the partial index's
+                // predicate explicitly so the seek skips model responses.
+                "m.role = 'user' AND m.written_by IN ('human','model')
+                 AND m.written_by = 'human' AND COALESCE(m.prompt_kind,'prose') = 'prose'",
             ),
         };
         self.passage_where(
+            index,
             &format!(
                 "m.session_pk = (SELECT session_pk FROM message WHERE id = ?1) \
                  AND (m.session_order, m.id) {side} (SELECT session_order, id FROM message WHERE id = ?1) \
@@ -846,6 +853,7 @@ impl Reader<'_> {
 
     fn passage_where(
         &self,
+        index: &str,
         condition: &str,
         order: &str,
         message: &str,
@@ -854,13 +862,8 @@ impl Reader<'_> {
         let row = conn
             .prepare_cached(&format!(
                 "SELECT m.pk, m.id, s.id, m.role, m.written_by, m.at \
-                   FROM message m INDEXED BY {} JOIN session s ON s.pk = m.session_pk \
-                  WHERE {condition} {order}",
-                if order.is_empty() {
-                    "message_id"
-                } else {
-                    "message_session"
-                }
+                   FROM message m INDEXED BY {index} JOIN session s ON s.pk = m.session_pk \
+                  WHERE {condition} {order}"
             ))?
             .query_row([message], |r| {
                 Ok((

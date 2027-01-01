@@ -33,6 +33,7 @@ const DECLARED: &CStr = c"CREATE TABLE prose(kind INTEGER, block INTEGER, messag
     expression TEXT HIDDEN)";
 const COLUMNS: [&str; 9] = super::COLUMNS;
 const BLOCK: c_int = 1;
+const AT: c_int = 4;
 const RANK: c_int = COLUMNS.len() as c_int;
 const EXPRESSION: c_int = RANK + 1;
 
@@ -233,9 +234,12 @@ unsafe impl VTab for Table {
         let mut order = info
             .order_bys()
             .map(|by| (by.column(), by.is_order_by_desc()));
-        let ordered = order.next() == Some((RANK, false))
-            && matches!(order.next(), None | Some((BLOCK, false)))
-            && order.next().is_none();
+        let by_rank = order.next() == Some((RANK, false));
+        let second = order.next();
+        let recent = second == Some((AT, true));
+        let tie = if recent { order.next() } else { second };
+        let ordered =
+            by_rank && matches!(tie, None | Some((BLOCK, false))) && order.next().is_none();
         info.set_order_by_consumed(ordered);
         let narrowed = taken.len() as i32;
         for (argument, at) in std::iter::once(expression).chain(taken).enumerate() {
@@ -247,7 +251,11 @@ unsafe impl VTab for Table {
         }
         info.set_idx_str(&plan)?;
         let ranked = ordered || info.col_used() & (1 << RANK) != 0;
-        info.set_idx_num(c_int::from(ranked) | (c_int::from(ordered) << 1));
+        info.set_idx_num(
+            c_int::from(ranked)
+                | (c_int::from(ordered) << 1)
+                | (c_int::from(ordered && recent) << 2),
+        );
         // Every search reads the postings again, so it is cheaper to read
         // them once and look each row up than to search once for each row.
         info.set_estimated_cost(100_000.0);
@@ -293,18 +301,23 @@ impl Rows {
 #[derive(Clone, Copy)]
 struct Hit {
     found: Match,
+    at: Option<i64>,
     block: i64,
 }
 
 impl Ord for Hit {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.found.rank.total_cmp(&other.found.rank).then_with(|| {
-            (self.block, self.found.segment, self.found.doc).cmp(&(
-                other.block,
-                other.found.segment,
-                other.found.doc,
-            ))
-        })
+        self.found
+            .rank
+            .total_cmp(&other.found.rank)
+            .then_with(|| other.at.cmp(&self.at))
+            .then_with(|| {
+                (self.block, self.found.segment, self.found.doc).cmp(&(
+                    other.block,
+                    other.found.segment,
+                    other.found.doc,
+                ))
+            })
     }
 }
 impl PartialOrd for Hit {
@@ -326,28 +339,37 @@ struct Ordered {
     rows: Vec<Hit>,
     more: Option<Stream>,
     blocks: Vec<Column>,
+    times: Vec<Column>,
     width: usize,
 }
 
 impl Ordered {
-    fn new(snapshot: &Snapshot, stream: Option<Stream>) -> rusqlite::Result<Self> {
-        let blocks = snapshot
-            .searcher
-            .segment_readers()
-            .iter()
-            .map(|s| column(s, "block").map_err(sql_error))
-            .collect::<rusqlite::Result<_>>()?;
+    fn new(snapshot: &Snapshot, stream: Option<Stream>, recent: bool) -> rusqlite::Result<Self> {
+        let columns = |name| {
+            snapshot
+                .searcher
+                .segment_readers()
+                .iter()
+                .map(|s| column(s, name).map_err(sql_error))
+                .collect::<rusqlite::Result<Vec<_>>>()
+        };
         Ok(Self {
             rows: vec![],
             more: stream,
-            blocks,
-            width: 64,
+            blocks: columns("block")?,
+            times: if recent { columns("at")? } else { vec![] },
+            // A brief asks for 100 hits plus the page and ranking boundaries.
+            width: 128,
         })
     }
 
     fn hit(&self, found: Match) -> Hit {
         Hit {
             found,
+            at: self
+                .times
+                .get(found.segment as usize)
+                .and_then(|column| column.first(found.doc)),
             block: self.blocks[found.segment as usize]
                 .first(found.doc)
                 .unwrap_or(0),
@@ -487,7 +509,7 @@ unsafe impl VTabCursor for Cursor<'_> {
         .map_err(sql_error)?
         {
             self.rows = if reads & 2 != 0 {
-                let mut page = Ordered::new(&snapshot, Some(stream))?;
+                let mut page = Ordered::new(&snapshot, Some(stream), reads & 4 != 0)?;
                 page.refill(&snapshot, None).map_err(sql_error)?;
                 Rows::Ordered(Box::new(page))
             } else {
@@ -518,7 +540,7 @@ unsafe impl VTabCursor for Cursor<'_> {
             found = Arc::new(kept.collect());
         }
         self.rows = if reads & 2 != 0 {
-            let mut page = Ordered::new(&snapshot, None)?;
+            let mut page = Ordered::new(&snapshot, None, reads & 4 != 0)?;
             page.rows = found.iter().map(|&m| page.hit(m)).collect();
             page.rows.sort_unstable_by(|a, b| b.cmp(a));
             Rows::Ordered(Box::new(page))

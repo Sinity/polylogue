@@ -901,3 +901,35 @@ fn prompts_exclude_duplicates_and_off_path() {
         "codex:last"
     );
 }
+
+#[test]
+fn finding_a_prompt_skips_long_runs_of_model_responses() {
+    use crate::fixture::writer::{message, prose};
+    use polylogue_model::{PromptKind, Role};
+    let mut f = WriterArchive::new();
+    let mut messages = prose("s", 0, 0, "question");
+    for i in 1..=512 {
+        messages.push(message(&format!("r{i}"), "s", Role::Assistant, i, vec![]));
+    }
+    let mut delegated = prose("s", 1, 513, "model instructions");
+    delegated[0].prompt_kind = Some(PromptKind::Model);
+    messages.extend(delegated);
+    messages.push(message("last", "s", Role::Assistant, 514, vec![]));
+    f.write("s", messages);
+    let pool = f.reads().unwrap();
+    let r = pool.reader().unwrap();
+    let lookup = |id| {
+        crate::fixture::steps(r.conn().unwrap(), |_| {
+            r.neighbouring_passage(id, Neighbour::PromptBefore)
+                .unwrap()
+                .unwrap()
+                .message
+                .clone()
+        })
+    };
+    let (first, close) = lookup("claude-code:s-r1");
+    let (last, far) = lookup("claude-code:s-last");
+    assert_eq!(first, "claude-code:s-p0");
+    assert_eq!(first, last);
+    assert!(far < close * 2, "{close} near vs {far} far");
+}
