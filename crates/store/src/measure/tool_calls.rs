@@ -59,19 +59,27 @@ pub fn outcomes(reader: &Reader<'_>, selection: &Selection) -> Result<Outcomes> 
             return Ok(Outcomes::default());
         }
         if n >= 1024 {
-            // The index orders missing and present results separately,
-            // with unknown outcomes under NULL. Take both sides of 'ok'
-            // so an unrecognised value still counts as unknown.
+            // The index orders result presence, outcome, then time. Match
+            // each stored exception by equality so SQLite can seek into
+            // the window even with a long history of errors. The column
+            // is open text, so retain the gaps for unfamiliar outcomes.
             let (time, mut probe) = selection.time_clauses();
             let window = time.join(" AND ");
-            let exceptions = ["IS NULL", "<'ok'", ">'ok'"]
-                .map(|test| {
-                    format!(
-                        "SELECT pk FROM tool_call m INDEXED BY tool_call_outcome_time
-                 WHERE (result_message_id IS NULL) IN (0,1) AND NULLIF(outcome,'unknown') {test} AND {window}"
-                    )
-                })
-                .join(" UNION ALL ");
+            let exceptions = [
+                "IS NULL",
+                "='error'",
+                "<'error'",
+                ">'error' AND NULLIF(outcome,'unknown')<'ok'",
+                ">'ok'",
+            ]
+            .map(|test| {
+                format!(
+                    "SELECT pk FROM tool_call m INDEXED BY tool_call_outcome_time
+                     WHERE (result_message_id IS NULL) IN (0,1)
+                       AND NULLIF(outcome,'unknown') {test} AND {window}"
+                )
+            })
+            .join(" UNION ALL ");
             // Probe at most one index entry per eight selected calls. If
             // exceptions are common, scan the selection directly instead.
             probe.to_mut().push(crate::SqlValue::Int(

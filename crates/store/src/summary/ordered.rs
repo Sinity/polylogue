@@ -18,6 +18,7 @@ pub(crate) use polylogue_model::session_order::Key;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::cell::RefCell;
+use std::sync::Arc;
 
 /// Rows the fold runs of this process read: what a test counts to show a
 /// summary's cost follows the change.
@@ -74,7 +75,14 @@ fn an_append_uses_the_published_end_without_opening_a_checkpoint() {
         rows: u64::from(n),
         state: vec![n],
     });
-    let candidate = cache.put(1, states.into(), ReplayData::default(), None, None);
+    let candidate = cache.put(
+        1,
+        states.into(),
+        ReplayData::default(),
+        None,
+        None,
+        Key(vec![5]),
+    );
     cache.publish(1, candidate, 7);
     let ends = std::sync::Mutex::new(cache);
     let driver = OrderedSummaryDriver {
@@ -114,7 +122,7 @@ fn an_outrun_fold_can_keep_inputs_but_cannot_publish_outputs() {
     let size = timing.size();
     assert!(size > 0);
     let mut cache = EndStates::default();
-    let candidate = cache.put(pk, Vec::new(), timing, Some(vec![1]), None);
+    let candidate = cache.put(pk, Vec::new(), timing, Some(vec![1]), None, Key::start());
     assert_eq!(cache.take_timing(pk, Some(7)).size(), 0);
     cache.retry(pk, candidate, 7);
     assert!(cache.published(pk, Some(7)).is_none());
@@ -123,7 +131,14 @@ fn an_outrun_fold_can_keep_inputs_but_cannot_publish_outputs() {
     assert_eq!(cache.take_timing(pk, Some(7)).size(), size);
     assert_eq!(cache.take_timing(pk, Some(7)).size(), 0);
     // A delayed completion cannot validate the next candidate.
-    let later = cache.put(pk, Vec::new(), ReplayData::default(), None, None);
+    let later = cache.put(
+        pk,
+        Vec::new(),
+        ReplayData::default(),
+        None,
+        None,
+        Key::start(),
+    );
     cache.publish(pk, candidate, 7);
     assert!(cache.published(pk, Some(7)).is_none());
     cache.publish(pk, later, 8);
@@ -167,12 +182,66 @@ pub(crate) struct EndStates {
     bytes: usize,
 }
 
+pub(super) struct MessagePrefix {
+    pub(super) through: Vec<u8>,
+    pub(super) commands: Option<super::triage::Prefix>,
+    tokens: Option<super::tokens::Prefix>,
+}
+
+impl MessagePrefix {
+    fn size(&self) -> usize {
+        self.through.capacity()
+            + self
+                .commands
+                .as_ref()
+                .map_or(0, super::triage::Prefix::size)
+            + self.tokens.as_ref().map_or(0, super::tokens::Prefix::size)
+    }
+
+    fn precedes(&self, dirty: &[u8]) -> bool {
+        self.through.as_slice() < dirty
+    }
+}
+
+/// A strict cut excludes every message tied at the dirty order. The
+/// ordinary query still owns short sessions and unrestricted replays.
+pub(super) fn recent(
+    conn: &Connection,
+    pk: i64,
+    dirty: &[u8],
+    prior: Option<Arc<MessagePrefix>>,
+) -> Result<Option<Arc<MessagePrefix>>> {
+    let boundary = |offset: i64| {
+        conn.prepare_cached(
+        "SELECT session_order FROM message WHERE session_pk=?1 ORDER BY session_order DESC LIMIT 1 OFFSET ?2"
+    )?.query_row(params![pk,offset], |r| r.get::<_,Vec<u8>>(0)).optional()
+    };
+    let prefix = match prior {
+        Some(p) if p.precedes(dirty) && boundary(512)?.is_none_or(|old| old <= p.through) => p,
+        _ => {
+            let Some(through) = boundary(64)? else {
+                return Ok(None);
+            };
+            if through.as_slice() >= dirty {
+                return Ok(None);
+            }
+            Arc::new(MessagePrefix {
+                commands: super::triage::Prefix::read(conn, pk, &through)?,
+                tokens: super::tokens::Prefix::read(conn, pk, &through)?,
+                through,
+            })
+        }
+    };
+    Ok(Some(prefix))
+}
+
 struct SessionEnd {
     version: EndStateVersion,
     last_message: Option<Vec<u8>>,
+    process_bound: Key,
     states: Vec<ResumeState>,
     timing: ReplayData,
-    commands: Option<super::triage::Prefix>,
+    prefix: Option<Arc<MessagePrefix>>,
 }
 
 impl SessionEnd {
@@ -184,11 +253,9 @@ impl SessionEnd {
 
     fn size(&self) -> usize {
         self.states.iter().map(|s| s.state.len()).sum::<usize>()
+            + self.process_bound.0.capacity()
             + self.timing.size()
-            + self
-                .commands
-                .as_ref()
-                .map_or(0, super::triage::Prefix::size)
+            + self.prefix.as_ref().map_or(0, |p| p.size())
             + self.last_message.as_ref().map_or(0, Vec::len)
     }
 }
@@ -237,14 +304,16 @@ impl EndStates {
         states: Vec<ResumeState>,
         timing: ReplayData,
         last_message: Option<Vec<u8>>,
-        commands: Option<super::triage::Prefix>,
+        prefix: Option<Arc<MessagePrefix>>,
+        process_bound: Key,
     ) -> u64 {
         self.next_candidate += 1;
         let candidate = self.next_candidate;
         let saved = SessionEnd {
             version: EndStateVersion::Candidate(candidate),
             last_message,
-            commands,
+            process_bound,
+            prefix,
             states,
             timing,
         };
@@ -676,6 +745,7 @@ pub(super) enum MessageChange {
 pub(crate) struct OrderedSummaryRun {
     pub(super) transcript: Option<lines::Lines>,
     pub(super) messages: MessageChange,
+    pub(super) processes_intact: bool,
     /// The state the run started from stands after this row; the run read
     /// every row after it.
     pub after: Key,
@@ -1030,7 +1100,7 @@ impl OrderedSummaryDriver<'_> {
             cx: &cx,
             out: &mut output,
         })?;
-        let (end, messages) = if let Some((cache, candidates)) = end {
+        let (end, messages, processes_intact) = if let Some((cache, candidates)) = end {
             // Changes to a message, including withdrawal or a duplicate
             // mark, reach its old key. Only a strictly later change can
             // leave the entire published prefix alone. The bound belongs
@@ -1046,10 +1116,16 @@ impl OrderedSummaryDriver<'_> {
             let locked = polylogue_model::LockExt::locked(cache);
             let saved = locked.published(session_pk, resume_at);
             let prior = saved.and_then(|saved| saved.messages_before(from));
+            let processes_intact = saved.is_some_and(|s| s.process_bound <= after);
+            // Keep a tighter upper bound across successive rewinds that
+            // emit no process lines. A new line is necessarily after it.
+            let process_bound = output
+                .live
+                .process_bound(saved.map_or(&after, |s| std::cmp::min(&s.process_bound, &after)));
             // Even a full replay can have a previously published end.
-            // Never carry its old command prefix into the new publication.
-            let mut commands = saved
-                .and_then(|s| s.commands.as_ref())
+            // Never carry its old message prefix into the new publication.
+            let mut prefix = saved
+                .and_then(|s| s.prefix.as_ref())
                 .filter(|prefix| !from.is_start() && prefix.precedes(from.order()))
                 .cloned();
             let messages = match (prior, last_message.as_deref()) {
@@ -1062,11 +1138,14 @@ impl OrderedSummaryDriver<'_> {
             };
             drop(locked);
             if matches!(messages, MessageChange::Replay) && !from.is_start() {
-                let recent =
-                    super::triage::recent(self.conn, session_pk, from.order(), commands.take())?;
-                if let Some((prefix, facts)) = recent {
-                    output.triage = Some(facts);
-                    commands = Some(prefix);
+                prefix = recent(self.conn, session_pk, from.order(), prefix)?;
+                if let Some(p) = &prefix {
+                    if let Some(commands) = &p.commands {
+                        output.triage = commands.finish(self.conn, session_pk, &p.through)?;
+                    }
+                    if let Some(tokens) = &p.tokens {
+                        output.tokens = Some(tokens.finish(self.conn, session_pk, &p.through)?);
+                    }
                 }
             }
             let id = polylogue_model::LockExt::locked(cache).put(
@@ -1074,11 +1153,12 @@ impl OrderedSummaryDriver<'_> {
                 candidates,
                 cx.timing.take().unwrap_or_default(),
                 last_message,
-                commands,
+                prefix,
+                process_bound,
             );
-            (Some(id), messages)
+            (Some(id), messages, processes_intact)
         } else {
-            (None, MessageChange::Replay)
+            (None, MessageChange::Replay, false)
         };
         let transcript = reader
             .transcript
@@ -1087,6 +1167,7 @@ impl OrderedSummaryDriver<'_> {
             .flatten();
         Ok(Ok(OrderedSummaryRun {
             messages,
+            processes_intact,
             transcript,
             after,
             output,

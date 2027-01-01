@@ -956,6 +956,33 @@ fn a_session_over_half_the_allowance_by_row_count_alone_skips_payloads() {
     assert_eq!(super::owners::estimate_kib(&index, 1, 399).unwrap(), 400);
     // Two exactly half-sized folds might fit. Inspect the payload sizes.
     assert!(super::owners::estimate_kib(&index, 1, 400).is_err());
+
+    // Even when the background budget could cover every row, admission
+    // must not reopen an unbounded history of payloads on every append.
+    let extend = |start: i64, end: i64| {
+        index
+            .execute(
+                "WITH RECURSIVE n(i) AS (SELECT ?1 UNION ALL SELECT i+1 FROM n WHERE i < ?2)
+             INSERT INTO event(id, session_pk, position, kind, session_order, statement_pk)
+             SELECT 'e' || i, 1, i, 'queue', CAST(i AS BLOB), i FROM n",
+                [start, end],
+            )
+            .unwrap();
+    };
+    let measure = || {
+        let budget = crate::memory::SUMMARY_WORK >> 10;
+        let (charge, steps) = crate::fixture::steps(&index, |_| {
+            super::owners::estimate_kib(&index, 1, budget).unwrap()
+        });
+        assert!(charge > budget);
+        steps
+    };
+    extend(201, 17_000);
+    let first = measure();
+    extend(17_001, 34_000);
+    let second = measure();
+    eprintln!("fold admission 17000 vs 34000 events: {first} vs {second} VM steps");
+    assert_eq!(first, second);
 }
 
 /// Writes sessions `from..to` from one input of their own, each a prompt and
@@ -2384,10 +2411,18 @@ fn triage_uses_one_command_history_for_open_and_longest_failures() {
         conn.query_row("SELECT session_order FROM message WHERE session_pk=?1 ORDER BY session_order DESC LIMIT 1 OFFSET ?2",rusqlite::params![pk,at],|r|r.get::<_,Vec<u8>>(0)).unwrap()
     };
     let dirty = order(8);
-    let (mut prefix, initial) = super::triage::recent(&conn, pk, &dirty, None)
+    let mut prefix = super::ordered::recent(&conn, pk, &dirty, None)
         .unwrap()
         .unwrap();
-    assert_eq!(initial.0, before);
+    let finish = |p: &super::ordered::MessagePrefix| {
+        p.commands
+            .as_ref()
+            .unwrap()
+            .finish(&conn, pk, &p.through)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(finish(&prefix).0, before);
     let original: (String, i64) = conn
         .query_row(
             "SELECT result_message_id,result_position FROM tool_call WHERE call_id='t510'",
@@ -2406,9 +2441,11 @@ fn triage_uses_one_command_history_for_open_and_longest_failures() {
             .unwrap();
         assert_eq!(n, 1);
         let ((next, actual), steps) = crate::fixture::steps(&conn, |_| {
-            super::triage::recent(&conn, pk, &dirty, Some(prefix))
+            let next = super::ordered::recent(&conn, pk, &dirty, Some(prefix))
                 .unwrap()
-                .unwrap()
+                .unwrap();
+            let facts = finish(&next);
+            (next, facts)
         });
         let oracle = super::triage::facts(&conn, pk).unwrap();
         assert_eq!(actual.0, oracle.0);
@@ -2418,7 +2455,7 @@ fn triage_uses_one_command_history_for_open_and_longest_failures() {
         prefix = next;
     }
     assert!(
-        super::triage::recent(&conn, pk, &order(64), Some(prefix))
+        super::ordered::recent(&conn, pk, &order(64), Some(prefix))
             .unwrap()
             .is_none()
     );
@@ -2506,6 +2543,7 @@ fn a_resumed_unplaced_tail_keeps_its_predecessor_for_the_next_change() {
     };
     let mut run = driver.resume(pk, &Key::start(), None, None).unwrap();
     assert_eq!(run.read, 65);
+    assert!(!run.processes_intact);
     let from = db
         .query_row(
             "SELECT session_order, id FROM event WHERE session_pk=?1 AND kind='queue'",
@@ -2523,9 +2561,12 @@ fn a_resumed_unplaced_tail_keeps_its_predecessor_for_the_next_change() {
         cache.lock().unwrap().publish(pk, run.end.unwrap(), commit);
         run = driver.resume(pk, &from, Some(commit), None).unwrap();
         assert_eq!(run.read, 1, "after publication {commit}");
+        assert!(run.processes_intact);
     }
     cache.lock().unwrap().publish(pk, run.end.unwrap(), 4);
-    assert_eq!(driver.resume(pk, &from, Some(3), None).unwrap().read, 65);
+    let stale = driver.resume(pk, &from, Some(3), None).unwrap();
+    assert_eq!(stale.read, 65);
+    assert!(!stale.processes_intact);
 }
 
 #[test]

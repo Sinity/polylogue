@@ -42,6 +42,14 @@ pub(crate) struct LiveSummaryOutput {
 }
 
 impl LiveSummaryOutput {
+    /// Applying this suffix removes later openings and endings, then
+    /// writes process lines in order. Even a session end has a line.
+    pub(super) fn process_bound(&self, after: &Key) -> Key {
+        self.lines
+            .last()
+            .map_or_else(|| after.clone(), |line| line.3.clone())
+    }
+
     /// The interval and process streams each follow session order.
     pub(super) fn first_row(&self) -> Option<&Key> {
         self.intervals
@@ -50,6 +58,19 @@ impl LiveSummaryOutput {
             .into_iter()
             .chain(self.lines.first().map(|(_, _, _, key)| key))
             .min()
+    }
+}
+
+#[test]
+fn a_process_or_session_end_advances_the_process_bound() {
+    let mut out = LiveSummaryOutput::default();
+    let before = Key(vec![1]);
+    assert_eq!(out.process_bound(&before), before);
+    for (n, kind) in [(2, "process.started"), (3, SESSION_END)] {
+        let key = Key(vec![n]);
+        out.lines
+            .push((kind.to_owned(), 42, Json::Null, key.clone()));
+        assert_eq!(out.process_bound(&before), key);
     }
 }
 

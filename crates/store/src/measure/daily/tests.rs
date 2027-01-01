@@ -218,3 +218,81 @@ fn daily_session_spans_prove_only_occupied_days_in_the_window() {
     .unwrap();
     assert_eq!(run(&all).0, direct);
 }
+
+#[test]
+fn bounded_daily_fallback_intersects_only_a_small_recorded_window() {
+    use crate::fixture::writer::{WriterArchive, prose};
+    const DAY: i64 = 86_400_000;
+    let start = "2026-11-20T00:00:00Z"
+        .parse::<jiff::Timestamp>()
+        .unwrap()
+        .as_millisecond();
+    let utc = DaySetting::new(jiff::tz::TimeZone::UTC, jiff::civil::time(0, 0, 0, 0)).unwrap();
+    let mut w = WriterArchive::new();
+    let messages = (0..2048)
+        .flat_map(|i| {
+            let at = if i < 3 {
+                start + i64::from(i) * DAY
+            } else {
+                start + 7 * DAY + i64::from(i - 3)
+            };
+            prose("long", i, at, "message")
+        })
+        .collect();
+    w.write("long", messages);
+    w.writer.summarize().unwrap();
+    w.writer.stop();
+    let pk = w.session_pk("claude-code:long");
+    let db = crate::archive::open_write(&w.archive.index_db(), 64).unwrap();
+    // Pending counts may be out of date. The only shown message in
+    // the first week has an order hint outside that week.
+    db.execute_batch(
+        "INSERT INTO summary_pending(session_pk,from_order) SELECT pk,X'' FROM session;
+         UPDATE message SET attrs_json=json_object('detail',hex(zeroblob(192)));
+         UPDATE message SET on_active_path=0 WHERE id='claude-code:long-p1';
+         UPDATE message SET duplicate_of='claude-code:long-p0',duplicate_reason='capture'
+           WHERE id='claude-code:long-p2';",
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE message SET session_order=?1 WHERE id='claude-code:long-p0'",
+        [polylogue_model::session_order::message_order(
+            Some(start - DAY),
+            "early",
+            0,
+            0,
+        )],
+    )
+    .unwrap();
+    let run = |days| {
+        let pool = w.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let mut selection = Selection::one(pk);
+        selection.since = Some(start);
+        selection.until = Some(start + days * DAY);
+        reader.take_page_reads().unwrap();
+        let (series, steps) = crate::fixture::steps(reader.conn().unwrap(), |_| {
+            daily(&reader, &selection, "sessions", &utc).unwrap()
+        });
+        (series, steps, reader.take_page_reads().unwrap())
+    };
+    let sparse = run(7_i64);
+    let dense = run(8_i64);
+    assert_eq!(sparse.0.days, [("2026-11-20".into(), 1)]);
+    assert_eq!(dense.0.days.last(), Some(&("2026-11-27".into(), 1)));
+    // A missing estimate keeps the direct path on the same population.
+    db.execute_batch("UPDATE session SET message_count=NULL")
+        .unwrap();
+    for (days, (answer, steps, pages)) in [(7, sparse), (8, dense)] {
+        let (raw, direct, reads) = run(days);
+        assert_eq!(answer, raw);
+        eprintln!(
+            "{days} days direct {direct} steps/{reads} pages, planned {steps} steps/{pages} pages"
+        );
+        if days == 7 {
+            assert!(pages * 2 < reads, "{pages} vs {reads}");
+        } else {
+            assert!(steps * 2 < direct * 3, "{steps} vs {direct}");
+        }
+    }
+}

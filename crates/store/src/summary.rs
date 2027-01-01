@@ -1110,7 +1110,8 @@ impl Fold {
         // replayed intervals. The worker keeps the session claim through
         // commit. A changed token rejects the write and neither shortcut
         // is used by keep_before_recent.
-        let replace_processes = live::processes_after(snapshot, pk, &run.after)?;
+        let replace_processes =
+            !run.processes_intact && live::processes_after(snapshot, pk, &run.after)?;
         drop(doing);
         let from_start = if run.after.is_start() { run.read } else { 0 };
         let mut output = run.output;

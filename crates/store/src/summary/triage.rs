@@ -72,7 +72,6 @@ pub(super) const SUMMARY: Summary = Summary {
 /// Like other end states, this is local to one published session version.
 #[derive(Clone, Default)]
 pub(super) struct Prefix {
-    through: Vec<u8>,
     unfinished: bool,
     longest: i64,
     open: std::collections::BTreeMap<String, i64>,
@@ -80,14 +79,10 @@ pub(super) struct Prefix {
 
 impl Prefix {
     pub(super) fn size(&self) -> usize {
-        self.through.capacity() + self.open.keys().map(|s| s.capacity() + 96).sum::<usize>()
+        self.open.keys().map(|s| s.capacity() + 96).sum::<usize>()
     }
 
-    pub(super) fn precedes(&self, dirty: &[u8]) -> bool {
-        self.through.as_slice() < dirty
-    }
-
-    fn extend(&mut self, conn: &Connection, pk: i64, tail: bool) -> Result<bool> {
+    fn extend(&mut self, conn: &Connection, pk: i64, through: &[u8], tail: bool) -> Result<bool> {
         // A short tail is contiguous in message order. For the cold
         // prefix, start at calls to skip messages with no tools at all.
         let (cmp, source) = if tail {
@@ -114,7 +109,7 @@ impl Prefix {
             crate::session_sql::decided_command()
         );
         let mut statement = conn.prepare_cached(&sql)?;
-        let mut rows = statement.query(params![pk, self.through])?;
+        let mut rows = statement.query(params![pk, through])?;
         while let Some(row) = rows.next()? {
             self.unfinished |= row.get::<_, bool>(0)?;
             let Some(command) = row.get::<_, Option<String>>(1)? else {
@@ -133,54 +128,33 @@ impl Prefix {
         }
         Ok(true)
     }
-}
 
-/// A strict cut excludes every message tied at the dirty order. The
-/// ordinary query still owns short sessions and unrestricted replays.
-pub(super) fn recent(
-    conn: &Connection,
-    pk: i64,
-    dirty: &[u8],
-    prior: Option<Prefix>,
-) -> Result<Option<(Prefix, Facts)>> {
-    let boundary = |offset: i64| {
-        conn.prepare_cached(
-        "SELECT session_order FROM message WHERE session_pk=?1 ORDER BY session_order DESC LIMIT 1 OFFSET ?2"
-    )?.query_row(params![pk,offset], |r| r.get::<_,Vec<u8>>(0)).optional()
-    };
-    let prefix = match prior {
-        Some(p) if p.precedes(dirty) && boundary(512)?.is_none_or(|old| old <= p.through) => p,
-        _ => {
-            let Some(through) = boundary(64)? else {
-                return Ok(None);
-            };
-            let mut p = Prefix {
-                through,
-                ..Default::default()
-            };
-            if !p.precedes(dirty) || !p.extend(conn, pk, false)? {
-                return Ok(None);
-            }
-            p
-        }
-    };
-    let mut current = prefix.clone();
-    if !current.extend(conn, pk, true)? {
-        return Ok(None);
+    pub(super) fn read(conn: &Connection, pk: i64, through: &[u8]) -> Result<Option<Self>> {
+        let mut p = Self::default();
+        Ok(p.extend(conn, pk, through, false)?.then_some(p))
     }
-    let prompt = ROW_FACTS[0].1("?1");
-    let unanswered = conn
-        .prepare_cached(&format!("SELECT {prompt}"))?
-        .query_row([pk], |r| r.get(0))?;
-    Ok(Some((
-        prefix,
-        Facts([
+
+    pub(super) fn finish(
+        &self,
+        conn: &Connection,
+        pk: i64,
+        through: &[u8],
+    ) -> Result<Option<Facts>> {
+        let mut current = self.clone();
+        if !current.extend(conn, pk, through, true)? {
+            return Ok(None);
+        }
+        let prompt = ROW_FACTS[0].1("?1");
+        let unanswered = conn
+            .prepare_cached(&format!("SELECT {prompt}"))?
+            .query_row([pk], |r| r.get(0))?;
+        Ok(Some(Facts([
             unanswered,
             i64::from(current.unfinished),
             current.open.len() as i64,
             current.longest,
-        ]),
-    )))
+        ])))
+    }
 }
 
 /// One row of `session_triage`: the values of [`ROW_FACTS`], in its order.
