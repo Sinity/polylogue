@@ -2426,23 +2426,26 @@ impl MessageGroup {
             {
                 return None;
             }
-            let mut proof = Vec::new();
+            let mut outside = Vec::new();
+            let mut inside = Vec::new();
             for term in selection.conjuncts() {
                 let Filter::Field(f) = term else { return None };
-                let edge = match (&f.field, &f.test) {
+                match (&f.field, &f.test) {
                     (MessagesRole | MessagesModel, _) => continue,
                     (MessagesSince, Test::Time(TimeTest::Within(at))) => {
-                        time::ceil_ms(compiler.resolved(at).start())
+                        let edge = time::ceil_ms(compiler.resolved(at).start());
+                        outside.push(format!("hi < {edge}"));
+                        inside.push(format!("lo >= {edge}"));
                     }
                     (MessagesUntil, Test::Time(TimeTest::Within(at))) => {
-                        time::ceil_ms(compiler.resolved(at).until_bound())
+                        let edge = time::ceil_ms(compiler.resolved(at).until_bound());
+                        outside.push(format!("lo >= {edge}"));
+                        inside.push(format!("hi < {edge}"));
                     }
                     _ => return None,
-                };
-                // Every possible dated instant must give the same answer.
-                proof.push(format!("(lo >= {edge} OR hi < {edge})"));
+                }
             }
-            let span = if proof.is_empty() {
+            let span = if inside.is_empty() {
                 "SELECT pk, NULL AS lo FROM session"
             } else {
                 "SELECT s.pk,json_extract(b.value,'$[0]') AS lo,json_extract(b.value,'$[1]') AS hi
@@ -2454,18 +2457,22 @@ impl MessageGroup {
                 String::new()
             };
             let current = crate::session_sql::current("s", "values");
-            let ready = if proof.is_empty() {
-                current
+            // Only current bounds may exclude a session. A pending
+            // append can put the first in-window message in an old session.
+            // A current fold without a range has no dated messages.
+            let source = if inside.is_empty() {
+                format!("CASE WHEN {current} THEN 'groups' ELSE 'rows' END")
             } else {
-                // A current fold with no range has no dated messages.
-                // Its undated groups have a NULL clock and fail either bound.
                 format!(
-                    "CASE WHEN lo IS NULL OR ({}) THEN {current} ELSE 0 END",
-                    and_all(&proof)
+                    "CASE WHEN NOT {current} THEN 'rows'
+                          WHEN lo IS NULL OR ({}) THEN 'skip'
+                          WHEN {} THEN 'groups' ELSE 'rows' END",
+                    chain(&outside, " OR "),
+                    and_all(&inside)
                 )
             };
             Some(format!(
-                "SELECT pk,lo,{ready} AS ready FROM ({span}) s{shown}"
+                "SELECT pk,lo,{source} AS source FROM ({span}) s{shown}"
             ))
         })();
         Self { fields, summary }
