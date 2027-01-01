@@ -97,7 +97,7 @@ impl EarlierRows for ChainRows {
     fn response(&mut self, session: &SessionId, key: &str) -> Result<Option<MessageRow>> {
         let row = self
             .conn
-            .prepare_cached(RESPONSE)
+            .prepare_cached(RESPONSE)?
             .query_row(
                 params![self.input_pk, self.chain, key, session.to_string()],
                 |row| <(i64, i64, i64, String)>::try_from(row),
