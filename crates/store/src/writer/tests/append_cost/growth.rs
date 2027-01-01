@@ -772,6 +772,7 @@ fn linked_session_under_readers() {
             }
         });
         first_read.recv().unwrap();
+        let initial_pages = done(&w)[2];
         let started = Instant::now();
         let mut previous = Some(MessageId::parse("claude-code:parent-p0").unwrap());
         let fill_peak = peak_growth(|| {
@@ -813,6 +814,9 @@ fn linked_session_under_readers() {
             let from = u64::from(n) * 100;
             let append = batch("append", Route::Live, from, vec![row(from, m)], &["s"]);
             let before = done(&w);
+            if n == 0 {
+                sample.count("fill_pages_read", before[2] - initial_pages);
+            }
             let start = Instant::now();
             append_peak = append_peak.max(peak_growth(|| {
                 sample.measure(|| {

@@ -182,3 +182,25 @@ fn runner_directories_survive_quoting_and_heredoc_removal() {
     let script = format!("cat <<'EOF'\ngit -C /home/op/wrong status\nEOF\n{command}");
     assert_eq!(git_directories(None, &script).named, [dir]);
 }
+
+#[test]
+fn shared_invocations_keep_the_directory_rules_for_scripts() {
+    for source in [
+        "cd /home/op/work && git status",
+        "flock lock git -C '/home/op/work tree' status",
+        "for dir in x; do cd /home/op/code; done",
+        "git -C /home/op/code commit -F - <<EOF\ncd /home/op/data\nEOF",
+        "if true; then git -C /home/op/code status; fi",
+        "echo '<<not a heredoc' && cd /home/op/code",
+        "cat <<< here",
+    ] {
+        let call = Invocation::from(source.to_owned());
+        let places = invocation_directories(ToolAction::Shell, None, None, Some(&call));
+        assert_eq!(
+            places,
+            call_directories(ToolAction::Shell, None, None, Some(source)),
+            "{source}"
+        );
+        assert_eq!(call.effective(), effective_commands(source), "{source}");
+    }
+}

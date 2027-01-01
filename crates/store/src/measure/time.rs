@@ -197,7 +197,7 @@ pub(crate) enum TimeRow<'a> {
 pub(crate) fn tool_time_key(
     action: Option<&str>,
     tool: Option<&str>,
-    command: Option<&str>,
+    command: Option<&polylogue_model::command::Invocation>,
     normalized: Option<&str>,
 ) -> String {
     // A call with neither an action nor a tool name is of no known kind.
@@ -205,19 +205,8 @@ pub(crate) fn tool_time_key(
         .or(tool)
         .unwrap_or(polylogue_model::ToolAction::Other.as_str());
     if action == Some("shell") {
-        if let Some(command) = command
-            && let polylogue_model::command::Line::Stages(stages) =
-                polylogue_model::command::parse(command)
-            && stages.len() > 1
-        {
-            return stages
-                .iter()
-                .map(|stage| match stage.subcommand() {
-                    Some(subcommand) => format!("{} {subcommand}", stage.program),
-                    None => stage.program.clone(),
-                })
-                .collect::<Vec<_>>()
-                .join(" && ");
+        if let Some(key) = command.and_then(|c| c.compound_key()) {
+            return key.to_owned();
         }
         return normalized.unwrap_or(named).to_owned();
     }
@@ -910,7 +899,7 @@ fn command_class(key: &str, overrides: &BTreeMap<String, String>) -> Option<Stri
     if key.contains(" && ") {
         return None;
     }
-    if intervals::check(key) {
+    if intervals::check(&polylogue_model::command::effective_commands(key)) {
         return Some("check".into());
     }
     match key {

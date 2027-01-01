@@ -456,10 +456,85 @@ pub fn shell_quote(word: &str) -> String {
     }
 }
 
+/// A stored command examined by several parts of one read. Parse on first
+/// use. Neither the command nor its arguments belong in a saved checkpoint.
+pub struct Invocation {
+    source: String,
+    parsed: std::cell::OnceCell<Parsed>,
+}
+
+struct Parsed {
+    compound: Option<String>,
+    effective: Vec<PipelineCommand>,
+    script: bool,
+}
+
+impl From<String> for Invocation {
+    fn from(source: String) -> Self {
+        Self {
+            source,
+            parsed: Default::default(),
+        }
+    }
+}
+
+impl Invocation {
+    fn parsed(&self) -> &Parsed {
+        self.parsed.get_or_init(|| {
+            let line = parse(&self.source);
+            let compound = match &line {
+                Line::Stages(stages) if stages.len() > 1 => {
+                    let mut key = String::new();
+                    for (i, stage) in stages.iter().enumerate() {
+                        if i > 0 {
+                            key.push_str(" && ");
+                        }
+                        key.push_str(&stage.program);
+                        if let Some(sub) = stage.subcommand() {
+                            key.push(' ');
+                            key.push_str(sub);
+                        }
+                    }
+                    Some(key)
+                }
+                _ => None,
+            };
+            Parsed {
+                compound,
+                script: matches!(line, Line::Script),
+                effective: expand(&self.source, line),
+            }
+        })
+    }
+
+    /// The literal command, including shell quoting.
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    /// Program and subcommand of each outer stage of a compound line.
+    pub fn compound_key(&self) -> Option<&str> {
+        self.parsed().compound.as_deref()
+    }
+
+    /// Commands run by the invocation, after expanding runners.
+    pub fn effective(&self) -> &[PipelineCommand] {
+        &self.parsed().effective
+    }
+
+    pub(crate) fn script(&self) -> bool {
+        self.parsed().script
+    }
+}
+
 /// Every stage of a line, with the commands runner stages run in their
 /// place, in order.
 pub fn effective_commands(line: &str) -> Vec<PipelineCommand> {
-    let parsed = match parse(line) {
+    expand(line, parse(line))
+}
+
+fn expand(line: &str, parsed: Line) -> Vec<PipelineCommand> {
+    let parsed = match parsed {
         // A heredoc's own command line still has a shape; its body is data.
         Line::Script if line.contains("<<") => {
             let head = line.lines().next().unwrap_or("");

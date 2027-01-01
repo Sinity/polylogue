@@ -263,7 +263,7 @@ pub(crate) struct CallRow {
     /// The working directory the call itself gives.
     pub directory: Option<String>,
     pub path: Option<String>,
-    pub command: Option<String>,
+    pub command: Option<polylogue_model::command::Invocation>,
     pub command_norm: Option<String>,
     pub run_by_script: bool,
     /// The call's own time, else its message's.
@@ -1243,7 +1243,7 @@ impl Rows {
                         action: r.get(3)?,
                         directory: r.get(13)?,
                         path: r.get(14)?,
-                        command: r.get(4)?,
+                        command: r.get::<_,Option<String>>(4)?.map(Into::into),
                         command_norm: r.get(5)?,
                         run_by_script: r.get(6)?,
                         at: r.get(7)?,

@@ -13,7 +13,7 @@ use super::Output;
 use super::ordered::{Context, Key, OrderedSummary, ResumeCheck, SessionRow};
 use crate::Result;
 use crate::row::{Rows as _, row};
-use polylogue_model::command::{PipelineCommand, effective_commands};
+use polylogue_model::command::PipelineCommand;
 use polylogue_model::{Block, Json, JsonExt as _};
 use rusqlite::{Connection, params};
 use std::collections::BTreeMap;
@@ -87,11 +87,10 @@ impl OrderedSummary for Links {
                     .entry(issue)
                     .or_insert_with(|| (call.block_pk, m.key.clone()));
             }
-            let Some(command) = call.command.as_deref().filter(|_| call.outcome == "ok") else {
+            let Some(command) = call.command.as_ref().filter(|_| call.outcome == "ok") else {
                 continue;
             };
-            let stages = effective_commands(command);
-            for stage in &stages {
+            for stage in command.effective() {
                 match (stage.program.as_str(), stage.subcommand()) {
                     ("git", Some("commit")) => {
                         for hash in committed(&output) {

@@ -273,7 +273,9 @@ outside the timed region. `encode.capture` verifies streamed bodies against
 a framed digest. `encode.mcp` counts wire bytes for escaped text and linked
 attachments. `linked_session_under_readers` runs `writer.linked` with seven
 settled appends while a reader checks search and session membership.
-It reports fill time and completed reads separately. Writer peaks measure
+It reports fill time, completed reader snapshots and the index writer's SQLite
+page misses during fill and settlement (`fill_pages_read`) separately from the
+seven measured appends. A page miss can hit the OS file cache. Writer peaks measure
 the largest rise in Rust allocations on the index writer thread during
 the fill, final settlement and any one append. They include writer-side
 profiling, exclude SQLite and other threads, and are separate from the

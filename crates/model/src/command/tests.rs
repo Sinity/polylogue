@@ -197,3 +197,25 @@ fn runner_words_mean_the_same_as_a_quoted_command() {
         assert_eq!(runner.runs(), Some(parse(&quoted)), "{words:?}");
     }
 }
+
+#[test]
+fn an_invocation_keeps_outer_stages_distinct_from_the_commands_run() {
+    let source = "cd /work && nix develop --command bash -c 'cargo test && git status'";
+    let call = Invocation::from(source.to_owned());
+    assert_eq!(call.source(), source);
+    assert!(call.parsed.get().is_none());
+    assert_eq!(call.compound_key(), Some("cd && nix develop"));
+    let first = call.effective();
+    assert_eq!(first, effective_commands(source));
+    assert_eq!(
+        first
+            .iter()
+            .map(PipelineCommand::normalized)
+            .collect::<Vec<_>>(),
+        ["cd", "cargo test", "git status"]
+    );
+    assert!(std::ptr::eq(first, call.effective()));
+    let single = Invocation::from("bash -c 'git add file && git commit -m x'".to_owned());
+    assert_eq!(single.effective().len(), 2);
+    assert_eq!(single.compound_key(), None);
+}
