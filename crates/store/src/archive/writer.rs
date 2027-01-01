@@ -1473,20 +1473,22 @@ impl WriterThread {
         Ok(Committed { position, outcome })
     }
 
-    /// Between turns, starts over a write-ahead log grown past `limit` pages
-    /// ([`crate::archive::restart_full_log`]); idle, any log (`limit` 0). A
-    /// log still in use by a reader is tried again after the next turn.
+    /// Keep a small, already synced query log across gaps between reads.
+    /// Even a tiny checkpoint can wait on unrelated disk traffic, blocking
+    /// the next question and its history on their only writer.
     fn restart_full_log(&mut self, limit: i64) {
         if self.stop.is_cancelled() {
             return;
         }
-        if let Err(error) = crate::archive::restart_full_log(
-            &mut self.conn,
-            self.schema.name(),
-            &self.schema.path(&self.shared.location.paths),
-            limit,
-            std::time::Duration::from_millis(100),
-        ) {
+        let path = self.schema.path(&self.shared.location.paths);
+        let schema = self.schema.name();
+        let wait = std::time::Duration::from_millis(100);
+        let result = if limit == 0 && self.schema == ArchiveSchema::Queries {
+            super::restart_log_over(&mut self.conn, schema, &path, super::WAL_FILE_LIMIT, wait)
+        } else {
+            super::restart_full_log(&mut self.conn, schema, &path, limit, wait)
+        };
+        if let Err(error) = result {
             // A failed checkpoint loses nothing: the log stays and is copied
             // by a later one.
             crate::log!(error, "archive writer: checkpoint: {error}");

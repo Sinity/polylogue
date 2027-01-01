@@ -88,7 +88,7 @@ An idle daemon reads and writes about as much as changes:
 - With every chain's parse current, a look that finds no changed input reads no stored input bytes and walks nothing. Startup and parser upgrades go on from each chain's committed state; completed chains stay finished across restarts. With sources off and stored work finished, the loop blocks for a request or stop.
 - Discovery is event-scoped. A full scan of the declared locations runs only at start and after a watcher error or overflow, never on a schedule.
 - Busy tool databases are captured on the tool's own change signal (its write-ahead log, its modification time) or a minimum interval, never in a zero-delay loop.
-- Idle, the daemon truncates its SQLite write-ahead logs; `journal_size_limit` is set.
+- Idle, the daemon truncates its SQLite write-ahead logs except for a query history log within the 64 MiB retained file limit. Keeping that log avoids making the next read wait for a checkpoint after every pause. Query commits still sync before acknowledgement. Include the log with the database when copying a stopped archive.
 - The accept loop blocks; nothing polls.
 
 **Targets:** with nothing changing, under 1 MB/h read, no writes and under one wakeup per second; with live agents writing, compare each changed mutable file's stored prefix once, then spend reading and parsing work proportional to the new bytes; memory idle and caught up under 1 GB excluding vectors (a target, not a cap). `status` shows the daemon's own I/O over the last minute and hour and the time and reason of the last full scan.
