@@ -756,6 +756,9 @@ impl<'a> Compiler<'a> {
                 self.search_plans(
                     scope,
                     leg,
+                    ranking
+                        .and_then(Ranking::hit)
+                        .filter(|_| parts.explicit_order.is_none()),
                     parts.search_scope.as_ref(),
                     |with, batch, extra| {
                         let wh = match batch {

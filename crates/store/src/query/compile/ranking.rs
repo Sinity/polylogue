@@ -176,10 +176,10 @@ impl FullTextPart {
         }
     }
 
-    /// The column that orders equally ranked hits.
+    /// The order of equally ranked hits before they expand to selected rows.
     pub fn key(&self) -> &'static str {
         if self.prose.is_some() {
-            "block"
+            "at DESC,block"
         } else {
             "text_id"
         }

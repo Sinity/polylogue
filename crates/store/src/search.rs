@@ -152,7 +152,7 @@ pub(crate) fn prose_hits(
         ),
     };
     let limit = limit.map_or_else(String::new, |limit| {
-        format!(" ORDER BY prose_hit.rank,prose_hit.block LIMIT {limit}")
+        format!(" ORDER BY prose_hit.rank,prose_hit.at DESC,prose_hit.block LIMIT {limit}")
     });
     format!(
         "SELECT prose_hit.block,prose_hit.message,prose_hit.session,prose_hit.at,prose_hit.own{rank} \

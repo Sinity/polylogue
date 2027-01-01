@@ -207,6 +207,7 @@ impl Compiler<'_> {
         &self,
         scope: &RowContext,
         leg: &ranking::FullTextPart,
+        source: Option<&units::HitSource>,
         search_scope: Option<&SearchScope>,
         keys: impl Fn(&str, Option<&str>, Option<&str>) -> String,
     ) -> TextSearch {
@@ -223,10 +224,21 @@ impl Compiler<'_> {
              SELECT * FROM {prefix} ORDER BY rank,{hit} LIMIT {input})",
             leg.name,
         );
-        let boundary = format!(
+        let mut boundary = format!(
             "CASE WHEN {input}>=0 THEN (SELECT rank FROM {prefix} \
              ORDER BY rank,{hit} LIMIT 1 OFFSET {input}) END AS _next_rank"
         );
+        if let Some(source) = source
+            && leg.prose.is_some()
+        {
+            // The chosen hit supplies the tie time even for a parent session
+            // matched through a child. Output texts have no single timestamp.
+            boundary.push_str(&format!(
+                ", CASE WHEN {input}>=0 THEN {} > (SELECT at FROM {prefix}
+                 ORDER BY rank,{hit} LIMIT 1 OFFSET {input}) END AS _next_older",
+                source.at
+            ));
+        }
         TextSearch {
             index: leg.index,
             expression: leg.expression.clone(),

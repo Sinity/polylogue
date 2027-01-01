@@ -865,7 +865,9 @@ impl Reader<'_> {
                 return Ok(Some(rows));
             };
             if rows.len() as u64 >= limit as u64
-                && last["_rank"].as_f64().is_some_and(|rank| next_rank > rank)
+                && last["_rank"].as_f64().is_some_and(|rank| {
+                    next_rank > rank || (rank == next_rank && last["_next_older"] == 1)
+                })
             {
                 return Ok(Some(rows));
             }
