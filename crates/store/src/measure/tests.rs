@@ -1681,6 +1681,20 @@ fn broad_outcomes_count_only_selected_exceptions_and_keep_late_evidence() {
             &[("excluded", Some(1))],
         ),
     );
+    // The writer knows three outcomes. Unfamiliar stored values on
+    // either side of error and ok must still agree with a direct read.
+    let db = crate::archive::open_write(&w.archive.index_db(), 64).unwrap();
+    for (offset, value) in [(10, "cancelled"), (11, "lost"), (12, "skipped")] {
+        assert_eq!(
+            db.execute(
+                "UPDATE tool_call SET outcome=?1 WHERE session_pk=?2 AND at=?3",
+                rusqlite::params![value, w.session_pk(id), T0 + offset],
+            )
+            .unwrap(),
+            1
+        );
+    }
+    drop(db);
     let pool = w.reads().unwrap();
     let reader = pool.reader().unwrap();
     let mut narrow = only(&w, id);
@@ -1701,9 +1715,9 @@ fn broad_outcomes_count_only_selected_exceptions_and_keep_late_evidence() {
     assert_eq!(
         expected,
         tool_calls::Outcomes {
-            ok: 1025,
+            ok: 1022,
             error: 1,
-            unknown: 1,
+            unknown: 4,
             passed_without_result: 1,
             no_result: 0
         }
@@ -1731,6 +1745,9 @@ fn broad_outcomes_count_only_selected_exceptions_and_keep_late_evidence() {
     });
     assert_eq!(bounded, expected);
     assert!(steps < full, "{steps} vs {full}");
+    // Inserting 150 older errors must cost less than visiting each once.
+    eprintln!("outcome selection with older errors {fast}->{steps} VM steps");
+    assert!(steps < fast + 150, "{steps} vs {fast}");
     drop(reader);
 
     // Enough unrelated failures make the exception scan unattractive.
