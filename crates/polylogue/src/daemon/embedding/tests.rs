@@ -624,7 +624,7 @@ fn an_answer_that_cannot_be_stored_is_counted_and_not_asked_for_again() {
         now.reason.as_deref(),
         Some(
             format!(
-                "{reason}; nothing more is sent until the daemon restarts or model calls are switched off and on again"
+                "{reason}. No retries until restart or calls are toggled. To keep calls off, run `polylogue set embed.calls off`."
             )
             .as_str()
         )

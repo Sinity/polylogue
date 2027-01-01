@@ -333,7 +333,7 @@ impl Stage {
             Turn::Stopped(reason) => (
                 "stopped",
                 Some(format!(
-                    "{reason}; nothing more is sent until the daemon restarts or model calls are switched off and on again"
+                    "{reason}. No retries until restart or calls are toggled. To keep calls off, run `polylogue set embed.calls off`."
                 )),
             ),
         };

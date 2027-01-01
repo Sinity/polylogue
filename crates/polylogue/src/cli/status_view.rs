@@ -177,7 +177,7 @@ pub(crate) fn render(status: &Answer, view: &View<'_>) -> String {
                 && view.whole_log
             {
                 line.clone()
-            } else if matches!(label, "PROBLEMS" | "WRITES" | "FAULTS") {
+            } else if matches!(label, "PROBLEMS" | "WRITES" | "FAULTS" | "SOURCES") {
                 polylogue_render::results::wrap_text(line, room).join(&format!("\n{:LABEL$}", ""))
             } else {
                 polylogue_render::cut(line, room, true)
@@ -1240,16 +1240,6 @@ fn sources(status: &Answer, view: &View<'_>) -> Vec<String> {
             {
                 continue;
             }
-            let collected = root.collected;
-            let unrecognized = root.unrecognized;
-            let mut ignored = std::collections::BTreeMap::<&str, u64>::new();
-            for entry in &root.entries {
-                if entry.class == Classification::Ignored {
-                    *ignored
-                        .entry(entry.reason.as_deref().unwrap_or("ignored"))
-                        .or_default() += entry.files;
-                }
-            }
             let shown = clean(&root.path);
             let mut parts = vec![if root.origins.is_empty() {
                 shown
@@ -1273,6 +1263,20 @@ fn sources(status: &Answer, view: &View<'_>) -> Vec<String> {
             });
             if let Some(error) = &root.error {
                 parts.push(view.error(error));
+            }
+            if !view.details {
+                lines.push(parts.join(" · "));
+                continue;
+            }
+            let collected = root.collected;
+            let unrecognized = root.unrecognized;
+            let mut ignored = std::collections::BTreeMap::<&str, u64>::new();
+            for entry in &root.entries {
+                if entry.class == Classification::Ignored {
+                    *ignored
+                        .entry(entry.reason.as_deref().unwrap_or("ignored"))
+                        .or_default() += entry.files;
+                }
             }
             if collected > 0 {
                 parts.push(format!("{} discovered", count_words(collected)));
