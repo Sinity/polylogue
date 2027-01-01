@@ -86,6 +86,7 @@ Workers following commits log a failure once at error priority, a changed error 
 
 An idle daemon reads and writes about as much as changes:
 - With every chain's parse current, a look that finds no changed input reads no stored input bytes and walks nothing. Startup and parser upgrades go on from each chain's committed state; completed chains stay finished across restarts. With sources off and stored work finished, the loop blocks for a request or stop.
+- The index writer saves unmerged lookup keys in blocks of 8,192 pairs between batches and at idle. A restart reads those compact blocks and scans the original tables only for the remaining suffix. The first upgrade has no blocks yet. Each merge discards the blocks it covers when its final step commits. Stopping does not force a merge.
 - Discovery is event-scoped. A full scan of the declared locations runs only at start and after a watcher error or overflow, never on a schedule.
 - Busy tool databases are captured on the tool's own change signal (its write-ahead log, its modification time) or a minimum interval, never in a zero-delay loop.
 - Idle, the daemon truncates its SQLite write-ahead logs except for a query history log within the 64 MiB retained file limit. Keeping that log avoids making the next read wait for a checkpoint after every pause. Query commits still sync before acknowledgement. Include the log with the database when copying a stopped archive.

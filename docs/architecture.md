@@ -751,6 +751,7 @@ needs, and the open path does only that work:
 |---|---|---|
 | `base` | the index's meta, the key of each input | — |
 | `parse` | each chain's state and what its parse states, texts and content groups, unexpected fields, and the sessions, messages, blocks, tool calls, events, documents and links composed from the parses, including duplicate marks, active paths and their cross-session dependencies, transcript lines and cursor state | `base` |
+| `key_blocks` | compact lookup keys for unmerged text, content group, event and event statement rows | `parse` |
 | `summary` | delayed session summaries and fold checkpoints | `parse` |
 | `spawn_cards` | first call position of each spawn, including links with no known call | `parse` |
 | `work_indexes` | indexes for session tool counts and repository comparisons covering calls that worked, spans that used the start, wall time and pricing inputs | `summary` |
@@ -765,6 +766,7 @@ What a change costs:
 |---|---|---|
 | a parser fix (one origin's parser version) | that origin's chains are parsed again, newest first | the earlier parses serve until each chain's new parse replaces it |
 | `spawn_cards` alone | SQLite resolves existing links against transcript lines in the opening transaction | down for the restart, no messages reparsed |
+| the `key_blocks` group alone | the writer reads unmerged keys from their rows once and saves complete blocks between batches | no reparse or summary work |
 | the `work_indexes` group alone | SQLite builds the indexes from existing summaries in the opening transaction | down for the restart, no summaries queued |
 | a session summary rule | that summary is computed again for every session, newest first | sessions show without that value until computed; replies say so |
 | a table, index or column added to a group (its next SQL file) | SQLite adds it in the opening transaction | down for the restart, nothing recomputed |

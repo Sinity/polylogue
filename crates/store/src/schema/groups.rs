@@ -78,6 +78,12 @@ pub const GROUPS: &[Group] = &[
         depends_on: &["base"],
     },
     Group {
+        name: "key_blocks",
+        steps: &[include_str!("index/key_blocks/0001.sql")],
+        rule: 1,
+        depends_on: &["parse"],
+    },
+    Group {
         name: "summary",
         steps: &[
             include_str!("index/summary/0001.sql"),
@@ -261,6 +267,12 @@ pub fn check_groups(conn: &Connection) -> Result<GroupCheck> {
     };
     let mut stored: BTreeMap<String, GroupVersion> = serde_json::from_str(&stored)
         .map_err(|e| crate::StoreError::stored_data(format!("meta group_versions: {e}")))?;
+    // Older builds ignore extra groups when current. If they instead
+    // recreate another group they drop undeclared objects, while leaving
+    // the extra version stamp. An absent key cache starts empty again.
+    if stored.contains_key("key_blocks") && !conn.table_exists(None, "row_key_block")? {
+        stored.remove("key_blocks");
+    }
     if GROUPS
         .iter()
         .all(|g| stored.get(g.name) == Some(&g.version()))
@@ -344,8 +356,11 @@ pub fn check_groups(conn: &Connection) -> Result<GroupCheck> {
         .map_err(|e| crate::StoreError::stored_data(format!("meta recompute_queue: {e}")))?
         .unwrap_or_default();
     for name in &recompute {
-        // SQLite populated these lookups in the schema transaction.
-        if !matches!(*name, "work_indexes" | "spawn_cards") && !queue.iter().any(|q| q == name) {
+        // SQLite populated the indexes in the schema transaction. Key
+        // blocks fill from unmerged rows between ordinary writer batches.
+        if !matches!(*name, "work_indexes" | "spawn_cards" | "key_blocks")
+            && !queue.iter().any(|q| q == name)
+        {
             queue.push((*name).to_owned());
         }
     }
