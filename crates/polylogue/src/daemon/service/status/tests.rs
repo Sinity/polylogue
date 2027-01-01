@@ -1494,7 +1494,7 @@ fn status_details_report_memory_against_the_fixed_sizes() {
     };
     let writer = component("index writer page cache");
     assert!(
-        [Some(512 << 20), Some(2 << 30)].contains(&writer.limit_bytes),
+        [Some(64 << 20), Some(2 << 30)].contains(&writer.limit_bytes),
         "{writer:?}"
     );
     assert!(writer.used_bytes.is_some_and(|used| used > 0), "{writer:?}");
