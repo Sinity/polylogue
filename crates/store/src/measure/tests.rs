@@ -1683,19 +1683,24 @@ fn broad_outcomes_count_only_selected_exceptions_and_keep_late_evidence() {
     );
     // The writer knows three outcomes. Unfamiliar stored values on
     // either side of error and ok must still agree with a direct read.
-    let db = crate::archive::open_write(&w.archive.index_db(), 64).unwrap();
-    for (offset, value) in [(10, "cancelled"), (11, "lost"), (12, "skipped")] {
-        assert_eq!(
-            db.execute(
-                "UPDATE tool_call SET outcome=?1 WHERE session_pk=?2 AND at=?3",
-                rusqlite::params![value, w.session_pk(id), T0 + offset],
-            )
-            .unwrap(),
-            1
-        );
-    }
-    drop(db);
+    // Restore the writer's rows before another write checks its summaries.
+    let pk = w.session_pk(id);
+    let path = w.archive.index_db();
+    let unusual = |inject: bool| {
+        let db = crate::archive::open_write(&path, 64).unwrap();
+        for (offset, value) in [(10, "cancelled"), (11, "lost"), (12, "skipped")] {
+            assert_eq!(
+                db.execute(
+                    "UPDATE tool_call SET outcome=?1 WHERE session_pk=?2 AND at=?3",
+                    rusqlite::params![if inject { value } else { "ok" }, pk, T0 + offset],
+                )
+                .unwrap(),
+                1
+            );
+        }
+    };
     let pool = w.reads().unwrap();
+    unusual(true);
     let reader = pool.reader().unwrap();
     let mut narrow = only(&w, id);
     narrow.since = Some(T0 + 1);
@@ -1726,6 +1731,7 @@ fn broad_outcomes_count_only_selected_exceptions_and_keep_late_evidence() {
     eprintln!("outcome selection {full}->{fast} VM steps");
     assert!(fast < full);
     drop(reader);
+    unusual(false);
 
     // Even many exceptions outside the measured window must not
     // send the adaptive probe back to the full rows.
@@ -1739,6 +1745,7 @@ fn broad_outcomes_count_only_selected_exceptions_and_keep_late_evidence() {
             &[("excluded", Some(1)); 150],
         ),
     );
+    unusual(true);
     let reader = pool.reader().unwrap();
     let (bounded, steps) = crate::fixture::steps(reader.conn().unwrap(), |_| {
         tool_calls::outcomes(&reader, &broad).unwrap()
@@ -1749,6 +1756,7 @@ fn broad_outcomes_count_only_selected_exceptions_and_keep_late_evidence() {
     eprintln!("outcome selection with older errors {fast}->{steps} VM steps");
     assert!(steps < fast + 150, "{steps} vs {fast}");
     drop(reader);
+    unusual(false);
 
     // Enough unrelated failures make the exception scan unattractive.
     // They must change neither the answer nor its time boundaries.
@@ -1762,8 +1770,11 @@ fn broad_outcomes_count_only_selected_exceptions_and_keep_late_evidence() {
             &[("excluded", Some(1)); 150],
         ),
     );
+    unusual(true);
     let reader = pool.reader().unwrap();
     assert_eq!(tool_calls::outcomes(&reader, &broad).unwrap(), expected);
     let all = tool_calls::outcomes(&reader, &Selection::default()).unwrap();
     assert_eq!(all.error, 304);
+    drop(reader);
+    unusual(false);
 }
