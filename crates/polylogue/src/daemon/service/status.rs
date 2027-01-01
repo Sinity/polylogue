@@ -636,12 +636,11 @@ fn compose(
     if let Some(error) = &vectors_error {
         problems.push(format!("vector counts: {error}"));
     }
-    if let Some(embedding) = d.warm.embedding()
-        && embedding.state == "stopped"
-    {
+    let embedding = d.warm.embedding();
+    if let Some(fill) = embedding.as_ref().filter(|fill| fill.stopped()) {
         problems.push(format!(
             "embedding stopped: {}",
-            embedding.reason.unwrap_or_default()
+            fill.reason.as_deref().unwrap_or_default()
         ));
     }
     let certificate_problem = d
@@ -695,7 +694,7 @@ fn compose(
         quota_error: None,
         vectors,
         vectors_error,
-        embedding: d.warm.embedding(),
+        embedding,
         verification: None,
         pending_writes,
         writes_held: d

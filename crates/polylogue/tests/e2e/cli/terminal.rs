@@ -162,13 +162,14 @@ fn archived_controls_are_data_in_pipes_and_terminals() {
         vec!["sessions where kind:*"],
         vec!["\"title\""],
         vec!["status"],
+        vec!["status", "--details"],
     ] {
         let output = cli(&env, &args);
         assert!(output.status.success(), "{output:?}");
         let text = std::str::from_utf8(&output.stdout).unwrap();
         assert!(!text.is_empty(), "{args:?} printed nothing");
         safe(text);
-        if args == ["status"] {
+        if args == ["status", "--details"] {
             // The rule's name is in the view's RULES section, its controls
             // escaped (docs/operations.md#status).
             assert!(text.contains("\\x1b]0;title\\x07"), "{text:?}");
@@ -220,14 +221,20 @@ fn piped_status_keeps_the_whole_archive_path() {
         &dir.path().join("config"),
     );
     let _daemon: crate::cli::Daemon = start_daemon(&env);
-    let output = cli(&env, &["status"]);
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
-    let text = String::from_utf8(output.stdout).unwrap();
-    assert!(
-        text.lines()
-            .any(|line| line.ends_with(archive.to_str().unwrap()) && line.chars().count() > 100),
-        "{text}"
-    );
+    for args in [vec!["status"], vec!["status", "--details"]] {
+        let output = cli(&env, &args);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        let line = text
+            .lines()
+            .find(|line| line.ends_with(archive.to_str().unwrap()))
+            .unwrap_or_else(|| panic!("{text}"));
+        if args.len() == 1 {
+            assert!(line.chars().count() <= 120, "{line}");
+        } else {
+            assert!(line.chars().count() > 100, "{line}");
+        }
+    }
 }
 
 #[test]
