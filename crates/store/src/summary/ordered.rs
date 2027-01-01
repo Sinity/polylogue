@@ -13,6 +13,7 @@
 use super::lines;
 use super::suffix::Suffix;
 use crate::Result;
+use crate::measure::time::intervals::EventData;
 pub(crate) use polylogue_model::session_order::Key;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -95,10 +96,22 @@ const END_STATES_BYTES: usize = 256 << 20;
 /// resumes from before that call, and reads again only the rows since.
 #[derive(Default)]
 pub(crate) struct EndStates {
-    states: std::collections::HashMap<i64, (EndStateVersion, Vec<ResumeState>)>,
+    states: std::collections::HashMap<i64, SessionEnd>,
     next_candidate: u64,
     order: std::collections::VecDeque<i64>,
     bytes: usize,
+}
+
+struct SessionEnd {
+    version: EndStateVersion,
+    states: Vec<ResumeState>,
+    timing: EventData,
+}
+
+impl SessionEnd {
+    fn size(&self) -> usize {
+        self.states.iter().map(|s| s.state.len()).sum::<usize>() + self.timing.size()
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -110,28 +123,40 @@ enum EndStateVersion {
 impl EndStates {
     /// Reads only an end state from the publication this snapshot sees.
     fn before(&self, session_pk: i64, commit: Option<i64>, from: &Key) -> Option<&ResumeState> {
-        let (published, states) = self.states.get(&session_pk)?;
-        if !commit.is_some_and(|commit| *published == EndStateVersion::Published(commit)) {
+        let saved = self.states.get(&session_pk)?;
+        if !commit.is_some_and(|commit| saved.version == EndStateVersion::Published(commit)) {
             return None;
         }
-        states
+        saved
+            .states
             .iter()
             .filter(|state| state.after < *from)
             .max_by(|a, b| a.after.cmp(&b.after))
     }
 
+    // Move the previous bytes into the replay. A competing fold or a
+    // cancelled replay can only lose reuse, never change the answer.
+    fn take_timing(&mut self, session_pk: i64) -> EventData {
+        let Some(saved) = self.states.get_mut(&session_pk) else {
+            return EventData::default();
+        };
+        self.bytes -= saved.timing.size();
+        std::mem::take(&mut saved.timing)
+    }
+
     /// Candidates share the cache bound with published states. Other folds
     /// can evict a candidate before its write commits.
-    fn put(&mut self, session_pk: i64, states: Vec<ResumeState>) -> u64 {
+    fn put(&mut self, session_pk: i64, states: Vec<ResumeState>, timing: EventData) -> u64 {
         self.next_candidate += 1;
         let candidate = self.next_candidate;
-        let size = |states: &[ResumeState]| states.iter().map(|s| s.state.len()).sum::<usize>();
-        self.bytes += size(&states);
-        if let Some((_, old)) = self
-            .states
-            .insert(session_pk, (EndStateVersion::Candidate(candidate), states))
-        {
-            self.bytes -= size(&old);
+        let saved = SessionEnd {
+            version: EndStateVersion::Candidate(candidate),
+            states,
+            timing,
+        };
+        self.bytes += saved.size();
+        if let Some(old) = self.states.insert(session_pk, saved) {
+            self.bytes -= old.size();
         } else {
             self.order.push_back(session_pk);
         }
@@ -139,18 +164,18 @@ impl EndStates {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
-            if let Some((_, old)) = self.states.remove(&oldest) {
-                self.bytes -= size(&old);
+            if let Some(old) = self.states.remove(&oldest) {
+                self.bytes -= old.size();
             }
         }
         candidate
     }
 
     pub(super) fn publish(&mut self, session_pk: i64, candidate: u64, commit: i64) {
-        if let Some((version, _)) = self.states.get_mut(&session_pk)
-            && *version == EndStateVersion::Candidate(candidate)
+        if let Some(saved) = self.states.get_mut(&session_pk)
+            && saved.version == EndStateVersion::Candidate(candidate)
         {
-            *version = EndStateVersion::Published(commit);
+            saved.version = EndStateVersion::Published(commit);
         }
     }
 }
@@ -289,6 +314,7 @@ pub(crate) struct Context<'c> {
     pub conn: &'c Connection,
     pub session_pk: i64,
     reader: RefCell<crate::content::Reader>,
+    pub(super) timing: RefCell<Option<EventData>>,
 }
 
 impl<'c> Context<'c> {
@@ -297,6 +323,7 @@ impl<'c> Context<'c> {
             conn,
             session_pk,
             reader: RefCell::default(),
+            timing: RefCell::default(),
         }
     }
 
@@ -809,27 +836,36 @@ impl OrderedSummaryDriver<'_> {
                 // As with stored states: intervals written whole replace
                 // those of the states before the row that asked for it.
                 let whole_from = states.span.whole_from();
-                end = Some(
-                    polylogue_model::LockExt::locked(end_states).put(
-                        session_pk,
-                        open.into_iter()
-                            .chain(placed)
-                            .chain(inactive)
-                            .chain([ResumeState {
-                                after: last,
-                                rows,
-                                state,
-                            }])
-                            .filter(|state| whole_from.is_none_or(|from| state.after >= *from))
-                            .collect(),
-                    ),
-                );
+                if whole_from.is_some() {
+                    let timing =
+                        polylogue_model::LockExt::locked(end_states).take_timing(session_pk);
+                    *cx.timing.borrow_mut() = Some(timing);
+                }
+                let candidates = open
+                    .into_iter()
+                    .chain(placed)
+                    .chain(inactive)
+                    .chain([ResumeState {
+                        after: last,
+                        rows,
+                        state,
+                    }])
+                    .filter(|state| whole_from.is_none_or(|from| state.after >= *from))
+                    .collect();
+                end = Some((end_states, candidates));
             }
         }
         states.each(&mut End {
             cx: &cx,
             out: &mut output,
         })?;
+        let end = end.map(|(cache, candidates)| {
+            polylogue_model::LockExt::locked(cache).put(
+                session_pk,
+                candidates,
+                cx.timing.take().unwrap_or_default(),
+            )
+        });
         let transcript = reader
             .transcript
             .map(|lines| lines.finish(self.conn))

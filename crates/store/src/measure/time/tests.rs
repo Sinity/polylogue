@@ -1074,3 +1074,67 @@ fn replayed_intervals_skip_equal_rows_and_still_apply_links_and_edits() {
         expected
     );
 }
+
+#[test]
+fn timing_replay_reuses_only_unchanged_event_ranges() {
+    use crate::fixture::writer::{event, sid};
+    use polylogue_model::{Session, SessionKind};
+    let mut archive = WriterArchive::new();
+    let mut events = Vec::new();
+    for i in 1..=512 {
+        let mut clock = event("claude-code:s", "item_time", 3000 + i, None);
+        clock.data = json!({"item_id":format!("t{i}"),"started_at_ms":2200,"completed_at_ms":3600});
+        events.push(clock);
+        // Replay needs a small clock from a group holding unrelated data.
+        let mut detail = event("claude-code:s", "note", 5000 + i, None);
+        detail.data = json!({"body":"z".repeat(4096),"n":i});
+        events.push(detail);
+    }
+    archive.write_sessions_with_events([(
+        Session::new(sid("s"), SessionKind::Main),
+        bash("s", 1, 2000, "cargo test", true, "ok"),
+        events,
+    )]);
+    let conn = archive.archive.open_index_read().unwrap();
+    let pk = conn
+        .query_row("SELECT pk FROM session WHERE id='claude-code:s'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let mut saved = intervals::EventData::default();
+    let start = std::time::Instant::now();
+    let (first, cold) = crate::fixture::steps(&conn, |_| {
+        derive(&conn, pk, CLUSTER_GAP_MS, Some(&mut saved)).unwrap()
+    });
+    let initial = start.elapsed();
+    assert!(first.1.iter().any(|f| f.evidence == "item_time"));
+    assert!(saved.size() < 128 << 10);
+    // A repeat should need no compressed group, even after the reader that
+    // decoded it was dropped.
+    conn.remove_function("pl_group_body", 3).unwrap();
+    let start = std::time::Instant::now();
+    let (again, warm) = crate::fixture::steps(&conn, |_| {
+        derive(&conn, pk, CLUSTER_GAP_MS, Some(&mut saved)).unwrap()
+    });
+    eprintln!(
+        "timing replay {} bytes, cold {cold} steps {initial:?}, warm {warm} steps {:?}",
+        saved.size(),
+        start.elapsed()
+    );
+    assert_eq!(again, first);
+
+    // Keep the event and its ordinal, but replace its timing statement.
+    let change = index(&archive);
+    change
+        .execute_batch(
+            "UPDATE event_parse SET (content_group,content_start,content_length,data_length)=(
+             SELECT content_group,content_start,content_length,data_length FROM event_parse
+             WHERE kind='item_time' ORDER BY at DESC LIMIT 1)
+         WHERE kind='item_time' AND at=3001",
+        )
+        .unwrap();
+    let conn = archive.archive.open_index_read().unwrap();
+    let changed = derive(&conn, pk, CLUSTER_GAP_MS, Some(&mut saved)).unwrap();
+    assert_ne!(changed, first);
+    assert_eq!(changed, derive(&conn, pk, CLUSTER_GAP_MS, None).unwrap());
+}

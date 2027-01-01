@@ -250,7 +250,7 @@ impl Timeline {
 
 /// The same calculation serves the derivation and a read of a behind session.
 pub(crate) fn compute(conn: &Connection, pk: i64, gap_ms: i64) -> Result<(Span, Vec<PartyTime>)> {
-    Ok(derive(conn, pk, gap_ms)?.0)
+    Ok(derive(conn, pk, gap_ms, None)?.0)
 }
 
 /// A session without messages takes its clocks from its events.

@@ -4,13 +4,63 @@ use crate::content::ContentRange;
 use serde_json::Value;
 
 use crate::summary::ordered::CallRow;
+/// The data of timing events in the last replay. Content group IDs never
+/// repeat within a physical index. Every replay still reads the current
+/// event order, ranges, attribution and message clocks from its snapshot.
+/// Only the exact bytes at an unchanged range can be reused.
+#[derive(Default)]
+pub(crate) struct EventData {
+    pieces: Vec<(ContentRange, Box<[u8]>)>,
+    bytes: usize,
+}
+
+impl EventData {
+    pub(crate) fn size(&self) -> usize {
+        self.bytes + self.pieces.capacity() * std::mem::size_of::<(ContentRange, Box<[u8]>)>()
+    }
+
+    fn truncate(&mut self, count: usize) {
+        while self.pieces.len() > count {
+            self.bytes -= self.pieces.pop().unwrap().1.len();
+        }
+    }
+
+    fn read(
+        &mut self,
+        i: usize,
+        range: ContentRange,
+        content: &mut crate::content::Reader,
+        conn: &Connection,
+    ) -> Result<Value> {
+        if let Some((at, bytes)) = self.pieces.get(i)
+            && *at == range
+        {
+            return crate::encoding::read_json(bytes);
+        }
+        let bytes = content.bytes(conn, range)?;
+        let value = crate::encoding::read_json(bytes)?;
+        self.truncate(i);
+        // Keep only a prefix, charging these bytes to the end states of
+        // this index. One very large record must not displace every session.
+        if self.pieces.len() == i && self.size() + bytes.len() <= 8 << 20 {
+            self.pieces.push((range, bytes.into()));
+            self.bytes += bytes.len();
+        }
+        Ok(value)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Events {
     items: BTreeMap<(Option<String>, String), Vec<Value>>,
     pub(crate) completed: BTreeMap<String, i64>,
 }
 impl Events {
-    pub(crate) fn read(conn: &Connection, pk: i64) -> Result<Self> {
+    pub(crate) fn read(
+        conn: &Connection,
+        pk: i64,
+        mut saved: Option<&mut EventData>,
+    ) -> Result<Self> {
         let mut events = Self::default();
         let mut content = crate::content::Reader::with_group_cache();
         let mut statement = conn.prepare_cached(
@@ -25,15 +75,18 @@ impl Events {
              ORDER BY e.session_order,e.id",
         )?;
         let mut rows = statement.query([pk])?;
+        let mut count = 0;
         while let Some(row) = rows.next()? {
-            let data: Value = content.json(
-                conn,
-                ContentRange {
-                    group: row.get(3)?,
-                    start: row.get(4)?,
-                    length: row.get(5)?,
-                },
-            )?;
+            let range = ContentRange {
+                group: row.get(3)?,
+                start: row.get(4)?,
+                length: row.get(5)?,
+            };
+            let data: Value = match &mut saved {
+                Some(cache) => cache.read(count, range, &mut content, conn)?,
+                None => content.json(conn, range)?,
+            };
+            count += 1;
             if row.get::<_, String>(0)? == "task_complete" {
                 if let (Some(stated), Some(after)) =
                     (data["turn_id"].as_str(), row.get::<_, Option<String>>(6)?)
@@ -59,6 +112,9 @@ impl Events {
                     .or_default()
                     .push(data);
             }
+        }
+        if let Some(cache) = saved {
+            cache.truncate(count);
         }
         Ok(events)
     }
@@ -218,8 +274,13 @@ impl Rows {
 }
 
 pub(crate) type Derived = ((Span, Vec<PartyTime>), Vec<Interval>);
-pub(crate) fn derive(conn: &Connection, pk: i64, gap_ms: i64) -> Result<Derived> {
-    let rows = read_rows(conn, pk)?;
+pub(crate) fn derive(
+    conn: &Connection,
+    pk: i64,
+    gap_ms: i64,
+    saved: Option<&mut EventData>,
+) -> Result<Derived> {
+    let rows = crate::summary::span::replay_rows(conn, pk, saved)?;
     let (span, parties) = if rows.messages.is_empty() {
         from_events(conn, pk)?.finish()
     } else {
