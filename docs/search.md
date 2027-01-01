@@ -111,9 +111,21 @@ set can finish, and the next open removes retired files.
 
 `similar:` orders a query's rows by meaning, using embeddings. It ranks rows rather than filtering them.
 
+### Start with something you already have
+
+On an archive with stored embeddings, copy a session reference from a listing and use it in place of `session:claude-code:example`.
+
+```sh
+polylogue 'messages where role:user similar:session:claude-code:example | limit 3'
+```
+
+This finds the three user turns closest to the session. A session seed includes its structural descendants. To ask about one passage instead, use its `message:` reference. Session, message and annotation references use existing vectors without calling a provider. The demo archive does not require embeddings.
+
+The seed is the normalized sum of distinct stored text chunks in the selected space. A seed with no usable vector cannot rank the query. A seed of the same kind as the results is excluded before counting or paging.
+
 ### Forms and meaning
 
-- `similar:"text"` ranks by similarity to a text and needs a vector for that text. The vector of each quoted text is asked for before the request takes a reader, so waiting for the provider holds no reader slot; concurrent reads of one text share one provider call, and the returned vector is stored, so later reads, after a restart too, use the stored vector. `similar:REF` (a session, message or annotation reference) ranks by a stored item's vector and needs no provider call; a seed at the result grain is excluded before counting or paging. A stored seed uses the normalized sum of the available vectors for distinct text chunks in the selected space. A session includes its structural descendants. A seed with no usable vector cannot rank the query.
+- `similar:"text"` needs a query vector for the quoted text. Concurrent requests share one provider call and store the result for use across restarts. The request waits for the provider before taking a reader slot.
 - `similar:` ranks the whole query and appears once, among the top-level AND terms; anywhere else it is `invalid_query`.
 - **A ranking, never a filter.** Conditions select; `similar:` orders the selection. Vectors are scanned exactly over the selected rows, with no approximate index and no global top-K cut-off.
 - **Grain:** a message scores by its best stored text chunk, a block by its message, a session by its best message (subagents included), an annotation by its own string value. Annotations can use an existing vector for identical text. A non-text value or a missing vector leaves its score unknown. The search never embeds a note or its target to fill this gap.
