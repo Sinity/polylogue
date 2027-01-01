@@ -332,6 +332,33 @@ fn known_point_lookup_only_visits_its_paths_revision_histories() {
 }
 
 #[test]
+fn discovery_prefers_the_last_entry_over_a_later_commit_at_the_same_path() {
+    let fixture = WriterArchive::new();
+    for (input, clock, inode) in [("z-live", 30, 1), ("b-tie", 30, 2), ("late", 20, 3)] {
+        fixture.store_step(rollout(
+            input,
+            Change::First,
+            observed("m", SESSION, clock, Some((1, inode, 1, 1, 1))),
+            b"r",
+            1,
+        ));
+    }
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let positions = reader.known_watched_inputs("m").unwrap();
+    assert_eq!(positions.len(), 1);
+    assert_eq!(positions[0].input_id, "z-live");
+    assert_eq!(positions[0].facts.unwrap().inode, 1);
+    assert_eq!(
+        reader
+            .known_watched_input_at("m", SESSION.as_bytes())
+            .unwrap()
+            .as_ref(),
+        Some(&positions[0])
+    );
+}
+
+#[test]
 fn startup_reads_fewer_pages_than_the_archive_even_with_scattered_paths() {
     // Every round visits the same files. Reversing the bits scatters
     // adjacent paths across the observation table in commit order.
@@ -370,6 +397,7 @@ fn startup_reads_fewer_pages_than_the_archive_even_with_scattered_paths() {
     reader.take_page_reads().unwrap();
     let known = reader.known_watched_inputs("m").unwrap();
     let pages = reader.take_page_reads().unwrap();
+    eprintln!("watched inputs: {pages} pages of {total}");
     assert_eq!(known.len(), inputs.len());
     assert!(known.iter().all(|input| input.facts.unwrap().inode == 4));
     assert!(
@@ -381,8 +409,9 @@ fn startup_reads_fewer_pages_than_the_archive_even_with_scattered_paths() {
 #[test]
 fn watched_positions_keep_byte_paths_and_apply_appends_at_the_same_inode() {
     let fixture = WriterArchive::new();
-    let old = b"/source-\xfe";
-    let new = b"/source-\xff";
+    // The later owner sorts before the old location in the path index.
+    let old = b"/source-\xff";
+    let new = b"/source-\xfe";
     let at = |path: &[u8], size: u64| {
         let mut o = seen("m", &String::from_utf8_lossy(path), 100 - size as i64);
         o.path_bytes = path.to_vec();
@@ -413,7 +442,7 @@ fn watched_positions_keep_byte_paths_and_apply_appends_at_the_same_inode() {
             .iter()
             .map(|i| i.path_bytes.as_slice())
             .collect::<Vec<_>>(),
-        [old.as_slice(), new.as_slice()]
+        [new.as_slice(), old.as_slice()]
     );
     let appended = crate::FileFacts {
         device: 1,
