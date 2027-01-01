@@ -356,6 +356,17 @@ pub(crate) fn observation_id(number: i64, input: &str) -> String {
     format!("{number:016x}-{input}")
 }
 
+/// Read the entry number and input from an observation index key.
+pub(crate) fn observation_key(id: &str) -> Result<(i64, &str)> {
+    let (number, input) = id
+        .split_once('-')
+        .filter(|(number, _)| number.len() == 16)
+        .ok_or_else(|| StoreError::stored_data("invalid observation ID"))?;
+    let number = i64::from_str_radix(number, 16)
+        .map_err(|_| StoreError::stored_data("invalid observation number"))?;
+    Ok((number, input))
+}
+
 /// One look at a location that found something, and the containers the
 /// bytes were read from.
 pub(crate) fn observation(
