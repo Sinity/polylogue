@@ -42,8 +42,54 @@ struct Population {
     from: String,
     condition: String,
     similarity: Option<String>,
-    /// The count read from the search hits alone, when they are the rows.
+    /// A count that can omit joins from the general membership query.
     counted_by_hits: Option<String>,
+}
+
+/// A plain command or path count needs no message body or session
+/// columns. Only a marked session can hide the message owning the call.
+/// Leave the candidate test intact so the postings still drive the count.
+fn count_call_matches(selection: &Selection, parts: &SelectionSql<'_>) -> Option<String> {
+    use polylogue_query::fields::FieldId;
+    use units::DefaultId::{CountedCalls, NotDuplicate, OnActivePath, Visible};
+    if selection.unit != Unit::ToolCalls
+        || parts.measured
+        || !matches!(
+            selection.conjuncts().as_slice(),
+            [Filter::Field(FieldTest {
+                field: FieldId::ToolCallsCommand | FieldId::ToolCallsPath,
+                ..
+            })]
+        )
+    {
+        return None;
+    }
+    let [
+        (NotDuplicate, _),
+        (OnActivePath, _),
+        (CountedCalls, action),
+        (Visible, _),
+    ] = parts.applied.as_slice()
+    else {
+        return None;
+    };
+    // A method restriction, a selection within another set or any
+    // further condition needs its own joins.
+    let [_, _, _, _, matches] = parts.where_sql.as_slice() else {
+        return None;
+    };
+    let t = &parts.scope.a.t;
+    let session = format!("{t}.session_pk");
+    let visible = fields::visible_session_key(&session);
+    let unmarked = crate::session_sql::unmarked(&session);
+    let own = crate::session_sql::own_messages("m", None);
+    Some(format!(
+        "SELECT count(*), 0 FROM tool_call {t}
+         WHERE ({visible}) AND ({action}) AND ({matches})
+           AND ({unmarked} OR EXISTS (
+             SELECT 1 FROM block b JOIN message m ON m.pk=b.message_pk
+             WHERE b.pk={t}.call_block_pk AND {own}))"
+    ))
 }
 
 impl<'a> Compiler<'a> {
@@ -539,6 +585,9 @@ impl<'a> Compiler<'a> {
                         "SELECT count(DISTINCT message), 0 FROM ({})",
                         text.leg.hits(&text.leg.shown, false, None)
                     )),
+                    None if similarity.is_none() && !self.candidates.is_empty() => {
+                        count_call_matches(selection, parts)
+                    }
                     _ => None,
                 },
                 similarity: similarity.as_ref().map(|near| near.member_score.clone()),

@@ -72,7 +72,7 @@ fn models(own: &str) -> String {
            CROSS JOIN message m INDEXED BY message_session ON m.session_pk=s.pk
            WHERE NOT s.ready AND {own} AND m.written_by='model'",
         session_sql::current("s", "tokens"),
-        session_sql::unmarked("s"),
+        session_sql::unmarked("s.pk"),
     )
 }
 

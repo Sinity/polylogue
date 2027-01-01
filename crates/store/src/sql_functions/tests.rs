@@ -239,3 +239,47 @@ fn glob_patterns_keep_case_unicode_and_sql_pattern_characters_literal() {
         assert_eq!(value, None);
     }
 }
+
+#[test]
+fn command_substrings_keep_unicode_lowercase_and_sql_nulls() {
+    let c = Connection::open_in_memory().unwrap();
+    register(&c).unwrap();
+    for text in [
+        None,
+        Some(""),
+        Some("git status"),
+        Some("GIT STATUS"),
+        Some("x\0Git STatUs"),
+        Some("ΔΟΣ"),
+        Some("ΔΟΣΧ"),
+        Some("İK"),
+        Some("café"),
+    ] {
+        for needle in [
+            "",
+            "it",
+            "git status",
+            "s",
+            "οσ",
+            "ος",
+            "k",
+            "i\u{307}",
+            "cafe",
+            "café",
+            "\0git",
+        ] {
+            let got = c
+                .query_row(
+                    "SELECT pl_contains_lower(?1,?2)",
+                    rusqlite::params![text, needle],
+                    |r| r.get::<_, Option<bool>>(0),
+                )
+                .unwrap();
+            assert_eq!(
+                got,
+                text.map(|s| s.to_lowercase().contains(needle)),
+                "{text:?} {needle:?}"
+            );
+        }
+    }
+}

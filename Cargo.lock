@@ -2538,6 +2538,7 @@ dependencies = [
  "hex",
  "jiff",
  "libc",
+ "memchr",
  "memmap2",
  "polylogue-growth",
  "polylogue-model",
