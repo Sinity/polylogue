@@ -259,9 +259,13 @@ fn restart_reads_packed_keys_and_only_the_changed_suffix() {
     let partial = load("interrupted", n - 1);
     assert!(partial < raw * 3 / 4);
     assert!(!merge_step(&conn).unwrap());
-    assert!(load("unchanged", n - 1) < raw / 8);
+    let unchanged = load("unchanged", n - 1);
+    // Allow the packed pairs plus fixed tree, metadata and candidate
+    // pages. One more row may split a leaf but cannot reread a block of
+    // original statements.
+    assert!(unchanged <= n as i32 * 16 + 12 * page);
     insert(n, n + 1);
-    assert!(load("one new row", n) < raw / 8);
+    assert!(load("one new row", n) <= unchanged + 2 * page);
     let changes = conn.total_changes();
     assert!(!merge_step(&conn).unwrap());
     assert_eq!(changes, conn.total_changes(), "no prefix rewritten");
@@ -303,7 +307,7 @@ fn restart_reads_packed_keys_and_only_the_changed_suffix() {
         .unwrap();
     }
     insert(n + 1, n + 2);
-    assert!(load("after rollback merge", n + 1) < raw / 8);
+    assert!(load("after rollback merge", n + 1) < unchanged);
     forget(&conn);
     assert_eq!(blocks(&reader), 2);
     for c in [&conn, &reader] {
