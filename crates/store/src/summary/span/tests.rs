@@ -375,3 +375,54 @@ fn replay_continues_after_the_last_message_that_fit() {
     assert_eq!(continued.facts, full.facts);
     assert_eq!(continued.messages.len(), 8);
 }
+
+#[test]
+fn a_timing_edit_reuses_only_pages_whose_calls_and_results_precede_it() {
+    use super::{ReplayData, replay_rows};
+    use crate::fixture::writer::{WriterArchive, bash};
+
+    let mut w = WriterArchive::new();
+    w.write(
+        "s",
+        (1..=528)
+            .flat_map(|i| bash("s", i, 1000 + i64::from(i) * 20, "cargo test", true, "ok"))
+            .collect(),
+    );
+    let pk = w.session_pk("claude-code:s");
+    let db = crate::archive::open_write(&w.archive.paths.index_db(), 1).unwrap();
+    let mut saved = ReplayData::default();
+    let initial = replay_rows(&db, pk, Some(&mut saved)).unwrap();
+    assert_eq!(saved.messages.pages.len(), 1);
+    let at = |offset| {
+        db.query_row(
+            "SELECT session_order,id FROM message ORDER BY session_order,id LIMIT 1 OFFSET ?1",
+            [offset],
+            |r| {
+                Ok(Key::message(
+                    &r.get::<_, Vec<u8>>(0)?,
+                    &r.get::<_, String>(1)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+    let late = at(1040);
+    db.execute(
+        "UPDATE message SET on_active_path=0 WHERE id=?1",
+        [late.id()],
+    )
+    .unwrap();
+    saved.messages.before(&late);
+    assert_eq!(saved.messages.pages.len(), 1);
+    saved.resume_messages();
+    let (actual, fast) =
+        crate::fixture::steps(&db, |_| replay_rows(&db, pk, Some(&mut saved)).unwrap());
+    let (full, all) = crate::fixture::steps(&db, |_| replay_rows(&db, pk, None).unwrap());
+    assert_ne!(initial.facts, full.facts);
+    assert_eq!(actual.facts, full.facts);
+    assert!(fast < all / 3, "tail {fast} vs whole {all}");
+    // A result outside the page can change membership inside it.
+    saved.messages.pages[0].through = late.order().to_vec();
+    saved.messages.before(&late);
+    assert!(saved.messages.after.is_none());
+}

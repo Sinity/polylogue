@@ -461,6 +461,22 @@ fn startup_reads_fewer_pages_than_the_archive_even_with_scattered_paths() {
         pages <= total,
         "read {pages} pages from a {total}-page archive"
     );
+    drop(reader);
+    fixture.store_step(rollout(
+        &inputs[0],
+        Change::Appended { from: 0 },
+        None,
+        b"a",
+        1,
+    ));
+    let reader = pool.reader().unwrap();
+    reader.take_page_reads().unwrap();
+    let updated = reader.resume_watched_inputs("m").unwrap();
+    let delta = reader.take_page_reads().unwrap();
+    assert_eq!(updated[0].stored, 1);
+    assert_eq!(updated, reader.known_watched_inputs("m").unwrap());
+    eprintln!("one unobserved append: {delta} pages versus {pages}");
+    assert!(delta < pages / 2);
 }
 
 #[test]

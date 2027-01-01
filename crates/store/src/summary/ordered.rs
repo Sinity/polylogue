@@ -949,9 +949,13 @@ impl OrderedSummaryDriver<'_> {
                     let appended = published
                         .and_then(|saved| saved.states.last())
                         .is_some_and(|end| end.after == after);
+                    let can_reuse_prefix = published.is_some();
                     let mut timing = cache.take_timing(session_pk);
                     cx.timing_unchanged = appended && events_only;
-                    if !appended && messages_intact {
+                    if !appended && can_reuse_prefix {
+                        if !messages_intact {
+                            timing.messages.before(from);
+                        }
                         timing.resume_messages();
                     } else {
                         timing.resume(appended.then_some(&clocks));
