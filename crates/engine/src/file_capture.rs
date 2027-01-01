@@ -153,6 +153,13 @@ struct Next {
     from: u64,
 }
 
+/// An append can be offered under the previous ID. Only the worker's
+/// sample decides whether it belongs there. A header can also be incomplete.
+pub(crate) enum FileOutcome<T> {
+    Stored(T),
+    Redirect(Option<String>),
+}
+
 pub(crate) struct CapturedFile {
     pub file: FileCapture,
     /// Bytes read from the file, and from the local files it names.
@@ -162,7 +169,7 @@ pub(crate) struct CapturedFile {
     /// The input's newest revision, once the archive answered for any of
     /// the file's bytes.
     pub reached: Option<RevisionPoint>,
-    pub result: Result<(), EngineError>,
+    pub result: Result<FileOutcome<()>, EngineError>,
     /// The answer to the last write.
     reply: Option<CaptureWrite>,
 }
@@ -219,7 +226,7 @@ pub(crate) struct FileWork {
     times: CaptureTimes,
     reached: Option<RevisionPoint>,
     /// How it ended: the last range's write, or what failed.
-    result: Option<Result<CaptureWrite, EngineError>>,
+    result: Option<Result<FileOutcome<CaptureWrite>, EngineError>>,
     /// Who is given what it did; none for a test that runs it itself.
     captured: Option<Box<dyn FnOnce(CapturedFile) + Send>>,
 }
@@ -265,7 +272,8 @@ impl FileWork {
             (None, _) => Err(EngineError::Stopped),
         };
         let (result, reply) = match result {
-            Ok(reply) => (Ok(()), Some(reply)),
+            Ok(FileOutcome::Stored(reply)) => (Ok(FileOutcome::Stored(())), Some(reply)),
+            Ok(FileOutcome::Redirect(id)) => (Ok(FileOutcome::Redirect(id)), None),
             Err(error) => (Err(error), None),
         };
         let mut times = self.times;
@@ -292,7 +300,7 @@ impl FileWork {
         context: &pool::Context,
         hand: &pool::Hand<'_>,
         again: bool,
-    ) -> Result<Option<CaptureWrite>, EngineError> {
+    ) -> Result<Option<FileOutcome<CaptureWrite>>, EngineError> {
         context.archive.stop().check()?;
         let source = match self.source.take() {
             Some(source) => source,
@@ -304,6 +312,19 @@ impl FileWork {
         let write = if self.next.is_some() {
             self.range(context, hand, &source)?
         } else {
+            if let (Named::Provider(id), false) = (self.file.named, self.file.compressed) {
+                // The version opened can be a later one than named the input.
+                let recorded = (id.read)(&mut source.stream()?)?;
+                let machine = &self.file.observation.machine;
+                let named = compressed::rollout_input(recorded, machine, &self.file.path, false);
+                if named.as_ref() != Some(&self.file.input.id) {
+                    if self.file.end_only.is_some() {
+                        source.check()?;
+                        return Ok(Some(FileOutcome::Redirect(named)));
+                    }
+                    return Err(StoreError::SourceChanged("the file names another input").into());
+                }
+            }
             let counted = pool::Work::bytes(self);
             match self.compare_and_place(context, &source)? {
                 Some(last) => Some(last),
@@ -313,7 +334,7 @@ impl FileWork {
             }
         };
         self.source = Some(source);
-        Ok(write)
+        Ok(write.map(FileOutcome::Stored))
     }
 
     /// Finds what the archive holds of the file, and with it where its new
@@ -324,15 +345,6 @@ impl FileWork {
         context: &pool::Context,
         source: &Source,
     ) -> Result<Option<CaptureWrite>, EngineError> {
-        if let (Named::Provider(id), false) = (self.file.named, self.file.compressed) {
-            // The version opened can be a later one than named the input.
-            let recorded = (id.read)(&mut source.stream()?)?;
-            let machine = &self.file.observation.machine;
-            let named = compressed::rollout_input(recorded, machine, &self.file.path, false);
-            if named.as_ref() != Some(&self.file.input.id) {
-                return Err(StoreError::SourceChanged("the file names another input").into());
-            }
-        }
         let container = self.container(source)?;
         let mut chain;
         let archive = &context.archive;
@@ -785,7 +797,10 @@ impl CapturedFile {
         if let Some(reply) = self.reply.take() {
             self.result = reply
                 .answer(&mut self.stored, &mut self.times)
-                .map(|reached| self.reached = Some(reached));
+                .map(|reached| {
+                    self.reached = Some(reached);
+                    FileOutcome::Stored(())
+                });
         }
     }
 }
