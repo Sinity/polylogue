@@ -101,7 +101,7 @@ impl Snapshot {
         let quota = polylogue_store::measure::quota::current_cached(
             reader,
             now,
-            &crate::daemon::measure::quota_limits(),
+            &crate::daemon::measure::embedded_quota_limits(),
             &mut d.status_snapshot.quota.locked(),
         )
         .map_err(text);

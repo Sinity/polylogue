@@ -486,6 +486,14 @@ pub struct DescribedFiles {
     pub withheld: fn(&Path) -> std::io::Result<Option<&'static str>>,
 }
 
+/// Where a parser writes subscription readings. Report events are read
+/// across all origins. Only embedded samples require opening messages.
+#[derive(Clone, Copy)]
+pub enum QuotaSource {
+    Reports,
+    Messages(&'static [QuotaLimit]),
+}
+
 /// One origin's whole declaration: where its files live, how they are
 /// recognized, parsed, resumed and collected.
 pub struct OriginSpec {
@@ -522,10 +530,8 @@ pub struct OriginSpec {
     /// line by line or whole; `None` when the path is not one this origin
     /// parses.
     pub open: fn(&Path) -> Option<Parse>,
-    /// When the tool runs under a subscription quota: the limits it always
-    /// has, whether or not a response reported them (others come with the
-    /// parses its parser stores).
-    pub quota: Option<&'static [QuotaLimit]>,
+    /// The subscription readings this origin supplies, if any.
+    pub quota: Option<QuotaSource>,
     /// The web chat whose conversation pages hold this origin's sessions.
     pub web: Option<WebChat>,
     /// How files beside this origin's export name the assets its messages
@@ -1006,7 +1012,7 @@ const CLAUDE_CODE: OriginSpec = OriginSpec {
     locations: crate::claude_code::LOCATIONS,
     recognize: crate::claude_code::recognize,
     open: crate::claude_code::open,
-    quota: Some(crate::claude_code::QUOTA_LIMITS),
+    quota: Some(QuotaSource::Messages(crate::claude_code::QUOTA_LIMITS)),
     ..LIVE
 };
 
@@ -1078,7 +1084,7 @@ pub static ORIGINS: &[OriginSpec] = &[
         locations: crate::codex::LOCATIONS,
         recognize: crate::codex::recognize,
         open: crate::codex::open,
-        quota: Some(&[]),
+        quota: Some(QuotaSource::Reports),
         ..LIVE
     },
     OriginSpec {
