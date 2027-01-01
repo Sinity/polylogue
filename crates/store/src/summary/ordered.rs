@@ -104,13 +104,16 @@ pub(crate) struct EndStates {
 
 struct SessionEnd {
     version: EndStateVersion,
+    last_message: Option<Vec<u8>>,
     states: Vec<ResumeState>,
     timing: EventData,
 }
 
 impl SessionEnd {
     fn size(&self) -> usize {
-        self.states.iter().map(|s| s.state.len()).sum::<usize>() + self.timing.size()
+        self.states.iter().map(|s| s.state.len()).sum::<usize>()
+            + self.timing.size()
+            + self.last_message.as_ref().map_or(0, Vec::len)
     }
 }
 
@@ -121,13 +124,17 @@ enum EndStateVersion {
 }
 
 impl EndStates {
-    /// Reads only an end state from the publication this snapshot sees.
-    fn before(&self, session_pk: i64, commit: Option<i64>, from: &Key) -> Option<&ResumeState> {
+    fn published(&self, session_pk: i64, commit: Option<i64>) -> Option<&SessionEnd> {
         let saved = self.states.get(&session_pk)?;
         if !commit.is_some_and(|commit| saved.version == EndStateVersion::Published(commit)) {
             return None;
         }
-        saved
+        Some(saved)
+    }
+
+    /// Reads only an end state from the publication this snapshot sees.
+    fn before(&self, session_pk: i64, commit: Option<i64>, from: &Key) -> Option<&ResumeState> {
+        self.published(session_pk, commit)?
             .states
             .iter()
             .filter(|state| state.after < *from)
@@ -146,11 +153,18 @@ impl EndStates {
 
     /// Candidates share the cache bound with published states. Other folds
     /// can evict a candidate before its write commits.
-    fn put(&mut self, session_pk: i64, states: Vec<ResumeState>, timing: EventData) -> u64 {
+    fn put(
+        &mut self,
+        session_pk: i64,
+        states: Vec<ResumeState>,
+        timing: EventData,
+        last_message: Option<Vec<u8>>,
+    ) -> u64 {
         self.next_candidate += 1;
         let candidate = self.next_candidate;
         let saved = SessionEnd {
             version: EndStateVersion::Candidate(candidate),
+            last_message,
             states,
             timing,
         };
@@ -499,7 +513,9 @@ fn read_state(bytes: &[u8]) -> Result<States> {
     }
 }
 
-struct RunInput {
+struct RunInput<'a> {
+    from: &'a Key,
+    resume_at: Option<i64>,
     states: States,
     after: Key,
     rows: u64,
@@ -546,10 +562,19 @@ impl std::fmt::Display for RunStart {
     }
 }
 
+/// How the session's message rows compare with the last publication.
+/// Appended carries the previous last message order, excluding ties.
+pub(super) enum MessageChange {
+    Replay,
+    Unchanged,
+    Appended(Vec<u8>),
+}
+
 /// What a run folded: from where, every fold's output and the states to
 /// keep.
 pub(crate) struct OrderedSummaryRun {
     pub(super) transcript: Option<lines::Lines>,
+    pub(super) messages: MessageChange,
     /// The state the run started from stands after this row; the run read
     /// every row after it.
     pub after: Key,
@@ -615,6 +640,8 @@ impl OrderedSummaryDriver<'_> {
             // clock. Another rejection therefore strictly lowers the clock
             // bound and rules out at least the state we just tried.
             let initial = RunInput {
+                from,
+                resume_at,
                 states,
                 after,
                 rows,
@@ -673,10 +700,12 @@ impl OrderedSummaryDriver<'_> {
     fn run_ordered_summaries(
         &self,
         session_pk: i64,
-        initial: RunInput,
+        initial: RunInput<'_>,
         unpublished: Option<&str>,
     ) -> Result<std::result::Result<OrderedSummaryRun, (&'static str, i64)>> {
         let RunInput {
+            from,
+            resume_at,
             mut states,
             after,
             mut rows,
@@ -859,19 +888,46 @@ impl OrderedSummaryDriver<'_> {
             cx: &cx,
             out: &mut output,
         })?;
-        let end = end.map(|(cache, candidates)| {
-            polylogue_model::LockExt::locked(cache).put(
+        let (end, messages) = if let Some((cache, candidates)) = end {
+            // Changes to a message, including withdrawal or a duplicate
+            // mark, reach its old key. Only a strictly later change can
+            // leave the entire published prefix alone. The bound belongs
+            // to a publication, never a partial checkpoint.
+            let last_message = self
+                .conn
+                .prepare_cached(
+                    "SELECT session_order FROM message WHERE session_pk=?1
+                     ORDER BY session_order DESC LIMIT 1",
+                )?
+                .query_row([session_pk], |row| row.get::<_, Vec<u8>>(0))
+                .optional()?;
+            let mut cache = polylogue_model::LockExt::locked(cache);
+            let prior = cache
+                .published(session_pk, resume_at)
+                .and_then(|saved| saved.last_message.as_deref())
+                .filter(|old| *old < from.order());
+            let messages = match (prior, last_message.as_deref()) {
+                (Some(old), Some(new)) if old == new => MessageChange::Unchanged,
+                (Some(old), Some(new)) if old < new => MessageChange::Appended(old.to_vec()),
+                _ => MessageChange::Replay,
+            };
+            let id = cache.put(
                 session_pk,
                 candidates,
                 cx.timing.take().unwrap_or_default(),
-            )
-        });
+                last_message,
+            );
+            (Some(id), messages)
+        } else {
+            (None, MessageChange::Replay)
+        };
         let transcript = reader
             .transcript
             .map(|lines| lines.finish(self.conn))
             .transpose()?
             .flatten();
         Ok(Ok(OrderedSummaryRun {
+            messages,
             transcript,
             after,
             output,

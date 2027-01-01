@@ -75,7 +75,7 @@ enum Kind {
     Ordered,
     /// Computed from the ordered summaries and the session's records, every
     /// time the ordered summaries run.
-    AfterOrdered(fn(&Connection, i64, &mut Output) -> Result<()>),
+    AfterOrdered(fn(&Connection, i64, &mut Output, &ordered::MessageChange) -> Result<()>),
 }
 
 /// Rule versions stay readable; no summary reads the price catalog (costs
@@ -1117,7 +1117,12 @@ impl Fold {
         output.lineage = lineage;
         for summary in ALL.iter() {
             if let Kind::AfterOrdered(compute) = summary.kind {
-                compute(snapshot, pk, &mut output)?;
+                let messages = if stamps.contains(&summary.name) {
+                    &ordered::MessageChange::Replay
+                } else {
+                    &run.messages
+                };
+                compute(snapshot, pk, &mut output, messages)?;
             }
         }
         if run.read >= ordered::EVERY {

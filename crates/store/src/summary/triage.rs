@@ -13,7 +13,7 @@ use rusqlite::{Connection, params};
 pub(super) const SUMMARY: Summary = Summary {
     name: "triage",
     version: super::Version::Rules(1),
-    kind: Kind::AfterOrdered(|conn, pk, out| {
+    kind: Kind::AfterOrdered(|conn, pk, out, _| {
         out.triage = Some(facts(conn, pk)?);
         Ok(())
     }),
