@@ -7,6 +7,20 @@ fn session(id: &str, kind: SessionKind) -> Session {
 }
 
 fn all(reader: &Reader<'_>, selection: &str, options: &str) -> (Vec<Value>, Summary) {
+    use crate::measure::{Page, Paging};
+    in_population(reader, selection, |scope| {
+        let rows = Paging::Facets
+            .project(reader, scope, Page::default(), options)?
+            .rows;
+        Ok((rows, summary(reader)?))
+    })
+}
+
+fn in_population<T>(
+    reader: &Reader<'_>,
+    selection: &str,
+    run: impl FnOnce(&crate::measure::Selection<'_>) -> crate::Result<T>,
+) -> T {
     use crate::measure::{Access, Grain, Page, Paging};
     let opts = crate::fixture::options::query_options(
         "2026-10-07T10:00:00Z",
@@ -27,10 +41,7 @@ fn all(reader: &Reader<'_>, selection: &str, options: &str) -> (Vec<Value>, Summ
                 Grain::Sessions,
                 Access::Page(Paging::Facets),
                 page,
-                |scope| {
-                    let rows = Paging::Facets.project(reader, scope, page, options)?.rows;
-                    Ok::<_, crate::StoreError>((rows, summary(reader)?))
-                },
+                run,
             )
         })
         .unwrap()
@@ -359,7 +370,23 @@ fn a_physical_selection_keeps_children_separate_from_their_logical_root() {
         let (rows, steps) = crate::fixture::steps(reader.conn().unwrap(), |_| {
             all(&reader, &selection, "basic").0
         });
-        eprintln!("{kind} basic facets {steps} VM steps");
+        in_population(&reader, &selection, |_| {
+            let sql = format!("{} ORDER BY family,value", query("basic")?);
+            // Keep ancestry shared in both plans. Only change how often
+            // the two membership tables are consulted.
+            let inline = sql.replace("members AS MATERIALIZED", "members AS NOT MATERIALIZED");
+            let run = |sql: &str| {
+                crate::fixture::steps(reader.conn().unwrap(), |_| reader.query(sql, &[]).unwrap())
+            };
+            let (before, per_value) = run(&inline);
+            let (after, per_session) = run(&sql);
+            eprintln!(
+                "{kind} basic facets {steps} VM steps, membership per value {per_value}, per session {per_session}"
+            );
+            assert_eq!(before, after);
+            assert!(per_session < per_value, "{per_session} vs {per_value}");
+            Ok(())
+        });
         let mut separate = 0;
         for family in BASIC {
             let (single, narrow) = crate::fixture::steps(reader.conn().unwrap(), |_| {
