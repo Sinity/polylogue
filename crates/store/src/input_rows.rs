@@ -363,7 +363,7 @@ pub(crate) fn observation_key(id: &str) -> Result<(i64, &str)> {
         .filter(|(number, _)| number.len() == 16)
         .ok_or_else(|| StoreError::stored_data("invalid observation ID"))?;
     let number = i64::from_str_radix(number, 16)
-        .map_err(|_| StoreError::stored_data("invalid observation number"))?;
+        .map_err(|error| StoreError::stored_data(format!("invalid observation number: {error}")))?;
     Ok((number, input))
 }
 

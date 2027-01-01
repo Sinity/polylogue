@@ -286,8 +286,8 @@ first=$(polylogue --archive ./archive --json "$query" --page-size 1)
 printf '%s\n' "$first" | jq '.value.reply | {count, count_exact, offset, rows, references}'
 
 cursor=$(printf '%s\n' "$first" | jq -er '.value.reply.next')
-polylogue --archive ./archive --json "$query" --page-size 1 --cursor "$cursor" |
-  jq '.value.reply | {offset, rows, references}'
+second=$(polylogue --archive ./archive --json "$query" --page-size 1 --cursor "$cursor")
+printf '%s\n' "$second" | jq '.value.reply | {offset, rows, references}'
 ```
 
 The first page shows the call that exited with 101. The second shows the

@@ -399,9 +399,11 @@ fn checking_a_tail_skips_blob_lookups_for_old_extents() {
     let bytes: Vec<_> = (0..count).flat_map(piece).collect();
     w.add_group(
         bytes
-            .chunks_exact(PIECE)
+            .as_chunks::<PIECE>()
+            .0
+            .iter()
             .enumerate()
-            .map(|(i, part)| ((i * PIECE) as u64, PIECE as u64, 0, part)),
+            .map(|(i, part)| ((i * PIECE) as u64, PIECE as u64, 0, part.as_slice())),
     );
     let measure = |start| {
         let conn = extents::open(&w.catalog()).unwrap();
