@@ -194,11 +194,16 @@ pub(crate) fn ranked_texts(
         Some(texts) => format!("{texts} s CROSS JOIN output.{table} f ON f.rowid=s.text_id"),
         None => format!("output.{table} f"),
     };
+    // Only the unfiltered top texts can discard a score before expansion.
+    // The limit already includes the next rank needed to prove the page.
+    let prefix = limit
+        .filter(|_| texts.is_none() && check.is_empty())
+        .unwrap_or("-1");
     let limit = limit.map_or_else(String::new, |limit| {
         format!(" ORDER BY rank,text_id LIMIT {limit}")
     });
     format!(
-        "SELECT f.rowid AS text_id,pl_bm25(f.{table},{expression},t.entries,t.tokens) AS rank \
+        "SELECT f.rowid AS text_id,pl_bm25(f.{table},{expression},t.entries,t.tokens,{prefix}) AS rank \
          FROM output.search_file t CROSS JOIN {source} \
          WHERE f.{table} MATCH {expression}{check}{limit}"
     )

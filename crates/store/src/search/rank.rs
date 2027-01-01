@@ -107,6 +107,17 @@ struct Bm25Statistics {
     idf: Vec<f64>,
     average: f64,
     frequency: Vec<f64>,
+    prefix: Option<Prefix>,
+}
+
+/// For one phrase, its contribution decreases with document length.
+/// Even a zero-length text matching once cannot beat this ceiling.
+/// Once the prefix is full of strictly better hits, further single
+/// matches cannot supply either a row or the boundary score.
+struct Prefix {
+    ceiling: f64,
+    remaining: i64,
+    last: i64,
 }
 
 unsafe extern "C" fn drop_prepared(data: *mut c_void) {
@@ -135,7 +146,7 @@ unsafe fn fail_from(ctx: *mut ffi::sqlite3_context, code: c_int, message: &CStr)
     }
 }
 
-/// `pl_bm25(table, expression, entries, tokens)`. A scoped search probes
+/// `pl_bm25(table, expression, entries, tokens, prefix)`. A scoped search probes
 /// rowids one by one. FTS5 clears its cursor data on each probe, so keep
 /// phrase weights on the bound expression for this statement instead.
 unsafe extern "C" fn bm25(
@@ -158,8 +169,8 @@ unsafe extern "C" fn bm25(
         ) else {
             return fail(ctx, c"FTS5 lacks a function pl_bm25 needs");
         };
-        if count != 3 {
-            return fail(ctx, c"pl_bm25 needs the expression and live totals");
+        if count != 4 {
+            return fail(ctx, c"pl_bm25 needs the expression, live totals and prefix");
         }
         let cached = ffi::sqlite3_get_auxdata(ctx, 1).cast::<Bm25Statistics>();
         let mut fresh = None;
@@ -179,10 +190,21 @@ unsafe extern "C" fn bm25(
                 }
                 weights.push(idf(rows, hits));
             }
+            let average = tokens as f64 / rows as f64;
+            let remaining = ffi::sqlite3_value_int64(*values.add(3));
+            let prefix = match weights.as_slice() {
+                [weight] if remaining > 0 => Some(Prefix {
+                    ceiling: contribution(*weight, 1.0, 0.0, average),
+                    remaining,
+                    last: i64::MIN,
+                }),
+                _ => None,
+            };
             fresh.insert(Bm25Statistics {
+                prefix,
                 frequency: vec![0.0; weights.len()],
                 idf: weights,
-                average: tokens as f64 / rows as f64,
+                average,
             })
         };
         prepared.frequency.fill(0.0);
@@ -191,14 +213,23 @@ unsafe extern "C" fn bm25(
         if code != ffi::SQLITE_OK {
             return fail_from(ctx, code, c"pl_bm25 could not read the row's matches");
         }
-        for i in 0..instances {
-            let (mut phrase, mut column, mut offset) = (0, 0, 0);
-            let code = inst(fts, i, &mut phrase, &mut column, &mut offset);
-            if code != ffi::SQLITE_OK {
-                return fail_from(ctx, code, c"pl_bm25 could not read the row's matches");
+        if let [frequency] = prepared.frequency.as_mut_slice() {
+            if instances == 1 && prepared.prefix.as_ref().is_some_and(|p| p.remaining == 0) {
+                // SQL discards this row before it can expose a rank.
+                ffi::sqlite3_result_double(ctx, 0.0);
+                return;
             }
-            if let Some(frequency) = prepared.frequency.get_mut(phrase as usize) {
-                *frequency += 1.0;
+            *frequency = f64::from(instances);
+        } else {
+            for i in 0..instances {
+                let (mut phrase, mut column, mut offset) = (0, 0, 0);
+                let code = inst(fts, i, &mut phrase, &mut column, &mut offset);
+                if code != ffi::SQLITE_OK {
+                    return fail_from(ctx, code, c"pl_bm25 could not read the row's matches");
+                }
+                if let Some(frequency) = prepared.frequency.get_mut(phrase as usize) {
+                    *frequency += 1.0;
+                }
             }
         }
         let mut length = 0;
@@ -210,6 +241,18 @@ unsafe extern "C" fn bm25(
         let mut score = 0.0;
         for (idf, frequency) in prepared.idf.iter().zip(&prepared.frequency) {
             score += contribution(*idf, *frequency, d, prepared.average);
+        }
+        if let Some(prefix) = &mut prepared.prefix
+            && prefix.remaining > 0
+            && score > prefix.ceiling
+            && let Some(rowid) = api.xRowid
+        {
+            // Re-evaluating an expression must never count one text twice.
+            let id = rowid(fts);
+            if id > prefix.last {
+                prefix.last = id;
+                prefix.remaining -= 1;
+            }
         }
         ffi::sqlite3_result_double(ctx, -score);
         if let Some(fresh) = fresh {
