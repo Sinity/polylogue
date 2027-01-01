@@ -272,26 +272,36 @@ An explicit list of native references supplies its own order and count. Each occ
 
 ## Replies
 
-Every surface returns the shared typed reply: `outcome`, a `value` on success or `error` on failure, and the request and continuation fields. The query document inside `value` has this shape:
+For a CLI listing, check `outcome` first. A failed request has an `error`.
+On success, `value.kind` is `listing` and **`value.reply` holds the page**.
+The outer `shown` counts rows on this page. The total can be unknown or
+a lower bound. Check `count_exact` before using it as a denominator.
 
-```json
-{
-  "unit": "sessions", "shape": "rows",
-  "columns": [{"name": "id", "kind": "text", "reference": "session"}],
-  "rows": [], "count": 3, "offset": 0, "previous": null, "next": null, "ranked": true,
-  "result": null,
-  "definitions": [], "read_as": "…", "why": null,
-  "notes": [], "missing": [],
-  "unknown": {"similar": 0, "cost": 2, "unparsed_inputs": 0},
-  "read_position": {"index_instance": "…", "index": 1234, "inputs": 87, "authored": 12, "queries": 40, "cursor": "…"},
-  "resolved": {
-    "query": "query:9f2c…", "run": "run:…",
-    "registration": {"question": "query:9f2c…", "registered_by": null},
-    "context": {"ran_at": "…Z", "clock": {"now": "…Z", "zone": "Europe/Lisbon", "day_start_minutes": 240}}
-  },
-  "positions": null
-}
+Try paging through the two failures in [Morrow](../README.md#a-tour-on-the-morrow-archive).
+Run this in the demo directory with its daemon running and `jq` available.
+
+```sh
+query='tool_calls where outcome:error'
+first=$(polylogue --archive ./archive --json "$query" --page-size 1)
+printf '%s\n' "$first" | jq '.value.reply | {count, count_exact, offset, rows, references}'
+
+cursor=$(printf '%s\n' "$first" | jq -er '.value.reply.next')
+polylogue --archive ./archive --json "$query" --page-size 1 --cursor "$cursor" |
+  jq '.value.reply | {offset, rows, references}'
 ```
+
+The first page shows the call that exited with 101. The second shows the
+one that exited with 1. Both belong to the same selection of two calls.
+Keep the query unchanged when passing a cursor.
+
+| Inside `value.reply` | How to use it |
+| --- | --- |
+| `unit`, `shape`, `columns`, `rows` | Read the column declarations even when the page is empty. A measure carries `measure` and `data` instead. |
+| `references` | When present, `references[i]` identifies `rows[i]` on this page. A tool call gives a [block you can trace](reading.md#trace). Groups can have no native reference. |
+| `count`, `count_exact` | A null count means unknown. A count with `count_exact: false` is a lower bound. |
+| `offset`, `previous`, `next` | The number of rows before the page and the cursors for moving backward and forward. For [MCP](agents.md#next-calls), use the runnable calls in the outer `next` array. |
+| `resolved`, `read_position` | Identify the query, run, time bounds and archive snapshot behind the answer. |
+| `notes`, `incomplete` | Check the limits of the evidence before treating an absence as a finding. |
 
 - `read_position.cursor` is the [change feed](operations.md#the-change-feed) position of the same snapshot as the numeric fields. Use it with `feed where after:POSITION` or `dev feed --after POSITION` to see later changes. It includes the authored commit identity when that counter is nonzero. A plain read position with a nonzero authored counter cannot establish the same history, so it replays the authored side.
 - The document carries no outcome of its own: the reply's outcome ([terminal.md](terminal.md#output)) says `ok`, `empty` or `degraded`, and a measurement is the document with `measure` and `data` in place of the row fields. Errors are `{"outcome":"error","error":{…}}`. `positions` is filled only for cross-system replies ([primary-mode.md](primary-mode.md#cross-system-queries)).
