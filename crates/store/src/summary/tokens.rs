@@ -49,18 +49,25 @@ pub(crate) type Rows = Vec<Vec<Value>>;
 /// each with its whole `attrs_json`, which in a long session writes megabytes
 /// of temporary file for every line added to it.
 pub(super) fn rows_sql() -> String {
-    groups(false)
+    groups(Input::All)
 }
 
-fn groups(append: bool) -> String {
+enum Input {
+    All,
+    Through,
+    Append,
+    Tail(usize),
+}
+
+fn groups(input: Input) -> String {
     let band = PROMPT_BANDS.iter().rev().fold(String::new(), |sql, band| {
         format!("{sql} WHEN prompt > {band} THEN {band}")
     });
     let key = KEY.join(", ");
-    let suffix = if append {
-        "AND m.session_order > ?2"
-    } else {
-        ""
+    let suffix = match input {
+        Input::All => "",
+        Input::Through => "AND m.session_order <= ?2",
+        Input::Append | Input::Tail(_) => "AND m.session_order > ?2",
     };
     let mut sql = format!(
         "WITH response AS MATERIALIZED (SELECT CASE WHEN {boundary} THEN 2
@@ -85,15 +92,25 @@ fn groups(append: bool) -> String {
               priced AS (SELECT *, CASE{band} ELSE 0 END AS prompt_band FROM response) ",
         boundary = session_sql::response_boundary_unknown("m"),
     );
-    if append {
+    if matches!(input, Input::Append | Input::Tail(_)) {
         // Put each old group before its new responses. SQL sum preserves
         // NULL for unreported fields and detects integer overflow, including
         // a charge crossing the limit before a later refund.
         let columns = SUMS.join(", ");
         let sums = SUMS.map(|column| format!("sum({column})")).join(", ");
+        let prior = match input {
+            Input::Tail(0) => "session_tokens WHERE 0",
+            Input::Tail(n) => {
+                let row = format!("({})", vec!["?"; COLUMNS].join(","));
+                let values = vec![row; n].join(",");
+                sql.push_str(&format!(", prior({key},{columns}) AS (VALUES {values}) "));
+                "prior"
+            }
+            _ => "session_tokens WHERE session_pk=?1",
+        };
         sql.push_str(&format!(
             "SELECT {key}, {sums} FROM (
-             SELECT {key}, {columns} FROM session_tokens WHERE session_pk=?1
+             SELECT {key}, {columns} FROM {prior}
              UNION ALL
              SELECT {key}, 1, input, output, cache_read, cache_write, reasoning,
                     cache_write_long, provider_cost_nusd, provider_cost_nusd IS NOT NULL FROM priced
@@ -119,18 +136,64 @@ fn read(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> Result<Row
         .collect::<rusqlite::Result<_>>()?)
 }
 
+/// Keep only a few price groups at the same cut as the command runs.
+/// Bind their original SQLite values, preserving absent fields and exact
+/// integer charges. A highly varied session uses the ordinary full query.
+pub(super) struct Prefix(Rows);
+
+impl Prefix {
+    pub(super) fn read(conn: &Connection, pk: i64, through: &[u8]) -> Result<Option<Self>> {
+        let sql = groups(Input::Through) + " LIMIT 33";
+        let rows = read(conn, &sql, rusqlite::params![pk, through])?;
+        Ok((rows.len() <= 32).then_some(Self(rows)))
+    }
+
+    pub(super) fn size(&self) -> usize {
+        self.0.capacity() * size_of::<Vec<Value>>()
+            + self
+                .0
+                .iter()
+                .map(|row| {
+                    row.capacity() * size_of::<Value>()
+                        + row
+                            .iter()
+                            .map(|v| match v {
+                                Value::Text(s) => s.capacity(),
+                                Value::Blob(b) => b.capacity(),
+                                _ => 0,
+                            })
+                            .sum::<usize>()
+                })
+                .sum::<usize>()
+    }
+
+    pub(super) fn finish(&self, conn: &Connection, pk: i64, through: &[u8]) -> Result<Rows> {
+        let args = [&pk as &dyn rusqlite::ToSql, &through]
+            .into_iter()
+            .chain(self.0.iter().flatten().map(|v| v as &dyn rusqlite::ToSql));
+        read(
+            conn,
+            &groups(Input::Tail(self.0.len())),
+            params_from_iter(args),
+        )
+    }
+}
+
 fn compute(
     conn: &Connection,
     session_pk: i64,
     out: &mut Output,
     messages: &MessageChange,
 ) -> Result<()> {
+    if out.tokens.is_some() {
+        return Ok(());
+    }
     out.tokens = match messages {
         MessageChange::Unchanged => None,
         MessageChange::Replay => Some(read(conn, &rows_sql(), [session_pk])?),
         MessageChange::Appended { after, .. } => Some(read(
             conn,
-            &groups(true),
+            &groups(Input::Append),
             rusqlite::params![session_pk, after],
         )?),
     };

@@ -18,6 +18,7 @@ pub(crate) use polylogue_model::session_order::Key;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::cell::RefCell;
+use std::sync::Arc;
 
 /// Rows the fold runs of this process read: what a test counts to show a
 /// summary's cost follows the change.
@@ -181,13 +182,66 @@ pub(crate) struct EndStates {
     bytes: usize,
 }
 
+pub(super) struct MessagePrefix {
+    pub(super) through: Vec<u8>,
+    pub(super) commands: Option<super::triage::Prefix>,
+    tokens: Option<super::tokens::Prefix>,
+}
+
+impl MessagePrefix {
+    fn size(&self) -> usize {
+        self.through.capacity()
+            + self
+                .commands
+                .as_ref()
+                .map_or(0, super::triage::Prefix::size)
+            + self.tokens.as_ref().map_or(0, super::tokens::Prefix::size)
+    }
+
+    fn precedes(&self, dirty: &[u8]) -> bool {
+        self.through.as_slice() < dirty
+    }
+}
+
+/// A strict cut excludes every message tied at the dirty order. The
+/// ordinary query still owns short sessions and unrestricted replays.
+pub(super) fn recent(
+    conn: &Connection,
+    pk: i64,
+    dirty: &[u8],
+    prior: Option<Arc<MessagePrefix>>,
+) -> Result<Option<Arc<MessagePrefix>>> {
+    let boundary = |offset: i64| {
+        conn.prepare_cached(
+        "SELECT session_order FROM message WHERE session_pk=?1 ORDER BY session_order DESC LIMIT 1 OFFSET ?2"
+    )?.query_row(params![pk,offset], |r| r.get::<_,Vec<u8>>(0)).optional()
+    };
+    let prefix = match prior {
+        Some(p) if p.precedes(dirty) && boundary(512)?.is_none_or(|old| old <= p.through) => p,
+        _ => {
+            let Some(through) = boundary(64)? else {
+                return Ok(None);
+            };
+            if through.as_slice() >= dirty {
+                return Ok(None);
+            }
+            Arc::new(MessagePrefix {
+                commands: super::triage::Prefix::read(conn, pk, &through)?,
+                tokens: super::tokens::Prefix::read(conn, pk, &through)?,
+                through,
+            })
+        }
+    };
+    Ok(Some(prefix))
+}
+
 struct SessionEnd {
     version: EndStateVersion,
     last_message: Option<Vec<u8>>,
     process_bound: Key,
     states: Vec<ResumeState>,
     timing: ReplayData,
-    commands: Option<super::triage::Prefix>,
+    prefix: Option<Arc<MessagePrefix>>,
 }
 
 impl SessionEnd {
@@ -201,10 +255,7 @@ impl SessionEnd {
         self.states.iter().map(|s| s.state.len()).sum::<usize>()
             + self.process_bound.0.capacity()
             + self.timing.size()
-            + self
-                .commands
-                .as_ref()
-                .map_or(0, super::triage::Prefix::size)
+            + self.prefix.as_ref().map_or(0, |p| p.size())
             + self.last_message.as_ref().map_or(0, Vec::len)
     }
 }
@@ -253,7 +304,7 @@ impl EndStates {
         states: Vec<ResumeState>,
         timing: ReplayData,
         last_message: Option<Vec<u8>>,
-        commands: Option<super::triage::Prefix>,
+        prefix: Option<Arc<MessagePrefix>>,
         process_bound: Key,
     ) -> u64 {
         self.next_candidate += 1;
@@ -262,7 +313,7 @@ impl EndStates {
             version: EndStateVersion::Candidate(candidate),
             last_message,
             process_bound,
-            commands,
+            prefix,
             states,
             timing,
         };
@@ -1072,9 +1123,9 @@ impl OrderedSummaryDriver<'_> {
                 .live
                 .process_bound(saved.map_or(&after, |s| std::cmp::min(&s.process_bound, &after)));
             // Even a full replay can have a previously published end.
-            // Never carry its old command prefix into the new publication.
-            let mut commands = saved
-                .and_then(|s| s.commands.as_ref())
+            // Never carry its old message prefix into the new publication.
+            let mut prefix = saved
+                .and_then(|s| s.prefix.as_ref())
                 .filter(|prefix| !from.is_start() && prefix.precedes(from.order()))
                 .cloned();
             let messages = match (prior, last_message.as_deref()) {
@@ -1087,11 +1138,14 @@ impl OrderedSummaryDriver<'_> {
             };
             drop(locked);
             if matches!(messages, MessageChange::Replay) && !from.is_start() {
-                let recent =
-                    super::triage::recent(self.conn, session_pk, from.order(), commands.take())?;
-                if let Some((prefix, facts)) = recent {
-                    output.triage = Some(facts);
-                    commands = Some(prefix);
+                prefix = recent(self.conn, session_pk, from.order(), prefix)?;
+                if let Some(p) = &prefix {
+                    if let Some(commands) = &p.commands {
+                        output.triage = commands.finish(self.conn, session_pk, &p.through)?;
+                    }
+                    if let Some(tokens) = &p.tokens {
+                        output.tokens = Some(tokens.finish(self.conn, session_pk, &p.through)?);
+                    }
                 }
             }
             let id = polylogue_model::LockExt::locked(cache).put(
@@ -1099,7 +1153,7 @@ impl OrderedSummaryDriver<'_> {
                 candidates,
                 cx.timing.take().unwrap_or_default(),
                 last_message,
-                commands,
+                prefix,
                 process_bound,
             );
             (Some(id), messages, processes_intact)

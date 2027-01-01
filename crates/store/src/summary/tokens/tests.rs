@@ -368,9 +368,19 @@ fn an_append_groups_new_responses_with_their_exact_prior_totals() {
     let (expected, full) =
         crate::fixture::steps(&db, |_| super::read(&db, &super::rows_sql(), [pk]).unwrap());
     let (added, fast) = crate::fixture::steps(&db, |_| {
-        super::read(&db, &super::groups(true), rusqlite::params![pk, after]).unwrap()
+        super::read(
+            &db,
+            &super::groups(super::Input::Append),
+            rusqlite::params![pk, after],
+        )
+        .unwrap()
     });
     assert_eq!(added, expected);
+    let prefix = super::Prefix::read(&db, pk, &after).unwrap().unwrap();
+    let (tail, replay) = crate::fixture::steps(&db, |_| prefix.finish(&db, pk, &after).unwrap());
+    assert_eq!(tail, expected);
+    eprintln!("token groups after late change {full} -> {replay} VM steps");
+    assert!(replay * 10 < full);
     eprintln!("token groups after append {full} -> {fast} VM steps");
     assert!(fast * 10 < full);
     pause.release();
@@ -404,9 +414,26 @@ fn an_append_groups_new_responses_with_their_exact_prior_totals() {
         [i64::MAX, CHANGE + 1],
     )
     .unwrap();
+    // A cut before any priced message must not import published rows.
+    let empty = super::Prefix::read(&tx, pk, &[]).unwrap().unwrap();
+    assert!(empty.0.is_empty());
+    assert!(
+        empty
+            .finish(&tx, pk, &[])
+            .unwrap_err()
+            .to_string()
+            .contains("integer overflow")
+    );
+    let prefix = super::Prefix::read(&tx, pk, &after).unwrap().unwrap();
     for error in [
+        prefix.finish(&tx, pk, &after).unwrap_err(),
         super::read(&tx, &super::rows_sql(), [pk]).unwrap_err(),
-        super::read(&tx, &super::groups(true), rusqlite::params![pk, after]).unwrap_err(),
+        super::read(
+            &tx,
+            &super::groups(super::Input::Append),
+            rusqlite::params![pk, after],
+        )
+        .unwrap_err(),
     ] {
         assert!(error.to_string().contains("integer overflow"), "{error}");
     }

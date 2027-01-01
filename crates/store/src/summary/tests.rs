@@ -2411,10 +2411,18 @@ fn triage_uses_one_command_history_for_open_and_longest_failures() {
         conn.query_row("SELECT session_order FROM message WHERE session_pk=?1 ORDER BY session_order DESC LIMIT 1 OFFSET ?2",rusqlite::params![pk,at],|r|r.get::<_,Vec<u8>>(0)).unwrap()
     };
     let dirty = order(8);
-    let (mut prefix, initial) = super::triage::recent(&conn, pk, &dirty, None)
+    let mut prefix = super::ordered::recent(&conn, pk, &dirty, None)
         .unwrap()
         .unwrap();
-    assert_eq!(initial.0, before);
+    let finish = |p: &super::ordered::MessagePrefix| {
+        p.commands
+            .as_ref()
+            .unwrap()
+            .finish(&conn, pk, &p.through)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(finish(&prefix).0, before);
     let original: (String, i64) = conn
         .query_row(
             "SELECT result_message_id,result_position FROM tool_call WHERE call_id='t510'",
@@ -2433,9 +2441,11 @@ fn triage_uses_one_command_history_for_open_and_longest_failures() {
             .unwrap();
         assert_eq!(n, 1);
         let ((next, actual), steps) = crate::fixture::steps(&conn, |_| {
-            super::triage::recent(&conn, pk, &dirty, Some(prefix))
+            let next = super::ordered::recent(&conn, pk, &dirty, Some(prefix))
                 .unwrap()
-                .unwrap()
+                .unwrap();
+            let facts = finish(&next);
+            (next, facts)
         });
         let oracle = super::triage::facts(&conn, pk).unwrap();
         assert_eq!(actual.0, oracle.0);
@@ -2445,7 +2455,7 @@ fn triage_uses_one_command_history_for_open_and_longest_failures() {
         prefix = next;
     }
     assert!(
-        super::triage::recent(&conn, pk, &order(64), Some(prefix))
+        super::ordered::recent(&conn, pk, &order(64), Some(prefix))
             .unwrap()
             .is_none()
     );
