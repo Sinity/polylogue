@@ -38,6 +38,9 @@ pub struct Inspected<'a> {
     conn: Option<Connection>,
     /// How many of the file's steps it has; 0 for a new file.
     version: u32,
+    /// Optional query index for the archive writer to install after all
+    /// files pass inspection. Never needed by a verifier or a pack reader.
+    pub(crate) missing_index: Option<&'static str>,
 }
 
 /// Reads the file at `path`. `listed` says that `archive.json` names it: such
@@ -57,11 +60,13 @@ pub fn inspect<'a>(
              put archive/ back from the backup it was taken with"
         ))
     };
+    let index = (file.schema == crate::source::ArchiveSchema::Inputs).then_some(LONG_EXTENT);
     let new = |conn| Inspected {
         file,
         path: path.to_path_buf(),
         conn,
         version: 0,
+        missing_index: index,
     };
     if !path.try_exists()? {
         return if listed {
@@ -93,6 +98,8 @@ pub fn inspect<'a>(
             current: file.version(),
         });
     }
+    let missing_index =
+        index.filter(|_| !stored.iter().any(|(_, name, _)| name == "extent_long_end"));
     let difference = layout_difference(file, version, stored)?;
     if !difference.is_empty() {
         return Err(StoreError::SchemaDiffers {
@@ -109,6 +116,7 @@ pub fn inspect<'a>(
         path: path.to_path_buf(),
         conn: Some(conn),
         version,
+        missing_index,
     })
 }
 

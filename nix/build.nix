@@ -68,7 +68,7 @@ let
       cargoBuildCommand = "cargoWithProfile rustc";
       cargoBuildExtraArgs = "--bin polylogue -- -C link-arg=-Wl,--build-id=sha1";
       postInstall = ''
-        install -Dm444 ${schema}/long_extent.sql "$out/share/polylogue/long_extent.sql"
+        install -Dm444 ${schema}/long_extent.sql "$out/share/polylogue/install/long_extent.sql"
         install -Dm444 ${formats} "$out/share/polylogue/formats.json"
       '';
       separateDebugInfo = true;

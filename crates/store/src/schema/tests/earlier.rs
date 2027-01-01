@@ -302,10 +302,15 @@ fn assert_same_as_uninterrupted(paths: &crate::paths::HomePaths) {
         for file in ARCHIVE_FILES {
             let conn = Connection::open(file.schema.path(paths)).unwrap();
             assert_eq!(user_version(&conn, "main").unwrap(), file.version());
-            assert_eq!(
-                schema_rows(&conn, "main").unwrap(),
-                declared_rows(file.steps).unwrap()
-            );
+            assert_eq!(schema_rows(&conn, "main").unwrap(), {
+                let expected = laid_out(file.steps).unwrap();
+                if file.schema == INPUTS.schema {
+                    expected
+                        .execute_batch(include_str!("../long_extent.sql"))
+                        .unwrap();
+                }
+                schema_rows(&expected, "main").unwrap()
+            });
             assert_eq!(lines(&conn, "PRAGMA integrity_check"), ["ok"]);
             assert!(lines(&conn, "PRAGMA foreign_key_check").is_empty());
             conn.execute(
