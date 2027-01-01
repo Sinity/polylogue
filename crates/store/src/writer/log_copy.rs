@@ -126,7 +126,9 @@ fn run(conn: &Connection, started: &Receiver<bool>, queue: &WriterQueue) {
         match copy(conn, wait).and_then(|copied| sync(conn).map(|()| copied)) {
             Ok(copied) => {
                 #[cfg(test)]
-                crate::fault::check("index.log_copy", "synced").unwrap();
+                if copied.whole() {
+                    crate::fault::check("index.log_copy", "whole").unwrap();
+                }
                 done.copied = Some(copied);
             }
             // A failed copy loses nothing: the log stays for the next one.
