@@ -887,6 +887,32 @@ fn store_waited(w: &TestArchive, name: &str) -> Receiver<Vec<crate::Result<Commi
 }
 
 #[test]
+fn a_summary_committed_after_the_last_batch_starts_its_own_log_copy() {
+    let w = archive_with_log_limit(4096, Duration::from_secs(60));
+    w.writer.index_filled();
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    let summary = w.writer.sender().pause_summary_for_test();
+    for answer in store_waited(&w, "standalone").recv().unwrap() {
+        answer.unwrap();
+    }
+    summary.wait().unwrap();
+
+    // Let the parse batch's own copy and truncation finish. There is
+    // no later batch to request a copy on the summary's behalf.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while log_size(&w) > 0 {
+        assert!(std::time::Instant::now() < deadline, "parse log still held");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let copy = fault::pause("index.log_copy", "");
+    summary.release();
+    copy.wait().unwrap();
+    copy.release();
+    w.writer.summarize().unwrap();
+    assert!(summarized(&w, "standalone"));
+}
+
+#[test]
 fn a_routine_checkpoint_does_not_stop_catch_up() {
     let w = archive_with_log_limit(64 << 20, Duration::from_secs(60));
     fault::arm("index.log_copy", "", Action::Hold, 0, 1);
