@@ -474,6 +474,8 @@ A terminal measure uses the sessions left by the preceding pipeline, including a
 
 A logical session counts once per distinct value across its parts. Two children using the same model contribute one session. A session using two models counts toward both, so shares can add up to more than 100%. A physical session selected with `physical:true` counts for itself. When several families are requested together, they share the same mapping from each physical session to its selected and default session IDs. Model names count on messages written by a model, including user turns authored by another model. A name on a human turn or harness notice does not count.
 
+Repository facets use the session start time for each directory the session recorded. For work in a directory they use the first recorded call time there, falling back to the session start if no call time is known. A checkout that moves can therefore count for different sessions at different times.
+
 Token groups include assistant responses on abandoned branches. If current groups name just one model, a single active, nonduplicate response establishes its membership. A missing model name is a distinct value in this check. Marked sessions with several models and sessions with pending token groups use their messages directly. Delegated user turns still count independently.
 
 - `measure facets` returns `origins`, `models`, `repositories`, `tags`, `months` and `ends_with`.

@@ -902,7 +902,13 @@ pub(crate) fn tool_call_outcome(
             let equal = Call { test: &equal, ..*x };
             return Ok(format!("NOT {}", tool_call_outcome(c, &equal)?));
         }
-        test => return c.typed(def, def.kind, &fields::call_outcome(a), test),
+        test => {
+            return c.typed(
+                fields::FieldId::ToolCallsOutcome,
+                &fields::call_outcome(a),
+                test,
+            );
+        }
     };
     let mut listed = vec![];
     let mut with_pending = false;

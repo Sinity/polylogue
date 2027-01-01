@@ -332,10 +332,21 @@ fn moved(order: &[usize]) -> Vec<(String, Json)> {
             w.write_session(s, vec![asks("p", &id, 1)]);
         }
     }
-    assert_eq!(
-        ids(&w, "repo:lantern"),
-        ["after", "before", "between", "jan-a", "jan-b"]
-    );
+    let named = ids(&w, "repo:lantern");
+    assert_eq!(named, ["after", "before", "between", "jan-a", "jan-b"]);
+    // The global facet uses session starts in time order. It must
+    // preserve the same gap as the named lookup through the move.
+    let recorded = super::attribution::sessions_and("repo", "recorded");
+    let grouped: Vec<_> = w
+        .rows(&format!(
+            "SELECT native_id FROM session WHERE pk IN
+             (SELECT pk FROM ({recorded}) WHERE value='example.org/op/lantern')
+             ORDER BY native_id"
+        ))
+        .into_iter()
+        .map(|row| row["native_id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(grouped, named);
     // Two records of January cover what lies between them; before the
     // first the nearest answers. The June lookup reads the inner checkout
     // before the session there started.

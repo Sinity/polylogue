@@ -464,6 +464,14 @@ impl Population {
                     scope("d.cwd")
                 )
             }
+        } else if !project && !ranged {
+            // Across all repositories the only session fact we need is
+            // the start time. Both indexes cover this join, including
+            // undated sessions and every stated directory.
+            "SELECT d.cwd, d.session_pk, s.started_at, NULL
+             FROM session s INDEXED BY session_started
+             CROSS JOIN session_directory d ON d.session_pk=s.pk"
+                .to_owned()
         } else {
             format!(
                 "SELECT d.cwd, d.session_pk, s.started_at, {start}
