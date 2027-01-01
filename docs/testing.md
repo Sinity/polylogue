@@ -340,6 +340,12 @@ independent count for that cut. Check search, summaries, composition and
 common reads before adopting the index. An interval cannot establish
 convergence.
 
+The cold report's `detail.sampled_memory` records each component's largest
+observed usage, the first poll that saw it and process anonymous bytes at
+that poll. These maxima can occur at different times and miss work between
+polls. Use `process.peak_resident_bytes` for the daemon's resident high
+water through its last status.
+
 During the run the temporary progress file tracks visible messages and pending work. Three missing
 status replies end a run. With `--within-unit` or under a profiler, each successful poll writes
 `resources.jsonl` beside the profile, even without `--keep-archive`. Match
