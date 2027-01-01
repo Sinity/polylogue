@@ -92,7 +92,7 @@ impl OrderedSummary for Counts {
 pub(super) const TOOL_COUNTS: Summary = Summary {
     name: "tool_counts",
     version: Version::Rules(1),
-    kind: Kind::AfterOrdered(|conn, pk, out| {
+    kind: Kind::AfterOrdered(|conn, pk, out, _| {
         let counts = out.counts.as_mut().or_internal("missing ordered counts")?;
         group_calls(conn, pk, counts)
     }),

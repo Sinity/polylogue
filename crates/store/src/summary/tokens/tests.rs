@@ -214,3 +214,228 @@ fn a_pending_session_has_its_whole_cost() {
     w.writer.summarize().unwrap();
     assert_eq!(figures(&w), pending);
 }
+
+/// Only the published session can certify that a notification follows
+/// every message. A changed rule, a replaced message at the same order,
+/// or a withdrawn suffix all require fresh totals.
+#[test]
+fn events_after_the_messages_do_not_regroup_responses() {
+    use crate::summary::{Fold, Key, Token, ordered::OrderedSummaryDriver};
+    let mut w = WriterArchive::new();
+    w.events.push(crate::fixture::writer::event(
+        "claude-code:s",
+        "queue",
+        CHANGE + 5000,
+        None,
+    ));
+    w.write(
+        "s",
+        (1..=1024)
+            .map(|i| response(i, CHANGE + i, "tide", tokens(10, None, 2)))
+            .collect(),
+    );
+    let pk = w.session_pk("claude-code:s");
+    w.writer.stop();
+    let db = crate::archive::open_write(&w.archive.index_db(), 64).unwrap();
+    crate::sql_functions::register(&db).unwrap();
+    let event = db
+        .query_row(
+            "SELECT session_order,id FROM event WHERE session_pk=?1 AND kind='queue'",
+            [pk],
+            |r| {
+                Ok(Key::event(
+                    &r.get::<_, Vec<u8>>(0)?,
+                    &r.get::<_, String>(1)?,
+                ))
+            },
+        )
+        .unwrap();
+    crate::summary::mark(&db, pk, &event, None).unwrap();
+    let token = Token::read(&db, pk).unwrap().unwrap().0;
+    let fold = Fold {
+        pk,
+        token,
+        resume_at: token.summary,
+        stamps: vec![],
+        marked: event.clone(),
+        from: event,
+        lineage: None,
+        needs_write: false,
+        tools_only: false,
+    };
+    let measure = |fold: Fold, publish: bool| {
+        let cache = std::sync::Mutex::default();
+        let driver = OrderedSummaryDriver {
+            conn: &db,
+            end_states: Some(&cache),
+        };
+        let seeded = driver.resume(pk, &Key::start(), None, None).unwrap();
+        if publish {
+            cache
+                .lock()
+                .unwrap()
+                .publish(pk, seeded.end.unwrap(), token.summary.unwrap());
+        }
+        crate::fixture::steps(&db, |_| {
+            fold.run(&db, Some(&cache))
+                .unwrap()
+                .unwrap()
+                .0
+                .output
+                .tokens
+        })
+    };
+    let (fresh, full) = measure(fold.clone(), false);
+    assert!(fresh.is_some());
+    let (retained, fast) = measure(fold.clone(), true);
+    assert!(retained.is_none());
+    eprintln!("event-only token fold {full} -> {fast} VM steps");
+    assert!(fast * 2 < full);
+    let mut upgraded = fold.clone();
+    upgraded.stamps.push(super::SUMMARY.name);
+    assert_eq!(measure(upgraded, true).0, fresh);
+    let mut edit = fold.clone();
+    edit.from = db
+        .query_row(
+            "SELECT session_order,id FROM message WHERE session_pk=?1
+         ORDER BY session_order DESC LIMIT 1",
+            [pk],
+            |r| {
+                Ok(Key::message(
+                    &r.get::<_, Vec<u8>>(0)?,
+                    &r.get::<_, String>(1)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(measure(edit, true).0, fresh);
+    let mut stale = fold;
+    stale.resume_at = None;
+    assert_eq!(measure(stale, true).0, fresh);
+}
+
+#[test]
+fn an_append_groups_new_responses_with_their_exact_prior_totals() {
+    use crate::summary::{
+        Key, Token,
+        ordered::{MessageChange, OrderedSummaryDriver},
+    };
+    let mut w = WriterArchive::new();
+    w.write(
+        "s",
+        (1..=1024)
+            .map(|i| response(i, CHANGE + i, "tide", tokens(10, None, 2)))
+            .collect(),
+    );
+    let pk = w.session_pk("claude-code:s");
+    let cache = std::sync::Mutex::default();
+    let db = crate::archive::open_read(&w.archive.index_db()).unwrap();
+    let driver = OrderedSummaryDriver {
+        conn: &db,
+        end_states: Some(&cache),
+    };
+    let seeded = driver.resume(pk, &Key::start(), None, None).unwrap();
+    let commit = db
+        .query_row(
+            "SELECT summary_commit_number FROM session WHERE pk=?1",
+            [pk],
+            |row| row.get(0),
+        )
+        .unwrap();
+    cache
+        .lock()
+        .unwrap()
+        .publish(pk, seeded.end.unwrap(), commit);
+    let mut cost = response(1025, CHANGE + 1025, "tide", tokens(4, None, 7));
+    cost.reported_cost_usd = Some(1.into());
+    let pause = w.writer.sender().pause_summary_for_test();
+    w.write_underived(
+        "s",
+        vec![
+            cost,
+            response(1026, CHANGE + 1026, "tide", tokens(1, Some(0), 0)),
+            response(1027, CHANGE + 1027, "other", Usage::default()),
+        ],
+    );
+    pause.wait().unwrap();
+    let (token, pending) = Token::read(&db, pk).unwrap().unwrap();
+    let next = driver
+        .resume(pk, &pending.from, token.summary, None)
+        .unwrap();
+    let MessageChange::Appended(after) = next.messages else {
+        panic!("expected an append")
+    };
+    let (expected, full) =
+        crate::fixture::steps(&db, |_| super::read(&db, &super::rows_sql(), [pk]).unwrap());
+    let (added, fast) = crate::fixture::steps(&db, |_| {
+        super::read(&db, &super::groups(true), rusqlite::params![pk, after]).unwrap()
+    });
+    assert_eq!(added, expected);
+    eprintln!("token groups after append {full} -> {fast} VM steps");
+    assert!(fast * 10 < full);
+    pause.release();
+    w.writer.summarize().unwrap();
+    assert_eq!(
+        w.rows(
+            "SELECT responses,input,output,cache_read,provider_cost_nusd,provider_costs
+                FROM session_tokens WHERE responses>1"
+        ),
+        [
+            json!({"responses":1025,"input":10244,"output":2055,"cache_read":null,
+                "provider_cost_nusd":1000000000,"provider_costs":1})
+        ]
+    );
+
+    // Turn the old prefix into a group at the integer limit. Both
+    // reductions must reject the first charge beyond it.
+    w.writer.stop();
+    let conn = crate::archive::open_write(&w.archive.index_db(), 64).unwrap();
+    let tx = conn.unchecked_transaction().unwrap();
+    tx.execute("DELETE FROM session_tokens WHERE responses=1", [])
+        .unwrap();
+    tx.execute(
+        "UPDATE session_tokens SET provider_cost_nusd=?1,provider_costs=1,
+         responses=1024,input=10240,output=2048",
+        [i64::MAX],
+    )
+    .unwrap();
+    tx.execute(
+        "UPDATE message SET provider_cost_nusd=?1 WHERE at=?2",
+        [i64::MAX, CHANGE + 1],
+    )
+    .unwrap();
+    for error in [
+        super::read(&tx, &super::rows_sql(), [pk]).unwrap_err(),
+        super::read(&tx, &super::groups(true), rusqlite::params![pk, after]).unwrap_err(),
+    ] {
+        assert!(error.to_string().contains("integer overflow"), "{error}");
+    }
+}
+
+#[test]
+fn withdrawing_an_earlier_input_removes_its_cost_with_the_same_last_message() {
+    use crate::fixture::writer::sid;
+    use polylogue_model::{Output, Session, SessionKind};
+    let mut w = WriterArchive::new();
+    let session = Session::new(sid("s"), SessionKind::Main);
+    w.write_from(
+        "early",
+        session.clone(),
+        vec![response(1, CHANGE, "tide", tokens(10, None, 1))],
+    );
+    w.write_from(
+        "late",
+        session,
+        vec![response(2, CHANGE + 1, "tide", tokens(7, None, 4))],
+    );
+    let totals = "SELECT responses,input,output FROM session_tokens";
+    assert_eq!(
+        w.rows(totals),
+        [json!({"responses":2,"input":17,"output":5})]
+    );
+    w.reparse_output("early", Output::default(), true);
+    assert_eq!(
+        w.rows(totals),
+        [json!({"responses":1,"input":7,"output":4})]
+    );
+}
