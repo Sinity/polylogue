@@ -324,7 +324,7 @@ fn model_and_role_facets_keep_authorship_branch_and_unknowns() {
         UPDATE message SET on_active_path=0 WHERE id='codex:m0'",
     )
     .unwrap();
-    let (marked, _) = run();
+    let (marked, _) = run("models");
     assert_eq!(marked.len(), 3);
     assert!(marked.iter().all(|row| !row["value"].is_null()));
 }
