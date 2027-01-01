@@ -565,17 +565,40 @@ impl ParseCheckpoint {
         if through == self.through {
             return Ok(());
         }
-        let moved: bool = archive
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM inputs.observation WHERE input=?1 AND commit_number>?2)
-             OR EXISTS(SELECT 1 FROM inputs.revision WHERE input=?1 AND commit_number>?2
-                       AND (NOT ?4 OR kind!='appended' OR chain!=?3))
-             OR (NOT ?4 AND EXISTS(SELECT 1 FROM inputs.extent
-                                   WHERE input=?1 AND chain=?3 AND commit_number>?2))",
-            )?
-            .query_row(params![self.input.id, self.through, self.chain, allow_growth], |row| {
-                row.get(0)
-            })?;
+        // A parser may have fallen behind by one append to an unrelated
+        // file, or by an entire import. First bound the number of intervening
+        // rows using only the commit indexes. For a small delta, seek those
+        // rows directly instead of scanning the input's complete history.
+        // On a larger delta let SQLite seek the input as before.
+        let many: bool = archive.scalar(
+            "SELECT EXISTS(
+                 SELECT 1 FROM inputs.observation WHERE commit_number>?1
+                 UNION ALL SELECT 1 FROM inputs.revision WHERE commit_number>?1
+                 UNION ALL SELECT 1 FROM inputs.extent WHERE NOT ?2 AND commit_number>?1
+                 LIMIT 1 OFFSET 32)",
+            params![self.through, allow_growth],
+        )?;
+        let (observations, revisions, extents) = if many {
+            ("", "", "")
+        } else {
+            (
+                "INDEXED BY observation_commit_number",
+                "INDEXED BY revision_commit_number",
+                "INDEXED BY extent_commit_number",
+            )
+        };
+        let moved: bool = archive.scalar(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM inputs.observation {observations}
+                               WHERE input=?1 AND commit_number>?2)
+                 OR EXISTS(SELECT 1 FROM inputs.revision {revisions}
+                           WHERE input=?1 AND commit_number>?2
+                             AND (NOT ?4 OR kind!='appended' OR chain!=?3))
+                 OR (NOT ?4 AND EXISTS(SELECT 1 FROM inputs.extent {extents}
+                                       WHERE input=?1 AND chain=?3 AND commit_number>?2))"
+            ),
+            params![self.input.id, self.through, self.chain, allow_growth],
+        )?;
         if moved {
             return Err(StoreError::SourceChanged(
                 "the input changed after planning its parse",

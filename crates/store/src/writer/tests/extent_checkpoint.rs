@@ -294,3 +294,92 @@ fn an_in_flight_prefix_commits_while_the_same_file_grows() {
         1600
     );
 }
+
+#[test]
+fn checking_a_parse_after_an_unrelated_append_does_not_walk_previous_revisions() {
+    let measure = |length: u64| {
+        let w = test_archive();
+        store(&w, bytes(&w.archive, 0, b"x")).unwrap();
+        // One chain of individual one-byte appends, already present at
+        // the checkpoint. Reuse its first blob to isolate catalog work.
+        let db = Connection::open(w.archive.paths.inputs_db()).unwrap();
+        db.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<?1)
+             INSERT INTO revision(input,number,kind,chain,length,recorder,sequence,commit_number)
+             SELECT input,i,'appended',1,i,recorder,i,commit_number FROM n
+             CROSS JOIN revision WHERE input='input' AND number=1",
+            [length],
+        )
+        .unwrap();
+        db.execute_batch(
+            "INSERT INTO extent(input,chain,chain_offset,length,blob,blob_offset,commit_number)
+             SELECT r.input,1,r.number-1,1,e.blob,0,r.commit_number FROM revision r
+             JOIN extent e ON e.input=r.input AND e.chain=1 AND e.chain_offset=0
+             WHERE r.input='input' AND r.number>1;
+             UPDATE recorder SET sequence=(SELECT max(sequence) FROM revision) WHERE pk=1",
+        )
+        .unwrap();
+        // A final real append makes the current length visible in the
+        // followed index regardless of when the first byte was indexed.
+        w.store_step(crate::fixture::writer::SourceStep {
+            input: "input",
+            format: "claude-code",
+            change: Change::Appended { from: length },
+            observation: batch("input", Route::Live, length, vec![], &[]).observation,
+            bytes: b"x",
+            length: length + 1,
+        });
+        let length = length + 1;
+        let reads = ReadPool::open(&w.archive).unwrap();
+        let part = batch("input", Route::Live, 0, vec![], &[]);
+        let checkpoint = reads
+            .reader()
+            .unwrap()
+            .parse_checkpoint(&part.input, 1, length, "synthetic=1")
+            .unwrap();
+        let reader = reads.reader().unwrap();
+        let versions = [("claude-code".to_owned(), "synthetic=1".to_owned())];
+        let (plans, planning) = crate::fixture::steps(reader.conn().unwrap(), |_| {
+            reader.pending_chains_for(&["input"], &versions).unwrap()
+        });
+        assert_eq!(plans.len(), 1);
+        assert!(plans[0].current && !plans[0].imported);
+        assert_eq!(plans[0].stored, length);
+        drop(reader);
+        let mut other = bytes(&w.archive, 0, b"y");
+        other.batch_mut().input.id = "other".into();
+        store(&w, other).unwrap();
+        let reader = reads.reader().unwrap();
+        let conn = reader.conn().unwrap();
+        let ((), steps) = crate::fixture::steps(conn, |_| {
+            assert!(checkpoint.current(&reader).unwrap());
+            checkpoint.check_source(conn).unwrap();
+        });
+        drop(reader);
+        // More than the bounded number of unrelated changes may precede
+        // a real rewrite. The full check must still find it.
+        let mut changes = Vec::new();
+        for n in 0..40 {
+            let mut item = bytes(&w.archive, 0, b"z");
+            item.batch_mut().input.id = format!("other-{n}");
+            changes.push(item);
+        }
+        let mut replacement = bytes(&w.archive, 0, b"replacement");
+        replacement.batch_mut().change = Change::Rewritten;
+        changes.push(replacement);
+        w.writer.store_group(changes).unwrap();
+        let reader = reads.reader().unwrap();
+        assert!(!checkpoint.current(&reader).unwrap());
+        assert!(matches!(
+            checkpoint.check_source(reader.conn().unwrap()),
+            Err(StoreError::SourceChanged(_))
+        ));
+        [planning, steps]
+    };
+    let short = measure(32);
+    let long = measure(16_384);
+    eprintln!("planning and validating checkpoints: {short:?} vs {long:?} VM steps");
+    for (small, big) in short.into_iter().zip(long) {
+        assert!(big < small * 2, "{small} vs {big}");
+    }
+}
