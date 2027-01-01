@@ -348,7 +348,11 @@ mod armed {
     impl Pause {
         /// Waits until a thread is stopped here.
         pub fn wait(&self) -> Result<(), RecvTimeoutError> {
-            self.reached.recv_timeout(std::time::Duration::from_secs(5))
+            self.wait_for(std::time::Duration::from_secs(5))
+        }
+
+        pub fn wait_for(&self, timeout: std::time::Duration) -> Result<(), RecvTimeoutError> {
+            self.reached.recv_timeout(timeout)
         }
 
         pub fn release(self) {

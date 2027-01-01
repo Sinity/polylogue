@@ -501,12 +501,14 @@ pub(crate) fn changed_suffix(
         let mut bytes = Vec::new();
         let mut pages = Vec::new();
         for (i, page) in facts
-            .chunks_exact(PAGE)
+            .as_chunks::<PAGE>()
+            .0
+            .iter()
             .take(ReplayData::MAX_MEMBERS / PAGE)
             .enumerate()
         {
             bytes.clear();
-            serde_json::to_writer(&mut bytes, page)?;
+            serde_json::to_writer(&mut bytes, page.as_slice())?;
             let digest = blake3::hash(&bytes);
             if matched == i * PAGE && data.intervals.get(i) == Some(&digest) {
                 matched += PAGE;

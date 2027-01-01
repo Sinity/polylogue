@@ -939,7 +939,7 @@ fn a_routine_checkpoint_does_not_stop_catch_up() {
 /// Delay a real checkpoint result until later commits have overtaken
 /// its frame count and crossed the pressure threshold.
 fn overtake_copy(w: &TestArchive, limit: u64, stored: &mut usize) -> fault::Pause {
-    let copied = fault::pause("index.log_copy", "synced");
+    let copied = fault::pause("index.log_copy", "whole");
     let mut commit = || {
         store_waited(w, &format!("arrival{stored}"))
             .recv_timeout(Duration::from_secs(5))
@@ -947,8 +947,19 @@ fn overtake_copy(w: &TestArchive, limit: u64, stored: &mut usize) -> fault::Paus
         *stored += 1;
         assert!(*stored < 1_000, "the log grows while its copy is held");
     };
-    commit();
-    copied.wait().unwrap();
+    // A successful passive checkpoint can still stop short behind a
+    // reader. That calls for a different retry policy. Keep producing
+    // the writes that request another copy until we hold a whole one.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        commit();
+        match copied.wait_for(Duration::from_millis(50)) {
+            Ok(()) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                if std::time::Instant::now() < deadline => {}
+            Err(error) => panic!("waiting for a whole checkpoint: {error}"),
+        }
+    }
     // At least one later commit, even if the first already crossed the limit.
     commit();
     while log_size(w) <= limit {
