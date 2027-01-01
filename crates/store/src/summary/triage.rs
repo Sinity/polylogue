@@ -88,12 +88,26 @@ impl Prefix {
     }
 
     fn extend(&mut self, conn: &Connection, pk: i64, tail: bool) -> Result<bool> {
-        let cmp = if tail { ">" } else { "<=" };
+        // A short tail is contiguous in message order. For the cold
+        // prefix, start at calls to skip messages with no tools at all.
+        let (cmp, source) = if tail {
+            (
+                ">",
+                "message m INDEXED BY message_session
+                CROSS JOIN block b ON b.message_pk=m.pk
+                CROSS JOIN tool_call t ON t.call_block_pk=b.pk",
+            )
+        } else {
+            (
+                "<=",
+                "tool_call t
+                CROSS JOIN block b ON b.pk=t.call_block_pk
+                CROSS JOIN message m ON m.pk=b.message_pk",
+            )
+        };
         let sql = format!(
             "SELECT {}, CASE WHEN {} THEN t.command_norm END, t.outcome='ok'
-            FROM message m INDEXED BY message_session
-            CROSS JOIN block b ON b.message_pk=m.pk
-            CROSS JOIN tool_call t ON t.call_block_pk=b.pk
+            FROM {source}
             WHERE m.session_pk=?1 AND m.session_order {cmp} ?2 AND t.session_pk=?1
             ORDER BY m.session_order,m.id,b.position",
             crate::session_sql::unfinished_call_on_path("?1"),

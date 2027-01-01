@@ -2388,11 +2388,20 @@ fn triage_uses_one_command_history_for_open_and_longest_failures() {
         .unwrap()
         .unwrap();
     assert_eq!(initial.0, before);
+    let original: (String, i64) = conn
+        .query_row(
+            "SELECT result_message_id,result_position FROM tool_call WHERE call_id='t510'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
     for outcome in ["error", "ok"] {
         let n = conn
             .execute(
-                "UPDATE tool_call SET outcome=?1, result_message_id=NULL WHERE call_id='t510'",
-                [outcome],
+                "UPDATE tool_call SET outcome=?1,
+                 result_message_id=CASE WHEN ?1='ok' THEN ?2 END,
+                 result_position=CASE WHEN ?1='ok' THEN ?3 END WHERE call_id='t510'",
+                rusqlite::params![outcome, original.0, original.1],
             )
             .unwrap();
         assert_eq!(n, 1);
@@ -2403,7 +2412,7 @@ fn triage_uses_one_command_history_for_open_and_longest_failures() {
         });
         let oracle = super::triage::facts(&conn, pk).unwrap();
         assert_eq!(actual.0, oracle.0);
-        assert_eq!(actual.0[1], 1);
+        assert_eq!(actual.0[1], i64::from(outcome == "error"));
         eprintln!("late result: {steps} steps vs {combined}");
         assert!(steps * 2 < combined);
         prefix = next;
