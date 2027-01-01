@@ -720,6 +720,7 @@ fn equal_prompt_occurrences_survive_a_retransmission() {
 #[test]
 fn linked_session_under_readers() {
     use crate::fixture::writer::sid;
+    use crate::writer::tests::whole_session_memory::peak_growth;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
@@ -772,47 +773,54 @@ fn linked_session_under_readers() {
         });
         first_read.recv().unwrap();
         let started = Instant::now();
-        let mut previous = MessageId::parse("claude-code:parent-p0").unwrap();
-        for half in [0..length / 2, length / 2..length] {
-            let end = half.end;
-            for start in half.step_by(5000) {
-                let mut messages = Vec::new();
-                for n in start..end.min(start.saturating_add(5000)) {
-                    let mut m = prose("s", n, 1000 + i64::from(n), "question")
-                        .pop()
-                        .unwrap();
-                    m.parent = Some(previous);
-                    previous = m.id.clone();
-                    messages.push(m);
+        let mut previous = Some(MessageId::parse("claude-code:parent-p0").unwrap());
+        let fill_peak = peak_growth(|| {
+            for half in [0..length / 2, length / 2..length] {
+                let end = half.end;
+                for start in half.step_by(5000) {
+                    let mut messages = Vec::new();
+                    for n in start..end.min(start.saturating_add(5000)) {
+                        let mut m = prose("s", n, 1000 + i64::from(n), "question")
+                            .pop()
+                            .unwrap();
+                        m.parent = previous.take();
+                        previous = Some(m.id.clone());
+                        messages.push(m);
+                    }
+                    if start == 0 {
+                        w.links = vec![link(LinkKind::Spawn, "claude-code:parent", SESSION)];
+                    }
+                    w.write_underived("s", messages);
                 }
-                if start == 0 {
-                    w.links = vec![link(LinkKind::Spawn, "claude-code:parent", SESSION)];
+                if end == length / 2 {
+                    w.write_underived("parent", prose("parent", 1, 200, "later"));
                 }
-                w.write_underived("s", messages);
             }
-            if end == length / 2 {
-                w.write_underived("parent", prose("parent", 1, 200, "later"));
-            }
-        }
-        w.writer.summarize().unwrap();
-        w.writer.finish_search().unwrap();
+        });
+        let settlement_peak = peak_growth(|| {
+            w.writer.summarize().unwrap();
+            w.writer.finish_search().unwrap();
+        });
+        let mut append_peak = 0;
         let fill = started.elapsed();
         let mut times = Vec::new();
         for n in 0..7 + extra - u32::from(omit) {
             let mut m = prose("s", length + n, 200_000 + i64::from(n), "question")
                 .pop()
                 .unwrap();
-            m.parent = Some(previous);
-            previous = m.id.clone();
+            m.parent = previous.take();
+            previous = Some(m.id.clone());
             let from = u64::from(n) * 100;
             let append = batch("append", Route::Live, from, vec![row(from, m)], &["s"]);
             let before = done(&w);
             let start = Instant::now();
-            sample.measure(|| {
-                w.store_reading(append, Some(&[b'x'; 100])).unwrap();
-                w.writer.summarize().unwrap();
-                w.writer.finish_search().unwrap();
-            });
+            append_peak = append_peak.max(peak_growth(|| {
+                sample.measure(|| {
+                    w.store_reading(append, Some(&[b'x'; 100])).unwrap();
+                    w.writer.summarize().unwrap();
+                    w.writer.finish_search().unwrap();
+                })
+            }));
             let elapsed = start.elapsed();
             let after = done(&w);
             record(sample, before, after);
@@ -829,6 +837,13 @@ fn linked_session_under_readers() {
             &(size + 9 + u64::from(extra)),
         );
         sample.count("reader_snapshots", reads);
+        for (cost, bytes) in [
+            ("writer_fill_peak_bytes", fill_peak),
+            ("writer_settlement_peak_bytes", settlement_peak),
+            ("writer_append_peak_bytes", append_peak),
+        ] {
+            sample.count(cost, bytes.try_into().unwrap());
+        }
         sample.count(
             "fill_microseconds",
             u64::try_from(fill.as_micros()).unwrap(),
@@ -847,7 +862,7 @@ fn linked_session_under_readers() {
             sample.count("process_peak_kib", kib);
         }
         eprintln!(
-            "linked {length}: fill {fill:?}, {reads} reads, appends (time, VM steps, rows) {times:?}"
+            "linked {length}: writer peaks in bytes (fill, settlement, append) {fill_peak}/{settlement_peak}/{append_peak}, fill {fill:?}, {reads} reads, appends (time, VM steps, rows) {times:?}"
         );
     };
     Family {

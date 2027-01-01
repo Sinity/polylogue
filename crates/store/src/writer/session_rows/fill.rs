@@ -294,3 +294,68 @@ fn settlement_selects_names_without_reading_every_statement() {
     );
     assert!(large.0 <= small.0 + 100 && large.1 <= small.1 + 100);
 }
+
+#[test]
+fn settlement_probes_only_its_stub_and_links_share_one_copy_scan() {
+    use crate::fixture::writer::{WriterArchive, event, prose};
+    let mut w = WriterArchive::new();
+    w.events = vec![event("claude-code:stub", "notice", 0, None)];
+    w.write(
+        "a",
+        (0..1024)
+            .flat_map(|i| prose("a", i, i64::from(i), "test"))
+            .collect(),
+    );
+    let db = Connection::open(w.archive.index_db()).unwrap();
+    let tx = db.unchecked_transaction().unwrap();
+    let session = |id| {
+        tx.query_row("SELECT pk FROM session WHERE id=?1", [id], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    let stub = session("claude-code:stub");
+    let a = session("claude-code:a");
+    let probe = |pk| {
+        crate::fixture::steps(&*tx, |_| {
+            tx.exists(super::SESSION_SHOWS_COPY, [pk]).unwrap()
+        })
+    };
+    assert!(!probe(a).0);
+    let (present, empty) = probe(stub);
+    assert!(!present);
+    tx.execute(
+        "UPDATE message SET copy_of='source-'||id WHERE session_pk=?1",
+        [a],
+    )
+    .unwrap();
+    assert!(probe(a).0);
+    let (present, full) = probe(stub);
+    assert!(!present);
+    assert_eq!(empty, full);
+
+    let origins = |ids: &[i64]| {
+        crate::fixture::steps(&*tx, |_| {
+            let mut rows = Vec::new();
+            super::visit_copy_origins(&tx, ids, |id| rows.push(id)).unwrap();
+            rows
+        })
+    };
+    let (none, single) = origins(&[stub]);
+    assert!(none.is_empty());
+    let (none, pair) = origins(&[stub, -1]);
+    assert!(none.is_empty());
+    assert!(pair <= 2 * single);
+    // Additional endpoints with no copies must not each rescan the index.
+    let mut affected: Vec<_> = (1..=64).map(|id| -id).collect();
+    affected.push(stub);
+    let (none, many) = origins(&affected);
+    assert!(none.is_empty());
+    eprintln!("link origins {single} {pair} {many}");
+    assert!(many < 3 * single);
+    let one = origins(&[a]).0;
+    assert_eq!(one.len(), 1024);
+    assert_eq!(origins(&[a, stub]).0, one);
+    affected.push(a);
+    assert_eq!(origins(&affected).0, one);
+}
