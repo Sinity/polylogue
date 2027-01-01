@@ -141,11 +141,13 @@ impl SummaryThread {
         thread
             .handles
             .push(polylogue_model::spawn_named(THREAD, move || {
+                crate::activity::keep_statements();
                 background.run(&rx, &large_requests)
             })?);
         thread.handles.push(polylogue_model::spawn_named(
             "polylogue-summary-read",
             move || {
+                crate::activity::keep_statements();
                 while let Ok(first) = asks.recv() {
                     let requests = std::iter::once(first).chain(asks.try_iter()).collect();
                     foreground.answer(

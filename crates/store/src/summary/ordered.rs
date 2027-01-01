@@ -66,6 +66,42 @@ fn pack_end(rows: u64, state: &[u8]) -> Result<Option<Vec<u8>>> {
 }
 
 #[test]
+fn an_append_uses_the_published_end_without_opening_a_checkpoint() {
+    let conn = Connection::open_in_memory().unwrap();
+    let mut cache = EndStates::default();
+    let states = [2, 6].map(|n| ResumeState {
+        after: Key(vec![n]),
+        rows: u64::from(n),
+        state: vec![n],
+    });
+    let candidate = cache.put(1, states.into(), ReplayData::default(), None);
+    cache.publish(1, candidate, 7);
+    let ends = std::sync::Mutex::new(cache);
+    let driver = OrderedSummaryDriver {
+        conn: &conn,
+        end_states: Some(&ends),
+    };
+    let before = |commit, n| {
+        driver
+            .before(1, Some(commit), &Key(vec![n]))
+            .unwrap()
+            .map(|s| s.rows)
+    };
+    // No summary_resume table yet. An append must not even prepare that read.
+    assert_eq!(before(7, 8), Some(6));
+    conn.execute_batch(
+        "CREATE TABLE summary_resume(session_pk, after, rows, state);
+         INSERT INTO summary_resume VALUES (1, X'04', 4, X'04');",
+    )
+    .unwrap();
+    assert_eq!(before(7, 6), Some(4));
+    assert_eq!(before(7, 4), Some(2));
+    assert_eq!(before(7, 2), None);
+    assert_eq!(before(8, 8), Some(4));
+    assert_eq!(before(8, 4), None);
+}
+
+#[test]
 fn short_transcripts_can_keep_a_compressible_end_without_relaxing_the_byte_limit() {
     let repeated = vec![b'0'; END_STATE_LIMIT * 2];
     let packed = pack_end(EVERY - 1, &repeated).unwrap().unwrap();
@@ -136,15 +172,6 @@ impl EndStates {
             return None;
         }
         Some(saved)
-    }
-
-    /// Reads only an end state from the publication this snapshot sees.
-    fn before(&self, session_pk: i64, commit: Option<i64>, from: &Key) -> Option<&ResumeState> {
-        self.published(session_pk, commit)?
-            .states
-            .iter()
-            .filter(|state| state.after < *from)
-            .max_by(|a, b| a.after.cmp(&b.after))
     }
 
     // Move the previous bytes into the replay. A competing fold or a
@@ -680,40 +707,49 @@ impl OrderedSummaryDriver<'_> {
         resume_at: Option<i64>,
         from: &Key,
     ) -> Result<Option<ResumeState>> {
-        let resumed: Option<ResumeState> = if from.is_start() {
-            None
-        } else {
-            self.conn
-                .prepare_cached(
-                    "SELECT after, rows, state FROM summary_resume
-                     WHERE session_pk = ?1 AND after < ?2 ORDER BY after DESC LIMIT 1",
-                )?
-                .query_row(params![session_pk, from.0], |r| {
-                    Ok(ResumeState {
-                        after: Key(r.get(0)?),
-                        rows: r.get(1)?,
-                        state: r.get(2)?,
-                    })
-                })
-                .optional()?
-        };
-        // The session's latest state in memory before the change, when it
-        // is later than the stored one.
-        let resumed = match self.end_states {
-            Some(end_states) if !from.is_start() => {
-                let end_states = end_states
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                match end_states.before(session_pk, resume_at, from) {
-                    Some(end) if resumed.as_ref().is_none_or(|saved| saved.after < end.after) => {
-                        Some(end.clone())
-                    }
-                    _ => resumed,
-                }
+        if from.is_start() {
+            return Ok(None);
+        }
+        let cached = if let Some(cache) = self.end_states {
+            let cache = polylogue_model::LockExt::locked(cache);
+            let saved = cache.published(session_pk, resume_at);
+            // The final candidate is the end of this exact publication.
+            // No stored checkpoint can be newer. An earlier change (e.g.
+            // pairing a call) can still have a better checkpoint on disk.
+            if let Some(end) = saved.and_then(|s| s.states.last())
+                && end.after < *from
+            {
+                return Ok(Some(end.clone()));
             }
-            _ => resumed,
+            saved
+                .and_then(|s| {
+                    s.states
+                        .iter()
+                        .filter(|state| state.after < *from)
+                        .max_by(|a, b| a.after.cmp(&b.after))
+                })
+                .cloned()
+        } else {
+            None
         };
-        Ok(resumed)
+        let stored = self
+            .conn
+            .prepare_cached(
+                "SELECT after, rows, state FROM summary_resume
+                 WHERE session_pk = ?1 AND after < ?2 ORDER BY after DESC LIMIT 1",
+            )?
+            .query_row(params![session_pk, from.0], |r| {
+                Ok(ResumeState {
+                    after: Key(r.get(0)?),
+                    rows: r.get(1)?,
+                    state: r.get(2)?,
+                })
+            })
+            .optional()?;
+        Ok(cached
+            .into_iter()
+            .chain(stored)
+            .max_by(|a, b| a.after.cmp(&b.after)))
     }
 
     fn run_ordered_summaries(
@@ -913,9 +949,13 @@ impl OrderedSummaryDriver<'_> {
                     let appended = published
                         .and_then(|saved| saved.states.last())
                         .is_some_and(|end| end.after == after);
+                    let can_reuse_prefix = published.is_some();
                     let mut timing = cache.take_timing(session_pk);
                     cx.timing_unchanged = appended && events_only;
-                    if !appended && messages_intact {
+                    if !appended && can_reuse_prefix {
+                        if !messages_intact {
+                            timing.messages.before(from);
+                        }
                         timing.resume_messages();
                     } else {
                         timing.resume(appended.then_some(&clocks));

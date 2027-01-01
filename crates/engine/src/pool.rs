@@ -98,7 +98,10 @@ impl Pool {
             workers,
             bytes_in_flight,
             context,
-            move |work| polylogue_store::cancellation::under(&under, work),
+            move |work| {
+                polylogue_store::activity::keep_statements();
+                polylogue_store::cancellation::under(&under, work);
+            },
             move || {
                 // A pending notification covers all replies until the loop drains them.
                 answered.try_send(()).ok();
