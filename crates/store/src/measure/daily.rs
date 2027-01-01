@@ -176,20 +176,74 @@ fn occupied_days(
     }
 }
 
-/// A later part of the same logical session can have supplied the
-/// missing observations. Stop at the first day still unaccounted for.
-fn covered(sessions: &SessionsByDay, owner: i64, [mut date, end]: [jiff::civil::Date; 2]) -> bool {
-    while sessions
-        .get(&date)
-        .is_some_and(|seen| seen.contains(&owner))
-    {
-        if date == end {
-            return true;
+enum Gaps {
+    Covered,
+    One(jiff::civil::Date),
+    Several,
+}
+
+/// A later part can supply some or all of the missing observations.
+/// Stop as soon as a single date can no longer resolve the session.
+fn gaps(sessions: &SessionsByDay, owner: i64, [mut date, end]: [jiff::civil::Date; 2]) -> Gaps {
+    let mut missing = Gaps::Covered;
+    loop {
+        if !sessions
+            .get(&date)
+            .is_some_and(|seen| seen.contains(&owner))
+        {
+            if matches!(missing, Gaps::One(_)) {
+                return Gaps::Several;
+            }
+            missing = Gaps::One(date);
         }
-        let Ok(next) = date.tomorrow() else { break };
+        if date == end {
+            return missing;
+        }
+        let Ok(next) = date.tomorrow() else {
+            return Gaps::Several;
+        };
         date = next;
     }
-    false
+}
+
+/// Read recorded times for one missing day. The time index carries the
+/// order key and rowid, so the session index can reject unrelated rows
+/// before fetching messages. Equality of order keys alone is insufficient.
+/// A busy day or an unrepresentable bound leaves the direct scan in charge.
+fn day_witness(
+    conn: &rusqlite::Connection,
+    pk: i64,
+    selection: &Selection<'_>,
+    day: &DaySetting,
+    date: jiff::civil::Date,
+    estimate: i64,
+) -> Result<Option<bool>> {
+    let Ok(range) = day.day(date) else {
+        return Ok(None);
+    };
+    let start = range
+        .start
+        .as_millisecond()
+        .max(selection.since.unwrap_or(i64::MIN));
+    let end = range
+        .end
+        .as_millisecond()
+        .min(selection.until.unwrap_or(i64::MAX));
+    let dated = "SELECT pk,session_order FROM message INDEXED BY message_time
+                 WHERE at>=?2 AND at<?3";
+    let sql = format!(
+        "SELECT CASE WHEN EXISTS({dated} LIMIT 1 OFFSET ?4) THEN NULL ELSE EXISTS(
+           SELECT 1 FROM ({dated}) t CROSS JOIN message m INDEXED BY message_session
+             ON m.session_pk=?1 AND m.session_order=t.session_order AND m.pk=t.pk
+           WHERE {}) END",
+        population("sessions")
+    );
+    // These are narrow keys, but a day with more than twice the
+    // session's size can cost more to probe than the direct scan.
+    let limit = estimate.min(32_768) * 2;
+    Ok(conn
+        .prepare_cached(&sql)?
+        .query_row([pk, start, end, limit], |row| row.get(0))?)
 }
 
 /// A stored lower bound is an observed start. The upper bound is also
@@ -294,8 +348,20 @@ fn session_days(
     let mut owners = std::collections::HashMap::new();
     let mut estimated_rows = 0_i64;
     for (pk, owner, gap, estimate) in candidates {
-        if logical && gap.is_some_and(|range| covered(&sessions, owner, range)) {
-            continue;
+        if let Some(range) = gap {
+            match gaps(&sessions, owner, range) {
+                Gaps::Covered => continue,
+                Gaps::One(date)
+                    if let Some(n) = estimate.filter(|&n| n >= 8192)
+                        && let Some(found) = day_witness(conn, pk, selection, day, date, n)? =>
+                {
+                    if found {
+                        sessions.entry(date).or_default().insert(owner);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
         }
         unresolved.push(pk);
         if owner != pk {

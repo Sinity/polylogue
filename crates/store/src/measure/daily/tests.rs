@@ -172,6 +172,52 @@ fn daily_session_spans_prove_only_occupied_days_in_the_window() {
     assert_eq!(observed, reordered);
     assert!(seeks * 4 < scan, "{seeks} vs {scan}");
     assert_eq!(run(&all).0, summarized);
+    // Make the bounded plan prefer the one missing day. The session
+    // estimate is only a cost hint, so the small fixture suffices.
+    let three_pk = w.session_pk("claude-code:three");
+    let sparse_pk = w.session_pk("claude-code:sparse");
+    db.execute(
+        "UPDATE session SET message_count=20000 WHERE pk IN (?1,?2)",
+        [three_pk, sparse_pk],
+    )
+    .unwrap();
+    // Two sessions share an order key. Only one of the corresponding
+    // messages actually belongs to the middle day.
+    db.execute(
+        "UPDATE message SET session_order=(
+            SELECT session_order FROM message WHERE session_pk=?1 AND at=?2)
+         WHERE session_pk=?3 AND at=?4",
+        [three_pk, boundary, sparse_pk, start],
+    )
+    .unwrap();
+    let mut bounded = Selection::one(three_pk);
+    bounded.since = Some(start);
+    bounded.until = Some(boundary + 2 * 86_400_000);
+    let (shifted, indexed) = run(&bounded);
+    assert_eq!(shifted, observed);
+    eprintln!("single missing day {indexed} steps, direct {scan}");
+    assert!(indexed * 2 < scan);
+    let mut gap = Selection::one(sparse_pk);
+    gap.since = bounded.since;
+    gap.until = bounded.until;
+    assert_eq!(run(&gap).0.days[1].1, 0);
+    bounded.since = Some(boundary + 1);
+    bounded.until = Some(boundary + 86_400_000);
+    assert!(run(&bounded).0.days.is_empty());
+    bounded.since = Some(boundary);
+    for marker in ["on_active_path=0", "duplicate_of='copy'"] {
+        db.execute(
+            &format!("UPDATE message SET {marker} WHERE session_pk=?1 AND at=?2"),
+            [three_pk, boundary],
+        )
+        .unwrap();
+        assert!(run(&bounded).0.days.is_empty());
+        db.execute(
+            "UPDATE message SET on_active_path=NULL,duplicate_of=NULL WHERE session_pk=?1 AND at=?2",
+            [three_pk, boundary],
+        ).unwrap();
+    }
+    assert_eq!(run(&bounded).0.days, [("2026-10-25".into(), 1)]);
     // A conservative end can reach the next day without any message
     // starting there. The lower bound still witnesses the first day.
     db.execute(
