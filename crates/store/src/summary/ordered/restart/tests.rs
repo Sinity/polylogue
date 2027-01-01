@@ -17,6 +17,12 @@ fn timing_restart_reuses_inputs_at_one_exact_cut() {
         clock.data = serde_json::json!({"item_id":format!("t{n}"),"started_at_ms":start,"completed_at_ms":start + 8});
         w.events.push(clock);
     }
+    let process = |kind, at| {
+        let mut line = event("claude-code:s", kind, at, None);
+        line.data = serde_json::json!({"pid":7, "start":10, "boot_id":"test"});
+        line
+    };
+    w.events.push(process("process_started", 90000));
     w.write("s", messages);
     let pk = w.session_pk("claude-code:s");
     let path = w.archive.index_db().canonicalize().unwrap();
@@ -52,8 +58,23 @@ fn timing_restart_reuses_inputs_at_one_exact_cut() {
     let mut ends = EndStates::restore(&db, &path);
     let restore = begin.elapsed();
     assert!(!file.exists());
-    assert!(ends.published(pk, Some(commit)).is_none());
-    assert!(ends.process_bound(pk, Some(commit)).is_none());
+    let saved = ends.published(pk, Some(commit)).unwrap();
+    assert!(saved.states.is_empty());
+    let last: Vec<u8> = db
+        .query_row(
+            "SELECT max(session_order) FROM message WHERE session_pk=?1",
+            [pk],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        saved.messages_before(&Key::past_every_row()),
+        Some(last.as_slice())
+    );
+    assert_eq!(saved.messages_before(&Key::message(&last, "tied")), None);
+    assert_eq!(saved.messages_before(&Key::start()), None);
+    assert!(ends.process_bound(pk, Some(commit)).unwrap() > &Key::start());
+    assert!(ends.published(pk, Some(commit + 1)).is_none());
     assert_eq!(ends.take_timing(pk, Some(commit + 1)).size(), 0);
     let mut inputs = ends.take_timing(pk, Some(commit));
     assert_ne!(inputs.size(), 0);
@@ -129,8 +150,18 @@ fn timing_restart_reuses_inputs_at_one_exact_cut() {
     late.data =
         serde_json::json!({"item_id":"t1025","started_at_ms":110000,"completed_at_ms":110009});
     w.events.push(late);
+    w.events.push(process("process_ended", 130000));
     w.write("s", bash("s", 1025, 110000, "cargo test", true, "ok"));
     let db = w.archive.open_index_read().unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT ended_at FROM live_process WHERE session_pk=?1 AND pid=7",
+            [pk],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap(),
+        130000
+    );
     let (_, facts) = derive(&db, pk, CLUSTER_GAP_MS, None).unwrap();
     assert!(
         facts

@@ -1,4 +1,4 @@
-//! Hand off only the costly timing inputs across an orderly writer restart.
+//! Hand off timing inputs and their published bounds across an orderly writer restart.
 //! Like a cursor, the handoff belongs to one physical index on one boot.
 //! It is consumed before catch-up. Older writers ignore it, and any change
 //! in the index commit or ordered rules makes the whole file unusable.
@@ -15,6 +15,18 @@ const BUDGET: usize = 32 << 20;
 const MAX_JSON: u64 = 4 * BUDGET as u64;
 
 type Cut = (String, String, String);
+
+// Borrow the large timing pages on save. An older tuple shape fails to
+// decode in either direction and costs only a cold start.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Saved<T> {
+    pk: i64,
+    commit: i64,
+    last_message: Option<Vec<u8>>,
+    process_bound: Key,
+    timing: T,
+}
+
 fn cut(db: &Connection) -> Option<Cut> {
     let get = |key| {
         crate::meta_get(db, key)
@@ -47,10 +59,21 @@ impl EndStates {
                 continue;
             };
             let bytes = end.timing.restart_bytes();
-            if bytes == 0 || bytes > left {
+            if bytes == 0 {
                 continue;
             }
-            inputs.push((pk, commit, &end.timing));
+            let bytes =
+                bytes + end.last_message.as_ref().map_or(0, Vec::len) + end.process_bound.0.len();
+            if bytes > left {
+                continue;
+            }
+            inputs.push(Saved {
+                pk,
+                commit,
+                last_message: end.last_message.clone(),
+                process_bound: end.process_bound.clone(),
+                timing: &end.timing,
+            });
             left -= bytes;
             if inputs.len() == 16 {
                 break;
@@ -88,7 +111,7 @@ impl EndStates {
         let mut decoded = zstd::Decoder::new(file).ok()?.take(MAX_JSON);
         // Read to EOF, including the frame checksum. A size limit masquerades
         // as EOF, so reject a frame reaching that boundary too.
-        let (position, inputs): (Cut, Vec<(i64, i64, ReplayData)>) =
+        let (position, inputs): (Cut, Vec<Saved<ReplayData>>) =
             serde_json::from_reader(std::io::BufReader::new(&mut decoded)).ok()?;
         if decoded.limit() == 0 {
             return None;
@@ -97,20 +120,28 @@ impl EndStates {
             return None;
         }
         let mut ends = Self::default();
-        for (pk, commit, mut timing) in inputs {
+        for Saved {
+            pk,
+            commit,
+            mut timing,
+            last_message,
+            process_bound,
+        } in inputs
+        {
             if current(db, pk, commit) {
                 timing.restored();
-                // Reuse the same input-only state as a rejected publication.
-                // Neither a previous answer nor a process bound crosses restart.
-                let id = ends.put(pk, Vec::new(), timing, None, None, Key::start());
-                ends.retry(pk, id, commit, 0, false);
+                // This exact publication is still installed. A later dirty
+                // key can prove a strict append, just as before the stop.
+                // Resume states and timing answers still come from the index.
+                let id = ends.put(pk, Vec::new(), timing, last_message, None, process_bound);
+                ends.publish(pk, id, commit);
             }
         }
         Some(ends)
     }
 }
 
-fn write(path: &Path, position: Cut, inputs: Vec<(i64, i64, &ReplayData)>) -> Result<()> {
+fn write(path: &Path, position: Cut, inputs: Vec<Saved<&ReplayData>>) -> Result<()> {
     // Only the writer touches this file. A stop interrupted before finish
     // leaves one incomplete frame for the next writer to discard.
     let file = std::fs::OpenOptions::new()
