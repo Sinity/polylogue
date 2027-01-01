@@ -96,7 +96,14 @@ pub(crate) fn query(options: &str) -> Result<String> {
                 session_sql::span("s", "ends_with")
             ),
             "roles" => format!(
-                "SELECT DISTINCT m.session_pk AS pk,m.role AS value FROM message m WHERE {own}"
+                "WITH source AS MATERIALIZED (SELECT s.pk, {} AS ready FROM session s)
+                 SELECT s.pk,json_extract(v.value,'$[0]') AS value FROM source s
+                   CROSS JOIN session_field_count v ON v.session_pk=s.pk
+                   WHERE s.ready AND v.field IN ('own','own_undated')
+                 UNION SELECT s.pk,m.role FROM source s
+                   CROSS JOIN message m INDEXED BY message_session ON m.session_pk=s.pk
+                   WHERE NOT s.ready AND {own}",
+                session_sql::current("s", "values")
             ),
             "written_by" => format!(
                 "SELECT DISTINCT m.session_pk AS pk,m.written_by AS value FROM message m WHERE {own}"

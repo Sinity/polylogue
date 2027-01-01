@@ -143,9 +143,9 @@ fn logical_roots(
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// The extrema are themselves shown messages. If they lie on one day or
-/// adjacent days, there is no intervening day whose activity is unknown.
-/// A cut through the span, or a gap, needs the original timestamps.
+/// A stored lower bound is an observed start. The upper bound is also
+/// observed for exact spans, but can include the rest of a time bucket
+/// for an uncertain window. Count a day only with an observed witness.
 fn session_days(
     reader: &Reader<'_>,
     selection: &Selection<'_>,
@@ -161,18 +161,18 @@ fn session_days(
     let (condition, params) = membership.member_condition("s.pk")?;
     let conn = reader.conn()?;
     let mut statement = conn.prepare(&format!(
-        "SELECT s.pk, CASE WHEN {} THEN b.value END
-         FROM session s LEFT JOIN session_field_count b ON b.session_pk=s.pk AND b.field='own_span'
+        "SELECT s.pk, CASE WHEN {} THEN b.value END, b.field IS 'own_span'
+         FROM session s LEFT JOIN session_field_count b ON b.session_pk=s.pk AND b.field IN ('own_span','own_window')
          WHERE {condition}",
         session_sql::current("s", "values")
     ))?;
     let rows = statement.query_map(rusqlite::params_from_iter(params.iter()), |r| {
-        <(i64, Option<String>)>::try_from(r)
+        <(i64, Option<String>, bool)>::try_from(r)
     })?;
     let mut sessions: BTreeMap<_, std::collections::HashSet<i64>> = BTreeMap::new();
     let mut unresolved = Vec::new();
     for row in rows {
-        let (pk, span) = row?;
+        let (pk, span, exact) = row?;
         if let Some(span) = span
             && !selection.undated
         {
@@ -182,14 +182,21 @@ fn session_days(
             {
                 continue;
             }
-            if selection.since.is_none_or(|from| lo >= from)
-                && selection.until.is_none_or(|end| hi < end)
-            {
-                let first = crate::calendar::date(day, lo)?;
-                let last = crate::calendar::date(day, hi)?;
-                if first == last || first.tomorrow().ok() == Some(last) {
-                    sessions.entry(first).or_default().insert(pk);
-                    sessions.entry(last).or_default().insert(pk);
+            let first = selection.since.is_none_or(|from| lo >= from);
+            let last = exact && selection.until.is_none_or(|end| hi < end);
+            // An exclusive end clips the last possible millisecond. The
+            // disjointness test above guarantees that end > lo here.
+            let start = selection.since.map_or(lo, |from| from.max(lo));
+            let stop = selection.until.map_or(hi, |end| (end - 1).min(hi));
+            if start > stop {
+                continue;
+            }
+            if first || last {
+                let left = crate::calendar::date(day, start)?;
+                let right = crate::calendar::date(day, stop)?;
+                if left == right || (first && last && left.tomorrow().ok() == Some(right)) {
+                    sessions.entry(left).or_default().insert(pk);
+                    sessions.entry(right).or_default().insert(pk);
                     continue;
                 }
             }

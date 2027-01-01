@@ -252,7 +252,7 @@ fn a_directory_two_lookups_state_counts_its_session_under_one_repository() {
 }
 
 #[test]
-fn model_facets_keep_authorship_branch_and_unknowns_when_using_token_groups() {
+fn model_and_role_facets_keep_authorship_branch_and_unknowns() {
     use polylogue_model::PromptKind;
     let mut f = WriterArchive::new();
     let mut responses: Vec<_> = (0..512)
@@ -291,13 +291,18 @@ fn model_facets_keep_authorship_branch_and_unknowns_when_using_token_groups() {
     f.writer.summarize().unwrap();
     f.writer.stop();
     let pool = f.reads().unwrap();
-    let run = || {
+    let run = |family: &str| {
         let r = pool.reader().unwrap();
         crate::fixture::steps(r.conn().unwrap(), |_| {
-            all(&r, "SELECT pk AS _pk FROM session", "models").0
+            all(&r, "SELECT pk AS _pk FROM session", family).0
         })
     };
-    let (current, fast) = run();
+    let (current, fast) = run("models");
+    let (roles, role_steps) = run("roles");
+    assert_eq!(roles.len(), 2);
+    for role in ["assistant", "user"] {
+        assert_eq!(find(&roles, "roles", Some(role))["global_count"], 1);
+    }
     assert_eq!(current.len(), 4, "{current:?}");
     for model in [None, Some(""), Some("one"), Some("delegated")] {
         assert_eq!(find(&current, "models", model)["global_count"], 1);
@@ -307,7 +312,10 @@ fn model_facets_keep_authorship_branch_and_unknowns_when_using_token_groups() {
         "INSERT INTO summary_pending(session_pk,from_order) SELECT pk,X'' FROM session",
     )
     .unwrap();
-    let (direct, fallback) = run();
+    let (direct, fallback) = run("models");
+    let (raw_roles, raw_steps) = run("roles");
+    assert_eq!(roles, raw_roles);
+    assert!(role_steps * 4 < raw_steps, "{role_steps} vs {raw_steps}");
     assert_eq!(current, direct);
     eprintln!("model facets: current {fast} steps, pending {fallback}");
     assert!(fast * 2 < fallback, "{fast} vs {fallback}");

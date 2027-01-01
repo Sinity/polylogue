@@ -136,11 +136,37 @@ fn daily_session_spans_prove_only_occupied_days_in_the_window() {
     assert_eq!(run(&window).0.days, [("2026-10-25".into(), 1)]);
     window.since = Some(boundary + 1);
     assert!(run(&window).0.days.is_empty());
+    window.since = Some(start);
+    window.until = Some(boundary);
+    let (clipped, clipped_steps) = run(&window);
+    assert_eq!(clipped.days, [("2026-10-24".into(), 1)]);
     let db = crate::archive::open_write(&w.archive.index_db(), 64).unwrap();
+    // A conservative end can reach the next day without any message
+    // starting there. The lower bound still witnesses the first day.
+    db.execute(
+        "UPDATE session_field_count SET field='own_window',value=json_array(?1,?2)
+                WHERE field='own_span' AND session_pk=?3",
+        rusqlite::params![
+            start,
+            boundary + 86_400_000,
+            w.session_pk("claude-code:dense")
+        ],
+    )
+    .unwrap();
+    let (bounded, bounded_steps) = run(&window);
+    assert_eq!(bounded, clipped);
+    let dense = Selection::one(w.session_pk("claude-code:dense"));
+    assert_eq!(
+        run(&dense).0.days,
+        [("2026-10-24".into(), 1), ("2026-10-25".into(), 1)]
+    );
     db.execute_batch(
         "INSERT INTO summary_pending(session_pk,from_order) SELECT pk,X'' FROM session",
     )
     .unwrap();
+    let (raw, raw_steps) = run(&window);
+    assert_eq!(raw, clipped);
+    assert!(clipped_steps.max(bounded_steps) * 4 < raw_steps);
     let (direct, fallback) = run(&all);
     assert_eq!(direct, summarized);
     eprintln!("daily sessions: current {fast} steps, pending {fallback}");
