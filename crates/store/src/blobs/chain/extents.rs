@@ -38,6 +38,7 @@ pub(super) struct ExtentList {
 pub(super) struct Snapshot {
     pub(super) conn: Connection,
     page: Vec<ExtentRow>,
+    listing: Option<Vec<ChainExtent>>,
 }
 
 impl Snapshot {
@@ -45,6 +46,7 @@ impl Snapshot {
         Self {
             conn,
             page: Vec::new(),
+            listing: None,
         }
     }
 }
@@ -103,11 +105,12 @@ impl ExtentList {
         input: &str,
         chain: i64,
         range: Range<u64>,
+        listing: Option<&mut Vec<ChainExtent>>,
     ) -> Result<(Self, Option<BlobHash>)> {
         let _timing: crate::timing::TimedStageTimer =
             crate::timing::start_stage(crate::timing::TimedStage::BlobCatalog);
         let Range { start, end: length } = range;
-        let checked = check(conn, input, chain, start, length, None)?;
+        let checked = check(conn, input, chain, start, length, listing)?;
         Ok((
             Self {
                 snapshot: Mutex::new(None),
@@ -123,8 +126,11 @@ impl ExtentList {
     }
 
     /// Keep the very snapshot used for capture through the first read.
-    pub(super) fn begin_read(&self, conn: Connection) {
-        *self.snapshot.locked() = Some(Snapshot::new(conn));
+    pub(super) fn begin_read(&self, conn: Connection, listing: Option<Vec<ChainExtent>>) {
+        *self.snapshot.locked() = Some(Snapshot {
+            listing,
+            ..Snapshot::new(conn)
+        });
     }
 
     #[cfg(test)]
@@ -146,6 +152,10 @@ impl ExtentList {
         let mut slot =
             crate::ResultExt::or_internal(self.snapshot.lock(), "stored extents lock poisoned")?;
         let conn = match slot.take() {
+            Some(Snapshot {
+                listing: Some(checked),
+                ..
+            }) => return Ok(checked),
             Some(snapshot) => snapshot.conn,
             None => open(&self.catalog)?,
         };

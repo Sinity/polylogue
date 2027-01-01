@@ -223,6 +223,12 @@ fn an_immediate_suffix_read_uses_the_checked_snapshot_and_rechecks_after_release
     store(&w, bytes(&w.archive, 3, b"def")).unwrap();
     let blobs = w.archive.blobs().unwrap();
     let (latest, comparing) = w.archive.open_latest_chain("input").unwrap().unwrap();
+    let (selected, whole) = w.archive.open_latest_comparison("input").unwrap().unwrap();
+    assert_eq!(selected, latest);
+    let (_, released) = w.archive.open_latest_comparison("input").unwrap().unwrap();
+    released.release();
+    let expected = comparing.extents().unwrap();
+    let (_, comparing) = w.archive.open_latest_chain("input").unwrap().unwrap();
     let parsing = w
         .archive
         .open_chain_range("input", latest.chain, 4..latest.length)
@@ -231,6 +237,10 @@ fn an_immediate_suffix_read_uses_the_checked_snapshot_and_rechecks_after_release
     // Simulate a replaced mapping. Neither open read may splice in the
     // replacement, and neither can silently adopt it on a later lookup.
     db.execute("UPDATE extent SET blob=(SELECT blob FROM extent WHERE chain_offset=0) WHERE chain_offset=3", []).unwrap();
+    // Only the immediate comparison can use the original descriptors.
+    assert_eq!(whole.extents().unwrap(), expected);
+    assert!(whole.extents().is_err());
+    assert!(released.extents().is_err());
     assert_eq!(comparing.read_range(&blobs, 0, 6).unwrap(), b"abcdef");
     assert_eq!(parsing.read_range(&blobs, 4, 6).unwrap(), b"ef");
     assert!(comparing.extents().is_err());
