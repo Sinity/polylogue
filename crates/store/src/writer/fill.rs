@@ -117,8 +117,10 @@ impl IndexWriterThread {
             )?;
         }
         if after.as_deref() != Some("") {
-            Steps::new(&self.index, INDEX_WRITER, "index start")
-                .step("composition", fill::freeze_names(&self.index))?;
+            Steps::new(&self.index, INDEX_WRITER, "index start").step(
+                "composition",
+                fill::freeze_names(&self.index, after.as_deref().unwrap_or_default()),
+            )?;
             loop {
                 self.fill_step(|context| {
                     let mut step = fill::FillStep::new(context);

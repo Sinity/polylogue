@@ -182,36 +182,115 @@ const SESSION: &str = "3:";
 /// Settlement can insert and remove sessions. Freeze the same population
 /// as a single pass, including unbound names whose old rows may go. Keep
 /// it in SQLite's temporary files, never a cursor across writer commits.
-pub(in crate::writer) fn freeze_names(index: &Connection) -> Result<()> {
+pub(in crate::writer) fn freeze_names(index: &Connection, after: &str) -> Result<()> {
     index.execute_batch(
         "DROP TABLE IF EXISTS temp.fill_names;
          CREATE TEMP TABLE fill_names(name TEXT PRIMARY KEY) WITHOUT ROWID, STRICT;",
     )?;
-    // Deduplicate after binding, as for an incremental edit.
+    if after < DOCUMENT {
+        // Deduplicate after binding, as for an incremental edit.
+        index.execute(
+            "INSERT INTO temp.fill_names
+             SELECT ?1 || json_array(
+                 coalesce((SELECT session_id FROM session_binding WHERE alias=l.parent_id LIMIT 1), l.parent_id),
+                 coalesce((SELECT session_id FROM session_binding WHERE alias=l.child_id LIMIT 1), l.child_id),
+                 l.kind, l.reason)
+             FROM link_parse l WHERE true ON CONFLICT DO NOTHING",
+            [LINK],
+        )?;
+    }
+    if after < SESSION {
+        index.execute(
+            "INSERT INTO temp.fill_names SELECT ?1 || document_id FROM document_parse
+             WHERE document_id>?2 ON CONFLICT DO NOTHING",
+            [DOCUMENT, after.strip_prefix(DOCUMENT).unwrap_or_default()],
+        )?;
+    }
+    // Jump to the next distinct ID using the two statement indexes.
+    // The temp primary key deduplicates all sources. A binding target can
+    // be after the checkpoint even when the alias itself was settled.
     index.execute(
-        "INSERT INTO temp.fill_names
-         SELECT ?1 || json_array(
-             coalesce((SELECT session_id FROM session_binding WHERE alias=l.parent_id LIMIT 1), l.parent_id),
-             coalesce((SELECT session_id FROM session_binding WHERE alias=l.child_id LIMIT 1), l.child_id),
-             l.kind, l.reason)
-         FROM link_parse l WHERE true ON CONFLICT DO NOTHING",
-        [LINK],
-    )?;
-    index.execute(
-        "INSERT INTO temp.fill_names SELECT ?1 || document_id FROM document_parse
-         WHERE true ON CONFLICT DO NOTHING",
-        [DOCUMENT],
-    )?;
-    index.execute(
-        "WITH stated(id) AS MATERIALIZED (
-             SELECT session_id FROM session_parse UNION SELECT session_id FROM message_parse
-             UNION SELECT session_id FROM event_parse WHERE session_id IS NOT NULL
-             UNION SELECT id FROM session
+        "WITH RECURSIVE messages(id) AS (
+             SELECT min(session_id) FROM message_parse WHERE session_id>?2
+             UNION ALL
+             SELECT (SELECT min(session_id) FROM message_parse WHERE session_id>messages.id)
+             FROM messages WHERE id IS NOT NULL
+         ), events(id) AS (
+             SELECT min(session_id) FROM event_parse WHERE session_id>?2
+             UNION ALL
+             SELECT (SELECT min(session_id) FROM event_parse WHERE session_id>events.id)
+             FROM events WHERE id IS NOT NULL
+         ), remaining(id) AS (
+             SELECT session_id FROM session_parse WHERE session_id>?2
+             UNION ALL SELECT id FROM messages
+             UNION ALL SELECT id FROM events
+             UNION ALL SELECT id FROM session WHERE id>?2
+             UNION ALL SELECT b.session_id FROM session_binding b WHERE b.session_id>?2 AND (
+                 EXISTS (SELECT 1 FROM session_parse WHERE session_id=b.alias)
+                 OR EXISTS (SELECT 1 FROM message_parse WHERE session_id=b.alias)
+                 OR EXISTS (SELECT 1 FROM event_parse WHERE session_id=b.alias)
+                 OR EXISTS (SELECT 1 FROM session WHERE id=b.alias))
          )
          INSERT INTO temp.fill_names
-         SELECT ?1 || id FROM stated
-         UNION SELECT ?1 || b.session_id FROM session_binding b JOIN stated s ON s.id=b.alias",
-        [SESSION],
+         SELECT ?1 || id FROM remaining WHERE id IS NOT NULL ON CONFLICT DO NOTHING",
+        [SESSION, after.strip_prefix(SESSION).unwrap_or_default()],
     )?;
     Ok(())
+}
+
+#[test]
+fn settlement_selects_names_without_reading_every_statement() {
+    use crate::fixture::writer::{WriterArchive, event, prose};
+    fn cost(count: u32) -> (u64, u64) {
+        let mut w = WriterArchive::unread();
+        w.events = (1..=count)
+            .map(|n| event("claude-code:e", "notice", i64::from(n), None))
+            .collect();
+        w.write(
+            "a",
+            (1..=count)
+                .flat_map(|n| prose("b", n, i64::from(n), "test"))
+                .collect(),
+        );
+        assert!(w.writer.flush().unwrap().errors.is_empty());
+        let db = Connection::open(w.archive.index_db()).unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        // An early stated alias can bind to a name beyond the resume key.
+        tx.execute(
+            "INSERT INTO session_alias(input_pk,chain,session_id,alias)
+             SELECT input_pk, chain, 'claude-code:z', 'claude-code:a' FROM session_parse LIMIT 1",
+            [],
+        )
+        .unwrap();
+        let freeze = |after: &str| {
+            let (_, steps) = crate::fixture::steps(&*tx, |_| freeze_names(&tx, after).unwrap());
+            let keys = tx
+                .prepare("SELECT name FROM temp.fill_names WHERE name>?1 ORDER BY name")
+                .unwrap()
+                .query_map([after], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            (keys, steps)
+        };
+        let (all, full) = freeze("");
+        assert_eq!(
+            all,
+            [
+                "3:claude-code:a",
+                "3:claude-code:b",
+                "3:claude-code:e",
+                "3:claude-code:z"
+            ]
+        );
+        let (suffix, resumed) = freeze("3:claude-code:e");
+        assert_eq!(suffix, &all[3..]);
+        (full, resumed)
+    }
+    let small = cost(16);
+    let large = cost(1024);
+    eprintln!(
+        "settlement (full,resumed), 16 and 1024 statements of each kind: {small:?}, {large:?}"
+    );
+    assert!(large.0 <= small.0 + 100 && large.1 <= small.1 + 100);
 }
