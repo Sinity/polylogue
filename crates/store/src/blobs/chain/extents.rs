@@ -80,11 +80,12 @@ row! {
                 ORDER BY a.chain_offset DESC LIMIT 1
               ), ?3)
             ORDER BY e.chain_offset LIMIT ?5";
-        const RANGE = "SELECT e.chain_offset AS offset,e.length,e.blob,e.blob_offset,b.length AS size,
+        const RANGE = concat!(
+            "SELECT e.chain_offset AS offset,e.length,e.blob,e.blob_offset,b.length AS size,
                 CASE WHEN ?5 THEN b.location END AS storage
-            FROM inputs.extent e JOIN inputs.blob b ON b.hash=e.blob
-            WHERE e.input=?1 AND e.chain=?2 AND e.chain_offset<?3 AND e.chain_offset+e.length>?4
-            ORDER BY e.chain_offset";
+            FROM inputs.extent e JOIN inputs.blob b ON b.hash=e.blob ",
+            include_str!("overlap.sql")
+        );
     }
 }
 

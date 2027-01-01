@@ -8,6 +8,28 @@ use crate::{Result, StoreError};
 use rusqlite::{Connection, OpenFlags};
 use std::path::{Path, PathBuf};
 
+/// A query accelerator, never an evidence format step. A release must
+/// accept both layouts before a later writer can install the index.
+const LONG_EXTENT: &str = include_str!("long_extent.sql");
+
+fn layout_difference(
+    file: &ArchiveFile,
+    version: u32,
+    mut stored: Vec<(String, String, String)>,
+) -> Result<String> {
+    if file.schema == crate::source::ArchiveSchema::Inputs && version >= 2 {
+        // Only this exact, non-unique definition is optional. A different
+        // predicate, a uniqueness constraint or a namesake still fails.
+        stored.retain(|(kind, name, sql)| {
+            !(kind == "index" && name == "extent_long_end" && *sql == super::statement(LONG_EXTENT))
+        });
+    }
+    Ok(difference(
+        &stored,
+        &declared_rows(&file.steps[..version as usize])?,
+    ))
+}
+
 /// An archive file this build opens, or one still to be created.
 pub struct Inspected<'a> {
     file: &'a ArchiveFile,
@@ -71,7 +93,7 @@ pub fn inspect<'a>(
             current: file.version(),
         });
     }
-    let difference = difference(&stored, &declared_rows(&file.steps[..version as usize])?);
+    let difference = layout_difference(file, version, stored)?;
     if !difference.is_empty() {
         return Err(StoreError::SchemaDiffers {
             database,
@@ -200,8 +222,7 @@ pub fn check(conn: &Connection, file: &ArchiveFile) -> Result<Option<String>> {
             file.version()
         )));
     }
-    let declared = declared_rows(&file.steps[..found as usize])?;
-    let difference = difference(&schema_rows(conn, schema)?, &declared);
+    let difference = layout_difference(file, found, schema_rows(conn, schema)?)?;
     Ok((!difference.is_empty()).then_some(difference))
 }
 
