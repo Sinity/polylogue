@@ -626,6 +626,7 @@ impl FileWork {
         let mut now = Vec::new();
         source.bytes(from).take(length).read_to_end(&mut now)?;
         self.times.prefix_bytes += length;
+        self.times.prefix_stored_bytes += length;
         if matches!(self.file.named, Named::Provider(_)) {
             self.times.provider_prefix_bytes += length;
         }
