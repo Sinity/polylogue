@@ -814,7 +814,7 @@ fn growing_provider_rechecks_each_distinct_blob_on_every_whole_comparison() {
             .write_all(suffix.as_bytes())
             .unwrap();
         // As after a restart: it is compared whole, however long it is.
-        e.capture.locations.get_mut(&path).unwrap().compared = None;
+        e.capture.locations.get_mut(&path).unwrap().comparison = Default::default();
         let pass = e.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{:?}", pass.errors);
         let work = pass.file_capture;
@@ -863,7 +863,7 @@ fn growing_provider_rechecks_each_distinct_blob_on_every_whole_comparison() {
         .unwrap()
         .write_all(answer("after", "damage").as_bytes())
         .unwrap();
-    e.capture.locations.get_mut(&path).unwrap().compared = None;
+    e.capture.locations.get_mut(&path).unwrap().comparison = Default::default();
     let pass = e.run_until_idle().unwrap();
     assert_eq!(pass.errors.len(), 1);
     assert_eq!(pass.bytes_stored, 0);
@@ -1354,7 +1354,7 @@ fn repeated_media_across_rollout_extents() {
     file.write_all(b"\n").unwrap();
     std::fs::write(dir.join("rollout-fork.jsonl.zst"), &encoded).unwrap();
     // As after a restart: all of the long prefix is compared.
-    e.capture.locations.get_mut(&path).unwrap().compared = None;
+    e.capture.locations.get_mut(&path).unwrap().comparison = Default::default();
     let pass = e.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     // The one-byte append then proves the whole old prefix. A repeated

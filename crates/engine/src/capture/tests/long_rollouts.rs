@@ -104,20 +104,20 @@ impl Long {
         let path = self.path.clone();
         let capture = &mut self.engine().capture;
         let due = Instant::now();
-        capture
-            .to_compare
-            .get_mut(&path)
-            .expect("a pending comparison")
-            .due = due;
+        let PrefixProof::Provisional(_, timer) =
+            &mut capture.locations.get_mut(&path).unwrap().comparison
+        else {
+            panic!("a pending comparison")
+        };
+        timer.due = due;
         assert!(capture.wakes_at().is_some_and(|wake| wake <= due));
     }
 
     fn due_at(&mut self) -> Option<Instant> {
         let path = self.path.clone();
-        self.engine()
-            .capture
-            .to_compare
-            .get(&path)
+        self.engine().capture.locations[&path]
+            .comparison
+            .deadline()
             .map(|check| check.due)
     }
 
@@ -187,7 +187,14 @@ fn an_append_is_routed_once_but_only_its_header_can_name_the_input() {
     assert_eq!(captured.times.prefix_bytes, 0);
     assert!(captured.reached.is_none());
     engine.capture.stored_file(captured, &mut report);
-    assert_eq!(engine.capture.to_compare[&path].due, due);
+    assert_eq!(
+        engine.capture.locations[&path]
+            .comparison
+            .deadline()
+            .unwrap()
+            .due,
+        due
+    );
     let (redirected, _) = offer_one(&mut engine.capture);
     let next = "codex:rollout:next@test-machine";
     assert_eq!(redirected.input.id, next);
@@ -199,6 +206,11 @@ fn an_append_is_routed_once_but_only_its_header_can_name_the_input() {
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(report.inputs_changed, 1);
     assert_eq!(engine.capture.locations[&path].input_id, next);
+    assert!(matches!(
+        engine.capture.locations[&path].comparison,
+        PrefixProof::Whole(_)
+    ));
+    assert!(!engine.capture.to_compare.contains(&path));
     // The new input can share unchanged chunks with the original.
     assert!(long.input_holds_file(next));
     assert!(long.end_only(), "the old input's debt is still recorded");
@@ -229,7 +241,14 @@ fn an_incomplete_or_rotated_header_cannot_clear_a_pending_comparison() {
         assert_eq!(captured.result.is_err(), rotate);
         assert!(captured.reached.is_none());
         engine.capture.stored_file(captured, &mut report);
-        assert_eq!(engine.capture.to_compare[&path].due, due);
+        assert_eq!(
+            engine.capture.locations[&path]
+                .comparison
+                .deadline()
+                .unwrap()
+                .due,
+            due
+        );
         assert_eq!(engine.capture.locations[&path].input_id, INPUT);
         assert!(engine.capture.waiting.by_key.is_empty());
     }
@@ -290,7 +309,10 @@ fn an_already_observed_length_cannot_buy_more_idle_time() {
     let path = long.path.clone();
     let mut report = Report::default();
     let engine = long.engine();
-    let before = engine.capture.to_compare[&path];
+    let before = engine.capture.locations[&path]
+        .comparison
+        .deadline()
+        .unwrap();
     admit(&mut engine.capture, &path, "codex", true, &mut report);
     let (work, _) = offer_one(&mut engine.capture);
     let captured = work.run(&engine.worker_context(), engine.pool.shared());
@@ -300,9 +322,54 @@ fn an_already_observed_length_cannot_buy_more_idle_time() {
     let length = captured.reached.unwrap().length;
     engine.capture.locations.get_mut(&path).unwrap().stored = length;
     engine.capture.stored_file(captured, &mut report);
-    assert_eq!(engine.capture.to_compare[&path], before);
+    assert_eq!(
+        engine.capture.locations[&path]
+            .comparison
+            .deadline()
+            .unwrap(),
+        before
+    );
     assert!(report.errors.is_empty());
     assert!(long.end_only());
+}
+
+#[test]
+fn an_append_reply_cannot_reopen_an_expired_or_reloaded_proof() {
+    use super::scheduling::{admit, offer_one};
+    let mut long = Long::stored();
+    let path = long.path.clone();
+    for reload in [false, true] {
+        long.append(&answer(if reload { "a2" } else { "a0" }, "one"));
+        long.pass();
+        long.append(&answer(if reload { "a3" } else { "a1" }, "two"));
+        let mut report = Report::default();
+        let engine = long.engine();
+        admit(&mut engine.capture, &path, "codex", true, &mut report);
+        let (work, _) = offer_one(&mut engine.capture);
+        let captured = work.run(&engine.worker_context(), engine.pool.shared());
+        assert!(captured.provisional_at.is_some());
+        if reload {
+            // The same path is known again without a proof in this run.
+            engine.capture.locations.get_mut(&path).unwrap().comparison = PrefixProof::Unknown;
+        } else {
+            long.time_passes();
+        }
+        let capture = &mut long.engine().capture;
+        capture.compare_due_files();
+        capture.stored_file(captured, &mut report);
+        assert!(report.errors.is_empty());
+        assert!(matches!(
+            capture.locations[&path].comparison,
+            PrefixProof::Due
+        ));
+        assert!(capture.changed.contains(&path));
+        assert!(!capture.to_compare.contains(&path));
+        assert_eq!(
+            long.pass().file_capture.provider_prefix_bytes,
+            long.length()
+        );
+        assert!(!long.end_only());
+    }
 }
 
 #[test]
@@ -317,7 +384,11 @@ fn continuous_appends_extend_idle_but_never_the_first_rollouts_limit() {
     assert!(long.end_only());
     let path = long.path.clone();
     let mut due = long.due_at().unwrap();
-    let limit = long.engine().capture.to_compare[&path].limit;
+    let limit = long.engine().capture.locations[&path]
+        .comparison
+        .deadline()
+        .unwrap()
+        .limit;
     assert_eq!(limit, due + (ROLLOUT_LIMIT - COMPARE_IDLE));
     assert!(due <= Instant::now() + COMPARE_IDLE);
     assert!(long.engine().capture.wakes_at().unwrap() <= due);
@@ -328,14 +399,23 @@ fn continuous_appends_extend_idle_but_never_the_first_rollouts_limit() {
         assert_eq!(report.file_capture.prefix_stored_bytes, END);
         total.add(report);
         assert_eq!(total.prefix_bytes_by_origin["codex"], (n + 1) * END);
-        let next = long.engine().capture.to_compare[&path];
+        let next = long.engine().capture.locations[&path]
+            .comparison
+            .deadline()
+            .unwrap();
         assert!(next.due > due);
         assert_eq!(next.limit, limit);
         due = next.due;
         // A watcher echo and a scan of unchanged facts add no time.
         long.engine().capture.changed.insert(path.clone());
         long.pass();
-        assert_eq!(long.engine().capture.to_compare[&path], next);
+        assert_eq!(
+            long.engine().capture.locations[&path]
+                .comparison
+                .deadline()
+                .unwrap(),
+            next
+        );
     }
 
     // One more append arrives as the time comes.

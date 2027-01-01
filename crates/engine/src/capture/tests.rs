@@ -453,7 +453,7 @@ fn a_walk_keeps_matching_files_out_of_the_changed_queue_and_checks_them_late() {
     // None of these post-listing changes is named by a watcher.
     append(1, "late");
     std::fs::remove_file(path(2)).unwrap();
-    capture.locations.get_mut(&path(3)).unwrap().due = true;
+    capture.locations.get_mut(&path(3)).unwrap().comparison = PrefixProof::Due;
     capture.locations.get_mut(&path(4)).unwrap().stored = 1;
     capture.look(&mut report, &mut phases).unwrap();
     assert_eq!(capture.found.len(), 2);
@@ -941,7 +941,7 @@ fn an_append_behind_a_long_prefix_is_long_work() {
     let facts = FileFacts::of(&std::fs::metadata(&path).unwrap());
     let mut report = Report::default();
     // As after a restart: nothing says how far the file was compared.
-    engine.capture.locations.get_mut(&path).unwrap().compared = None;
+    engine.capture.locations.get_mut(&path).unwrap().comparison = Default::default();
     let queued = engine
         .capture
         .compare_file(&found, facts, false, &mut report)
@@ -967,7 +967,7 @@ fn a_long_prefix_changed_with_an_append_is_stored_as_a_rewrite() {
     let (mut engine, _lock) = engine_of(&home);
     assert!(engine.run_until_idle().unwrap().errors.is_empty());
     let chain = engine.capture.locations[&path].chain;
-    engine.capture.locations.get_mut(&path).unwrap().compared = None;
+    engine.capture.locations.get_mut(&path).unwrap().comparison = Default::default();
     {
         let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         file.seek(std::io::SeekFrom::Start(1 << 20)).unwrap();
