@@ -848,6 +848,16 @@ fn linked_session_under_readers() {
             "fill_microseconds",
             u64::try_from(fill.as_micros()).unwrap(),
         );
+        // A retained SQLite cache is outside the Rust allocator.
+        if let Some(bytes) = w
+            .archive
+            .memory()
+            .into_iter()
+            .find(|part| part.name == "index writer page cache")
+            .and_then(|part| part.used_bytes)
+        {
+            sample.count("index_writer_cache_bytes", bytes);
+        }
         // This is the process high-water mark through this size, including
         // earlier sizes. A fresh process is needed for an isolated peak.
         if let Ok(status) = std::fs::read_to_string("/proc/self/status")

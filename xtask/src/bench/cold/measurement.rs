@@ -418,6 +418,70 @@ impl Observation {
     }
 }
 
+/// A short-lived reservation may have returned to zero by the last poll.
+/// Keep the first observation of each maximum, with the process reading
+/// from that same status. Missing usage is distinct from observed zero.
+pub(super) fn sampled_memory(observations: &[Observation]) -> Value {
+    let mut peaks = BTreeMap::new();
+    for poll in observations {
+        let Some(memory) = poll.status.as_ref().map(|s| &s["memory"]) else {
+            continue;
+        };
+        let Some(components) = memory["components"].as_array() else {
+            continue;
+        };
+        for component in components {
+            let (Some(name), Some(bytes)) =
+                (component["name"].as_str(), component["used_bytes"].as_u64())
+            else {
+                continue;
+            };
+            if peaks.get(name).is_some_and(|(prior, _, _)| *prior >= bytes) {
+                continue;
+            }
+            peaks.insert(
+                name,
+                (
+                    bytes,
+                    poll.seconds,
+                    memory["process"]["anonymous_bytes"].as_u64(),
+                ),
+            );
+        }
+    }
+    Value::Object(peaks.into_iter().map(|(name, (bytes, seconds, anonymous))| {
+        (name.to_owned(), json!({"used_bytes":bytes, "seconds":seconds, "process_anonymous_bytes":anonymous}))
+    }).collect())
+}
+
+#[test]
+fn memory_maxima_keep_the_corresponding_poll_even_after_settlement() {
+    let poll = |seconds, reserved, cache, anonymous: Option<u64>| Observation {
+        seconds,
+        status: Some(json!({"memory":{"components":[
+            {"name":"reserved","used_bytes":reserved},
+            {"name":"cache","used_bytes":cache},
+            {"name":"unused","used_bytes":0},
+            {"name":"unmeasured","limit_bytes":100}],
+            "process":{"anonymous_bytes":anonymous}}})),
+        ..Observation::default()
+    };
+    let peaks = sampled_memory(&[
+        poll(1., 90, 12, Some(120)),
+        Observation::default(),
+        poll(3., 90, 15, Some(125)),
+        poll(4., 0, 17, None),
+    ]);
+    assert_eq!(
+        peaks,
+        json!({
+            "reserved":{"used_bytes":90,"seconds":1.0,"process_anonymous_bytes":120},
+            "cache":{"used_bytes":17,"seconds":4.0,"process_anonymous_bytes":null},
+            "unused":{"used_bytes":0,"seconds":1.0,"process_anonymous_bytes":120}
+        })
+    );
+}
+
 /// When each end state was first seen.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Milestones {

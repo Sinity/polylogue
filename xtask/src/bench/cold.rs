@@ -1571,6 +1571,7 @@ pub fn run(
             "probes": probes,
             "answers": answers,
             "sessions_by_origin": observations.last().map(|o| o.origins.clone()),
+            "sampled_memory": measurement::sampled_memory(&observations),
             "final_status": last_status,
             "opening_steps": unit::opening_stages(&since(0)),
             "log_after_stop": since(log_mark).lines().collect::<Vec<_>>(),
