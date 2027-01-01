@@ -26,6 +26,14 @@ fn sortable(n: i64) -> [u8; 8] {
     ((n as u64) ^ (1 << 63)).to_be_bytes()
 }
 
+/// The inclusive lower bound of ordered rows at this order time.
+/// Order time can differ from the message's recorded timestamp.
+pub fn time_prefix(ms: i64) -> [u8; 9] {
+    let mut prefix = [1; 9];
+    prefix[1..].copy_from_slice(&sortable(ms));
+    prefix
+}
+
 /// A message's `session_order`: bytes that compare as (order time, input,
 /// sequence, record position), an unknown time first. The input's digest
 /// orders inputs by their content and never by arrival.
@@ -38,10 +46,7 @@ pub fn message_order(
     let mut bytes = Vec::with_capacity(MESSAGE);
     match order_time {
         None => bytes.extend_from_slice(&[0; 9]),
-        Some(ms) => {
-            bytes.push(1);
-            bytes.extend_from_slice(&sortable(ms));
-        }
+        Some(ms) => bytes.extend_from_slice(&time_prefix(ms)),
     }
     bytes.push(OF_MESSAGE);
     bytes.extend_from_slice(&blake3::hash(input.as_bytes()).as_bytes()[..16]);
@@ -64,10 +69,7 @@ pub fn event_order(
     let mut bytes = Vec::with_capacity(MESSAGE + 1 + EVENT_TAIL);
     match (shown_anchor, at) {
         (Some(message), _) => bytes.extend_from_slice(message),
-        (None, Some(ms)) => {
-            bytes.push(1);
-            bytes.extend_from_slice(&sortable(ms));
-        }
+        (None, Some(ms)) => bytes.extend_from_slice(&time_prefix(ms)),
         (None, None) => {
             bytes.push(2);
             bytes.extend_from_slice(&[0; 8]);
