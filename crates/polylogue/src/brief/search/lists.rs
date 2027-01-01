@@ -295,11 +295,15 @@ impl Ranking {
                     hit: Hit {
                         session: row.session.clone(),
                         message: row.message.clone(),
+                        output_block: None,
                         found_in: Vec::new(),
                     },
                     at: row.at,
                     places: Vec::new(),
                 });
+            if name == OUTPUT {
+                placed.hit.output_block = row.output_block;
+            }
             if !placed.hit.found_in.contains(&name) {
                 placed.hit.found_in.push(name);
             }
@@ -348,6 +352,7 @@ pub(in crate::brief) fn in_time<T>(
 }
 
 struct Row {
+    output_block: Option<polylogue_store::query::execute::OutputBlock>,
     human: bool,
     session: String,
     message: String,
@@ -362,35 +367,46 @@ struct Page {
 
 /// The best hits of one list, and whether it has more.
 fn best(brief: &BriefContext<'_, '_>, query: &str) -> Result<Page, StoreError> {
-    let answer = crate::daemon::query::recall_page(
-        brief.reader,
-        crate::daemon::query::QueryRequest {
-            page_size: Some(BEST_OF_EACH as u64),
-            ..crate::daemon::query::QueryRequest::new(query, Arc::clone(brief.context))
-        },
-    )
-    .map_err(|failure| failed(query, &failure))?
-    .value
-    .into_rows()
-    .map_err(|failure| failed(query, &failure))?;
-    let rows: Vec<_> = answer
-        .rows
-        .iter()
-        .filter_map(|row| {
-            let text = |name: &str| row.get(name)?.as_str();
-            Some(Row {
-                human: text("written_by") == Some("human"),
-                session: text("session")?.to_owned(),
-                message: text("id")?.to_owned(),
-                at: text("at").and_then(|at| at.parse().ok()),
-            })
-        })
-        .collect();
+    use crate::daemon::query::{QueryRequest, execution_options, unread_output};
+    // These are fixed word lists. Keep their native hit blocks on this
+    // snapshot rather than serializing a listing and rediscovering the hits.
+    let ask = QueryRequest {
+        page_size: Some(BEST_OF_EACH as u64),
+        fields: &[
+            "id".into(),
+            "session".into(),
+            "at".into(),
+            "written_by".into(),
+        ],
+        ..QueryRequest::new(query, Arc::clone(brief.context))
+    };
+    let options = execution_options(brief.reader, &ask, 0).map_err(|f| failed(query, &f))?;
+    let selection = brief.reader.prepare_query_selection(query, &options)?;
+    let program = selection.program();
+    let mut answer = brief.reader.query_page(program, None)?;
+    let blocks = answer.output_blocks(program);
+    let mut rows = Vec::with_capacity(answer.rows.len());
+    for (row, output_block) in answer.rows.iter_mut().zip(blocks) {
+        polylogue_store::query::execute::present(program, row)?;
+        if let (Some(session), Some(message)) = (row["session"].as_str(), row["id"].as_str()) {
+            rows.push(Row {
+                output_block,
+                human: row["written_by"] == "human",
+                session: session.to_owned(),
+                message: message.to_owned(),
+                at: row["at"].as_str().and_then(|at| at.parse().ok()),
+            });
+        }
+    }
     Ok(Page {
-        more: answer.next.is_some(),
-        complete: answer.next.is_none()
-            && answer.incomplete.is_empty()
-            && rows.len() == answer.rows.len(),
+        more: answer.more,
+        complete: !answer.more
+            && program.incomplete.is_empty()
+            && rows.len() == answer.rows.len()
+            && (!rows.is_empty()
+                || unread_output(brief.reader, program)
+                    .map_err(|f| failed(query, &f))?
+                    .is_none()),
         rows,
     })
 }

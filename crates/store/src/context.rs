@@ -763,24 +763,17 @@ impl Reader<'_> {
             .collect())
     }
 
-    /// The tool excerpts for a brief. Its prose comes directly from
-    /// passages, so only output hits need a search for a source block.
+    /// Cut the brief's tool excerpts from the blocks ranked for these words
+    /// on the same snapshot. A plan without a source block searches by message.
     pub fn output_snippets(
         &self,
         words: &[String],
-        messages: &[&str],
+        messages: &[(&str, Option<crate::query::execute::OutputBlock>)],
     ) -> Result<std::collections::HashMap<String, String>> {
         use crate::search::{HitScope, SnippetIndex, SnippetQuery};
         if messages.is_empty() {
             return Ok(Default::default());
         }
-        let mut lookup = self
-            .conn()?
-            .prepare_cached("SELECT pk FROM message WHERE id=?1")?;
-        let scopes = messages
-            .iter()
-            .map(|message| lookup.query_row([message], |r| Ok(HitScope::Message(r.get(0)?))))
-            .collect::<rusqlite::Result<Vec<_>>>()?;
         let index = SnippetIndex::Output;
         let terms = words
             .iter()
@@ -793,8 +786,25 @@ impl Reader<'_> {
             index,
             terms: &terms,
         };
-        Ok(self
-            .snippets(&[query], &scopes)?
+        let snippets = if let Some(blocks) = messages
+            .iter()
+            .map(|(_, block)| block.map(|b| b.0))
+            .collect::<Option<Vec<_>>>()
+        {
+            self.snippets_from_blocks(&query, &blocks)?
+        } else {
+            let mut lookup = self
+                .conn()?
+                .prepare_cached("SELECT pk FROM message WHERE id=?1")?;
+            let scopes = messages
+                .iter()
+                .map(|(message, _)| {
+                    lookup.query_row([message], |r| Ok(HitScope::Message(r.get(0)?)))
+                })
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            self.snippets(&[query], &scopes)?
+        };
+        Ok(snippets
             .into_iter()
             .flatten()
             .map(|s| (s.message, s.text))
