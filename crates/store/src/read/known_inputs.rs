@@ -1,6 +1,8 @@
 //! File positions restored by capture, in one archive read.
 
 use super::*;
+
+mod checkpoint;
 use crate::row::Row;
 
 struct Source {
@@ -205,93 +207,116 @@ impl Reader<'_> {
         include_imported: bool,
     ) -> Result<Vec<KnownInput>> {
         let conn = self.conn()?;
-        let (inputs, mut latest) = match path {
-            Some(path) => {
-                let at = observations_at(conn, machine, path)?;
-                if at.is_empty() {
-                    return Ok(Vec::new());
-                }
-                let ids = serde_json::to_string(&at.keys().collect::<Vec<_>>())?;
-                let mut inputs = sources(conn, Some(&ids), include_imported)?;
-                let Some((number, input)) = at
-                    .into_iter()
-                    .filter(|(input, _)| inputs.contains_key(input))
-                    .map(|(input, number)| (number, input))
-                    .max()
-                else {
-                    return Ok(Vec::new());
-                };
-                let id = crate::input_rows::observation_id(number, &input);
-                // Only an unobserved append needs an ownership check. An
-                // intervening sighting on this machine gives another path
-                // the revision, even if a different input took it over.
-                if let Some(revision) = inputs.get_mut(&input).and_then(|s| s.revision.as_mut())
-                    && revision.number > number
-                    && !conn.exists(
-                        "SELECT EXISTS(SELECT 1 FROM inputs.observation
-                         WHERE input=?1 AND id>?2 AND id<=?3 AND +machine=?4)",
-                        params![
-                            input,
-                            id,
-                            crate::input_rows::observation_id(revision.number, &input),
-                            machine
-                        ],
-                    )?
-                {
-                    revision.observation = Some(number);
-                }
-                (inputs, vec![id])
-            }
-            None => {
-                let mut inputs = sources(conn, None, include_imported)?;
-                if inputs.is_empty() {
-                    return Ok(Vec::new());
-                }
+        let mut out = Vec::new();
+        if let Some(path) = path {
+            let at = observations_at(conn, machine, path)?;
+            positions_at(conn, machine, vec![at], include_imported, &mut out)?;
+        } else {
+            let mut inputs = sources(conn, None, include_imported)?;
+            if !inputs.is_empty() {
                 let latest = latest_paths(conn, machine, &mut inputs)?;
-                (inputs, latest)
+                file_facts(conn, &inputs, latest, &mut out)?;
             }
+        }
+        Ok(out)
+    }
+}
+
+/// Resolve just the changed paths. Read origins, imports and revisions once
+/// for the union of their inputs, including paths that share an inode.
+fn positions_at(
+    conn: &Connection,
+    machine: &str,
+    paths: Vec<HashMap<String, i64>>,
+    include_imported: bool,
+    out: &mut Vec<KnownInput>,
+) -> Result<()> {
+    let ids: HashSet<_> = paths.iter().flat_map(|at| at.keys()).collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let mut inputs = sources(conn, Some(&serde_json::to_string(&ids)?), include_imported)?;
+    let mut latest = Vec::with_capacity(paths.len());
+    for at in &paths {
+        let Some((number, input)) = at
+            .iter()
+            .filter(|(input, _)| inputs.contains_key(*input))
+            .map(|(input, number)| (*number, input))
+            .max()
+        else {
+            continue;
         };
-        // Read file facts only for the surviving paths, in storage order.
-        latest.sort_unstable();
-        let mut facts = conn.prepare_cached(
-            "SELECT kind = 'deleted' AS deleted, commit_number, number,
+        let id = crate::input_rows::observation_id(number, input);
+        // Only an unobserved append needs an ownership check. An
+        // intervening sighting on this machine gives another path
+        // the revision, even if a different input took it over.
+        if let Some(revision) = inputs.get_mut(input).and_then(|s| s.revision.as_mut())
+            && revision.number > number
+            && !conn.exists(
+                "SELECT EXISTS(SELECT 1 FROM inputs.observation
+                         WHERE input=?1 AND id>?2 AND id<=?3 AND +machine=?4)",
+                params![
+                    input,
+                    id,
+                    crate::input_rows::observation_id(revision.number, input),
+                    machine
+                ],
+            )?
+        {
+            revision.observation = Some(number);
+        }
+        latest.push(id);
+    }
+    file_facts(conn, &inputs, latest, out)
+}
+
+fn file_facts(
+    conn: &Connection,
+    inputs: &HashMap<String, Source>,
+    mut latest: Vec<String>,
+    out: &mut Vec<KnownInput>,
+) -> Result<()> {
+    // Read file facts only for the surviving paths, in storage order.
+    latest.sort_unstable();
+    let mut facts = conn.prepare_cached(
+        "SELECT kind = 'deleted' AS deleted, commit_number, number,
                     file_device AS device, file_inode AS inode, file_length AS size,
                     file_mtime_ns AS mtime_ns, file_ctime_ns AS ctime_ns, input, path_bytes
              FROM inputs.observation WHERE id=?",
-        )?;
-        let mut out = Vec::with_capacity(latest.len());
-        for id in latest {
-            let mut rows = facts.query([id])?;
-            let row = rows
-                .next()?
-                .ok_or_else(|| StoreError::stored_data("missing observation"))?;
-            let observation = Observation::from_row(row)?;
-            let input_id: String = row.get("input")?;
-            let path_bytes: Vec<u8> = row.get("path_bytes")?;
-            let source = inputs
-                .get(&input_id)
-                .ok_or_else(|| StoreError::stored_data("unknown observation input"))?;
-            let revision = source.revision.as_ref();
-            let owner = revision.filter(|r| r.observation == Some(observation.number));
-            out.push(KnownInput {
-                path: String::from_utf8_lossy(&path_bytes).into_owned(),
-                path_bytes,
-                input_id,
-                format: source.origin.clone(),
-                facts: observation.facts(owner),
-                chain: revision.map(|r| r.chain),
-                stored: revision.map_or(0, |r| r.length as u64),
-                end_only: revision.is_some_and(|r| r.end_only),
-                committed_at: revision
-                    .map_or(0, |r| r.commit_number)
-                    .max(observation.commit_number)
-                    .max(0) as u64,
-            });
-        }
-        // Keep the same byte-path order for every read.
-        out.sort_unstable_by(|a, b| a.path_bytes.cmp(&b.path_bytes));
-        Ok(out)
+    )?;
+    out.reserve(latest.len());
+    for id in latest {
+        let mut rows = facts.query([id])?;
+        let row = rows
+            .next()?
+            .ok_or_else(|| StoreError::stored_data("missing observation"))?;
+        let observation = Observation::from_row(row)?;
+        let input_id: String = row.get("input")?;
+        let path_bytes: Vec<u8> = row.get("path_bytes")?;
+        let source = inputs
+            .get(&input_id)
+            .ok_or_else(|| StoreError::stored_data("unknown observation input"))?;
+        let revision = source.revision.as_ref();
+        let owner = revision.filter(|r| r.observation == Some(observation.number));
+        out.push(KnownInput {
+            observation_number: observation.number,
+            path: String::from_utf8_lossy(&path_bytes).into_owned(),
+            path_bytes,
+            input_id,
+            format: source.origin.clone(),
+            facts: observation.facts(owner),
+            chain: revision.map(|r| r.chain),
+            stored: revision.map_or(0, |r| r.length as u64),
+            end_only: revision.is_some_and(|r| r.end_only),
+            committed_at: revision
+                .map_or(0, |r| r.commit_number)
+                .max(observation.commit_number)
+                .max(0) as u64,
+        });
     }
+    // Keep the same byte-path order for every read.
+    out.sort_unstable_by(|a, b| a.path_bytes.cmp(&b.path_bytes));
+    Ok(())
 }
 
 /// The path index covers observation IDs. Keep one entry per input until

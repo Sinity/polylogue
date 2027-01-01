@@ -739,7 +739,7 @@ impl Capture {
             SOURCE_STATE,
             move |_| {
                 let known = polylogue_store::cancellation::under(&stop, || {
-                    reads.background_reader()?.known_watched_inputs(&machine)
+                    reads.background_reader()?.resume_watched_inputs(&machine)
                 });
                 // A loop that has ended or wants it read again takes none.
                 give.send(known).ok();

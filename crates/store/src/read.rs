@@ -451,10 +451,14 @@ type IndexConnection = (Connection, Arc<IndexFiles>);
 
 /// What the loop knows about a path from its last look, for comparing
 /// with the file now.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
 pub struct KnownInput {
+    /// Entry order decides path ownership even when commits arrive out of order.
+    observation_number: i64,
+    #[serde(skip)]
     pub path: String,
     /// The location's bytes; `path` shows them as text.
+    #[serde(with = "crate::encoding::bytes_as_text")]
     pub path_bytes: Vec<u8>,
     pub input_id: String,
     pub format: String,
