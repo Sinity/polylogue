@@ -840,6 +840,47 @@ fn quota_projects_exhaustion_before_the_reset() {
 }
 
 #[test]
+fn outcome_counts_use_the_call_clock_and_look_past_the_selection_for_later_evidence() {
+    let mut w = WriterArchive::new();
+    let id = "claude-code:outcomes";
+    let mut rows = shell_runs(
+        id,
+        "claude-code:run",
+        T0,
+        &[
+            ("early", Some(0)),
+            ("unknown", None),
+            ("pending", Some(0)),
+            ("later", Some(0)),
+        ],
+    );
+    rows.pop();
+    rows.remove(5);
+    w.write_session(session(id), rows);
+    let pool = w.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let mut selection = only(&w, id);
+    selection.since = Some(T0 + 1);
+    selection.until = Some(T0 + 3);
+    for pending in [0, 1] {
+        let expected = tool_calls::Outcomes {
+            unknown: 1,
+            no_result: pending,
+            passed_without_result: 1,
+            ..Default::default()
+        };
+        assert_eq!(tool_calls::outcomes(&reader, &selection).unwrap(), expected);
+        assert_eq!(
+            tool_calls::transitions(&reader, &selection, 10)
+                .unwrap()
+                .outcomes,
+            expected
+        );
+        selection.until = None;
+    }
+}
+
+#[test]
 fn transitions_measure_matches_hand_count() {
     let mut w = WriterArchive::new();
     let calls = [
