@@ -1601,3 +1601,59 @@ fn an_untimed_failure_is_not_a_censored_session() {
         }
     }
 }
+
+#[test]
+fn status_skips_priced_sessions_but_resolves_uncertain_days_from_the_rows() {
+    let mut w = WriterArchive::new();
+    let measured = tokens(80, 0, None, 20);
+    let missing = Usage::default();
+    let known = "codex:known";
+    w.write_session(
+        session(known),
+        (0..512)
+            .map(|i| {
+                model_message(
+                    known,
+                    &format!("codex:k{i}"),
+                    "gpt-6-luna",
+                    T0 + i,
+                    if i % 2 == 0 { &measured } else { &missing },
+                )
+            })
+            .collect(),
+    );
+    let other = "codex:unknown";
+    w.write_session(
+        session(other),
+        vec![
+            model_message(other, "codex:before", "not-priced", T0 - 1, &measured),
+            model_message(
+                other,
+                "codex:after",
+                "not-priced",
+                T0 + 1,
+                &Usage::default(),
+            ),
+        ],
+    );
+    let run = || {
+        let pool = w.reads().unwrap();
+        let r = pool.reader().unwrap();
+        crate::fixture::steps(r.conn().unwrap(), |_| {
+            super::unpriced_models_since(&r, T0).unwrap()
+        })
+    };
+    let (answer, fast) = run();
+    assert_eq!(answer.len(), 1);
+    assert_eq!((answer[0].count, answer[0].newest_at), (1, Some(T0 + 1)));
+    let db = crate::archive::open_write(&w.archive.index_db(), 64).unwrap();
+    db.execute_batch(
+        "DELETE FROM session_tokens;
+        INSERT INTO summary_pending(session_pk,from_order) SELECT pk,X'' FROM session",
+    )
+    .unwrap();
+    let (raw, slow) = run();
+    assert_eq!(answer, raw);
+    eprintln!("status pricing: current {fast}, stale {slow} steps");
+    assert!(fast * 4 < slow, "{fast} vs {slow}");
+}

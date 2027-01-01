@@ -334,7 +334,11 @@ transcript usage and are excluded from the measures above.
 
 #### Unpriced responses
 
-A response whose cost the catalog leaves unknown is unpriced, and the function that prices it names why: the model has no row, its rows apply only from a later day, the service tier or speed it ran at has no multiplier, or it carries tokens of a kind (cache reads, cache writes, longer-lived cache writes) the model's row has no rate for. `status` lists the unpriced responses of the last seven days and `measure usage` those of its selection, by model and reason, with their counts; status also gives the newest. A response whose token counts were not reported is unmeasured rather than unpriced and is not listed under a model the catalog knows: a price would not give it a cost.
+`polylogue status` lists catalog gaps for the last seven days. It groups responses by model and reason, with a count and the time of the newest example. Use `measure usage` to check a different selection.
+
+A model may be missing from the catalog, or its first price may come after the response. A known model can also lack a multiplier for the service tier or speed, or a rate for a cache read, write or longer-lived write. If the provider omitted input or output counts, a new price alone cannot supply the cost. Such a response appears only if its model is unknown.
+
+Status uses current token summaries to rule out sessions with no possible gap. For a possible gap it reads the responses, including on the first partial day, so the timestamp and count refer to the actual selection. A pending session or a price override that splits a stored prompt band also uses the individual responses.
 
 **Turn cost and tokens.** Turn structure follows the active path. Turn cost and tokens use the same own-response population as session totals, including responses off the active path: rows in session order before the next turn's first message, with all earlier rows included in the first turn. A turn exposes `cost_complete` and `unpriced_responses`; a partial cost is a lower bound, and `agg sum(cost)` and `agg avg(cost)` report `partial_cost` and `unpriced_cost`.
 

@@ -525,20 +525,68 @@ fn unpriced_responses(
     Ok(tally.models())
 }
 
+/// A current token group covers a superset of the responses that status
+/// counts (it also includes other copies of a shared page). If all groups
+/// touching the window are priced, no member can add a catalog gap.
+/// Otherwise read that session's messages for exact ownership, counts,
+/// timestamps and reasons, including on the partially selected first day.
+fn price_candidates(reader: &Reader<'_>, since: i64) -> Result<Vec<i64>> {
+    const DAY: i64 = 86_400_000;
+    let catalog = reader.archive().price_catalog();
+    let conn = reader.conn()?;
+    let mut statement = conn.prepare(
+        "SELECT t.session_pk,t.model,t.day,t.state,t.prompt_band,
+                t.input,t.output,t.cache_read,t.cache_write,t.reasoning,t.cache_write_long,t.service_tier,t.speed
+         FROM session_tokens t INDEXED BY session_pricing
+         WHERE t.day >= ?1 AND t.model IS NOT NULL ORDER BY t.session_pk",
+    )?;
+    let mut rows = statement.query([since.div_euclid(DAY)])?;
+    let mut candidates = Vec::new();
+    while let Some(row) = rows.next()? {
+        let session = row.get::<_, i64>(0)?;
+        if candidates.last() == Some(&session) {
+            continue;
+        }
+        let model: String = row.get(1)?;
+        let usage = crate::cost::usage_at(row, 5)?;
+        let possible_gap = if usage.input.is_none() || usage.output.is_none() {
+            !catalog.knows(&model)
+        } else {
+            let at = row.get::<_, i64>(2)?.checked_mul(DAY);
+            let band: u64 = row.get(4)?;
+            row.get::<_, i64>(3)? != 0
+                || at.is_none()
+                || catalog
+                    .price_tokens(Some(&model), at, &usage, band + 1)
+                    .is_err()
+        };
+        if possible_gap {
+            candidates.push(session);
+        }
+    }
+    Ok(candidates)
+}
+
 /// The responses at or after `since` (Unix ms) whose cost the price catalog
 /// leaves unknown, by model and reason, most first. Read with the status
 /// snapshot, so a stale price list shows the day a new model or a new kind
 /// of token appears.
 pub fn unpriced_models_since(reader: &Reader<'_>, since: i64) -> Result<Vec<UnpricedModel>> {
-    unpriced_responses(
-        reader,
-        &format!(
-            "m.at >= ?1 AND m.role = 'assistant'
-             AND m.written_by = 'model' AND {}",
-            crate::session_sql::counted_once("m")
-        ),
-        &[SqlValue::Int(since)],
-    )
+    let mut params = vec![SqlValue::Int(since)];
+    let mut condition = format!(
+        "m.at >= ?1 AND m.role = 'assistant' AND m.written_by = 'model' AND {}",
+        crate::session_sql::counted_once("m")
+    );
+    if reader.archive().price_catalog().fits_prompt_bands() {
+        let candidates = price_candidates(reader, since)?;
+        params.push(SqlValue::Text(serde_json::to_string(&candidates)?));
+        condition.push_str(&format!(
+            " AND m.session_pk IN (SELECT value FROM json_each(?2)
+                 UNION SELECT s.pk FROM session s WHERE NOT {})",
+            crate::session_sql::current("s", "tokens")
+        ));
+    }
+    unpriced_responses(reader, &condition, &params)
 }
 
 /// One session's usage at both grains: `own` counts the responses
