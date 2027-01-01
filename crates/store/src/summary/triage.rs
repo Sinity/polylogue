@@ -31,7 +31,7 @@ impl Append {
     }
     /// A success can end an outstanding run. If that is possible, or
     /// a new failure can extend one, finish from the shared message cut.
-    pub(super) fn from_published(&self, conn: &Connection, pk: i64) -> Result<Option<Facts>> {
+    pub(super) fn extend_published(&self, conn: &Connection, pk: i64) -> Result<Option<Facts>> {
         if self.failure {
             return Ok(None);
         }

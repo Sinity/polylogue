@@ -2495,6 +2495,59 @@ fn triage_uses_one_command_history_for_open_and_longest_failures() {
 }
 
 #[test]
+fn an_old_fold_cannot_consume_the_next_publications_marks() {
+    let mut w = WriterArchive::new();
+    w.write("s", prose("s", 1, 1000, "question"));
+    w.writer.summarize().unwrap();
+    w.writer.flush().unwrap();
+    let pk = w.session_pk("claude-code:s");
+    w.writer.stop();
+    let db = crate::archive::open_write(&w.archive.index_db(), 64).unwrap();
+    crate::sql_functions::register(&db).unwrap();
+    let versions = super::builtin_versions();
+    let dirty = || {
+        super::mark(&db, pk, &super::Key::start(), None).unwrap();
+        super::mark(&db, pk, &super::Key::past_every_row(), None).unwrap();
+    };
+    dirty();
+    let mut last = None;
+    super::Pass::new(&versions)
+        .run(
+            &db,
+            &mut |write| {
+                let applied = super::apply(&db, &write, &versions)?;
+                if write.finishes() {
+                    last = Some(write);
+                }
+                Ok(applied)
+            },
+            &|| false,
+            true,
+            &mut || Ok(()),
+        )
+        .unwrap();
+    let old = last.unwrap();
+    assert!(old.sessions[0].folded.is_some());
+    dirty();
+    let pending = super::Token::read(&db, pk).unwrap().unwrap().0;
+    assert_eq!(pending.marked, old.sessions[0].token.marked);
+    assert_ne!(pending.summary, old.sessions[0].token.summary);
+    assert_eq!(
+        super::apply(&db, &old, &versions).unwrap().accepted,
+        [false]
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM summary_mark WHERE session_pk=?1 AND marked=?2",
+            rusqlite::params![pk, pending.marked],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+}
+
+#[test]
 fn a_small_append_leaves_the_process_prefix_off_the_writer() {
     use super::{live, ordered::Key};
     let mut w = WriterArchive::new();

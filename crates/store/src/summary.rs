@@ -1116,7 +1116,8 @@ impl Fold {
         // These outputs belong to the same summary publication as the
         // replayed intervals. The worker keeps the session claim through
         // commit. A changed token rejects the write and neither shortcut
-        // is used by keep_before_recent.
+        // is used to publish stale outputs. A rejection may still use the
+        // upper bound on the unchanged process rows.
         let replace_processes =
             !run.processes_intact && live::processes_after(snapshot, pk, &run.after)?;
         drop(doing);
@@ -1362,7 +1363,8 @@ impl Applied {
             .into_iter()
             .zip(&self.accepted)
             .filter_map(|(session, &accepted)| {
-                let candidate = session.folded?.end?;
+                let folded = session.folded?;
+                let candidate = folded.end?;
                 let (commit, retry) = if accepted {
                     (self.commit?, None)
                 } else {
@@ -1385,7 +1387,10 @@ impl Applied {
                         }
                         _ => 0,
                     };
-                    (session.token.summary?, Some(verified))
+                    (
+                        session.token.summary?,
+                        Some((verified, !folded.replace_processes)),
+                    )
                 };
                 Some((session.pk, candidate, commit, retry))
             })
@@ -1395,8 +1400,8 @@ impl Applied {
         }
         Some(move |cache: &mut ordered::EndStates| {
             for (pk, candidate, commit, retry) in states {
-                if let Some(verified) = retry {
-                    cache.retry(pk, candidate, commit, verified);
+                if let Some((verified, intact)) = retry {
+                    cache.retry(pk, candidate, commit, verified, intact);
                 } else {
                     cache.publish(pk, candidate, commit);
                 }
@@ -1414,8 +1419,13 @@ fn apply_in(tx: &Connection, write: &Write, versions: &Versions) -> Result<Appli
          ON CONFLICT(name, session_pk) DO UPDATE SET version = excluded.version",
     )?;
     for session in &write.sessions {
-        if Token::read(tx, session.pk)?.map(|(token, _)| token) != Some(session.token) {
-            keep_before_recent(tx, session)?;
+        let current = Token::read(tx, session.pk)?.map(|(token, _)| token);
+        if current != Some(session.token) {
+            // A new publication can restart the mark counter. Neither
+            // its marks nor its process rows belong to this fold.
+            if current.is_some_and(|now| now.summary == session.token.summary) {
+                keep_before_recent(tx, session)?;
+            }
             applied.push(false);
             continue;
         }
@@ -1555,8 +1565,8 @@ fn keep_before_recent(tx: &Connection, session: &SessionWrite) -> Result<()> {
         .prepare_cached(
             "SELECT min(key) FROM (
             SELECT min(closed) AS key FROM live_interval WHERE session_pk = ?1 AND closed > ?2
-            UNION ALL SELECT min(opened) FROM live_process WHERE session_pk = ?1 AND opened > ?2
-            UNION ALL SELECT min(ended) FROM live_process WHERE session_pk = ?1 AND ended > ?2
+            UNION ALL SELECT min(opened) FROM live_process WHERE ?3 AND session_pk = ?1 AND opened > ?2
+            UNION ALL SELECT min(ended) FROM live_process WHERE ?3 AND session_pk = ?1 AND ended > ?2
             UNION ALL SELECT min(row_key) FROM commit_link
                 WHERE session_pk = ?1 AND evidence = 'commit-output' AND row_key > ?2
             UNION ALL SELECT min(row_key) FROM pull_request_link
@@ -1565,7 +1575,7 @@ fn keep_before_recent(tx: &Connection, session: &SessionWrite) -> Result<()> {
             UNION ALL SELECT min(row_key) FROM session_url WHERE session_pk = ?1 AND row_key > ?2
         )",
         )?
-        .query_row(params![session.pk, folded.after.0], |r| r.get(0))?;
+        .query_row(params![session.pk, folded.after.0, folded.replace_processes], |r| r.get(0))?;
     let stored = stored.map(Key);
     let before = stored.as_ref().map_or(before, |key| before.min(key));
     let count = folded.kept.partition_point(|state| &state.after < before);
