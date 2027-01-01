@@ -8,6 +8,8 @@ use crate::{Result, StoreError};
 use rusqlite::Connection;
 use rusqlite::ffi;
 use rusqlite::functions::FunctionFlags;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::ffi::{CStr, c_int, c_void};
 
 /// Registers the ranking functions on `conn`.
@@ -110,14 +112,36 @@ struct Bm25Statistics {
     prefix: Option<Prefix>,
 }
 
-/// For one phrase, its contribution decreases with document length.
-/// Even a zero-length text matching once cannot beat this ceiling.
-/// Once the prefix is full of strictly better hits, further single
-/// matches cannot supply either a row or the boundary score.
+/// Keep the weakest competitive score at the top. Positive finite f64s
+/// sort in the same order as their unsigned bits. No text or positions
+/// survive the row. Deep prefixes use the ordinary exact scorer.
 struct Prefix {
-    ceiling: f64,
-    remaining: i64,
+    best: BinaryHeap<Reverse<u64>>,
+    limit: usize,
     last: i64,
+}
+
+impl Prefix {
+    fn floor(&self) -> Option<f64> {
+        (self.best.len() == self.limit)
+            .then(|| f64::from_bits(self.best.peek().expect("nonempty prefix").0))
+    }
+
+    fn observe(&mut self, id: i64, score: f64) {
+        // Count a text only once, even if SQLite evaluates the rank twice.
+        if id <= self.last || !score.is_finite() || score <= 0.0 {
+            return;
+        }
+        self.last = id;
+        let entry = Reverse(score.to_bits());
+        if self.best.len() < self.limit {
+            self.best.push(entry);
+        } else if let Some(mut worst) = self.best.peek_mut()
+            && entry < *worst
+        {
+            *worst = entry;
+        }
+    }
 }
 
 unsafe extern "C" fn drop_prepared(data: *mut c_void) {
@@ -193,9 +217,9 @@ unsafe extern "C" fn bm25(
             let average = tokens as f64 / rows as f64;
             let remaining = ffi::sqlite3_value_int64(*values.add(3));
             let prefix = match weights.as_slice() {
-                [weight] if remaining > 0 => Some(Prefix {
-                    ceiling: contribution(*weight, 1.0, 0.0, average),
-                    remaining,
+                [_] if (1..=8192).contains(&remaining) => Some(Prefix {
+                    best: BinaryHeap::new(),
+                    limit: remaining as usize,
                     last: i64::MIN,
                 }),
                 _ => None,
@@ -214,12 +238,30 @@ unsafe extern "C" fn bm25(
             return fail_from(ctx, code, c"pl_bm25 could not read the row's matches");
         }
         if let [frequency] = prepared.frequency.as_mut_slice() {
-            if instances == 1 && prepared.prefix.as_ref().is_some_and(|p| p.remaining == 0) {
-                // SQL discards this row before it can expose a rank.
-                ffi::sqlite3_result_double(ctx, 0.0);
-                return;
-            }
             *frequency = f64::from(instances);
+            if instances > 0
+                && let Some(floor) = prepared.prefix.as_ref().and_then(Prefix::floor)
+            {
+                // In the single unicode61 column, a hit at token k proves
+                // the text has at least k+1 tokens. Only strict losses can
+                // be discarded: a tie can still determine the page boundary.
+                let ceiling =
+                    |length| contribution(prepared.idf[0], *frequency, length, prepared.average);
+                if ceiling(0.0) >= floor {
+                    let (mut phrase, mut column, mut offset) = (0, 0, 0);
+                    let code = inst(fts, instances - 1, &mut phrase, &mut column, &mut offset);
+                    if code != ffi::SQLITE_OK {
+                        return fail_from(ctx, code, c"pl_bm25 could not read the last match");
+                    }
+                    if ceiling(f64::from(offset) + 1.0) < floor {
+                        ffi::sqlite3_result_double(ctx, 0.0);
+                        return;
+                    }
+                } else {
+                    ffi::sqlite3_result_double(ctx, 0.0);
+                    return;
+                }
+            }
         } else {
             for i in 0..instances {
                 let (mut phrase, mut column, mut offset) = (0, 0, 0);
@@ -243,16 +285,9 @@ unsafe extern "C" fn bm25(
             score += contribution(*idf, *frequency, d, prepared.average);
         }
         if let Some(prefix) = &mut prepared.prefix
-            && prefix.remaining > 0
-            && score > prefix.ceiling
             && let Some(rowid) = api.xRowid
         {
-            // Re-evaluating an expression must never count one text twice.
-            let id = rowid(fts);
-            if id > prefix.last {
-                prefix.last = id;
-                prefix.remaining -= 1;
-            }
+            prefix.observe(rowid(fts), score);
         }
         ffi::sqlite3_result_double(ctx, -score);
         if let Some(fresh) = fresh {

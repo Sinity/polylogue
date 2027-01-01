@@ -212,13 +212,20 @@ fn an_output_prefix_can_skip_lengths_only_after_stronger_hits_fill_it() {
         .map(|i| match i {
             40..=149 => "amber amber amber".to_owned(),
             4080.. => "amber amber amber amber".to_owned(),
-            _ => format!("amber {}", "birch ".repeat(i % 36)),
+            // The frequency alone cannot rule out these repeated hits.
+            _ => format!("{}amber amber amber", "birch ".repeat(i % 36)),
         })
         .collect::<Vec<_>>();
     let conn = index(&texts, &["amber amber".into()]);
     let all = ranked(&conn, "amber", None);
-    for n in [1, 101, 102, 126, 127, 4096] {
-        assert_eq!(ranked(&conn, "amber", Some(n)), &all[..n as usize]);
+    for expression in ["amber", "amb*", r#""amber amber""#] {
+        let exact = ranked(&conn, expression, None);
+        for n in [1, 101, 102, 126, 127, 4096, 8193] {
+            assert_eq!(
+                ranked(&conn, expression, Some(n)),
+                &exact[..exact.len().min(n as usize)]
+            );
+        }
     }
     let costs = |sql: String| {
         let start = std::time::Instant::now();
