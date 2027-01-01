@@ -166,11 +166,13 @@ When a call carries no `request_id`, the MCP server derives one from `tool ‖ o
 
 ## Next calls
 
-Every reply carries at most three ready calls in `next` chosen from the verb's declared next-call table (the same table the CLI's `next:` lines and the web's actions use, [terminal.md#footers-and-next-lines](terminal.md#footers-and-next-lines)), in the same tool's call shape, to run unchanged. A budgeted page puts its continuation first. An error carries one corrected call plus its candidates. These calls stay under 150 tokens together. A listing's paging calls ([query.md](query.md#replies)) come in addition and are bounded by neither: each holds a cursor as long as the position it resumes.
+A reply can carry up to three suggestions in `next` chosen from the verb's declared next-call table (the same table the CLI's `next:` lines and the web's actions use, [terminal.md#footers-and-next-lines](terminal.md#footers-and-next-lines)), in the same tool's call shape, to run unchanged. An error may carry a corrected call and its candidates. The suggestions stay under 150 tokens together. Paging calls are additional and can be longer because they carry the position to resume.
+
+For a [listing](query.md#replies), find the `next page` or `previous page` entry in the envelope’s `next` array. The matching cursor in `value.reply` is null because the request already carries it. For a `read` step, look inside the returned page at `document.footer.next` or `document.footer.previous`. In either case pass that entry’s `request` unchanged to the same tool. Repeating the request on an unchanged reading returns the same items. To advance, use the continuation from the new page.
 
 ## Examples parse
 
-The default row budget is 4,000 estimated tokens. A smaller budget can still produce a larger wire response because the budget applies to the projected rows. The cost uses compact JSON before formatting, excluding the envelope, references and continuation calls. A single oversized row travels intact. In JSON, find the `next page` or `previous page` entry in the envelope's `next` array and pass its `request` unchanged to the same tool. The daemon leaves the matching row cursor in `value.reply` null for MCP callers because the request already carries it.
+The default row budget is 4,000 estimated tokens. A smaller budget can still produce a larger wire response because the budget applies to the projected rows. The cost uses compact JSON before formatting, excluding the envelope, references and continuation calls. A single oversized row travels intact.
 
 Every MCP call printed anywhere (the server instructions, the tool descriptions, `help` and `help --all`, these pages, footers, and the `next` arrays the end-to-end tasks produce) is parsed by the shared `parse_mcp_call` in one test, and every CLI line printed anywhere by the real line parser. Each operation row's examples (one to four, on the Morrow archive) are the source that help screens and tool descriptions quote.
 
