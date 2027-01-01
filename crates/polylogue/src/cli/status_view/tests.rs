@@ -240,6 +240,21 @@ fn extension_versions_and_problems_are_visible_without_details() {
     let text = plain(&status, &[]);
     assert!(text.contains("Extension version mismatch · installed 2.0 · latest capture 1.2"));
     assert!(text.contains("2026-03-01 10:00 · File delivery interrupted"));
+    let problem = &mut status.extensions.get_mut("profile").unwrap().problems[0];
+    problem.text = format!("{} check file access", "example/".repeat(25));
+    for width in [80, 120, usize::MAX] {
+        let text = render(
+            &status,
+            &[],
+            &View {
+                width,
+                ..view(TextStyle::Plain)
+            },
+        );
+        let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(words.matches("check file access").count(), 1, "{text}");
+        assert!(text.lines().all(|l| l.chars().count() <= width.min(120)));
+    }
 }
 
 /// The embedding fill: what it is doing, what the month has cost, and each
