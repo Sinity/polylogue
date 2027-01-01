@@ -328,3 +328,59 @@ fn model_and_role_facets_keep_authorship_branch_and_unknowns() {
     assert_eq!(marked.len(), 3);
     assert!(marked.iter().all(|row| !row["value"].is_null()));
 }
+
+#[test]
+fn a_physical_selection_keeps_children_separate_from_their_logical_root() {
+    use crate::fixture::writer::{link, prose};
+    use polylogue_model::LinkKind;
+    let mut f = WriterArchive::new();
+    let parent = "codex:main";
+    let mut sessions = vec![(
+        session(parent, SessionKind::Main),
+        prose(parent, 0, 0, "root"),
+        vec![],
+    )];
+    for n in 1..=128 {
+        let id = format!("codex:child{n}");
+        sessions.push((
+            session(&id, SessionKind::Subagent),
+            prose(&id, n, 0, "child"),
+            vec![link(LinkKind::Spawn, parent, &id)],
+        ));
+    }
+    f.write_many_linked(sessions);
+    for id in ["codex:child1", "codex:child2"] {
+        f.note("tag", Some("pair"), None, &format!("session:{id}"));
+    }
+    let pool = f.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    for (kind, expected) in [("main", 1), ("subagent", 128)] {
+        let selection = format!("SELECT pk AS _pk FROM session WHERE kind='{kind}'");
+        let (rows, steps) = crate::fixture::steps(reader.conn().unwrap(), |_| {
+            all(&reader, &selection, "basic").0
+        });
+        eprintln!("{kind} basic facets {steps} VM steps");
+        let mut separate = 0;
+        for family in BASIC {
+            let (single, narrow) = crate::fixture::steps(reader.conn().unwrap(), |_| {
+                all(&reader, &selection, family).0
+            });
+            separate += narrow;
+            assert_eq!(
+                single,
+                rows.iter()
+                    .filter(|r| r["family"] == *family)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            );
+        }
+        assert!(steps < separate, "{steps} vs {separate}");
+        let tag = find(&rows, "tags", Some("pair"));
+        let (selected, global) = if kind == "main" { (1, 1) } else { (2, 0) };
+        assert_eq!(tag["selected_count"], selected);
+        assert_eq!(tag["global_count"], global);
+        let origin = find(&rows, "origins", Some("codex"));
+        assert_eq!(origin["selected_count"], expected);
+        assert_eq!(origin["global_count"], 1);
+    }
+}
