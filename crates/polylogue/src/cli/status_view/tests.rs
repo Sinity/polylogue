@@ -1014,6 +1014,51 @@ fn historical_drive_gaps_are_visible_even_without_a_local_walk() {
 }
 
 #[test]
+fn walk_totals_survive_compaction_and_a_reported_root_error_appears_once() {
+    use crate::protocol::status::{DriveRevisions, SourceCoverage};
+    let mut status = answer();
+    let failure = "source root /sample: permission denied";
+    let root = |path, state, error, declined, unrecognized| {
+        serde_json::json!({
+            "path":path,"status":state,"error":error,"collected":0,"ignored":0,
+            "declined":declined,"unrecognized":unrecognized,"unreadable":0
+        })
+    };
+    status.sources = Some(SourceCoverage {
+        watching: true,
+        walks: serde_json::from_value(serde_json::json!({
+            "state":"observed",
+            "machines":[{"machine":"example","observed_at":"2026-03-01T10:00:00Z",
+                "roots":[root("/sample","unavailable",Some(failure),0,0),
+                         root("/other","accessible",Some("watch limit reached"),2,3),
+                         root("/quiet","accessible",None,5,8)]}]
+        }))
+        .unwrap(),
+        drive_authorization_needed: false,
+        drive_revisions: DriveRevisions::NotObserved,
+    });
+    for width in [80, 120, usize::MAX] {
+        let text = render(
+            &status,
+            &[failure.to_owned()],
+            &View {
+                width,
+                ..view(TextStyle::Plain)
+            },
+        );
+        assert!(
+            text.contains("3 watched roots · 7 declined · 11 unrecognized"),
+            "{text}"
+        );
+        assert_eq!(text.matches("permission denied").count(), 1);
+        assert!(text.contains("watch limit reached"));
+        assert!(!text.contains("/quiet"));
+        assert!(text.contains("status --details"));
+    }
+    assert!(plain(&status, &[]).contains("permission denied"));
+}
+
+#[test]
 fn status_separates_file_observations_from_indexed_activity() {
     use crate::protocol::status::{DriveRevisions, SourceCoverage, SourceWalks};
     let mut status = answer();

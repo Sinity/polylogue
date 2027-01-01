@@ -38,6 +38,10 @@ a null `path` and a `path_hex` containing the original bytes in hexadecimal.
 
 ### Every file in one class
 
+For each machine, `polylogue status` totals declined and unrecognized files
+across the roots in its latest walk. Use `polylogue status --details` for
+individual roots, locations and patterns.
+
 | Class | Meaning | What happens |
 |---|---|---|
 | `collected` | matched by a location and claimed by its origin | stored as bytes (or row dumps), and parsed when the origin has a parser |

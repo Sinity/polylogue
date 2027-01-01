@@ -1202,7 +1202,26 @@ fn sources(status: &Answer, view: &View<'_>, more: &mut bool) -> Vec<String> {
         }));
         if !view.details {
             *more = true;
-            lines.push(format!("{} watched roots", coverage.roots.len()));
+            let roots = &coverage.roots;
+            let mut totals = vec![match roots.len() {
+                1 => "1 watched root".to_owned(),
+                n => format!("{n} watched roots"),
+            }];
+            for (count, label) in [
+                (
+                    roots.iter().map(|root| root.declined).sum::<u64>(),
+                    "declined",
+                ),
+                (
+                    roots.iter().map(|root| root.unrecognized).sum::<u64>(),
+                    "unrecognized",
+                ),
+            ] {
+                if count > 0 {
+                    totals.push(format!("{} {label}", count_words(count)));
+                }
+            }
+            lines.push(totals.join(" · "));
         }
         for root in &coverage.roots {
             if !view.details
@@ -1235,7 +1254,11 @@ fn sources(status: &Answer, view: &View<'_>, more: &mut bool) -> Vec<String> {
                     }
                 )),
             });
-            if let Some(error) = &root.error {
+            // The daemon also attaches a reported failure to its local
+            // root. Keep the root's state and any separate watch error.
+            if let Some(error) = &root.error
+                && !status.headline.problems.contains(error)
+            {
                 parts.push(view.error(error));
             }
             if !view.details {
