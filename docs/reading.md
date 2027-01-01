@@ -183,7 +183,7 @@ A format encodes a reading or a row table. It never selects content, and it esca
 | `json` | directory bundles, one file per session ([Writing out](#writing-out)) |
 | `bytes` | attachments, hash-checked ([Attachments](#attachments)) |
 
-For a finite transcript page, `polylogue --json REF read` returns the typed reply envelope. Use `polylogue REF read --format json` for the document alone. To quote two messages, run `polylogue REF read --first 2 --format citation`. Combining global `--json` with a streaming encoding such as `citation` or `csv` produces one JSON event per line, from `begin` through the final answer.
+For a finite transcript page, `polylogue --json REF read` returns the typed reply envelope. Use `polylogue REF read --format json` for the document alone. To quote two messages, run `polylogue REF read --first 2 --format citation`. Combining global `--json` with a streaming encoding such as `citation` or `csv` produces one JSON event per line, from `begin` through the final answer. For `citation`, each `record` event with quotations includes a `citations` array alongside `data`. In reading order, each entry gives the footnote `number`, `span` with its half-open byte range, BLAKE3 digest `b3` and whether the block was `selected`. The words remain in `data.parts`.
 
 To inspect failures, run `polylogue 'tool_calls where outcome:error' read`. Each selected block gives you a reference for `polylogue BLOCK read --view trace`. For complete tool inputs and outputs in a session, use `polylogue SESSION read --show tools:full`.
 

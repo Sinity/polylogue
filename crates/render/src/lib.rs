@@ -64,7 +64,9 @@ pub mod results;
 pub mod schema;
 pub mod terminal;
 pub mod web;
-pub use encode::{ARCHIVE_NOTICE, EncodeOptions, Encoder, encode_document, json_bytes};
+pub use encode::{
+    ARCHIVE_NOTICE, Citations, EncodeOptions, Encoder, Quotation, encode_document, json_bytes,
+};
 #[cfg(test)]
 use layout::visit_record;
 pub use layout::{layout_record, visit_document_root, visit_source_block};

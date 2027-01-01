@@ -3974,6 +3974,42 @@ fn a_compaction_line_tells_an_unrecorded_removal_from_none() {
         );
     }
 }
+#[test]
+fn a_repeated_citation_marks_only_the_selected_occurrence() {
+    let items = layout(
+        message(vec![Block::Text {
+            text: "same".into(),
+        }]),
+        &ReadOptions::default(),
+        &LayoutFacts::default(),
+    );
+    let mut first = items.clone();
+    first.insert(
+        1,
+        ReadItem {
+            source: items[1].source.clone(),
+            kind: ItemKind::Indicator {
+                time: None,
+                indicator: IndicatorKind::Selected,
+                text: "selected".into(),
+                expand: None,
+            },
+        },
+    );
+    first.extend(items);
+    let output = encode(&document(first), Format::Citation);
+    let mut lines = output.lines();
+    let first = lines.next().unwrap();
+    assert!(first.ends_with(" (selected)"), "{output}");
+    assert_eq!(
+        lines.next().unwrap(),
+        first
+            .trim_end_matches(" (selected)")
+            .replacen("[^1]", "[^2]", 1)
+    );
+    assert_eq!(lines.next(), None);
+}
+
 /// A Codex message between agents whose body the harness encrypted says so
 /// where the body would be, and carries no ciphertext into the reading.
 #[test]

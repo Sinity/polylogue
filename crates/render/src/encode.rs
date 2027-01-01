@@ -51,6 +51,65 @@ impl Default for EncodeOptions<'_> {
         }
     }
 }
+/// Groups quoted blocks into footnotes across streaming record boundaries.
+#[derive(Default)]
+pub struct Citations {
+    number: u64,
+    message: Option<polylogue_model::MessageId>,
+    marked: Option<Source>,
+}
+
+/// JSON record events already carry the quoted text in their parts.
+#[derive(Serialize)]
+pub struct Quotation<'a> {
+    number: u64,
+    span: String,
+    b3: polylogue_model::BlobHash,
+    selected: bool,
+    #[serde(skip)]
+    text: &'a str,
+}
+
+impl Citations {
+    pub fn push<'a>(&mut self, item: &'a ReadItem) -> Option<Quotation<'a>> {
+        let source = &item.source;
+        match &item.kind {
+            // Repeated rows may name the same message. Its header starts
+            // a new occurrence even when the previous ID is identical.
+            ItemKind::MessageHeader { .. } => {
+                self.message = None;
+                self.marked = None;
+            }
+            ItemKind::Indicator {
+                indicator: IndicatorKind::Selected,
+                ..
+            } => {
+                self.marked = Some(source.clone());
+            }
+            ItemKind::Text { text } if !text.is_empty() => {
+                let (message, block, start) =
+                    (source.message.as_ref()?, source.block?, source.text_start?);
+                if self.message.as_ref() != Some(message) {
+                    self.number += 1;
+                    self.message = Some(message.clone());
+                }
+                let end = start + text.len() as u64;
+                return Some(Quotation {
+                    number: self.number,
+                    span: format!("span:block:{message}#{block}#b={start}-{end}"),
+                    b3: polylogue_model::BlobHash::of(text.as_bytes()),
+                    selected: self.marked.as_ref().is_some_and(|marked| {
+                        (marked.message.as_ref(), marked.block) == (Some(message), Some(block))
+                    }),
+                    text,
+                });
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
 /// Writes immediately to a caller-owned sink. No record or item is kept.
 /// The caller stages a file and publishes it only after successful `finish`.
 pub struct Encoder<'a, W: Write> {
@@ -60,10 +119,7 @@ pub struct Encoder<'a, W: Write> {
     first: bool,
     messages: crate::csv::Messages,
     export: html::Export<'a>,
-    citations: u64,
-    cited_message: Option<polylogue_model::MessageId>,
-    /// The block the reading marked last: what a search matched.
-    marked: Option<Source>,
+    citations: Citations,
     /// Clock times print in this zone; UTC when the header names none.
     zone: jiff::tz::TimeZone,
     days: Days,
@@ -100,9 +156,7 @@ impl<'a, W: Write> Encoder<'a, W> {
             first: true,
             messages: Default::default(),
             export: Default::default(),
-            citations: 0,
-            cited_message: None,
-            marked: None,
+            citations: Citations::default(),
             zone,
             days: Days::default(),
             working_copy: false,
@@ -252,39 +306,22 @@ impl<'a, W: Write> Encoder<'a, W> {
             }
             Format::Csv => self.messages.push(&mut self.out, item)?,
             Format::Citation => {
-                // Repeated rows may name the same message. Its header starts
-                // a new occurrence even when the previous ID is identical.
-                if matches!(item.kind, ItemKind::MessageHeader { .. }) {
-                    self.cited_message = None;
-                } else if let ItemKind::Indicator {
-                    indicator: IndicatorKind::Selected,
-                    ..
-                } = item.kind
-                {
-                    self.marked = Some(item.source.clone());
-                } else if let ItemKind::Text { text } = &item.kind
-                    && !text.is_empty()
-                    && let Some(start) = item.source.text_start
-                    && let (Some(message), Some(block)) = (&item.source.message, item.source.block)
-                {
-                    if self.cited_message.as_ref() != Some(message) {
-                        if self.citations > 0 {
+                let previous = self.citations.number;
+                if let Some(quote) = self.citations.push(item) {
+                    if quote.number != previous {
+                        if previous > 0 {
                             writeln!(self.out)?;
                         }
-                        self.citations += 1;
-                        write!(self.out, "[^{}]:", self.citations)?;
-                        self.cited_message = Some(message.clone());
+                        write!(self.out, "[^{}]:", quote.number)?;
                     }
                     write!(
                         self.out,
-                        " {} <span:block:{message}#{block}#b={start}-{}> b3:{}",
-                        serde_json::to_string(text)?,
-                        start + text.len() as u64,
-                        polylogue_model::BlobHash::of(text.as_bytes())
+                        " {} <{}> b3:{}",
+                        serde_json::to_string(quote.text)?,
+                        quote.span,
+                        quote.b3,
                     )?;
-                    if self.marked.as_ref().is_some_and(|marked| {
-                        (marked.message.as_ref(), marked.block) == (Some(message), Some(block))
-                    }) {
+                    if quote.selected {
                         write!(self.out, " (selected)")?;
                     }
                 }
@@ -333,7 +370,7 @@ impl<'a, W: Write> Encoder<'a, W> {
                 self.out.write_all(b"}\n")
             }
             Format::Csv => self.messages.finish(&mut self.out),
-            Format::Citation if self.citations > 0 => writeln!(self.out),
+            Format::Citation if self.citations.number > 0 => writeln!(self.out),
             Format::Citation => Ok(()),
             Format::Jsonl => {
                 json(&mut self.out, &ReadPart::Footer(Box::new(footer.clone())))?;

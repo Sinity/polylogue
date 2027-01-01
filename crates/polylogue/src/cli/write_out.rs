@@ -342,6 +342,7 @@ fn write_read_stream(
     use super::line::Destination;
     let json = delivery.json;
     let mut sink = None;
+    let mut citations = None;
     let mut code = 0_u8;
     let mut published_code = None;
 
@@ -361,7 +362,7 @@ fn write_read_stream(
             reports(client, delivery, state, json_output, &answer, "steps")?;
             return Ok(false);
         }
-        if json && !follow_record {
+        if json && frame.event != "record" {
             let data: serde_json::Value = serde_json::from_str(&frame.data).map_err(invalid)?;
             json_event(json_output, &frame.event, &data)?;
         }
@@ -382,6 +383,8 @@ fn write_read_stream(
                     None => default_format(to),
                 };
 
+                citations =
+                    (json && format == Format::Citation).then(polylogue_render::Citations::default);
                 if sink.is_some() {
                     return Err(invalid("the read repeated its header"));
                 }
@@ -455,6 +458,19 @@ fn write_read_stream(
             }
             "record" => {
                 let record: ReadRecord = serde_json::from_str(&frame.data).map_err(invalid)?;
+                if json {
+                    let mut quotes = Vec::new();
+                    if let Some(citations) = &mut citations {
+                        for part in record.parts() {
+                            if let ReadPart::Item(item) = part
+                                && let Some(quote) = citations.push(item)
+                            {
+                                quotes.push(quote);
+                            }
+                        }
+                    }
+                    json_event_with_citations(json_output, "record", &record, &quotes)?;
+                }
                 match sink
                     .as_mut()
                     .ok_or_else(|| invalid("the read omitted its header"))?
@@ -670,10 +686,31 @@ fn write_read_stream(
 }
 
 fn json_event(stdout: &mut dyn Write, event: &str, data: &impl serde::Serialize) -> io::Result<()> {
+    json_event_with_citations(stdout, event, data, &[])
+}
+
+fn json_event_with_citations(
+    stdout: &mut dyn Write,
+    event: &str,
+    data: &impl serde::Serialize,
+    citations: &[polylogue_render::Quotation<'_>],
+) -> io::Result<()> {
+    #[derive(serde::Serialize)]
+    struct Event<'a, T> {
+        event: &'a str,
+        data: &'a T,
+        #[serde(skip_serializing_if = "<[_]>::is_empty")]
+        citations: &'a [polylogue_render::Quotation<'a>],
+    }
+    let frame = Event {
+        event,
+        data,
+        citations,
+    };
     writeln!(
         stdout,
         "{}",
-        polylogue_render::terminal::json(&serde_json::json!({"event":event,"data":data}), false)
+        polylogue_render::terminal::json(&frame, false)
     )?;
     stdout.flush()
 }
