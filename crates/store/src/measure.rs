@@ -141,6 +141,14 @@ impl Selection<'_> {
     /// The SQL condition on `m` (message) and `s` (session), with its
     /// parameters.
     pub(crate) fn condition(&self) -> (String, Cow<'_, [SqlValue]>) {
+        let (mut clauses, mut params) = self.time_clauses();
+        self.session_clauses("m.session_pk", &mut clauses, &mut params);
+        (clauses.join(" AND "), params)
+    }
+
+    // Keep the same parameter positions for an index probe that can
+    // rule out times before the session membership test.
+    fn time_clauses(&self) -> (Vec<String>, Cow<'_, [SqlValue]>) {
         let mut clauses = vec!["1".to_owned()];
         let mut params = self.parameters();
         if let Some(since) = self.since {
@@ -158,8 +166,7 @@ impl Selection<'_> {
                 jiff::Timestamp::MAX.as_millisecond()
             ));
         }
-        self.session_clauses("m.session_pk", &mut clauses, &mut params);
-        (clauses.join(" AND "), params)
+        (clauses, params)
     }
 
     /// The SQL condition on a selected primary key column, for figures read
