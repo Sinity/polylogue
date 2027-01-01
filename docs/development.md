@@ -261,6 +261,8 @@ The reader benchmark compares stable SQL views in ordered pages and records each
 
 For a private benchmark, set `POLYLOGUE_WRITER_PROFILE` to an output file. The daemon replaces it every two seconds and on exit with SQLite costs and plans from its writer activity record. The trace uses SQL with placeholders. Recording and planning add overhead. The `write_starts` histogram counts each outer writer unit once, including failures, with boundaries at 1, 10, 100 and 1,000 ms. It reports the maximum in microseconds and the failed subset separately. The interval includes starting the transaction, acquiring the main write lock and scheduling delays. Joined units acquire no lock and add no sample.
 
+A log copy can delay a write before it reaches SQLite. `max_all_held_us` records the longest completed interval during which the writer deferred even work with a waiting caller. It includes wakeup delay. A background copy that lets these writes through contributes nothing.
+
 The daemon always counts the seconds of each pipeline stage, the CPU time of each kind of named thread, its memory, and the index writer's work since it started; `status --details` reports them under `COUNTERS` (`counters` in JSON), and `bench` takes them from its last status into the results.
 
 ## Shared crates

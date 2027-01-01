@@ -1644,10 +1644,18 @@ impl IndexWriterThread {
     fn run(&mut self, rx: &Receiver<IndexWriterMessage>) {
         let mut idle_since = Some(std::time::Instant::now());
         let mut held_back = turn::HeldBack::new();
+        // A protected copy can stop a caller before it even tries BEGIN.
+        // Count consecutive turns as one interval, including wakeup delay.
+        let mut paused = None;
         loop {
             crate::activity::statements::explain_pending(&self.index);
             self.cache.sample_cache(&self.index);
             let hold = self.holds_back();
+            if hold == turn::Hold::Everything {
+                paused.get_or_insert_with(std::time::Instant::now);
+            } else if let Some(start) = paused.take() {
+                crate::activity::statements::all_held(start.elapsed());
+            }
             let first = match self.next_message(rx, hold, &mut held_back, &mut idle_since) {
                 turn::Next::Message(first) => first,
                 turn::Next::Nothing => continue,
