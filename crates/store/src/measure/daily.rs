@@ -201,13 +201,24 @@ fn session_days(
         undated: false,
         ..selection.clone()
     };
-    let (condition, params) = membership.member_condition("s.pk")?;
+    let (mut condition, mut params) = membership.member_condition("s.pk")?;
+    let current = session_sql::current("s", "values");
+    // The ordered fold publishes last_active_at from every dated message
+    // alongside the narrower own span. Only a current fold can rule a
+    // session out before looking up that span. A pending session may have
+    // just received its first dated message.
+    if let Some(since) = selection.since.filter(|_| !selection.undated) {
+        params.to_mut().push(crate::SqlValue::Int(since));
+        condition.push_str(&format!(
+            " AND (s.last_active_at >= ?{} OR NOT {current})",
+            params.len()
+        ));
+    }
     let conn = reader.conn()?;
     let mut statement = conn.prepare(&format!(
-        "SELECT s.pk, {}, b.value, b.field IS 'own_span'
+        "SELECT s.pk, {current}, b.value, b.field IS 'own_span'
          FROM session s LEFT JOIN session_field_count b ON b.session_pk=s.pk AND b.field IN ('own_span','own_window')
-         WHERE {condition}",
-        session_sql::current("s", "values")
+         WHERE {condition}"
     ))?;
     let rows = statement.query_map(rusqlite::params_from_iter(params.iter()), |r| {
         <(i64, bool, Option<String>, bool)>::try_from(r)
