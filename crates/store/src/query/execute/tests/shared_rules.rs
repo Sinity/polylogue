@@ -629,6 +629,75 @@ fn measured_session_windows_read_keys_before_wide_rows() {
         eprintln!("{since}: {pages} pages versus {one_side} from one clock");
         assert!(pages < one_side, "{since}: {pages} pages versus {one_side}");
     }
+
+    for other in [
+        "sessions where since:1970-01-01 origin:test | measure outcomes",
+        "sessions where physical:true since:1970-01-01 | measure daily:sessions",
+        "sessions where since:1970-01-01 until:1970-01-02 | measure facets",
+    ] {
+        let program = crate::query::compile(other, &opts).unwrap();
+        assert!(program.measure.unwrap().activity_roots.is_none(), "{other}");
+    }
+
+    // The same exact threshold applies when there is no upper bound.
+    // Compare the selected keys and the daily series with ordinary
+    // membership, including a partial second and its exclusive end.
+    use crate::measure::{Access, Grain, Page};
+    for (since, n) in [
+        ("00:00:30", 1200),
+        ("10:00:30.500", 600),
+        ("10:00:31", 599),
+        ("19:59:30", 1),
+    ] {
+        let mut program = crate::query::compile(
+            &format!("sessions where since:1970-01-01T{since}Z | measure daily:sessions"),
+            &opts,
+        )
+        .unwrap();
+        let run = |program: &Program| {
+            let pool = crate::ReadPool::open(&fixture.archive).unwrap();
+            let reader = pool.reader().unwrap();
+            reader.take_page_reads().unwrap();
+            reader
+                .with_measure(
+                    program,
+                    Grain::Messages,
+                    Access::Repeated,
+                    Page::default(),
+                    |scope| -> crate::Result<_> {
+                        let keys =
+                            reader.query("SELECT pk FROM temp.measure_member ORDER BY pk", &[])?;
+                        let pages = reader.take_page_reads()?;
+                        let series = crate::measure::daily::daily(
+                            &reader,
+                            scope,
+                            "sessions",
+                            &program.clock.day,
+                        )?;
+                        Ok((keys, pages, series.days))
+                    },
+                )
+                .unwrap()
+        };
+        let (keys, fast, days) = run(&program);
+        assert!(
+            program
+                .measure
+                .as_mut()
+                .unwrap()
+                .activity_roots
+                .take()
+                .is_some()
+        );
+        let (ordinary, slow, reference) = run(&program);
+        assert_eq!(keys.len(), n);
+        assert_eq!(keys, ordinary);
+        assert_eq!(days, reference);
+        eprintln!("since {since}: {fast} vs {slow} membership pages");
+        if n == 1200 {
+            assert!(fast < slow, "{fast} vs {slow}");
+        }
+    }
 }
 
 fn count(reader: &crate::Reader<'_>, query: &str) -> u64 {

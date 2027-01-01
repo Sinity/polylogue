@@ -254,6 +254,8 @@ Two parts are joined when a query reads, because one change would otherwise rewr
 
 ### Why a list of six sessions can measure eight
 
+For a measure filtered only by `since:`, the session activity index supplies the time and session ID together. Earlier starts qualify only when their known period ends after the bound. The selected roots retain their IDs while the reader follows structural links, so it can include each descendant once without reopening session metadata at every step.
+
 With the [Morrow demo](../README.md#a-tour-on-the-morrow-archive) running, compare the ordinary list with `polylogue --archive ./archive 'sessions | measure usage'` from the demo directory.
 
 | Selection | Listed | Sessions contributing to usage |

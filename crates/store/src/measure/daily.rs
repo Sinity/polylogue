@@ -288,11 +288,22 @@ fn session_days(
     logical: bool,
     day: &DaySetting,
 ) -> Result<BTreeMap<jiff::civil::Date, i64>> {
-    let membership = Selection {
+    // When the closure already supplied the IDs in key order, read
+    // ancestry directly from that set. A current own span below still
+    // rejects every session wholly before the window.
+    let with_ids = selection.until.is_none()
+        && matches!(selection.members, super::Members::Stored { with_ids: true });
+    let mut membership = Selection {
         since: None,
         until: None,
         undated: false,
         ..selection.clone()
+    };
+    let source = if with_ids {
+        membership.members = super::Members::Archive;
+        "temp.measure_member"
+    } else {
+        "session"
     };
     let (mut condition, mut params) = membership.member_condition("s.pk")?;
     let current = session_sql::current("s", "values");
@@ -300,7 +311,7 @@ fn session_days(
     // alongside the narrower own span. Only a current fold can rule a
     // session out before looking up that span. A pending session may have
     // just received its first dated message.
-    if let Some(since) = selection.since.filter(|_| !selection.undated) {
+    if let Some(since) = selection.since.filter(|_| !selection.undated && !with_ids) {
         params.to_mut().push(crate::SqlValue::Int(since));
         condition.push_str(&format!(
             " AND (s.last_active_at >= ?{} OR NOT {current})",
@@ -320,7 +331,7 @@ fn session_days(
     let mut roots = std::collections::HashMap::new();
     let mut statement = conn.prepare(&format!(
         "SELECT s.pk, {current}, b.value, b.field IS 'own_span', {root}, {estimate}
-         FROM session s LEFT JOIN session_field_count b ON b.session_pk=s.pk AND b.field IN ('own_span','own_window')
+         FROM {source} s LEFT JOIN session_field_count b ON b.session_pk=s.pk AND b.field IN ('own_span','own_window')
          WHERE {condition}"
     ))?;
     let rows = statement.query_map(rusqlite::params_from_iter(params.iter()), |r| {

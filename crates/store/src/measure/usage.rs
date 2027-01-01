@@ -419,7 +419,7 @@ pub fn usage(reader: &Reader<'_>, selection: &Selection) -> Result<UsageMeasure>
         session_scope: match selection.members {
             Members::Archive => "all",
             Members::One(_) | Members::Ordered { .. } => "selected",
-            Members::Stored | Members::Query(..) => "selected_with_descendants",
+            Members::Stored { .. } | Members::Query(..) => "selected_with_descendants",
         },
         child_sessions,
         compaction_sessions,

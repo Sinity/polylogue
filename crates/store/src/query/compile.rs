@@ -437,6 +437,10 @@ pub struct Measure {
     pub what: String,
     /// The same unit defaults before the query adds its conditions.
     pub population_sql: Option<String>,
+    /// Unordered (pk, id) roots for an activity-only session selection.
+    /// Keeping the ID avoids another session lookup for each descendant step.
+    #[serde(skip)]
+    pub(crate) activity_roots: Option<String>,
     /// The query named no conditions: the measurement covers every session.
     pub everything: bool,
     /// Top-level `since:`/`until:` on the sessions, as Unix ms (`since`
