@@ -569,6 +569,68 @@ fn session_measurement_windows_round_as_the_session_conditions_do() {
     );
 }
 
+#[test]
+fn measured_session_windows_read_keys_before_wide_rows() {
+    use polylogue_model::{Precision, TimeQuality, Timestamp};
+
+    // One session per minute from 00:00:30 through 19:59:30. Both
+    // half-ranges at 10:00 include hundreds of unrelated sessions.
+    let mut sessions = crate::fixture::writer::many_sessions("/project", 1200, 1, 1200, 72_000_000);
+    for (session, messages) in &mut sessions {
+        session.started = messages[0].at;
+        session.started_quality = TimeQuality::Intrinsic;
+        session.started_precision = Some(Precision::Instant);
+    }
+    // A period which reaches into the window and a later message in a
+    // session spanning it. The exact instant just before the window fails.
+    sessions[600].1[0].at_precision = Some(Precision::Second);
+    sessions[600].1[0].at_until = Timestamp::from_unix_ms(36_031_000);
+    sessions[601].0.started = Timestamp::from_unix_ms(36_029_000);
+    let mut fixture = WriterArchive::new();
+    fixture.write_many(sessions);
+    fixture.writer.summarize().unwrap();
+
+    let read = |sql: &str, params: &[SqlValue]| {
+        let pool = crate::ReadPool::open(&fixture.archive).unwrap();
+        let reader = pool.reader().unwrap();
+        reader.take_page_reads().unwrap();
+        let rows = reader.query(sql, params).unwrap();
+        (rows, reader.take_page_reads().unwrap())
+    };
+    // Control: starting from one clock, fetch the other on every row.
+    let (_, one_side) = read(
+        "SELECT count(started_at) FROM session INDEXED BY session_last_active
+         WHERE last_active_at >= 36030000",
+        &[],
+    );
+    let mut opts = options();
+    opts.fields.clear();
+    for (since, until, expected) in [
+        ("00:00:30", "00:00:31", vec![0]),
+        ("10:00:30.500", "10:00:30.501", vec![600, 601]),
+        ("10:00:31", "10:00:32", vec![601]),
+        ("19:59:30", "19:59:31", vec![1199]),
+    ] {
+        let program = crate::query::compile(
+            &format!("sessions where since:1970-01-01T{since}Z until:1970-01-01T{until}Z | measure daily:sessions"),
+            &opts,
+        ).unwrap();
+        let sql = format!(
+            "SELECT id FROM session WHERE pk IN (SELECT _pk FROM ({})) ORDER BY id",
+            program.population_sql()
+        );
+        let (rows, pages) = read(&sql, &program.params);
+        let ids: Vec<_> = rows.iter().map(|row| row["id"].as_str().unwrap()).collect();
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|n| format!("test:many-{n}"))
+            .collect();
+        assert_eq!(ids, expected, "{since}");
+        eprintln!("{since}: {pages} pages versus {one_side} from one clock");
+        assert!(pages < one_side, "{since}: {pages} pages versus {one_side}");
+    }
+}
+
 fn count(reader: &crate::Reader<'_>, query: &str) -> u64 {
     group_rows(reader, &format!("{query} | count"))[0]["count"]
         .as_u64()

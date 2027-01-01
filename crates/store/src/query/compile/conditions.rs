@@ -34,6 +34,35 @@ fn any_of(filter: &Filter) -> Option<&[Filter]> {
     }
 }
 
+/// A short range on either clock is enough to find the candidates. When
+/// both sides are long, intersect just the keys before fetching session
+/// rows. SQLite otherwise reads the whole older or newer side in time order.
+/// The caller still applies both exact time tests to every candidate.
+fn session_window_keys(alias: &str, since: i64, until: i64, longest: &str) -> String {
+    // At most this many individual row lookups before reading the other
+    // covering index is worth considering. The probes only visit index keys.
+    const DIRECT: usize = 512;
+    let active = format!(
+        "SELECT pk FROM session INDEXED BY session_last_active WHERE last_active_at >= {since} - {longest}"
+    );
+    let started =
+        format!("SELECT pk FROM session INDEXED BY session_started WHERE started_at < {until}");
+    // The single-row choice drives both arms, so the unused range is never
+    // visited. Unary + keeps the membership test from driving a rowid scan.
+    format!(
+        "{alias}.pk IN (
+           WITH side(choice) AS MATERIALIZED (SELECT CASE
+             WHEN NOT EXISTS({active} LIMIT 1 OFFSET {DIRECT}) THEN 'active'
+             WHEN NOT EXISTS({started} LIMIT 1 OFFSET {DIRECT}) THEN 'started'
+             ELSE 'both' END)
+           SELECT pk FROM side CROSS JOIN ({active})
+           WHERE choice <> 'started' AND (choice = 'active' OR +pk IN ({started}))
+           UNION ALL
+           SELECT pk FROM side CROSS JOIN ({started}) WHERE choice = 'started'
+         )"
+    )
+}
+
 /// The condition that session row `alias` has `id` as its `column` (`id`
 /// or `native_id`), or with `prefix` an ID starting with it, written over
 /// the indexed `id`: a native ID is the ID it forms under each of
@@ -303,6 +332,24 @@ impl<'a> Compiler<'a> {
             .filter(|(since, until)| time::ceil_ms(*since) >= time::ceil_ms(*until))
             .filter(|_| !combine_bounds);
         let mut parts = vec![];
+        // A more selective field, a listing order or an enclosing NOT
+        // should keep its own access path and three-valued semantics.
+        if scope.unit == Unit::Sessions
+            && cx.measured
+            && cx.is_answer()
+            && conjuncts.len() == 2
+            && empty_window.is_none()
+            && let Some((since, until)) = window
+            && let Some(longest) =
+                fields::time_window(scope.unit, true, &scope.a).and_then(|stored| stored.longest())
+        {
+            parts.push(session_window_keys(
+                &scope.a.s,
+                time::ceil_ms(since),
+                time::ceil_ms(until),
+                &longest,
+            ));
+        }
         let mut words = vec![];
         let mut output = vec![];
         let mut thinking = vec![];
